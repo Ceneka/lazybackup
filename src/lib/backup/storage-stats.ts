@@ -61,15 +61,35 @@ export type BackupDestinationSummary = {
 const DEFAULT_ENTRY_LIMIT = 40
 
 type WalkTotals = {
+  /** Logical size of everything under the folder. */
   bytes: number
+  /** Bytes not already counted through another hard link (same `seen` set). */
+  uniqueBytes: number
   fileCount: number
   directoryCount: number
   latestMtimeMs: number
 }
 
-async function walkTotals(dir: string): Promise<WalkTotals> {
+/**
+ * Versioned path backups hard-link unchanged files between version folders
+ * (rsync --link-dest). Count each inode once so totals match real disk use.
+ * Returns true when `fileStat` was already counted in `seen`.
+ */
+export function alreadyCountedInode(
+  seen: Set<string> | undefined,
+  fileStat: { nlink: number; dev: number; ino: number }
+): boolean {
+  if (!seen || fileStat.nlink <= 1) return false
+  const key = `${fileStat.dev}:${fileStat.ino}`
+  if (seen.has(key)) return true
+  seen.add(key)
+  return false
+}
+
+async function walkTotals(dir: string, seen?: Set<string>): Promise<WalkTotals> {
   const totals: WalkTotals = {
     bytes: 0,
+    uniqueBytes: 0,
     fileCount: 0,
     directoryCount: 0,
     latestMtimeMs: 0,
@@ -93,6 +113,9 @@ async function walkTotals(dir: string): Promise<WalkTotals> {
           const fileStat = await stat(fullPath)
           totals.fileCount += 1
           totals.bytes += fileStat.size
+          if (!alreadyCountedInode(seen, fileStat)) {
+            totals.uniqueBytes += fileStat.size
+          }
           if (fileStat.mtimeMs > totals.latestMtimeMs) {
             totals.latestMtimeMs = fileStat.mtimeMs
           }
@@ -139,6 +162,7 @@ export async function getBackupStorageStats(
 
   let latestMtime = 0
   let latest: BackupStorageStats["latest"] = null
+  const seenInodes = new Set<string>()
 
   async function walk(dir: string, depth: number) {
     let entries
@@ -161,7 +185,9 @@ export async function getBackupStorageStats(
         } else if (entry.isFile()) {
           const fileStat = await stat(fullPath)
           result.fileCount += 1
-          result.totalBytes += fileStat.size
+          if (!alreadyCountedInode(seenInodes, fileStat)) {
+            result.totalBytes += fileStat.size
+          }
           if (fileStat.mtimeMs > latestMtime) {
             latestMtime = fileStat.mtimeMs
             latest = {
@@ -409,16 +435,17 @@ export async function getBackupDestinationSummary(options: {
   let fileCount = 0
   let directoryCount = 0
   let lastModifiedMs = rootStat.mtimeMs
+  const seenInodes = new Set<string>()
 
   for (const entry of entries) {
     const fullPath = join(path, entry.name)
     try {
       if (entry.isDirectory()) {
         const dirStat = await stat(fullPath)
-        const nested = await walkTotals(fullPath)
+        const nested = await walkTotals(fullPath, seenInodes)
         directoryCount += 1 + nested.directoryCount
         fileCount += nested.fileCount
-        totalBytes += nested.bytes
+        totalBytes += nested.uniqueBytes
         const entryMtimeMs = Math.max(dirStat.mtimeMs, nested.latestMtimeMs)
         if (entryMtimeMs > lastModifiedMs) {
           lastModifiedMs = entryMtimeMs
@@ -436,7 +463,9 @@ export async function getBackupDestinationSummary(options: {
       } else if (entry.isFile()) {
         const fileStat = await stat(fullPath)
         fileCount += 1
-        totalBytes += fileStat.size
+        if (!alreadyCountedInode(seenInodes, fileStat)) {
+          totalBytes += fileStat.size
+        }
         if (fileStat.mtimeMs > lastModifiedMs) {
           lastModifiedMs = fileStat.mtimeMs
         }

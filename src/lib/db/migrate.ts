@@ -261,6 +261,18 @@ export async function runMigration() {
     if (!historyColumns.includes('artifact_sha256')) {
       await db.run(sql`ALTER TABLE backup_history ADD COLUMN artifact_sha256 TEXT`);
     }
+    // Skip unchanged uploads (non-versioned Bro/S3): plaintext hash + provenance.
+    if (!historyColumns.includes('source_sha256')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN source_sha256 TEXT`);
+    }
+    if (!historyColumns.includes('upload_skipped')) {
+      await db.run(
+        sql`ALTER TABLE backup_history ADD COLUMN upload_skipped INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+    if (!historyColumns.includes('artifact_uploaded_at')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN artifact_uploaded_at INTEGER`);
+    }
     if (!historyColumns.includes('mailbox_pending')) {
       await db.run(
         sql`ALTER TABLE backup_history ADD COLUMN mailbox_pending INTEGER NOT NULL DEFAULT 0`

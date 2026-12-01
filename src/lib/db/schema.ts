@@ -160,6 +160,15 @@ export const backupHistory = sqliteTable('backup_history', {
    */
   artifactSha256: text('artifact_sha256'),
   /**
+   * SHA-256 hex of the archive *before* encryption. A later run whose archive
+   * hashes the same can skip the upload (non-versioned Bro/S3 only).
+   */
+  sourceSha256: text('source_sha256'),
+  /** The source was unchanged, so this run reused the previous upload. */
+  uploadSkipped: integer('upload_skipped', { mode: 'boolean' }).notNull().default(false),
+  /** When these artifact bytes were really uploaded (skipped runs carry it forward). */
+  artifactUploadedAt: integer('artifact_uploaded_at', { mode: 'timestamp' }),
+  /**
    * Bro mailbox: artifact is staged locally and waiting for a verified ACK.
    * status stays `success` so existing UI/filters keep working.
    */

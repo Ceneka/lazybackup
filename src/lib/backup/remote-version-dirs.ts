@@ -4,6 +4,7 @@ import type { NodeSSH } from 'node-ssh';
 import {
   formatVersionDirName,
   parseVersionDirName,
+  pickPreviousVersionName,
   selectVersionDirNamesToDelete,
 } from './version-dirs';
 
@@ -90,4 +91,26 @@ export async function cleanupRemoteVersionDirs(
     deleted.push(full);
   }
   return deleted;
+}
+
+/** `../<previous version>` for a freshly created remote version folder, or null. */
+export async function findRemoteLinkDest(
+  ssh: RemoteShell,
+  versionDir: string
+): Promise<string | null> {
+  const trimmed = versionDir.replace(/\/+$/, '');
+  const slash = trimmed.lastIndexOf('/');
+  if (slash < 0) return null;
+  const parent = trimmed.slice(0, slash) || '/';
+  const current = trimmed.slice(slash + 1);
+  try {
+    const list = await ssh.execCommand(
+      `${REMOTE_STANDARD_PATH} ls -1 -- ${remotePathShellWord(parent)} 2>/dev/null || true`
+    );
+    const names = (list.stdout || '').split('\n').map((name) => name.trim());
+    const previous = pickPreviousVersionName(names, current);
+    return previous ? `../${previous}` : null;
+  } catch {
+    return null;
+  }
 }

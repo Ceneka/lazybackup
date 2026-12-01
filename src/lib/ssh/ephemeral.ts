@@ -12,6 +12,7 @@ import {
 import { assertSafePathString } from '@/lib/backup/local-paths';
 import { ensureKnownHostsFile, sshStrictHostKeyPinnedCliOptions } from './known-hosts';
 import {
+  assertLinkDest,
   shellSingleQuote,
   sshUserHost,
   assertSshPort,
@@ -164,6 +165,8 @@ export async function runEphemeralDirectRsync(options: {
   ephemeralPrivateKeyPath: string;
   excludePatterns?: string[];
   deleteExtraneous?: boolean;
+  /** Previous version (`../<version>`) on the destination to hard-link from. */
+  linkDest?: string | null;
 }): Promise<{ stdout: string; stderr: string }> {
   const destPort = assertSshPort(options.destPort);
   assertSafePositionalPath(options.sourcePath, 'Source path');
@@ -207,7 +210,10 @@ export async function runEphemeralDirectRsync(options: {
       .map((part) => (part.startsWith('-') && !part.includes('=') ? part : shellSingleQuote(part)))
       .join(' ');
     const deleteArg = options.deleteExtraneous ? '--delete ' : '';
-    const rsyncCmd = `${REMOTE_STANDARD_PATH} rsync -avz --stats --safe-links ${deleteArg}${excludeArgs} -e ${shellSingleQuote(`ssh ${sshOptsQuoted}`)} ${shellSingleQuote(sourceArg)} ${shellSingleQuote(destArg)}`;
+    const linkDestArg = options.linkDest
+      ? `${shellSingleQuote(`--link-dest=${assertLinkDest(options.linkDest)}`)} `
+      : '';
+    const rsyncCmd = `${REMOTE_STANDARD_PATH} rsync -avz --stats --safe-links ${deleteArg}${linkDestArg}${excludeArgs} -e ${shellSingleQuote(`ssh ${sshOptsQuoted}`)} ${shellSingleQuote(sourceArg)} ${shellSingleQuote(destArg)}`;
 
     const result = await options.sourceSsh.execCommand(rsyncCmd);
     if (result.code !== 0 && result.code !== null && result.code !== undefined) {

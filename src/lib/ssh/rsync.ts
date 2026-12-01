@@ -92,6 +92,17 @@ export function formatRshArgument(sshArgv: string[]): string {
     .join(' ');
 }
 
+/**
+ * `--link-dest` is only ever a sibling version folder (`../YYYY-MM-DD_HH-mm-ss`).
+ * Anything else is refused so the option cannot point rsync somewhere else.
+ */
+export function assertLinkDest(value: string): string {
+  if (!/^\.\.\/\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d+)?$/.test(value)) {
+    throw new Error('Invalid rsync link-dest');
+  }
+  return value;
+}
+
 export function buildRsyncArgv(options: {
   sourcePath: string;
   destinationPath: string;
@@ -100,12 +111,20 @@ export function buildRsyncArgv(options: {
   rsh?: string;
   /** Remove dest files that no longer exist at source (rsync --delete, not --delete-excluded) */
   deleteExtraneous?: boolean;
+  /**
+   * Previous version folder, relative to the destination (`../<version>`):
+   * unchanged files are hard-linked from it instead of copied again.
+   */
+  linkDest?: string | null;
 }): string[] {
   const sourcePath = assertSafePositionalPath(options.sourcePath, 'Source path');
   const destinationPath = assertSafePositionalPath(options.destinationPath, 'Destination path');
   const args = ['-avz', '--stats', '--safe-links'];
   if (options.deleteExtraneous) {
     args.push('--delete');
+  }
+  if (options.linkDest) {
+    args.push(`--link-dest=${assertLinkDest(options.linkDest)}`);
   }
   if (options.rsh) {
     args.push('-e', options.rsh);

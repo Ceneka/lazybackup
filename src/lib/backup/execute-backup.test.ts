@@ -122,6 +122,45 @@ describe('executeBackup', () => {
     expect(await fs.readdir(destRoot).catch(() => [])).toEqual([]);
   });
 
+  test('versioned local path runs hard-link unchanged files from the previous version', async () => {
+    const sourceDir = path.join(tmpRoot, 'inc-src');
+    const destRoot = path.join(tmpRoot, 'inc-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'same.txt'), 'unchanged content');
+    await fs.writeFile(path.join(sourceDir, 'edited.txt'), 'version one');
+
+    const config = baseLocalConfig({
+      sourcePath: sourceDir,
+      destinationPath: destRoot,
+      enableVersioning: true,
+      versionsToKeep: 5,
+    });
+
+    await executeBackup(config, 'hist-inc-1');
+    await fs.writeFile(path.join(sourceDir, 'edited.txt'), 'version two, longer');
+    await executeBackup(config, 'hist-inc-2');
+
+    const versions = (await fs.readdir(destRoot)).sort();
+    expect(versions).toHaveLength(2);
+    const [first, second] = versions.map((name) => path.join(destRoot, name));
+
+    const sameA = await fs.stat(path.join(first!, 'same.txt'));
+    const sameB = await fs.stat(path.join(second!, 'same.txt'));
+    expect(sameB.ino).toBe(sameA.ino);
+    expect(sameB.nlink).toBe(2);
+
+    const editedA = await fs.stat(path.join(first!, 'edited.txt'));
+    const editedB = await fs.stat(path.join(second!, 'edited.txt'));
+    expect(editedB.ino).not.toBe(editedA.ino);
+    expect(await fs.readFile(path.join(second!, 'edited.txt'), 'utf8')).toBe(
+      'version two, longer'
+    );
+    expect(await fs.readFile(path.join(first!, 'edited.txt'), 'utf8')).toBe('version one');
+
+    const secondLog = (updateSuccess.mock.calls[1]![1] as { logOutput?: string }).logOutput;
+    expect(secondLog).toContain('Incremental: unchanged files hard-linked from');
+  });
+
   test('missing source server records failure and rethrows', async () => {
     const config = baseLocalConfig({
       sourcePath: '/tmp/x',

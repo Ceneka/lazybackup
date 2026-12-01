@@ -72,6 +72,35 @@ export function selectVersionDirNamesToDelete(
   return sorted.filter((name) => !keepSet.has(name));
 }
 
+/**
+ * The newest version folder older than `currentName`, or null. Used as the
+ * rsync `--link-dest` so a new version hard-links unchanged files from it.
+ */
+export function pickPreviousVersionName(
+  names: readonly string[],
+  currentName: string
+): string | null {
+  if (!parseVersionDirName(currentName)) return null;
+  const older = names
+    .filter((name) => name !== currentName && parseVersionDirName(name) !== null)
+    .filter((name) => compareVersionDirNames(name, currentName) < 0)
+    .sort(compareVersionDirNames);
+  return older.length > 0 ? older[older.length - 1]! : null;
+}
+
+/** `../<previous version>` for a freshly created local version folder, or null. */
+export async function findLocalLinkDest(versionDir: string): Promise<string | null> {
+  try {
+    const parent = path.dirname(versionDir);
+    const entries = await fs.readdir(parent, { withFileTypes: true });
+    const names = entries.filter((e) => e.isDirectory()).map((e) => e.name);
+    const previous = pickPreviousVersionName(names, path.basename(versionDir));
+    return previous ? `../${previous}` : null;
+  } catch {
+    return null;
+  }
+}
+
 function expandHome(value: string): string {
   if (!value.startsWith('~')) return value;
   return value.replace(/^~(?=\/|$)/, process.env.HOME || os.homedir());

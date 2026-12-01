@@ -76,13 +76,16 @@ import { ensureKnownHostsFile } from '@/lib/ssh/known-hosts';
 import {
   createUniqueLocalVersionDir,
   cleanupLocalVersionDirs,
+  findLocalLinkDest,
   formatVersionDirName,
   selectVersionDirNamesToDelete,
 } from '@/lib/backup/version-dirs';
 import {
   cleanupRemoteVersionDirs,
   createUniqueRemoteVersionDir,
+  findRemoteLinkDest,
 } from '@/lib/backup/remote-version-dirs';
+import { unchangedSkipEligible } from '@/lib/backup/unchanged-skip';
 import {
   assertLocalDestinationPath,
   assertLocalSourcePath,
@@ -450,6 +453,8 @@ async function pullPathFromServer(options: {
   keyPath: string;
   excludePatterns: string[];
   deleteExtraneous?: boolean;
+  /** Previous version (`../<version>`) to hard-link unchanged files from. */
+  linkDest?: string | null;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
   const rsh = await sshRshForIdentity(options.server.port, options.keyPath);
@@ -463,6 +468,7 @@ async function pullPathFromServer(options: {
         excludePatterns: options.excludePatterns,
         rsh,
         deleteExtraneous: options.deleteExtraneous,
+        linkDest: options.linkDest,
       })
     );
     return { stdout: result.stdout, stderr: result.stderr, method: 'rsync' };
@@ -658,6 +664,8 @@ async function pushPathToServer(options: {
   keyPath: string;
   excludePatterns: string[];
   deleteExtraneous?: boolean;
+  /** Previous version (`../<version>`) to hard-link unchanged files from. */
+  linkDest?: string | null;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
   await ensureRemoteDirectory(options.ssh, options.remoteDestination);
@@ -676,6 +684,7 @@ async function pushPathToServer(options: {
         excludePatterns: options.excludePatterns,
         rsh,
         deleteExtraneous: options.deleteExtraneous,
+        linkDest: options.linkDest,
       })
     );
     return { stdout: result.stdout, stderr: result.stderr, method: 'rsync' };
@@ -705,7 +714,8 @@ async function localPathCopy(
   sourcePath: string,
   destinationPath: string,
   excludePatterns: string[],
-  deleteExtraneous?: boolean
+  deleteExtraneous?: boolean,
+  linkDest?: string | null
 ): Promise<{ stdout: string; stderr: string }> {
   await fs.mkdir(destinationPath, { recursive: true });
   const source = sourcePath.endsWith('/') ? sourcePath : `${sourcePath}/`;
@@ -715,6 +725,7 @@ async function localPathCopy(
       destinationPath,
       excludePatterns,
       deleteExtraneous,
+      linkDest,
     })
   );
 }
@@ -726,6 +737,7 @@ async function transferServerToServer(options: {
   destPath: string;
   excludePatterns: string[];
   deleteExtraneous?: boolean;
+  linkDest?: string | null;
 }): Promise<{ stdout: string; stderr: string; mode: 'ephemeral' | 'relay' }> {
   const sourceConfig = normalizeServer(options.sourceServer);
   const destConfig = normalizeServer(options.destServer);
@@ -763,6 +775,7 @@ async function transferServerToServer(options: {
           ephemeralPrivateKeyPath: ephemeral.privateKeyPath,
           excludePatterns: options.excludePatterns,
           deleteExtraneous: options.deleteExtraneous,
+          linkDest: options.linkDest,
         });
         return {
           mode: 'ephemeral',
@@ -807,6 +820,7 @@ async function transferServerToServer(options: {
           keyPath: destKeyPath,
           excludePatterns: [],
           deleteExtraneous: options.deleteExtraneous,
+          linkDest: options.linkDest,
         });
         return {
           mode: 'relay',
@@ -827,6 +841,20 @@ async function transferServerToServer(options: {
     sourceSsh.dispose();
     destSsh.dispose();
   }
+}
+
+type LandProvenance = {
+  sourceSha256?: string;
+  uploadSkipped?: boolean;
+  artifactUploadedAt?: Date;
+};
+
+function landProvenanceOf(landed: LandProvenance): LandProvenance {
+  return {
+    sourceSha256: landed.sourceSha256,
+    uploadSkipped: landed.uploadSkipped ?? false,
+    artifactUploadedAt: landed.artifactUploadedAt,
+  };
 }
 
 /**
@@ -930,6 +958,17 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         ? false
         : Boolean(config.enableEncryption) || isPeerDestination;
     const useEncryptedLand = enableEncryption;
+    // Non-versioned Bro/S3: skip the upload when the archive is unchanged.
+    const unchangedSkipEnabled = unchangedSkipEligible({
+      enableVersioning: config.enableVersioning,
+      enableFileRetention: config.enableFileRetention,
+      destinationKind,
+      sourceType,
+    });
+    const unchangedSkipFor = (encrypted: boolean, sourceSha256?: string) =>
+      unchangedSkipEnabled
+        ? { configId: config.id, historyId, encrypted, sourceSha256 }
+        : null;
     const deleteExtraneous =
       sourceType === 'path' &&
       !useEncryptedLand &&
@@ -1049,10 +1088,28 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       }
     }
 
+    // Versioned plain path trees: hard-link files unchanged since the previous
+    // version (rsync --link-dest) so each version only costs what changed.
+    // Encrypted path backups land as one archive and keep full copies.
+    let linkDest: string | null = null;
+    if (
+      config.enableVersioning &&
+      sourceType === 'path' &&
+      !useEncryptedLand &&
+      sourceKind !== 'git'
+    ) {
+      if (destinationKind === 'local' && localDestination) {
+        linkDest = await findLocalLinkDest(localDestination);
+      } else if (destinationKind === 'server' && remoteDestination && destSsh) {
+        linkDest = await findRemoteLinkDest(destSsh, remoteDestination);
+      }
+    }
+
     let backupResult: { stdout: string; stderr: string };
     let usedMethod: string = 'rsync';
     let mailboxPending = false;
     let artifactSha256: string | undefined;
+    let landProvenance: LandProvenance = {};
     let artifactPath =
       destinationKind === 'local'
         ? localDestination!
@@ -1104,6 +1161,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       artifactPath = landed.artifactPath;
       mailboxPending = Boolean(landed.mailboxPending);
       artifactSha256 = landed.artifactSha256;
+      landProvenance = landProvenanceOf(landed);
       backupResult = {
         stdout: [
           'Source: LazyBackup instance (SQLite + age vault + SSH keys)',
@@ -1132,8 +1190,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let landPath = packed.localPath;
       let landName = packed.archiveName;
       let encrypted = false;
+      let landSourceSha256: string | undefined;
       if (useEncryptedLand) {
         const materialized = await materializeLocalArtifact({
+          hashSource: unchangedSkipEnabled,
           enableEncryption: true,
           archiveName: packed.archiveName,
           localPath: packed.localPath,
@@ -1142,6 +1202,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         landPath = materialized.localPath;
         landName = materialized.archiveName;
         encrypted = materialized.encrypted;
+        landSourceSha256 = materialized.sourceSha256;
       }
 
       const landed = await landLocalFileArtifact({
@@ -1157,6 +1218,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         destinationPeer: config.destinationPeer,
         peerPrefix: peerPrefix || '',
         clearStalePeerDeletes: true,
+        unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
       });
       if (landed.cleanupDestIdentity) {
         cleanupDestIdentity = landed.cleanupDestIdentity;
@@ -1168,6 +1230,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       artifactPath = landed.artifactPath;
       mailboxPending = Boolean(landed.mailboxPending);
       artifactSha256 = landed.artifactSha256;
+      landProvenance = landProvenanceOf(landed);
       backupResult = {
         stdout: [
           `Git: ${repo.url}`,
@@ -1216,6 +1279,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
       if (useEncryptedLand) {
         const materialized = await materializeLocalArtifact({
+          hashSource: unchangedSkipEnabled,
           enableEncryption: true,
           archiveName,
           localPath: sourceKind === 'local' ? packedArchivePath : null,
@@ -1240,6 +1304,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           destinationPeer: config.destinationPeer,
           peerPrefix: peerPrefix || '',
           clearStalePeerDeletes: true,
+          unchangedSkip: unchangedSkipFor(materialized.encrypted, materialized.sourceSha256),
         });
         if (landed.cleanupDestIdentity) {
           cleanupDestIdentity = landed.cleanupDestIdentity;
@@ -1249,6 +1314,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         artifactPath = landed.artifactPath;
         mailboxPending = Boolean(landed.mailboxPending);
         artifactSha256 = landed.artifactSha256;
+        landProvenance = landProvenanceOf(landed);
         backupResult = {
           stdout: [
             `Engine: ${dbConn.engine}`,
@@ -1473,8 +1539,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         let landPath = packed.localArchivePath;
         let landName = archiveName;
         let encrypted = false;
+        let landSourceSha256: string | undefined;
         if (useEncryptedLand) {
           const materialized = await materializeLocalArtifact({
+            hashSource: unchangedSkipEnabled,
             enableEncryption: true,
             archiveName,
             localPath: packed.localArchivePath,
@@ -1483,6 +1551,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           landPath = materialized.localPath;
           landName = materialized.archiveName;
           encrypted = materialized.encrypted;
+          landSourceSha256 = materialized.sourceSha256;
         }
         const landed = await landLocalFileArtifact({
           localFilePath: landPath,
@@ -1497,6 +1566,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           destinationPeer: config.destinationPeer,
           peerPrefix: peerPrefix || '',
           clearStalePeerDeletes: true,
+          unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
         });
         if (landed.cleanupDestIdentity) {
           cleanupDestIdentity = landed.cleanupDestIdentity;
@@ -1506,6 +1576,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         artifactPath = landed.artifactPath;
         mailboxPending = Boolean(landed.mailboxPending);
         artifactSha256 = landed.artifactSha256;
+        landProvenance = landProvenanceOf(landed);
         backupResult = {
           stdout: [
             `Volume: ${config.sourcePath}`,
@@ -1546,6 +1617,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
       if (useEncryptedLand) {
         const materialized = await materializeLocalArtifact({
+          hashSource: unchangedSkipEnabled,
           enableEncryption: true,
           archiveName,
           remotePath: packed.remoteArchivePath,
@@ -1569,6 +1641,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           destinationPeer: config.destinationPeer,
           peerPrefix: peerPrefix || '',
           clearStalePeerDeletes: true,
+          unchangedSkip: unchangedSkipFor(materialized.encrypted, materialized.sourceSha256),
         });
         if (landed.cleanupDestIdentity) {
           cleanupDestIdentity = landed.cleanupDestIdentity;
@@ -1578,6 +1651,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         artifactPath = landed.artifactPath;
         mailboxPending = Boolean(landed.mailboxPending);
         artifactSha256 = landed.artifactSha256;
+        landProvenance = landProvenanceOf(landed);
         backupResult = {
           stdout: [
             `Volume: ${config.sourcePath}`,
@@ -1748,6 +1822,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
       const archiveBase = slugifyArchiveBase(config.name || 'backup');
       const packed = await packLocalPathArchive({
+        hashSource: unchangedSkipEnabled,
         sourcePath: localSourceDir!,
         archiveBaseName: archiveBase,
         enableEncryption: true,
@@ -1768,6 +1843,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         destinationPeer: config.destinationPeer,
         peerPrefix: peerPrefix || '',
         clearStalePeerDeletes: true,
+        unchangedSkip: unchangedSkipFor(packed.encrypted, packed.sourceSha256),
       });
       if (landed.cleanupDestIdentity) {
         cleanupDestIdentity = landed.cleanupDestIdentity;
@@ -1777,6 +1853,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       artifactPath = landed.artifactPath;
       mailboxPending = Boolean(landed.mailboxPending);
       artifactSha256 = landed.artifactSha256;
+      landProvenance = landProvenanceOf(landed);
       backupResult = {
         stdout: [`Encryption: age`, landed.stdout].join('\n'),
         stderr: '',
@@ -1787,7 +1864,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         localSource,
         localDestination,
         excludePatterns,
-        deleteExtraneous
+        deleteExtraneous,
+        linkDest
       );
       usedMethod = 'local-rsync';
       artifactPath = localDestination;
@@ -1809,6 +1887,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         keyPath: destKeyPath,
         excludePatterns,
         deleteExtraneous,
+        linkDest,
       });
       backupResult = push;
       usedMethod = `push-${push.method}`;
@@ -1829,6 +1908,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         keyPath,
         excludePatterns,
         deleteExtraneous,
+        linkDest,
       });
       backupResult = pull;
       usedMethod = pull.method;
@@ -1857,6 +1937,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         destPath: remoteDestination,
         excludePatterns,
         deleteExtraneous,
+        linkDest,
       });
       backupResult = transfer;
       usedMethod = `s2s-${transfer.mode}`;
@@ -1959,6 +2040,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           remoteDestination,
           keyPath: destKeyPath,
           excludePatterns,
+          linkDest,
         });
         usedMethod = 's3-server';
         artifactPath = remoteDestination;
@@ -2017,6 +2099,18 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       backupResult = {
         ...backupResult,
         stdout: [`Mirror deletes: rsync --delete`, backupResult.stdout].filter(Boolean).join('\n'),
+      };
+    }
+
+    if (linkDest && !usedMethod.includes('scp')) {
+      backupResult = {
+        ...backupResult,
+        stdout: [
+          `Incremental: unchanged files hard-linked from ${linkDest.replace(/^\.\.\//, '')}`,
+          backupResult.stdout,
+        ]
+          .filter(Boolean)
+          .join('\n'),
       };
     }
 
@@ -2204,6 +2298,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             transferredSize: (await fs.stat(artifactPath)).size,
           }
         : archiveStats ?? parseRsyncOutput(backupResult.stdout);
+    if (landProvenance.uploadSkipped) {
+      // Nothing was sent: the destination already holds these bytes.
+      parsedOutput.transferredSize = 0;
+    }
 
     // Non-versioned peer destinations reuse the same object key. Older rows for
     // this key no longer describe what the friend stores; mark them removed
@@ -2241,6 +2339,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       artifactPath,
       artifactSha256,
       mailboxPending,
+      ...landProvenance,
     });
   } catch (error) {
     console.error(`Backup failed: ${error}`);

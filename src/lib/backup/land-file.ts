@@ -54,6 +54,17 @@ export async function landLocalFileArtifact(options: {
    * delete, drop the just-staged bytes, and ACK it as if it were the old copy.
    */
   clearStalePeerDeletes?: boolean;
+  /**
+   * Skip the upload when the archive is unchanged since the previous delivered
+   * run (non-versioned Bro/S3 only; the caller checks eligibility). Pass the
+   * pre-encryption hash; for an unencrypted file the landed hash is used.
+   */
+  unchangedSkip?: {
+    configId: string;
+    historyId: string;
+    encrypted: boolean;
+    sourceSha256?: string | null;
+  } | null;
 }): Promise<{
   artifactPath: string;
   usedMethod: string;
@@ -62,9 +73,52 @@ export async function landLocalFileArtifact(options: {
   cleanupDestIdentity?: () => Promise<void>;
   mailboxPending?: boolean;
   artifactSha256?: string;
+  /** Pre-encryption hash, recorded so the next run can detect "unchanged". */
+  sourceSha256?: string;
+  uploadSkipped?: boolean;
+  artifactUploadedAt?: Date;
 }> {
   const { localFilePath, archiveName, destinationKind } = options;
   const artifactSha256 = await sha256File(localFilePath);
+  const skipCtx = options.unchangedSkip ?? null;
+  const sourceSha256 = skipCtx
+    ? skipCtx.sourceSha256 || (skipCtx.encrypted ? undefined : artifactSha256)
+    : undefined;
+  const provenance = { sourceSha256, artifactUploadedAt: new Date() };
+
+  async function reusable(artifactPath: string) {
+    if (!skipCtx || !sourceSha256) return null;
+    const { findReusableArtifact } = await import('@/lib/backup/unchanged-skip');
+    return findReusableArtifact({
+      configId: skipCtx.configId,
+      currentHistoryId: skipCtx.historyId,
+      sourceSha256,
+      artifactPath,
+    });
+  }
+
+  async function skippedResult(
+    reused: NonNullable<Awaited<ReturnType<typeof reusable>>>,
+    usedMethod: string
+  ) {
+    const { size } = await fs.stat(localFilePath);
+    return {
+      artifactPath: reused.artifactPath,
+      usedMethod,
+      stdout: [
+        `Archive: ${archiveName}`,
+        `Unchanged since the last upload (${reused.artifactUploadedAt.toISOString()}): upload skipped`,
+        `Size: ${size} bytes`,
+        `Source SHA-256: ${sourceSha256}`,
+      ].join('\n'),
+      destSsh: options.destSsh ?? null,
+      artifactSha256: reused.artifactSha256,
+      sourceSha256,
+      uploadSkipped: true,
+      artifactUploadedAt: reused.artifactUploadedAt,
+      mailboxPending: false,
+    };
+  }
 
   if (destinationKind === 'local') {
     if (!options.localDestination) {
@@ -127,14 +181,17 @@ export async function landLocalFileArtifact(options: {
       throw new Error('S3 destination is required');
     }
     const key = joinS3Key(options.s3DestinationPrefix, archiveName);
-    const uploaded = await uploadFile(options.s3DestProfile, localFilePath, key);
     const artifactPath = formatS3ArtifactPath(options.s3DestProfile.bucket, key);
+    const reused = await reusable(artifactPath);
+    if (reused) return skippedResult(reused, 'file-s3-unchanged');
+    const uploaded = await uploadFile(options.s3DestProfile, localFilePath, key);
     return {
       artifactPath,
       usedMethod: 'file-s3',
       stdout: `Archive: ${archiveName}\nS3: ${artifactPath}\nSize: ${uploaded.size} bytes`,
       destSsh: options.destSsh ?? null,
       artifactSha256,
+      ...provenance,
     };
   }
 
@@ -151,6 +208,8 @@ export async function landLocalFileArtifact(options: {
       );
     }
     const transport = peer.transport === 'direct' ? 'direct' : 'mailbox';
+    const reused = await reusable(`peer://${peer.id}/${objectKey}`);
+    if (reused) return skippedResult(reused, 'file-peer-unchanged');
 
     if (transport === 'direct') {
       const uploaded = await uploadPeerObject(peer, objectKey, localFilePath);
@@ -160,6 +219,7 @@ export async function landLocalFileArtifact(options: {
         stdout: `Archive: ${archiveName}\nPeer: ${peer.name}\nObject: ${objectKey}\nSize: ${uploaded.size} bytes`,
         destSsh: options.destSsh ?? null,
         artifactSha256,
+        ...provenance,
       };
     }
 
@@ -188,6 +248,7 @@ export async function landLocalFileArtifact(options: {
       usedMethod: 'file-peer-mailbox',
       mailboxPending: true,
       artifactSha256: staged.sha256,
+      ...provenance,
       stdout: [
         `Archive: ${archiveName}`,
         `Peer: ${peer.name}`,
