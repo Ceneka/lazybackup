@@ -4,6 +4,7 @@ import https from 'https';
 import net from 'net';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
+import { throttleStream, transferThrottle, type TransferThrottle } from './throttle';
 
 type RemoteBody = RequestInit['body'] | NodeJS.ReadableStream;
 export type RemoteRequestInit = Omit<RequestInit, 'body'> & { body?: RemoteBody };
@@ -160,7 +161,12 @@ function pinnedLookup(addresses: string[]) {
   }) as net.LookupFunction;
 }
 
-async function sendBody(request: http.ClientRequest, body: RemoteBody | null | undefined) {
+async function sendBody(
+  request: http.ClientRequest,
+  body: RemoteBody | null | undefined,
+  throttle: TransferThrottle
+) {
+  // Small control JSON bypasses the shared speed limit; streamed bodies do not.
   if (body == null) return request.end();
   if (typeof body === 'string' || body instanceof URLSearchParams) {
     return request.end(body.toString());
@@ -168,21 +174,22 @@ async function sendBody(request: http.ClientRequest, body: RemoteBody | null | u
   if (Buffer.isBuffer(body) || ArrayBuffer.isView(body)) return request.end(body);
   if (body instanceof ArrayBuffer) return request.end(Buffer.from(body));
   if (body instanceof Blob) {
-    await pipeline(Readable.fromWeb(body.stream() as never), request);
+    await pipeline(Readable.fromWeb(body.stream() as never), throttleStream(throttle), request);
     return;
   }
   if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
-    await pipeline(Readable.fromWeb(body as never), request);
+    await pipeline(Readable.fromWeb(body as never), throttleStream(throttle), request);
     return;
   }
-  await pipeline(body as NodeJS.ReadableStream, request);
+  await pipeline(body as NodeJS.ReadableStream, throttleStream(throttle), request);
 }
 
 export async function safeRemoteFetch(
   rawUrl: string,
   init: RemoteRequestInit = {},
-  options: { timeoutMs?: number } = {}
+  options: { timeoutMs?: number; throttle?: TransferThrottle } = {}
 ): Promise<Response> {
+  const throttle = options.throttle ?? transferThrottle;
   const resolved = await resolveSafeRemoteUrl(rawUrl);
   const transport = resolved.url.protocol === 'https:' ? https : http;
   const headers = new Headers(init.headers);
@@ -212,9 +219,17 @@ export async function safeRemoteFetch(
           status === 204 ||
           status === 205 ||
           status === 304;
-        if (hasNoBody) message.resume();
+        let downloadBody: unknown = null;
+        if (hasNoBody) {
+          message.resume();
+        } else {
+          // Paced copy of the host's response; pipeline propagates errors to both ends.
+          const shaped = throttleStream(throttle);
+          void pipeline(message, shaped).catch(() => {});
+          downloadBody = Readable.toWeb(shaped);
+        }
         resolve(
-          new Response(hasNoBody ? null : (Readable.toWeb(message) as never), {
+          new Response(downloadBody as never, {
             status,
             statusText: message.statusMessage,
             headers: responseHeaders,
@@ -228,7 +243,7 @@ export async function safeRemoteFetch(
         new Error(`Remote request to ${resolved.url.host} timed out after ${timeoutMs}ms`)
       );
     });
-    void sendBody(request, init.body).catch((error) =>
+    void sendBody(request, init.body, throttle).catch((error) =>
       request.destroy(error instanceof Error ? error : new Error(String(error)))
     );
   });

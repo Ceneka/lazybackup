@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { createClient } from '@libsql/client';
+import { eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/libsql';
 import fs from 'fs/promises';
 import os from 'os';
@@ -47,10 +48,21 @@ mock.module('@/lib/net/pinned-fetch', () => ({
   createPinnedLookup: realCreatePinnedLookup,
 }));
 
-const { acceptInvite, completePairFromAcceptor, removePeer, renamePeer } = await import(
-  './pairing'
+const {
+  acceptInvite,
+  authenticatePeerBearer,
+  completePairFromAcceptor,
+  removePeer,
+  renamePeer,
+  rotationHintFor,
+  startInboundTokenRotation,
+  verifyPeerBearer,
+} = await import('./pairing');
+const { buildRecoveryKit, decodeRecoveryKit, encodeRecoveryKit } = await import(
+  './recovery-kit'
 );
-const { encodeInvitePayload, generatePeerToken } = await import('./tokens');
+const { encodeInvitePayload, generatePeerToken, hashPeerToken, parseRotatedToken } =
+  await import('./tokens');
 
 const PEER_COLUMNS = `
   id TEXT PRIMARY KEY NOT NULL,
@@ -60,6 +72,11 @@ const PEER_COLUMNS = `
   outbound_token TEXT,
   inbound_token_hash TEXT NOT NULL,
   inbound_token_prefix TEXT NOT NULL,
+  inventory_requested_at INTEGER,
+  inventory_reported_at INTEGER,
+  inbound_token TEXT,
+  pending_inbound_token TEXT,
+  pending_inbound_token_hash TEXT,
   quota_bytes INTEGER NOT NULL,
   used_bytes INTEGER NOT NULL DEFAULT 0,
   transport TEXT NOT NULL DEFAULT 'mailbox',
@@ -72,6 +89,8 @@ const PEER_COLUMNS = `
   remote_last_sync_at INTEGER,
   remote_app_version TEXT,
   remote_reported_at INTEGER,
+  remote_disconnected_at INTEGER,
+  purge_after INTEGER,
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 `;
@@ -278,6 +297,34 @@ describe('acceptInvite', () => {
     // The acceptor reuses its peer id so the remote updates the same pair.
     expect(pairRequests[0]?.body.acceptor.peerId).toBe('peer_old');
   });
+
+  test('stores the plaintext inbound token whose hash it keeps', async () => {
+    pairResponse = {
+      peerId: 'remote-plain',
+      label: 'Friend',
+      baseUrl: 'http://friend.test',
+      inboundToken: 'lbpeer_' + 'd'.repeat(64),
+      quotaBytes: 1024,
+    };
+    await acceptInvite({
+      inviteCode: encodeInvitePayload({
+        v: 1,
+        u: 'http://friend.test',
+        c: 'PLAIN-0001',
+        s: 'secret',
+        q: 1024,
+        n: 'Friend',
+      }),
+      localLabel: 'Me',
+      localBaseUrl: 'http://me.test',
+    });
+
+    const sentToken = pairRequests[0]?.body.acceptor as unknown as { inboundToken: string };
+    const [row] = await testDb.select().from(schema.peers);
+    expect(row?.inboundToken).toBe(sentToken.inboundToken);
+    expect(hashPeerToken(row!.inboundToken!)).toBe(row?.inboundTokenHash);
+    expect(row?.inboundTokenPrefix).toBe(row!.inboundToken!.slice(0, 12) + '…');
+  });
 });
 
 describe('completePairFromAcceptor', () => {
@@ -336,6 +383,186 @@ describe('completePairFromAcceptor', () => {
     expect(rows[0]?.remotePeerId).toBe('acceptor-stable');
     expect(rows[0]?.outboundToken).toBe(inboundTwo.token);
   });
+
+  test('stores the plaintext of the inbound token it issued', async () => {
+    await insertInvite({ id: 'inv-issue', code: 'ISSU-0001', secret: 'issue', quotaBytes: 1024 });
+    const result = await completePairFromAcceptor({
+      code: 'ISSU-0001',
+      secret: 'issue',
+      acceptor: {
+        peerId: 'acceptor-issue',
+        baseUrl: 'http://friend.test',
+        mode: 'host',
+        label: 'Friend',
+        inboundToken: 'lbpeer_' + 'e'.repeat(64),
+        quotaBytes: 1024,
+      },
+    });
+
+    const [row] = await testDb.select().from(schema.peers);
+    expect(row?.inboundToken).toBe(result.inboundToken);
+    expect(hashPeerToken(result.inboundToken)).toBe(row?.inboundTokenHash);
+  });
+});
+
+async function insertLegacyPeer(currentToken: string) {
+  await insertPeer({
+    inboundToken: null,
+    inboundTokenHash: hashPeerToken(currentToken),
+    inboundTokenPrefix: currentToken.slice(0, 12) + '…',
+  });
+}
+
+describe('inbound token rotation (legacy pairs)', () => {
+  test('startInboundTokenRotation stores one pending token and is idempotent', async () => {
+    const current = token().token;
+    await insertLegacyPeer(current);
+
+    expect(await startInboundTokenRotation('peer_old')).toEqual({ started: true });
+    const [first] = await testDb.select().from(schema.peers);
+    expect(first?.pendingInboundToken).toMatch(/^lbpeer_[0-9a-f]{64}$/);
+    expect(hashPeerToken(first!.pendingInboundToken!)).toBe(first?.pendingInboundTokenHash);
+
+    expect(await startInboundTokenRotation('peer_old')).toEqual({ started: false });
+    const [second] = await testDb.select().from(schema.peers);
+    expect(second?.pendingInboundToken).toBe(first?.pendingInboundToken);
+  });
+
+  test('accepts the current and pending tokens, promotes pending on first use, then rejects the old one', async () => {
+    const current = token().token;
+    await insertLegacyPeer(current);
+    await startInboundTokenRotation('peer_old');
+    const [before] = await testDb.select().from(schema.peers);
+    const pending = before!.pendingInboundToken!;
+
+    // Current token still works and is told about the pending replacement.
+    const viaCurrent = await authenticatePeerBearer(`Bearer ${current}`);
+    expect(viaCurrent?.via).toBe('current');
+    expect(rotationHintFor(viaCurrent!)).toEqual({ rotateToken: pending });
+    expect((await verifyPeerBearer(`Bearer ${current}`))?.id).toBe('peer_old');
+
+    // Using the pending token promotes it.
+    const viaPending = await authenticatePeerBearer(`Bearer ${pending}`);
+    expect(viaPending?.via).toBe('pending');
+    expect(rotationHintFor(viaPending!)).toEqual({});
+    const [after] = await testDb.select().from(schema.peers);
+    expect(after?.inboundTokenHash).toBe(hashPeerToken(pending));
+    expect(after?.inboundToken).toBe(pending);
+    expect(after?.inboundTokenPrefix).toBe(pending.slice(0, 12) + '…');
+    expect(after?.pendingInboundToken).toBeNull();
+    expect(after?.pendingInboundTokenHash).toBeNull();
+
+    // The old token no longer authenticates.
+    expect(await authenticatePeerBearer(`Bearer ${current}`)).toBeNull();
+    expect((await verifyPeerBearer(`Bearer ${pending}`))?.id).toBe('peer_old');
+  });
+
+  test('rejects unknown tokens and malformed headers', async () => {
+    await insertLegacyPeer(token().token);
+    expect(await authenticatePeerBearer(`Bearer lbpeer_${'f'.repeat(64)}`)).toBeNull();
+    expect(await authenticatePeerBearer('Bearer lbrk1.nope')).toBeNull();
+    expect(await authenticatePeerBearer(null)).toBeNull();
+  });
+
+  test('revoked peers cannot authenticate with a pending token', async () => {
+    const current = token().token;
+    await insertLegacyPeer(current);
+    await startInboundTokenRotation('peer_old');
+    const [row] = await testDb.select().from(schema.peers);
+    await testDb
+      .update(schema.peers)
+      .set({ status: 'revoked' })
+      .where(eq(schema.peers.id, 'peer_old'));
+    expect(await authenticatePeerBearer(`Bearer ${row!.pendingInboundToken}`)).toBeNull();
+    expect(await startInboundTokenRotation('peer_old')).toEqual({ started: false });
+  });
+});
+
+describe('recovery kit', () => {
+  test('round-trips, including when embedded in surrounding text', async () => {
+    const kit = {
+      peerId: 'peer_old',
+      name: 'Friend',
+      token: 'lbpeer_' + '1'.repeat(64),
+      quotaBytes: 1024,
+      transport: 'mailbox' as const,
+      remotePeerId: 'remote-old',
+      remoteBaseUrl: 'http://friend.test',
+      createdAt: new Date().toISOString(),
+    };
+    const encoded = encodeRecoveryKit(kit);
+    expect(encoded.startsWith('lbrk1.')).toBe(true);
+    expect(decodeRecoveryKit(encoded)).toEqual({ v: 1, ...kit });
+    expect(decodeRecoveryKit(`Here is my kit:\n\n${encoded}\n\nkeep it safe`)).toEqual({
+      v: 1,
+      ...kit,
+    });
+  });
+
+  test('rejects text without a kit and corrupted or invalid kits', () => {
+    expect(() => decodeRecoveryKit('just some text')).toThrow(/not found/i);
+    // "hello" in base64url: decodes, but is not JSON.
+    expect(() => decodeRecoveryKit('lbrk1.aGVsbG8')).toThrow(/corrupted/i);
+    const wrongShape = Buffer.from(JSON.stringify({ v: 1, peerId: 'x' }), 'utf8').toString(
+      'base64url'
+    );
+    expect(() => decodeRecoveryKit(`lbrk1.${wrongShape}`)).toThrow(/corrupted/i);
+    const badToken = Buffer.from(
+      JSON.stringify({
+        v: 1,
+        peerId: 'p',
+        name: 'n',
+        token: 'lbpeer_short',
+        quotaBytes: 1,
+        transport: 'mailbox',
+        remotePeerId: null,
+        remoteBaseUrl: '',
+        createdAt: new Date().toISOString(),
+      }),
+      'utf8'
+    ).toString('base64url');
+    expect(() => decodeRecoveryKit(`lbrk1.${badToken}`)).toThrow(/corrupted/i);
+  });
+
+  test('buildRecoveryKit returns the ready kit when the plaintext token is stored', async () => {
+    const current = 'lbpeer_' + '2'.repeat(64);
+    await insertPeer({
+      inboundToken: current,
+      inboundTokenHash: hashPeerToken(current),
+      inboundTokenPrefix: current.slice(0, 12) + '…',
+    });
+    const result = await buildRecoveryKit('peer_old');
+    expect(result.status).toBe('ready');
+    if (result.status !== 'ready') return;
+    expect(result.kit.peerId).toBe('peer_old');
+    expect(result.kit.token).toBe(current);
+    expect(decodeRecoveryKit(encodeRecoveryKit(result.kit))).toEqual(result.kit);
+  });
+
+  test('buildRecoveryKit starts a rotation for legacy pairs and reports rotating', async () => {
+    await insertLegacyPeer(token().token);
+    expect(await buildRecoveryKit('peer_old')).toEqual({ status: 'rotating' });
+    const [first] = await testDb.select().from(schema.peers);
+    expect(first?.pendingInboundToken).toBeTruthy();
+
+    expect(await buildRecoveryKit('peer_old')).toEqual({ status: 'rotating' });
+    const [second] = await testDb.select().from(schema.peers);
+    expect(second?.pendingInboundToken).toBe(first?.pendingInboundToken);
+  });
+
+  test('buildRecoveryKit refuses unknown and revoked peers', async () => {
+    await expect(buildRecoveryKit('nope')).rejects.toThrow(/not found/i);
+    await insertPeer({ status: 'revoked', inboundToken: 'lbpeer_' + '3'.repeat(64) });
+    await expect(buildRecoveryKit('peer_old')).rejects.toThrow(/not active/i);
+  });
+
+  test('parseRotatedToken is used by the storer and rejects malformed hints', () => {
+    expect(parseRotatedToken({ rotateToken: 'lbpeer_' + 'a'.repeat(64) })).toBe(
+      'lbpeer_' + 'a'.repeat(64)
+    );
+    expect(parseRotatedToken({ rotateToken: 'lbpeer_' + 'A'.repeat(64) })).toBeNull();
+    expect(parseRotatedToken({})).toBeNull();
+  });
 });
 
 describe('renamePeer', () => {
@@ -386,8 +613,15 @@ describe('removePeer', () => {
 
     const result = await removePeer('peer_old');
 
-    expect(result).toEqual({ removed: true, disabledBackups: 1, freedBytes: 15 });
-    expect(await testDb.query.peers.findFirst()).toBeUndefined();
+    // Our staging (5) and recall (3) go now; the friend's inbound copy (7) is kept.
+    expect(result).toMatchObject({
+      removed: true,
+      disabledBackups: 1,
+      freedBytes: 8,
+      keptBytes: 7,
+    });
+    expect(result?.keptUntil).toBeInstanceOf(Date);
+    expect((await testDb.query.peers.findFirst())?.status).toBe('removed');
     const configs = await client.execute(
       'SELECT id, enabled FROM backup_configs ORDER BY id'
     );
@@ -407,7 +641,8 @@ describe('removePeer', () => {
       'removed from Bro Space'
     );
     expect(await fs.stat(path.join(tmp, 'peers-staging', 'peer_old')).catch(() => null)).toBeNull();
-    expect(await fs.stat(path.join(tmp, 'peers', 'peer_old')).catch(() => null)).toBeNull();
+    // The friend's stored copy survives the grace period; ours does not.
+    expect(await fs.stat(path.join(tmp, 'peers', 'peer_old', 'b.age')).catch(() => null)).not.toBeNull();
     expect(await fs.stat(path.join(tmp, 'peers-recall', 'peer_old')).catch(() => null)).toBeNull();
   });
 

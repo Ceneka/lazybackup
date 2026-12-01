@@ -17,6 +17,8 @@ export type PeerStatus = {
 
 export type PeerStatusInput = {
   status?: string | null
+  /** Set when the friend's app disconnected (not when we revoked). */
+  remoteDisconnectedAt?: string | Date | null
   online?: boolean | null
   lastSeenAt?: string | Date | null
   remoteLastError?: string | null
@@ -47,10 +49,19 @@ export function formatRelativeTime(
   return `${days} day${days === 1 ? "" : "s"} ago`
 }
 
+function formatDay(time: number): string {
+  return new Date(time).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  })
+}
+
 /**
  * Status chip for a friend card.
  *
- * Priority: revoked → reported error → online → last-seen → never.
+ * Priority: removed / revoked (friend-initiated vs ours) → reported error →
+ * online → last-seen → never.
  * `online` from the API wins when present, but a stale `lastSeenAt` is still
  * rendered as a relative label instead of a raw ISO timestamp.
  */
@@ -58,7 +69,18 @@ export function derivePeerStatus(
   peer: PeerStatusInput,
   now: number = Date.now()
 ): PeerStatus {
+  if (peer.status === "removed") {
+    return { tone: "revoked", label: "Removed", reachable: false }
+  }
   if (peer.status === "revoked") {
+    const disconnectedAt = toTime(peer.remoteDisconnectedAt)
+    if (disconnectedAt !== null) {
+      return {
+        tone: "revoked",
+        label: `Your friend disconnected ${formatDay(disconnectedAt)}`,
+        reachable: false,
+      }
+    }
     return { tone: "revoked", label: "Disconnected", reachable: false }
   }
   if (peer.remoteLastError) {

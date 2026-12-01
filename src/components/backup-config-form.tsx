@@ -55,6 +55,10 @@ import {
 import { getNextCronDate } from "@/lib/cron/next"
 import { useSettings } from "@/lib/hooks/useSettings"
 import { pathJobUsesServerEndpoint } from "@/lib/backup/transfer-keys"
+import {
+  RETENTION_WINDOW_PRESETS,
+  versionsForRetentionWindow,
+} from "@/lib/backup/retention-presets"
 import type { BackupFormData, SourceKind } from "@/lib/backup/form-payload"
 import { useQuery } from "@tanstack/react-query"
 
@@ -644,7 +648,10 @@ export function backupToFormData(backup: Backup): BackupFormData {
     instanceBackupPassphrase: "",
     hasInstanceBackupPassphrase: Boolean(backup.hasInstanceBackupPassphrase),
     enabled: backup.enabled,
-    enableEncryption: Boolean(backup.enableEncryption) || backup.destinationKind === "peer",
+    enableEncryption:
+      backup.sourceType === "lazybackup_instance"
+        ? false
+        : Boolean(backup.enableEncryption) || backup.destinationKind === "peer",
     deleteExtraneous: Boolean(backup.deleteExtraneous),
     // Peer destinations must keep old runs restorable: versioning is forced on.
     enableVersioning: Boolean(backup.enableVersioning) || backup.destinationKind === "peer",
@@ -799,6 +806,17 @@ export function BackupConfigForm({
     const raw = settingsQuery.settings.timezone?.trim() || DEFAULT_TIMEZONE
     return isValidTimezone(raw) ? raw : DEFAULT_TIMEZONE
   }, [settingsQuery.settings.timezone])
+  // Bro retention presets: versions = scheduled runs inside each window (null = invalid cron).
+  const retentionPresetOptions = useMemo(
+    () =>
+      RETENTION_WINDOW_PRESETS.map((preset) => ({
+        ...preset,
+        versions: versionsForRetentionWindow(formData.schedule, preset.days, scheduleTimeZone),
+      })),
+    [formData.schedule, scheduleTimeZone]
+  )
+  const matchedRetentionPreset =
+    retentionPresetOptions.find((preset) => preset.versions === formData.versionsToKeep) ?? null
   const nextCronDate = useMemo(
     () => getNextCronDate(formData.schedule, scheduleTimeZone),
     [formData.schedule, scheduleTimeZone]
@@ -1054,7 +1072,9 @@ export function BackupConfigForm({
     Boolean(formData.instanceBackupPassphrase) &&
     passphraseConfirm !== formData.instanceBackupPassphrase
 
-  const encryptionForcedOn = formData.destinationKind === "peer"
+  // Instance archives use their passphrase wrap, never the age vault, even for Bro.
+  const encryptionForcedOn =
+    formData.destinationKind === "peer" && formData.sourceType !== "lazybackup_instance"
   const encryptionNeedsKey =
     formData.sourceType !== "lazybackup_instance" &&
     (formData.enableEncryption || encryptionForcedOn) &&
@@ -1237,7 +1257,7 @@ export function BackupConfigForm({
         if (nextKind === "peer") {
           prePeerEncryption.current = prev.enableEncryption
           prePeerDeleteExtraneous.current = prev.deleteExtraneous
-          next.enableEncryption = true
+          next.enableEncryption = next.sourceType !== "lazybackup_instance"
           next.deleteExtraneous = false
           // Friend backups must not overwrite the only off-site copy.
           next.enableVersioning = true
@@ -1245,10 +1265,6 @@ export function BackupConfigForm({
           if (!destinationTouched || !next.destinationPath) {
             // Folder name on the friend's disk defaults to the config slug.
             next.destinationPath = slugifyName(next.name || "backup")
-          }
-          if (next.sourceType === "lazybackup_instance") {
-            next.sourceType = "path"
-            next.sourcePath = ""
           }
         } else {
           if (prev.destinationKind === "peer") {
@@ -1303,13 +1319,6 @@ export function BackupConfigForm({
           next.sourceGitRepoId = ""
           next.sourcePath = "lazybackup-instance"
           next.enableEncryption = false
-          if (next.destinationKind === "peer") {
-            next.destinationKind = "local"
-            next.destinationPeerId = ""
-            if (next.destinationPath && !next.destinationPath.startsWith("/")) {
-              next.destinationPath = `/${next.destinationPath}`
-            }
-          }
           if (!next.name) next.name = "LazyBackup instance"
           if (!next.destinationPath) {
             next.destinationPath =
@@ -1720,7 +1729,7 @@ export function BackupConfigForm({
             kind={formData.destinationKind}
             onKindChange={(k) => updateField("destinationKind", k as EndpointKind)}
             isSource={false}
-            allowPeer={formData.sourceType !== "lazybackup_instance"}
+            allowPeer
             serverId={formData.destinationServerId}
             onServerChange={(id) => updateField("destinationServerId", id)}
             servers={servers}
@@ -2102,12 +2111,24 @@ export function BackupConfigForm({
             Objects are uploaded under the selected profile&apos;s bucket and prefix.
           </p>
         )}
-        {formData.destinationKind === "peer" && (
-          <p className="text-xs text-muted-foreground">
-            Encryption is turned on automatically for Bro destinations; the previous
-            encryption choice is restored when you leave Bro.
-          </p>
-        )}
+        {formData.destinationKind === "peer" &&
+          formData.sourceType !== "lazybackup_instance" && (
+            <p className="text-xs text-muted-foreground">
+              Encryption is turned on automatically for Bro destinations; the previous
+              encryption choice is restored when you leave Bro.
+            </p>
+          )}
+        {formData.destinationKind === "peer" &&
+          formData.sourceType === "lazybackup_instance" && (
+            <p className="text-xs text-muted-foreground">
+              Encrypted with the archive passphrase. Keep the passphrase somewhere safe —
+              you&apos;ll need it, plus a recovery kit from{" "}
+              <Link href="/settings?tab=bro" className="underline underline-offset-4">
+                Settings → Bro Space
+              </Link>
+              , to rebuild this instance from your friend&apos;s copy.
+            </p>
+          )}
         {instanceDestinationNeedsPassphrase && instancePassphraseMissing && (
           <Alert variant="destructive">
             <AlertTriangleIcon className="h-4 w-4" />
@@ -2536,6 +2557,42 @@ export function BackupConfigForm({
               Keeps the newest N timestamped copies; older versions are deleted after a
               successful run.
             </p>
+            {formData.destinationKind === "peer" && (
+              <div className="space-y-2 pt-1">
+                <p className="text-xs font-medium">Keep restore points for</p>
+                <div className="flex flex-wrap gap-2">
+                  {retentionPresetOptions.map((preset) => (
+                    <Button
+                      key={preset.label}
+                      type="button"
+                      size="sm"
+                      variant={
+                        matchedRetentionPreset?.label === preset.label ? "default" : "outline"
+                      }
+                      aria-pressed={matchedRetentionPreset?.label === preset.label}
+                      disabled={preset.versions === null}
+                      onClick={() => {
+                        if (preset.versions === null) return
+                        setNumberInputs((prev) => ({
+                          ...prev,
+                          versionsToKeep: String(preset.versions),
+                        }))
+                        updateField("versionsToKeep", preset.versions)
+                      }}
+                    >
+                      {preset.label}
+                    </Button>
+                  ))}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {retentionPresetOptions[0]?.versions === null
+                    ? "Enter a valid schedule to size restore points."
+                    : `Keeps about ${formData.versionsToKeep} restore points (≈ ${
+                        matchedRetentionPreset?.label ?? "a custom window"
+                      })`}
+                </p>
+              </div>
+            )}
           </div>
         )}
 

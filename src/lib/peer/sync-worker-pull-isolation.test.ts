@@ -9,6 +9,7 @@ type Call = { url: string; method: string };
 let calls: Call[] = [];
 let peerUpdates: Array<Record<string, unknown>> = [];
 let workStatus = 200;
+let workRotateToken: string | null = null;
 
 mock.module('@/lib/db', () => ({
   db: {
@@ -36,6 +37,7 @@ mock.module('@/lib/net/pinned-fetch', () => ({
         pulls: [{ key: 'oversized.age', size: 100 }],
         recalls: [{ id: 'r1', objectKey: 'restore.bin' }],
         deletes: [{ key: 'old.age' }],
+        ...(workRotateToken ? { rotateToken: workRotateToken } : {}),
       });
     }
     if (parsed.pathname === '/api/peers/agent/pending') {
@@ -90,6 +92,7 @@ describe('syncPeerOnce pull isolation', () => {
     calls = [];
     peerUpdates = [];
     workStatus = 200;
+    workRotateToken = null;
     // The recall source object exists in this peer's inbox.
     const recallObject = path.join(tmp, 'peers', 'peer_a', 'restore.bin');
     await fs.mkdir(path.dirname(recallObject), { recursive: true });
@@ -135,5 +138,18 @@ describe('syncPeerOnce pull isolation', () => {
     expect(
       calls.some((c) => c.url.includes('/api/peers/agent/pending'))
     ).toBe(false);
+  });
+
+  test('a well-formed rotateToken replaces the stored outbound token', async () => {
+    const rotated = 'lbpeer_' + 'e'.repeat(64);
+    workRotateToken = rotated;
+    await syncPeerOnce(peer());
+    expect(peerUpdates).toContainEqual(expect.objectContaining({ outboundToken: rotated }));
+  });
+
+  test('a malformed rotateToken is ignored', async () => {
+    workRotateToken = 'lbpeer_not-hex';
+    await syncPeerOnce(peer());
+    expect(peerUpdates.some((u) => 'outboundToken' in u)).toBe(false);
   });
 });

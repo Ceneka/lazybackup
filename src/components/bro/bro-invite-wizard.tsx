@@ -51,7 +51,7 @@ import {
 } from "@/lib/bro/invite-names"
 import { TAILSCALE_SETUP_URL } from "@/lib/bro/links"
 import { useBroAddresses } from "@/lib/hooks/useBroAddresses"
-import { usePeers } from "@/lib/hooks/usePeers"
+import { usePeers, useSuggestedQuota } from "@/lib/hooks/usePeers"
 import { copyText } from "@/lib/clipboard"
 import { cn } from "@/lib/utils"
 
@@ -144,6 +144,17 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
   const [ownerName, setOwnerName] = useState("")
   const [quotaGb, setQuotaGb] = useState<number>(DEFAULT_QUOTA_GB)
   const [quotaMode, setQuotaMode] = useState<"preset" | "custom">("preset")
+  const suggestedQuota = useSuggestedQuota()
+  const suggestedGb =
+    suggestedQuota.data && suggestedQuota.data.configsCounted > 0
+      ? suggestedQuota.data.suggestedGb
+      : null
+  // Once the user picks a size, a late-arriving suggestion must not overwrite it.
+  const quotaTouchedRef = useRef(false)
+  useEffect(() => {
+    if (suggestedGb == null || quotaTouchedRef.current) return
+    setQuotaGb(suggestedGb)
+  }, [suggestedGb])
   const [customQuota, setCustomQuota] = useState("")
   const [friendError, setFriendError] = useState<string | null>(null)
 
@@ -396,7 +407,8 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
     setAddressError(null)
     setFriendName("")
     setFriendError(null)
-    setQuotaGb(DEFAULT_QUOTA_GB)
+    quotaTouchedRef.current = false
+    setQuotaGb(suggestedGb ?? DEFAULT_QUOTA_GB)
     setQuotaMode("preset")
     setCustomQuota("")
     setCreated(null)
@@ -735,6 +747,7 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
                         role="radio"
                         aria-checked={active}
                         onClick={() => {
+                          quotaTouchedRef.current = true
                           setQuotaMode("preset")
                           setQuotaGb(preset)
                           setFriendError(null)
@@ -750,11 +763,34 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
                       </button>
                     )
                   })}
+                  {suggestedGb != null ? (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={quotaMode === "preset" && quotaGb === suggestedGb}
+                      title="Your current backups × versions kept, plus 25% room to grow"
+                      onClick={() => {
+                        quotaTouchedRef.current = true
+                        setQuotaMode("preset")
+                        setQuotaGb(suggestedGb)
+                        setFriendError(null)
+                      }}
+                      className={cn(
+                        "rounded-full border px-3 py-1.5 text-sm transition-colors",
+                        quotaMode === "preset" && quotaGb === suggestedGb
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-dashed hover:bg-muted"
+                      )}
+                    >
+                      Suggested: {suggestedGb} GB
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     role="radio"
                     aria-checked={quotaMode === "custom"}
                     onClick={() => {
+                      quotaTouchedRef.current = true
                       setQuotaMode("custom")
                       setCustomQuota((current) => current || String(quotaGb))
                       setFriendError(null)
@@ -777,6 +813,7 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
                       max={100000}
                       value={customQuota}
                       onChange={(event) => {
+                        quotaTouchedRef.current = true
                         setCustomQuota(event.target.value)
                         setFriendError(null)
                       }}
@@ -790,6 +827,11 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
                 {quotaMode === "custom" && !quotaValid ? (
                   <p className="text-xs text-destructive">
                     Enter an amount between 1 and 100000 GB.
+                  </p>
+                ) : null}
+                {suggestedGb != null ? (
+                  <p className="text-xs text-muted-foreground">
+                    Suggested: your current backups × versions kept, plus 25% room to grow.
                   </p>
                 ) : null}
                 <p className="text-sm text-muted-foreground">

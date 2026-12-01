@@ -13,6 +13,8 @@ import { Label } from "@/components/ui/label"
 import { LoadingButton } from "@/components/ui/loading-button"
 import { MIN_PASSWORD_LENGTH } from "@/lib/auth/constants"
 import { useAuth } from "@/lib/hooks/useAuth"
+import Link from "next/link"
+import { usePathname } from "next/navigation"
 import { useState, type FormEvent } from "react"
 import { toast } from "sonner"
 
@@ -22,7 +24,11 @@ export function AuthSetupPrompt() {
   const [confirm, setConfirm] = useState("")
   const [error, setError] = useState<string | null>(null)
 
+  const pathname = usePathname()
+  // The recovery page must stay usable on a fresh instance; never cover it.
+  const onRecoverPage = pathname?.startsWith("/recover") ?? false
   const open =
+    !onRecoverPage &&
     Boolean(auth.data) &&
     !auth.data!.authSetupCompleted &&
     !auth.data!.authEnabled
@@ -164,6 +170,13 @@ export function AuthSetupPrompt() {
             </LoadingButton>
           </AlertDialogFooter>
         </form>
+
+        <p className="text-center text-sm text-muted-foreground">
+          Restoring a lost LazyBackup?{" "}
+          <Link href="/recover" className="underline underline-offset-4">
+            Recover from a friend
+          </Link>
+        </p>
       </AlertDialogContent>
     </AlertDialog>
   )

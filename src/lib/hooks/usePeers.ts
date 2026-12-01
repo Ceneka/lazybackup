@@ -30,6 +30,10 @@ export type PeerSummary = {
   remoteLastSyncAt?: string | null
   remoteAppVersion?: string | null
   remoteReportedAt?: string | null
+  /** Friend's app told us it disconnected (ISO). */
+  remoteDisconnectedAt?: string | null
+  /** Removed friends only: their stored copies are deleted after this (ISO). */
+  purgeAfter?: string | null
 }
 
 export type PeerInviteSummary = {
@@ -49,17 +53,45 @@ export type PeerInviteSummary = {
 export type PeersResponse = {
   instanceBaseUrl: string | null
   peers: PeerSummary[]
+  /** Removed friends whose stored copies are kept until `purgeAfter`. */
+  removedPeers?: PeerSummary[]
   invites: PeerInviteSummary[]
+}
+
+export type SyncNowResult = {
+  ok: boolean
+  note?: string
 }
 
 export type RemovePeerResult = {
   removed?: boolean
   disabledBackups?: number
   freedBytes?: number
+  keptBytes?: number
+  keptUntil?: string | null
 }
 
 export const peerKeys = {
   all: ["peers"] as const,
+}
+
+export type SuggestedQuotaResponse = {
+  suggestedGb: number
+  basisBytes: number
+  configsCounted: number
+}
+
+/** Quota hint for the invite wizard, derived from our current backups. */
+export function useSuggestedQuota() {
+  return useQuery({
+    queryKey: [...peerKeys.all, "suggested-quota"] as const,
+    queryFn: async (): Promise<SuggestedQuotaResponse> => {
+      const res = await fetch("/api/peers/suggested-quota")
+      if (!res.ok) throw new Error("Failed to load suggested quota")
+      return res.json()
+    },
+    staleTime: 60_000,
+  })
 }
 
 /** Keep raw transport text out of toasts. */
@@ -216,15 +248,18 @@ export function usePeers(options?: { wizardOpen?: boolean }) {
   })
 
   const removePeer = useMutation({
-    mutationFn: (peerId: string) =>
-      post({ action: "removePeer", peerId }) as Promise<RemovePeerResult>,
+    mutationFn: (input: { peerId: string; deleteNow?: boolean }) =>
+      post({ action: "removePeer", ...input }) as Promise<RemovePeerResult>,
     onSuccess: (result) => {
       invalidate()
       const disabled = result?.disabledBackups ?? 0
-      toast.success(
+      const kept = (result?.keptBytes ?? 0) > 0
+      const base =
         disabled > 0
           ? `Friend removed. ${disabled} backup${disabled === 1 ? "" : "s"} turned off.`
           : "Friend removed"
+      toast.success(
+        kept ? `${base} Their copies are kept for 7 days.` : base
       )
     },
     onError: (e: Error) =>
@@ -235,8 +270,30 @@ export function usePeers(options?: { wizardOpen?: boolean }) {
       ),
   })
 
+  const purgePeer = useMutation({
+    mutationFn: (peerId: string) => post({ action: "purgePeer", peerId }),
+    onSuccess: () => {
+      invalidate()
+      toast.success("Their copies were deleted")
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  /** Clears the peer's sync backoff and runs one pass now (full-LB peers only do work). */
+  const syncNow = useMutation({
+    mutationFn: (peerId: string) =>
+      post({ action: "syncNow", peerId }) as Promise<SyncNowResult>,
+    onSuccess: (result) => {
+      invalidate()
+      if (result?.ok) toast.success(result.note ?? "Synced")
+      else toast.error(result?.note ?? "Couldn’t reach your friend just now.")
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
   return {
     ...query,
+    syncNow,
     setBaseUrl,
     createInvite,
     acceptInvite,
@@ -244,5 +301,115 @@ export function usePeers(options?: { wizardOpen?: boolean }) {
     revokePeer,
     renamePeer,
     removePeer,
+    purgePeer,
   }
+}
+
+export type RecoveryKitPayload = {
+  v: 1
+  peerId: string
+  name: string
+  token: string
+  quotaBytes: number
+  transport: "mailbox" | "direct"
+  remotePeerId: string | null
+  remoteBaseUrl: string
+  createdAt: string
+}
+
+export type RecoveryKitResponse =
+  | { status: "ready"; kit: RecoveryKitPayload }
+  | { status: "rotating" }
+
+export type RecoveryKitInput = {
+  peerId: string
+  /** Fresh step-up proof when the instance is locked. */
+  currentPassword?: string
+  stepUpToken?: string
+}
+
+/**
+ * Make a recovery kit for a friend (session only; the server refuses Bearer
+ * tokens). `rotating` means a legacy pair is waiting for the friend's agent to
+ * pick up a new token; ask again later.
+ */
+export function useRecoveryKit() {
+  return useMutation({
+    mutationFn: async (input: RecoveryKitInput): Promise<RecoveryKitResponse> => {
+      const res = await fetch("/api/peers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "recoveryKit", ...input }),
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        throw new Error(
+          friendlyPeerError(
+            (err as { error?: string }).error || "",
+            "Couldn’t make a recovery kit"
+          )
+        )
+      }
+      return res.json()
+    },
+  })
+}
+
+export type PeerInventoryObject = { key: string; size: number; mtime: number }
+
+export type PeerInventoryResponse = {
+  requestedAt: number | null
+  reportedAt: number | null
+  /** Asked for, and the friend has not reported since. */
+  pending: boolean
+  objects: PeerInventoryObject[]
+}
+
+/**
+ * What a friend reported holding for us. Polls every 3 s while a request is
+ * pending (the friend answers on its next work poll).
+ */
+export function usePeerInventory(peerId: string | null | undefined, enabled = true) {
+  return useQuery({
+    queryKey: [...peerKeys.all, "inventory", peerId] as const,
+    enabled: !!peerId && enabled,
+    queryFn: async (): Promise<PeerInventoryResponse> => {
+      const res = await fetch(
+        `/api/peers/inventory?peerId=${encodeURIComponent(peerId ?? "")}`
+      )
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        throw new Error(
+          (err as { error?: string }).error || "Couldn’t load the friend’s inventory"
+        )
+      }
+      return res.json()
+    },
+    refetchInterval: (query) => (query.state.data?.pending ? 3000 : false),
+  })
+}
+
+/** Ask a friend to report what it holds for us (direct peers answer immediately). */
+export function useRequestPeerInventory() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (peerId: string) => {
+      const res = await fetch("/api/peers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "requestInventory", peerId }),
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        throw new Error(
+          (err as { error?: string }).error || "Couldn’t ask for the friend’s inventory"
+        )
+      }
+      return res.json()
+    },
+    onSuccess: (_data, peerId) => {
+      queryClient.invalidateQueries({ queryKey: [...peerKeys.all, "inventory", peerId] })
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
 }

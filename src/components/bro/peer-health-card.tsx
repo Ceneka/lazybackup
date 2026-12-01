@@ -83,9 +83,12 @@ function formatStoredAt(value: string | null | undefined): string | null {
 export type PeerHealthCardProps = {
   peer: PeerSummary
   onRename: (peerId: string, name: string) => Promise<unknown>
-  onRemove: (peerId: string) => Promise<unknown>
+  /** `deleteNow` = delete the friend's stored copies instead of keeping them. */
+  onRemove: (peerId: string, deleteNow: boolean) => Promise<unknown>
   /** Legacy fallback, only surfaced if Remove fails (C2 not available). */
   onRevoke?: (peerId: string) => Promise<unknown>
+  /** Pass one sync now; shown only for full-LazyBackup peers we pull from. */
+  onSyncNow?: (peerId: string) => Promise<unknown>
 }
 
 /**
@@ -99,6 +102,7 @@ export function PeerHealthCard({
   onRename,
   onRemove,
   onRevoke,
+  onSyncNow,
 }: PeerHealthCardProps) {
   const now = Date.now()
   const friend = peer.name?.trim() || "your friend"
@@ -106,6 +110,12 @@ export function PeerHealthCard({
   const errorTitle = humanizePeerError(peer.remoteLastError, friend)
   const kind = peerKindLabel(peer)
   const active = peer.status === "active"
+  const friendDisconnectedAt =
+    peer.status === "revoked" && peer.remoteDisconnectedAt
+      ? new Date(peer.remoteDisconnectedAt)
+      : null
+  const pullsFromPeer = active && kind === "LazyBackup" && peer.transport === "mailbox"
+  const [syncing, setSyncing] = useState(false)
 
   const usedPct = percentUsed(peer.usedBytes, peer.quotaBytes)
   const remoteUsed =
@@ -135,6 +145,7 @@ export function PeerHealthCard({
   const [nameDraft, setNameDraft] = useState(peer.name)
   const [renaming, setRenaming] = useState(false)
   const [removeOpen, setRemoveOpen] = useState(false)
+  const [deleteNow, setDeleteNow] = useState(false)
   const [removing, setRemoving] = useState(false)
   const [revokeFallback, setRevokeFallback] = useState(false)
   const [revokeOpen, setRevokeOpen] = useState(false)
@@ -169,8 +180,9 @@ export function PeerHealthCard({
   const confirmRemove = async () => {
     setRemoving(true)
     try {
-      await onRemove(peer.id)
+      await onRemove(peer.id, deleteNow)
       setRemoveOpen(false)
+      setDeleteNow(false)
       setRevokeFallback(false)
     } catch {
       setRemoveOpen(false)
@@ -206,7 +218,9 @@ export function PeerHealthCard({
           <p className="text-xs text-muted-foreground">
             {active
               ? "Backups are encrypted before they leave this machine."
-              : "This connection is disconnected. Files already on their disk remain there."}
+              : friendDisconnectedAt
+                ? `${friend} disconnected on ${format(friendDisconnectedAt, "MMM d, yyyy")}. Backups stored on their computer can’t be reached from here anymore. Remove this connection to clear it.`
+                : "This connection is disconnected. Files already on their disk remain there."}
           </p>
         </div>
 
@@ -333,6 +347,24 @@ export function PeerHealthCard({
         )}
 
         <div className="grid grid-cols-2 gap-2 sm:flex">
+          {pullsFromPeer && onSyncNow ? (
+            <LoadingButton
+              type="button"
+              variant="outline"
+              isLoading={syncing}
+              loadingText="Syncing…"
+              onClick={async () => {
+                setSyncing(true)
+                try {
+                  await onSyncNow(peer.id)
+                } finally {
+                  setSyncing(false)
+                }
+              }}
+            >
+              Sync now
+            </LoadingButton>
+          ) : null}
           {active ? (
             <Button type="button" variant="outline" onClick={openRename}>
               <PencilIcon className="h-4 w-4" />
@@ -416,6 +448,22 @@ export function PeerHealthCard({
               {friend} will be turned off.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="mt-0.5 h-4 w-4 accent-destructive"
+              checked={deleteNow}
+              onChange={(event) => setDeleteNow(event.target.checked)}
+              disabled={removing}
+            />
+            <span>
+              Delete their copies now instead of keeping them 7 days
+              <span className="block text-xs text-muted-foreground">
+                The backups {friend} stores on this machine are kept for 7 days,
+                in case they rebuild and reconnect.
+              </span>
+            </span>
+          </label>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={removing}>Cancel</AlertDialogCancel>
             <AlertDialogAction

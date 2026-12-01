@@ -169,3 +169,37 @@ describe('formDataToPayload other fields', () => {
     expect(payload.dbEngine).toBeNull();
   });
 });
+
+describe('formDataToPayload Bro (peer) destinations', () => {
+  test('regular path to peer forces age encryption and versioning', () => {
+    const payload = formDataToPayload(
+      makeFormData({
+        destinationKind: 'peer',
+        destinationPeerId: 'peer1',
+        destinationPath: 'files',
+        enableEncryption: false,
+        enableVersioning: false,
+      })
+    );
+    expect(payload.enableEncryption).toBe(true);
+    expect(payload.enableVersioning).toBe(true);
+    expect(payload.destinationPeerId).toBe('peer1');
+  });
+
+  test('instance to peer keeps age encryption off (passphrase wrap only)', () => {
+    const payload = formDataToPayload(
+      makeFormData({
+        sourceType: 'lazybackup_instance',
+        sourcePath: 'lazybackup-instance',
+        destinationKind: 'peer',
+        destinationPeerId: 'peer1',
+        destinationPath: 'instance',
+        enableEncryption: true,
+        instanceBackupPassphrase: 'secret-pass-12',
+      })
+    );
+    expect(payload.enableEncryption).toBe(false);
+    expect(payload.instanceBackupPassphrase).toBe('secret-pass-12');
+    expect(payload.destinationKind).toBe('peer');
+  });
+});

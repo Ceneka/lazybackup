@@ -7,7 +7,7 @@ import * as ops from './operations'
 const BACKUP_GUIDE = `LazyBackup From→To: sourceKind/destinationKind are local|server|s3.
 sourceType: path | docker_volume (server or this host’s Docker) | database (postgres/mysql/mariadb/sqlite; local or server) | lazybackup_instance (local only; packs SQLite + keys).
 S3 sources only support sourceType=path. Destinations are paths or S3 prefixes.
-lazybackup_instance cannot use Bro destinations; optional instanceBackupPassphrase wraps the archive.
+lazybackup_instance may use Bro destinations; instanceBackupPassphrase wraps the archive (required for Bro and other non-local destinations, never age-vault encrypted).
 SSH key required on every server endpoint used in a transfer.`
 
 const DISCOVER_FIRST = `Never invent server names, volume names, container names, or IDs.

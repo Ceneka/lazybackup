@@ -87,3 +87,16 @@ export function decodeInvitePayload(raw: string): InvitePayload {
   }
   return payload as InvitePayload;
 }
+
+const ROTATED_PEER_TOKEN = /^lbpeer_[0-9a-f]{64}$/;
+
+/**
+ * Read the `rotateToken` hint a host attaches to ping/work responses while an
+ * inbound-token rotation is pending. Anything malformed is ignored.
+ */
+export function parseRotatedToken(body: unknown): string | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const value = (body as { rotateToken?: unknown }).rotateToken;
+  if (typeof value !== 'string' || !ROTATED_PEER_TOKEN.test(value)) return null;
+  return value;
+}

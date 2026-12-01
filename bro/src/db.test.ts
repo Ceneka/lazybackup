@@ -20,6 +20,7 @@ function testCfg(dir: string): BroConfig {
     port: 3789,
     label: 'test',
     pollIntervalMs: 45_000,
+    maxTransferKBps: 0,
     hostBaseUrl: null,
     outboundToken: null,
     localPeerId: null,

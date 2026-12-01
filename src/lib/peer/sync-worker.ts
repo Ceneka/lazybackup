@@ -3,6 +3,7 @@ import fs from 'fs/promises';
 import { createReadStream } from 'fs';
 import { db } from '@/lib/db';
 import { peers } from '@/lib/db/schema';
+import { purgeExpiredRemovedPeers } from './pairing';
 import { APP_VERSION } from '@/lib/app-version';
 import {
   PEER_CONTROL_JSON_LIMIT,
@@ -10,12 +11,18 @@ import {
 } from '@/lib/net/capped-json';
 import { pinnedFetch, type PinnedRequestInit } from '@/lib/net/pinned-fetch';
 import { peerUrlPolicy } from '@/lib/net/url-guard';
-import { ingestPeerObjectUpload, peerStorageBytes } from './storage';
+import {
+  ingestPeerObjectUpload,
+  listPeerObjects as listStoredPeerObjects,
+  peerStorageBytes,
+} from './storage';
 import { planRecallChunks } from './recall-chunk';
 import {
   assertDeclaredUploadSize,
   PEER_UPLOAD_HARD_CAP_BYTES,
 } from './upload-limit';
+import { parseRotatedToken } from './tokens';
+import { SyncBackoff } from './sync-backoff';
 import type { PeerRow } from './types';
 
 const DEFAULT_INTERVAL_MS = 45_000;
@@ -25,6 +32,8 @@ const CONTROL_TIMEOUT_MS = 30_000;
 let timer: ReturnType<typeof setInterval> | null = null;
 /** Peer IDs with a sync pass already running. */
 const inFlight = new Set<string>();
+/** A peer that keeps failing to answer is retried on a growing delay, not every pass. */
+const peerBackoff = new SyncBackoff(DEFAULT_INTERVAL_MS);
 
 function peerApi(baseUrl: string, apiPath: string): string {
   const base = baseUrl.replace(/\/+$/, '');
@@ -86,22 +95,58 @@ async function sendPeerStatusReport(
 }
 
 /**
+ * The friend host may rotate our outbound token (legacy pairs). Adopt a
+ * well-formed `rotateToken` so later requests authenticate with it.
+ */
+async function adoptRotatedToken(peer: PeerRow, body: unknown): Promise<void> {
+  const next = parseRotatedToken(body);
+  if (!next || next === peer.outboundToken) return;
+  await db
+    .update(peers)
+    .set({ outboundToken: next, updatedAt: new Date() })
+    .where(eq(peers.id, peer.id));
+  peer.outboundToken = next;
+}
+
+/**
  * Pull mailbox work from a remote LB peer (LB↔LB).
  * Skips LazyBro clients (empty remoteBaseUrl).
  */
 export async function syncPeerOnce(peer: PeerRow): Promise<void> {
-  if (!peer.remoteBaseUrl?.trim() || !peer.outboundToken) return;
-  if (peer.status !== 'active') return;
-  if (peer.transport === 'direct') return;
+  await runPeerPass(peer);
+}
+
+/**
+ * One mailbox pass. Resolves true when the peer could not be reached
+ * (network error, timeout, 5xx), which feeds the per-peer backoff.
+ */
+async function runPeerPass(peer: PeerRow): Promise<boolean> {
+  if (!peer.remoteBaseUrl?.trim() || !peer.outboundToken) return false;
+  if (peer.status !== 'active') return false;
+  if (peer.transport === 'direct') return false;
 
   // Cheap presence
-  await peerFetch(peer, '/api/peers/agent/ping', {
+  const pingRes = await peerFetch(peer, '/api/peers/agent/ping', {
     signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
   }).catch(() => null);
+  if (pingRes?.ok) {
+    const pingBody = await readCappedResponseJson(pingRes, PEER_CONTROL_JSON_LIMIT).catch(
+      () => null
+    );
+    await adoptRotatedToken(peer, pingBody);
+  }
 
-  const workRes = await peerFetch(peer, '/api/peers/agent/work', {
-    signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
-  });
+  let workRes: Response;
+  try {
+    workRes = await peerFetch(peer, '/api/peers/agent/work', {
+      signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`[peer-sync] work failed for ${peer.name}: ${message}`);
+    await sendPeerStatusReport(peer, { lastError: `Work failed: ${message}` });
+    return true;
+  }
   if (workRes.status === 401) {
     // The friend revoked/removed this pairing. Stop dialing and tell the truth
     // locally instead of showing the peer as "active, last seen …" forever.
@@ -111,12 +156,12 @@ export async function syncPeerOnce(peer: PeerRow): Promise<void> {
     console.warn(
       `[peer-sync] ${peer.name} no longer accepts this pairing (401); marked revoked locally — re-pair to reconnect`
     );
-    return;
+    return false;
   }
   if (!workRes.ok) {
     console.warn(`[peer-sync] work failed for ${peer.name}: ${workRes.status}`);
     await sendPeerStatusReport(peer, { lastError: `Work failed (${workRes.status})` });
-    return;
+    return workRes.status >= 500;
   }
 
   const work = (await readCappedResponseJson(
@@ -127,7 +172,14 @@ export async function syncPeerOnce(peer: PeerRow): Promise<void> {
     recalls: Array<{ id: string; objectKey: string }>;
     deletes?: Array<{ key: string }>;
     recallChunkMaxBytes?: number;
+    rotateToken?: unknown;
+    inventory?: boolean;
   };
+  await adoptRotatedToken(peer, work);
+
+  if (work.inventory === true) {
+    await sendPeerInventory(peer);
+  }
 
   let lastError: string | null = null;
   const recallChunkMax =
@@ -275,12 +327,49 @@ export async function syncPeerOnce(peer: PeerRow): Promise<void> {
     lastSyncAt: new Date().toISOString(),
     lastError,
   });
+  return false;
+}
+
+/**
+ * Answer the host's inventory request: every object we store for this peer.
+ * Failures are logged and retried on the next pass (the host keeps asking
+ * until a report lands).
+ */
+async function sendPeerInventory(peer: PeerRow): Promise<void> {
+  try {
+    const stored = await listStoredPeerObjects(peer.id);
+    const objects = stored.map((o) => ({
+      key: o.key,
+      size: o.size,
+      mtime: Math.max(0, Date.parse(o.mtime) || 0),
+    }));
+    const res = await peerFetch(peer, '/api/peers/agent/inventory', {
+      method: 'POST',
+      signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ objects }),
+    });
+    if (!res.ok) {
+      console.warn(`[peer-sync] inventory report failed for ${peer.name}: ${res.status}`);
+    }
+  } catch (err) {
+    console.warn(
+      `[peer-sync] inventory report for ${peer.name}:`,
+      err instanceof Error ? err.message : err
+    );
+  }
 }
 
 export async function runPeerSyncPass(): Promise<void> {
+  // Grace-period sweep for removed friends (no-op when nothing is due).
+  await purgeExpiredRemovedPeers().catch((err) => {
+    console.warn('[peer-sync] grace sweep:', err instanceof Error ? err.message : err);
+  });
+
   const rows = await db.query.peers.findMany({
     where: and(eq(peers.status, 'active'), ne(peers.remoteBaseUrl, '')),
   });
+  const now = Date.now();
 
   // Each peer runs independently: a malicious or stalled peer must not stop
   // mailbox sync for everyone else (previously one hung HTTP call kept the
@@ -288,11 +377,13 @@ export async function runPeerSyncPass(): Promise<void> {
   await Promise.allSettled(
     rows.map(async (peer) => {
       if (!peer.remoteBaseUrl?.trim()) return;
+      if (!peerBackoff.isDue(peer.id, now)) return;
       if (inFlight.has(peer.id)) return;
       inFlight.add(peer.id);
       try {
-        await syncPeerOnce(peer);
+        peerBackoff.record(peer.id, await runPeerPass(peer));
       } catch (err) {
+        peerBackoff.record(peer.id, true);
         console.warn(
           `[peer-sync] ${peer.name}:`,
           err instanceof Error ? err.message : err
@@ -302,6 +393,41 @@ export async function runPeerSyncPass(): Promise<void> {
       }
     })
   );
+}
+
+export type SyncPeerNowResult = { ok: boolean; note?: string };
+
+/**
+ * "Sync now" from the Bro Space card: clears the peer's backoff and runs one
+ * pass. LazyBro clients (no remote URL) dial in on their own, so this is a no-op
+ * for them.
+ */
+export async function syncPeerNow(peerId: string): Promise<SyncPeerNowResult> {
+  const peer = await db.query.peers.findFirst({ where: eq(peers.id, peerId) });
+  if (!peer) throw new Error('Peer not found');
+  if (!peer.remoteBaseUrl?.trim()) {
+    return { ok: true, note: 'This friend’s LazyBro checks in on its own schedule.' };
+  }
+  if (peer.status !== 'active') {
+    return { ok: false, note: 'Access is revoked. Re-pair to sync again.' };
+  }
+  if (peer.transport === 'direct') {
+    return { ok: true, note: 'Direct connections sync without a mailbox pass.' };
+  }
+  peerBackoff.reset(peer.id);
+  if (inFlight.has(peer.id)) {
+    return { ok: true, note: 'A sync is already running.' };
+  }
+  inFlight.add(peer.id);
+  try {
+    const failed = await runPeerPass(peer);
+    peerBackoff.record(peer.id, failed);
+    return failed
+      ? { ok: false, note: `Couldn’t reach ${peer.name} just now. Will keep trying.` }
+      : { ok: true, note: `Synced with ${peer.name}.` };
+  } finally {
+    inFlight.delete(peer.id);
+  }
 }
 
 export function startPeerSyncWorker(intervalMs = DEFAULT_INTERVAL_MS): void {

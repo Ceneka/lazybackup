@@ -54,8 +54,20 @@ export function redactS3ForAudience<T extends Record<string, unknown>>(
 
 /** Peer rows carry the bearer we present to the remote; never serialize it. */
 export function redactPeerRow<T extends Record<string, unknown>>(peer: T) {
-  const { outboundToken: _token, inboundTokenHash: _hash, ...rest } =
-    peer as T & { outboundToken?: string | null; inboundTokenHash?: string | null };
+  const {
+    outboundToken: _token,
+    inboundTokenHash: _hash,
+    inboundToken: _inbound,
+    pendingInboundToken: _pending,
+    pendingInboundTokenHash: _pendingHash,
+    ...rest
+  } = peer as T & {
+    outboundToken?: string | null;
+    inboundTokenHash?: string | null;
+    inboundToken?: string | null;
+    pendingInboundToken?: string | null;
+    pendingInboundTokenHash?: string | null;
+  };
   return {
     ...rest,
     hasOutboundToken: Boolean(_token),

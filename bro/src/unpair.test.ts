@@ -13,6 +13,7 @@ function pairedCfg(dir: string): BroConfig {
     port: 3789,
     label: 'Alex',
     pollIntervalMs: 45_000,
+    maxTransferKBps: 0,
     hostBaseUrl: 'http://192.168.0.10:3000',
     outboundToken: 'lbpeer_secret',
     localPeerId: 'local-1',

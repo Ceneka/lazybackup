@@ -3,7 +3,11 @@ import {
   PEER_STATUS_JSON_LIMIT,
   readCappedRequestJson,
 } from '@/lib/net/capped-json';
-import { touchPeerSeen, verifyPeerBearer } from '@/lib/peer/pairing';
+import {
+  authenticatePeerBearer,
+  rotationHintFor,
+  touchPeerSeen,
+} from '@/lib/peer/pairing';
 import { recordPeerReport, REMOTE_LAST_ERROR_MAX } from '@/lib/peer/reports';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
@@ -45,10 +49,11 @@ const reportSchema = z.object({
 });
 
 export async function GET(request: NextRequest) {
-  const peer = await verifyPeerBearer(request.headers.get('authorization'));
-  if (!peer) {
+  const auth = await authenticatePeerBearer(request.headers.get('authorization'));
+  if (!auth) {
     return NextResponse.json({ error: 'Unauthorized peer' }, { status: 401 });
   }
+  const peer = auth.peer;
 
   await touchPeerSeen(peer.id);
 
@@ -56,14 +61,16 @@ export async function GET(request: NextRequest) {
     ok: true,
     peerId: peer.id,
     serverTime: new Date().toISOString(),
+    ...rotationHintFor(auth),
   });
 }
 
 export async function POST(request: NextRequest) {
-  const peer = await verifyPeerBearer(request.headers.get('authorization'));
-  if (!peer) {
+  const auth = await authenticatePeerBearer(request.headers.get('authorization'));
+  if (!auth) {
     return NextResponse.json({ error: 'Unauthorized peer' }, { status: 401 });
   }
+  const peer = auth.peer;
 
   try {
     const parsed = reportSchema.parse(
@@ -82,6 +89,7 @@ export async function POST(request: NextRequest) {
       ok: true,
       peerId: peer.id,
       serverTime: new Date().toISOString(),
+      ...rotationHintFor(auth),
     });
   } catch (error) {
     if (error instanceof CappedJsonError) {

@@ -1,4 +1,9 @@
-import { touchPeerSeen, verifyPeerBearer } from '@/lib/peer/pairing';
+import {
+  authenticatePeerBearer,
+  rotationHintFor,
+  touchPeerSeen,
+} from '@/lib/peer/pairing';
+import { isInventoryPending } from '@/lib/peer/inventory';
 import { listOpenRecallsForPeer } from '@/lib/peer/recall';
 import { PEER_RECALL_CHUNK_MAX_BYTES } from '@/lib/peer/recall-chunk';
 import { listPendingDeletesForWork } from '@/lib/peer/retention';
@@ -9,10 +14,11 @@ import { NextRequest, NextResponse } from 'next/server';
  * GET /api/peers/agent/work — staged pulls + open recalls + retention deletes for the calling peer.
  */
 export async function GET(request: NextRequest) {
-  const peer = await verifyPeerBearer(request.headers.get('authorization'));
-  if (!peer) {
+  const auth = await authenticatePeerBearer(request.headers.get('authorization'));
+  if (!auth) {
     return NextResponse.json({ error: 'Unauthorized peer' }, { status: 401 });
   }
+  const peer = auth.peer;
 
   await touchPeerSeen(peer.id);
 
@@ -36,6 +42,9 @@ export async function GET(request: NextRequest) {
     deletes,
     /** Clients should upload recalls in chunks no larger than this. */
     recallChunkMaxBytes: PEER_RECALL_CHUNK_MAX_BYTES,
+    /** Host asked for our object inventory: POST /api/peers/agent/inventory. */
+    inventory: isInventoryPending(peer.inventoryRequestedAt, peer.inventoryReportedAt),
     serverTime: new Date().toISOString(),
+    ...rotationHintFor(auth),
   });
 }

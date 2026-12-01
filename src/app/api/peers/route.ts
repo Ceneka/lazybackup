@@ -1,4 +1,9 @@
-import { isSessionAuthorized } from '@/lib/auth';
+import { isSessionAuthorized, requireLockedBrowserSession } from '@/lib/auth';
+import {
+  requireCredentialStepUp,
+  VaultStepUpError,
+} from '@/lib/crypto/vault-step-up';
+import { buildRecoveryKit } from '@/lib/peer/recovery-kit';
 import {
   acceptInvite,
   cancelInvite,
@@ -6,11 +11,15 @@ import {
   getInstanceBaseUrl,
   listInvites,
   listPeers,
+  listRemovedPeers,
+  purgeRemovedPeer,
   removePeer,
   renamePeer,
   revokePeer,
   setInstanceBaseUrl,
 } from '@/lib/peer/pairing';
+import { requestPeerInventory } from '@/lib/peer/inventory';
+import { syncPeerNow } from '@/lib/peer/sync-worker';
 import { bytesToGb } from '@/lib/peer/types';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
@@ -31,14 +40,20 @@ export async function GET(request: NextRequest) {
   const denied = await requireSession(request);
   if (denied) return denied;
   try {
-    const [peerList, invites, instanceBaseUrl] = await Promise.all([
+    const [peerList, removedList, invites, instanceBaseUrl] = await Promise.all([
       listPeers(),
+      listRemovedPeers(),
       listInvites(),
       getInstanceBaseUrl(),
     ]);
     return NextResponse.json({
       instanceBaseUrl,
       peers: peerList.map((p) => ({
+        ...p,
+        quotaGb: Math.round(bytesToGb(p.quotaBytes) * 100) / 100,
+      })),
+      /** Removed friends whose stored copies are kept until `purgeAfter`. */
+      removedPeers: removedList.map((p) => ({
         ...p,
         quotaGb: Math.round(bytesToGb(p.quotaBytes) * 100) / 100,
       })),
@@ -90,6 +105,26 @@ const postSchema = z.discriminatedUnion('action', [
   }),
   z.object({
     action: z.literal('removePeer'),
+    peerId: z.string().min(1),
+    deleteNow: z.boolean().optional(),
+  }),
+  z.object({
+    action: z.literal('purgePeer'),
+    peerId: z.string().min(1),
+  }),
+  z.object({
+    action: z.literal('recoveryKit'),
+    peerId: z.string().min(1),
+    /** Fresh step-up proof: current password, or a stepUpToken from the passkey flow. */
+    currentPassword: z.string().optional(),
+    stepUpToken: z.string().min(20).optional(),
+  }),
+  z.object({
+    action: z.literal('syncNow'),
+    peerId: z.string().min(1),
+  }),
+  z.object({
+    action: z.literal('requestInventory'),
     peerId: z.string().min(1),
   }),
 ]);
@@ -145,16 +180,69 @@ export async function POST(request: NextRequest) {
     }
 
     if (body.action === 'removePeer') {
-      const result = await removePeer(body.peerId);
+      const result = await removePeer(body.peerId, { deleteNow: body.deleteNow === true });
       if (!result) {
         return NextResponse.json({ error: 'Peer not found' }, { status: 404 });
       }
       return NextResponse.json(result);
     }
 
+    if (body.action === 'recoveryKit') {
+      // Same protection as minting an API token: a locked browser session plus
+      // fresh step-up. Bearer tokens never reach this branch (cookie auth only).
+      const cookie = request.headers.get('cookie');
+      const locked = await requireLockedBrowserSession(cookie);
+      if (!locked) {
+        return NextResponse.json(
+          { error: 'Session required to make a recovery kit' },
+          { status: 401 }
+        );
+      }
+      await requireCredentialStepUp(
+        { currentPassword: body.currentPassword, stepUpToken: body.stepUpToken },
+        cookie,
+        request
+      );
+      const result = await buildRecoveryKit(body.peerId);
+      return NextResponse.json(
+        result.status === 'ready'
+          ? { status: 'ready', kit: result.kit }
+          : { status: 'rotating' },
+        { headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+
+    if (body.action === 'purgePeer') {
+      const result = await purgeRemovedPeer(body.peerId);
+      if (!result) {
+        return NextResponse.json({ error: 'Removed friend not found' }, { status: 404 });
+      }
+      return NextResponse.json({ purged: true, freedBytes: result.freedBytes });
+    }
+
+    if (body.action === 'syncNow') {
+      return NextResponse.json(await syncPeerNow(body.peerId));
+    }
+
+    if (body.action === 'requestInventory') {
+      await requestPeerInventory(body.peerId);
+      return NextResponse.json({ ok: true });
+    }
+
     await revokePeer(body.peerId);
     return NextResponse.json({ success: true });
   } catch (error) {
+    if (error instanceof VaultStepUpError) {
+      return NextResponse.json(
+        { error: error.message },
+        {
+          status: error.status,
+          headers: error.retryAfterSec
+            ? { 'Retry-After': String(error.retryAfterSec) }
+            : undefined,
+        }
+      );
+    }
     if (error instanceof z.ZodError) {
       return NextResponse.json(
         { error: 'Validation error', details: error.issues },

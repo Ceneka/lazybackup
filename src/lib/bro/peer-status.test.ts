@@ -117,3 +117,27 @@ describe("peerKindLabel", () => {
     expect(peerKindLabel({ remoteBaseUrl: "" })).toBe("LazyBro app")
   })
 })
+
+describe("derivePeerStatus friend-initiated disconnect", () => {
+  test("a revoked row with a friend disconnect time says the friend disconnected, with a date", () => {
+    const status = derivePeerStatus({
+      status: "revoked",
+      remoteDisconnectedAt: "2026-11-20T10:00:00Z",
+    })
+    expect(status.tone).toBe("revoked")
+    expect(status.label.startsWith("Your friend disconnected ")).toBe(true)
+    expect(status.label).toContain("2026")
+  })
+
+  test("a revoke we did ourselves keeps the plain Disconnected label", () => {
+    expect(derivePeerStatus({ status: "revoked", remoteDisconnectedAt: null }).label).toBe(
+      "Disconnected"
+    )
+  })
+
+  test("a removed friend is labelled Removed and never reachable", () => {
+    const status = derivePeerStatus({ status: "removed" })
+    expect(status.label).toBe("Removed")
+    expect(status.reachable).toBe(false)
+  })
+})

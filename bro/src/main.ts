@@ -15,12 +15,15 @@ import {
   publicConfig,
   validateLocalControlRequest,
 } from './control';
+import { disconnectFromHost, notifyHostDisconnect } from './disconnect';
 import { deleteAllObjects, getDb, listObjects } from './db';
+import { statusDiskFreeBytes } from './disk';
 import { listFolderSuggestions, prepareShareDir, shareDirChangeError } from './folders';
 import { alreadyRunningMessage, isAddressInUseError, isPortInUse } from './listen';
 import { acceptInvite, clearPairing } from './pair';
 import { sweepPartialFiles } from './stream';
-import { getSyncStatus, startSyncLoop, syncOnce } from './sync';
+import { setTransferLimitKBps, TRANSFER_KBPS_MAX } from './throttle';
+import { getSyncStatus, requestSyncNow, startSyncLoop, syncOnce } from './sync';
 
 const NAME_REQUIRED_MESSAGE = "Please add your name so your friend knows it's you.";
 const INVITE_REQUIRED_MESSAGE =
@@ -28,6 +31,7 @@ const INVITE_REQUIRED_MESSAGE =
 const UNPAIR_CONFIRM_MESSAGE = 'Confirm that you want to disconnect.';
 
 let cfg: BroConfig = loadConfig();
+setTransferLimitKBps(cfg.maxTransferKBps);
 if (await isPortInUse(cfg.port)) {
   console.log(alreadyRunningMessage(cfg.port));
   process.exit(0);
@@ -92,6 +96,7 @@ const server = (() => {
             sync: getSyncStatus(cfg),
             objects: listObjects(cfg),
             autostart: getAutostartStatus(),
+            diskFreeBytes: await statusDiskFreeBytes(cfg.shareDir),
           });
         }
 
@@ -108,11 +113,23 @@ const server = (() => {
               shareDir?: string;
               label?: string;
               folderBackupPath?: string | null;
+              maxTransferKBps?: number;
             };
             const nextShareDir = body.shareDir?.trim();
             const nextLabel = body.label?.trim();
             if (body.label !== undefined && !nextLabel) {
               return json({ error: NAME_REQUIRED_MESSAGE }, 400);
+            }
+            if (
+              body.maxTransferKBps !== undefined &&
+              (!Number.isSafeInteger(body.maxTransferKBps) ||
+                body.maxTransferKBps < 0 ||
+                body.maxTransferKBps > TRANSFER_KBPS_MAX)
+            ) {
+              return json(
+                { error: `Speed limit must be a whole number from 0 to ${TRANSFER_KBPS_MAX} KB/s` },
+                400
+              );
             }
             let preparedShareDir: string | null = null;
             if (nextShareDir) {
@@ -134,6 +151,10 @@ const server = (() => {
             if (nextLabel) cfg.label = nextLabel.slice(0, 80);
             if (body.folderBackupPath !== undefined) {
               cfg.folderBackupPath = body.folderBackupPath?.trim() || null;
+            }
+            if (body.maxTransferKBps !== undefined) {
+              cfg.maxTransferKBps = body.maxTransferKBps;
+              setTransferLimitKBps(cfg.maxTransferKBps);
             }
             saveConfig(cfg);
             return json({ ok: true, config: publicConfig(cfg) });
@@ -164,9 +185,12 @@ const server = (() => {
             if (body.confirm !== true) {
               return json({ error: UNPAIR_CONFIRM_MESSAGE }, 400);
             }
-            const removed = await deleteAllObjects(cfg);
-            clearPairing(cfg);
-            saveConfig(cfg);
+            const removed = await disconnectFromHost(cfg, {
+              notifyHost: (current) => notifyHostDisconnect(current),
+              deleteObjects: deleteAllObjects,
+              clearPairing,
+              saveConfig,
+            });
             return json({
               ok: true,
               removedObjects: removed.count,
@@ -179,6 +203,7 @@ const server = (() => {
         }
 
         if (req.method === 'POST' && url.pathname === '/api/sync') {
+          requestSyncNow();
           const status = await syncOnce(cfg);
           return json({ ok: true, sync: status });
         }
