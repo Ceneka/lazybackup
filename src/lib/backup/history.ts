@@ -132,6 +132,9 @@ export async function updateBackupHistorySuccess(
     artifactPath?: string;
     artifactSha256?: string | null;
     mailboxPending?: boolean;
+    sourceSha256?: string;
+    uploadSkipped?: boolean;
+    artifactUploadedAt?: Date;
   }
 ) {
   const {
@@ -142,6 +145,9 @@ export async function updateBackupHistorySuccess(
     artifactPath,
     artifactSha256,
     mailboxPending,
+    sourceSha256,
+    uploadSkipped,
+    artifactUploadedAt,
   } = stats;
   
   // Update the history entry with success status and stats
@@ -158,6 +164,9 @@ export async function updateBackupHistorySuccess(
       ...(artifactPath !== undefined ? { artifactPath } : {}),
       ...(artifactSha256 !== undefined ? { artifactSha256 } : {}),
       ...(mailboxPending !== undefined ? { mailboxPending } : {}),
+      ...(sourceSha256 !== undefined ? { sourceSha256 } : {}),
+      ...(uploadSkipped !== undefined ? { uploadSkipped } : {}),
+      ...(artifactUploadedAt !== undefined ? { artifactUploadedAt } : {}),
     })
     .where(eq(backupHistory.id, historyId))
     .returning();

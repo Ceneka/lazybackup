@@ -10,6 +10,7 @@ import {
   type Server,
 } from '@/lib/ssh';
 import type { NodeSSH } from 'node-ssh';
+import { sha256File } from '@/lib/peer/digest';
 
 /**
  * Ensure we have a local (optionally encrypted) file ready to land.
@@ -24,10 +25,14 @@ export async function materializeLocalArtifact(options: {
   remotePath?: string | null;
   sourceServer?: Server | null;
   sourceSsh?: NodeSSH | null;
+  /** Hash the archive before encryption (unchanged-upload detection). */
+  hashSource?: boolean;
 }): Promise<{
   localPath: string;
   archiveName: string;
   encrypted: boolean;
+  /** SHA-256 of the archive before encryption, when `hashSource` was set. */
+  sourceSha256?: string;
   tmpPaths: string[];
   cleanupIdentity?: () => Promise<void>;
 }> {
@@ -62,6 +67,8 @@ export async function materializeLocalArtifact(options: {
     tmpPaths.push(localPath);
   }
 
+  const sourceSha256 = options.hashSource ? await sha256File(localPath) : undefined;
+
   const encrypted = await maybeEncryptLocalArtifact({
     enableEncryption: options.enableEncryption,
     localPath,
@@ -75,6 +82,7 @@ export async function materializeLocalArtifact(options: {
     localPath: encrypted.localPath,
     archiveName: encrypted.archiveName,
     encrypted: encrypted.encrypted,
+    sourceSha256,
     tmpPaths,
     cleanupIdentity,
   };
