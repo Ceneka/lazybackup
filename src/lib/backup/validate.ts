@@ -162,7 +162,11 @@ export async function validateBackupConfig(
       );
     }
 
-    if (config.enableEncryption || destinationKind === 'peer') {
+    // Instance archives are wrapped with their passphrase, never the age vault.
+    const usesAgeVault =
+      sourceType !== 'lazybackup_instance' &&
+      Boolean(config.enableEncryption || destinationKind === 'peer');
+    if (usesAgeVault) {
       const { getEncryptionKeyStatus } = await import('@/lib/crypto/keys');
       const enc = await getEncryptionKeyStatus();
       if (!enc.configured) {
@@ -187,13 +191,13 @@ export async function validateBackupConfig(
           'fail',
           'Instance backups require a local source'
         );
-      } else if (destinationKind === 'peer') {
+      } else if (destinationKind === 'peer' && !config.instanceBackupPassphrase?.trim()) {
         push(
           checks,
           'config-source-type',
           'Source type',
           'fail',
-          'Instance backups cannot use Bro destinations'
+          'Bro destinations require an archive passphrase for instance backups'
         );
       } else {
         try {

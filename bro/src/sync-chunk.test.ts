@@ -25,6 +25,7 @@ function configFor(baseUrl: string): BroConfig {
     port: 0,
     label: 'LazyBro',
     pollIntervalMs: 45_000,
+    maxTransferKBps: 0,
     hostBaseUrl: baseUrl,
     outboundToken: 'lbpeer_' + 'a'.repeat(64),
     localPeerId: 'local',

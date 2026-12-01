@@ -3,6 +3,7 @@ import { createReadStream, type Dirent } from 'fs';
 import { randomBytes } from 'crypto';
 import path from 'path';
 import { sha256File } from './digest';
+import { assertDiskHasRoom, type StatfsFn } from './disk';
 
 /**
  * Outbound mailbox staging: objects waiting for the peer to pull.
@@ -89,8 +90,9 @@ export async function assertStagingQuota(options: {
   quotaBytes: number;
   additionalBytes: number;
   replacingObjectKey?: string;
+  statfn?: StatfsFn;
 }): Promise<void> {
-  const { peerId, quotaBytes, additionalBytes, replacingObjectKey } = options;
+  const { peerId, quotaBytes, additionalBytes, replacingObjectKey, statfn } = options;
   if (!Number.isFinite(quotaBytes) || quotaBytes <= 0) return;
   let used = await stagingUsedBytes(peerId);
   if (replacingObjectKey) {
@@ -107,6 +109,11 @@ export async function assertStagingQuota(options: {
       `Bro Space quota exceeded: this backup needs ${formatGb(additionalBytes)} but only ${formatGb(free)} of ${formatGb(quotaBytes)} is free. Delete older backups on this bro or raise the quota.`
     );
   }
+  await assertDiskHasRoom({
+    dir: getPeerStagingRoot(),
+    neededBytes: additionalBytes,
+    statfn,
+  });
 }
 
 export async function writeStagedObject(

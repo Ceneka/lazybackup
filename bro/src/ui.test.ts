@@ -46,10 +46,13 @@ describe('LazyBro UI — paired state', () => {
     expect(html).toContain('hostReachable');
     expect(html).toContain('authRevoked');
     expect(html).toContain('needsAttention');
-    expect(html).toContain("removed this connection");
+    expect(html).toContain("doesn't recognise this connection");
+    expect(html).toContain("your stored copies are kept until you disconnect");
     expect(html).toContain("we'll keep trying");
     expect(html).toContain('need more space than you agreed to lend');
     expect(html).toContain('This disk is full');
+    expect(html).toContain('Your disk has less free space than you promised to lend');
+    expect(html).toContain('diskFreeBytes');
     expect(html).toContain('over the limit');
   });
 
@@ -99,5 +102,25 @@ describe('LazyBro UI — safety', () => {
   test('keeps the hidden attribute stronger than component display rules', () => {
     expect(html).toContain('[hidden] {');
     expect(html).toContain('display: none !important;');
+  });
+});
+
+describe('LazyBro UI — transfer speed and retry', () => {
+  test('offers the speed presets and a custom limit between Activity and identity', () => {
+    const speed = html.slice(html.indexOf('id="speedCard"'), html.indexOf('class="card identity"'));
+    expect(speed).toContain('Transfer speed');
+    expect(speed).toContain("Limit how much of your internet your friend's backups use.");
+    for (const label of ['Unlimited', '1 MB/s', '5 MB/s', '10 MB/s', '25 MB/s', '50 MB/s']) {
+      expect(speed).toContain(label);
+    }
+    expect(speed).toContain('id="speedCustomInput"');
+    expect(html.indexOf('id="speedCard"')).toBeGreaterThan(html.indexOf('<h2>Activity</h2>'));
+  });
+
+  test('retry now posts to the existing sync endpoint and is shown on failure', () => {
+    expect(html).toContain('id="retryNow"');
+    expect(html).toContain('"/api/sync"');
+    expect(html).toContain('sync.consecutiveFailures');
+    expect(html).toContain('sync.nextAttemptAt');
   });
 });

@@ -1,6 +1,9 @@
 import fs from 'fs/promises';
 import { createReadStream } from 'fs';
-import { readCappedResponseJson } from '@/lib/net/capped-json';
+import {
+  PEER_CONTROL_JSON_LIMIT,
+  readCappedResponseJson,
+} from '@/lib/net/capped-json';
 import { pinnedFetch, type PinnedRequestInit } from '@/lib/net/pinned-fetch';
 import { peerUrlPolicy } from '@/lib/net/url-guard';
 import { writeCappedResponseToFile } from './capped-body';
@@ -110,4 +113,28 @@ export async function downloadPeerObject(
     destPath: localFilePath,
     maxBytes: PEER_UPLOAD_HARD_CAP_BYTES,
   });
+}
+
+/** Direct transport: list what the remote peer stores for us (GET /api/peers/store). */
+export async function listPeerObjects(
+  peer: PeerRow
+): Promise<Array<{ key: string; size: number; mtime: string }>> {
+  const res = await peerFetch(peer, '/api/peers/store', { method: 'GET' });
+  if (!res.ok) {
+    const err = await readPeerError(res);
+    throw new Error(
+      err.error || `Peer inventory failed (${res.status}) for ${peer.name}`
+    );
+  }
+  const json = (await readCappedResponseJson(res, PEER_CONTROL_JSON_LIMIT)) as {
+    objects?: unknown;
+  };
+  if (!Array.isArray(json.objects)) return [];
+  return json.objects.filter(
+    (o): o is { key: string; size: number; mtime: string } =>
+      !!o &&
+      typeof (o as { key?: unknown }).key === 'string' &&
+      typeof (o as { size?: unknown }).size === 'number' &&
+      typeof (o as { mtime?: unknown }).mtime === 'string'
+  );
 }

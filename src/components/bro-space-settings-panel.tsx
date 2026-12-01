@@ -1,14 +1,21 @@
 "use client"
 
 import {
+  KeyRoundIcon,
   NetworkIcon,
   Settings2Icon,
   UserPlusIcon,
   UsersIcon,
 } from "lucide-react"
+import { format } from "date-fns"
+import Link from "next/link"
 import { useEffect, useState } from "react"
 
 import { BroInviteWizard } from "@/components/bro/bro-invite-wizard"
+import {
+  RecoveryKitDialog,
+  type RecoveryKitDialogPeer,
+} from "@/components/bro/recovery-kit-dialog"
 import { PeerHealthCard } from "@/components/bro/peer-health-card"
 import { WaitingInvitesCard } from "@/components/bro/waiting-invites-card"
 import {
@@ -83,6 +90,7 @@ function Onboarding({ onInvite }: { onInvite: () => void }) {
 export function BroSpaceSettingsPanel() {
   const [wizardOpen, setWizardOpen] = useState(false)
   const [wizardSeed, setWizardSeed] = useState(0)
+  const [kitPeer, setKitPeer] = useState<RecoveryKitDialogPeer | null>(null)
   const peers = usePeers({ wizardOpen })
   const tailscale = useTailscale()
 
@@ -118,11 +126,15 @@ export function BroSpaceSettingsPanel() {
   const renamePeer = async (peerId: string, name: string) => {
     await peers.renamePeer.mutateAsync({ peerId, name })
   }
-  const removePeer = async (peerId: string) => {
-    await peers.removePeer.mutateAsync(peerId)
+  const removePeer = async (peerId: string, deleteNow: boolean) => {
+    await peers.removePeer.mutateAsync({ peerId, deleteNow })
   }
+  const removedPeers = peers.data?.removedPeers ?? []
   const revokePeer = async (peerId: string) => {
     await peers.revokePeer.mutateAsync(peerId)
+  }
+  const syncNow = async (peerId: string) => {
+    await peers.syncNow.mutateAsync(peerId)
   }
 
   return (
@@ -153,7 +165,17 @@ export function BroSpaceSettingsPanel() {
         <CardContent className="space-y-5">
           <QueryState query={peers} dataLabel="Bro Space">
             {activePeers.length === 0 ? (
-              <Onboarding onInvite={() => setWizardOpen(true)} />
+              <>
+                <Onboarding onInvite={() => setWizardOpen(true)} />
+                {allPeers.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    Restoring a lost LazyBackup?{" "}
+                    <Link href="/recover" className="underline underline-offset-4">
+                      Recover from a friend
+                    </Link>
+                  </p>
+                ) : null}
+              </>
             ) : (
               <>
                 <p className="text-sm text-muted-foreground">
@@ -167,13 +189,26 @@ export function BroSpaceSettingsPanel() {
 
                 <div className="space-y-3">
                   {activePeers.map((peer) => (
-                    <PeerHealthCard
-                      key={peer.id}
-                      peer={peer}
-                      onRename={renamePeer}
-                      onRemove={removePeer}
-                      onRevoke={revokePeer}
-                    />
+                    <div key={peer.id} className="space-y-1">
+                      <PeerHealthCard
+                        peer={peer}
+                        onRename={renamePeer}
+                        onRemove={removePeer}
+                        onRevoke={revokePeer}
+                        onSyncNow={syncNow}
+                      />
+                      <div className="flex justify-end">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setKitPeer({ id: peer.id, name: peer.name })}
+                        >
+                          <KeyRoundIcon className="h-4 w-4" />
+                          Recovery kit
+                        </Button>
+                      </div>
+                    </div>
                   ))}
                 </div>
               </>
@@ -193,6 +228,40 @@ export function BroSpaceSettingsPanel() {
                       onRemove={removePeer}
                       onRevoke={revokePeer}
                     />
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {removedPeers.length > 0 ? (
+              <div className="space-y-2 pt-2">
+                <h3 className="text-sm font-medium text-muted-foreground">
+                  Removed — friend’s copies kept until their deadline
+                </h3>
+                <div className="space-y-3">
+                  {removedPeers.map((peer) => (
+                    <div
+                      key={peer.id}
+                      className="flex flex-col gap-3 rounded-lg border border-dashed p-4 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <p className="truncate font-medium">{peer.name}</p>
+                        <p className="text-xs text-muted-foreground">
+                          {peer.purgeAfter
+                            ? `Backups ${peer.name} stored here are kept until ${format(new Date(peer.purgeAfter), "MMM d, yyyy")}, then deleted.`
+                            : "Backups stored here are kept for a while."}
+                        </p>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="w-full sm:w-auto"
+                        disabled={peers.purgePeer.isPending}
+                        onClick={() => peers.purgePeer.mutate(peer.id)}
+                      >
+                        Delete now
+                      </Button>
+                    </div>
                   ))}
                 </div>
               </div>
@@ -443,6 +512,14 @@ export function BroSpaceSettingsPanel() {
         key={wizardSeed}
         open={wizardOpen}
         onOpenChange={setWizardOpen}
+      />
+
+      <RecoveryKitDialog
+        peer={kitPeer}
+        open={kitPeer !== null}
+        onOpenChange={(next) => {
+          if (!next) setKitPeer(null)
+        }}
       />
     </div>
   )

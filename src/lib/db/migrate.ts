@@ -499,6 +499,20 @@ export async function runMigration() {
       );
     `);
 
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS peer_inventory (
+        peer_id TEXT NOT NULL REFERENCES peers(id) ON DELETE CASCADE,
+        object_key TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        mtime INTEGER NOT NULL,
+        reported_at INTEGER NOT NULL
+      );
+    `);
+    await db.run(sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS peer_inventory_peer_key_uq
+        ON peer_inventory(peer_id, object_key)
+    `);
+
     // Bro Space peer status report (C3): peer-reported usage + last delivery error.
     const peerReportInfo = await db.run(sql`PRAGMA table_info(peers)`);
     const peerReportCols = peerReportInfo.rows.map((row: any) => row.name as string);
@@ -509,6 +523,15 @@ export async function runMigration() {
       ['remote_last_sync_at', 'INTEGER'],
       ['remote_app_version', 'TEXT'],
       ['remote_reported_at', 'INTEGER'],
+      // Recovery kit: inbound token plaintext + legacy-pair token rotation.
+      ['inbound_token', 'TEXT'],
+      ['pending_inbound_token', 'TEXT'],
+      ['pending_inbound_token_hash', 'TEXT'],
+      ['remote_disconnected_at', 'INTEGER'],
+      ['purge_after', 'INTEGER'],
+      // Mailbox inventory: session request + friend's last report time (ms).
+      ['inventory_requested_at', 'INTEGER'],
+      ['inventory_reported_at', 'INTEGER'],
     ];
     for (const [name, type] of peerReportColumns) {
       if (!peerReportCols.includes(name)) {

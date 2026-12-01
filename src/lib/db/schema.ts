@@ -1,5 +1,5 @@
 import { relations, sql } from 'drizzle-orm';
-import { integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 // Application settings
 export const settings = sqliteTable('settings', {
@@ -234,6 +234,15 @@ export const peers = sqliteTable('peers', {
   inboundTokenHash: text('inbound_token_hash').notNull(),
   /** First chars of inbound token for UI */
   inboundTokenPrefix: text('inbound_token_prefix').notNull(),
+  /**
+   * Plaintext of the inbound token (recovery kit). Same trust level as
+   * outboundToken. Null on legacy pairs made before this column existed.
+   */
+  inboundToken: text('inbound_token'),
+  /** Legacy-pair rotation in progress: replacement inbound token (plaintext). */
+  pendingInboundToken: text('pending_inbound_token'),
+  /** SHA-256 of pendingInboundToken; accepted alongside inboundTokenHash until promoted. */
+  pendingInboundTokenHash: text('pending_inbound_token_hash'),
   /** Agreed 1:1 quota in bytes (same on both sides) */
   quotaBytes: integer('quota_bytes').notNull(),
   /** Bytes currently stored by the remote peer on this host */
@@ -245,9 +254,18 @@ export const peers = sqliteTable('peers', {
   transport: text('transport', { enum: ['mailbox', 'direct'] })
     .notNull()
     .default('mailbox'),
-  status: text('status', { enum: ['pending', 'active', 'revoked'] })
+  /**
+   * pending = invite not yet accepted; active = paired; revoked = we or the
+   * friend disconnected (friend's copies may still exist); removed = we removed
+   * the friend but kept their stored copies until `purgeAfter`.
+   */
+  status: text('status', { enum: ['pending', 'active', 'revoked', 'removed'] })
     .notNull()
     .default('pending'),
+  /** When the friend's LazyBro/LazyBackup told us it disconnected (ms). */
+  remoteDisconnectedAt: integer('remote_disconnected_at', { mode: 'timestamp_ms' }),
+  /** Status `removed` only: friend's stored copies are deleted after this (ms). */
+  purgeAfter: integer('purge_after', { mode: 'timestamp_ms' }),
   /** Last successful agent ping/work from this peer (soft presence) */
   lastSeenAt: integer('last_seen_at', { mode: 'timestamp' }),
   lastActivityAt: integer('last_activity_at', { mode: 'timestamp' }),
@@ -262,9 +280,33 @@ export const peers = sqliteTable('peers', {
   remoteLastSyncAt: integer('remote_last_sync_at', { mode: 'timestamp' }),
   remoteAppVersion: text('remote_app_version'),
   remoteReportedAt: integer('remote_reported_at', { mode: 'timestamp' }),
+  /** Session asked for the friend's object inventory (cleared when a report lands). */
+  inventoryRequestedAt: integer('inventory_requested_at', { mode: 'timestamp_ms' }),
+  /** When the friend last reported its object inventory for this peer. */
+  inventoryReportedAt: integer('inventory_reported_at', { mode: 'timestamp_ms' }),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });
+
+/**
+ * Objects a peer reported holding for us (mailbox inventory). Replaced wholesale
+ * on each report; used to find instance-backup archives after recovery.
+ */
+export const peerInventory = sqliteTable(
+  'peer_inventory',
+  {
+    peerId: text('peer_id')
+      .notNull()
+      .references(() => peers.id, { onDelete: 'cascade' }),
+    objectKey: text('object_key').notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    /** ms since epoch */
+    mtime: integer('mtime').notNull(),
+    /** ms since epoch of the report that wrote this row */
+    reportedAt: integer('reported_at').notNull(),
+  },
+  (t) => [uniqueIndex('peer_inventory_peer_key_uq').on(t.peerId, t.objectKey)]
+);
 
 /**
  * Recall requests: ask a peer holding an object to upload it back (mailbox restore).

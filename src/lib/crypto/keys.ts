@@ -82,9 +82,14 @@ export async function getActiveAgeKey(): Promise<(typeof ageKeys.$inferSelect) |
 
 export async function encryptionInUse(): Promise<boolean> {
   const rows = await db.query.backupConfigs.findMany({
-    columns: { enableEncryption: true, destinationKind: true },
+    columns: { enableEncryption: true, destinationKind: true, sourceType: true },
   });
-  return rows.some((r) => r.enableEncryption || r.destinationKind === 'peer');
+  // Instance archives on Bro use their passphrase wrap, not the age vault.
+  return rows.some(
+    (r) =>
+      r.enableEncryption ||
+      (r.destinationKind === 'peer' && r.sourceType !== 'lazybackup_instance')
+  );
 }
 
 export async function getEncryptionKeyStatus(): Promise<EncryptionKeyStatus> {

@@ -663,6 +663,33 @@
           <h2>Activity</h2>
           <p id="activity">All caught up.</p>
           <p class="hint" id="activityHint">LazyBro checks in with your friend regularly.</p>
+          <div class="row" id="retryRow" hidden>
+            <button type="button" class="secondary" id="retryNow">Retry now</button>
+          </div>
+          <p class="hint" id="retryMsg" role="status" aria-live="polite"></p>
+        </div>
+
+        <div class="card" id="speedCard">
+          <h2>Transfer speed</h2>
+          <p class="hint">Limit how much of your internet your friend's backups use.</p>
+          <label for="speedSelect" class="hint">Speed</label>
+          <select id="speedSelect">
+            <option value="0">Unlimited</option>
+            <option value="1024">1 MB/s</option>
+            <option value="5120">5 MB/s</option>
+            <option value="10240">10 MB/s</option>
+            <option value="25600">25 MB/s</option>
+            <option value="51200">50 MB/s</option>
+            <option value="custom">Custom</option>
+          </select>
+          <div id="speedCustomRow" hidden>
+            <label for="speedCustomInput" class="hint">Custom limit in MB/s</label>
+            <input id="speedCustomInput" type="number" min="0.1" max="976" step="0.1" inputmode="decimal" aria-describedby="speedMsg" />
+          </div>
+          <div class="row">
+            <button type="button" class="secondary" id="saveSpeed">Save speed</button>
+          </div>
+          <p class="hint" id="speedMsg" role="status" aria-live="polite"></p>
         </div>
 
         <div class="card identity">
@@ -725,6 +752,7 @@
       let chooserAfterPair = false;
       let selectedFolderPath = "";
       let refreshTimer = null;
+      let speedDirty = false;
 
       async function api(path, opts = {}) {
         let res;
@@ -936,6 +964,11 @@
           usage = "You're lending this folder. " + formatBytes(used) + " used.";
           percent = used > 0 ? 100 : 0;
         }
+        // The host disk may hold less free space than the promise we made.
+        const promisedFree = Math.max(0, quota - used);
+        const diskFree = typeof s.diskFreeBytes === "number" ? s.diskFreeBytes : null;
+        const diskShort = !revoked && quota > 0 && diskFree !== null && diskFree < promisedFree;
+        const diskWarning = "Your disk has less free space than you promised to lend (" + formatBytes(diskFree || 0) + " free, " + formatBytes(promisedFree) + " still promised).";
         setText("heroUsage", usage);
         const bar = $("usageBar");
         bar.classList.toggle("over", over && !revoked);
@@ -949,11 +982,17 @@
 
         const alert = $("syncAlert");
         if (revoked) {
-          showAlert(alert, "error", name + " removed this connection. Ask them for a new invite.");
+          showAlert(
+            alert,
+            "error",
+            "Your friend's LazyBackup doesn't recognise this connection. If they're rebuilding their server they may reconnect — your stored copies are kept until you disconnect."
+          );
         } else if (offline) {
           showAlert(alert, "warn", "Can't reach " + name + "'s LazyBackup — we'll keep trying.");
         } else if (attention) {
           showAlert(alert, "warn", attention);
+        } else if (diskShort) {
+          showAlert(alert, "warn", diskWarning);
         } else {
           showAlert(alert, "", "");
         }
@@ -961,6 +1000,7 @@
 
         renderAutostart(s);
         renderActivity(s, name, issue, over);
+        renderSpeed(s);
         renderFolder(s);
       }
 
@@ -1012,8 +1052,33 @@
           activity = issue.attention;
           hint = "LazyBro will try again automatically.";
         }
+        const failures = Number(sync.consecutiveFailures) || 0;
+        if (failures > 0 && !issue.revoked && sync.nextAttemptAt) {
+          hint += " Next try " + timeUntil(sync.nextAttemptAt) + ".";
+        }
         setText("activity", activity);
         setText("activityHint", hint);
+        show($("retryRow"), !issue.revoked && (failures > 0 || Boolean(issue.raw)));
+      }
+
+      function timeUntil(iso) {
+        if (!iso) return "";
+        const ms = new Date(iso).getTime() - Date.now();
+        if (!Number.isFinite(ms) || ms <= 0) return "soon";
+        const minutes = Math.round(ms / 60000);
+        if (minutes < 1) return "in under a minute";
+        if (minutes < 60) return "in " + minutes + " min";
+        return "in about " + Math.round(minutes / 60) + " h";
+      }
+
+      function renderSpeed(s) {
+        // Don't overwrite a half-made choice while the friend is editing it.
+        if (speedDirty || $("speedCard").contains(document.activeElement)) return;
+        const kbps = Number(s.config.maxTransferKBps) || 0;
+        const preset = ["0", "1024", "5120", "10240", "25600", "51200"].includes(String(kbps));
+        $("speedSelect").value = preset ? String(kbps) : "custom";
+        $("speedCustomInput").value = preset || !kbps ? "" : String(Math.round((kbps / 1024) * 10) / 10);
+        show($("speedCustomRow"), !preset);
       }
 
       function renderFolder(s) {
@@ -1329,6 +1394,55 @@
           await refresh();
         } catch (error) {
           message.textContent = error.message;
+        }
+      });
+
+      $("speedSelect").addEventListener("change", () => {
+        speedDirty = true;
+        show($("speedCustomRow"), $("speedSelect").value === "custom");
+      });
+      $("speedCustomInput").addEventListener("input", () => {
+        speedDirty = true;
+      });
+
+      $("saveSpeed").addEventListener("click", async () => {
+        const message = $("speedMsg");
+        let kbps;
+        if ($("speedSelect").value === "custom") {
+          const mb = Number($("speedCustomInput").value);
+          if (!Number.isFinite(mb) || mb <= 0 || mb > 976) {
+            setText("speedMsg", "Enter a speed between 0.1 and 976 MB/s.");
+            return;
+          }
+          kbps = Math.round(mb * 1024);
+        } else {
+          kbps = Number($("speedSelect").value);
+        }
+        try {
+          await api("/api/config", {
+            method: "POST",
+            body: JSON.stringify({ maxTransferKBps: kbps }),
+          });
+          speedDirty = false;
+          setText("speedMsg", kbps ? "Saved. Limited to " + (kbps / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 }) + " MB/s." : "Saved. No limit.");
+          await refresh();
+        } catch (error) {
+          setText("speedMsg", error.message);
+        }
+      });
+
+      $("retryNow").addEventListener("click", async () => {
+        const button = $("retryNow");
+        button.disabled = true;
+        setText("retryMsg", "Checking…");
+        try {
+          await api("/api/sync", { method: "POST" });
+          setText("retryMsg", "Checked just now.");
+        } catch (error) {
+          setText("retryMsg", error.message);
+        } finally {
+          button.disabled = false;
+          await refresh();
         }
       });
 

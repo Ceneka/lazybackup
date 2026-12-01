@@ -1,4 +1,4 @@
-import { and, eq, inArray, like } from 'drizzle-orm';
+import { and, eq, inArray, isNull, like, lt, ne, or } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { timingSafeEqual } from 'crypto';
 import { db } from '@/lib/db';
@@ -28,7 +28,13 @@ import {
   hashPeerToken,
   type InvitePayload,
 } from './tokens';
-import { INSTANCE_BASE_URL_KEY, gbToBytes, redactPeer, type PeerPublic } from './types';
+import {
+  INSTANCE_BASE_URL_KEY,
+  PEER_REMOVED_GRACE_MS,
+  gbToBytes,
+  redactPeer,
+  type PeerPublic,
+} from './types';
 import { parsePeerArtifactPath } from './delivery-state';
 import fs from 'fs/promises';
 import path from 'path';
@@ -79,7 +85,8 @@ export async function setInstanceBaseUrl(url: string): Promise<void> {
 }
 
 export async function listPeers(): Promise<PeerPublic[]> {
-  const rows = await db.query.peers.findMany();
+  // Removed friends live in their own list (listRemovedPeers); they are not active.
+  const rows = await db.query.peers.findMany({ where: ne(peers.status, 'removed') });
   // History rows can still be `mailboxPending` for a few ms after the ACK
   // removed the staged file (ACK wins the race before the success row exists).
   // Keep this slim: /api/peers polls every 15 s, so pulling log_output /
@@ -243,18 +250,86 @@ async function dirBytes(dir: string): Promise<number> {
 export type RemovePeerResult = {
   removed: true;
   disabledBackups: number;
+  /** Bytes deleted immediately (our staging/recall, and friend copies when not kept). */
   freedBytes: number;
+  /** Friend's stored copies kept on disk (0 when none or deleted now). */
+  keptBytes: number;
+  /** When the kept copies are deleted; null when nothing is kept. */
+  keptUntil: Date | null;
 };
 
+export type RemovePeerOptions = {
+  /** Delete the friend's stored copies now instead of keeping them for the grace period. */
+  deleteNow?: boolean;
+};
+
+/** Best-effort notice to a full-LB friend that we removed the pairing. */
+const REMOTE_NOTIFY_TIMEOUT_MS = 5_000;
+
+async function notifyRemoteDisconnect(remoteBaseUrl: string, token: string): Promise<boolean> {
+  try {
+    const url = `${remoteBaseUrl.replace(/\/+$/, '')}/api/peers/agent/disconnect`;
+    const res = await pinnedFetch(url, peerUrlPolicy(), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(REMOTE_NOTIFY_TIMEOUT_MS),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Delete the friend's stored copies and the peer row (no grace period). */
+async function purgeRemovedRow(peerId: string): Promise<number> {
+  const freed = await dirBytes(peerDataDir(peerId));
+  await fs.rm(peerDataDir(peerId), { recursive: true, force: true }).catch(() => {});
+  await db.delete(peerRecalls).where(eq(peerRecalls.peerId, peerId));
+  await db.delete(peerDeletes).where(eq(peerDeletes.peerId, peerId));
+  await db
+    .update(peerInvites)
+    .set({ peerId: null })
+    .where(eq(peerInvites.peerId, peerId));
+  await db.delete(peers).where(eq(peers.id, peerId));
+  return freed;
+}
+
 /**
- * Fully remove a paired peer from this host:
- * revoke it (stop dialing), disable backups that point to it, purge staged /
- * inbound / recall data + rows, and delete the peer row.
+ * Remove a paired peer from this host:
+ * revoke it (stop dialing), disable backups that point to it, delete OUR
+ * staging / recall data immediately, and keep the friend's stored copies
+ * (`data` dir) for PEER_REMOVED_GRACE_MS unless `deleteNow` is set.
+ * A kept friend stays as status `removed` (never authenticated, never synced).
  */
-export async function removePeer(peerId: string): Promise<RemovePeerResult | null> {
+export async function removePeer(
+  peerId: string,
+  options: RemovePeerOptions = {}
+): Promise<RemovePeerResult | null> {
   const peer = await db.query.peers.findFirst({ where: eq(peers.id, peerId) });
   if (!peer) return null;
 
+  if (peer.status === 'removed') {
+    // Already removed: only the explicit purge path changes anything.
+    const kept = await dirBytes(peerDataDir(peerId));
+    if (!options.deleteNow) {
+      return {
+        removed: true,
+        disabledBackups: 0,
+        freedBytes: 0,
+        keptBytes: kept,
+        keptUntil: peer.purgeAfter ?? null,
+      };
+    }
+    const freed = await purgeRemovedRow(peerId);
+    return { removed: true, disabledBackups: 0, freedBytes: freed, keptBytes: 0, keptUntil: null };
+  }
+
+  // Capture before revoking: revokePeer clears the outbound token.
+  const outboundToken = peer.outboundToken;
+  const remoteBaseUrl = peer.remoteBaseUrl.trim();
+  if (remoteBaseUrl && outboundToken) {
+    await notifyRemoteDisconnect(remoteBaseUrl, outboundToken);
+  }
   if (peer.status === 'active') {
     await revokePeer(peerId);
   }
@@ -274,16 +349,19 @@ export async function removePeer(peerId: string): Promise<RemovePeerResult | nul
       .where(eq(backupConfigs.destinationPeerId, peerId));
   }
 
-  const dirs = [
-    peerStagingDir(peerId),
-    peerStagingTempDir(peerId),
-    peerDataDir(peerId),
-    peerRecallDir(peerId),
-  ];
+  // Our own staging / recall data is never kept: it can't be served after removal.
+  const dirs = [peerStagingDir(peerId), peerStagingTempDir(peerId), peerRecallDir(peerId)];
   let freedBytes = 0;
   for (const dir of dirs) {
     freedBytes += await dirBytes(dir);
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+  // The friend's stored copies (`data`) are kept for the grace period when present.
+  const storedBytes = await dirBytes(peerDataDir(peerId));
+  const keepStored = !options.deleteNow && storedBytes > 0;
+  if (!keepStored) {
+    freedBytes += storedBytes;
+    await fs.rm(peerDataDir(peerId), { recursive: true, force: true }).catch(() => {});
   }
 
   // Artifacts of a removed peer can never be recalled again: mark their history
@@ -316,13 +394,65 @@ export async function removePeer(peerId: string): Promise<RemovePeerResult | nul
     .update(peerInvites)
     .set({ peerId: null })
     .where(eq(peerInvites.peerId, peerId));
-  await db.delete(peers).where(eq(peers.id, peerId));
 
+  if (keepStored) {
+    const purgeAfter = new Date(Date.now() + PEER_REMOVED_GRACE_MS);
+    await db
+      .update(peers)
+      .set({ status: 'removed', purgeAfter, outboundToken: null, updatedAt: new Date() })
+      .where(eq(peers.id, peerId));
+    return {
+      removed: true,
+      disabledBackups: affectedConfigs.length,
+      freedBytes,
+      keptBytes: storedBytes,
+      keptUntil: purgeAfter,
+    };
+  }
+
+  await db.delete(peers).where(eq(peers.id, peerId));
   return {
     removed: true,
     disabledBackups: affectedConfigs.length,
     freedBytes,
+    keptBytes: 0,
+    keptUntil: null,
   };
+}
+
+/** Removed friends whose stored copies are still kept (for the settings list). */
+export async function listRemovedPeers(): Promise<PeerPublic[]> {
+  const rows = await db.query.peers.findMany({ where: eq(peers.status, 'removed') });
+  return rows.map((row) => redactPeer(row));
+}
+
+/**
+ * Delete a removed friend's stored copies now. Returns null when `peerId` is
+ * not a removed friend (so a stray id can never purge an active peer).
+ */
+export async function purgeRemovedPeer(
+  peerId: string
+): Promise<{ freedBytes: number } | null> {
+  const row = await db.query.peers.findFirst({
+    where: and(eq(peers.id, peerId), eq(peers.status, 'removed')),
+  });
+  if (!row) return null;
+  return { freedBytes: await purgeRemovedRow(peerId) };
+}
+
+/**
+ * Sweep: delete removed friends whose grace period ended. Cheap when nothing
+ * is due (one indexed-by-status query). Returns how many friends were purged.
+ */
+export async function purgeExpiredRemovedPeers(now: number = Date.now()): Promise<number> {
+  const due = await db.query.peers.findMany({
+    where: and(eq(peers.status, 'removed'), lt(peers.purgeAfter, new Date(now))),
+    columns: { id: true },
+  });
+  for (const row of due) {
+    await purgeRemovedRow(row.id);
+  }
+  return due.length;
 }
 
 export async function createInvite(options: {
@@ -487,8 +617,11 @@ export async function acceptInvite(options: {
     remoteBaseUrl: storedRemoteUrl,
     remotePeerId: remote.peerId,
     outboundToken: remote.inboundToken,
+    inboundToken: ourInbound.token,
     inboundTokenHash: ourInbound.hash,
     inboundTokenPrefix: ourInbound.prefix,
+    pendingInboundToken: null,
+    pendingInboundTokenHash: null,
     quotaBytes: payload.q,
     transport: 'mailbox' as const,
     status: 'active' as const,
@@ -609,8 +742,11 @@ export async function completePairFromAcceptor(body: {
     remoteBaseUrl: storedAcceptorUrl,
     remotePeerId: body.acceptor.peerId,
     outboundToken: body.acceptor.inboundToken,
+    inboundToken: ourInbound.token,
     inboundTokenHash: ourInbound.hash,
     inboundTokenPrefix: ourInbound.prefix,
+    pendingInboundToken: null,
+    pendingInboundTokenHash: null,
     quotaBytes: invite.quotaBytes,
     transport: 'mailbox' as const,
     status: 'active' as const,
@@ -651,9 +787,20 @@ export async function completePairFromAcceptor(body: {
   };
 }
 
-export async function verifyPeerBearer(
+export type PeerBearerAuth = {
+  /** Peer row as read during authentication (pre-promotion for pending tokens). */
+  peer: typeof peers.$inferSelect;
+  /** Which inbound token the caller presented. */
+  via: 'current' | 'pending';
+};
+
+/**
+ * Authenticate a friend's `lbpeer_` bearer. Accepts the current inbound token
+ * or a pending rotation token; presenting the pending token promotes it.
+ */
+export async function authenticatePeerBearer(
   authorizationHeader?: string | null
-): Promise<typeof peers.$inferSelect | null> {
+): Promise<PeerBearerAuth | null> {
   if (!authorizationHeader) return null;
   const m = authorizationHeader.match(/^Bearer\s+(.+)$/i);
   if (!m?.[1]) return null;
@@ -661,9 +808,98 @@ export async function verifyPeerBearer(
   if (!token.startsWith('lbpeer_')) return null;
   const hash = hashPeerToken(token);
   const row = await db.query.peers.findFirst({
-    where: and(eq(peers.inboundTokenHash, hash), eq(peers.status, 'active')),
+    where: and(
+      eq(peers.status, 'active'),
+      or(eq(peers.inboundTokenHash, hash), eq(peers.pendingInboundTokenHash, hash))
+    ),
   });
-  return row ?? null;
+  if (!row) return null;
+  if (row.inboundTokenHash === hash) {
+    return { peer: row, via: 'current' };
+  }
+
+  // Pending token presented: promote it. The conditional update makes a
+  // concurrent promotion of the same token apply only once.
+  const pendingPlain = row.pendingInboundToken;
+  const promoted = await db
+    .update(peers)
+    .set({
+      inboundTokenHash: hash,
+      inboundToken: pendingPlain,
+      inboundTokenPrefix: pendingPlain
+        ? pendingPlain.slice(0, 12) + '…'
+        : row.inboundTokenPrefix,
+      pendingInboundToken: null,
+      pendingInboundTokenHash: null,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(peers.id, row.id),
+        eq(peers.pendingInboundTokenHash, hash),
+        eq(peers.status, 'active')
+      )
+    )
+    .returning({ id: peers.id });
+  if (promoted.length > 0) {
+    return { peer: row, via: 'pending' };
+  }
+
+  // Lost a race: a concurrent request already promoted this token.
+  const fresh = await db.query.peers.findFirst({
+    where: and(
+      eq(peers.id, row.id),
+      eq(peers.inboundTokenHash, hash),
+      eq(peers.status, 'active')
+    ),
+  });
+  return fresh ? { peer: fresh, via: 'pending' } : null;
+}
+
+export async function verifyPeerBearer(
+  authorizationHeader?: string | null
+): Promise<typeof peers.$inferSelect | null> {
+  const auth = await authenticatePeerBearer(authorizationHeader);
+  return auth?.peer ?? null;
+}
+
+/**
+ * Legacy pairs have no plaintext inbound token. Mint a replacement that the
+ * friend learns via `rotateToken` on its next ping/work. Idempotent: a second
+ * call while pending returns started=false and keeps the same token.
+ */
+export async function startInboundTokenRotation(
+  peerId: string
+): Promise<{ started: boolean }> {
+  const next = generatePeerToken();
+  const updated = await db
+    .update(peers)
+    .set({
+      pendingInboundToken: next.token,
+      pendingInboundTokenHash: next.hash,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(peers.id, peerId),
+        eq(peers.status, 'active'),
+        isNull(peers.pendingInboundTokenHash)
+      )
+    )
+    .returning({ id: peers.id });
+  return { started: updated.length > 0 };
+}
+
+/**
+ * Extra response fields for a caller that authenticated with the CURRENT inbound
+ * token while a rotation is pending. A caller that presented the pending token
+ * was already promoted and needs no hint.
+ */
+export function rotationHintFor(auth: PeerBearerAuth): { rotateToken?: string } {
+  if (auth.via === 'current' && auth.peer.pendingInboundToken) {
+    return { rotateToken: auth.peer.pendingInboundToken };
+  }
+  return {};
 }
 
 export async function touchPeerSeen(peerId: string): Promise<void> {
@@ -677,5 +913,22 @@ export async function revokePeer(peerId: string): Promise<void> {
   await db
     .update(peers)
     .set({ status: 'revoked', updatedAt: new Date(), outboundToken: null })
+    .where(eq(peers.id, peerId));
+}
+
+/**
+ * The friend's app told us it disconnected (`POST /api/peers/agent/disconnect`).
+ * Revoke the row and remember when; the friend's copies are not ours to delete.
+ */
+export async function markRemoteDisconnected(peerId: string): Promise<void> {
+  const now = new Date();
+  await db
+    .update(peers)
+    .set({
+      status: 'revoked',
+      remoteDisconnectedAt: now,
+      outboundToken: null,
+      updatedAt: now,
+    })
     .where(eq(peers.id, peerId));
 }

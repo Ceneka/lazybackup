@@ -71,6 +71,7 @@ function testCfg(dir: string, quotaBytes: number): BroConfig {
     port: 3789,
     label: 'test',
     pollIntervalMs: 45_000,
+    maxTransferKBps: 0,
     hostBaseUrl: 'http://host.test:3000',
     outboundToken: 'lbpeer_' + 'a'.repeat(64),
     localPeerId: 'local',

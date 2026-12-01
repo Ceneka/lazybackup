@@ -26,6 +26,11 @@ await client.execute(`
     outbound_token TEXT,
     inbound_token_hash TEXT NOT NULL,
     inbound_token_prefix TEXT NOT NULL,
+    inventory_requested_at INTEGER,
+    inventory_reported_at INTEGER,
+    inbound_token TEXT,
+    pending_inbound_token TEXT,
+    pending_inbound_token_hash TEXT,
     quota_bytes INTEGER NOT NULL,
     used_bytes INTEGER NOT NULL DEFAULT 0,
     transport TEXT NOT NULL DEFAULT 'mailbox',
@@ -38,6 +43,8 @@ await client.execute(`
     remote_last_sync_at INTEGER,
     remote_app_version TEXT,
     remote_reported_at INTEGER,
+    remote_disconnected_at INTEGER,
+    purge_after INTEGER,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
   )

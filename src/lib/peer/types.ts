@@ -10,7 +10,7 @@ export type PeerPublic = {
   quotaBytes: number;
   usedBytes: number;
   transport: 'mailbox' | 'direct';
-  status: string;
+  status: PeerStatusValue;
   inboundTokenPrefix: string;
   lastSeenAt: Date | null;
   lastActivityAt: Date | null;
@@ -31,11 +31,21 @@ export type PeerPublic = {
   remoteLastSyncAt: Date | null;
   remoteAppVersion: string | null;
   remoteReportedAt: Date | null;
+  /** Friend told us it disconnected (LazyBro notice or full-LB disconnect). */
+  remoteDisconnectedAt: Date | null;
+  /** Status `removed`: friend's stored copies are deleted after this instant. */
+  purgeAfter: Date | null;
   createdAt: Date;
   updatedAt: Date;
 };
 
 export const PEER_ONLINE_WINDOW_MS = 90_000;
+
+/** Mirrors the `peers.status` column enum. */
+export type PeerStatusValue = PeerRow['status'];
+
+/** Grace period before we delete a removed friend's stored copies. */
+export const PEER_REMOVED_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function redactPeer(
   peer: PeerRow,
@@ -71,6 +81,8 @@ export function redactPeer(
     remoteLastSyncAt: peer.remoteLastSyncAt ?? null,
     remoteAppVersion: peer.remoteAppVersion ?? null,
     remoteReportedAt: peer.remoteReportedAt ?? null,
+    remoteDisconnectedAt: peer.remoteDisconnectedAt ?? null,
+    purgeAfter: peer.purgeAfter ?? null,
     createdAt: peer.createdAt,
     updatedAt: peer.updatedAt,
   };

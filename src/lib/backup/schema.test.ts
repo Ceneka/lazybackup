@@ -437,7 +437,25 @@ describe('backupConfigSchema', () => {
     expect(result.success).toBe(false);
   });
 
-  test('rejects lazybackup_instance to peer', () => {
+  test('accepts lazybackup_instance to peer with passphrase and no age encrypt', () => {
+    const parsed = backupConfigSchema.parse({
+      sourceKind: 'local',
+      destinationKind: 'peer',
+      destinationPeerId: 'peer1',
+      name: 'LB peer',
+      sourceType: 'lazybackup_instance',
+      sourcePath: 'lazybackup-instance',
+      destinationPath: 'backups',
+      schedule: '0 0 * * *',
+      enableEncryption: true,
+      instanceBackupPassphrase: 'secret-pass-12',
+    });
+    expect(parsed.destinationKind).toBe('peer');
+    expect(parsed.destinationPeerId).toBe('peer1');
+    expect(parsed.enableEncryption).toBe(false);
+  });
+
+  test('rejects lazybackup_instance to peer without passphrase', () => {
     const result = backupConfigSchema.safeParse({
       sourceKind: 'local',
       destinationKind: 'peer',
@@ -449,6 +467,21 @@ describe('backupConfigSchema', () => {
       schedule: '0 0 * * *',
     });
     expect(result.success).toBe(false);
+  });
+
+  test('forces age encryption for a regular path to peer', () => {
+    const parsed = backupConfigSchema.parse({
+      sourceKind: 'local',
+      destinationKind: 'peer',
+      destinationPeerId: 'peer1',
+      name: 'Files peer',
+      sourceType: 'path',
+      sourcePath: '/var/www',
+      destinationPath: 'backups',
+      schedule: '0 0 * * *',
+      enableEncryption: false,
+    });
+    expect(parsed.enableEncryption).toBe(true);
   });
 });
 

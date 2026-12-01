@@ -1,4 +1,5 @@
 import { PeerUploadLimitError } from './upload-limit';
+import { PeerDiskFullError } from './disk';
 
 /**
  * Peer upload handlers previously returned raw fs error messages, leaking
@@ -10,6 +11,9 @@ export function publicUploadErrorMessage(error: unknown): {
   message: string;
 } {
   if (error instanceof PeerUploadLimitError) {
+    return { status: error.status, message: error.message };
+  }
+  if (error instanceof PeerDiskFullError) {
     return { status: error.status, message: error.message };
   }
   const message = error instanceof Error ? error.message : '';

@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { randomBytes } from 'crypto';
+import { clampTransferKBps } from './throttle';
 
 export type BroConfig = {
   dataDir: string;
@@ -9,6 +10,8 @@ export type BroConfig = {
   port: number;
   label: string;
   pollIntervalMs: number;
+  /** Shared cap on upload + download speed in KB/s (1 MB/s = 1024). 0 = unlimited. */
+  maxTransferKBps: number;
   /** Host LazyBackup base URL after pairing */
   hostBaseUrl: string | null;
   outboundToken: string | null;
@@ -35,6 +38,7 @@ const DEFAULTS: BroConfig = {
   // No product-name default: the friend must enter a person's name (B13).
   label: '',
   pollIntervalMs: 45_000,
+  maxTransferKBps: 0,
   hostBaseUrl: null,
   outboundToken: null,
   localPeerId: null,
@@ -107,6 +111,7 @@ export function loadConfig(): BroConfig {
   const cfg: BroConfig = {
     ...DEFAULTS,
     ...loaded,
+    maxTransferKBps: clampTransferKBps(loaded.maxTransferKBps),
     dataDir,
     shareDir,
     port: Number(process.env.LAZYBRO_PORT || loaded.port || DEFAULTS.port),

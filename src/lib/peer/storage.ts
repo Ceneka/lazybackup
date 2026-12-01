@@ -6,6 +6,7 @@ import { db } from '@/lib/db';
 import { peers } from '@/lib/db/schema';
 import { moveCappedTempToDest, writeCappedBodyToTempFile } from './capped-body';
 import { withPeerLock } from './peer-lock';
+import { assertDiskHasRoom, type StatfsFn } from './disk';
 
 export function getPeerStorageRoot(): string {
   const root = process.env.BACKUP_STORAGE_PATH || './backups';
@@ -90,7 +91,8 @@ export async function assertPeerQuota(
   peerId: string,
   quotaBytes: number,
   additionalBytes: number,
-  replacingObjectKey?: string
+  replacingObjectKey?: string,
+  statfn?: StatfsFn
 ): Promise<void> {
   const usage = await dirStats(peerDataDir(peerId));
   if (usage.files >= MAX_PEER_OBJECTS) {
@@ -108,6 +110,11 @@ export async function assertPeerQuota(
       `Peer quota exceeded: need ${additionalBytes} bytes, only ${remain} bytes remaining of ${quotaBytes}`
     );
   }
+  await assertDiskHasRoom({
+    dir: getPeerStorageRoot(),
+    neededBytes: additionalBytes,
+    statfn,
+  });
 }
 
 async function commitPeerObjectFile(
@@ -131,10 +138,11 @@ export async function ingestPeerObjectUpload(options: {
   quotaBytes: number;
   declaredBytes: number;
   body: ReadableStream<Uint8Array> | null;
+  statfn?: StatfsFn;
 }): Promise<{ size: number; usedBytes: number; sha256: string }> {
-  const { peerId, objectKey, quotaBytes, declaredBytes, body } = options;
+  const { peerId, objectKey, quotaBytes, declaredBytes, body, statfn } = options;
   return withPeerLock(peerId, async () => {
-    await assertPeerQuota(peerId, quotaBytes, declaredBytes, objectKey);
+    await assertPeerQuota(peerId, quotaBytes, declaredBytes, objectKey, statfn);
     const ingested = await writeCappedBodyToTempFile(body, declaredBytes);
     try {
       if (ingested.size !== declaredBytes) {
@@ -159,10 +167,11 @@ export async function writePeerObject(
   peerId: string,
   objectKey: string,
   data: Buffer,
-  quotaBytes: number
+  quotaBytes: number,
+  statfn?: StatfsFn
 ): Promise<{ size: number; usedBytes: number }> {
   return withPeerLock(peerId, async () => {
-    await assertPeerQuota(peerId, quotaBytes, data.byteLength, objectKey);
+    await assertPeerQuota(peerId, quotaBytes, data.byteLength, objectKey, statfn);
     const dest = peerObjectPath(peerId, objectKey);
     await fs.mkdir(path.dirname(dest), { recursive: true });
     await fs.writeFile(dest, data);

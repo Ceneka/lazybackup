@@ -1,9 +1,11 @@
 import fs from 'fs/promises';
 import pkg from '../package.json';
-import type { BroConfig } from './config';
+import { objectsDir, saveConfig, type BroConfig } from './config';
+import { assertDiskRoom } from './disk';
 import {
   MAX_BRO_OBJECTS,
   getObject,
+  listObjects,
   objectCount,
   objectFilePath,
   unlinkObject,
@@ -11,6 +13,8 @@ import {
   usedBytes,
 } from './db';
 import { readCappedJson } from './json-limit';
+import { syncDelayMs } from './backoff';
+import { createSyncLoop } from './sync-schedule';
 import { createSingleFlight } from './single-flight';
 import { BRO_OBJECT_HARD_CAP_BYTES, streamResponseToFile } from './stream';
 import { safeRemoteFetch, type RemoteRequestInit } from './remote';
@@ -31,6 +35,10 @@ export type SyncStatus = {
   pendingRecalls: number;
   usedBytes: number;
   quotaBytes: number;
+  /** Passes in a row that failed to reach the host (network, timeout, 5xx). */
+  consecutiveFailures: number;
+  /** When the loop next runs on its own (ISO), null while a pass is running. */
+  nextAttemptAt: string | null;
 };
 
 let status: SyncStatus = {
@@ -44,7 +52,12 @@ let status: SyncStatus = {
   pendingRecalls: 0,
   usedBytes: 0,
   quotaBytes: 0,
+  consecutiveFailures: 0,
+  nextAttemptAt: null,
 };
+
+/** Set by applyFailure during a pass: the host could not be reached. */
+let passFailed = false;
 
 export function getSyncStatus(cfg: BroConfig): SyncStatus {
   return {
@@ -166,6 +179,25 @@ async function hostFetch(
   });
 }
 
+/**
+ * Report every object in the local index to the host. Best effort: the host
+ * keeps asking (`inventory: true`) until a report lands, so a failure here is
+ * retried on the next pass.
+ */
+async function sendInventory(cfg: BroConfig): Promise<void> {
+  const objects = listObjects(cfg).map((o) => ({
+    key: o.key,
+    size: o.size,
+    mtime: Math.max(0, Date.parse(o.mtime) || 0),
+  }));
+  await hostFetch(cfg, '/api/peers/agent/inventory', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ objects }),
+    signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
+  }).catch(() => null);
+}
+
 export type ControlFailure = {
   hostReachable: boolean;
   authRevoked: boolean;
@@ -179,7 +211,7 @@ const AUTH_REVOKED_MESSAGE =
 /**
  * Classify a non-OK ping/work response.
  * - 401/403 = the friend revoked the pair, not a network problem.
- * - 5xx = host unreachable/broken (retry with backoff).
+ * - 5xx = host unreachable/broken (retried on the backoff schedule, see syncDelayMs).
  * - other 4xx = reachable but this client needs attention.
  */
 export function classifyControlResponse(
@@ -240,7 +272,38 @@ export function summarizeItemErrors(errors: string[]): {
   };
 }
 
+const ROTATED_PEER_TOKEN = /^lbpeer_[0-9a-f]{64}$/;
+
+/**
+ * The host may offer a replacement bearer while it rotates our inbound token
+ * (legacy pairs). Returns it only when it is well-formed.
+ */
+export function parseRotatedToken(body: unknown): string | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const value = (body as { rotateToken?: unknown }).rotateToken;
+  if (typeof value !== 'string' || !ROTATED_PEER_TOKEN.test(value)) return null;
+  return value;
+}
+
+/** Adopt a host-offered token: used for later requests and persisted to config. */
+export function applyRotatedToken(cfg: BroConfig, body: unknown): boolean {
+  const next = parseRotatedToken(body);
+  if (!next || next === cfg.outboundToken) return false;
+  cfg.outboundToken = next;
+  try {
+    saveConfig(cfg);
+  } catch (err) {
+    // The host already promoted the token; keep using it this session.
+    console.warn(
+      '[lazybro] could not persist rotated token:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+  return true;
+}
+
 function applyFailure(next: ControlFailure): void {
+  if (!next.hostReachable && !next.authRevoked) passFailed = true;
   status.hostReachable = next.hostReachable;
   status.authRevoked = next.authRevoked;
   status.needsAttention = next.needsAttention;
@@ -306,6 +369,17 @@ async function sendStatusReport(cfg: BroConfig): Promise<void> {
 }
 
 async function runSyncOnce(cfg: BroConfig): Promise<SyncStatus> {
+  passFailed = false;
+  try {
+    await runSyncPass(cfg);
+  } finally {
+    // Unpaired passes report no failure, so this also resets the backoff.
+    status.consecutiveFailures = passFailed ? status.consecutiveFailures + 1 : 0;
+  }
+  return getSyncStatus(cfg);
+}
+
+async function runSyncPass(cfg: BroConfig): Promise<SyncStatus> {
   if (!cfg.hostBaseUrl || !cfg.outboundToken) {
     status.hostReachable = false;
     status.authRevoked = false;
@@ -332,6 +406,10 @@ async function runSyncOnce(cfg: BroConfig): Promise<SyncStatus> {
     status.hostReachable = true;
     status.lastPingAt = new Date().toISOString();
     status.lastError = null;
+    applyRotatedToken(
+      cfg,
+      await readCappedJson(ping, PEER_CONTROL_JSON_LIMIT).catch(() => null)
+    );
 
     const workRes = await hostFetch(cfg, '/api/peers/agent/work', {
       signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
@@ -351,7 +429,15 @@ async function runSyncOnce(cfg: BroConfig): Promise<SyncStatus> {
       recalls: Array<{ id: string; objectKey: string }>;
       deletes?: Array<{ key: string }>;
       recallChunkMaxBytes?: number;
+      rotateToken?: unknown;
+      inventory?: boolean;
     };
+    applyRotatedToken(cfg, work);
+
+    // Host asked what we hold: answer before the pass does any transfers.
+    if (work.inventory === true) {
+      await sendInventory(cfg);
+    }
 
     // Hosts that advertise a chunk size accept large recalls in pieces; older
     // hosts only take a single body (capped by their own proxy/middleware).
@@ -383,6 +469,7 @@ async function runSyncOnce(cfg: BroConfig): Promise<SyncStatus> {
           continue;
         }
         await assertQuota(cfg, pull.size, pull.key);
+        await assertDiskRoom({ dir: objectsDir(cfg), neededBytes: pull.size });
         const dest = objectFilePath(cfg, pull.key);
         const downloaded = await streamResponseToFile({
           response: getRes,
@@ -487,6 +574,7 @@ async function runSyncOnce(cfg: BroConfig): Promise<SyncStatus> {
     await sendStatusReport(cfg);
   } catch (err) {
     // Reached but unexpected (bad work JSON, etc.): retryable, not offline.
+    passFailed = true;
     status.hostReachable = true;
     status.needsAttention = true;
     status.lastError = err instanceof Error ? err.message : String(err);
@@ -498,19 +586,40 @@ async function runSyncOnce(cfg: BroConfig): Promise<SyncStatus> {
 /** Serialized sync pass (one at a time; overlapping ticks reuse the run). */
 export const syncOnce = createSingleFlight(runSyncOnce);
 
-export function startSyncLoop(cfg: BroConfig, getCfg: () => BroConfig): void {
-  const tick = async () => {
-    const c = getCfg();
-    await syncOnce(c);
-    // Optional folder backup
-    try {
-      const { maybeRunFolderBackup } = await import('./backup/push');
-      await maybeRunFolderBackup(c, getCfg);
-    } catch (err) {
-      console.warn('[lazybro] folder backup:', err instanceof Error ? err.message : err);
-    }
-  };
+let syncLoop: { wake(): Promise<void> } | null = null;
 
-  void tick();
-  setInterval(() => void tick(), Math.max(10_000, cfg.pollIntervalMs));
+/**
+ * Sync pass on a backoff-aware timer: normal interval while healthy, doubling
+ * per failed pass (capped) while the host is unreachable.
+ */
+export function startSyncLoop(_cfg: BroConfig, getCfg: () => BroConfig): void {
+  const baseMs = () => Math.max(10_000, getCfg().pollIntervalMs);
+  syncLoop = createSyncLoop({
+    run: async () => {
+      const c = getCfg();
+      await syncOnce(c);
+      // Optional folder backup
+      try {
+        const { maybeRunFolderBackup } = await import('./backup/push');
+        await maybeRunFolderBackup(c, getCfg);
+      } catch (err) {
+        console.warn('[lazybro] folder backup:', err instanceof Error ? err.message : err);
+      }
+    },
+    delayMs: () => syncDelayMs(baseMs(), status.consecutiveFailures),
+    onSchedule: (atMs) => {
+      status.nextAttemptAt = atMs === null ? null : new Date(atMs).toISOString();
+    },
+    onError: (err) => console.warn('[lazybro] sync loop:', err instanceof Error ? err.message : err),
+  });
+  void syncLoop.wake();
+}
+
+/**
+ * "Retry now": clear the backoff and run a pass immediately. The pass goes
+ * through the loop, so it never overlaps a pass that is already running.
+ */
+export function requestSyncNow(): void {
+  status.consecutiveFailures = 0;
+  if (syncLoop) void syncLoop.wake();
 }

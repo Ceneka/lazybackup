@@ -222,12 +222,11 @@ export const backupConfigSchema = backupConfigObjectSchema
           path: ['instanceBackupPassphrase'],
         });
       }
-      if (data.destinationKind === 'peer') {
+      if (data.destinationKind === 'peer' && !passphrase) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message:
-            'Instance backups cannot use Bro destinations (use passphrase wrap or a trusted path/S3/server)',
-          path: ['destinationKind'],
+          message: 'Bro destinations require an archive passphrase for instance backups',
+          path: ['instanceBackupPassphrase'],
         });
       }
     }
@@ -346,6 +345,7 @@ export const backupConfigSchema = backupConfigObjectSchema
     const isInstance = data.sourceType === 'lazybackup_instance';
     const isGit = data.sourceType === 'git_repo' || data.sourceKind === 'git';
     const isPeer = data.destinationKind === 'peer';
+    // Instance archives are protected by their passphrase wrap, not the age vault.
     const enableEncryption = isInstance
       ? false
       : isPeer

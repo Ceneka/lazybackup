@@ -896,8 +896,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     if (sourceType === 'lazybackup_instance' && sourceKind !== 'local') {
       throw new Error('LazyBackup instance backups require a local source');
     }
-    if (sourceType === 'lazybackup_instance' && destinationKind === 'peer') {
-      throw new Error('LazyBackup instance backups cannot use Bro destinations');
+    if (
+      sourceType === 'lazybackup_instance' &&
+      destinationKind === 'peer' &&
+      !config.instanceBackupPassphrase?.trim()
+    ) {
+      throw new Error(
+        'LazyBackup instance backups to Bro destinations require an archive passphrase'
+      );
     }
     if (sourceType === 'git_repo' && sourceKind !== 'git') {
       throw new Error('Git repository backups require a Git source');
@@ -918,6 +924,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     });
 
     const isPeerDestination = destinationKind === 'peer';
+    // Instance archives are protected by their passphrase wrap; never age-vault encrypted.
     const enableEncryption =
       sourceType === 'lazybackup_instance'
         ? false
@@ -1062,7 +1069,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         destinationKind === 'local' &&
         localDestination !== null &&
         isUnderBackupStoragePath(localDestination);
-      if (!passphrase && !destIsLocalStorage) {
+      if (!passphrase && (destinationKind === 'peer' || !destIsLocalStorage)) {
         throw new Error(
           'Instance meta-backup to a non-local destination requires a passphrase wrap (or a local destination under BACKUP_STORAGE_PATH).'
         );

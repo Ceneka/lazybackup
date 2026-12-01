@@ -176,3 +176,31 @@ export async function encryptFileWithPassphrase(
   const bytesOut = (await fs.stat(outPath)).size;
   return { bytesIn, bytesOut };
 }
+
+/**
+ * Decrypt a passphrase-wrapped `.age` file to `outPath` (streamed, owner-only).
+ * Mirror of encryptFileWithPassphrase; wrong passphrases reject before any
+ * plaintext is written past the header.
+ */
+export async function decryptFileWithPassphrase(
+  inputPath: string,
+  outPath: string,
+  passphrase: string
+): Promise<{ bytesOut: number }> {
+  const decrypter = new age.Decrypter();
+  decrypter.addPassphrase(passphrase);
+  const inputWeb = Readable.toWeb(createReadStream(inputPath)) as ReadableStream<Uint8Array>;
+  try {
+    const plainWeb = await decrypter.decrypt(inputWeb);
+    await pipeline(
+      Readable.fromWeb(plainWeb as never),
+      createWriteStream(outPath, { mode: 0o600 })
+    );
+    await fs.chmod(outPath, 0o600);
+  } catch (error) {
+    await fs.unlink(outPath).catch(() => {});
+    throw error;
+  }
+  const stat = await fs.stat(outPath);
+  return { bytesOut: stat.size };
+}

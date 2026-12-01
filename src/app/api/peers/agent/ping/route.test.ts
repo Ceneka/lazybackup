@@ -6,10 +6,22 @@ import * as realReports from '@/lib/peer/reports';
 process.env.NEXT_RUNTIME = 'nodejs';
 
 let authorized = true;
+let via: 'current' | 'pending' = 'current';
+let pendingToken: string | null = null;
 let reports: Array<{ peerId: string; report: Record<string, unknown> }> = [];
 
+// Captured before mocking so the real hint logic is reused.
+const realRotationHintFor = realPairing.rotationHintFor;
+
 mock.module('@/lib/peer/pairing', () => ({
-  verifyPeerBearer: async () => (authorized ? { id: 'peer_1', status: 'active' } : null),
+  authenticatePeerBearer: async () =>
+    authorized
+      ? {
+          peer: { id: 'peer_1', status: 'active', pendingInboundToken: pendingToken },
+          via,
+        }
+      : null,
+  rotationHintFor: realRotationHintFor,
   touchPeerSeen: async () => {},
 }));
 
@@ -42,7 +54,25 @@ afterAll(() => {
 describe('peer agent ping route', () => {
   beforeEach(() => {
     authorized = true;
+    via = 'current';
+    pendingToken = null;
     reports = [];
+  });
+
+  test('GET adds rotateToken only for the current token while rotation is pending', async () => {
+    const pending = 'lbpeer_' + 'c'.repeat(64);
+    pendingToken = pending;
+    const current = await GET(request());
+    expect(((await current.json()) as { rotateToken?: string }).rotateToken).toBe(pending);
+
+    via = 'pending';
+    const promoted = await GET(request());
+    expect(((await promoted.json()) as { rotateToken?: string }).rotateToken).toBeUndefined();
+  });
+
+  test('GET omits rotateToken when no rotation is pending', async () => {
+    const res = await GET(request());
+    expect(((await res.json()) as { rotateToken?: string }).rotateToken).toBeUndefined();
   });
 
   test('GET still works for old clients', async () => {

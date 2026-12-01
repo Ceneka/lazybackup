@@ -1,9 +1,30 @@
+import { applyPendingInstanceRestore } from './lib/recovery/apply-pending';
+import { resolveSqliteFilePath } from './lib/db/sqlite-path';
+
+/**
+ * Swap in a staged instance restore before anything opens the database
+ * (the db client is created when '@/lib/db' loads, so this must run first).
+ */
+async function applyStagedInstanceRestore(): Promise<void> {
+  try {
+    const result = await applyPendingInstanceRestore(resolveSqliteFilePath());
+    if (result.applied) {
+      console.log(
+        `♻️ Restored instance database staged from peer ${result.marker.fromPeerId}; previous files kept as ${result.preRestoreBase}*`
+      );
+    }
+  } catch (error) {
+    console.error('❌ Staged instance restore could not be applied; starting with the current database:', error);
+  }
+}
+
 /**
  * Node-only startup (migrations + cron). Loaded from instrumentation.ts with
  * webpackIgnore so Next does not bundle child_process/fs/ssh into the
  * instrumentation graph.
  */
 export async function registerNode(): Promise<void> {
+  await applyStagedInstanceRestore();
   const { runMigration } = await import('./lib/db/migrate');
   const { markStaleRunningBackups } = await import('./lib/backup/mark-stale-running');
   const { initializeScheduler } = await import('./lib/scheduler');
