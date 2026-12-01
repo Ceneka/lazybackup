@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdtemp, rm, writeFile } from "fs/promises"
+import { link, mkdir, mkdtemp, rm, writeFile } from "fs/promises"
 import { tmpdir } from "os"
 import { join } from "path"
 import {
   STORAGE_STATS_TTL_MS,
   VERSION_DIR_PATTERN,
+  alreadyCountedInode,
   clearBackupStorageStatsCache,
+  getBackupDestinationSummary,
+  getBackupStorageStats,
   getCachedBackupStorageStats,
   markBackupStorageStatsDirty,
   resolveLocalBackupPath,
@@ -84,5 +87,50 @@ describe("getCachedBackupStorageStats", () => {
       getCachedBackupStorageStats(),
     ])
     expect(a).toBe(b)
+  })
+})
+
+describe("hard-linked versions", () => {
+  let root: string
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "lb-hardlink-"))
+    await mkdir(join(root, "2026-08-07_10-00-00"))
+    await mkdir(join(root, "2026-08-08_10-00-00"))
+    await writeFile(join(root, "2026-08-07_10-00-00", "big.bin"), Buffer.alloc(1000))
+    await link(
+      join(root, "2026-08-07_10-00-00", "big.bin"),
+      join(root, "2026-08-08_10-00-00", "big.bin")
+    )
+    await writeFile(join(root, "2026-08-08_10-00-00", "new.txt"), "12345")
+  })
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+
+  test("alreadyCountedInode ignores single-link files", () => {
+    const seen = new Set<string>()
+    expect(alreadyCountedInode(seen, { nlink: 1, dev: 1, ino: 5 })).toBe(false)
+    expect(alreadyCountedInode(seen, { nlink: 1, dev: 1, ino: 5 })).toBe(false)
+    expect(alreadyCountedInode(seen, { nlink: 2, dev: 1, ino: 6 })).toBe(false)
+    expect(alreadyCountedInode(seen, { nlink: 2, dev: 1, ino: 6 })).toBe(true)
+  })
+
+  test("destination summary counts a shared file once", async () => {
+    const summary = await getBackupDestinationSummary({
+      destinationPath: root,
+      destinationKind: "local",
+      enableVersioning: true,
+      versionsToKeep: 5,
+    })
+    expect(summary.totalBytes).toBe(1005)
+    expect(summary.fileCount).toBe(3)
+  })
+
+  test("global storage stats count a shared file once", async () => {
+    const stats = await getBackupStorageStats(root)
+    expect(stats.totalBytes).toBe(1005)
+    expect(stats.fileCount).toBe(3)
   })
 })

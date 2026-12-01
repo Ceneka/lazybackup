@@ -146,3 +146,37 @@ describe('local version folders', () => {
     expect(await fs.readFile(path.join(future, 'old.txt'), 'utf8')).toBe('older backup');
   });
 });
+
+describe('pickPreviousVersionName / findLocalLinkDest', () => {
+  test('picks the newest older version, ignoring other names', async () => {
+    const { pickPreviousVersionName } = await import('./version-dirs');
+    const names = [
+      '2026-08-05_10-00-00',
+      '2026-08-07_10-00-00',
+      '2026-08-07_10-00-00-2',
+      'notes',
+      '2026-08-09_10-00-00',
+    ];
+    expect(pickPreviousVersionName(names, '2026-08-08_10-00-00')).toBe('2026-08-07_10-00-00-2');
+    expect(pickPreviousVersionName(names, '2026-08-07_10-00-00-2')).toBe('2026-08-07_10-00-00');
+    expect(pickPreviousVersionName(names, '2026-08-05_10-00-00')).toBeNull();
+    expect(pickPreviousVersionName(names, 'notes')).toBeNull();
+  });
+
+  test('findLocalLinkDest returns a sibling path or null', async () => {
+    const { findLocalLinkDest } = await import('./version-dirs');
+    const fsp = await import('fs/promises');
+    const osm = await import('os');
+    const pathm = await import('path');
+    const root = await fsp.mkdtemp(pathm.join(osm.tmpdir(), 'lb-linkdest-'));
+    try {
+      const current = pathm.join(root, '2026-08-08_10-00-00');
+      await fsp.mkdir(current);
+      expect(await findLocalLinkDest(current)).toBeNull();
+      await fsp.mkdir(pathm.join(root, '2026-08-07_10-00-00'));
+      expect(await findLocalLinkDest(current)).toBe('../2026-08-07_10-00-00');
+    } finally {
+      await fsp.rm(root, { recursive: true, force: true });
+    }
+  });
+});

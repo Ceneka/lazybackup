@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   buildFindCommand,
+  assertLinkDest,
   buildRsyncArgv,
   buildRsyncCommand,
   remotePathShellWord,
@@ -123,5 +124,22 @@ describe('buildFindCommand', () => {
 
   test('rejects newline in remote path', () => {
     expect(() => buildFindCommand('/tmp/\n/etc')).toThrow();
+  });
+});
+
+describe('link-dest', () => {
+  test('adds --link-dest for a sibling version folder', () => {
+    const argv = buildRsyncArgv({
+      sourcePath: '/src/',
+      destinationPath: '/dest/2026-08-08_10-00-00',
+      linkDest: '../2026-08-07_10-00-00-2',
+    });
+    expect(argv).toContain('--link-dest=../2026-08-07_10-00-00-2');
+  });
+
+  test('refuses anything that is not a sibling version folder', () => {
+    for (const bad of ['/etc', '../../x', '../2026-08-07', '--rsync-path=x', '../2026-08-07_10-00-00/..']) {
+      expect(() => assertLinkDest(bad)).toThrow();
+    }
   });
 });

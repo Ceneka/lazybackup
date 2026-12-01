@@ -76,12 +76,14 @@ import { ensureKnownHostsFile } from '@/lib/ssh/known-hosts';
 import {
   createUniqueLocalVersionDir,
   cleanupLocalVersionDirs,
+  findLocalLinkDest,
   formatVersionDirName,
   selectVersionDirNamesToDelete,
 } from '@/lib/backup/version-dirs';
 import {
   cleanupRemoteVersionDirs,
   createUniqueRemoteVersionDir,
+  findRemoteLinkDest,
 } from '@/lib/backup/remote-version-dirs';
 import {
   assertLocalDestinationPath,
@@ -450,6 +452,8 @@ async function pullPathFromServer(options: {
   keyPath: string;
   excludePatterns: string[];
   deleteExtraneous?: boolean;
+  /** Previous version (`../<version>`) to hard-link unchanged files from. */
+  linkDest?: string | null;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
   const rsh = await sshRshForIdentity(options.server.port, options.keyPath);
@@ -463,6 +467,7 @@ async function pullPathFromServer(options: {
         excludePatterns: options.excludePatterns,
         rsh,
         deleteExtraneous: options.deleteExtraneous,
+        linkDest: options.linkDest,
       })
     );
     return { stdout: result.stdout, stderr: result.stderr, method: 'rsync' };
@@ -658,6 +663,8 @@ async function pushPathToServer(options: {
   keyPath: string;
   excludePatterns: string[];
   deleteExtraneous?: boolean;
+  /** Previous version (`../<version>`) to hard-link unchanged files from. */
+  linkDest?: string | null;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
   await ensureRemoteDirectory(options.ssh, options.remoteDestination);
@@ -676,6 +683,7 @@ async function pushPathToServer(options: {
         excludePatterns: options.excludePatterns,
         rsh,
         deleteExtraneous: options.deleteExtraneous,
+        linkDest: options.linkDest,
       })
     );
     return { stdout: result.stdout, stderr: result.stderr, method: 'rsync' };
@@ -705,7 +713,8 @@ async function localPathCopy(
   sourcePath: string,
   destinationPath: string,
   excludePatterns: string[],
-  deleteExtraneous?: boolean
+  deleteExtraneous?: boolean,
+  linkDest?: string | null
 ): Promise<{ stdout: string; stderr: string }> {
   await fs.mkdir(destinationPath, { recursive: true });
   const source = sourcePath.endsWith('/') ? sourcePath : `${sourcePath}/`;
@@ -715,6 +724,7 @@ async function localPathCopy(
       destinationPath,
       excludePatterns,
       deleteExtraneous,
+      linkDest,
     })
   );
 }
@@ -726,6 +736,7 @@ async function transferServerToServer(options: {
   destPath: string;
   excludePatterns: string[];
   deleteExtraneous?: boolean;
+  linkDest?: string | null;
 }): Promise<{ stdout: string; stderr: string; mode: 'ephemeral' | 'relay' }> {
   const sourceConfig = normalizeServer(options.sourceServer);
   const destConfig = normalizeServer(options.destServer);
@@ -763,6 +774,7 @@ async function transferServerToServer(options: {
           ephemeralPrivateKeyPath: ephemeral.privateKeyPath,
           excludePatterns: options.excludePatterns,
           deleteExtraneous: options.deleteExtraneous,
+          linkDest: options.linkDest,
         });
         return {
           mode: 'ephemeral',
@@ -807,6 +819,7 @@ async function transferServerToServer(options: {
           keyPath: destKeyPath,
           excludePatterns: [],
           deleteExtraneous: options.deleteExtraneous,
+          linkDest: options.linkDest,
         });
         return {
           mode: 'relay',
@@ -1039,6 +1052,23 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         failedVersionCleanup = async () => {
           await deletePrefix(profile, createdPrefix);
         };
+      }
+    }
+
+    // Versioned plain path trees: hard-link files unchanged since the previous
+    // version (rsync --link-dest) so each version only costs what changed.
+    // Encrypted path backups land as one archive and keep full copies.
+    let linkDest: string | null = null;
+    if (
+      config.enableVersioning &&
+      sourceType === 'path' &&
+      !useEncryptedLand &&
+      sourceKind !== 'git'
+    ) {
+      if (destinationKind === 'local' && localDestination) {
+        linkDest = await findLocalLinkDest(localDestination);
+      } else if (destinationKind === 'server' && remoteDestination && destSsh) {
+        linkDest = await findRemoteLinkDest(destSsh, remoteDestination);
       }
     }
 
@@ -1780,7 +1810,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         localSource,
         localDestination,
         excludePatterns,
-        deleteExtraneous
+        deleteExtraneous,
+        linkDest
       );
       usedMethod = 'local-rsync';
       artifactPath = localDestination;
@@ -1802,6 +1833,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         keyPath: destKeyPath,
         excludePatterns,
         deleteExtraneous,
+        linkDest,
       });
       backupResult = push;
       usedMethod = `push-${push.method}`;
@@ -1822,6 +1854,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         keyPath,
         excludePatterns,
         deleteExtraneous,
+        linkDest,
       });
       backupResult = pull;
       usedMethod = pull.method;
@@ -1850,6 +1883,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         destPath: remoteDestination,
         excludePatterns,
         deleteExtraneous,
+        linkDest,
       });
       backupResult = transfer;
       usedMethod = `s2s-${transfer.mode}`;
@@ -1952,6 +1986,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           remoteDestination,
           keyPath: destKeyPath,
           excludePatterns,
+          linkDest,
         });
         usedMethod = 's3-server';
         artifactPath = remoteDestination;
@@ -2010,6 +2045,18 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       backupResult = {
         ...backupResult,
         stdout: [`Mirror deletes: rsync --delete`, backupResult.stdout].filter(Boolean).join('\n'),
+      };
+    }
+
+    if (linkDest && !usedMethod.includes('scp')) {
+      backupResult = {
+        ...backupResult,
+        stdout: [
+          `Incremental: unchanged files hard-linked from ${linkDest.replace(/^\.\.\//, '')}`,
+          backupResult.stdout,
+        ]
+          .filter(Boolean)
+          .join('\n'),
       };
     }
 

@@ -108,7 +108,7 @@ Pattern: Zod → Drizzle → `NextResponse.json`; errors `{ error, details? }`. 
 ## Backup workflow (`lib/backup/index.ts`)
 
 1. Resolve From/To endpoints; optional pre-backup commands on source (SSH or local shell; **skipped for S3, Git and `lazybackup_instance`**). A non-zero exit aborts before any destination work; the log keeps the command output.
-2. Prepare destination (local mkdir, remote mkdir, S3 prefix, peer staging). Versioning → `YYYY-MM-DD_HH-mm-ss` subfolder/prefix.
+2. Prepare destination (local mkdir, remote mkdir, S3 prefix, peer staging). Versioning → `YYYY-MM-DD_HH-mm-ss` subfolder/prefix. Plain (unencrypted) path trees landing on local or SSH destinations pass `--link-dest=../<previous version>`, so unchanged files are hard-linked instead of copied (scp fallback, S3 and archives keep full copies); storage totals count each inode once.
 3. **Path:** local→local rsync; server→local pull; local→server push; server→server ephemeral direct or relay; any side with S3 via host upload/download.
 4. **Docker volume (source server or local Docker):** `docker volume inspect` first (a missing name fails the run; `docker run -v/--mount` would silently create it) → alpine tar via `--mount …,volume-nocopy` → land `.tar.gz`.
 5. **Database dump (local or server):** `pg_dump` / `mysqldump` (native or `docker exec`) → `.sql.gz`; SQLite → `.sqlite.gz` via Bun `VACUUM INTO`, `sqlite3` CLI, or a `cp` fallback with a one-line inconsistency warning.
