@@ -11,6 +11,9 @@ on:
       - "**.md"
       - "LICENSE"
       - "landing/**"
+      # LazyBro has its own bro-test on PRs and publish-lazybro.yml; a bro-only
+      # merge must not rebuild the app image.
+      - "bro/**"
   workflow_dispatch:
 
 env:
