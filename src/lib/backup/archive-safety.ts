@@ -123,7 +123,7 @@ function tarMemberType(type: Header['type']): string {
   return type ?? 'unknown';
 }
 
-async function readTarGzMembers(archivePath: string): Promise<TarMember[]> {
+export async function readTarGzMembers(archivePath: string): Promise<TarMember[]> {
   return new Promise((resolve, reject) => {
     const members: TarMember[] = [];
     let metadataBytes = 0;
