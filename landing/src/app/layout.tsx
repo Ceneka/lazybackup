@@ -20,7 +20,7 @@ export const metadata: Metadata = {
     template: "%s · LazyBackup",
   },
   description:
-    "Self-hosted From→To backups for local, SSH, and S3: paths, Docker volumes, databases—health at a glance, pause/resume, safer restores, age vault, Bro Space, MCP.",
+    "Self-hosted From→To backups for local, SSH, and S3: paths, Docker volumes, databases—health at a glance, pause/resume, safer restores, age vault, Bro Space (offsite at a friend's place), MCP.",
   icons: {
     icon: [
       { url: "/favicon.ico" },

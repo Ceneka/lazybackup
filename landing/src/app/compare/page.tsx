@@ -64,6 +64,21 @@ const vsRsyncRows = [
     lazy: "Streamable HTTP MCP at /mcp + Bearer API tokens with Read only / Read & write / shell access levels; validate_backup and get_status.",
   },
   {
+    topic: "Offsite at a friend’s place",
+    rsync: "Needs an SSH or rsync target you set up and keep running on the far side; no pairing, quota or disk checks built in.",
+    lazy: "Bro Space: a friend runs LazyBro (outbound only) and stores age-encrypted files. Invite quota, disk checks, speed limit, and a 7-day grace period after removal.",
+  },
+  {
+    topic: "Recovering the backup tool",
+    rsync: "Your cron lines and scripts are the recovery plan; you back them up yourself.",
+    lazy: "Instance archive (SQLite, age vault, DB-stored SSH key rows) behind a passphrase, optionally kept at a Bro friend. A recovery kit (lbrk1.) restores it on a fresh install via /recover. Keys that exist only as files on disk are not in the archive.",
+  },
+  {
+    topic: "Incremental and versioned storage",
+    rsync: "Possible with --link-dest or --backup-dir by hand; you track versions and pruning yourself.",
+    lazy: "Versioned local and SSH folders hard-link unchanged files. Non-versioned S3 uploads are skipped when the archive is unchanged, and re-sent at least weekly. Encrypted and S3 versions keep full copies.",
+  },
+  {
     topic: "When rsync wins",
     rsync: "One-off syncs, existing battle-tested scripts, maximum DIY control.",
     lazy: "Use LazyBackup when you want the same transfers with UI, schedules, and restore—not when you only need a single rsync line.",

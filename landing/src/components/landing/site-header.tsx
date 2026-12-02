@@ -8,6 +8,7 @@ import { Logo } from "./logo";
 
 const homeNav = [
   { href: "/features", label: "Features" },
+  { href: "/bro", label: "Bro Space", badge: "New" },
   { href: "/compare", label: "Compare" },
   { href: "/blog", label: "Blog" },
   { href: "/changelog", label: "Changelog" },
@@ -19,6 +20,7 @@ const homeNav = [
 const innerNav = [
   { href: "/", label: "Home" },
   { href: "/features", label: "Features" },
+  { href: "/bro", label: "Bro Space", badge: "New" },
   { href: "/compare", label: "Compare" },
   { href: "/blog", label: "Blog" },
   { href: "/changelog", label: "Changelog" },
@@ -54,9 +56,18 @@ export function SiteHeader({ variant = "home" }: SiteHeaderProps) {
               {...("external" in item && item.external
                 ? { target: "_blank", rel: "noopener noreferrer" }
                 : {})}
-              className="rounded-lg px-3 py-2 text-sm text-slate-400 transition hover:bg-white/5 hover:text-slate-100"
+              className={
+                "badge" in item
+                  ? "inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium text-emerald-300 transition hover:bg-emerald-400/10 hover:text-emerald-200"
+                  : "rounded-lg px-3 py-2 text-sm text-slate-400 transition hover:bg-white/5 hover:text-slate-100"
+              }
             >
               {item.label}
+              {"badge" in item && (
+                <span className="rounded-full bg-emerald-400/15 px-1.5 py-px font-mono text-[10px] font-semibold uppercase tracking-wide text-emerald-300 ring-1 ring-emerald-400/30">
+                  {item.badge}
+                </span>
+              )}
             </Link>
           ))}
         </div>
@@ -108,9 +119,18 @@ export function SiteHeader({ variant = "home" }: SiteHeaderProps) {
               {...("external" in item && item.external
                 ? { target: "_blank", rel: "noopener noreferrer" }
                 : {})}
-              className="rounded-lg px-3 py-2.5 text-slate-300"
+              className={
+                "badge" in item
+                  ? "flex items-center gap-2 rounded-lg px-3 py-2.5 font-medium text-emerald-300"
+                  : "rounded-lg px-3 py-2.5 text-slate-300"
+              }
             >
               {item.label}
+              {"badge" in item && (
+                <span className="rounded-full bg-emerald-400/15 px-1.5 py-px font-mono text-[10px] font-semibold uppercase tracking-wide text-emerald-300 ring-1 ring-emerald-400/30">
+                  {item.badge}
+                </span>
+              )}
             </Link>
           ))}
           <Link

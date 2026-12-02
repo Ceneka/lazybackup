@@ -89,6 +89,30 @@ volumes:
 EOF
 docker compose up -d`;
 
+const broPoints = [
+  {
+    title: "Encrypted, so they can't read it",
+    desc: "Everything leaves your box as age ciphertext. Your friend stores files they cannot open.",
+  },
+  {
+    title: "Nothing to open on their side",
+    desc: "LazyBro runs on their machine and only dials out to your LazyBackup. No ports, no router changes.",
+  },
+  {
+    title: "Survive losing your server",
+    desc: "Make a recovery kit. On a fresh install, /recover fetches your instance backup from the friend and restores it.",
+  },
+] as const;
+
+const whatsNew = [
+  "Recover from a friend",
+  "Hard-linked versions",
+  "Unchanged S3 uploads skipped",
+  "Bro retention presets",
+  "Suggested friend quota",
+  "LazyBro speed limit",
+] as const;
+
 const worksWith = [
   "Postgres",
   "MySQL",
@@ -153,8 +177,8 @@ export default function Home() {
             </h1>
             <p className="mt-6 max-w-xl text-lg leading-relaxed text-slate-400">
               A self-hosted panel that copies files, Docker volumes, databases,
-              and Git repos from any server to any disk, SSH host, or S3
-              bucket. It checks the route before it runs, shows every
+              and Git repos from any server to any disk, SSH host, S3
+              bucket, or a friend&rsquo;s machine over Bro Space. It checks the route before it runs, shows every
               backup&rsquo;s last and next run, and tells you the moment one
               fails.
             </p>
@@ -198,6 +222,86 @@ export default function Home() {
                 {name}
               </span>
             ))}
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="bro-space"
+        className="relative overflow-hidden border-b border-white/[0.06]"
+      >
+        <div
+          className="pointer-events-none absolute inset-0 bg-gradient-to-br from-emerald-950/40 via-transparent to-cyan-950/20"
+          aria-hidden
+        />
+        <div className="relative container mx-auto px-5 py-20 md:px-8 md:py-28">
+          <div className="grid gap-12 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] lg:items-center lg:gap-16">
+            <div className="min-w-0">
+              <p className="inline-flex items-center gap-2 font-mono text-xs uppercase tracking-[0.2em] text-emerald-400/80">
+                <span className="rounded-full bg-emerald-400/15 px-2 py-0.5 text-[11px] tracking-normal text-emerald-300 ring-1 ring-emerald-400/30">
+                  0.5.0: recovery kits
+                </span>
+                Bro Space
+              </p>
+              <h2 className="mt-4 text-3xl font-semibold tracking-tight text-slate-100 md:text-5xl">
+                Offsite backups at a friend&rsquo;s place.
+              </h2>
+              <p className="mt-5 text-lg leading-relaxed text-slate-400">
+                Pair with an invite code and keep a copy on a friend&rsquo;s
+                disk. Free, self-hosted, and nothing to open on their side.
+              </p>
+              <Link
+                href="/bro"
+                className="mt-9 inline-flex items-center justify-center rounded-xl bg-gradient-to-r from-emerald-400 to-cyan-400 px-6 py-3.5 text-sm font-semibold text-slate-950 shadow-lg shadow-emerald-500/20 transition hover:brightness-110"
+              >
+                Explore Bro Space &rarr;
+              </Link>
+            </div>
+            <ul className="grid min-w-0 gap-4 sm:grid-cols-3 lg:grid-cols-1">
+              {broPoints.map((point) => (
+                <li
+                  key={point.title}
+                  className="rounded-2xl border border-white/[0.08] bg-[#0a1120]/80 p-6"
+                >
+                  <p className="font-medium text-slate-100">{point.title}</p>
+                  <p className="mt-2 text-sm leading-relaxed text-slate-400">
+                    {point.desc}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section className="relative border-b border-white/[0.06] bg-white/[0.015]">
+        <div className="container mx-auto flex flex-col gap-4 px-5 py-6 md:flex-row md:items-center md:gap-6 md:px-8">
+          <p className="shrink-0 font-mono text-[11px] uppercase tracking-[0.2em] text-slate-500">
+            What&rsquo;s new in 0.5.0
+          </p>
+          <ul className="flex flex-wrap gap-2">
+            {whatsNew.map((item) => (
+              <li
+                key={item}
+                className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1 text-sm text-slate-300"
+              >
+                {item}
+              </li>
+            ))}
+          </ul>
+          <div className="flex shrink-0 gap-4 text-sm font-medium">
+            <Link
+              href="/blog/lazybackup-0-5-0-bro-recovery"
+              className="text-emerald-300 transition hover:text-emerald-200"
+            >
+              Read the release post &rarr;
+            </Link>
+            <Link
+              href="/changelog"
+              className="text-slate-400 transition hover:text-slate-200"
+            >
+              Changelog
+            </Link>
           </div>
         </div>
       </section>

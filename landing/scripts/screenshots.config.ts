@@ -184,7 +184,44 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
     path: "/settings?tab=bro",
     waitFor: "Basement NAS · bro",
     actions: [
-      { type: "scrollTo", text: "Basement NAS · bro", block: "center" },
+      { type: "scrollToY", y: 250 },
+    ],
+  },
+  {
+    file: "bro-invite-wizard.png",
+    path: "/settings?tab=bro",
+    waitFor: "Invite friend",
+    actions: [
+      { type: "click", text: "Invite friend" },
+      { type: "waitForText", text: "Where can your friend find you?" },
+      { type: "click", text: "Continue" },
+      { type: "waitForText", text: "Who are you inviting?" },
+      { type: "waitForText", text: "Suggested:" },
+    ],
+  },
+  {
+    file: "bro-recovery-kit.png",
+    path: "/settings?tab=bro",
+    waitFor: "Basement NAS · bro",
+    actions: [
+      { type: "click", text: "Recovery kit" },
+      { type: "waitForText", text: "Recovery kit for Basement NAS" },
+    ],
+  },
+  {
+    file: "bro-retention.png",
+    path: "/backups/{backups.brodocs}/edit",
+    viewport: { width: 984, height: 2060 },
+    waitFor: "Keep restore points for",
+  },
+  {
+    file: "history-incremental.png",
+    path: "/history/{history.blog-incremental}",
+    waitFor: "Backup Details",
+    actions: [
+      { type: "click", text: "Command Output" },
+      { type: "waitForText", text: "Incremental: unchanged files hard-linked" },
+      { type: "scrollTo", text: "Incremental: unchanged files hard-linked", block: "center" },
     ],
   },
 ]

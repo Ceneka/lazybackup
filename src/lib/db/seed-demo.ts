@@ -102,6 +102,8 @@ function successLog(opts: {
   transferred: number;
   withPreBackup?: boolean;
   withRetention?: boolean;
+  /** Versioned local runs: the previous version dir the unchanged files were linked from. */
+  linkedFrom?: string;
 }): string {
   const pre = opts.withPreBackup
     ? buildPreBackupLog([
@@ -127,7 +129,13 @@ function successLog(opts: {
       ].join('\n')
     : '';
 
-  return combineBackupLog(pre, rsyncTransferLog(opts), 'rsync', retention);
+  const transfer = [
+    opts.linkedFrom ? `Incremental: unchanged files hard-linked from ${opts.linkedFrom}` : '',
+    rsyncTransferLog(opts),
+  ]
+    .filter(Boolean)
+    .join('\n');
+  return combineBackupLog(pre, transfer, 'rsync', retention);
 }
 
 function dockerVolumeLog(opts: { volume: string; size: number; archiveName: string }): string {
@@ -504,13 +512,44 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       .update('lbpeer_demo_inbound_token_not_real')
       .digest('hex'),
     inboundTokenPrefix: 'lbpeer_4f8a…',
+    // Plaintext inbound token so the Recovery kit is ready (legacy pairs rotate first).
+    inboundToken: 'lbpeer_demo_inbound_token_not_real',
     quotaBytes: 50 * GB,
     usedBytes: 14_200_000_000,
     transport: 'mailbox',
     status: 'active',
-    lastSeenAt: hoursAgo(0.2),
-    lastActivityAt: hoursAgo(2),
+    lastSeenAt: hoursAgo(0.01),
+    lastActivityAt: hoursAgo(0.05),
+    // Friend's report: our backups on their disk (healthy, ~19% of quota).
+    remoteUsedBytes: 9_600_000_000,
+    remoteQuotaBytes: 50 * GB,
+    remoteLastSyncAt: hoursAgo(0.4),
+    remoteReportedAt: hoursAgo(0.4),
+    remoteAppVersion: '0.5.0',
     createdAt: daysAgo(21),
+    updatedAt: now,
+  });
+
+  // Removed friend inside the 7-day grace period (listed under "Removed friends").
+  const removedPeerId = nanoid();
+  await db.insert(peers).values({
+    id: removedPeerId,
+    name: 'Old office NAS · bro',
+    remoteBaseUrl: 'https://bro-old.example.net',
+    remotePeerId: nanoid(),
+    outboundToken: null,
+    inboundTokenHash: createHash('sha256')
+      .update('lbpeer_demo_removed_inbound_token_not_real')
+      .digest('hex'),
+    inboundTokenPrefix: 'lbpeer_9c21…',
+    quotaBytes: 25 * GB,
+    usedBytes: 6_300_000_000,
+    transport: 'mailbox',
+    status: 'removed',
+    purgeAfter: new Date(now.getTime() + 4 * DAY),
+    lastSeenAt: daysAgo(4),
+    lastActivityAt: daysAgo(4),
+    createdAt: daysAgo(45),
     updatedAt: now,
   });
 
@@ -617,6 +656,8 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
     offsite: nanoid(),
     blog: nanoid(),
     instance: nanoid(),
+    brodocs: nanoid(),
+    brassets: nanoid(),
   };
 
   const wpVersion = versionDir(hoursAgo(22));
@@ -624,6 +665,9 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
   const redisVersion = versionDir(hoursAgo(28));
   const nginxVersion = versionDir(hoursAgo(19));
   const blogVersion = versionDir(daysAgo(6, 5, 0));
+  const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex');
+  const assetsSourceSha = sha256Hex('static-assets-source-demo');
+  const assetsArtifactSha = sha256Hex('static-assets-artifact-demo');
 
   const validation = {
     wordpress: {
@@ -1026,6 +1070,80 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       updatedAt: now,
     },
     {
+      // Versioned copy to the Bro friend; daily cron + 30 versions = "1 month" preset.
+      id: backupIds.brodocs,
+      sourceKind: 'server',
+      serverId: serverIds.production,
+      sourceS3ProfileId: null,
+      sourceGitRepoId: null,
+      destinationKind: 'peer',
+      destinationServerId: null,
+      destinationS3ProfileId: null,
+      destinationPeerId: peerId,
+      name: 'Docs site (Bro friend)',
+      sourceType: 'path',
+      sourcePath: '/srv/docs',
+      destinationPath: 'docs/site',
+      schedule: '0 4 * * *',
+      excludePatterns: JSON.stringify(['*.tmp']),
+      preBackupCommands: null,
+      dbEngine: null,
+      dbClient: null,
+      dbContainer: null,
+      dbHost: null,
+      dbPort: null,
+      dbUser: null,
+      dbPassword: null,
+      enabled: true,
+      enableEncryption: true,
+      deleteExtraneous: false,
+      enableVersioning: true,
+      versionsToKeep: 30,
+      enableFileRetention: false,
+      retentionMaxAge: 30,
+      retentionMaxAgeUnit: 'days',
+      retentionMinKeep: 5,
+      createdAt: daysAgo(30),
+      updatedAt: now,
+    },
+    {
+      // Non-versioned, no file retention: eligible for the unchanged-upload skip.
+      id: backupIds.brassets,
+      sourceKind: 'server',
+      serverId: serverIds.production,
+      sourceS3ProfileId: null,
+      sourceGitRepoId: null,
+      destinationKind: 's3',
+      destinationServerId: null,
+      destinationS3ProfileId: r2Id,
+      destinationPeerId: null,
+      name: 'Static assets (R2 copy)',
+      sourceType: 'path',
+      sourcePath: '/srv/assets',
+      destinationPath: 'prod/assets',
+      schedule: '15 3 * * *',
+      excludePatterns: null,
+      preBackupCommands: null,
+      dbEngine: null,
+      dbClient: null,
+      dbContainer: null,
+      dbHost: null,
+      dbPort: null,
+      dbUser: null,
+      dbPassword: null,
+      enabled: true,
+      enableEncryption: true,
+      deleteExtraneous: false,
+      enableVersioning: false,
+      versionsToKeep: 5,
+      enableFileRetention: false,
+      retentionMaxAge: 30,
+      retentionMaxAgeUnit: 'days',
+      retentionMinKeep: 5,
+      createdAt: daysAgo(30),
+      updatedAt: now,
+    },
+    {
       id: backupIds.git,
       sourceKind: 'git',
       serverId: null,
@@ -1117,6 +1235,11 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
     mailboxPending?: boolean;
     logOutput?: string;
     kind?: 'path' | 'database' | 'volume' | 'git' | 's3' | 'bro';
+    linkedFrom?: string;
+    uploadSkipped?: boolean;
+    artifactUploadedAt?: Date | null;
+    sourceSha256?: string | null;
+    artifactSha256?: string | null;
   };
 
   const historyRows: HistSpec[] = [];
@@ -1278,7 +1401,14 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       fileCount: 2100 + day,
       totalSize: 310_000_000,
       transferredSize: 12_000_000,
-      artifactPath: `${localDest.blog}/${versionDir(start)}/blog-content.tar.gz`,
+      // Newest run: plain versioned folder → rsync --link-dest from the previous one.
+      ...(day === 6
+        ? {
+            key: 'blog-incremental',
+            linkedFrom: versionDir(daysAgo(10, 5, 0)),
+            artifactPath: `${localDest.blog}/${versionDir(start)}`,
+          }
+        : { artifactPath: `${localDest.blog}/${versionDir(start)}/blog-content.tar.gz` }),
     });
   }
 
@@ -1349,7 +1479,7 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       totalSize: 8_390_000_000,
       transferredSize: 420_000_000,
       withRetention: true,
-      mailboxPending: true,
+      mailboxPending: false,
       artifactPath: `peer://${peerId}/media/uploads/media-uploads-latest.tar.gz.age`,
     },
     {
@@ -1404,6 +1534,77 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       totalSize: 612_000_000,
       transferredSize: 612_000_000,
       artifactPath: `${localDest.redis}/${redisVersion}/redis-data.tar.gz`,
+    },
+    {
+      key: 'brassets-uploaded',
+      configId: backupIds.brassets,
+      kind: 's3',
+      start: daysAgo(2, 3, 15),
+      durationMin: 3,
+      status: 'success',
+      fileCount: 412,
+      totalSize: 1_180_000_000,
+      transferredSize: 1_180_000_000,
+      artifactPath: `s3://${r2Bucket}/prod/assets/static-assets.tar.gz.age`,
+      artifactUploadedAt: daysAgo(2, 3, 15),
+      sourceSha256: assetsSourceSha,
+      artifactSha256: assetsArtifactSha,
+      logOutput: combineBackupLog(
+        '',
+        s3Log({
+          bucket: r2Bucket,
+          key: 'prod/assets/static-assets.tar.gz.age',
+          size: 1_180_000_000,
+        }),
+        'rsync'
+      ),
+    },
+    {
+      key: 'brassets-skipped',
+      configId: backupIds.brassets,
+      kind: 's3',
+      start: hoursAgo(5),
+      durationMin: 0,
+      status: 'success',
+      fileCount: 412,
+      totalSize: 1_180_000_000,
+      transferredSize: 0,
+      artifactPath: `s3://${r2Bucket}/prod/assets/static-assets.tar.gz.age`,
+      artifactUploadedAt: daysAgo(2, 3, 15),
+      sourceSha256: assetsSourceSha,
+      artifactSha256: assetsArtifactSha,
+      uploadSkipped: true,
+      logOutput: combineBackupLog(
+        '',
+        [
+          'Archive: static-assets.tar.gz',
+          `Unchanged since the last upload (${daysAgo(2, 3, 15).toISOString()}): upload skipped`,
+          `Size: ${1_180_000_000} bytes`,
+          `Source SHA-256: ${assetsSourceSha}`,
+        ].join('\n'),
+        'rsync'
+      ),
+    },
+    {
+      key: 'brodocs-success',
+      configId: backupIds.brodocs,
+      kind: 'bro',
+      start: hoursAgo(7),
+      durationMin: 2,
+      status: 'success',
+      fileCount: 1964,
+      totalSize: 96_000_000,
+      transferredSize: 6_100_000,
+      artifactPath: `peer://${peerId}/docs/site/${versionDir(hoursAgo(7))}/docs-site.tar.gz.age`,
+      logOutput: combineBackupLog(
+        '',
+        broLog({
+          peerName,
+          key: `docs/site/${versionDir(hoursAgo(7))}/docs-site.tar.gz.age`,
+          size: 6_100_000,
+        }),
+        'rsync'
+      ),
     },
     {
       key: 'blog-success',
@@ -1500,6 +1701,7 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
           transferred: row.transferredSize ?? 0,
           withPreBackup: row.withPreBackup,
           withRetention: row.withRetention,
+          linkedFrom: row.linkedFrom,
         });
       }
     } else if (!logOutput && row.status === 'failed') {
@@ -1546,6 +1748,10 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       logOutput,
       artifactPath: row.artifactPath ?? null,
       mailboxPending: Boolean(row.mailboxPending),
+      uploadSkipped: Boolean(row.uploadSkipped),
+      artifactUploadedAt: row.artifactUploadedAt ?? null,
+      sourceSha256: row.sourceSha256 ?? null,
+      artifactSha256: row.artifactSha256 ?? null,
     };
   });
 

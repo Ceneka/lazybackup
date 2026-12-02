@@ -5,7 +5,8 @@ export type BlogBlock =
   | { type: "ol"; items: string[] }
   | { type: "img"; src: string; alt: string; caption?: string }
   | { type: "code"; code: string; lang?: string }
-  | { type: "callout"; text: string };
+  | { type: "callout"; text: string }
+  | { type: "link"; href: string; text: string };
 
 export type BlogPost = {
   slug: string;
@@ -20,6 +21,132 @@ export type BlogPost = {
 };
 
 export const posts: BlogPost[] = [
+  {
+    slug: "lazybackup-0-5-0-bro-recovery",
+    title: "LazyBackup 0.5.0: recover from a friend, and only send what changed",
+    description:
+      "0.5.0 lets you keep a recovery kit with a Bro Space friend, restore from it on a fresh install, hard-link unchanged versions, skip unchanged S3 uploads, and gives both sides quota, disk and speed controls.",
+    date: "2026-12-02",
+    dateLabel: "Dec 2, 2026",
+    readingMinutes: 8,
+    tags: ["release", "bro-space"],
+    cover: {
+      src: "/screenshots/bro-space.png",
+      alt: "Settings Bro Space with a friend card, the Recovery kit button, and the removed-friends grace period list",
+    },
+    body: [
+      {
+        type: "p",
+        text: "A backup copy on the same machine does not survive that machine. A copy in a friend’s spare room does. 0.5.0 closes the loop for Bro Space: your instance backup can now sit with a friend, a recovery kit tells a fresh install where to find it, and unchanged data stops being re-sent.",
+      },
+      {
+        type: "callout",
+        text: "Summary: instance backups can go to a Bro friend, a recovery kit restores them on a new install, unchanged versions are hard-linked, unchanged S3 uploads are skipped, and friends get quota, disk and speed controls. Upgrade LazyBro on the friend’s machine too.",
+      },
+      {
+        type: "link",
+        href: "/bro",
+        text: "Read the Bro Space overview →",
+      },
+      {
+        type: "h2",
+        text: "Why offsite at a friend’s place",
+      },
+      {
+        type: "p",
+        text: "Your friend installs LazyBro (Linux, macOS or Windows), picks a folder and leaves it running. They only ever store age-encrypted files they cannot open. Nothing needs a port open on their side: LazyBro only dials out to your LazyBackup. Two LazyBackup instances can also pair with each other and trade space.",
+      },
+      {
+        type: "h2",
+        text: "Recovery kit: restore after losing the server",
+      },
+      {
+        type: "p",
+        text: "Instance backups (SQLite, the age vault and SSH key rows) can now go to a Bro friend. They always need an archive passphrase, and that passphrase is the only protection on the archive. The kit is what makes the copy useful after the server is gone:",
+      },
+      {
+        type: "ol",
+        items: [
+          "On the running instance, open Settings → Bro Space and choose Recovery kit. It needs an app password or passkey set on the instance, and a signed-in session.",
+          "Copy the lbrk1. code. It is secret, so store it somewhere safe.",
+          "Install LazyBackup fresh. Open /recover, paste the kit, and wait for the list of stored backups to arrive from the friend.",
+          "Choose the instance archive, enter its passphrase, and restart the instance. The restore runs on the next start.",
+        ],
+      },
+      {
+        type: "callout",
+        text: "The new instance must be reachable at the same address as the old one, and the friend’s LazyBro must be running for the download. Without the archive passphrase the archive cannot be opened.",
+      },
+      {
+        type: "h2",
+        text: "Less to send, less on disk",
+      },
+      {
+        type: "p",
+        text: "Two separate mechanisms, with different limits:",
+      },
+      {
+        type: "ul",
+        items: [
+          "Versioned folder backups to a local or SSH destination hard-link files that did not change since the previous version. The run log says “Incremental: unchanged files hard-linked from …”. Thirty versions cost about one copy plus the changes, and storage totals count shared files once. Encrypted, S3 and scp-only backups still keep full copies.",
+          "Non-versioned S3 backups without file retention skip the upload when the archive is identical to the last delivered one. The run records 0 bytes transferred and “upload skipped”. The bytes are still re-sent at least once a week, so a remote copy that went missing is repaired.",
+        ],
+      },
+      {
+        type: "p",
+        text: "Where skips happen: idle Postgres or SQLite dumps, and an unchanged volume or folder archive. Where they do not: MySQL and MariaDB dumps, because mysqldump writes its run time into the file by default, so the bytes differ on every run. Git mirrors are cloned fresh each run, so they are never skipped. Versioned and file-retention backups always upload each run.",
+      },
+      {
+        type: "h2",
+        text: "Being a good guest",
+      },
+      {
+        type: "p",
+        text: "A friend gives you space they also use. 0.5.0 adds the controls on both sides:",
+      },
+      {
+        type: "ul",
+        items: [
+          "Quota: the invite wizard offers 10, 25, 50 or 100 GB, or a custom size. A Suggested chip sizes it from your current backups × versions kept, plus 25% room.",
+          "Disk checks: an upload that would leave less than 1 GB free on the host is refused up front, on both sides, instead of failing halfway.",
+          "Speed: LazyBro’s Transfer speed card caps upload and download speed, and Retry now runs a pass immediately.",
+          "Sync now and backoff: a full LazyBackup friend card has Sync now. An unreachable friend is retried with growing delays, up to 30 minutes.",
+          "Retention presets: keep 1 week, 2 weeks, 1 month or 3 months. The number of stored versions follows your schedule inside that window, capped at 100.",
+          "Removing a friend: their stored copies are kept for 7 days, so you can still restore. Delete now removes them at once. The friend’s side shows the connection as disconnected.",
+        ],
+      },
+      {
+        type: "h2",
+        text: "Honest limits",
+      },
+      {
+        type: "ul",
+        items: [
+          "The friend must keep LazyBro running for new backups and restores to move. Restores from a friend are as fast as their upload.",
+          "Your LazyBackup needs an address LazyBro can reach: an HTTPS URL or Tailscale.",
+          "What a friend holds is the quota from the invite. Separately, a single backup file can be at most 32 GiB, and a friend holds at most 20 000 files.",
+          "Recovery kits need an app password or passkey on the instance.",
+        ],
+      },
+      {
+        type: "h2",
+        text: "Upgrading",
+      },
+      {
+        type: "ul",
+        items: [
+          "The release adds database columns. They are applied automatically on start; no config rewrite.",
+          "Update LazyBro on each friend’s machine too. Older LazyBro builds ignore the token rotation that recovery kits need, and they do not have the speed limit.",
+          "Recovery expects the new instance at the same address the old one used.",
+        ],
+      },
+      {
+        type: "link",
+        href: "/changelog",
+        text: "Full 0.5.0 changelog →",
+      },
+    ],
+  },
   {
     slug: "lazybackup-0-3-0-ui-ux",
     title: "LazyBackup 0.3.0: a UI that tells you what needs attention",
@@ -297,7 +424,7 @@ docker compose pull && docker compose up -d`,
       },
       {
         type: "p",
-        text: "You need an active key in the vault first. Instance meta-backups (SQLite + vault + SSH keys) are a different path: optional passphrase wrap, not this age-key encrypt, and never Bro.",
+        text: "You need an active key in the vault first. Instance meta-backups (SQLite + vault + SSH keys) are a different path: passphrase wrap instead of this age-key encrypt. Bro destinations accept them since 0.5.0, with the passphrase required.",
       },
       {
         type: "h2",
@@ -458,13 +585,19 @@ chmod +x lazybro && ./lazybro
       {
         type: "code",
         lang: "text",
-        code: `From:  path / docker volume / database (not instance meta-backup)
+        code: `From:  path / docker volume / database / Git repo (age-encrypted on land)
+       instance meta-backup (passphrase wrap only, passphrase required)
 To:    Bro peer (Settings → Bro Space)
 Land:  age ciphertext → local mailbox staging → peer pull → ack`,
       },
       {
         type: "callout",
-        text: "Instance meta-backups (SQLite + vault + SSH keys) cannot use Bro destinations—prefer a trusted path/S3 and optional passphrase wrap.",
+        text: "Instance meta-backups (SQLite + vault + SSH keys) can go to a Bro friend since 0.5.0. They are protected only by their archive passphrase, which is required for Bro. A recovery kit from Settings → Bro Space makes the copy restorable on a fresh install.",
+      },
+      {
+        type: "link",
+        href: "/bro",
+        text: "Bro Space overview, recovery kit and limits →",
       },
       {
         type: "h2",

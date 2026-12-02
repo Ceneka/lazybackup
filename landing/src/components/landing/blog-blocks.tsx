@@ -1,4 +1,5 @@
 import Image from "next/image";
+import Link from "next/link";
 import type { BlogBlock } from "@/lib/blog/posts";
 
 export function BlogBlocks({ blocks }: { blocks: BlogBlock[] }) {
@@ -88,6 +89,17 @@ export function BlogBlocks({ blocks }: { blocks: BlogBlock[] }) {
               >
                 {block.text}
               </aside>
+            );
+          case "link":
+            return (
+              <p key={i} className="mt-6 text-lg leading-relaxed">
+                <Link
+                  href={block.href}
+                  className="font-medium text-emerald-300 underline decoration-emerald-500/40 underline-offset-4 hover:text-emerald-200"
+                >
+                  {block.text}
+                </Link>
+              </p>
             );
           default:
             return null;

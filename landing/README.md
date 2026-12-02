@@ -42,8 +42,10 @@ Root directory = `landing` still has the parent repo on disk.)
 - `/` — product landing
 - `/features` — detailed feature walkthrough
 - `/compare` — LazyBackup vs rsync/cron (and briefly Restic/Borg/Duplicati)
+- `/bro` — Bro Space: offsite backups at a friend's place, recovery kit, limits
 - `/changelog` — user-facing release notes (from repo `CHANGELOG.md`)
 - `/blog` — guides and product notes
+- `/blog/lazybackup-0-5-0-bro-recovery` — v0.5.0 Bro Space recovery kit, incremental storage, guest controls
 - `/blog/lazybackup-0-3-0-ui-ux` — v0.3.0 UI/UX release (health, restores, settings)
 - `/blog/introducing-lazybackup` — product presentation
 - `/blog/age-vault-recovery` — age vault export, recovery recipients, disaster restore
@@ -92,8 +94,14 @@ BASE_URL=http://localhost:3917 bunx --package playwright -- \
 
 The `NODE_PATH` line lets the script import Playwright from the `bunx` cache.
 Override `PLAYWRIGHT_CHROMIUM_EXECUTABLE=/path/to/chrome` if the cached Chromium
-build is missing. `SHOTS=dashboard,history` captures only those files while
-iterating. Stop the dev server when done; the disposable DB and storage path keep
+build is missing. On machines without the browser's system libraries
+(`libatk-1.0.so.0` and friends), run the capture inside the matching
+`mcr.microsoft.com/playwright:v<version>-noble` image with `--network host`
+instead. `SHOTS=dashboard,history` captures only those files while
+iterating. The Bro shots (`bro-space`, `bro-invite-wizard`,
+`bro-recovery-kit`, `bro-retention`) and `history-incremental` need the seed's
+Bro friend and versioned runs; `bro-retention` is 984×2060 so both the To panel
+and the retention presets fit. Stop the dev server when done; the disposable DB and storage path keep
 `data.db` and the repo `backups/` untouched. The seed only writes demo placeholder
 files when `BACKUP_STORAGE_PATH` is set, and cleans only its own marked fixture
 directories on re-runs.

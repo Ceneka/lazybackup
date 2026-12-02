@@ -53,8 +53,12 @@ export default function FeaturesPage() {
             restores, validation, webhooks, encryption, or MCP.
           </p>
           <p className="mt-3 max-w-2xl text-sm text-slate-500">
-            Recent releases add health at a glance, pause/resume, safer restores, and
-            connection readiness—see the{" "}
+            Version 0.5.0 adds recovery kits and Bro Space retention (
+            <Link href="/bro" className="text-emerald-300 transition hover:text-emerald-200">
+              Bro Space
+            </Link>
+            ), hard-linked versions, and skipped unchanged uploads. Earlier releases added
+            health at a glance, pause/resume, and safer restores—see the{" "}
             <Link
               href="/changelog"
               className="text-emerald-300 transition hover:text-emerald-200"

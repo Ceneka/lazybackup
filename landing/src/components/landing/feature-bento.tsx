@@ -65,7 +65,7 @@ const also = [
   },
   {
     title: "Versioning & retention",
-    desc: "Timestamped folders with keep-N, or age-based file retention with a minimum to keep.",
+    desc: "Timestamped folders with keep-N, or age-based file retention. Local and SSH versions hard-link unchanged files.",
   },
   {
     title: "Restore anywhere",
@@ -77,7 +77,7 @@ const also = [
   },
   {
     title: "Instance meta-backup",
-    desc: "Back up LazyBackup itself: SQLite, age vault, and SSH keys, optionally passphrase-wrapped.",
+    desc: "Back up LazyBackup itself: SQLite, age vault, and SSH keys, passphrase-wrapped. Can go to a Bro friend.",
   },
   {
     title: "Pre-backup commands",
@@ -305,7 +305,10 @@ export function FeatureBento() {
             }
           >
             Pair with an invite code and trade disk space. They only ever see
-            encrypted blobs, and a restore pulls your copy back from them.
+            encrypted blobs. Since 0.5.0 a recovery kit (<code className="font-mono text-[13px] text-slate-300">lbrk1.</code>) lets a fresh install fetch its instance backup back from a friend.{" "}
+            <Link href="/bro" className="text-emerald-300 hover:text-emerald-200">
+              Learn more →
+            </Link>
           </Card>
         </div>
 

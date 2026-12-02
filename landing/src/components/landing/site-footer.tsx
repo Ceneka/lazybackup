@@ -8,6 +8,7 @@ const footerLinks = [
   { href: SITE_URL, label: "lazy.zic.ar" },
   { href: "/", label: "Home" },
   { href: "/features", label: "Features" },
+  { href: "/bro", label: "Bro Space" },
   { href: "/compare", label: "Compare" },
   { href: "/blog", label: "Blog" },
   { href: "/changelog", label: "Changelog" },

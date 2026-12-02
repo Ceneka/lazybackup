@@ -80,6 +80,21 @@ const screenshots = [
     alt: "Settings Bro Space tab with a paired peer, a pending invite code, and LazyBro download options",
   },
   {
+    src: "/screenshots/bro-invite-wizard.png",
+    title: "Invite wizard",
+    alt: "Bro Space invite wizard on the quota step, with a Suggested chip showing the recommended friend quota in GB",
+  },
+  {
+    src: "/screenshots/bro-recovery-kit.png",
+    title: "Recovery kit",
+    alt: "Bro Space recovery kit dialog asking for the current app password before it creates an lbrk1 recovery code",
+  },
+  {
+    src: "/screenshots/history-incremental.png",
+    title: "Incremental history",
+    alt: "History run detail whose log shows an incremental line: unchanged files hard-linked from the previous version",
+  },
+  {
     src: "/screenshots/dashboard-dark.png",
     title: "Dark mode",
     alt: "LazyBackup dashboard in dark mode with the same health summary, backup status chart, recent activity, and upcoming runs",
@@ -101,8 +116,8 @@ export function ScreenshotsGallery() {
             See it in action
           </h2>
           <p className="mt-4 text-lg text-slate-400">
-            Dashboard health, Pause / Resume, safer restores, history filters,
-            connection readiness, age vault, and MCP—on your own host.
+            Dashboard health, Pause / Resume, safer restores, Bro Space invites and
+            recovery kits, incremental history, age vault, and MCP—on your own host.
           </p>
         </div>
 
