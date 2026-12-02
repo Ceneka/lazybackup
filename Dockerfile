@@ -15,7 +15,9 @@ WORKDIR /app
 RUN apk add --no-cache openssh-client rsync git sqlite
 COPY . /app
 ENV DATABASE_URL=file:/tmp/lazybackup-test.db
-CMD ["bun", "test", "--isolate"]
+# Not --isolate: Bun 1.4.4 on musl segfaults intermittently in isolate mode on
+# CI runners. Test files must not leak mocks (see AGENTS.md → Tests).
+CMD ["bun", "test"]
 
 FROM builder-dependencies AS builder
 WORKDIR /app
