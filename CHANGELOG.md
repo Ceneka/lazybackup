@@ -25,11 +25,12 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   previous version, so 30 versions cost about one copy plus the changes. Storage
   totals count shared files once. Encrypted, S3 and scp-only backups still keep
   full copies.
-- **Unchanged backups are not re-uploaded to Bro or S3** — without versioning or
-  file retention, a run whose archive is identical to the last delivered one
-  (for example an idle Postgres or SQLite database, or an unchanged volume)
-  skips the upload and records 0 bytes transferred. The bytes are still re-sent
-  at least once a week.
+- **Unchanged S3 backups are not re-uploaded** — without versioning or file
+  retention, a run whose archive is identical to the last delivered one (for
+  example an idle Postgres or SQLite database, or an unchanged volume) skips the
+  upload and records 0 bytes transferred. The bytes are still re-sent at least
+  once a week. Bro destinations always keep versions, so they still upload
+  every run.
 - **Bro retention presets** — keep 1 week, 2 weeks, 1 month or 3 months; the
   number of versions follows the backup's schedule.
 - **Suggested friend quota and disk checks** — the invite wizard suggests a
