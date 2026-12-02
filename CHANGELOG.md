@@ -11,6 +11,15 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Unchanged Bro backups are no longer re-uploaded** — 0.5.0 only skipped
+  unchanged uploads without versioning, and Bro destinations always keep
+  versions, so every Bro run still sent its full archive. A run whose archive
+  is identical to the last delivered one now reuses that version instead of
+  filling a new one (also for versioned S3 backups). Retention keeps the reused
+  version, and the bytes are still re-sent at least once a week.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

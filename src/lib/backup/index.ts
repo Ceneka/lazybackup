@@ -958,7 +958,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         ? false
         : Boolean(config.enableEncryption) || isPeerDestination;
     const useEncryptedLand = enableEncryption;
-    // Non-versioned Bro/S3: skip the upload when the archive is unchanged.
+    // Bro/S3: skip the upload when the archive is unchanged since the last delivery.
     const unchangedSkipEnabled = unchangedSkipEligible({
       enableVersioning: config.enableVersioning,
       enableFileRetention: config.enableFileRetention,
@@ -967,7 +967,13 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     });
     const unchangedSkipFor = (encrypted: boolean, sourceSha256?: string) =>
       unchangedSkipEnabled
-        ? { configId: config.id, historyId, encrypted, sourceSha256 }
+        ? {
+            configId: config.id,
+            historyId,
+            encrypted,
+            sourceSha256,
+            versioned: Boolean(config.enableVersioning),
+          }
         : null;
     const deleteExtraneous =
       sourceType === 'path' &&
@@ -2221,11 +2227,17 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     } else if (destinationKind === 's3' && s3DestProfile) {
       const basePrefix = normalizeS3Prefix(config.destinationPath);
       if (config.enableVersioning && config.versionsToKeep) {
+        // A skipped upload points at an earlier version: protect that one.
+        const bucketRoot = `s3://${s3DestProfile.bucket}/`;
+        const protectedS3Prefix =
+          landProvenance.uploadSkipped && artifactPath.startsWith(bucketRoot)
+            ? path.posix.dirname(artifactPath.slice(bucketRoot.length))
+            : s3DestinationPrefix;
         const deleted = await cleanupS3VersionPrefixes(
           s3DestProfile,
           basePrefix,
           config.versionsToKeep,
-          s3DestinationPrefix
+          protectedS3Prefix
         );
         if (deleted.length > 0) {
           await markArtifactsRemoved(

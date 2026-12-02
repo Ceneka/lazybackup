@@ -45,8 +45,12 @@ await client.execute(`
 `);
 
 const { landLocalFileArtifact } = await import('@/lib/backup/land-file');
-const { reusableFromPreviousRun, unchangedSkipEligible, UNCHANGED_SKIP_MAX_AGE_MS } =
-  await import('@/lib/backup/unchanged-skip');
+const {
+  reusableFromPreviousRun,
+  sameArtifactSlot,
+  unchangedSkipEligible,
+  UNCHANGED_SKIP_MAX_AGE_MS,
+} = await import('@/lib/backup/unchanged-skip');
 const { stagedObjectExists } = await import(`../peer/staging.ts?real=${Date.now()}`);
 const { sha256File } = await import('@/lib/peer/digest');
 
@@ -108,15 +112,15 @@ async function insertRun(row: {
   });
 }
 
-function land(file: string, historyId: string) {
+function land(file: string, historyId: string, version?: string) {
   return landLocalFileArtifact({
     localFilePath: file,
     archiveName: ARCHIVE,
     destinationKind: 'peer',
     destinationPeer: peerRow(),
-    peerPrefix: PREFIX,
+    peerPrefix: version ? `${PREFIX}/${version}` : PREFIX,
     clearStalePeerDeletes: true,
-    unchangedSkip: { configId: 'cfg', historyId, encrypted: false },
+    unchangedSkip: { configId: 'cfg', historyId, encrypted: false, versioned: Boolean(version) },
   });
 }
 
@@ -135,12 +139,13 @@ afterAll(async () => {
 });
 
 describe('unchangedSkipEligible', () => {
-  test('only non-versioned Bro/S3 without file retention, never instance archives', () => {
+  test('Bro/S3 without file retention (versioned or not), never instance archives', () => {
     expect(unchangedSkipEligible({ destinationKind: 'peer', sourceType: 'database' })).toBe(true);
     expect(unchangedSkipEligible({ destinationKind: 's3', sourceType: 'path' })).toBe(true);
+    // Bro destinations always keep versions: they must be eligible.
     expect(
       unchangedSkipEligible({ destinationKind: 'peer', enableVersioning: true, sourceType: 'database' })
-    ).toBe(false);
+    ).toBe(true);
     expect(
       unchangedSkipEligible({ destinationKind: 's3', enableFileRetention: true, sourceType: 'database' })
     ).toBe(false);
@@ -149,6 +154,31 @@ describe('unchangedSkipEligible', () => {
     expect(
       unchangedSkipEligible({ destinationKind: 'peer', sourceType: 'lazybackup_instance' })
     ).toBe(false);
+  });
+});
+
+describe('sameArtifactSlot', () => {
+  const base = `peer://${PEER_ID}/backups/db`;
+  test('non-versioned needs the exact path', () => {
+    expect(sameArtifactSlot(`${base}/app.sql.gz`, `${base}/app.sql.gz`, false)).toBe(true);
+    expect(
+      sameArtifactSlot(`${base}/2026-11-30_03-00-00/app.sql.gz`, `${base}/2026-12-01_03-00-00/app.sql.gz`, false)
+    ).toBe(false);
+  });
+
+  test('versioned matches the same file in another version folder', () => {
+    expect(
+      sameArtifactSlot(`${base}/2026-11-30_03-00-00/app.sql.gz`, `${base}/2026-12-01_03-00-00-2/app.sql.gz`, true)
+    ).toBe(true);
+  });
+
+  test('versioned refuses another destination, file or non-version folder', () => {
+    const next = `${base}/2026-12-01_03-00-00/app.sql.gz`;
+    expect(sameArtifactSlot(`peer://${PEER_ID}/other/2026-11-30_03-00-00/app.sql.gz`, next, true)).toBe(false);
+    expect(sameArtifactSlot(`peer://other_peer/backups/db/2026-11-30_03-00-00/app.sql.gz`, next, true)).toBe(false);
+    expect(sameArtifactSlot(`${base}/2026-11-30_03-00-00/other.sql.gz`, next, true)).toBe(false);
+    expect(sameArtifactSlot(`${base}/manual/app.sql.gz`, next, true)).toBe(false);
+    expect(sameArtifactSlot(`${base}/app.sql.gz`, next, true)).toBe(false);
   });
 });
 
@@ -238,6 +268,26 @@ describe('landing to a Bro mailbox', () => {
     });
     await insertRun({ id: 'failed', status: 'failed', sourceSha256: null });
     expect((await land(file, 'run-c')).uploadSkipped).toBeUndefined();
+  });
+
+  test('a versioned Bro run reuses the previous version instead of staging a new one', async () => {
+    const file = await writeSource('dump versioned');
+    const sha = await sha256File(file);
+    const previousPath = `peer://${PEER_ID}/${PREFIX}/2026-11-30_03-00-00/${ARCHIVE}`;
+    await insertRun({ id: 'v-prev', sourceSha256: sha, artifactPath: previousPath });
+
+    const landed = await land(file, 'run-v', '2026-12-01_03-00-00');
+    expect(landed.uploadSkipped).toBe(true);
+    expect(landed.artifactPath).toBe(previousPath);
+    expect(
+      await stagedObjectExists(PEER_ID, `${PREFIX}/2026-12-01_03-00-00/${ARCHIVE}`)
+    ).toBe(false);
+
+    // Changed content lands in the new version folder as usual.
+    const changed = await writeSource('dump versioned v2');
+    const fresh = await land(changed, 'run-v2', '2026-12-01_03-00-00');
+    expect(fresh.uploadSkipped).toBeUndefined();
+    expect(fresh.artifactPath).toBe(`peer://${PEER_ID}/${PREFIX}/2026-12-01_03-00-00/${ARCHIVE}`);
   });
 
   test('a stale upload is re-sent after the weekly limit', async () => {

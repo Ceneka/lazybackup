@@ -64,6 +64,8 @@ export async function landLocalFileArtifact(options: {
     historyId: string;
     encrypted: boolean;
     sourceSha256?: string | null;
+    /** The destination keeps versions: match the previous run in any version folder. */
+    versioned?: boolean;
   } | null;
 }): Promise<{
   artifactPath: string;
@@ -94,6 +96,7 @@ export async function landLocalFileArtifact(options: {
       currentHistoryId: skipCtx.historyId,
       sourceSha256,
       artifactPath,
+      versioned: Boolean(skipCtx.versioned),
     });
   }
 
