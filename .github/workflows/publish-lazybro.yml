@@ -37,14 +37,27 @@ jobs:
             lazybro-darwin-arm64 \
             lazybro-darwin-x64 \
             lazybro-windows-x64.exe > SHA256SUMS
+      # The floating `lazybro` tag is created once; action-gh-release replaces
+      # the assets but never moves an existing tag, so the release page kept
+      # showing the August commit/date. Point it at this build first.
+      - name: Move floating lazybro tag
+        id: bro
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "version=$(jq -r .version bro/package.json)" >> "$GITHUB_OUTPUT"
+          gh api -X PATCH "repos/${{ github.repository }}/git/refs/tags/lazybro" \
+            -f sha="$GITHUB_SHA" -F force=true \
+            || gh api -X POST "repos/${{ github.repository }}/git/refs" \
+              -f ref=refs/tags/lazybro -f sha="$GITHUB_SHA"
       # Floating tag so landing can use a stable download URL (not only version tags).
       - name: Publish LazyBro release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: lazybro
-          name: LazyBro
+          name: LazyBro v${{ steps.bro.outputs.version }}
           body: |
-            Current LazyBro agent. Replaced on each publish.
+            Current LazyBro agent (v${{ steps.bro.outputs.version }}, built from ${{ github.sha }}). Replaced on each publish.
 
             - Linux x64: https://github.com/Ceneka/lazybackup/releases/download/lazybro/lazybro-linux-x64
             - Linux ARM64: https://github.com/Ceneka/lazybackup/releases/download/lazybro/lazybro-linux-arm64

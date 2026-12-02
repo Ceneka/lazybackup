@@ -2,13 +2,10 @@ import type { Metadata } from "next";
 import Image from "next/image";
 import Link from "next/link";
 import { BroHeroDiagram } from "@/components/landing/bro/bro-hero-diagram";
+import { CopyShareLink } from "@/components/landing/bro/copy-share-link";
+import { LAZYBRO_BUILDS } from "@/components/landing/bro/downloads";
 import {
-  LAZYBRO_LINUX_ARM64_URL,
-  LAZYBRO_LINUX_URL,
-  LAZYBRO_MACOS_ARM64_URL,
-  LAZYBRO_MACOS_X64_URL,
   LAZYBRO_RELEASE_URL,
-  LAZYBRO_WINDOWS_URL,
   OG_IMAGE,
   SITE_URL,
 } from "@/components/landing/features-data";
@@ -163,13 +160,7 @@ const faq = [
   },
 ] as const;
 
-const downloads = [
-  { label: "Linux x64", href: LAZYBRO_LINUX_URL },
-  { label: "Linux ARM64", href: LAZYBRO_LINUX_ARM64_URL },
-  { label: "macOS Apple Silicon", href: LAZYBRO_MACOS_ARM64_URL },
-  { label: "macOS Intel", href: LAZYBRO_MACOS_X64_URL },
-  { label: "Windows x64", href: LAZYBRO_WINDOWS_URL },
-] as const;
+const DOWNLOAD_PAGE_URL = `${SITE_URL}/bro/download`;
 
 function SectionHeading({
   eyebrow,
@@ -238,7 +229,7 @@ export default function BroPage() {
                 Set it up in 3 steps
               </Link>
               <Link
-                href="#lazybro"
+                href="/bro/download"
                 className="inline-flex items-center justify-center rounded-xl border border-white/15 bg-white/[0.03] px-6 py-3.5 text-sm font-medium text-slate-200 transition hover:border-white/25 hover:bg-white/[0.06]"
               >
                 Get LazyBro for your friend
@@ -483,15 +474,31 @@ export default function BroPage() {
             </ul>
           </div>
           <div className="rounded-2xl border border-white/10 bg-slate-950/70 p-6">
-            <p className="text-sm font-medium text-slate-200">Download LazyBro</p>
+            <div className="rounded-xl border border-emerald-400/25 bg-emerald-400/[0.05] p-5">
+              <p className="text-sm font-medium text-emerald-100">Share this download page</p>
+              <p className="mt-1 text-[13px] leading-relaxed text-slate-400">
+                One link for your friend. It picks their system and shows the
+                steps to start LazyBro.
+              </p>
+              <div className="mt-4">
+                <CopyShareLink url={DOWNLOAD_PAGE_URL} />
+              </div>
+              <Link
+                href="/bro/download"
+                className="mt-3 inline-block text-[13px] text-emerald-300 underline underline-offset-4 hover:text-emerald-200"
+              >
+                Open the download page →
+              </Link>
+            </div>
+            <p className="mt-6 text-sm font-medium text-slate-200">Or pick a build</p>
             <div className="mt-4 grid gap-2 sm:grid-cols-2">
-              {downloads.map((d) => (
+              {LAZYBRO_BUILDS.map((build) => (
                 <a
-                  key={d.label}
-                  href={d.href}
+                  key={build.id}
+                  href={build.href}
                   className="flex items-center justify-between rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-3 text-sm text-slate-200 transition hover:border-emerald-400/30 hover:bg-emerald-400/[0.06]"
                 >
-                  {d.label}
+                  {build.label}
                   <span aria-hidden className="text-slate-500">↓</span>
                 </a>
               ))}
