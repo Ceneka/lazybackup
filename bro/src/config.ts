@@ -83,13 +83,21 @@ function defaultDataDir(): string {
 }
 
 /** Autostart wrappers set LAZYBRO_AUTOSTART=1 so login launch stays headless. */
+export function isAutostartLaunch(
+  env: { LAZYBRO_AUTOSTART?: string } = {
+    LAZYBRO_AUTOSTART: process.env.LAZYBRO_AUTOSTART,
+  }
+): boolean {
+  return env.LAZYBRO_AUTOSTART === '1';
+}
+
 export function shouldOpenUiOnStart(
   openUiOnStart: boolean,
   env: { LAZYBRO_AUTOSTART?: string } = {
     LAZYBRO_AUTOSTART: process.env.LAZYBRO_AUTOSTART,
   }
 ): boolean {
-  if (env.LAZYBRO_AUTOSTART === '1') return false;
+  if (isAutostartLaunch(env)) return false;
   return openUiOnStart;
 }
 
@@ -97,8 +105,13 @@ export function configPath(dataDir: string): string {
   return path.join(dataDir, 'config.json');
 }
 
+/** Where config.json and the log live; resolvable before the config is read. */
+export function resolveDataDir(): string {
+  return process.env.LAZYBRO_DATA_DIR || defaultDataDir();
+}
+
 export function loadConfig(): BroConfig {
-  const dataDir = process.env.LAZYBRO_DATA_DIR || defaultDataDir();
+  const dataDir = resolveDataDir();
   const cfgFile = configPath(dataDir);
   let loaded: Partial<BroConfig> = {};
   if (fs.existsSync(cfgFile)) {

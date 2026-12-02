@@ -76,6 +76,23 @@ jobs:
         working-directory: bro
         run: bun test
 
+      # Unit tests run from source; this catches files the compiled binary
+      # cannot see (e.g. a runtime read next to import.meta.dir).
+      - name: Smoke-test the compiled LazyBro binary
+        working-directory: bro
+        run: |
+          set -euo pipefail
+          bun build --compile --outfile=/tmp/lazybro src/main.ts
+          export LAZYBRO_DATA_DIR="$(mktemp -d)" LAZYBRO_SHARE_DIR="$(mktemp -d)" LAZYBRO_PORT=47999
+          /tmp/lazybro > /tmp/lazybro.log 2>&1 &
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:47999/ -o /tmp/ui.html; then break; fi
+            sleep 0.5
+          done
+          kill %1 || true
+          cat /tmp/lazybro.log
+          grep -q '<html' /tmp/ui.html
+
   # Production image is Alpine/musl — catch native addon / NFT gaps host glibc misses.
   # amd64 only here so we can --load and smoke; GHA cache feeds the tag-time push.
   # PRs stop after the host tests; main runs the full image build (the tag-time

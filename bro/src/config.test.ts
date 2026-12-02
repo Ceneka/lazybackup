@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import path from 'path'
-import { defaultDataDirFor, shouldOpenUiOnStart } from './config'
+import { defaultDataDirFor, isAutostartLaunch, shouldOpenUiOnStart } from './config'
 
 describe('defaultDataDirFor', () => {
   test('linux uses XDG-style share dir', () => {
@@ -38,5 +38,13 @@ describe('shouldOpenUiOnStart', () => {
 
   test('autostart wrappers stay headless', () => {
     expect(shouldOpenUiOnStart(true, { LAZYBRO_AUTOSTART: '1' })).toBe(false)
+  })
+})
+
+describe('isAutostartLaunch', () => {
+  test('is true only for the autostart wrapper marker', () => {
+    expect(isAutostartLaunch({ LAZYBRO_AUTOSTART: '1' })).toBe(true)
+    expect(isAutostartLaunch({ LAZYBRO_AUTOSTART: '0' })).toBe(false)
+    expect(isAutostartLaunch({})).toBe(false)
   })
 })

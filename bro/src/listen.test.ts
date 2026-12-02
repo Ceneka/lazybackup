@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import net from 'node:net'
-import { alreadyRunningMessage, isAddressInUseError, isPortInUse } from './listen'
+import { alreadyRunningMessage, findRunningLazyBro, isAddressInUseError, isPortInUse } from './listen'
 
 describe('listen helpers', () => {
   test('already-running message points at localhost UI', () => {
@@ -30,5 +30,61 @@ describe('listen helpers', () => {
       )
     }
     expect(await isPortInUse(addr.port)).toBe(false)
+  })
+})
+
+describe('findRunningLazyBro', () => {
+  const token = 'b'.repeat(43)
+
+  test('recognises a LazyBro page and its authenticated health check', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname
+        if (path === '/') {
+          return new Response(`<script>\n      const localApiToken = "${token}";\n</script>`, {
+            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+          })
+        }
+        if (path === '/api/health' && req.headers.get('x-lazybro-token') === token) {
+          return Response.json({ ok: true })
+        }
+        return new Response('Unauthorized', { status: 401 })
+      },
+    })
+    const port = server.port
+    if (!port) throw new Error('expected a bound port')
+    try {
+      expect(await findRunningLazyBro(port)).toBe(`http://127.0.0.1:${port}`)
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test('ignores some other web app on the port', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: () => new Response('<html><body>Someone else</body></html>', { headers: { 'Content-Type': 'text/html' } }),
+    })
+    const port = server.port
+    if (!port) throw new Error('expected a bound port')
+    try {
+      expect(await findRunningLazyBro(port)).toBeNull()
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test('returns null when nothing listens', async () => {
+    const server = net.createServer()
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    if (!addr || typeof addr === 'string') throw new Error('expected tcp address')
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    )
+    expect(await findRunningLazyBro(addr.port)).toBeNull()
   })
 })

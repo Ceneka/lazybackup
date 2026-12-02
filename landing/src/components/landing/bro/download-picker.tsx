@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState, type ReactNode } from "react";
 import {
   guessLazyBroBuild,
@@ -103,13 +104,22 @@ function nextSteps(os: LazyBroOs, file: string): ReactNode[] {
       return [
         <>Double-click <code className={CODE}>{file}</code>.</>,
         <>
-          If SmartScreen says Windows protected your PC, click{" "}
-          <strong>More info</strong>, then <strong>Run anyway</strong>.
+          If SmartScreen says <strong>Windows protected your PC</strong>, that
+          is expected: this build is new and not code-signed yet. Click{" "}
+          <strong>More info</strong>, then <strong>Run anyway</strong>. See the{" "}
+          <Link href="/code-signing" className={LINK}>
+            code signing policy
+          </Link>
+          .
         </>,
         <>
-          LazyBro opens its page at{" "}
-          <code className={CODE}>http://127.0.0.1:3789</code> on this PC. If it
-          doesn&rsquo;t, open that address yourself.
+          LazyBro has no window. It runs in the background and opens its page
+          at <code className={CODE}>http://127.0.0.1:3789</code> in your
+          browser. Double-click the file again to reopen that tab.
+        </>,
+        <>
+          To stop LazyBro, click <strong>Quit LazyBro</strong> in its page.
+          Closing the tab does not stop it.
         </>,
       ];
   }

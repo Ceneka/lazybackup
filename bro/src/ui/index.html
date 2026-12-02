@@ -578,6 +578,13 @@
       <p class="alert ok notice" id="setupNotice" role="status" hidden></p>
       <p class="hint" id="loading" role="status">Loading…</p>
 
+      <section id="stopped" hidden>
+        <div class="card">
+          <h2>Stopped</h2>
+          <p role="status">LazyBro stopped. Open it again from the app to restart.</p>
+        </div>
+      </section>
+
       <section id="setup" hidden aria-labelledby="setupTitle">
         <div class="card">
           <h2 id="setupTitle">Set up in 3 steps</h2>
@@ -730,6 +737,17 @@
         </details>
       </section>
 
+      <div class="card" id="aboutCard">
+        <h2>About LazyBro</h2>
+        <p class="hint">Version <span id="appVersion">…</span></p>
+        <p class="hint">Log file (for errors): <span class="path" id="logPath">…</span></p>
+        <div class="row">
+          <button type="button" class="secondary" id="quitApp">Quit LazyBro</button>
+        </div>
+        <p class="hint">Closing this browser tab does not stop LazyBro. Quit it here to stop it.</p>
+        <p class="alert error" id="quitMsg" role="alert" hidden></p>
+      </div>
+
       <section hidden>
         <h2>Your folder backup</h2>
         <label for="folderPath">Optional: back up one of your folders to them</label>
@@ -753,6 +771,7 @@
       let selectedFolderPath = "";
       let refreshTimer = null;
       let speedDirty = false;
+      let stopped = false;
 
       async function api(path, opts = {}) {
         let res;
@@ -885,8 +904,14 @@
         return { revoked: revoked, offline: offline, attention: attention, raw: raw };
       }
 
+      function renderAbout(s) {
+        setText("appVersion", s.version ? "v" + s.version : "unknown");
+        setText("logPath", s.logPath || "unknown");
+      }
+
       function render(s) {
         view = s;
+        renderAbout(s);
         show($("loading"), false);
         const paired = Boolean(s.config.hostBaseUrl);
         show($("setup"), !paired);
@@ -1184,6 +1209,7 @@
       }
 
       async function refresh() {
+        if (stopped) return;
         let s;
         try {
           s = await api("/api/status");
@@ -1445,6 +1471,32 @@
           await refresh();
         }
       });
+
+      $("quitApp").addEventListener("click", async () => {
+        if (!confirm("Quit LazyBro? Your friend's backups stop arriving until you open LazyBro again.")) {
+          return;
+        }
+        const button = $("quitApp");
+        button.disabled = true;
+        show($("quitMsg"), false);
+        try {
+          await api("/api/quit", { method: "POST" });
+        } catch (error) {
+          button.disabled = false;
+          showAlert($("quitMsg"), "error", error.message);
+          return;
+        }
+        showStopped();
+      });
+
+      function showStopped() {
+        stopped = true;
+        clearInterval(refreshTimer);
+        for (const id of ["loading", "setup", "paired", "aboutCard", "setupNotice"]) {
+          show($(id), false);
+        }
+        show($("stopped"), true);
+      }
 
       refresh();
       refreshTimer = setInterval(refresh, 5000);
