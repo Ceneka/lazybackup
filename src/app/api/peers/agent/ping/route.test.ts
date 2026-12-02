@@ -10,8 +10,17 @@ let via: 'current' | 'pending' = 'current';
 let pendingToken: string | null = null;
 let reports: Array<{ peerId: string; report: Record<string, unknown> }> = [];
 
-// Captured before mocking so the real hint logic is reused.
-const realRotationHintFor = realPairing.rotationHintFor;
+// Same rule as pairing.rotationHintFor. Inlined: in a non-isolated run another
+// file's mock of '@/lib/peer/pairing' can already be loaded, so capturing the
+// "real" export here could capture a stub.
+function rotationHintFor(auth: {
+  peer: { pendingInboundToken?: string | null };
+  via: 'current' | 'pending';
+}): { rotateToken?: string } {
+  return auth.via === 'current' && auth.peer.pendingInboundToken
+    ? { rotateToken: auth.peer.pendingInboundToken }
+    : {};
+}
 
 mock.module('@/lib/peer/pairing', () => ({
   authenticatePeerBearer: async () =>
@@ -21,7 +30,7 @@ mock.module('@/lib/peer/pairing', () => ({
           via,
         }
       : null,
-  rotationHintFor: realRotationHintFor,
+  rotationHintFor,
   touchPeerSeen: async () => {},
 }));
 

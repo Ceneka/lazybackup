@@ -3,7 +3,11 @@ import { execFile } from 'child_process';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { createWriteStream } from 'fs';
+import { pipeline } from 'stream/promises';
 import { promisify } from 'util';
+import { createGzip } from 'zlib';
+import { pack } from 'tar-stream';
 import { encryptFileWithPassphrase } from '@/lib/crypto/age';
 import { applyPendingInstanceRestore, pendingRestorePaths } from './apply-pending';
 import { assertSafeInstanceArchive } from './archive';
@@ -17,7 +21,7 @@ const SQLITE_BYTES = Buffer.concat([Buffer.from('SQLite format 3\0', 'utf8'), Bu
 /** Build a bundle like lib/backup/instance-export.ts, then wrap it with a passphrase. */
 async function buildEncryptedArchive(
   root: string,
-  options: { transform?: string; manifest?: unknown; dbBytes?: Buffer } = {}
+  options: { manifest?: unknown; dbBytes?: Buffer } = {}
 ): Promise<string> {
   const bundle = path.join(root, 'bundle');
   await fs.mkdir(bundle, { recursive: true });
@@ -29,10 +33,7 @@ async function buildEncryptedArchive(
     JSON.stringify(options.manifest ?? { format: 'lazybackup-instance-v1', createdAt: '2026-01-01T00:00:00Z' })
   );
   const tarPath = path.join(root, 'lazybackup-instance-test.tar.gz');
-  const args = ['-czf', tarPath, '-C', bundle];
-  if (options.transform) args.push(`--transform=${options.transform}`);
-  args.push('.');
-  await execFileAsync('tar', args);
+  await execFileAsync('tar', ['-czf', tarPath, '-C', bundle, '.']);
   const encPath = `${tarPath}.age`;
   await encryptFileWithPassphrase(tarPath, encPath, PASSPHRASE);
   return encPath;
@@ -159,6 +160,16 @@ describe('assertSafeInstanceArchive', () => {
     }
   });
 
+  test('rejects a traversal entry that hides behind an allowed member name', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-traversal-db-'));
+    try {
+      const tarPath = await buildPlainTar(root, 'data.db', '../data.db');
+      await expect(assertSafeInstanceArchive(tarPath)).rejects.toThrow('parent-directory');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   test('rejects members outside the instance bundle layout', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-member-'));
     try {
@@ -188,19 +199,16 @@ describe('assertSafeInstanceArchive', () => {
   });
 });
 
-/** A tar with one bundle file renamed by GNU tar --transform (simulates a hostile archive). */
-async function buildPlainTar(root: string, from: string, to: string): Promise<string> {
-  const bundle = path.join(root, 'bundle');
-  await fs.mkdir(bundle, { recursive: true });
-  await fs.writeFile(path.join(bundle, from), '{}');
+/**
+ * A gzipped tar holding one entry named `to` (simulates a hostile archive).
+ * Built with tar-stream: BusyBox tar on Alpine has no GNU `--transform`.
+ */
+async function buildPlainTar(root: string, _from: string, to: string): Promise<string> {
   const tarPath = path.join(root, 'bad.tar.gz');
-  await execFileAsync('tar', [
-    '-czf',
-    tarPath,
-    '-C',
-    bundle,
-    `--transform=s|^\\./${from.replace(/\./g, '\\.')}$|${to}|`,
-    '.',
-  ]);
+  const archive = pack();
+  const writing = pipeline(archive, createGzip(), createWriteStream(tarPath));
+  archive.entry({ name: `./${to}`, type: 'file' }, '{}');
+  archive.finalize();
+  await writing;
   return tarPath;
 }

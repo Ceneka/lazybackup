@@ -15,7 +15,7 @@ WORKDIR /app
 RUN apk add --no-cache openssh-client rsync git sqlite
 COPY . /app
 ENV DATABASE_URL=file:/tmp/lazybackup-test.db
-CMD ["bun", "test"]
+CMD ["bun", "test", "--isolate"]
 
 FROM builder-dependencies AS builder
 WORKDIR /app

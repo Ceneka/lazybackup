@@ -2,6 +2,7 @@ import { execFile } from 'child_process';
 import fs from 'fs/promises';
 import path from 'path';
 import { promisify } from 'util';
+import { readTarGzMembers, type TarMember } from '@/lib/backup/archive-safety';
 import { decryptFileWithPassphrase } from '@/lib/crypto/age';
 import { RecoveryError } from './errors';
 
@@ -25,20 +26,23 @@ const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'utf8');
  * links. Listing happens before any extraction.
  */
 export async function assertSafeInstanceArchive(archivePath: string): Promise<string[]> {
-  const names = await listTar(archivePath, ['-tzf']);
-  const types = await listTar(archivePath, ['-tvzf']);
-  if (names.length !== types.length) {
-    throw new RecoveryError('The archive listing is inconsistent; refusing to extract.');
+  // Read raw tar headers instead of `tar -t`: BusyBox tar (the Alpine image)
+  // prints "../x" as "x", which would hide a traversal attempt from this check.
+  let entries: TarMember[];
+  try {
+    entries = await readTarGzMembers(archivePath);
+  } catch {
+    throw new RecoveryError('The archive is not a readable tar.gz.');
   }
 
   const members: string[] = [];
-  for (let i = 0; i < names.length; i++) {
-    const raw = names[i]!;
-    const type = types[i]!.charAt(0);
+  for (const entry of entries) {
+    const raw = entry.name;
+    const type = entry.type;
     if (type !== '-' && type !== 'd') {
       throw new RecoveryError('The archive contains links or special files; refusing to extract.');
     }
-    if (raw.startsWith('/') || raw.includes('\\')) {
+    if (raw.startsWith('/') || raw.includes('\\') || raw.includes('\0')) {
       throw new RecoveryError('The archive contains an absolute path; refusing to extract.');
     }
     const segments = raw.split('/').filter((segment) => segment !== '' && segment !== '.');
@@ -59,17 +63,6 @@ export async function assertSafeInstanceArchive(archivePath: string): Promise<st
     members.push(name);
   }
   return members;
-}
-
-async function listTar(archivePath: string, flags: string[]): Promise<string[]> {
-  try {
-    const { stdout } = await execFileAsync('tar', [...flags, archivePath], {
-      maxBuffer: 64 * 1024 * 1024,
-    });
-    return stdout.split('\n').filter((line) => line.length > 0);
-  } catch {
-    throw new RecoveryError('The archive is not a readable tar.gz.');
-  }
 }
 
 /** Decrypt the passphrase-wrapped archive into `outPath` (owner-only). */
