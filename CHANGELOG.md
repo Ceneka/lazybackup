@@ -13,12 +13,24 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ### Fixed
 
+- **LazyBro 0.5.1 starts again** — the 0.5.0 LazyBro downloads (all
+  platforms) closed right after opening because the compiled binary could not
+  find its own page. Download LazyBro again from
+  [lazy.zic.ar/bro/download](https://lazy.zic.ar/bro/download).
 - **Unchanged Bro backups are no longer re-uploaded** — 0.5.0 only skipped
   unchanged uploads without versioning, and Bro destinations always keep
   versions, so every Bro run still sent its full archive. A run whose archive
   is identical to the last delivered one now reuses that version instead of
   filling a new one (also for versioned S3 backups). Retention keeps the reused
   version, and the bytes are still re-sent at least once a week.
+
+### Changed
+
+- **LazyBro on Windows runs without a console window** — it lives in the
+  background and opens in your browser. Opening LazyBro again while it runs
+  brings its page back, **Quit LazyBro** (About card) stops it, and
+  `lazybro.log` in its data folder records what happened, including startup
+  errors.
 
 ## [0.5.0] - 2026-12-01
 
