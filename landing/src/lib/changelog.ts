@@ -24,6 +24,45 @@ export const changelogEntries: readonly ChangelogEntry[] = [
     "sections": []
   },
   {
+    "id": "0-5-0",
+    "title": "0.5.0",
+    "date": "2026-12-01",
+    "sections": [
+      {
+        "heading": "Added",
+        "items": [
+          "Recover from a friend after losing this instance — instance backups can now go to a Bro friend (protected by their required passphrase). Settings → Bro Space makes a recovery kit (lbrk1. code, needs an app password or passkey); on a fresh install, /recover imports the kit, finds the instance archive on the friend, decrypts it and restores it on the next restart.",
+          "Versioned folder backups only store what changed — new version folders on local or SSH destinations hard-link files that did not change since the previous version, so 30 versions cost about one copy plus the changes. Storage totals count shared files once. Encrypted, S3 and scp-only backups still keep full copies.",
+          "Unchanged backups are not re-uploaded to Bro or S3 — without versioning or file retention, a run whose archive is identical to the last delivered one (for example an idle Postgres or SQLite database, or an unchanged volume) skips the upload and records 0 bytes transferred. The bytes are still re-sent at least once a week.",
+          "Bro retention presets — keep 1 week, 2 weeks, 1 month or 3 months; the number of versions follows the backup's schedule.",
+          "Suggested friend quota and disk checks — the invite wizard suggests a quota from your backup sizes, and both sides refuse uploads that would fill the disk (keeping 1 GiB free) instead of failing halfway.",
+          "LazyBro transfer speed limit — cap upload and download speed in the LazyBro page, plus a Retry now button.",
+          "Sync now and retry backoff — each friend card has Sync now; an unreachable friend is retried with growing delays (up to 30 minutes) instead of every pass.",
+          "Grace period when removing a friend — a removed friend's stored copies are kept for 7 days (or deleted at once if you choose), and the other side sees \"friend disconnected\" instead of silent errors."
+        ]
+      },
+      {
+        "heading": "Fixed",
+        "items": [
+          "Clearer Docker errors — a missing Docker CLI (the official image ships without one) is now reported as such, instead of asking whether the daemon is running."
+        ]
+      },
+      {
+        "heading": "Security",
+        "items": [
+          "Stricter recovery archive check — instance archives are validated from their raw tar headers before extraction. On the Alpine image, tar -t hid parent-directory (../) entries, so the check could not see them. Recovery is new in this release; no earlier version is affected."
+        ]
+      },
+      {
+        "heading": "Changed",
+        "items": [
+          "Dependency updates — AWS SDK, TanStack Query, cron, mcp-handler, tailwind-merge, tar-stream and landing packages (minor/patch).",
+          "Upgrade note — this release adds database columns (applied automatically on start). Update LazyBro too: older LazyBro builds ignore the token rotation needed for recovery kits and the new speed limit."
+        ]
+      }
+    ]
+  },
+  {
     "id": "0-4-3",
     "title": "0.4.3",
     "date": "2026-11-27",
