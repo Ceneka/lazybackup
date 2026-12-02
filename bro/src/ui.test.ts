@@ -124,3 +124,24 @@ describe('LazyBro UI — transfer speed and retry', () => {
     expect(html).toContain('sync.nextAttemptAt');
   });
 });
+
+describe('LazyBro UI — quit, version and log file', () => {
+  test('offers Quit behind a confirm, posting to the token-guarded API', () => {
+    expect(html).toContain('id="quitApp"');
+    expect(html).toContain('Quit LazyBro');
+    expect(html).toContain('confirm("Quit LazyBro?');
+    expect(html).toContain('"/api/quit"');
+  });
+
+  test('says what happens after quitting, and that closing the tab does not stop LazyBro', () => {
+    expect(html).toContain('LazyBro stopped. Open it again from the app to restart.');
+    expect(html).toContain('Closing this browser tab does not stop LazyBro.');
+    expect(html).toContain('id="stopped"');
+  });
+
+  test('shows the version and the log file path from /api/status', () => {
+    expect(html).toContain('id="logPath"');
+    expect(html).toContain('id="appVersion"');
+    expect(html).toContain('s.logPath');
+  });
+});

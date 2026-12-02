@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import pkg from '../package.json';
+import uiHtml from './ui/index.html' with { type: 'text' };
 import {
   disableAutostart,
   enableAutostart,
@@ -9,18 +10,28 @@ import {
 import { pushFolderBackup } from './backup/push';
 import { ensureAgeKeys } from './backup/pack';
 import type { BroConfig } from './config';
-import { loadConfig, objectsDir, saveConfig, shouldOpenUiOnStart } from './config';
+import {
+  isAutostartLaunch,
+  loadConfig,
+  objectsDir,
+  resolveDataDir,
+  saveConfig,
+  shouldOpenUiOnStart,
+} from './config';
 import {
   injectLocalApiToken,
   publicConfig,
   validateLocalControlRequest,
 } from './control';
 import { disconnectFromHost, notifyHostDisconnect } from './disconnect';
-import { deleteAllObjects, getDb, listObjects } from './db';
+import { closeDb, deleteAllObjects, getDb, listObjects } from './db';
 import { statusDiskFreeBytes } from './disk';
 import { listFolderSuggestions, prepareShareDir, shareDirChangeError } from './folders';
-import { alreadyRunningMessage, isAddressInUseError, isPortInUse } from './listen';
+import { alreadyRunningMessage, findRunningLazyBro, isAddressInUseError, isPortInUse } from './listen';
+import { logFilePath, startFileLog } from './log';
+import { openUrlInBrowser } from './open-url';
 import { acceptInvite, clearPairing } from './pair';
+import { scheduleQuit } from './quit';
 import { sweepPartialFiles } from './stream';
 import { setTransferLimitKBps, TRANSFER_KBPS_MAX } from './throttle';
 import { getSyncStatus, requestSyncNow, startSyncLoop, syncOnce } from './sync';
@@ -30,11 +41,12 @@ const INVITE_REQUIRED_MESSAGE =
   'Paste the invite your friend sent you — it starts with lb1.';
 const UNPAIR_CONFIRM_MESSAGE = 'Confirm that you want to disconnect.';
 
+// Before loadConfig so a corrupt config.json still leaves a trace in the log.
+startFileLog(resolveDataDir());
 let cfg: BroConfig = loadConfig();
 setTransferLimitKBps(cfg.maxTransferKBps);
 if (await isPortInUse(cfg.port)) {
-  console.log(alreadyRunningMessage(cfg.port));
-  process.exit(0);
+  await exitAfterRelaunch(cfg.port);
 }
 getDb(cfg);
 // A crash mid-download leaves *.partial-* files behind forever; clear them.
@@ -44,7 +56,10 @@ void ensureAgeKeys(cfg).then((c) => {
   cfg = c;
 });
 
-const uiHtmlTemplate = fs.readFileSync(path.join(import.meta.dir, 'ui', 'index.html'), 'utf8');
+// Embedded at build time: `bun build --compile` does not ship loose files, so a
+// runtime readFileSync next to import.meta.dir crashes the released binary.
+// Bun types `.html` imports as an HTMLBundle; `type: "text"` yields a string.
+const uiHtmlTemplate = uiHtml as unknown as string;
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -62,12 +77,27 @@ function friendlyError(error: unknown, fallback: string): string {
   return fallback;
 }
 
-const server = (() => {
+/**
+ * A second launch (double-click, login item) while LazyBro already runs: bring
+ * its page up in the browser and exit. Autostart launches stay quiet.
+ */
+async function exitAfterRelaunch(port: number): Promise<never> {
+  const running = await findRunningLazyBro(port);
+  if (!running) {
+    console.log(alreadyRunningMessage(port));
+    process.exit(0);
+  }
+  console.log(`LazyBro is already running at ${running}`);
+  if (!isAutostartLaunch()) openUrlInBrowser(running);
+  process.exit(0);
+}
+
+const server = await (async () => {
   try {
     return Bun.serve({
       hostname: '127.0.0.1',
       port: cfg.port,
-      async fetch(req) {
+      async fetch(req, srv) {
         const url = new URL(req.url);
         const isApi = url.pathname.startsWith('/api/');
         const control = validateLocalControlRequest(req, cfg.port, cfg.localApiToken, {
@@ -92,6 +122,7 @@ const server = (() => {
         if (req.method === 'GET' && url.pathname === '/api/status') {
           return json({
             version: pkg.version,
+            logPath: logFilePath(cfg.dataDir),
             config: publicConfig(cfg),
             sync: getSyncStatus(cfg),
             objects: listObjects(cfg),
@@ -236,6 +267,18 @@ const server = (() => {
           }
         }
 
+        if (req.method === 'POST' && url.pathname === '/api/quit') {
+          // Answer first; the timer stops the server after the response is sent.
+          scheduleQuit({
+            stop: () => {
+              srv.stop();
+              closeDb();
+            },
+            exit: (code) => process.exit(code),
+          });
+          return json({ ok: true });
+        }
+
         if (req.method === 'GET' && url.pathname === '/api/health') {
           return json({ ok: true });
         }
@@ -244,10 +287,7 @@ const server = (() => {
       },
     });
   } catch (error) {
-    if (isAddressInUseError(error)) {
-      console.log(alreadyRunningMessage(cfg.port));
-      process.exit(0);
-    }
+    if (isAddressInUseError(error)) await exitAfterRelaunch(cfg.port);
     throw error;
   }
 })();
@@ -257,15 +297,5 @@ startSyncLoop(cfg, getCfg);
 const url = `http://127.0.0.1:${server.port}`;
 console.log(`LazyBro listening on ${url}`);
 if (shouldOpenUiOnStart(cfg.openUiOnStart)) {
-  try {
-    if (process.platform === 'linux') {
-      Bun.spawn(['xdg-open', url], { stdout: 'ignore', stderr: 'ignore' });
-    } else if (process.platform === 'darwin') {
-      Bun.spawn(['open', url], { stdout: 'ignore', stderr: 'ignore' });
-    } else if (process.platform === 'win32') {
-      Bun.spawn(['cmd', '/c', 'start', url], { stdout: 'ignore', stderr: 'ignore' });
-    }
-  } catch {
-    /* ignore */
-  }
+  openUrlInBrowser(url);
 }

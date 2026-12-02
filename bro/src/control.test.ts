@@ -104,3 +104,64 @@ describe('LazyBro response redaction', () => {
     expect(injectLocalApiToken('token=__LAZYBRO_API_TOKEN__', token)).toBe(`token=${token}`);
   });
 });
+
+describe('POST /api/quit is guarded like the other mutations', () => {
+  const quit = (options: Parameters<typeof request>[1] = {}) =>
+    request('/api/quit', { method: 'POST', ...options });
+
+  test('rejects a request without the local API token', () => {
+    expect(
+      validateLocalControlRequest(
+        quit({ csrf: '1', type: 'application/json' }),
+        3789,
+        token,
+        { api: true }
+      )
+    ).toEqual({ ok: false, status: 401, error: 'Unauthorized' });
+  });
+
+  test('rejects a token-only request missing CSRF or JSON', () => {
+    const noCsrf = validateLocalControlRequest(
+      quit({ token, type: 'application/json' }),
+      3789,
+      token,
+      { api: true }
+    );
+    expect(noCsrf).toMatchObject({ ok: false, status: 403 });
+    const notJson = validateLocalControlRequest(
+      quit({ token, csrf: '1', type: 'text/plain' }),
+      3789,
+      token,
+      { api: true }
+    );
+    expect(notJson).toMatchObject({ ok: false, status: 415 });
+  });
+
+  test('blocks cross-site requests even with the token', () => {
+    const crossSite = new Request('http://127.0.0.1:3789/api/quit', {
+      method: 'POST',
+      headers: {
+        Host: '127.0.0.1:3789',
+        'Sec-Fetch-Site': 'cross-site',
+        'X-LazyBro-Token': token,
+        'X-LazyBro-CSRF': '1',
+        'Content-Type': 'application/json',
+      },
+    });
+    expect(validateLocalControlRequest(crossSite, 3789, token, { api: true })).toMatchObject({
+      ok: false,
+      status: 403,
+    });
+  });
+
+  test('accepts the token with CSRF and JSON', () => {
+    expect(
+      validateLocalControlRequest(
+        quit({ token, csrf: '1', type: 'application/json' }),
+        3789,
+        token,
+        { api: true }
+      ).ok
+    ).toBe(true);
+  });
+});

@@ -29,7 +29,9 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 On macOS use `shasum -a 256 -c SHA256SUMS --ignore-missing`; on Windows compare `certutil -hashfile lazybro-windows-x64.exe SHA256` with the matching line.
 
-A page opens on your computer (`http://127.0.0.1:3789`). If LazyBro is already running, a second launch prints that URL and exits.
+A page opens on your computer (`http://127.0.0.1:3789`). If LazyBro is already running, a second launch (for example, double-clicking it again) opens that page in your browser and exits.
+
+On Windows the app runs without a console window, so there is no terminal output to read. Use the page to quit, and see the log file below when something goes wrong.
 
 ## Setup
 
@@ -55,6 +57,13 @@ Once backups are stored, changing the folder is locked: moving the folder withou
 ## Disconnect
 
 **Disconnect from …** at the bottom of the page removes the copies of your friend’s backups stored on this computer, forgets the connection, and stops sharing the folder. The folder itself stays where it is. Ask your friend first — they may still need those copies. Keep the invite message if you want to connect again later; otherwise your friend can send a new invite.
+
+## Quit, reopen and logs
+
+- **Quit LazyBro** is in the *About* card at the bottom of the page. It asks first, then stops LazyBro. Closing the browser tab does **not** stop it. Restores and new backups only move while LazyBro is open, so quit only when you mean to.
+- After quitting, open LazyBro again from the app (or double-click it) to restart.
+- **Reopen the page:** starting LazyBro while it is already running opens the page in your browser and exits.
+- **Log file:** `lazybro.log` in the data folder above (the path is shown in the *About* card). It records startup, errors and crashes, and is the place to look when the Windows build shows no window. At startup, a log over 1 MiB is moved to `lazybro.log.1`.
 
 ## Troubleshooting
 
