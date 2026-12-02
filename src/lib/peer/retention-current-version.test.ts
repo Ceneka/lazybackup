@@ -112,4 +112,28 @@ describe('peer version retention never deletes the current run', () => {
     expect(cleaned.keys).toEqual([FUTURE_1]);
     expect(cleaned.keys).not.toContain(CURRENT);
   });
+
+  test('an unchanged-upload skip reusing the newest version keeps it', async () => {
+    const v1 = `${PREFIX}/2026-11-28_03-00-00/app.sql.gz.age`;
+    const v2 = `${PREFIX}/2026-11-29_03-00-00/app.sql.gz.age`;
+    const v3 = `${PREFIX}/2026-11-30_03-00-00/app.sql.gz.age`;
+    await insertSuccess('h-v1', v1, new Date('2026-11-28T03:00:00Z'));
+    await insertSuccess('h-v2', v2, new Date('2026-11-29T03:00:00Z'));
+    await insertSuccess('h-v3', v3, new Date('2026-11-30T03:00:00Z'));
+    // Two later runs found the source unchanged and point at v3 again.
+    await insertSuccess('h-skip-1', v3, new Date('2026-12-01T03:00:00Z'));
+    await insertSuccess('h-skip-2', v3, new Date('2026-12-02T03:00:00Z'));
+
+    const cleaned = await applyPeerDestinationRetention({
+      configId: 'cfg1',
+      peer: { id: 'p1', name: 'Friend', transport: 'mailbox', status: 'active' } as never,
+      destinationPath: PREFIX,
+      enableVersioning: true,
+      versionsToKeep: 1,
+      extraObjects: [{ key: v3, mtimeMs: Date.now() }],
+    });
+
+    expect(cleaned.keys.sort()).toEqual([v1, v2].sort());
+    expect(cleaned.keys).not.toContain(v3);
+  });
 });

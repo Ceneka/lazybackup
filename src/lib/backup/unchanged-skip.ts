@@ -3,16 +3,19 @@ import { backupHistory } from '@/lib/db/schema';
 import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 
 /**
- * Skip unchanged uploads.
+ * Skip unchanged uploads (Bro and S3 destinations).
  *
- * A non-versioned Bro or S3 destination overwrites one object per run. When
- * the archive (hashed *before* encryption, because age output is randomized)
- * matches the previous delivered upload to that same object, the run records
- * success without sending the bytes again.
+ * When the archive (hashed *before* encryption, because age output is
+ * randomized) matches the previous delivered upload, the run records success
+ * without sending the bytes again and points at the object already stored.
+ *
+ * - Non-versioned destinations reuse the same object key.
+ * - Versioned destinations (Bro always keeps versions) reuse the previous
+ *   version's object instead of filling a new version folder. That object is
+ *   always the newest real version, and version retention never deletes the
+ *   version the current run points at, so the reused copy stays restorable.
  *
  * Deliberately narrow:
- * - versioned destinations never skip (each version needs its own object, and
- *   retention would delete the version a skipped run points at);
  * - age-based file retention never skips (the object's age would not refresh);
  * - the previous *finished* run must be a delivered success of the same object
  *   with the same source hash, so a failed or partial run always forces a fresh
@@ -30,7 +33,6 @@ export type UnchangedSkipConfig = {
 };
 
 export function unchangedSkipEligible(config: UnchangedSkipConfig): boolean {
-  if (config.enableVersioning) return false;
   if (config.enableFileRetention) return false;
   if (config.destinationKind !== 'peer' && config.destinationKind !== 's3') return false;
   // Instance archives always differ (sessions, timestamps) and must stay fresh.
@@ -58,15 +60,46 @@ export type ReusableArtifact = {
   artifactUploadedAt: Date;
 };
 
+const VERSION_SEGMENT = /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d+)?$/;
+
+/**
+ * Does `previousPath` hold the same artifact this run would write at
+ * `expectedPath`? Non-versioned: the same path. Versioned: the same
+ * destination and file name, in another version folder
+ * (`<base>/<version>/<file>`).
+ */
+export function sameArtifactSlot(
+  previousPath: string,
+  expectedPath: string,
+  versioned: boolean
+): boolean {
+  if (previousPath === expectedPath) return true;
+  if (!versioned) return false;
+  const prev = previousPath.split('/');
+  const next = expectedPath.split('/');
+  if (prev.length !== next.length || prev.length < 3) return false;
+  const last = prev.length - 1;
+  if (prev[last] !== next[last]) return false;
+  if (!VERSION_SEGMENT.test(prev[last - 1]!) || !VERSION_SEGMENT.test(next[last - 1]!)) {
+    return false;
+  }
+  return prev.slice(0, last - 1).join('/') === next.slice(0, last - 1).join('/');
+}
+
 /** Pure decision: can `previous` (the latest finished run) be reused? */
 export function reusableFromPreviousRun(
   previous: PreviousRunForSkip | null | undefined,
-  expected: { sourceSha256: string; artifactPath: string; now?: Date }
+  expected: { sourceSha256: string; artifactPath: string; versioned?: boolean; now?: Date }
 ): ReusableArtifact | null {
   if (!previous) return null;
   if (previous.status !== 'success') return null;
   if (!previous.sourceSha256 || previous.sourceSha256 !== expected.sourceSha256) return null;
-  if (previous.artifactPath !== expected.artifactPath) return null;
+  if (
+    !previous.artifactPath ||
+    !sameArtifactSlot(previous.artifactPath, expected.artifactPath, Boolean(expected.versioned))
+  ) {
+    return null;
+  }
   if (!previous.artifactSha256) return null;
   if (previous.mailboxPending || previous.artifactRemoved || previous.deliveryError) {
     return null;
@@ -88,6 +121,7 @@ export async function findReusableArtifact(options: {
   currentHistoryId: string;
   sourceSha256: string;
   artifactPath: string;
+  versioned?: boolean;
 }): Promise<ReusableArtifact | null> {
   const [previous] = await db
     .select({
@@ -115,5 +149,6 @@ export async function findReusableArtifact(options: {
   return reusableFromPreviousRun(previous, {
     sourceSha256: options.sourceSha256,
     artifactPath: options.artifactPath,
+    versioned: options.versioned,
   });
 }
