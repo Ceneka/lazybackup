@@ -15,6 +15,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Only the SignPath steps need this (they read the uploaded artifact's
+      # metadata). Harmless when signing is not configured.
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -27,6 +30,70 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run build
+      # Optional Windows code signing through the SignPath Foundation free OSS
+      # program. Every step below is skipped until the maintainer sets
+      # vars.SIGNPATH_ORGANIZATION_ID (secrets cannot be used in `if:`), so the
+      # workflow is unchanged until then. Once enabled, missing settings fail the
+      # run instead of silently shipping an unsigned .exe.
+      - name: Check SignPath settings
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+        run: |
+          for name in SIGNPATH_API_TOKEN SIGNPATH_PROJECT_SLUG SIGNPATH_SIGNING_POLICY_SLUG SIGNPATH_ARTIFACT_CONFIGURATION_SLUG; do
+            if [ -z "${!name}" ]; then
+              echo "::error::SignPath is enabled but $name is empty (set the secret/variable in repo settings)"
+              exit 1
+            fi
+          done
+      - name: Upload unsigned Windows binary for SignPath
+        id: unsigned
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lazybro-windows-x64.exe
+          path: bro/dist/lazybro-windows-x64.exe
+          # SignPath wants the raw .exe, not a zip (archive: false + skip-decompress).
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+      - name: Request Windows code signing (SignPath)
+        id: signpath
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          # Every release waits for a manual approval in SignPath; the default
+          # 600 s would fail the run before an approver has looked at it.
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ runner.temp }}/signpath-out
+          skip-decompress: true
+      - name: Replace unsigned .exe with the signed build
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        working-directory: bro
+        env:
+          SIGNED_DIR: ${{ runner.temp }}/signpath-out
+        run: |
+          mapfile -t signed < <(find "$SIGNED_DIR" -type f)
+          if [ "${#signed[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one signed file in $SIGNED_DIR, found ${#signed[@]}"
+            exit 1
+          fi
+          # Every PE file starts with "MZ"; refuse anything else (e.g. a zip).
+          if [ "$(head -c 2 "${signed[0]}")" != "MZ" ]; then
+            echo "::error::SignPath output is not a Windows executable"
+            exit 1
+          fi
+          cp "${signed[0]}" dist/lazybro-windows-x64.exe
       - name: Generate SHA256SUMS
         working-directory: bro
         run: |

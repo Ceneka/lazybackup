@@ -10,6 +10,7 @@ const footerLinks = [
   { href: "/features", label: "Features" },
   { href: "/bro", label: "Bro Space" },
   { href: "/compare", label: "Compare" },
+  { href: "/code-signing", label: "Code signing policy" },
   { href: "/blog", label: "Blog" },
   { href: "/changelog", label: "Changelog" },
   { href: `${GITHUB_URL}#readme`, label: "Docs", external: true },
