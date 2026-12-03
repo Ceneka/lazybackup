@@ -26,6 +26,7 @@ function pairedCfg(dir: string): BroConfig {
     ageIdentity: null,
     ageRecipient: null,
     autostartPrompted: false,
+    onboardingDone: true,
     openUiOnStart: false,
     localApiToken: 'test-local-api-token',
   };

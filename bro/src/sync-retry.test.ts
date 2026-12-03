@@ -84,6 +84,7 @@ function testCfg(dir: string, quotaBytes: number): BroConfig {
     ageIdentity: null,
     ageRecipient: null,
     autostartPrompted: false,
+    onboardingDone: true,
     openUiOnStart: false,
     localApiToken: 'test-local-api-token',
   };

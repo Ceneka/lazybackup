@@ -41,11 +41,21 @@ export async function sweepPartialFiles(objectsDir: string): Promise<number> {
   return removed;
 }
 
+/** Minimum gap between two progress callbacks; the final byte count always reports. */
+export const PROGRESS_INTERVAL_MS = 250;
+
+export type DownloadProgress = (bytesDone: number, bytesTotal: number) => void;
+
 export async function streamResponseToFile(options: {
   response: Response;
   destPath: string;
   maxBytes: number;
   expectedBytes?: number;
+  /** Throttled byte counts for the UI. Never throws into the transfer. */
+  onProgress?: DownloadProgress;
+  progressIntervalMs?: number;
+  /** Injectable clock for tests. */
+  now?: () => number;
 }): Promise<{ size: number; sha256: string }> {
   const rawLength = options.response.headers.get('content-length')?.trim();
   let declared: number;
@@ -73,6 +83,23 @@ export async function streamResponseToFile(options: {
   const tempPath = `${options.destPath}.partial-${randomUUID()}`;
   const hash = createHash('sha256');
   let size = 0;
+  const onProgress = options.onProgress;
+  const intervalMs = options.progressIntervalMs ?? PROGRESS_INTERVAL_MS;
+  const clock = options.now ?? Date.now;
+  let lastReportAt = Number.NEGATIVE_INFINITY;
+  let lastReportedSize = -1;
+  const report = (force: boolean) => {
+    if (!onProgress || size === lastReportedSize) return;
+    const now = clock();
+    if (!force && now - lastReportAt < intervalMs) return;
+    lastReportAt = now;
+    lastReportedSize = size;
+    try {
+      onProgress(size, declared);
+    } catch {
+      /* a UI callback must never fail the download */
+    }
+  };
   const limiter = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       size += chunk.byteLength;
@@ -81,6 +108,7 @@ export async function streamResponseToFile(options: {
         return;
       }
       hash.update(chunk);
+      report(size >= declared);
       callback(null, chunk);
     },
   });
@@ -94,6 +122,7 @@ export async function streamResponseToFile(options: {
     if (size !== declared) {
       throw new Error(`Download size mismatch: expected ${declared} bytes, received ${size}`);
     }
+    report(true);
     await fs.rename(tempPath, options.destPath);
     return { size, sha256: hash.digest('hex') };
   } catch (error) {

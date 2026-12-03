@@ -32,6 +32,12 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ### Changed
 
+- **LazyBro page reorganized** — a status card on top says what LazyBro is
+  doing right now (with download progress), and Overview / Settings / About
+  tabs replace the long single column. Overview lists the backups stored for
+  your friend and explains that the folder is their encrypted storage, not a
+  place for your own files. After connecting, a short guided setup walks
+  through the folder, starting at login and the speed limit.
 - **LazyBro on Windows runs without a console window** — it lives in the
   background and opens in your browser. Opening LazyBro again while it runs
   brings its page back, **Quit LazyBro** (About card) stops it, and

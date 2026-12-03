@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { streamResponseToFile, sweepPartialFiles } from './stream';
+import { PROGRESS_INTERVAL_MS, streamResponseToFile, sweepPartialFiles } from './stream';
 
 const cleanup: string[] = [];
 afterEach(async () => {
@@ -83,6 +83,96 @@ describe('streamResponseToFile', () => {
       })
     ).rejects.toThrow(/size mismatch/i);
     expect((await fs.readdir(dir)).sort()).toEqual(['ok']);
+  });
+});
+
+describe('streamResponseToFile progress', () => {
+  const chunked = (parts: string[]) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const part of parts) controller.enqueue(new TextEncoder().encode(part));
+          controller.close();
+        },
+      })
+    );
+
+  test('default interval is a quarter second', () => {
+    expect(PROGRESS_INTERVAL_MS).toBe(250);
+  });
+
+  test('throttles callbacks and always reports the final byte count once', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybro-progress-'));
+    cleanup.push(dir);
+    const calls: Array<[number, number]> = [];
+    const result = await streamResponseToFile({
+      response: chunked(['aaa', 'bbb', 'ccc']),
+      destPath: path.join(dir, 'object'),
+      maxBytes: 100,
+      expectedBytes: 9,
+      progressIntervalMs: 100,
+      now: () => 0,
+      onProgress: (done, total) => calls.push([done, total]),
+    });
+    expect(result.size).toBe(9);
+    // The clock never advances, so only the first chunk and the completed total report.
+    expect(calls.at(-1)).toEqual([9, 9]);
+    expect(calls.filter(([done]) => done === 9)).toHaveLength(1);
+    expect(calls.length).toBeLessThanOrEqual(2);
+    expect(calls.some(([done]) => done === 6)).toBe(false);
+  });
+
+  test('reports again once the interval has passed', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybro-progress-'));
+    cleanup.push(dir);
+    const calls: Array<[number, number]> = [];
+    let clock = 0;
+    await streamResponseToFile({
+      response: chunked(['aaaa', 'bbbb', 'cccc', 'dddd']),
+      destPath: path.join(dir, 'object'),
+      maxBytes: 100,
+      expectedBytes: 16,
+      progressIntervalMs: 50,
+      now: () => {
+        clock += 60;
+        return clock;
+      },
+      onProgress: (done, total) => calls.push([done, total]),
+    });
+    // Each read lands after the interval, so progress reports more than once.
+    const sizes = calls.map(([done]) => done);
+    expect(sizes.length).toBeGreaterThan(1);
+    expect(sizes).toEqual([...sizes].sort((a, b) => a - b));
+    expect(calls.at(-1)).toEqual([16, 16]);
+    expect(calls.every(([, total]) => total === 16)).toBe(true);
+  });
+
+  test('a throwing progress callback does not fail the download', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybro-progress-'));
+    cleanup.push(dir);
+    const dest = path.join(dir, 'object');
+    await streamResponseToFile({
+      response: chunked(['payload']),
+      destPath: dest,
+      maxBytes: 100,
+      expectedBytes: 7,
+      onProgress: () => {
+        throw new Error('ui went away');
+      },
+    });
+    expect(await fs.readFile(dest, 'utf8')).toBe('payload');
+  });
+
+  test('no callback means nothing to report', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybro-progress-'));
+    cleanup.push(dir);
+    const result = await streamResponseToFile({
+      response: chunked(['abc']),
+      destPath: path.join(dir, 'object'),
+      maxBytes: 100,
+      expectedBytes: 3,
+    });
+    expect(result.size).toBe(3);
   });
 });
 

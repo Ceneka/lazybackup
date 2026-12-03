@@ -39,12 +39,13 @@ On Windows the app runs without a console window, so there is no terminal output
 2. **Paste the invite your friend sent you** — the whole message is fine; it contains a code that starts with `lb1.`
 3. **Choose a folder** — LazyBro suggests your home folder, Documents, Desktop, and any external disks, with free space for each. You can also type a full path. The folder is created if it doesn’t exist.
 
-When you’re connected, LazyBro shows how much space you’re lending, how much is in use, and when it last checked in. Turn on **Start LazyBro when I log in** so your friend’s backups keep working after a restart.
+When you’re connected, a short guided flow walks you through the folder, start at login and speed limit (you can skip it). After that, LazyBro shows how much space you’re lending, how much is in use, and when it last checked in. Turn on **Start LazyBro when I log in** so your friend’s backups keep working after a restart.
 
 ## Everyday use
 
 - Keep LazyBro running (or let it start at login). Restores and new backups only move while it’s open.
-- The **Activity** card tells you when a backup is arriving, when your friend is restoring one, or when everything is caught up.
+- The status header at the top tells you whether the connection is healthy, and shows what LazyBro is doing right now: checking in, downloading a backup (with progress), removing an old copy, or idle.
+- **Overview** lists the backups your friend has stored here. **Settings** holds the folder, start at login, transfer speed, your name and disconnect. **About** has the version, the log file and Quit.
 - Your friend never sees the contents of what’s stored — only encrypted files.
 - If your friend’s LazyBackup is offline for a bit, LazyBro quietly retries.
 
@@ -56,14 +57,14 @@ Once backups are stored, changing the folder is locked: moving the folder withou
 
 ## Disconnect
 
-**Disconnect from …** at the bottom of the page removes the copies of your friend’s backups stored on this computer, forgets the connection, and stops sharing the folder. The folder itself stays where it is. Ask your friend first — they may still need those copies. Keep the invite message if you want to connect again later; otherwise your friend can send a new invite.
+**Disconnect from …** at the bottom of *Settings* removes the copies of your friend’s backups stored on this computer, forgets the connection, and stops sharing the folder. The folder itself stays where it is. Ask your friend first — they may still need those copies. Keep the invite message if you want to connect again later; otherwise your friend can send a new invite.
 
 ## Quit, reopen and logs
 
-- **Quit LazyBro** is in the *About* card at the bottom of the page. It asks first, then stops LazyBro. Closing the browser tab does **not** stop it. Restores and new backups only move while LazyBro is open, so quit only when you mean to.
+- **Quit LazyBro** is in the *About* tab. It asks first, then stops LazyBro. Closing the browser tab does **not** stop it. Restores and new backups only move while LazyBro is open, so quit only when you mean to.
 - After quitting, open LazyBro again from the app (or double-click it) to restart.
 - **Reopen the page:** starting LazyBro while it is already running opens the page in your browser and exits.
-- **Log file:** `lazybro.log` in the data folder above (the path is shown in the *About* card). It records startup, errors and crashes, and is the place to look when the Windows build shows no window. At startup, a log over 1 MiB is moved to `lazybro.log.1`.
+- **Log file:** `lazybro.log` in the data folder above (the path is shown in the *About* tab). It records startup, errors and crashes, and is the place to look when the Windows build shows no window. At startup, a log over 1 MiB is moved to `lazybro.log.1`.
 
 ## Troubleshooting
 
