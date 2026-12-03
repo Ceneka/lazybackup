@@ -48,10 +48,17 @@ export async function streamResponseToFile(options: {
   expectedBytes?: number;
 }): Promise<{ size: number; sha256: string }> {
   const rawLength = options.response.headers.get('content-length')?.trim();
-  if (!rawLength || !/^\d+$/.test(rawLength)) {
+  let declared: number;
+  if (rawLength && /^\d+$/.test(rawLength)) {
+    declared = Number(rawLength);
+  } else if (options.expectedBytes != null) {
+    // Reverse proxies (and some HTTP stacks) re-chunk streamed bodies and drop
+    // Content-Length. The host already told us the size in the work list, so
+    // cap the stream at that and verify the byte count below.
+    declared = options.expectedBytes;
+  } else {
     throw new Error('Peer response requires Content-Length');
   }
-  const declared = Number(rawLength);
   if (!Number.isSafeInteger(declared) || declared > options.maxBytes) {
     throw new Error(`Peer response exceeds maximum of ${options.maxBytes} bytes`);
   }
@@ -85,7 +92,7 @@ export async function streamResponseToFile(options: {
       createWriteStream(tempPath, { flags: 'wx' })
     );
     if (size !== declared) {
-      throw new Error(`Content-Length mismatch: declared ${declared}, received ${size}`);
+      throw new Error(`Download size mismatch: expected ${declared} bytes, received ${size}`);
     }
     await fs.rename(tempPath, options.destPath);
     return { size, sha256: hash.digest('hex') };

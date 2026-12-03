@@ -17,6 +17,12 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   platforms) closed right after opening because the compiled binary could not
   find its own page. Download LazyBro again from
   [lazy.zic.ar/bro/download](https://lazy.zic.ar/bro/download).
+- **Backups to a Bro friend reach LazyBro again** — LazyBro 0.5.1 refused
+  every download with "Peer response requires Content-Length" (shown in
+  LazyBro as "One backup is too big for this folder") because LazyBackup's
+  web server drops that header on streamed responses. LazyBro 0.5.2 checks
+  the size it was promised instead; update LazyBro. Two full LazyBackup
+  friends had the same problem and are fixed in this release.
 - **Unchanged Bro backups are no longer re-uploaded** — 0.5.0 only skipped
   unchanged uploads without versioning, and Bro destinations always keep
   versions, so every Bro run still sent its full archive. A run whose archive

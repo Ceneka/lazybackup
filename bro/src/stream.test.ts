@@ -42,6 +42,48 @@ describe('streamResponseToFile', () => {
       })
     ).rejects.toThrow(/maximum/i);
   });
+
+  // A proxy in front of the host can re-chunk the body and drop Content-Length.
+  test('falls back to the expected size when Content-Length is missing', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybro-stream-'));
+    cleanup.push(dir);
+    const chunked = (text: string) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(text));
+            controller.close();
+          },
+        })
+      );
+    expect(chunked('payload').headers.get('content-length')).toBeNull();
+
+    const ok = await streamResponseToFile({
+      response: chunked('payload'),
+      destPath: path.join(dir, 'ok'),
+      maxBytes: 10,
+      expectedBytes: 7,
+    });
+    expect(ok.size).toBe(7);
+
+    await expect(
+      streamResponseToFile({
+        response: chunked('payload-too-long'),
+        destPath: path.join(dir, 'long'),
+        maxBytes: 100,
+        expectedBytes: 7,
+      })
+    ).rejects.toThrow(/maximum/i);
+    await expect(
+      streamResponseToFile({
+        response: chunked('pay'),
+        destPath: path.join(dir, 'short'),
+        maxBytes: 100,
+        expectedBytes: 7,
+      })
+    ).rejects.toThrow(/size mismatch/i);
+    expect((await fs.readdir(dir)).sort()).toEqual(['ok']);
+  });
 });
 
 describe('sweepPartialFiles', () => {

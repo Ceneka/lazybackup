@@ -883,7 +883,7 @@
         if (/object limit/i.test(raw)) {
           return "Needs attention: This folder has too many files. Ask " + name + " to remove some old backups.";
         }
-        if (/exceeds maximum|too large|content-length|size mismatch|hard cap/i.test(raw)) {
+        if (/exceeds maximum|too large|hard cap/i.test(raw)) {
           return "Needs attention: One backup is too big for this folder. Ask " + name + " to split it into smaller backups.";
         }
         if (/fetch failed|timed out|timeout|econn|enotfound|eai_again|network|socket|unreachable|offline/i.test(raw)) {
