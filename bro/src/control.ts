@@ -14,6 +14,7 @@ export function publicConfig(cfg: BroConfig) {
     folderBackupPath: cfg.folderBackupPath,
     lastFolderBackupAt: cfg.lastFolderBackupAt,
     autostartPrompted: cfg.autostartPrompted,
+    onboardingDone: cfg.onboardingDone,
     pollIntervalMs: cfg.pollIntervalMs,
     maxTransferKBps: cfg.maxTransferKBps,
     port: cfg.port,

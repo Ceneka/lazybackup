@@ -22,6 +22,17 @@ import { safeRemoteFetch, type RemoteRequestInit } from './remote';
 export const PEER_CONTROL_JSON_LIMIT = 4 * 1024 * 1024;
 const CONTROL_TIMEOUT_MS = 30_000;
 
+export type SyncActivityKind = 'idle' | 'checking' | 'downloading' | 'uploading' | 'deleting';
+
+/** What the loop is doing right now, for the status header. */
+export type SyncActivity = {
+  kind: SyncActivityKind;
+  /** Object key for transfers and deletes. */
+  key?: string;
+  bytesDone?: number;
+  bytesTotal?: number;
+};
+
 export type SyncStatus = {
   lastPingAt: string | null;
   lastSyncAt: string | null;
@@ -39,7 +50,10 @@ export type SyncStatus = {
   consecutiveFailures: number;
   /** When the loop next runs on its own (ISO), null while a pass is running. */
   nextAttemptAt: string | null;
+  activity: SyncActivity;
 };
+
+const IDLE_ACTIVITY: SyncActivity = { kind: 'idle' };
 
 let status: SyncStatus = {
   lastPingAt: null,
@@ -54,6 +68,7 @@ let status: SyncStatus = {
   quotaBytes: 0,
   consecutiveFailures: 0,
   nextAttemptAt: null,
+  activity: { ...IDLE_ACTIVITY },
 };
 
 /** Set by applyFailure during a pass: the host could not be reached. */
@@ -62,9 +77,38 @@ let passFailed = false;
 export function getSyncStatus(cfg: BroConfig): SyncStatus {
   return {
     ...status,
+    activity: { ...status.activity },
     usedBytes: usedBytes(cfg),
     quotaBytes: cfg.quotaBytes,
   };
+}
+
+/**
+ * Run `work` with `activity` shown in the status. The previous activity is put
+ * back in `finally`, so a failed transfer never leaves a stale "downloading".
+ */
+export async function withSyncActivity<T>(
+  activity: SyncActivity,
+  work: () => Promise<T>
+): Promise<T> {
+  const previous = status.activity;
+  status.activity = { ...activity };
+  try {
+    return await work();
+  } finally {
+    status.activity = previous;
+  }
+}
+
+/** Byte progress for the download in flight. Ignored when nothing is downloading. */
+export function setSyncActivityProgress(bytesDone: number, bytesTotal: number): void {
+  if (status.activity.kind !== 'downloading') return;
+  status.activity = { ...status.activity, bytesDone, bytesTotal };
+}
+
+/** Back to idle: called when a pass ends, however it ended. */
+export function resetSyncActivity(): void {
+  status.activity = { ...IDLE_ACTIVITY };
 }
 
 export function mailboxDeletesToApply(
@@ -375,6 +419,7 @@ async function runSyncOnce(cfg: BroConfig): Promise<SyncStatus> {
   } finally {
     // Unpaired passes report no failure, so this also resets the backoff.
     status.consecutiveFailures = passFailed ? status.consecutiveFailures + 1 : 0;
+    resetSyncActivity();
   }
   return getSyncStatus(cfg);
 }
@@ -390,6 +435,7 @@ async function runSyncPass(cfg: BroConfig): Promise<SyncStatus> {
 
   status.authRevoked = false;
   status.needsAttention = false;
+  status.activity = { kind: 'checking' };
 
   try {
     const ping = await hostFetch(cfg, '/api/peers/agent/ping', {
@@ -456,27 +502,37 @@ async function runSyncPass(cfg: BroConfig): Promise<SyncStatus> {
 
     for (const pull of work.pulls || []) {
       try {
-        const getRes = await hostFetch(
-          cfg,
-          `/api/peers/agent/pending?key=${encodeURIComponent(pull.key)}`
-        );
-        if (!getRes.ok) {
-          if (getRes.status === 401 || getRes.status === 403) {
-            status.authRevoked = true;
+        const downloaded = await withSyncActivity(
+          { kind: 'downloading', key: pull.key, bytesDone: 0, bytesTotal: pull.size },
+          async () => {
+            const getRes = await hostFetch(
+              cfg,
+              `/api/peers/agent/pending?key=${encodeURIComponent(pull.key)}`
+            );
+            if (!getRes.ok) {
+              if (getRes.status === 401 || getRes.status === 403) {
+                status.authRevoked = true;
+              }
+              return { failed: getRes.status } as const;
+            }
+            await assertQuota(cfg, pull.size, pull.key);
+            await assertDiskRoom({ dir: objectsDir(cfg), neededBytes: pull.size });
+            const dest = objectFilePath(cfg, pull.key);
+            const stored = await streamResponseToFile({
+              response: getRes,
+              destPath: dest,
+              maxBytes: Math.min(BRO_OBJECT_HARD_CAP_BYTES, cfg.quotaBytes),
+              expectedBytes: pull.size,
+              onProgress: setSyncActivityProgress,
+            });
+            return stored;
           }
+        );
+        if ('failed' in downloaded) {
           pullFailures += 1;
-          errors.push(`Pull ${pull.key}: HTTP ${getRes.status}`);
+          errors.push(`Pull ${pull.key}: HTTP ${downloaded.failed}`);
           continue;
         }
-        await assertQuota(cfg, pull.size, pull.key);
-        await assertDiskRoom({ dir: objectsDir(cfg), neededBytes: pull.size });
-        const dest = objectFilePath(cfg, pull.key);
-        const downloaded = await streamResponseToFile({
-          response: getRes,
-          destPath: dest,
-          maxBytes: Math.min(BRO_OBJECT_HARD_CAP_BYTES, cfg.quotaBytes),
-          expectedBytes: pull.size,
-        });
         upsertObject(cfg, pull.key, downloaded.size, new Date().toISOString());
         const ackRes = await hostFetch(cfg, '/api/peers/agent/ack', {
           method: 'POST',
@@ -511,9 +567,11 @@ async function runSyncPass(cfg: BroConfig): Promise<SyncStatus> {
         if (stat.size > BRO_OBJECT_HARD_CAP_BYTES) {
           throw new Error(`Recall exceeds maximum of ${BRO_OBJECT_HARD_CAP_BYTES} bytes`);
         }
-        if (recallChunkMax > 0 && stat.size > recallChunkMax) {
-          await uploadRecallChunks(cfg, recall.id, src, stat.size, recallChunkMax);
-        } else {
+        await withSyncActivity({ kind: 'uploading', key: recall.objectKey }, async () => {
+          if (recallChunkMax > 0 && stat.size > recallChunkMax) {
+            await uploadRecallChunks(cfg, recall.id, src, stat.size, recallChunkMax);
+            return;
+          }
           const putRes = await hostFetch(cfg, `/api/peers/agent/recall/${recall.id}`, {
             method: 'PUT',
             headers: {
@@ -529,7 +587,7 @@ async function runSyncPass(cfg: BroConfig): Promise<SyncStatus> {
                 `Recall upload failed (${putRes.status})`
             );
           }
-        }
+        });
         remainingRecalls -= 1;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -541,20 +599,22 @@ async function runSyncPass(cfg: BroConfig): Promise<SyncStatus> {
     const recallKeys = new Set((work.recalls || []).map((r) => r.objectKey));
     for (const del of mailboxDeletesToApply(work.deletes, recallKeys)) {
       try {
-        await unlinkObject(cfg, del.key);
-        const delRes = await hostFetch(cfg, '/api/peers/agent/ack', {
-          method: 'POST',
-          signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            key: del.key,
-            exists: false,
-            size: 0,
-          }),
+        await withSyncActivity({ kind: 'deleting', key: del.key }, async () => {
+          await unlinkObject(cfg, del.key);
+          const delRes = await hostFetch(cfg, '/api/peers/agent/ack', {
+            method: 'POST',
+            signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              key: del.key,
+              exists: false,
+              size: 0,
+            }),
+          });
+          if (!delRes.ok) {
+            errors.push(`Delete ACK ${del.key}: HTTP ${delRes.status}`);
+          }
         });
-        if (!delRes.ok) {
-          errors.push(`Delete ACK ${del.key}: HTTP ${delRes.status}`);
-        }
       } catch (err) {
         console.warn(
           `[lazybro] delete ${del.key}:`,

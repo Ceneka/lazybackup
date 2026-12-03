@@ -145,11 +145,15 @@ const server = await (async () => {
               label?: string;
               folderBackupPath?: string | null;
               maxTransferKBps?: number;
+              onboardingDone?: boolean;
             };
             const nextShareDir = body.shareDir?.trim();
             const nextLabel = body.label?.trim();
             if (body.label !== undefined && !nextLabel) {
               return json({ error: NAME_REQUIRED_MESSAGE }, 400);
+            }
+            if (body.onboardingDone !== undefined && typeof body.onboardingDone !== 'boolean') {
+              return json({ error: 'onboardingDone must be true or false' }, 400);
             }
             if (
               body.maxTransferKBps !== undefined &&
@@ -186,6 +190,9 @@ const server = await (async () => {
             if (body.maxTransferKBps !== undefined) {
               cfg.maxTransferKBps = body.maxTransferKBps;
               setTransferLimitKBps(cfg.maxTransferKBps);
+            }
+            if (body.onboardingDone !== undefined) {
+              cfg.onboardingDone = body.onboardingDone;
             }
             saveConfig(cfg);
             return json({ ok: true, config: publicConfig(cfg) });

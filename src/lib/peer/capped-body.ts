@@ -165,23 +165,27 @@ export async function writeCappedResponseToFile(options: {
   maxBytes?: number;
   expectedBytes?: number;
 }): Promise<{ size: number; sha256: string }> {
-  const declared = parseContentLengthHeader(options.response.headers.get('content-length'));
-  if (declared == null) {
-    throw new PeerUploadLimitError('Peer response requires Content-Length', 502);
-  }
+  // Next.js strips Content-Length from streamed route responses (and proxies
+  // may re-chunk), so a known expected size stands in; the byte count is still
+  // checked against it below.
+  const declared =
+    parseContentLengthHeader(options.response.headers.get('content-length')) ??
+    options.expectedBytes ??
+    null;
   const maxBytes = options.maxBytes ?? PEER_UPLOAD_HARD_CAP_BYTES;
-  if (declared > maxBytes) {
+  if (declared != null && declared > maxBytes) {
     throw new PeerUploadLimitError(`Peer response exceeds maximum of ${maxBytes} bytes`, 413);
   }
-  if (options.expectedBytes != null && declared !== options.expectedBytes) {
+  if (options.expectedBytes != null && declared != null && declared !== options.expectedBytes) {
     throw new PeerUploadLimitError(
       `Peer response size mismatch: expected ${options.expectedBytes}, declared ${declared}`,
       502
     );
   }
-  const ingested = await writeCappedBodyToTempFile(options.response.body, declared);
+  // Unknown length (no header, no expected size): the stream is still capped.
+  const ingested = await writeCappedBodyToTempFile(options.response.body, declared ?? maxBytes);
   try {
-    if (ingested.size !== declared) {
+    if (declared != null && ingested.size !== declared) {
       throw new PeerUploadLimitError(
         `Content-Length mismatch: declared ${declared} bytes, received ${ingested.size}`,
         502

@@ -38,6 +38,7 @@ function configFor(baseUrl: string): BroConfig {
     ageIdentity: null,
     ageRecipient: null,
     autostartPrompted: false,
+    onboardingDone: true,
     openUiOnStart: false,
     localApiToken: 'token',
   };

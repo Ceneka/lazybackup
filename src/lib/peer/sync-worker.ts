@@ -201,7 +201,10 @@ async function runPeerPass(peer: PeerRow): Promise<boolean> {
         continue;
       }
       const declaredBytes = assertDeclaredUploadSize({
-        contentLengthHeader: getRes.headers.get('content-length'),
+        // Next.js strips Content-Length from streamed route responses (and
+        // proxies may re-chunk), so fall back to the size the work list gave.
+        // ingestPeerObjectUpload still rejects a body of any other length.
+        contentLengthHeader: getRes.headers.get('content-length') ?? String(pull.size),
         quotaBytes: peer.quotaBytes,
       });
       if (declaredBytes !== pull.size) {

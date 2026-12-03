@@ -199,6 +199,8 @@ export async function acceptInvite(
   cfg.remoteLabel = remote.label || payload.n;
   cfg.quotaBytes = remote.quotaBytes || payload.q;
   cfg.label = name;
+  // A fresh connection gets the guided first-run flow again.
+  cfg.onboardingDone = false;
   saveConfig(cfg);
   return cfg;
 }

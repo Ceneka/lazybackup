@@ -1,6 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import path from 'path'
-import { defaultDataDirFor, isAutostartLaunch, shouldOpenUiOnStart } from './config'
+import {
+  defaultDataDirFor,
+  isAutostartLaunch,
+  onboardingDoneFromLoaded,
+  shouldOpenUiOnStart,
+} from './config'
 
 describe('defaultDataDirFor', () => {
   test('linux uses XDG-style share dir', () => {
@@ -46,5 +51,21 @@ describe('isAutostartLaunch', () => {
     expect(isAutostartLaunch({ LAZYBRO_AUTOSTART: '1' })).toBe(true)
     expect(isAutostartLaunch({ LAZYBRO_AUTOSTART: '0' })).toBe(false)
     expect(isAutostartLaunch({})).toBe(false)
+  })
+})
+
+describe('onboardingDoneFromLoaded', () => {
+  test('an existing paired config without the flag counts as done', () => {
+    expect(onboardingDoneFromLoaded({ hostBaseUrl: 'https://host.example' })).toBe(true)
+  })
+
+  test('an unpaired config without the flag still needs onboarding after pairing', () => {
+    expect(onboardingDoneFromLoaded({ hostBaseUrl: null })).toBe(false)
+    expect(onboardingDoneFromLoaded({})).toBe(false)
+  })
+
+  test('an explicit flag always wins', () => {
+    expect(onboardingDoneFromLoaded({ hostBaseUrl: 'https://h', onboardingDone: false })).toBe(false)
+    expect(onboardingDoneFromLoaded({ hostBaseUrl: null, onboardingDone: true })).toBe(true)
   })
 })

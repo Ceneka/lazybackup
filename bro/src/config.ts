@@ -26,6 +26,11 @@ export type BroConfig = {
   ageIdentity: string | null;
   ageRecipient: string | null;
   autostartPrompted: boolean;
+  /**
+   * False after a fresh pair until the guided first-run flow finishes. Missing in
+   * older configs: see onboardingDoneFromLoaded.
+   */
+  onboardingDone: boolean;
   openUiOnStart: boolean;
   /** Random bearer used only by the loopback UI/control API. */
   localApiToken: string;
@@ -51,6 +56,7 @@ const DEFAULTS: BroConfig = {
   ageIdentity: null,
   ageRecipient: null,
   autostartPrompted: false,
+  onboardingDone: false,
   openUiOnStart: true,
   localApiToken: '',
 };
@@ -110,6 +116,15 @@ export function resolveDataDir(): string {
   return process.env.LAZYBRO_DATA_DIR || defaultDataDir();
 }
 
+/**
+ * Existing paired installs predate the guided flow, so a config that is paired
+ * but has no `onboardingDone` counts as done. Unpaired configs start at false.
+ */
+export function onboardingDoneFromLoaded(loaded: Partial<BroConfig>): boolean {
+  if (typeof loaded.onboardingDone === 'boolean') return loaded.onboardingDone;
+  return Boolean(loaded.hostBaseUrl);
+}
+
 export function loadConfig(): BroConfig {
   const dataDir = resolveDataDir();
   const cfgFile = configPath(dataDir);
@@ -125,6 +140,7 @@ export function loadConfig(): BroConfig {
     ...DEFAULTS,
     ...loaded,
     maxTransferKBps: clampTransferKBps(loaded.maxTransferKBps),
+    onboardingDone: onboardingDoneFromLoaded(loaded),
     dataDir,
     shareDir,
     port: Number(process.env.LAZYBRO_PORT || loaded.port || DEFAULTS.port),
