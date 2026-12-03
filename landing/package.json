@@ -1,6 +1,6 @@
 {
   "name": "lazybackup-landing",
-  "version": "0.5.0",
+  "version": "0.5.2",
   "private": true,
   "description": "Self-hosted From\u2192To backup manager for paths, Docker volumes, and database dumps between local, SSH, and S3.",
   "homepage": "https://lazy.zic.ar",

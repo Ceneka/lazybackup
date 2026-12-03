@@ -11,9 +11,17 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-03
+
+### Added
+
+- **LazyBro download page** — [lazy.zic.ar/bro/download](https://lazy.zic.ar/bro/download)
+  picks the right LazyBro build for your friend's computer, with setup steps
+  (including what to do when Windows SmartScreen warns about it).
+
 ### Fixed
 
-- **LazyBro 0.5.1 starts again** — the 0.5.0 LazyBro downloads (all
+- **LazyBro starts again** — the 0.5.0 LazyBro downloads (all
   platforms) closed right after opening because the compiled binary could not
   find its own page. Download LazyBro again from
   [lazy.zic.ar/bro/download](https://lazy.zic.ar/bro/download).
@@ -656,7 +664,7 @@ optional `remote_exec`.
    ignored) and opens a GitHub Release from that changelog section. Landing
    `/changelog` syncs on the next landing build.
 
-[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.5.2...HEAD
 [0.2.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.0
 [0.2.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.1
 [0.2.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.2
@@ -672,3 +680,4 @@ optional `remote_exec`.
 [0.4.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.4.2
 [0.4.3]: https://github.com/Ceneka/lazybackup/releases/tag/v0.4.3
 [0.5.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.5.0
+[0.5.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.5.2

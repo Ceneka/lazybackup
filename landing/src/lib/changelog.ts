@@ -24,6 +24,34 @@ export const changelogEntries: readonly ChangelogEntry[] = [
     "sections": []
   },
   {
+    "id": "0-5-2",
+    "title": "0.5.2",
+    "date": "2026-12-03",
+    "sections": [
+      {
+        "heading": "Added",
+        "items": [
+          "LazyBro download page — lazy.zic.ar/bro/download picks the right LazyBro build for your friend's computer, with setup steps (including what to do when Windows SmartScreen warns about it)."
+        ]
+      },
+      {
+        "heading": "Fixed",
+        "items": [
+          "LazyBro starts again — the 0.5.0 LazyBro downloads (all platforms) closed right after opening because the compiled binary could not find its own page. Download LazyBro again from lazy.zic.ar/bro/download.",
+          "Backups to a Bro friend reach LazyBro again — LazyBro 0.5.1 refused every download with \"Peer response requires Content-Length\" (shown in LazyBro as \"One backup is too big for this folder\") because LazyBackup's web server drops that header on streamed responses. LazyBro 0.5.2 checks the size it was promised instead; update LazyBro. Two full LazyBackup friends had the same problem and are fixed in this release.",
+          "Unchanged Bro backups are no longer re-uploaded — 0.5.0 only skipped unchanged uploads without versioning, and Bro destinations always keep versions, so every Bro run still sent its full archive. A run whose archive is identical to the last delivered one now reuses that version instead of filling a new one (also for versioned S3 backups). Retention keeps the reused version, and the bytes are still re-sent at least once a week."
+        ]
+      },
+      {
+        "heading": "Changed",
+        "items": [
+          "LazyBro page reorganized — a status card on top says what LazyBro is doing right now (with download progress), and Overview / Settings / About tabs replace the long single column. Overview lists the backups stored for your friend and explains that the folder is their encrypted storage, not a place for your own files. After connecting, a short guided setup walks through the folder, starting at login and the speed limit.",
+          "LazyBro on Windows runs without a console window — it lives in the background and opens in your browser. Opening LazyBro again while it runs brings its page back, Quit LazyBro (About card) stops it, and lazybro.log in its data folder records what happened, including startup errors."
+        ]
+      }
+    ]
+  },
+  {
     "id": "0-5-0",
     "title": "0.5.0",
     "date": "2026-12-01",
