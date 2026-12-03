@@ -37,6 +37,15 @@ type SshKeyOption = {
   isSystemKey?: boolean
 }
 
+const PORT_ERROR = "Port must be between 1 and 65535"
+
+// The port input keeps its raw text while typing (it may be empty mid-edit);
+// returns null until it is a whole number in range.
+function parsePort(raw: string): number | null {
+  const port = Number(raw)
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null
+}
+
 export default function EditServerPage() {
   const router = useRouter()
   const params = useParams()
@@ -66,7 +75,7 @@ export default function EditServerPage() {
   const [formData, setFormData] = useState({
     name: '',
     host: '',
-    port: 22,
+    port: '22', // raw input; parsed with parsePort on submit so the field can be cleared while typing
     username: '',
     password: '',
     privateKey: '',
@@ -88,7 +97,7 @@ export default function EditServerPage() {
       setFormData({
         name: server.name || '',
         host: server.host || '',
-        port: server.port || 22,
+        port: String(server.port || 22),
         username: server.username || '',
         // Secrets are never returned by the API — leave blank to keep existing
         password: '',
@@ -110,7 +119,7 @@ export default function EditServerPage() {
     const { name, value } = e.target
     setFormData(prev => ({
       ...prev,
-      [name]: name === 'port' ? parseInt(value) || 22 : value
+      [name]: value
     }))
     setFieldErrors((prev) => {
       if (!(name in prev)) return prev
@@ -143,6 +152,7 @@ export default function EditServerPage() {
   function buildPayload() {
     return {
       ...formData,
+      port: Number(formData.port), // callers validate with parsePort first
       authType,
       // Only include authentication data based on authType and selected key type
       password: authType === 'password' && formData.password.trim() ? formData.password : undefined,
@@ -157,6 +167,10 @@ export default function EditServerPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (parsePort(formData.port) === null) {
+      setFieldErrors({ port: PORT_ERROR })
+      return
+    }
     setLoading(true)
     setFormError(null)
     setFieldErrors({})
@@ -199,8 +213,8 @@ export default function EditServerPage() {
       const nextErrors: Record<string, string> = {}
       if (!formData.host.trim()) nextErrors.host = "Host is required"
       if (!formData.username.trim()) nextErrors.username = "Username is required"
-      if (!formData.port || formData.port < 1 || formData.port > 65535) {
-        nextErrors.port = "Port must be between 1 and 65535"
+      if (parsePort(formData.port) === null) {
+        nextErrors.port = PORT_ERROR
       }
 
       const hostUnchanged = formData.host.trim() === server.host
@@ -319,6 +333,8 @@ export default function EditServerPage() {
                 <FieldError id="server-name-error" message={fieldErrors.name} />
               </div>
 
+              {/* Host + Port share a row on desktop; Port gets a compact column. */}
+              <div className="grid gap-4 sm:grid-cols-[1fr_8rem]">
               <div>
                 <label htmlFor="host" className="block text-sm font-medium mb-2">
                   Host
@@ -357,6 +373,7 @@ export default function EditServerPage() {
                   aria-describedby={errorFor("port") ? "server-port-error" : undefined}
                 />
                 <FieldError id="server-port-error" message={errorFor("port")} />
+              </div>
               </div>
 
               <div>

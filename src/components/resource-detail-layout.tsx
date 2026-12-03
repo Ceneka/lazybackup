@@ -35,7 +35,11 @@ export function ResourcePageHeader({
   )
 }
 
-/** Edit / create form chrome: back + title + card. */
+/**
+ * Edit / create form chrome: back + title + card.
+ * Capped at a readable form width (max-w-4xl) so inputs don't stretch across a 1280px container,
+ * while the Backup From → To columns still fit on one line.
+ */
 export function ResourceEditLayout({
   backHref,
   backLabel,
@@ -50,7 +54,7 @@ export function ResourceEditLayout({
   children: ReactNode
 }) {
   return (
-    <div className="space-y-6">
+    <div className="mx-auto w-full max-w-4xl space-y-6">
       <ResourcePageHeader
         backHref={backHref}
         backLabel={backLabel}

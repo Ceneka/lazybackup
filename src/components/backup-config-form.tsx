@@ -204,7 +204,7 @@ function KindToggle({
     <div
       role="radiogroup"
       aria-label={`${label} endpoint type`}
-      className="grid grid-cols-2 gap-2 sm:flex"
+      className="grid grid-cols-2 gap-2 sm:grid-cols-[repeat(auto-fit,minmax(7.5rem,1fr))]"
     >
       {options.map(({ kind, label: optionLabel, icon: Icon }) => (
         <button
@@ -214,7 +214,7 @@ function KindToggle({
           role="radio"
           aria-checked={value === kind}
           onClick={() => onChange(kind)}
-          className={`flex items-center justify-center gap-2 rounded-md border px-2 py-2 text-sm transition-colors sm:flex-1 ${
+          className={`flex items-center justify-center gap-2 whitespace-nowrap rounded-md border px-2 py-2 text-sm transition-colors ${
             value === kind
               ? "border-primary bg-primary/10 text-foreground"
               : "border-border text-muted-foreground hover:bg-muted/50"
@@ -1976,7 +1976,7 @@ export function BackupConfigForm({
                       type="number"
                       min={1}
                       max={65535}
-                      className={inputClass}
+                      className={`${inputClass} sm:w-32`}
                       value={formData.dbPort}
                       onChange={(e) => updateField("dbPort", e.target.value)}
                       placeholder={formData.dbEngine === "postgres" ? "5432" : "3306"}
@@ -2546,7 +2546,7 @@ export function BackupConfigForm({
               type="number"
               min={1}
               max={100}
-              className={inputClass}
+              className={`${inputClass} sm:w-32`}
               value={numberInputs.versionsToKeep}
               onChange={(e) => handleNumberInput("versionsToKeep", e.target.value)}
               onBlur={() => commitNumberInput("versionsToKeep", 1, 100)}
@@ -2639,7 +2639,7 @@ export function BackupConfigForm({
                   type="number"
                   min={1}
                   max={3650}
-                  className={inputClass}
+                  className={`${inputClass} sm:w-32`}
                   value={numberInputs.retentionMaxAge}
                   onChange={(e) => handleNumberInput("retentionMaxAge", e.target.value)}
                   onBlur={() => commitNumberInput("retentionMaxAge", 1, 3650)}
@@ -2675,7 +2675,7 @@ export function BackupConfigForm({
                   type="number"
                   min={1}
                   max={10000}
-                  className={inputClass}
+                  className={`${inputClass} sm:w-32`}
                   value={numberInputs.retentionMinKeep}
                   onChange={(e) => handleNumberInput("retentionMinKeep", e.target.value)}
                   onBlur={() => commitNumberInput("retentionMinKeep", 1, 10000)}

@@ -125,7 +125,7 @@ export default function FeaturesPage() {
                   {f.points.map((point) => (
                     <li
                       key={point}
-                      className="text-[15px] leading-relaxed text-slate-300"
+                      className="text-[15px] leading-relaxed text-slate-300 [overflow-wrap:anywhere]"
                     >
                       {point}
                     </li>

@@ -463,7 +463,7 @@ function SettingsPageInner() {
                           value={localSshKeepAliveInterval}
                           onChange={(e) => setLocalSshKeepAliveInterval(e.target.value)}
                           placeholder="60"
-                          className="mt-1"
+                          className="mt-1 sm:w-32"
                         />
                         <p className="mt-1 text-sm text-muted-foreground">
                           Send a keep-alive packet at this interval to prevent connection timeout
@@ -897,16 +897,17 @@ function SettingsPageInner() {
                   >
                     <div className="space-y-4">
                       {keysQuery.systemKeys.map((key: SystemSSHKey) => (
-                        <div key={key.privateKeyPath} className="flex items-center justify-between rounded-md border p-3">
-                          <div>
-                            <p className="font-medium">{key.name}</p>
-                            <p className="text-sm text-muted-foreground">
+                        <div key={key.privateKeyPath} className="flex flex-col gap-3 rounded-md border p-3 sm:flex-row sm:items-center sm:justify-between">
+                          <div className="min-w-0 flex-1">
+                            <p className="break-words font-medium">{key.name}</p>
+                            <p className="break-all text-sm text-muted-foreground">
                               Path: {key.privateKeyPath}
                             </p>
                           </div>
                           <LoadingButton
                             variant="outline"
                             size="sm"
+                            className="w-full shrink-0 sm:w-auto"
                             onClick={() => handleAddSystemKey(key)}
                             isLoading={keysQuery.addKey.isPending}
                           >

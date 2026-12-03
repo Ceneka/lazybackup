@@ -11,8 +11,9 @@ import { Button } from "@/components/ui/button"
 import { ApiError, readApiError } from "@/lib/api/client-error"
 import { getSystemKeyPathFromId, isSystemKeyId, useSSHKeys } from "@/lib/hooks/useSSHKeys"
 import { useTestNewServerBackupCapabilities } from "@/lib/hooks/useServers"
+import { ResourceEditLayout } from "@/components/resource-detail-layout"
 import { useQueryClient } from "@tanstack/react-query"
-import { ArrowLeftIcon, KeyIcon, Loader2Icon } from "lucide-react"
+import { KeyIcon, Loader2Icon } from "lucide-react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useState } from "react"
@@ -23,6 +24,15 @@ type SshKeyOption = {
   name: string
   privateKeyPath?: string | null
   isSystemKey?: boolean
+}
+
+const PORT_ERROR = "Port must be between 1 and 65535"
+
+// The port input keeps its raw text while typing (it may be empty mid-edit);
+// returns null until it is a whole number in range.
+function parsePort(raw: string): number | null {
+  const port = Number(raw)
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null
 }
 
 export default function NewServerPage() {
@@ -45,7 +55,7 @@ export default function NewServerPage() {
   const [formData, setFormData] = useState({
     name: '',
     host: '',
-    port: 22,
+    port: '22', // raw input; parsed with parsePort on submit so the field can be cleared while typing
     username: '',
     password: '',
     privateKey: '',
@@ -57,7 +67,7 @@ export default function NewServerPage() {
     const { name, value } = e.target
     setFormData(prev => ({
       ...prev,
-      [name]: name === 'port' ? parseInt(value) || 22 : value
+      [name]: value
     }))
     clearTestState()
   }
@@ -86,6 +96,11 @@ export default function NewServerPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    const port = parsePort(formData.port)
+    if (port === null) {
+      setFieldErrors({ port: PORT_ERROR })
+      return
+    }
     setLoading(true)
     setFormError(null)
     setFieldErrors({})
@@ -93,6 +108,7 @@ export default function NewServerPage() {
     try {
       const payload = {
         ...formData,
+        port,
         authType,
         // Only include authentication data based on authType and selected key type
         password: authType === 'password' ? formData.password : undefined,
@@ -138,8 +154,9 @@ export default function NewServerPage() {
     const nextErrors: Record<string, string> = {}
     if (!formData.host.trim()) nextErrors.host = "Host is required"
     if (!formData.username.trim()) nextErrors.username = "Username is required"
-    if (!formData.port || formData.port < 1 || formData.port > 65535) {
-      nextErrors.port = "Port must be between 1 and 65535"
+    const port = parsePort(formData.port)
+    if (port === null) {
+      nextErrors.port = PORT_ERROR
     }
     if (authType === 'password' && !formData.password.trim()) {
       nextErrors.password = "Password is required to test"
@@ -163,6 +180,7 @@ export default function NewServerPage() {
       // Prepare server data from form
       const serverData = {
         ...formData,
+        port: Number(formData.port),
         authType,
         // Only include authentication data based on authType and selected key type
         password: authType === 'password' ? formData.password : undefined,
@@ -182,17 +200,11 @@ export default function NewServerPage() {
     testFieldErrors[name] ?? fieldErrors[name]
 
   return (
-    <div className="space-y-6">
-        <div className="flex items-center space-x-2">
-          <Link href="/connections?tab=servers" className="inline-flex items-center justify-center rounded-md text-sm font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 hover:bg-accent hover:text-accent-foreground h-10 w-10">
-            <ArrowLeftIcon className="h-4 w-4" />
-            <span className="sr-only">Back to servers</span>
-          </Link>
-          <h1 className="text-3xl font-bold">Add server</h1>
-        </div>
-
-        <div className="rounded-lg border bg-card text-card-foreground shadow">
-          <div className="p-6">
+    <ResourceEditLayout
+      backHref="/connections?tab=servers"
+      backLabel="Back to servers"
+      title="Add server"
+    >
             <form onSubmit={handleSubmit} className="space-y-6">
               <div className="space-y-4">
                 <div>
@@ -214,6 +226,8 @@ export default function NewServerPage() {
                   <FieldError id="server-name-error" message={fieldErrors.name} />
                 </div>
 
+                {/* Host + Port share a row on desktop; Port gets a compact column. */}
+                <div className="grid gap-4 sm:grid-cols-[1fr_8rem]">
                 <div>
                   <label htmlFor="host" className="block text-sm font-medium mb-2">
                     Host
@@ -252,6 +266,7 @@ export default function NewServerPage() {
                     aria-describedby={errorFor("port") ? "server-port-error" : undefined}
                   />
                   <FieldError id="server-port-error" message={errorFor("port")} />
+                </div>
                 </div>
 
                 <div>
@@ -484,8 +499,6 @@ export default function NewServerPage() {
                 </Button>
               </div>
             </form>
-          </div>
-        </div>
-    </div>
+    </ResourceEditLayout>
   )
-} 
+}

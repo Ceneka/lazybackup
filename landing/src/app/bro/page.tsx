@@ -335,7 +335,7 @@ export default function BroPage() {
             Your friend stores ciphertext and can confirm it arrived intact,
             nothing more.
           </SectionHeading>
-          <div className="mt-12 grid gap-5 md:grid-cols-2">
+          <div className="mt-12 grid grid-cols-1 gap-5 md:grid-cols-2">
             <div className="rounded-2xl border border-emerald-400/20 bg-emerald-400/[0.04] p-6">
               <p className="font-mono text-[11px] uppercase tracking-[0.18em] text-emerald-300/80">
                 In your LazyBackup

@@ -50,3 +50,6 @@ next-env.d.ts
 
 # db
 local.db
+
+# local UI screenshots (design review)
+.screenshots/
