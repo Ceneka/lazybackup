@@ -38,6 +38,39 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
     updates::install(&app).await
 }
 
+/// Native "Save as" dialog, then writes `content` to the chosen file. `Ok(None)` when
+/// cancelled. Used for the encrypted backup-key file: the page sends the text, the
+/// user picks where it goes, and nothing else on disk is touched.
+#[tauri::command]
+pub async fn save_text_file(
+    window: WebviewWindow,
+    default_name: String,
+    content: String,
+) -> Result<Option<String>, String> {
+    let (sender, mut receiver) = tauri::async_runtime::channel(1);
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_file_name(default_name)
+        .save_file(move |picked| {
+            let _ = sender.try_send(picked);
+        });
+    let Some(picked) = receiver.recv().await else {
+        return Ok(None);
+    };
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|error| error.to_string())?;
+    std::fs::write(&path, content.as_bytes())
+        .map_err(|error| format!("The file couldn't be saved: {error}"))?;
+    path.into_os_string()
+        .into_string()
+        .map(Some)
+        .map_err(|_| "The selected file has a path that is not valid text.".to_string())
+}
+
 /// Native folder picker, parented to the calling window. `Ok(None)` when cancelled.
 /// Errors if the chosen path is not valid UTF-8, since the page stores it as text.
 #[tauri::command]

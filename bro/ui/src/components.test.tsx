@@ -85,9 +85,9 @@ describe('first-run screen', () => {
 });
 
 describe('section tabs', () => {
-  test('three tabs, the active one selected and the rest roving-tabindex out', () => {
+  test('four tabs, the active one selected and the rest roving-tabindex out', () => {
     const markup = renderToStaticMarkup(<SectionTabs active="settings" onSelect={() => {}} />);
-    expect(markup.match(/role="tab"/g)?.length).toBe(3);
+    expect(markup.match(/role="tab"/g)?.length).toBe(4);
     expect(markup).toContain('id="tab-settings" aria-controls="panel-settings" aria-selected="true" tabindex="0"');
     expect(markup).toContain('id="tab-overview" aria-controls="panel-overview" aria-selected="false" tabindex="-1"');
   });
@@ -100,14 +100,14 @@ describe('overview', () => {
       size: 1024,
       mtime: `2026-12-0${(i % 9) + 1}T00:00:00Z`,
     }));
-    const markup = render(<Overview />, live(status({ objects })));
+    const markup = render(<Overview onOpenMyBackups={() => {}} />, live(status({ objects })));
     expect(markup).toContain('9 backups · 9 KB');
     expect(markup).toContain('Show all 9');
     expect(markup.match(/<li class="grid gap-1/g)?.length).toBe(8);
   });
 
   test('an empty folder explains where backups will appear', () => {
-    const markup = render(<Overview />, live(status()));
+    const markup = render(<Overview onOpenMyBackups={() => {}} />, live(status()));
     expect(markup).toContain('Your friend’s backups will appear here after their next backup.');
   });
 });

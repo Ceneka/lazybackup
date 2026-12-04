@@ -206,7 +206,8 @@ export function activityView(status: BroStatus, view: ConnectionView, now = Date
     hint = `Ask ${name} for a new invite when you want to share again.`;
   } else if (view.offline) {
     activity = 'Waiting to reconnect.';
-    hint = `Backups already here are safe. Last check-in: ${timeAgo(sync.lastPingAt)}.`;
+    // The last check-in is already on the header's own line: don't say it twice.
+    hint = 'Backups already here are safe.';
   } else if (kind === 'downloading') {
     const total = Number(act.bytesTotal) || 0;
     const done = Math.min(total, Number(act.bytesDone) || 0);

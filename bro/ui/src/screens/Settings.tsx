@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { FolderPicker } from '../components/FolderPicker';
+import { KeyCard } from '../components/own/KeyCard';
 import { Alert, Button, Card, CardTitle, Hint, Label, SelectInput, Switch, TextInput } from '../components/primitives';
 import { api, errorMessage } from '../lib/api';
 import { copyText } from '../lib/copy';
@@ -33,6 +34,7 @@ export function Settings({
         <SpeedCard />
       </div>
       <NameCard />
+      <KeyCard />
       <DisconnectCard signal={disconnectSignal} onDisconnected={onDisconnected} />
     </>
   );
@@ -366,8 +368,10 @@ function NameCard() {
 function DisconnectCard({ signal, onDisconnected }: { signal: number; onDisconnected: () => void }) {
   const { status } = useLive();
   const name = displayName(status?.config ?? { remoteLabel: null });
+  const ownFolders = status?.own?.folders ?? 0;
   const [open, setOpen] = useState(false);
   const [armed, setArmed] = useState(false);
+  const [deleteMine, setDeleteMine] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const boxRef = useRef<HTMLDetailsElement | null>(null);
@@ -386,7 +390,8 @@ function DisconnectCard({ signal, onDisconnected }: { signal: number; onDisconne
     setBusy(true);
     setError('');
     try {
-      await api('/api/unpair', { method: 'POST', body: { confirm: true } });
+      const body = ownFolders > 0 ? { confirm: true, deleteMyBackups: deleteMine } : { confirm: true };
+      await api('/api/unpair', { method: 'POST', body });
       setArmed(false);
       setOpen(false);
       onDisconnected();
@@ -424,6 +429,20 @@ function DisconnectCard({ signal, onDisconnected }: { signal: number; onDisconne
         )}
         {armed && (
           <div className="grid gap-3 text-ink">
+            {ownFolders > 0 && (
+              <label className="flex items-start gap-2.5">
+                <input
+                  type="checkbox"
+                  className="mt-1 size-4"
+                  checked={deleteMine}
+                  disabled={busy}
+                  onChange={(event) => setDeleteMine(event.target.checked)}
+                />
+                <span>
+                  Also delete my backups stored on {name}. Without this, they stay there and you can’t reach them from here.
+                </span>
+              </label>
+            )}
             <p>Are you sure? This can’t be undone without a new invite.</p>
             <div className="flex flex-wrap gap-2">
               <Button ref={confirmRef} variant="danger" disabled={busy} onClick={confirm}>

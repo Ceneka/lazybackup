@@ -5,6 +5,13 @@ declare const localApiToken: string;
 
 export class ApiError extends Error {
   name = 'ApiError';
+  /** Machine-readable reason from the agent, e.g. `key_backup_required`. */
+  code?: string;
+
+  constructor(message: string, code?: string) {
+    super(message);
+    this.code = code;
+  }
 }
 
 const UNREACHABLE = 'LazyBro couldn’t reach its own local service. Try again in a moment.';
@@ -20,7 +27,7 @@ function token(): string {
 
 export async function api<T = unknown>(
   path: string,
-  options: { method?: 'GET' | 'POST'; body?: unknown } = {}
+  options: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown } = {}
 ): Promise<T> {
   const method = options.method ?? 'GET';
   const headers: Record<string, string> = {
@@ -39,8 +46,8 @@ export async function api<T = unknown>(
   } catch {
     throw new ApiError(UNREACHABLE);
   }
-  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
-  if (!res.ok) throw new ApiError(data.error || FALLBACK);
+  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string } & T;
+  if (!res.ok) throw new ApiError(data.error || FALLBACK, typeof data.code === 'string' ? data.code : undefined);
   return data as T;
 }
 

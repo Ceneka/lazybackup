@@ -1,5 +1,6 @@
 import { AboutCard } from '../components/AboutCard';
 import type { SectionId } from '../sections';
+import { MyBackups } from './MyBackups';
 import { Overview } from './Overview';
 import { Settings } from './Settings';
 
@@ -12,15 +13,19 @@ export function SectionContent({
   disconnectSignal,
   onDisconnected,
   onStopped,
+  onOpenSection,
 }: {
   section: SectionId;
   disconnectSignal: number;
   onDisconnected: () => void;
   onStopped: () => void;
+  onOpenSection: (id: SectionId) => void;
 }) {
   switch (section) {
     case 'overview':
-      return <Overview />;
+      return <Overview onOpenMyBackups={() => onOpenSection('own')} />;
+    case 'own':
+      return <MyBackups />;
     case 'settings':
       return <Settings disconnectSignal={disconnectSignal} onDisconnected={onDisconnected} />;
     case 'about':

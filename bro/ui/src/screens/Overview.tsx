@@ -1,10 +1,11 @@
 import { useMemo, useState } from 'react';
+import { OwnSummaryCard } from '../components/own/OwnSummaryCard';
 import { Button, Card, CardTitle, Hint } from '../components/primitives';
 import { formatBytes, formatDate } from '../lib/format';
 import { useLive } from '../lib/live';
 import { BACKUP_PREVIEW_COUNT, backupsSummary, backupsView, displayName } from '../lib/status';
 
-export function Overview() {
+export function Overview({ onOpenMyBackups }: { onOpenMyBackups: () => void }) {
   const { status } = useLive();
   const [expanded, setExpanded] = useState(false);
   const view = useMemo(() => backupsView(status?.objects), [status?.objects]);
@@ -13,6 +14,8 @@ export function Overview() {
 
   return (
     <>
+      <OwnSummaryCard onOpen={onOpenMyBackups} />
+
       <Card labelledBy="backups-title">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <CardTitle id="backups-title">Stored backups</CardTitle>

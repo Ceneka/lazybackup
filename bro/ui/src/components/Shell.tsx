@@ -75,7 +75,7 @@ export function SectionTabs({ active, onSelect }: { active: SectionId; onSelect:
             tabIndex={selected ? 0 : -1}
             onClick={() => onSelect(section.id)}
             className={cx(
-              'flex min-h-11 flex-1 cursor-pointer items-center justify-center gap-2.5 rounded-xl px-3 py-2 text-[0.95rem] font-semibold transition-colors md:flex-none md:justify-start md:px-3.5',
+              'flex min-h-11 min-w-0 flex-1 cursor-pointer items-center justify-center gap-2.5 rounded-xl px-1.5 py-2 text-sm font-semibold whitespace-nowrap transition-colors md:flex-none md:justify-start md:px-3.5 md:text-[0.95rem]',
               selected ? 'bg-accent-soft text-accent' : 'text-muted hover:bg-panel-soft hover:text-ink'
             )}
           >

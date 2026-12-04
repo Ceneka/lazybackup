@@ -37,6 +37,17 @@ export async function pickFolder(defaultPath: string): Promise<string | null> {
   return typeof result === 'string' && result.trim() !== '' ? result : null;
 }
 
+/**
+ * Native "Save as" dialog, then writes `content` to the chosen file. Resolves to
+ * the saved path, or null when the user cancelled. Throws when the write fails.
+ */
+export async function saveTextFile(defaultName: string, content: string): Promise<string | null> {
+  const invoke = invoker();
+  if (!invoke) throw new Error('Saving from the browser downloads the file instead.');
+  const result = await invoke('save_text_file', { defaultName, content });
+  return typeof result === 'string' && result.trim() !== '' ? result : null;
+}
+
 export async function getUpdate(): Promise<DesktopUpdate | null> {
   const invoke = invoker();
   if (!invoke) return null;

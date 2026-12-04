@@ -1,10 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "agent-page",
-  "description": "The LazyBro page served by the agent on 127.0.0.1 may call the three desktop commands. Nothing else: no core, plugin or filesystem permissions.",
+  "description": "The LazyBro page served by the agent on 127.0.0.1 may call its four desktop commands. Nothing else: no core, plugin or filesystem permissions.",
   "windows": ["main"],
   "remote": {
     "urls": ["http://127.0.0.1:*/*"]
   },
-  "permissions": ["allow-get-update", "allow-install-update", "allow-pick-folder"]
+  "permissions": ["allow-get-update", "allow-install-update", "allow-pick-folder", "allow-save-text-file"]
 }

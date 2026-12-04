@@ -23,10 +23,13 @@ const ALERT_TONE: Record<'warn' | 'error', Tone> = { warn: 'warn', error: 'error
 export function StatusHeader({
   status,
   view,
+  compact = false,
   onDisconnect,
 }: {
   status: BroStatus;
   view: ConnectionView;
+  /** Smaller header for the sections after Overview: the status line and actions stay, the usage bar goes. */
+  compact?: boolean;
   onDisconnect: () => void;
 }) {
   const { refresh, desktopUpdate, inDesktopApp } = useLive();
@@ -60,18 +63,24 @@ export function StatusHeader({
           <UpdateAction update={update} />
         </div>
       )}
-      <Card labelledBy="connection-title" className="p-5 md:p-6">
+      <Card labelledBy="connection-title" className={cx(compact ? 'p-4 md:px-5 md:py-4' : 'p-5 md:p-6')}>
         <div className="flex items-center gap-2.5">
           <span aria-hidden="true" className={cx('size-2.5 shrink-0 rounded-full ring-4', DOT[view.tone])} />
           <p role="status" className="text-xs font-semibold tracking-wider text-muted uppercase">
             {view.kicker}
           </p>
         </div>
-        <h1 id="connection-title" className="mt-1.5 text-2xl leading-tight font-semibold tracking-tight md:text-[1.7rem]">
+        <h1
+          id="connection-title"
+          className={cx(
+            'mt-1.5 leading-tight font-semibold tracking-tight',
+            compact ? 'text-lg md:text-xl' : 'text-2xl md:text-[1.7rem]'
+          )}
+        >
           {view.heroTitle}
         </h1>
 
-        {!view.revoked && (
+        {!view.revoked && !compact && (
           <>
             <p className="mt-2 text-[0.95rem]">{view.usage.text}</p>
             <ProgressBar
@@ -84,8 +93,8 @@ export function StatusHeader({
           </>
         )}
 
-        <div className="mt-4 grid gap-1.5 border-t border-line pt-4">
-          <p className="font-semibold" aria-live="polite">
+        <div className={cx('grid gap-1.5 border-t border-line', compact ? 'mt-3 pt-3' : 'mt-4 pt-4')}>
+          <p className={cx('font-semibold', compact && 'text-[0.95rem]')} aria-live="polite">
             {activity.activity}
           </p>
           {activity.progress !== null && (
@@ -96,7 +105,7 @@ export function StatusHeader({
               valueText={`${activity.progress}% downloaded`}
             />
           )}
-          <p className="text-sm text-muted">{activity.hint}</p>
+          {!compact && <p className="text-sm text-muted">{activity.hint}</p>}
         </div>
 
         <p className="mt-3 text-sm text-muted">{view.lastCheckin}</p>
