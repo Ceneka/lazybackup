@@ -65,6 +65,7 @@ export const API_METHOD_ALLOW: Record<string, readonly string[]> = {
   '/api/peers/pair': ['POST'],
   '/api/peers/recall': ['POST'],
   '/api/peers/store': ['GET', 'HEAD', 'PUT', 'DELETE'],
+  '/api/peers/store/delete': ['POST'],
   '/api/peers/suggested-quota': ['GET', 'HEAD'],
   '/api/peers/tailscale': ['GET', 'HEAD', 'POST'],
   '/api/recovery': ['GET', 'HEAD', 'POST'],

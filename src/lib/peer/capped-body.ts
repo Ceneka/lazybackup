@@ -17,13 +17,20 @@ export type CappedBodyResult = {
   cleanup: () => Promise<void>;
 };
 
+/** Prefix of every upload temp dir; sweeps only touch entries with it. */
+export const PEER_UPLOAD_TEMP_PREFIX = 'lb-peer-upload-';
+
 /**
  * Stream a request body to a temp file, aborting if it exceeds `maxBytes`.
+ * `tempRoot` should be on the same filesystem as the final destination (peer
+ * uploads pass the peers staging dir) so the rename is atomic and the disk
+ * check covers the temp bytes. Defaults to the OS temp dir.
  * Caller must `cleanup()` (unlinks the temp dir).
  */
 export async function writeCappedBodyToTempFile(
   body: ReadableStream<Uint8Array> | null,
-  maxBytes: number
+  maxBytes: number,
+  tempRoot: string = os.tmpdir()
 ): Promise<CappedBodyResult> {
   if (!body) {
     throw new PeerUploadLimitError('Missing request body', 400);
@@ -32,7 +39,7 @@ export async function writeCappedBodyToTempFile(
     throw new PeerUploadLimitError('Invalid upload size limit', 400);
   }
 
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-peer-upload-'));
+  const dir = await fs.mkdtemp(path.join(tempRoot, PEER_UPLOAD_TEMP_PREFIX));
   const tempPath = path.join(dir, 'body');
   const hash = createHash('sha256');
   let size = 0;
@@ -102,15 +109,15 @@ export async function writeCappedBodyToTempFile(
 }
 
 /**
- * Startup hygiene: peer uploads stream into `lb-peer-upload-*` temp dirs. A
- * crash between mkdtemp and the finally-cleanup leaves them behind forever.
- * Remove only directories older than `maxAgeMs` so active uploads are safe.
+ * Remove `PEER_UPLOAD_TEMP_PREFIX` dirs under `root` whose newest file is older
+ * than `maxAgeMs`. A large upload keeps writing `body`, so its mtime stays
+ * fresh and an active upload is never mistaken for an orphan.
  */
-export async function sweepOrphanPeerUploadTemps(
-  maxAgeMs = 3600 * 1000,
-  nowMs = Date.now()
+export async function sweepStaleUploadTemps(
+  root: string,
+  maxAgeMs: number,
+  nowMs: number = Date.now()
 ): Promise<number> {
-  const root = os.tmpdir();
   let entries: Awaited<ReturnType<typeof fs.readdir>>;
   try {
     entries = await fs.readdir(root, { withFileTypes: true });
@@ -119,12 +126,10 @@ export async function sweepOrphanPeerUploadTemps(
   }
   let removed = 0;
   for (const entry of entries) {
-    if (!entry.isDirectory() || !entry.name.startsWith('lb-peer-upload-')) continue;
+    if (!entry.isDirectory() || !entry.name.startsWith(PEER_UPLOAD_TEMP_PREFIX)) continue;
     const full = path.join(root, entry.name);
     try {
       let newest = (await fs.stat(full)).mtimeMs;
-      // A large upload keeps writing `body`; use the newest file mtime so an
-      // active upload is never mistaken for an orphan.
       for (const child of await fs.readdir(full).catch(() => [])) {
         const stat = await fs.stat(path.join(full, child)).catch(() => null);
         if (stat && stat.mtimeMs > newest) newest = stat.mtimeMs;
@@ -135,6 +140,23 @@ export async function sweepOrphanPeerUploadTemps(
     } catch {
       // Another process may have cleaned it up already.
     }
+  }
+  return removed;
+}
+
+/**
+ * Startup hygiene: a crash between mkdtemp and the finally-cleanup leaves upload
+ * temps behind. Sweeps the OS temp dir (legacy location) plus any `extraRoots`
+ * (the peers staging dir now holds new uploads).
+ */
+export async function sweepOrphanPeerUploadTemps(
+  maxAgeMs = 3600 * 1000,
+  nowMs = Date.now(),
+  extraRoots: string[] = []
+): Promise<number> {
+  let removed = 0;
+  for (const root of [os.tmpdir(), ...extraRoots]) {
+    removed += await sweepStaleUploadTemps(root, maxAgeMs, nowMs);
   }
   return removed;
 }
@@ -164,6 +186,8 @@ export async function writeCappedResponseToFile(options: {
   destPath: string;
   maxBytes?: number;
   expectedBytes?: number;
+  /** Temp dir parent; pass a dir on the destination's filesystem. Defaults to the OS temp dir. */
+  tempRoot?: string;
 }): Promise<{ size: number; sha256: string }> {
   // Next.js strips Content-Length from streamed route responses (and proxies
   // may re-chunk), so a known expected size stands in; the byte count is still
@@ -183,7 +207,11 @@ export async function writeCappedResponseToFile(options: {
     );
   }
   // Unknown length (no header, no expected size): the stream is still capped.
-  const ingested = await writeCappedBodyToTempFile(options.response.body, declared ?? maxBytes);
+  const ingested = await writeCappedBodyToTempFile(
+    options.response.body,
+    declared ?? maxBytes,
+    options.tempRoot
+  );
   try {
     if (declared != null && ingested.size !== declared) {
       throw new PeerUploadLimitError(

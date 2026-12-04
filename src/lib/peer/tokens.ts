@@ -100,3 +100,11 @@ export function parseRotatedToken(body: unknown): string | null {
   if (typeof value !== 'string' || !ROTATED_PEER_TOKEN.test(value)) return null;
   return value;
 }
+
+/**
+ * The LazyBro stable client id is a secret proof of "this is the same install":
+ * rows store only its SHA-256 (hex). Never store or return the raw value.
+ */
+export function hashRemoteClientId(clientId: string): string {
+  return createHash('sha256').update(clientId).digest('hex');
+}

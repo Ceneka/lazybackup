@@ -1,6 +1,7 @@
 import { db } from '@/lib/db';
 import { restrictSqliteFilePermissions } from '@/lib/db/sqlite-path';
 import { sql } from 'drizzle-orm';
+import { createHash } from 'crypto';
 
 // Run migration
 export async function runMigration() {
@@ -544,11 +545,27 @@ export async function runMigration() {
       // Mailbox inventory: session request + friend's last report time (ms).
       ['inventory_requested_at', 'INTEGER'],
       ['inventory_reported_at', 'INTEGER'],
+      // LazyBro owner controls: store cap, accept switch, stable client id.
+      ['store_limit_bytes', 'INTEGER'],
+      ['accept_backups', 'INTEGER NOT NULL DEFAULT 1'],
+      ['remote_client_id', 'TEXT'],
     ];
     for (const [name, type] of peerReportColumns) {
       if (!peerReportCols.includes(name)) {
         await db.run(sql.raw(`ALTER TABLE peers ADD COLUMN ${name} ${type}`));
       }
+    }
+
+    // The LazyBro client id is a secret: rows keep only sha256(clientId) as hex.
+    // Earlier builds stored the raw 43-char base64url value; hash those in place.
+    // A hex digest is 64 chars, so re-running never hashes a value twice.
+    const plainClientIds = await db.run(
+      sql`SELECT id, remote_client_id AS clientId FROM peers WHERE length(remote_client_id) = 43`
+    );
+    for (const row of plainClientIds.rows) {
+      const id = String(row.id);
+      const hashed = createHash('sha256').update(String(row.clientId)).digest('hex');
+      await db.run(sql`UPDATE peers SET remote_client_id = ${hashed} WHERE id = ${id}`);
     }
 
     // Migrate legacy settings ageIdentity/ageRecipient → age_keys vault

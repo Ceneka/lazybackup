@@ -5,6 +5,7 @@ import path from 'path';
 import { db } from '@/lib/db';
 import { backupHistory, peerDeletes, peerRecalls } from '@/lib/db/schema';
 import { writeCappedBodyToTempFile } from './capped-body';
+import { ensurePeerIncomingDir } from './storage';
 import { assertFileSha256, sha256File } from './digest';
 import { withPeerLock } from './peer-lock';
 import {
@@ -394,7 +395,11 @@ export async function ingestRecallUpload(options: {
         `Recall artifact (${declaredBytes} bytes) exceeds the peer quota (${quotaBytes} bytes)`
       );
     }
-    const ingested = await writeCappedBodyToTempFile(body, declaredBytes);
+    const ingested = await writeCappedBodyToTempFile(
+      body,
+      declaredBytes,
+      await ensurePeerIncomingDir()
+    );
     try {
       if (ingested.size !== declaredBytes) {
         throw new Error(
@@ -489,7 +494,11 @@ export async function ingestRecallChunk(options: {
       throw new PeerUploadLimitError(`Recall is ${row.status}`, 400);
     }
 
-    const ingested = await writeCappedBodyToTempFile(body, plan.length);
+    const ingested = await writeCappedBodyToTempFile(
+      body,
+      plan.length,
+      await ensurePeerIncomingDir()
+    );
     try {
       if (ingested.size !== plan.length) {
         throw new PeerUploadLimitError(

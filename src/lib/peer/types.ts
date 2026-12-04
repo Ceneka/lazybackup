@@ -1,4 +1,5 @@
 import type { peers } from '@/lib/db/schema';
+import { effectiveStoreLimitBytes } from './store-policy';
 
 export type PeerRow = typeof peers.$inferSelect;
 
@@ -33,6 +34,12 @@ export type PeerPublic = {
   remoteReportedAt: Date | null;
   /** Friend told us it disconnected (LazyBro notice or full-LB disconnect). */
   remoteDisconnectedAt: Date | null;
+  /** Bytes the friend may store here: agreed quota, lowered by the owner cap. */
+  storeLimitBytes: number;
+  /** Owner-set cap in bytes, or null when the agreed quota applies. */
+  storeLimitCustomBytes: number | null;
+  /** Owner switch: false pauses the friend's new uploads (reads and deletes still work). */
+  acceptBackups: boolean;
   /** Status `removed`: friend's stored copies are deleted after this instant. */
   purgeAfter: Date | null;
   createdAt: Date;
@@ -83,6 +90,9 @@ export function redactPeer(
     remoteReportedAt: peer.remoteReportedAt ?? null,
     remoteDisconnectedAt: peer.remoteDisconnectedAt ?? null,
     purgeAfter: peer.purgeAfter ?? null,
+    storeLimitBytes: effectiveStoreLimitBytes(peer.quotaBytes, peer.storeLimitBytes),
+    storeLimitCustomBytes: peer.storeLimitBytes ?? null,
+    acceptBackups: peer.acceptBackups !== false,
     createdAt: peer.createdAt,
     updatedAt: peer.updatedAt,
   };

@@ -14,6 +14,8 @@ FROM builder-dependencies AS test
 WORKDIR /app
 RUN apk add --no-cache openssh-client rsync git sqlite
 COPY . /app
+# The root run also picks up bro/ tests, which import LazyBro-only packages.
+RUN cd bro && bun install --frozen-lockfile
 ENV DATABASE_URL=file:/tmp/lazybackup-test.db
 # Not --isolate: Bun 1.4.4 on musl segfaults intermittently in isolate mode on
 # CI runners. Test files must not leak mocks (see AGENTS.md → Tests).

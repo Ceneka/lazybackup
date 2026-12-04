@@ -80,3 +80,16 @@ describe('log rotation', () => {
     expect(rotateLogIfNeeded(logFilePath(tempDir()))).toBe(false)
   })
 })
+
+describe('singleLine', () => {
+  test('writes line breaks and other control characters as escapes', async () => {
+    const { singleLine } = await import('./log')
+    expect(singleLine('a\nb\r\tc')).toBe('a\\x0ab\\x0d\\x09c')
+    expect(singleLine('plain path /home/me/Docs')).toBe('plain path /home/me/Docs')
+  })
+
+  test('caps the length', async () => {
+    const { singleLine } = await import('./log')
+    expect(singleLine('x'.repeat(500), 10)).toHaveLength(10)
+  })
+})
