@@ -422,16 +422,27 @@ export function createOwnService(options: OwnServiceOptions) {
     return { job: enqueueBackup(folderId), created: true };
   }
 
+  /**
+   * The versions this install knows about. With `refresh`, the host's list is
+   * checked first; when the host cannot be reached the local list is still shown,
+   * so an offline friend never blanks the screen.
+   */
   async function listFolderVersions(folderId: string, options: { refresh: boolean }): Promise<VersionView[]> {
     requireFolder(folderId);
-    if (options.refresh) await reconcile(folderId);
+    if (options.refresh) {
+      try {
+        await reconcile(folderId);
+      } catch (error) {
+        log(`versions not refreshed from the host: ${errorMessage(error)}`);
+      }
+    }
     return listVersions(db, folderId).map(versionView);
   }
 
   /** Make the local catalog match what the host holds for this folder. */
   async function reconcile(folderId: string): Promise<void> {
     requireConnected(getCfg());
-    const objects = await store.listAll(folderPrefix(folderId));
+    const objects = await store.listAll(folderPrefix(folderId), { retry: false });
     const byVersion = new Map<string, { manifest: boolean; parts: number; bytes: number }>();
     for (const object of objects) {
       const parsed = parseObjectKey(object.key);

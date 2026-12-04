@@ -185,6 +185,21 @@ describe('host responses', () => {
     expect(done.state).toBe('failed');
     expect(done.error).toMatch(/Quota exceeded/);
   });
+
+  test('an unreachable host does not blank the versions list: the local list still shows, without retrying for minutes', async () => {
+    // Default backoff in production is about a minute; a Versions screen must not wait for it.
+    const rig = await confirmedRig({ retryDelaysMs: [30_000, 30_000] });
+    const src = await sourceDir();
+    const folder = await rig.service.addFolder({ path: src });
+    rig.service.startBackup(folder.id);
+    await rig.service.drain();
+    rig.host.offline.value = true;
+    const started = Date.now();
+    const versions = await rig.service.listFolderVersions(folder.id, { refresh: true });
+    expect(versions).toHaveLength(1);
+    expect(versions[0]!.status).toBe('complete');
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
 });
 
 describe('folders and versions', () => {

@@ -59,6 +59,8 @@ export type FakeHost = {
   loseReplies: { remaining: number };
   /** Reject every request with 401 (token revoked). */
   revoked: { value: boolean };
+  /** Fail every request at the network level, as if the host were switched off. */
+  offline: { value: boolean };
   quotaBytes: number;
   requests: Array<{ method: string; path: string; headers: Record<string, string> }>;
   stop(): void;
@@ -72,6 +74,7 @@ export function startFakeHost(options: { quotaBytes?: number } = {}): FakeHost {
   const failPuts = { remaining: 0 };
   const loseReplies = { remaining: 0 };
   const revoked = { value: false };
+  const offline = { value: false };
   const quotaBytes = options.quotaBytes ?? 10 * 1024 * 1024 * 1024;
   const requests: Array<{ method: string; path: string; headers: Record<string, string> }> = [];
   const usedBytes = () => [...objects.values()].reduce((sum, bytes) => sum + bytes.byteLength, 0);
@@ -171,6 +174,7 @@ export function startFakeHost(options: { quotaBytes?: number } = {}): FakeHost {
     failPuts,
     loseReplies,
     revoked,
+    offline,
     quotaBytes,
     requests,
     stop: () => server.stop(true),
@@ -184,6 +188,7 @@ export function startFakeHost(options: { quotaBytes?: number } = {}): FakeHost {
  */
 export function fetchToHost(host: FakeHost): NonNullable<OwnServiceOptions['fetch']> {
   return (url, init) => {
+    if (host.offline.value) return Promise.reject(new TypeError('fetch failed: connection refused'));
     const target = url.replace('http://fake-host.invalid', host.url);
     const headers = new Headers();
     for (const [name, value] of Object.entries(init.headers as Record<string, string>)) {

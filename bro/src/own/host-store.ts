@@ -213,7 +213,10 @@ export function createHostStore(options: HostStoreOptions) {
     });
   }
 
-  async function list(prefix: string | null, opts: { cursor?: string | null; limit?: number } = {}): Promise<{
+  async function list(
+    prefix: string | null,
+    opts: { cursor?: string | null; limit?: number; retry?: boolean } = {}
+  ): Promise<{
     objects: StoreObject[];
     nextCursor: string | null;
     info: StoreInfo;
@@ -222,7 +225,9 @@ export function createHostStore(options: HostStoreOptions) {
     if (prefix) params.set('prefix', prefix);
     params.set('limit', String(opts.limit ?? LIST_PAGE));
     if (opts.cursor) params.set('cursor', opts.cursor);
-    return withRetry(async () => {
+    // `retry: false` answers once: a screen waiting on the host must not sit through the backoff.
+    const run = opts.retry === false ? <T,>(work: (attempt: number) => Promise<T>) => work(0) : withRetry;
+    return run(async () => {
       const res = await send('GET', `/api/peers/store?${params.toString()}`);
       if (!res.ok) throw await failure(res, 'GET');
       const json = (await readCappedJson(res, 8 * 1024 * 1024)) as Record<string, unknown>;
@@ -249,11 +254,11 @@ export function createHostStore(options: HostStoreOptions) {
   }
 
   /** Every object under a prefix, following pages. */
-  async function listAll(prefix: string): Promise<StoreObject[]> {
+  async function listAll(prefix: string, opts: { retry?: boolean } = {}): Promise<StoreObject[]> {
     const out: StoreObject[] = [];
     let cursor: string | null = null;
     for (let page = 0; page < 10_000; page += 1) {
-      const result = await list(prefix, { cursor, limit: LIST_PAGE });
+      const result = await list(prefix, { cursor, limit: LIST_PAGE, retry: opts.retry });
       out.push(...result.objects);
       if (!result.nextCursor) return out;
       cursor = result.nextCursor;
