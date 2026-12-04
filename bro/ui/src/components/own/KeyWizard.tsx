@@ -178,7 +178,7 @@ export function KeyWizard({
 
       {step === 'intro' && (
         <div className="grid gap-3">
-          <h3 className="text-xl font-semibold tracking-tight">Save your backup key first</h3>
+          <h3 className="text-xl font-semibold tracking-tight">Set up your backup key first</h3>
           <p className="text-[0.95rem]">
             Your folders are locked with this key before they leave this computer. It is the only thing that opens
             them again.

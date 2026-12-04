@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { KeyWizard } from '../components/own/KeyWizard';
 import { FolderCard } from '../components/own/FolderCard';
 import { FolderForm } from '../components/own/FolderForm';
+import { RecoverButton } from '../components/own/RecoverButton';
 import { Alert, Button, Card, CardTitle, Hint, ProgressBar } from '../components/primitives';
 import { errorMessage } from '../lib/api';
 import { formatBytes } from '../lib/format';
@@ -10,6 +11,7 @@ import {
   hostUsage,
   isActiveJob,
   keyNeedsSetup,
+  latestFinishedBackup,
   ownApi,
   type FolderInput,
   type OwnFolder,
@@ -72,8 +74,11 @@ export function MyBackupsView({
 
   const host = state.host?.name?.trim() || fallbackHost;
   const keyReady = !keyNeedsSetup(state.key);
+  // The key is created on first use, so "exists" can be true for a key never saved; the words follow what is missing.
   const blockedReason = !keyReady
-    ? 'Save your backup key first, then backups can start.'
+    ? state.key.exists
+      ? 'Save your backup key first, then backups can start.'
+      : 'Set up your backup key first, then backups can start.'
     : !state.connected
       ? `${host} can’t be reached right now, so backups wait until it can.`
       : !state.host.acceptBackups
@@ -88,6 +93,10 @@ export function MyBackupsView({
     }
     return null;
   };
+
+  /** The newest finished backup of a folder, from the agent's list and this page's tracked jobs. */
+  const finishedFor = (folder: OwnFolder): OwnJob | null =>
+    latestFinishedBackup([...state.jobs, ...Object.values(jobs)], folder.id);
 
   const addFolder = async (input: FolderInput | Partial<Pick<OwnFolder, 'label' | 'keep' | 'schedule'>>) => {
     setAddBusy(true);
@@ -147,6 +156,17 @@ export function MyBackupsView({
         {state.folders.length === 0 && !adding && (
           <Hint>Nothing here yet. Add a folder to start backing it up to {host}.</Hint>
         )}
+
+        {/* After a reinstall the folders are on the host, not here: this key brings them back. */}
+        {state.folders.length === 0 && !adding && state.key.exists && (
+          <RecoverButton
+            host={host}
+            onResult={(message) => {
+              setNotice(message);
+              void reload();
+            }}
+          />
+        )}
       </Card>
 
       {state.folders.map((folder) => (
@@ -156,6 +176,7 @@ export function MyBackupsView({
           hostName={host}
           blockedReason={blockedReason}
           activeJob={activeFor(folder)}
+          finishedJob={finishedFor(folder)}
           jobs={jobs}
           track={track}
           onChanged={() => void reload()}

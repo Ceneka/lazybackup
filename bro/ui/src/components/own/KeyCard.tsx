@@ -3,11 +3,12 @@ import { Alert, Button, Card, CardTitle, Hint, Label, TextArea, TextInput } from
 import { errorMessage } from '../../lib/api';
 import { copyText } from '../../lib/copy';
 import { checkPassphrase } from '../../lib/key-wizard';
-import { keyNeedsSetup, ownApi, type OwnKey } from '../../lib/own';
+import { keyNeedsSetup, ownApi, recoverySummary, type KeyImportResult, type OwnKey } from '../../lib/own';
 import { saveTextAsFile } from '../../lib/save-file';
 import { useOwnState } from '../../lib/own-state';
 import { formatDate } from '../../lib/format';
 import { KeyWizard, RevealButton } from './KeyWizard';
+import { RecoverButton } from './RecoverButton';
 
 type Panel = 'export' | 'show' | 'import' | null;
 
@@ -20,6 +21,10 @@ export function KeyCard() {
 
   const key: OwnKey | undefined = state?.key;
   const needsSetup = key ? keyNeedsSetup(key) : false;
+  // Only a key that was saved (or already used for backups) is replaced by an import; a key
+  // made by Show or Export on a fresh install is not in use yet.
+  const keyInUse = key?.exists === true && Boolean(key.confirmedAt);
+  const host = state?.host?.name?.trim() || 'your friend';
 
   if (!state) {
     return (
@@ -56,10 +61,14 @@ export function KeyCard() {
       {needsSetup ? (
         <>
           <Alert tone="warn">
-            You haven’t saved your backup key yet. Until you do, your folders can’t be backed up.
+            Set up your backup key before the first backup. Until you do, your folders can’t be backed up. Already have
+            a key from another computer? Import it instead.
           </Alert>
-          <div>
-            <Button onClick={() => setWizard(true)}>Save my backup key</Button>
+          <div className="flex flex-wrap gap-2">
+            <Button onClick={() => setWizard(true)}>Set up my backup key</Button>
+            <Button variant="secondary" onClick={() => setPanel(panel === 'import' ? null : 'import')}>
+              Import a key
+            </Button>
           </div>
         </>
       ) : (
@@ -79,6 +88,18 @@ export function KeyCard() {
               Import a key
             </Button>
           </div>
+          <div className="grid gap-2 border-t border-line pt-4">
+            <Hint>
+              Reinstalled LazyBro or moved to a new computer? Your backups are still on {host}. This key can find them.
+            </Hint>
+            <RecoverButton
+              host={host}
+              onResult={(message) => {
+                setNotice(message);
+                void reload();
+              }}
+            />
+          </div>
         </>
       )}
 
@@ -93,10 +114,11 @@ export function KeyCard() {
       {panel === 'show' && <ShowKey onClose={() => setPanel(null)} />}
       {panel === 'import' && (
         <ImportForm
-          keyExists={key?.exists === true}
-          onImported={() => {
+          keyInUse={keyInUse}
+          onImported={(result) => {
             setPanel(null);
-            setNotice('Key imported.');
+            const summary = recoverySummary(result.recovered, host);
+            setNotice(summary ? `Key imported. ${summary}` : 'Key imported.');
             void reload();
           }}
         />
@@ -217,7 +239,14 @@ function ShowKey({ onClose }: { onClose: () => void }) {
   );
 }
 
-function ImportForm({ keyExists, onImported }: { keyExists: boolean; onImported: () => void }) {
+function ImportForm({
+  keyInUse,
+  onImported,
+}: {
+  /** A key is saved here and backups may use it: importing another one needs the replace tick. */
+  keyInUse: boolean;
+  onImported: (result: KeyImportResult) => void;
+}) {
   const [mode, setMode] = useState<'file' | 'paste'>('file');
   const [content, setContent] = useState('');
   const [fileName, setFileName] = useState('');
@@ -237,15 +266,18 @@ function ImportForm({ keyExists, onImported }: { keyExists: boolean; onImported:
     setBusy(true);
     setError('');
     try {
-      const body = mode === 'file' ? { content, passphrase } : { secretKey: content.trim() };
-      if (keyExists) Object.assign(body, { replace: true });
       if (mode === 'file' && !content) throw new Error('Choose the key file first.');
       if (mode === 'paste' && !content.trim()) throw new Error('Paste your key first.');
       if (mode === 'file' && passphrase.trim() === '') throw new Error('Type the passphrase for the key file.');
-      await ownApi.importKey(body);
+      const replaceNow = keyInUse && replace;
+      const body =
+        mode === 'file'
+          ? { content, passphrase, replace: replaceNow }
+          : { secretKey: content.trim(), replace: replaceNow };
+      const result = await ownApi.importKey(body);
       setContent('');
       setPassphrase('');
-      onImported();
+      onImported(result);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -255,10 +287,10 @@ function ImportForm({ keyExists, onImported }: { keyExists: boolean; onImported:
 
   return (
     <div className="grid gap-4 border-t border-line pt-4">
-      {keyExists && (
+      {keyInUse && (
         <Alert tone="warn">
-          You already have a backup key here. Importing another one replaces it. Backups made with the current key
-          can’t be opened with a different key, so only import a key you saved yourself.
+          You already have a backup key here. Importing another one replaces it for new backups. Your current key is
+          kept so older backups still open. Only import a key you saved yourself.
         </Alert>
       )}
       <div role="radiogroup" aria-label="Import from" className="flex flex-wrap gap-2">
@@ -322,7 +354,7 @@ function ImportForm({ keyExists, onImported }: { keyExists: boolean; onImported:
         </div>
       )}
 
-      {keyExists && (
+      {keyInUse && (
         <label className="flex items-start gap-2.5 text-sm">
           <input
             type="checkbox"
@@ -335,7 +367,7 @@ function ImportForm({ keyExists, onImported }: { keyExists: boolean; onImported:
       )}
 
       <div>
-        <Button disabled={busy || (keyExists && !replace)} onClick={submit}>
+        <Button disabled={busy || (keyInUse && !replace)} onClick={submit}>
           {busy ? 'Importing…' : 'Import key'}
         </Button>
       </div>

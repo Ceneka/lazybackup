@@ -4,6 +4,7 @@ import { errorMessage } from '../../lib/api';
 import { formatBytes, formatDate } from '../../lib/format';
 import { isDesktopApp, pickFolder } from '../../lib/desktop';
 import { isTerminal, jobPercent, ownApi, versionSizeLabel, type OwnFolder, type OwnJob, type OwnVersion } from '../../lib/own';
+import { JobWarnings } from './JobWarnings';
 
 const STATUS_TEXT: Record<OwnVersion['status'], string> = {
   running: 'Backing up…',
@@ -200,11 +201,19 @@ function RestoreForm({
     }
   };
 
+  // Notes from the restore (links not restored, names renamed) show with the result.
+  const notes = progress && isTerminal(progress) && progress.warnings.length > 0 ? (
+    <JobWarnings warnings={progress.warnings} done={progress.state === 'done'} />
+  ) : null;
+
   if (restoredTo) {
     return (
-      <Alert tone="ok" role="status">
-        Restored to <span className="font-mono break-all">{restoredTo}</span>.
-      </Alert>
+      <div className="grid gap-2">
+        <Alert tone="ok" role="status">
+          Restored to <span className="font-mono break-all">{restoredTo}</span>.
+        </Alert>
+        {notes}
+      </div>
     );
   }
 
@@ -244,6 +253,7 @@ function RestoreForm({
           The restore didn’t finish{progress.error ? `: ${progress.error}` : '.'}
         </Alert>
       )}
+      {notes}
 
       {!running && (
         <div className="flex flex-wrap gap-2">

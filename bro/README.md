@@ -56,13 +56,17 @@ LazyBro can also back up your own folders to the same friend’s LazyBackup. Eac
 - **Add folder** — pick a folder, optionally give it a name, choose when it backs up (every day at a time you pick, or every few hours) and how many versions to keep (1 to 100, 3 by default).
 - **Back up now** starts a backup straight away and shows its progress. Backups and restores run one at a time.
 - **Versions** lists the copies your friend stores for that folder. **Restore…** writes a copy into a new or empty folder you choose. LazyBro never writes over files you already have. **Delete** removes one copy.
+- **Remove** takes a folder off the list. If the folder has copies on your friend’s LazyBackup, LazyBro asks what to do with them: **Remove and delete its backups on {host}** (the default; it can’t be undone), or **Remove from this list but keep the backups on {host}**. Kept backups stay there until you bring them back with **Look for my backups** (see below). Your files on this computer are never touched.
 - After each new backup, the oldest copies beyond the number you keep are removed from your friend’s LazyBackup.
+- After a failed backup the folder shows **Will retry at HH:MM**: the scheduled backup is retried after a short wait, never later than its next normal time.
+- Files that vanish or are locked while a backup runs are skipped, and the run still finishes. The card then says **Done, with N warnings**; open it to see which files were skipped. A restore shows the same kind of note for anything it could not write exactly, such as a link this computer does not allow or a name it had to change. The list is capped at 20 lines.
+- **Look for my backups on {host}** (in Settings → **Your backup key**, and on My backups while the list is empty) asks your friend’s LazyBackup for every folder and backup your key can open. After a reinstall or on a new computer, this brings them back. A folder that comes back is **paused**: LazyBro can’t know whether its path still exists here, so check the path and turn on **Back up automatically**.
 - Turn off **Back up automatically** to keep a folder for manual backups only; **Back up now** still works.
 - If your friend pauses accepting backups, or the space you agreed on is full, the backup stops with a message. It can run again once your friend allows it.
 
 ### Your backup key
 
-Before the first backup, LazyBro asks you to save your backup key. Nobody else has it: not your friend, and not LazyBro’s developers. Without the key nobody can open your backups, including you.
+Before the first backup, LazyBro asks you to set up your backup key. The key is made the first time you save or show it, not before. Nobody else has it: not your friend, and not LazyBro’s developers. Without the key nobody can open your backups, including you.
 
 The wizard asks how you want to keep it. Choose one, or both:
 
@@ -71,7 +75,7 @@ The wizard asks how you want to keep it. Choose one, or both:
 
 Then it asks you to show the key and type back its last four characters. That proves you saved a copy. The wizard does not show the whole key again, so save it before you confirm.
 
-Settings → **Your backup key** can export a new key file, show the key, or import one. Import a key file (with its passphrase) or pasted key text on a new computer to restore your backups there. Importing a different key asks you to confirm the replacement. The old key is kept, so backups made with it still open.
+Settings → **Your backup key** can export a new key file, show the key, or import one. Import a key file (with its passphrase) or pasted key text on a new computer to restore your backups there. After an import, LazyBro looks for the backups that key can open on your friend’s LazyBackup and reports what it found. Importing a different key, when you already have one in use, asks you to confirm the replacement. Your current key is kept so older backups still open.
 
 If you lose both the key file and the password-manager copy, your backups cannot be restored, and nobody can recover them for you.
 

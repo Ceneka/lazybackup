@@ -3,7 +3,7 @@
 // and replaces globalThis.fetch while installed. Test-only: nothing in the app
 // imports it.
 
-import type { OwnFolder, OwnJob, OwnState, OwnVersion } from '../lib/own';
+import type { OwnFolder, OwnJob, OwnState, OwnVersion, RecoverResult } from '../lib/own';
 
 export type FakeCall = {
   method: string;
@@ -18,6 +18,8 @@ export type OwnFake = {
   calls: FakeCall[];
   /** Secret key the fake reveals and confirms against. */
   secretKey: string;
+  /** What the next recovery reports (the host's folders and backups for this key). */
+  recovery: RecoverResult;
   install(): void;
   uninstall(): void;
 };
@@ -36,6 +38,7 @@ export function createOwnFake(overrides: Partial<OwnState> = {}): OwnFake {
     ...overrides,
   };
   const calls: FakeCall[] = [];
+  const fake = { recovery: { folders: 0, versions: 0, skipped: 0 } as RecoverResult };
   const versions = new Map<string, OwnVersion[]>();
   const jobs = new Map<string, OwnJob>();
   let seq = 1;
@@ -56,6 +59,7 @@ export function createOwnFake(overrides: Partial<OwnState> = {}): OwnFake {
       bytesDone: 0,
       bytesTotal: 0,
       error: null,
+      warnings: [],
       startedAt: null,
       finishedAt: null,
       ...partial,
@@ -101,8 +105,12 @@ export function createOwnFake(overrides: Partial<OwnState> = {}): OwnFake {
         return json(200, folder);
       }
       if (method === 'DELETE' && !sub) {
+        const hasVersions = (versions.get(id)?.length ?? 0) > 0;
+        if (hasVersions && !body?.deleteRemote && !body?.keepRemote) {
+          return fail(409, 'This folder still has copies on your friend’s LazyBackup.', 'remote_copies_remain');
+        }
         state.folders = state.folders.filter((f) => f.id !== id);
-        return json(200, { ok: true });
+        return json(200, { removed: true, remoteRemoved: body?.deleteRemote === true, remoteKept: body?.keepRemote === true });
       }
       if (method === 'POST' && sub === '/backup') {
         if (!state.key.confirmedAt) return fail(409, 'Save your backup key first.', 'key_backup_required');
@@ -154,8 +162,13 @@ export function createOwnFake(overrides: Partial<OwnState> = {}): OwnFake {
     }
     if (method === 'POST' && pathname === '/api/own/key/import') {
       if (!body?.secretKey && !body?.content) return fail(400, 'Nothing to import.');
-      state.key = { exists: true, recipient: 'age1fake', confirmedAt: null };
-      return json(200, { ok: true });
+      const hadKey = state.key.exists && Boolean(state.key.confirmedAt);
+      if (hadKey && !body?.replace) return fail(409, 'This install already has a different LazyBro key.', 'key_exists');
+      state.key = { exists: true, recipient: 'age1fake', confirmedAt: '2026-12-04T10:00:00Z' };
+      return json(200, { ok: true, unchanged: false, recipient: 'age1fake', confirmedAt: state.key.confirmedAt, recovered: fake.recovery });
+    }
+    if (method === 'POST' && pathname === '/api/own/recover') {
+      return json(200, fake.recovery);
     }
 
     return fail(404, `No fake route for ${method} ${pathname}`);
@@ -167,6 +180,13 @@ export function createOwnFake(overrides: Partial<OwnState> = {}): OwnFake {
     state,
     calls,
     secretKey: FAKE_SECRET,
+    get recovery() {
+      return fake.recovery;
+    },
+    set recovery(value: RecoverResult) {
+      fake.recovery = value;
+    },
+
     install() {
       globalThis.fetch = fetchFake;
     },

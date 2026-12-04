@@ -15,6 +15,8 @@ export function OwnSummaryCard({ onOpen }: { onOpen: () => void }) {
   if (!status?.own) return null;
 
   const { keyConfirmed, runningJob } = status.own;
+  // Until a key exists at all, the card asks to set one up; a key that exists but was never saved asks to save it.
+  const keyExists = own.state?.key.exists ?? false;
   const folders = own.state?.folders ?? [];
   const host = displayName(status.config);
   const latest = newestRun(folders);
@@ -44,13 +46,15 @@ export function OwnSummaryCard({ onOpen }: { onOpen: () => void }) {
 
       {!keyConfirmed && (
         <Alert tone="warn">
-          Your backup key isn’t saved yet. Without it nobody can open your backups, so save it before the first backup.
+          {keyExists
+            ? 'Your backup key isn’t saved yet. Without it nobody can open your backups, so save it before the first backup.'
+            : 'Set up your backup key before the first backup. Without it nobody can open your backups.'}
         </Alert>
       )}
 
       <div className="flex flex-wrap gap-2">
         {!keyConfirmed ? (
-          <Button onClick={onOpen}>Save my backup key</Button>
+          <Button onClick={onOpen}>{keyExists ? 'Save my backup key' : 'Set up my backup key'}</Button>
         ) : (
           <Button variant="secondary" onClick={onOpen}>
             Open My backups

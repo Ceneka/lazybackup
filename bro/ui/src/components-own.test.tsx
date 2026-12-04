@@ -2,8 +2,11 @@ import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { FolderCard } from './components/own/FolderCard';
 import { FolderForm } from './components/own/FolderForm';
+import { JobWarnings } from './components/own/JobWarnings';
 import { KeyWizard } from './components/own/KeyWizard';
 import { OwnSummaryCard, newestRun } from './components/own/OwnSummaryCard';
+import { RecoverButton } from './components/own/RecoverButton';
+import { RemoveFolder } from './components/own/RemoveFolder';
 import { SectionTabs } from './components/Shell';
 import { StatusHeader } from './components/StatusHeader';
 import { LiveContext, type LiveState } from './lib/live';
@@ -109,9 +112,17 @@ describe('My backups screen', () => {
       <MyBackupsView state={own({ key: { exists: false, recipient: null, confirmedAt: null }, folders: [folder()] })} />
     );
     expect(markup).toContain('On Sam: 1 GB of 2 GB');
-    expect(markup).toContain('Save your backup key first');
+    expect(markup).toContain('Set up your backup key first');
     expect(markup).toContain('Without this key nobody — not even you — can open your backups.');
+    expect(markup).toContain('Set up your backup key first, then backups can start.');
+  });
+
+  test('a key that exists but was never saved asks to save it, not to set one up', () => {
+    const markup = renderToStaticMarkup(
+      <MyBackupsView state={own({ key: { exists: true, recipient: 'age1x', confirmedAt: null }, folders: [folder()] })} />
+    );
     expect(markup).toContain('Save your backup key first, then backups can start.');
+    expect(markup).not.toContain('Set up your backup key first, then');
   });
 
   test('a paused host and an unreachable host are each explained', () => {
@@ -125,6 +136,18 @@ describe('My backups screen', () => {
     expect(renderToStaticMarkup(<MyBackupsView state={own()} />)).toContain('Nothing here yet.');
   });
 
+  test('with a key and no folders, My backups offers to look for backups on the host', () => {
+    const markup = renderToStaticMarkup(<MyBackupsView state={own()} />);
+    expect(markup).toContain('Look for my backups on Sam');
+  });
+
+  test('without a key there is nothing to look for yet', () => {
+    const markup = renderToStaticMarkup(
+      <MyBackupsView state={own({ key: { exists: false, recipient: null, confirmedAt: null } })} />
+    );
+    expect(markup).not.toContain('Look for my backups');
+  });
+
   test('a fresh install (key created by the agent, never saved) starts the wizard at the intro, not the check', () => {
     // The agent creates the key on the first state read, so key.exists is true here.
     const markup = renderToStaticMarkup(
@@ -132,6 +155,99 @@ describe('My backups screen', () => {
     );
     expect(markup).toContain('If this computer dies, you need it.');
     expect(markup).not.toContain('Confirm the key is saved');
+  });
+});
+
+describe('recovered and retrying folders', () => {
+  test('a folder the host brought back is paused until its path is checked and it is turned on', () => {
+    const markup = renderToStaticMarkup(
+      <FolderCard folder={folder({ enabled: false, nextDueAt: null })} hostName="Sam" blockedReason="" activeJob={null} jobs={{}} track={NOOP} onChanged={NOOP} />
+    );
+    expect(markup).toContain('Paused: check the folder path and turn it on.');
+    expect(markup).toContain('LazyBro found this folder on Sam after a reinstall.');
+    expect(markup).toContain('Back up automatically');
+  });
+
+  test('a folder the person paused keeps its normal wording', () => {
+    const markup = renderToStaticMarkup(
+      <FolderCard folder={folder({ enabled: false, nextDueAt: '2026-12-05T03:00:00Z' })} hostName="Sam" blockedReason="" activeJob={null} jobs={{}} track={NOOP} onChanged={NOOP} />
+    );
+    expect(markup).not.toContain('found this folder');
+  });
+
+  test('after a failed run the next backup line says when the retry is', () => {
+    const soon = new Date(Date.now() + 20 * 60_000).toISOString();
+    const markup = renderToStaticMarkup(
+      <FolderCard folder={folder({ lastError: 'disk full on Sam', nextDueAt: soon })} hostName="Sam" blockedReason="" activeJob={null} jobs={{}} track={NOOP} onChanged={NOOP} />
+    );
+    expect(markup).toMatch(/Will retry (at \d\d:\d\d|\S+ .+ at \d\d:\d\d)/);
+  });
+
+  test('a finished backup with warnings says so, and lists them', () => {
+    const job = {
+      jobId: 'j9', kind: 'backup' as const, folderId: 'f1', versionId: null, state: 'done' as const, phase: 'Done',
+      bytesDone: 10, bytesTotal: 10, error: null, warnings: ['Skipped Photos/a.jpg: file cannot be read (EACCES)', 'Skipped sock: not a regular file'],
+      startedAt: null, finishedAt: '2026-12-04T03:00:00Z',
+    };
+    const markup = renderToStaticMarkup(
+      <FolderCard folder={folder()} hostName="Sam" blockedReason="" activeJob={null} finishedJob={job} jobs={{}} track={NOOP} onChanged={NOOP} />
+    );
+    expect(markup).toContain('Done, with 2 warnings');
+    expect(markup).toContain('Skipped Photos/a.jpg: file cannot be read (EACCES)');
+  });
+
+  test('a warnings list is cut at 20 with a count of the rest', () => {
+    const warnings = Array.from({ length: 25 }, (_, i) => `Skipped file ${i + 1}`);
+    const markup = renderToStaticMarkup(<JobWarnings warnings={warnings} done />);
+    expect(markup.match(/<li>/g)?.length).toBe(20);
+    expect(markup).toContain('Skipped file 20<');
+    expect(markup).not.toContain('Skipped file 21<');
+    expect(markup).toContain('…and 5 more.');
+  });
+
+  test('a job without warnings shows nothing', () => {
+    expect(renderToStaticMarkup(<JobWarnings warnings={[]} done />)).toBe('');
+  });
+
+  test('a failed job names its warnings without claiming success', () => {
+    const markup = renderToStaticMarkup(<JobWarnings warnings={['Restore note: skipped link a']} done={false} />);
+    expect(markup).toContain('1 warning<');
+    expect(markup).not.toContain('Done, with');
+  });
+});
+
+describe('remove folder dialog', () => {
+  test('a folder with copies on the host offers both choices, deleting by default', () => {
+    const markup = renderToStaticMarkup(
+      <RemoveFolder title="Photos" hostName="Sam" copies={2} busy={false} error="" onRemove={NOOP} onCancel={NOOP} />
+    );
+    expect(markup).toContain('Remove and delete its backups on Sam');
+    expect(markup).toContain('Remove from this list but keep the backups on Sam');
+    expect(markup).toContain('Frees the space they use there.');
+    expect(markup).toMatch(/<input type="radio"[^>]*checked=""[^>]*\/>/);
+    expect(markup.match(/type="radio"/g)?.length).toBe(2);
+  });
+
+  test('a folder with no copies on the host has no choice to make', () => {
+    const markup = renderToStaticMarkup(
+      <RemoveFolder title="Photos" hostName="Sam" copies={0} busy={false} error="" onRemove={NOOP} onCancel={NOOP} />
+    );
+    expect(markup).toContain('It has no backups on Sam.');
+    expect(markup).not.toContain('type="radio"');
+  });
+
+  test('an error from a refused removal is shown in the dialog', () => {
+    const markup = renderToStaticMarkup(
+      <RemoveFolder title="Photos" hostName="Sam" copies={1} busy={false} error="A backup of this folder is running. Try again when it finishes." onRemove={NOOP} onCancel={NOOP} />
+    );
+    expect(markup).toContain('A backup of this folder is running. Try again when it finishes.');
+  });
+});
+
+describe('recover button', () => {
+  test('names the host and says what it does', () => {
+    const markup = renderToStaticMarkup(<RecoverButton host="Sam" onResult={NOOP} />);
+    expect(markup).toContain('Look for my backups on Sam');
   });
 });
 
@@ -163,7 +279,7 @@ describe('folder card', () => {
         folder={folder()}
         hostName="Sam"
         blockedReason=""
-        activeJob={{ jobId: 'j1', kind: 'backup', folderId: 'f1', versionId: null, state: 'running', phase: 'Uploading', bytesDone: 50, bytesTotal: 200, error: null, startedAt: null, finishedAt: null }}
+        activeJob={{ jobId: 'j1', kind: 'backup', folderId: 'f1', versionId: null, state: 'running', phase: 'Uploading', bytesDone: 50, bytesTotal: 200, error: null, warnings: [], startedAt: null, finishedAt: null }}
         jobs={{}}
         track={NOOP}
         onChanged={NOOP}
@@ -237,8 +353,9 @@ describe('overview summary card', () => {
       live(status({ own: { folders: 2, keyConfirmed: false, runningJob: null } }))
     );
     expect(markup).toContain('2 folders');
-    expect(markup).toContain('Your backup key isn’t saved yet.');
-    expect(markup).toContain('Save my backup key');
+    // Without the loaded state the card cannot tell a key that was never made from one never saved.
+    expect(markup).toContain('Set up your backup key before the first backup.');
+    expect(markup).toContain('Set up my backup key');
   });
 
   test('the newest finished run wins', () => {

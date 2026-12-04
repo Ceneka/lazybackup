@@ -3,8 +3,22 @@ import { Alert, Button, Hint, ProgressBar, Switch, Tag } from '../primitives';
 import { errorMessage, ApiError } from '../../lib/api';
 import { formatBytes, timeAgo, timeUntil } from '../../lib/format';
 import { keepText, scheduleText } from '../../lib/schedule';
-import { folderTitle, isActiveJob, jobPercent, KEY_BACKUP_REQUIRED, ownApi, type OwnFolder, type OwnJob } from '../../lib/own';
+import {
+  BUSY_FOLDER_MESSAGE,
+  folderTitle,
+  isActiveJob,
+  isRecoveredPaused,
+  jobPercent,
+  KEY_BACKUP_REQUIRED,
+  ownApi,
+  retryText,
+  type OwnFolder,
+  type OwnJob,
+  type RemoteCopies,
+} from '../../lib/own';
 import { FolderForm } from './FolderForm';
+import { JobWarnings } from './JobWarnings';
+import { RemoveFolder } from './RemoveFolder';
 import { VersionsPanel } from './VersionsPanel';
 
 export function FolderCard({
@@ -12,6 +26,7 @@ export function FolderCard({
   hostName,
   blockedReason,
   activeJob,
+  finishedJob,
   jobs,
   track,
   onChanged,
@@ -22,6 +37,8 @@ export function FolderCard({
   blockedReason: string;
   /** The backup of this folder that is queued or running, if any. */
   activeJob: OwnJob | null;
+  /** The newest finished backup of this folder; its warnings show on the card. */
+  finishedJob?: OwnJob | null;
   jobs: Record<string, OwnJob | null>;
   track: (jobId: string, onDone?: (job: OwnJob) => void) => void;
   onChanged: () => void;
@@ -31,7 +48,6 @@ export function FolderCard({
   const [saving, setSaving] = useState(false);
   const [editError, setEditError] = useState('');
   const [removing, setRemoving] = useState(false);
-  const [deleteRemote, setDeleteRemote] = useState(false);
   const [removeError, setRemoveError] = useState('');
   const [busy, setBusy] = useState(false);
   // From the moment a backup is queued until it finishes, even before the first poll shows it.
@@ -89,20 +105,25 @@ export function FolderCard({
     }
   };
 
-  const remove = async () => {
+  const remove = async (remote: RemoteCopies) => {
     setBusy(true);
     setRemoveError('');
     try {
-      await ownApi.deleteFolder(folder.id, deleteRemote);
+      await ownApi.deleteFolder(folder.id, remote);
       onChanged();
     } catch (err) {
-      setRemoveError(errorMessage(err));
+      const isBusy = err instanceof ApiError && err.code === 'busy';
+      setRemoveError(isBusy ? BUSY_FOLDER_MESSAGE : errorMessage(err));
       setBusy(false);
     }
   };
 
   const lastBackup = folder.lastRunAt ? timeAgo(folder.lastRunAt) : 'not yet';
-  const nextBackup = !folder.enabled ? 'Automatic backups are off' : folder.nextDueAt ? timeUntil(folder.nextDueAt) : 'Soon';
+  const retry = retryText(folder);
+  const nextBackup = !folder.enabled
+    ? 'Automatic backups are off'
+    : retry ?? (folder.nextDueAt ? timeUntil(folder.nextDueAt) : 'Soon');
+  const recoveredPaused = isRecoveredPaused(folder);
 
   return (
     <article aria-labelledby={titleId} className="grid gap-4 rounded-2xl border border-line bg-panel p-5 shadow-card">
@@ -131,8 +152,22 @@ export function FolderCard({
         />
       </dl>
 
+      {recoveredPaused && (
+        <Alert tone="warn">
+          <p className="font-semibold">Paused: check the folder path and turn it on.</p>
+          <p className="mt-1">
+            LazyBro found this folder on {hostName} after a reinstall. Check that {folder.path} is still the right
+            folder, then turn on Back up automatically below.
+          </p>
+        </Alert>
+      )}
+
       {folder.lastError && (
         <Alert tone="warn">The last backup didn’t finish: {folder.lastError}</Alert>
+      )}
+
+      {finishedJob && finishedJob.warnings.length > 0 && (
+        <JobWarnings warnings={finishedJob.warnings} done={finishedJob.state === 'done'} />
       )}
 
       {running && (
@@ -197,32 +232,15 @@ export function FolderCard({
       )}
 
       {removing && (
-        <div className="grid gap-3 rounded-[10px] border border-danger bg-danger-soft p-4 text-sm">
-          <p className="font-semibold">Remove “{title}” from LazyBro?</p>
-          <p>This folder stops backing up. Your files on this computer aren’t touched.</p>
-          <label className="flex items-start gap-2.5">
-            <input
-              type="checkbox"
-              className="mt-1 size-4"
-              checked={deleteRemote}
-              onChange={(event) => setDeleteRemote(event.target.checked)}
-            />
-            <span>Also delete its copies on {hostName}. Without this, they stay there and you can’t see them here.</span>
-          </label>
-          <div className="flex flex-wrap gap-2">
-            <Button variant="danger" disabled={busy} onClick={remove}>
-              {busy ? 'Removing…' : 'Remove folder'}
-            </Button>
-            <Button variant="secondary" disabled={busy} onClick={() => setRemoving(false)}>
-              Keep it
-            </Button>
-          </div>
-          {removeError && (
-            <Alert tone="error" role="alert">
-              {removeError}
-            </Alert>
-          )}
-        </div>
+        <RemoveFolder
+          title={title}
+          hostName={hostName}
+          copies={folder.versions.count}
+          busy={busy}
+          error={removeError}
+          onRemove={remove}
+          onCancel={() => setRemoving(false)}
+        />
       )}
 
       {showVersions && <VersionsPanel folder={folder} jobs={jobs} track={track} onChanged={onChanged} />}

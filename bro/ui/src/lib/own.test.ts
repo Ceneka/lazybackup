@@ -4,11 +4,18 @@ import {
   folderTitle,
   hasActiveJobs,
   hostUsage,
+  isRecoveredPaused,
   jobPercent,
   keyNeedsSetup,
   KEY_BACKUP_REQUIRED,
+  latestFinishedBackup,
   ownApi,
+  recoverySummary,
+  remoteBody,
+  retryText,
+  type OwnJob,
   versionSizeLabel,
+  warningsLabel,
 } from './own';
 import { createOwnFake, FAKE_PASSPHRASE, FAKE_SECRET, type OwnFake } from '../testing/own-fake';
 
@@ -36,10 +43,26 @@ describe('own-backups client: requests', () => {
     expect(call.body).toEqual({ path: '/home/me/Photos', label: 'Photos', keep: 3, schedule: { kind: 'daily', time: '03:00' } });
   });
 
-  test('folder ids are encoded and the delete says whether to remove the host copies', async () => {
+  test('folder ids are encoded and the delete says what happens to the host copies', async () => {
     const folder = await ownApi.createFolder({ path: '/a' });
-    await ownApi.deleteFolder(folder.id, true);
+    await ownApi.deleteFolder(folder.id, 'delete');
     expect(fake.calls.at(-1)).toMatchObject({ method: 'DELETE', path: `/api/own/folders/${folder.id}`, body: { deleteRemote: true } });
+  });
+
+  test('keeping the host copies sends keepRemote, and a folder without copies sends neither', async () => {
+    const kept = await ownApi.createFolder({ path: '/kept' });
+    await ownApi.deleteFolder(kept.id, 'keep');
+    expect(fake.calls.at(-1)?.body).toEqual({ deleteRemote: false, keepRemote: true });
+    const empty = await ownApi.createFolder({ path: '/empty' });
+    await ownApi.deleteFolder(empty.id, 'none');
+    expect(fake.calls.at(-1)?.body).toEqual({ deleteRemote: false });
+  });
+
+  test('recover posts to the recover route and returns what the host had', async () => {
+    fake.recovery = { folders: 2, versions: 5, skipped: 1 };
+    const result = await ownApi.recover();
+    expect(fake.calls.at(-1)).toMatchObject({ method: 'POST', path: '/api/own/recover' });
+    expect(result).toEqual({ folders: 2, versions: 5, skipped: 1 });
   });
 
   test('versions asks the agent to refresh from the host by default', async () => {
@@ -128,6 +151,62 @@ describe('own-backups client: a whole key flow against the fake', () => {
 });
 
 describe('own-backups view helpers', () => {
+  test('the remove choice maps to the body the agent reads', () => {
+    expect(remoteBody('delete')).toEqual({ deleteRemote: true });
+    expect(remoteBody('keep')).toEqual({ deleteRemote: false, keepRemote: true });
+    expect(remoteBody('none')).toEqual({ deleteRemote: false });
+  });
+
+  test('a recovery reads as what was found, and says so when nothing was', () => {
+    expect(recoverySummary({ folders: 2, versions: 5, skipped: 0 }, 'Sam')).toBe('Found 2 folders and 5 backups on Sam.');
+    expect(recoverySummary({ folders: 1, versions: 1, skipped: 0 }, 'Sam')).toBe('Found 1 folder and 1 backup on Sam.');
+    expect(recoverySummary({ folders: 0, versions: 0, skipped: 0 }, 'Sam')).toBe('No backups for this key were found on Sam.');
+    expect(recoverySummary({ folders: 1, versions: 2, skipped: 1 }, 'Sam')).toBe(
+      'Found 1 folder and 2 backups on Sam. 1 could not be read with this key and were left out.'
+    );
+    expect(recoverySummary(null, 'Sam')).toBeNull();
+  });
+
+  test('a recovered folder is one that is off and never scheduled; a paused one keeps its next run', () => {
+    expect(isRecoveredPaused({ enabled: false, nextDueAt: null })).toBe(true);
+    expect(isRecoveredPaused({ enabled: false, nextDueAt: '2026-12-05T03:00:00Z' })).toBe(false);
+    expect(isRecoveredPaused({ enabled: true, nextDueAt: null })).toBe(false);
+  });
+
+  test('a failed backup shows when the retry is due, on the same day or another', () => {
+    const now = new Date(2026, 11, 4, 10, 0, 0);
+    const failed = { enabled: true, lastError: 'disk full', nextDueAt: new Date(2026, 11, 4, 10, 15).toISOString() };
+    expect(retryText(failed, now)).toBe('Will retry at 10:15');
+    const tomorrow = { ...failed, nextDueAt: new Date(2026, 11, 5, 3, 0).toISOString() };
+    expect(retryText(tomorrow, now)).toMatch(/^Will retry .+ at 03:00$/);
+    expect(retryText({ ...failed, lastError: null }, now)).toBeNull();
+    expect(retryText({ ...failed, enabled: false }, now)).toBeNull();
+  });
+
+  test('the newest finished backup of a folder is the one whose warnings show', () => {
+    const job = (over: Partial<OwnJob>): OwnJob => ({
+      jobId: 'j', kind: 'backup', folderId: 'f1', versionId: null, state: 'done', phase: null, bytesDone: 0, bytesTotal: 0,
+      error: null, warnings: [], startedAt: null, finishedAt: null, ...over,
+    });
+    const found = latestFinishedBackup(
+      [
+        job({ jobId: 'old', finishedAt: '2026-12-01T03:00:00Z', warnings: ['a'] }),
+        job({ jobId: 'new', finishedAt: '2026-12-03T03:00:00Z', warnings: ['b'] }),
+        job({ jobId: 'other', folderId: 'f2', finishedAt: '2026-12-04T03:00:00Z' }),
+        job({ jobId: 'running', state: 'running', finishedAt: null }),
+        null,
+      ],
+      'f1'
+    );
+    expect(found?.jobId).toBe('new');
+    expect(latestFinishedBackup([], 'f1')).toBeNull();
+  });
+
+  test('warning counts read in full words', () => {
+    expect(warningsLabel(1)).toBe('1 warning');
+    expect(warningsLabel(3)).toBe('3 warnings');
+  });
+
   test('host usage uses the store limit, then the quota, and caps the bar at 100', () => {
     expect(hostUsage({ name: 'Sam', usedBytes: 50, quotaBytes: 200, storeLimitBytes: 100, acceptBackups: true })).toEqual({
       used: 50,
@@ -152,7 +231,7 @@ describe('own-backups view helpers', () => {
   });
 
   test('only queued or running jobs count as active', () => {
-    const base = { jobId: 'j', kind: 'backup' as const, folderId: null, versionId: null, phase: null, bytesDone: 0, bytesTotal: 0, error: null, startedAt: null, finishedAt: null };
+    const base = { jobId: 'j', kind: 'backup' as const, folderId: null, versionId: null, phase: null, bytesDone: 0, bytesTotal: 0, error: null, warnings: [], startedAt: null, finishedAt: null };
     expect(hasActiveJobs({ jobs: [{ ...base, state: 'done' }] })).toBe(false);
     expect(hasActiveJobs({ jobs: [{ ...base, state: 'running' }] })).toBe(true);
     expect(hasActiveJobs(null)).toBe(false);
