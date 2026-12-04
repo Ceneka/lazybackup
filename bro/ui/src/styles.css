@@ -1,0 +1,117 @@
+/* Tailwind v4 entry. Only ui/ is scanned: the generated page must not feed back into the build. */
+@import "tailwindcss" source(none);
+@source "../index.html";
+@source ".";
+
+/*
+ * Palette: the LazyBro look (warm paper background, teal accent). Light by
+ * default, dark under prefers-color-scheme. Components only use the semantic
+ * tokens below, so both themes come for free.
+ */
+:root {
+  color-scheme: light dark;
+  --lb-bg: #f4f1ea;
+  --lb-bg-soft: #e9e3d7;
+  --lb-panel: #ffffff;
+  --lb-panel-soft: #f8f6f1;
+  --lb-ink: #16202a;
+  --lb-muted: #5b6672;
+  --lb-line: #e0dace;
+  --lb-line-strong: #cec7b8;
+  --lb-accent: #0f766e;
+  --lb-accent-ink: #ffffff;
+  --lb-accent-soft: #d7ede9;
+  --lb-ok: #0a7b4f;
+  --lb-ok-soft: #d9f2e6;
+  --lb-warn: #9a5b0b;
+  --lb-warn-soft: #fbeed8;
+  --lb-danger: #b3261e;
+  --lb-danger-ink: #ffffff;
+  --lb-danger-soft: #fbe3e1;
+  --lb-shadow: 0 1px 2px rgba(22, 32, 42, 0.05), 0 12px 32px rgba(22, 32, 42, 0.07);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --lb-bg: #111820;
+    --lb-bg-soft: #17212b;
+    --lb-panel: #1a242f;
+    --lb-panel-soft: #202b37;
+    --lb-ink: #f0eee8;
+    --lb-muted: #a3aebb;
+    --lb-line: #2b3846;
+    --lb-line-strong: #3a4a5a;
+    --lb-accent: #4fd1c5;
+    --lb-accent-ink: #06201d;
+    --lb-accent-soft: #163b39;
+    --lb-ok: #62d9a3;
+    --lb-ok-soft: #17362a;
+    --lb-warn: #f0bd72;
+    --lb-warn-soft: #3a2e1c;
+    --lb-danger: #f08c84;
+    --lb-danger-ink: #2a0c0a;
+    --lb-danger-soft: #3b2120;
+    --lb-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 18px 40px rgba(0, 0, 0, 0.28);
+  }
+}
+
+@theme inline {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --color-bg: var(--lb-bg);
+  --color-bg-soft: var(--lb-bg-soft);
+  --color-panel: var(--lb-panel);
+  --color-panel-soft: var(--lb-panel-soft);
+  --color-ink: var(--lb-ink);
+  --color-muted: var(--lb-muted);
+  --color-line: var(--lb-line);
+  --color-line-strong: var(--lb-line-strong);
+  --color-accent: var(--lb-accent);
+  --color-accent-ink: var(--lb-accent-ink);
+  --color-accent-soft: var(--lb-accent-soft);
+  --color-ok: var(--lb-ok);
+  --color-ok-soft: var(--lb-ok-soft);
+  --color-warn: var(--lb-warn);
+  --color-warn-soft: var(--lb-warn-soft);
+  --color-danger: var(--lb-danger);
+  --color-danger-ink: var(--lb-danger-ink);
+  --color-danger-soft: var(--lb-danger-soft);
+  --shadow-card: var(--lb-shadow);
+}
+
+@layer base {
+  [hidden] {
+    display: none !important;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    min-height: 100vh;
+    margin: 0;
+    font-family: var(--font-sans);
+    color: var(--lb-ink);
+    background:
+      radial-gradient(900px 480px at 8% -10%, var(--lb-bg-soft) 0%, transparent 60%),
+      radial-gradient(700px 420px at 100% 0%, var(--lb-accent-soft) 0%, transparent 55%),
+      var(--lb-bg);
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--lb-accent);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      transition: none !important;
+      animation: none !important;
+    }
+  }
+}

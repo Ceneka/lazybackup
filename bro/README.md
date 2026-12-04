@@ -85,6 +85,16 @@ bun run build
 
 Outputs go to `dist/`.
 
+## Web UI
+
+The page is a React + Tailwind app in [`ui/`](./ui). It builds to one self-contained file, `src/ui/index.html` (CSS and JS inlined, no external requests), which is committed and embedded in the binaries. After changing anything under `ui/`:
+
+```bash
+bun run build:ui
+```
+
+`bun test` fails when the committed page is older than the sources, so commit the rebuilt `src/ui/index.html` with your change.
+
 ## Desktop app (tray)
 
 The LazyBro desktop app (Windows installer, macOS dmg, Linux AppImage or deb; built in [`desktop/`](./desktop/README.md) with Tauri) runs the same agent with a tray icon (Open, Sync now, Quit) and a native window. Closing the window keeps LazyBro running in the tray; Quit stops it. Start at login opens the app in the tray.
