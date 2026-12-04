@@ -28,11 +28,17 @@ export type HostStoreOptions = {
   fetch?: FetchLike;
   sleep?: (ms: number) => Promise<void>;
   retryDelaysMs?: number[];
-  /** Called when the host rejects our bearer token (401). */
+  /**
+   * Called when the host rejects a bearer token (401). Receives the token that
+   * was actually sent, which may already have been rotated in the config.
+   */
   onAuthRejected?: (token: string) => void;
 };
 
 export type HostStore = ReturnType<typeof createHostStore>;
+
+/** A reply and the bearer token that produced it. */
+type Sent = { res: Response; token: string };
 
 const defaultFetch: FetchLike = (url, init) => safeRemoteFetch(url, init);
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -42,6 +48,42 @@ function notConnected(): OwnError {
     'not_connected',
     "Not connected to your friend's LazyBackup. Reconnect to keep backing up."
   );
+}
+
+/**
+ * Read a body into memory, stopping the moment it passes `maxBytes`. A host that
+ * streams past its declared size is cut off at the cap, not buffered in full.
+ */
+export async function readBodyCapped(res: Response, maxBytes: number, tooLarge: string): Promise<Uint8Array> {
+  const declared = res.headers.get('content-length');
+  if (declared !== null) {
+    const length = Number(declared.trim());
+    if (!Number.isSafeInteger(length) || length > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new OwnError('damaged', tooLarge);
+    }
+  }
+  if (!res.body) return new Uint8Array(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new OwnError('damaged', tooLarge);
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 export function createHostStore(options: HostStoreOptions) {
@@ -55,14 +97,19 @@ export function createHostStore(options: HostStoreOptions) {
     return { base: cfg.hostBaseUrl.replace(/\/+$/, ''), token: cfg.outboundToken };
   }
 
-  async function send(method: string, apiPath: string, init: { body?: RequestInit['body']; headers?: Record<string, string> } = {}): Promise<Response> {
+  async function send(
+    method: string,
+    apiPath: string,
+    init: { body?: RequestInit['body']; headers?: Record<string, string> } = {}
+  ): Promise<Sent> {
     const { base, token } = connection();
     try {
-      return await fetchImpl(`${base}${apiPath}`, {
+      const res = await fetchImpl(`${base}${apiPath}`, {
         method,
         headers: { ...(init.headers || {}), Authorization: `Bearer ${token}` },
         body: init.body as RemoteRequestInit['body'],
       });
+      return { res, token };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new OwnError('host_error', `Could not reach your friend's LazyBackup (${detail}). Will try again.`, {
@@ -72,14 +119,13 @@ export function createHostStore(options: HostStoreOptions) {
   }
 
   /** Map a non-OK reply to a typed error. Consumes the body. */
-  async function failure(res: Response, method: string): Promise<OwnError> {
+  async function failure(res: Response, method: string, sentToken: string): Promise<OwnError> {
     const body = (await readCappedJson(res, ERROR_BODY_LIMIT).catch(() => ({}))) as {
       error?: unknown;
     };
     const hostMessage = typeof body.error === 'string' ? body.error.trim() : '';
     if (res.status === 401) {
-      const token = options.getCfg().outboundToken;
-      if (token) options.onAuthRejected?.(token);
+      options.onAuthRejected?.(sentToken);
       return notConnected();
     }
     if (res.status === 403) {
@@ -134,7 +180,7 @@ export function createHostStore(options: HostStoreOptions) {
         'X-Lazybro-Sha256': input.sha256,
       };
       if (input.createOnly) headers['X-Lazybro-Create-Only'] = '1';
-      const res = await send('PUT', `/api/peers/store?key=${encodeURIComponent(input.key)}`, {
+      const { res, token } = await send('PUT', `/api/peers/store?key=${encodeURIComponent(input.key)}`, {
         headers,
         body: bodyFor() as RequestInit['body'],
       });
@@ -156,7 +202,7 @@ export function createHostStore(options: HostStoreOptions) {
         await res.body?.cancel().catch(() => {});
         throw new OwnError('conflict', 'Your friend\'s LazyBackup already has this part. Try the backup again.');
       }
-      throw await failure(res, 'PUT');
+      throw await failure(res, 'PUT', token);
     });
   }
 
@@ -168,8 +214,8 @@ export function createHostStore(options: HostStoreOptions) {
     sha256: string;
   }): Promise<void> {
     await withRetry(async () => {
-      const res = await send('GET', `/api/peers/store?key=${encodeURIComponent(input.key)}`);
-      if (!res.ok) throw await failure(res, 'GET');
+      const { res, token } = await send('GET', `/api/peers/store?key=${encodeURIComponent(input.key)}`);
+      if (!res.ok) throw await failure(res, 'GET', token);
       let result: { size: number; sha256: string };
       try {
         result = await streamResponseToFile({
@@ -191,25 +237,19 @@ export function createHostStore(options: HostStoreOptions) {
     });
   }
 
-  /** Small object read into memory (manifests). */
+  /**
+   * Small object read into memory (manifests). The body is read under a running
+   * cap, so an oversized reply is cut off at `maxBytes` rather than buffered.
+   */
   async function getBytes(key: string, maxBytes: number): Promise<Uint8Array> {
     return withRetry(async () => {
-      const res = await send('GET', `/api/peers/store?key=${encodeURIComponent(key)}`);
+      const { res, token } = await send('GET', `/api/peers/store?key=${encodeURIComponent(key)}`);
       if (res.status === 404) {
         await res.body?.cancel().catch(() => {});
         throw new OwnError('not_found', 'That backup version is no longer on your friend\'s LazyBackup.');
       }
-      if (!res.ok) throw await failure(res, 'GET');
-      const declared = Number(res.headers.get('content-length') || '0');
-      if (declared > maxBytes) {
-        await res.body?.cancel().catch(() => {});
-        throw new OwnError('damaged', 'This backup index is too large to read.');
-      }
-      const buffer = new Uint8Array(await res.arrayBuffer());
-      if (buffer.byteLength > maxBytes) {
-        throw new OwnError('damaged', 'This backup index is too large to read.');
-      }
-      return buffer;
+      if (!res.ok) throw await failure(res, 'GET', token);
+      return readBodyCapped(res, maxBytes, 'This backup index is too large to read.');
     });
   }
 
@@ -228,8 +268,8 @@ export function createHostStore(options: HostStoreOptions) {
     // `retry: false` answers once: a screen waiting on the host must not sit through the backoff.
     const run = opts.retry === false ? <T,>(work: (attempt: number) => Promise<T>) => work(0) : withRetry;
     return run(async () => {
-      const res = await send('GET', `/api/peers/store?${params.toString()}`);
-      if (!res.ok) throw await failure(res, 'GET');
+      const { res, token } = await send('GET', `/api/peers/store?${params.toString()}`);
+      if (!res.ok) throw await failure(res, 'GET', token);
       const json = (await readCappedJson(res, 8 * 1024 * 1024)) as Record<string, unknown>;
       const rawObjects = Array.isArray(json.objects) ? json.objects : [];
       const objects = rawObjects
@@ -271,11 +311,11 @@ export function createHostStore(options: HostStoreOptions) {
     for (let i = 0; i < keys.length; i += DELETE_BATCH) {
       const batch = keys.slice(i, i + DELETE_BATCH);
       const count = await withRetry(async () => {
-        const res = await send('POST', '/api/peers/store/delete', {
+        const { res, token } = await send('POST', '/api/peers/store/delete', {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ keys: batch }),
         });
-        if (!res.ok) throw await failure(res, 'POST');
+        if (!res.ok) throw await failure(res, 'POST', token);
         const json = (await readCappedJson(res, ERROR_BODY_LIMIT).catch(() => ({}))) as { deleted?: number };
         return typeof json.deleted === 'number' ? json.deleted : batch.length;
       });
@@ -287,12 +327,12 @@ export function createHostStore(options: HostStoreOptions) {
   /** Remove one object. Returns false when it was already gone. */
   async function removeKey(key: string): Promise<boolean> {
     return withRetry(async () => {
-      const res = await send('DELETE', `/api/peers/store?key=${encodeURIComponent(key)}`);
+      const { res, token } = await send('DELETE', `/api/peers/store?key=${encodeURIComponent(key)}`);
       if (res.status === 404) {
         await res.body?.cancel().catch(() => {});
         return false;
       }
-      if (!res.ok) throw await failure(res, 'DELETE');
+      if (!res.ok) throw await failure(res, 'DELETE', token);
       await res.body?.cancel().catch(() => {});
       return true;
     });

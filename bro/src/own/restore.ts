@@ -1,11 +1,11 @@
 import { createHash } from 'crypto';
-import { once } from 'events';
 import fsSync from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
+import { pipeline } from 'stream/promises';
 import zlib from 'zlib';
 import * as tar from 'tar';
-import { assertDiskRoom } from '../disk';
+import { assertDiskRoom, DISK_SAFETY_MARGIN_BYTES, freeDiskBytes } from '../disk';
 import { errorMessage, OwnError } from './errors';
 import { getFolder, getVersion } from './catalog';
 import { decryptIdentities, protectedPaths, requireConnected, type OwnRuntime } from './runtime';
@@ -17,6 +17,8 @@ import { relativeEntryPath, symlinkStaysInside } from './pack';
 import type { JobContext } from './jobs';
 
 const MANIFEST_LIMIT_BYTES = 8 * 1024 * 1024;
+
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 /**
  * Where a restore may write. Absolute, outside LazyBro's own data, and either
@@ -48,13 +50,21 @@ export async function checkRestoreTarget(input: unknown, protectedPathList: stri
   return resolved;
 }
 
-/** Reject entries that could write outside the destination or create devices. */
-export function unsafeEntryReason(entryPath: string, entry: { type?: string; linkpath?: string | null }): string | null {
-  const pathProblem = unsafePath(entryPath);
+/**
+ * Reject entries that could write outside the destination or create devices.
+ * `platform` is the machine being restored onto: Windows names and paths are
+ * checked only there, since a Linux file may legitimately be called `aux:x`.
+ */
+export function unsafeEntryReason(
+  entryPath: string,
+  entry: { type?: string; linkpath?: string | null },
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  const pathProblem = unsafePath(entryPath, platform);
   if (pathProblem) return `${pathProblem}: ${entryPath}`;
   const type = entry.type ?? '';
   if (type === 'Link') {
-    const linkProblem = unsafePath(entry.linkpath ?? '');
+    const linkProblem = unsafePath(entry.linkpath ?? '', platform);
     if (linkProblem) return `hard link ${linkProblem}: ${entryPath}`;
   }
   if (type === 'SymbolicLink') {
@@ -68,12 +78,95 @@ export function unsafeEntryReason(entryPath: string, entry: { type?: string; lin
   return null;
 }
 
-function unsafePath(value: string): string | null {
+/** Why a name cannot be restored safely on `platform`, or null when it can. */
+export function unsafePath(value: string, platform: NodeJS.Platform = process.platform): string | null {
   if (value.startsWith('/') || value.startsWith('\\') || /^[A-Za-z]:/.test(value)) {
     return 'absolute path';
   }
+  // NUL and control characters cannot be in a file name on Windows, and have no
+  // place in a name shown in a terminal anywhere.
+  if (/[\u0000-\u001f\u007f]/.test(value)) return 'control character in name';
   if (value.replace(/\\/g, '/').split('/').includes('..')) return 'parent-folder path';
+  if (platform !== 'win32') return null;
+
+  if (value.includes('\\')) return 'backslash in name';
+  // Drive letters and NTFS alternate data streams (`file:stream`).
+  if (value.includes(':')) return 'drive or stream name';
+  for (const segment of value.split('/')) {
+    // Windows strips trailing dots and spaces, so `.. `, `...` and `.. .` all
+    // name the parent folder.
+    if (/^[. ]*\.\.[. ]*$/.test(segment)) return 'parent-folder path';
+    const base = segment.split('.')[0]!.trim();
+    if (WINDOWS_RESERVED_NAME.test(base)) return 'reserved device name';
+  }
   return null;
+}
+
+/**
+ * On case-insensitive systems two entries that differ only by case are one
+ * file. The later one is renamed with a ` (2)` suffix (or the next free
+ * number) instead of silently overwriting the earlier one. Returns the new
+ * entry path, or null when the name is used as it is.
+ */
+export function caseCollisionName(
+  seen: Map<string, string>,
+  entryPath: string,
+  isDirectory: boolean,
+  platform: NodeJS.Platform
+): string | null {
+  if (platform !== 'win32' && platform !== 'darwin') return null;
+  const exact = relativeEntryPath(entryPath);
+  if (!exact) return null;
+  const folded = exact.toLowerCase();
+  const prior = seen.get(folded);
+  if (prior === undefined || prior === exact) {
+    seen.set(folded, exact);
+    return null;
+  }
+  // Folders with different case merge on disk, which is what they mean.
+  if (isDirectory) return null;
+  for (let n = 2; ; n += 1) {
+    const candidate = `${exact} (${n})`;
+    const key = candidate.toLowerCase();
+    if (!seen.has(key)) {
+      seen.set(key, candidate);
+      const lead = /^(?:\.\/)*/.exec(entryPath)?.[0] ?? '';
+      return `${lead}${candidate}`;
+    }
+  }
+}
+
+/**
+ * Refuse a restore when the target disk cannot hold the backup plus the usual
+ * 1 GB spare. Fails early with a plain message instead of a late "damaged".
+ * Unreadable disk information never blocks a restore on its own.
+ */
+export async function checkTargetRoom(
+  dir: string,
+  neededBytes: number,
+  freeBytes: (dir: string) => Promise<number> = freeDiskBytes
+): Promise<void> {
+  let free: number;
+  try {
+    free = await freeBytes(dir);
+  } catch {
+    return;
+  }
+  if (free >= neededBytes + DISK_SAFETY_MARGIN_BYTES) return;
+  throw new OwnError(
+    'failed',
+    `Not enough free space on ${driveOf(dir)} to restore this backup. It needs about ${formatGb(neededBytes)} plus 1 GB spare, and ${formatGb(free)} is free.`,
+    { status: 507 }
+  );
+}
+
+function driveOf(dir: string): string {
+  const resolved = path.resolve(dir);
+  return path.parse(resolved).root || resolved;
+}
+
+function formatGb(bytes: number): string {
+  return `${Math.round((bytes / (1024 * 1024 * 1024)) * 100) / 100} GB`;
 }
 
 /** Fetch and decrypt the manifest for one version, validated against its ids. */
@@ -120,13 +213,23 @@ export async function runRestore(
   ctx.setVersion(versionId);
 
   const manifest = await fetchManifest(rt, folder.id, versionId, identities);
+  await checkTargetRoom(path.dirname(target), manifest.plainBytes);
   ctx.progress({ phase: 'Preparing', bytesTotal: manifest.plainBytes, bytesDone: 0 });
 
   await fs.mkdir(path.dirname(target), { recursive: true });
   const partial = `${target}.lazybro-partial-${ctx.job.jobId}`;
   await fs.mkdir(partial, { mode: 0o755 });
   try {
-    await extractParts(rt, manifest, identities, partial, ctx);
+    const state = { bytes: 0, hash: createHash('sha256') };
+    const links = await extractArchive(
+      plaintextOfParts(rt, manifest, identities, ctx, state),
+      partial,
+      { platform: process.platform, warn: ctx.warn }
+    );
+    if (state.bytes !== manifest.plainBytes || state.hash.digest('hex') !== manifest.tarSha256) {
+      throw new OwnError('damaged', "This backup didn't pass its checksum. Try an older version.");
+    }
+    await createLinks(links, partial, { warn: ctx.warn });
     try {
       const existing = await fs.stat(target);
       if (existing.isDirectory()) await fs.rmdir(target);
@@ -137,53 +240,25 @@ export async function runRestore(
     ctx.progress({ phase: 'Restored', bytesDone: manifest.plainBytes, bytesTotal: manifest.plainBytes });
   } catch (error) {
     await fs.rm(partial, { recursive: true, force: true }).catch(() => {});
-    throw error;
+    throw restoreError(error, path.dirname(target));
   }
 }
 
-async function extractParts(
+/**
+ * Decrypt each part in turn, yielding plaintext (still gzip'd tar). Every part
+ * must decrypt to exactly the size the manifest gives, and the running total may
+ * never pass the manifest's `plainBytes`: a part that inflates is stopped here.
+ */
+export async function* plaintextOfParts(
   rt: OwnRuntime,
   manifest: Manifest,
   identities: string[],
-  dest: string,
-  ctx: JobContext
-): Promise<void> {
-  const hash = createHash('sha256');
-  const violations: string[] = [];
-  let bytes = 0;
-
-  const extractor = tar.x({
-    cwd: dest,
-    strict: true,
-    preservePaths: false,
-    // On the extract path node-tar passes a ReadEntry; the Stats arm is never used here.
-    filter: (entryPath: string, entry: fsSync.Stats | tar.ReadEntry) => {
-      const reason = unsafeEntryReason(entryPath, entry as tar.ReadEntry);
-      if (reason) {
-        violations.push(reason);
-        return false;
-      }
-      return true;
-    },
-    onwarn: (_code: string, message: string) => ctx.warn(`Restore note: ${message}`),
-  });
-  const gunzip = zlib.createGunzip();
-  gunzip.pipe(extractor);
-
-  const extracted = new Promise<void>((resolve, reject) => {
-    extractor.once('close', () => resolve());
-    extractor.once('error', reject);
-  });
-  const broken = new Promise<never>((_, reject) => {
-    extractor.once('error', reject);
-    gunzip.once('error', reject);
-  });
-  extracted.catch(() => {});
-  broken.catch(() => {});
-
-  try {
-    for (const part of manifest.parts) {
-      const cipherPath = path.join(rt.spoolDir, `restore-${manifest.versionId}-${part.n}.age`);
+  ctx: JobContext,
+  state: { bytes: number; hash: ReturnType<typeof createHash> } = { bytes: 0, hash: createHash('sha256') }
+): AsyncGenerator<Uint8Array> {
+  for (const part of manifest.parts) {
+    const cipherPath = path.join(rt.spoolDir, `restore-${manifest.versionId}-${part.n}.age`);
+    try {
       await assertDiskRoom({ dir: rt.spoolDir, neededBytes: part.plainBytes + part.cipherBytes });
       ctx.progress({ phase: `Downloading part ${part.n} of ${manifest.parts.length}` });
       await rt.store.getToFile({
@@ -192,36 +267,207 @@ async function extractParts(
         size: part.cipherBytes,
         sha256: part.sha256,
       });
-      try {
-        ctx.progress({ phase: `Restoring part ${part.n} of ${manifest.parts.length}` });
-        const plain = await openFileStream(identities, cipherPath);
-        for await (const chunk of plain) {
-          const buffer = Buffer.from(chunk);
-          hash.update(buffer);
-          bytes += buffer.byteLength;
-          ctx.progress({ bytesDone: bytes });
-          if (!gunzip.write(buffer)) {
-            await Promise.race([once(gunzip, 'drain'), broken]);
-          }
+      ctx.progress({ phase: `Restoring part ${part.n} of ${manifest.parts.length}` });
+      const plain = await openFileStream(identities, cipherPath);
+      let partBytes = 0;
+      for await (const chunk of plain) {
+        const buffer = Buffer.from(chunk);
+        partBytes += buffer.byteLength;
+        state.bytes += buffer.byteLength;
+        if (state.bytes > manifest.plainBytes || partBytes > part.plainBytes) {
+          throw new OwnError('damaged', 'This backup is bigger than its index says, so the restore was stopped.');
         }
-      } finally {
-        await removeFile(cipherPath);
+        state.hash.update(buffer);
+        ctx.progress({ bytesDone: state.bytes });
+        yield buffer;
       }
-      if (violations.length > 0) break;
+      if (partBytes !== part.plainBytes) {
+        throw new OwnError('damaged', "This backup didn't pass its checksum. Try an older version.");
+      }
+    } finally {
+      await removeFile(cipherPath);
     }
-    gunzip.end();
-    await Promise.race([extracted, broken]);
-  } catch (error) {
-    throw error instanceof OwnError ? error : new OwnError('damaged', errorMessage(error, 'The restore failed'));
   }
+}
 
-  if (violations.length > 0) {
-    throw new OwnError(
-      'damaged',
-      `This backup contains unsafe entries, so the restore was stopped (${violations[0]}).`
+export type LinkEntry = { rel: string; target: string };
+
+export type SymlinkFn = (target: string, file: string, type?: 'dir' | 'file') => Promise<void>;
+
+/**
+ * Gunzip and extract a tar stream into `dest`. Symlinks are not created during
+ * extraction: they are returned and made by `createLinks` after the bytes check
+ * out, so no later entry can be written through a link.
+ *
+ * Every failure rejects the returned promise. Nothing here throws out of the
+ * process, so a damaged or hostile archive fails only its own job.
+ */
+export async function extractArchive(
+  compressed: AsyncIterable<Uint8Array>,
+  dest: string,
+  options: { platform: NodeJS.Platform; warn: (message: string) => void }
+): Promise<LinkEntry[]> {
+  const violations: string[] = [];
+  const links: LinkEntry[] = [];
+  const seenNames = new Map<string, string>();
+
+  const extractor = tar.x({
+    cwd: dest,
+    strict: true,
+    preservePaths: false,
+    // On the extract path node-tar passes a ReadEntry; the Stats arm is never used here.
+    filter: (entryPath: string, entry: fsSync.Stats | tar.ReadEntry) => {
+      const readEntry = entry as tar.ReadEntry;
+      const reason = unsafeEntryReason(entryPath, readEntry, options.platform);
+      if (reason) {
+        violations.push(reason);
+        return false;
+      }
+      if (readEntry.type === 'SymbolicLink') {
+        links.push({ rel: relativeEntryPath(entryPath), target: readEntry.linkpath ?? '' });
+        return false;
+      }
+      // Rename before node-tar resolves the path: the file is opened at that point.
+      const renamed = caseCollisionName(
+        seenNames,
+        entryPath,
+        readEntry.type === 'Directory',
+        options.platform
+      );
+      if (renamed) {
+        readEntry.path = renamed;
+        options.warn(`Restore note: ${entryPath} differs only by case from an earlier entry, so it was saved as ${renamed}`);
+      }
+      return true;
+    },
+    onwarn: (_code: string, message: string) => options.warn(`Restore note: ${message}`),
+  });
+
+  let failure: unknown = null;
+  let drained = true;
+  let closed = false;
+  // Each wait re-checks its own condition on every event, so an unrelated event
+  // (a drain while we wait for close) can never end it early.
+  const waiters: Array<() => void> = [];
+  const notify = () => {
+    for (const wake of waiters.splice(0)) wake();
+  };
+  const until = (ready: () => boolean) =>
+    new Promise<void>((resolve) => {
+      const check = () => {
+        if (ready() || failure !== null) resolve();
+        else waiters.push(check);
+      };
+      check();
+    });
+
+  extractor.on('error', (error: unknown) => {
+    failure ??= error ?? new Error('The restore failed');
+    notify();
+  });
+  extractor.on('close', () => {
+    closed = true;
+    notify();
+  });
+  extractor.on('drain', () => {
+    drained = true;
+    notify();
+  });
+
+  const throwIfFailed = () => {
+    if (failure !== null) throw failure;
+    if (violations.length > 0) {
+      throw new OwnError(
+        'damaged',
+        `This backup contains unsafe entries, so the restore was stopped (${violations[0]}).`
+      );
+    }
+  };
+  const writeTar = async (chunk: Buffer) => {
+    throwIfFailed();
+    drained = false;
+    if (extractor.write(chunk)) {
+      drained = true;
+    } else {
+      await until(() => drained);
+    }
+    throwIfFailed();
+  };
+
+  try {
+    await pipeline(compressed, zlib.createGunzip(), async (source: AsyncIterable<Buffer>) => {
+      for await (const raw of source) {
+        await writeTar(Buffer.isBuffer(raw) ? raw : Buffer.from(raw));
+      }
+      throwIfFailed();
+      extractor.end();
+      // Files are only complete once node-tar has closed the stream.
+      await until(() => closed);
+      throwIfFailed();
+    });
+  } catch (error) {
+    if (error instanceof OwnError) throw error;
+    throw restoreError(error, dest);
+  }
+  throwIfFailed();
+  return links;
+}
+
+/**
+ * Create the symlinks collected during extraction. A link the computer will not
+ * create (Windows without Developer Mode or admin rights: EPERM, or ENOTSUP) is
+ * skipped with a note; the rest of the restore goes on. Every link already passed
+ * the escape checks in `unsafeEntryReason`.
+ */
+export async function createLinks(
+  links: LinkEntry[],
+  dest: string,
+  options: { warn: (message: string) => void; symlink?: SymlinkFn }
+): Promise<void> {
+  const symlink: SymlinkFn = options.symlink ?? defaultSymlink;
+  for (const link of links) {
+    const file = path.join(dest, link.rel);
+    try {
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await symlink(link.target, file, await linkKindFor(file, link.target));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EPERM' || code === 'EACCES' || code === 'ENOTSUP' || code === 'EOPNOTSUPP') {
+        options.warn(
+          `Restore note: skipped link ${link.rel}, this computer does not allow creating links (${code}). On Windows, turn on Developer Mode or run as administrator.`
+        );
+        continue;
+      }
+      if (code === 'EEXIST') {
+        options.warn(`Restore note: skipped link ${link.rel}, a file with that name already exists.`);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+async function defaultSymlink(target: string, file: string, type?: 'dir' | 'file'): Promise<void> {
+  await fs.symlink(target, file, type);
+}
+
+/** Windows needs to know whether a link points at a folder; other systems ignore it. */
+async function linkKindFor(file: string, target: string): Promise<'dir' | 'file' | undefined> {
+  if (process.platform !== 'win32') return undefined;
+  const stat = await fs.stat(path.resolve(path.dirname(file), target)).catch(() => null);
+  return stat?.isDirectory() ? 'dir' : 'file';
+}
+
+/** Friend-facing error for anything thrown while restoring. */
+function restoreError(error: unknown, nearPath: string): OwnError {
+  if (error instanceof OwnError) return error;
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'ENOSPC') {
+    return new OwnError(
+      'failed',
+      `Not enough free space on ${driveOf(nearPath)} while restoring. Free some space and try again.`,
+      { status: 507 }
     );
   }
-  if (bytes !== manifest.plainBytes || hash.digest('hex') !== manifest.tarSha256) {
-    throw new OwnError('damaged', "This backup didn't pass its checksum. Try an older version.");
-  }
+  return new OwnError('damaged', errorMessage(error, 'The restore failed'));
 }

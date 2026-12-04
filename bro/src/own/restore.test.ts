@@ -1,0 +1,341 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { createHash } from 'crypto';
+import fsSync from 'fs';
+import fs from 'fs/promises';
+import path from 'path';
+import zlib from 'zlib';
+import { OwnError } from './errors';
+import { sealFile } from './age';
+import { generateSecretKey, recipientFor } from './identity';
+import { packFolder } from './pack';
+import {
+  caseCollisionName,
+  checkTargetRoom,
+  createLinks,
+  extractArchive,
+  plaintextOfParts,
+  unsafeEntryReason,
+  unsafePath,
+  type LinkEntry,
+} from './restore';
+import { makeSourceTree, tempDir, treeSnapshot } from './harness';
+import type { OwnRuntime } from './runtime';
+import type { JobContext } from './jobs';
+import type { Manifest } from './manifest';
+
+const GIB = 1024 * 1024 * 1024;
+const dirs: string[] = [];
+afterEach(async () => {
+  while (dirs.length) await fs.rm(dirs.pop()!, { recursive: true, force: true });
+});
+
+/** Open file descriptors of this process, or null where /proc is not available. */
+function openFds(): number | null {
+  try {
+    return fsSync.readdirSync('/proc/self/fd').length;
+  } catch {
+    return null;
+  }
+}
+const fdTest = openFds() === null ? test.skip : test;
+
+async function scratch(prefix: string): Promise<string> {
+  const dir = await tempDir(prefix);
+  dirs.push(dir);
+  return dir;
+}
+
+/** Feed bytes as an async source, the way decrypted parts arrive. */
+async function* chunked(bytes: Uint8Array, size = 16 * 1024): AsyncGenerator<Uint8Array> {
+  for (let offset = 0; offset < bytes.byteLength; offset += size) {
+    yield bytes.subarray(offset, offset + size);
+  }
+}
+
+/** Pack a folder into one buffer of gzip'd tar. */
+async function packedBytes(root: string): Promise<Uint8Array> {
+  const spool = await scratch('lazybro-restore-spool-');
+  const parts: Uint8Array[] = [];
+  await packFolder({
+    root,
+    partBytes: 4 * 1024 * 1024,
+    spoolDir: spool,
+    spoolPrefix: 'p',
+    onPart: async (part) => {
+      parts.push(new Uint8Array(await fs.readFile(part.plainPath)));
+    },
+  });
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+function quiet(platform: NodeJS.Platform = 'linux', warnings: string[] = []) {
+  return { platform, warn: (message: string) => warnings.push(message) };
+}
+
+async function rejection(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => {
+      throw new Error('expected a rejection');
+    },
+    (error: unknown) => error
+  );
+}
+
+describe('pack then extract', () => {
+  test('a tree with links, long names and empty folders restores identically', async () => {
+    const src = await scratch('lazybro-rt-src-');
+    await makeSourceTree(src);
+    const longDir = path.join(src, 'deep', 'x'.repeat(150));
+    await fs.mkdir(longDir, { recursive: true });
+    await fs.writeFile(path.join(longDir, 'note.txt'), 'long name');
+    const dest = await scratch('lazybro-rt-dest-');
+
+    const warnings: string[] = [];
+    const links = await extractArchive(chunked(await packedBytes(src)), dest, quiet('linux', warnings));
+    await createLinks(links, dest, { warn: (m) => warnings.push(m) });
+
+    expect(await treeSnapshot(dest)).toEqual(await treeSnapshot(src));
+    expect(warnings).toEqual([]);
+  });
+
+  fdTest('a valid gzip of non-tar bytes fails the restore cleanly and releases its descriptors', async () => {
+    const out = path.join(await scratch('lazybro-nontar-'), 'out');
+    await fs.mkdir(out);
+    const bytes = new Uint8Array(zlib.gzipSync(crypto.getRandomValues(new Uint8Array(8192))));
+    const before = openFds();
+    const error = await rejection(extractArchive(chunked(bytes), out, quiet()));
+    expect(error).toBeInstanceOf(OwnError);
+    expect((error as OwnError).code).toBe('damaged');
+    expect(openFds()).toBe(before);
+  });
+
+  test('a truncated archive fails with a damaged error instead of an uncaught exception', async () => {
+    const src = await scratch('lazybro-trunc-src-');
+    await fs.writeFile(path.join(src, 'big.bin'), crypto.getRandomValues(new Uint8Array(200_000)));
+    const full = await packedBytes(src);
+    const cut = full.subarray(0, Math.floor(full.byteLength / 2));
+    const out = path.join(await scratch('lazybro-trunc-dest-'), 'out');
+    await fs.mkdir(out);
+    const error = await rejection(extractArchive(chunked(cut), out, quiet()));
+    expect(error).toBeInstanceOf(OwnError);
+    expect((error as OwnError).code).toBe('damaged');
+  });
+});
+
+describe('Windows names and paths', () => {
+  test('names Windows cannot store are refused on Windows', () => {
+    expect(unsafePath('CON.txt', 'win32')).toMatch(/reserved/);
+    expect(unsafePath('docs/aux', 'win32')).toMatch(/reserved/);
+    expect(unsafePath('NUL', 'win32')).toMatch(/reserved/);
+    expect(unsafePath('logs/COM1 .log', 'win32')).toMatch(/reserved/);
+    expect(unsafePath('lpt9.tar.gz', 'win32')).toMatch(/reserved/);
+  });
+
+  test('segments that normalise to a parent folder are refused on Windows', () => {
+    expect(unsafePath('a/.. /b', 'win32')).toMatch(/parent/);
+    expect(unsafePath('a/...', 'win32')).toMatch(/parent/);
+    expect(unsafePath('.. .', 'win32')).toMatch(/parent/);
+    expect(unsafePath('a/./b', 'win32')).toBeNull();
+  });
+
+  test('drive letters, stream names and backslashes are refused on Windows', () => {
+    expect(unsafePath('C:stuff', 'win32')).toMatch(/absolute|drive/);
+    expect(unsafePath('file.txt:secret', 'win32')).toMatch(/stream/);
+    expect(unsafePath('a\\b', 'win32')).toMatch(/backslash/);
+  });
+
+  test('control characters and NUL are refused on every system', () => {
+    expect(unsafePath('a\u0007b', 'linux')).toMatch(/control/);
+    expect(unsafePath('a\u0000b', 'win32')).toMatch(/control/);
+  });
+
+  test('the same names are fine on Linux, and harmless Windows-looking names are fine on Windows', () => {
+    expect(unsafePath('CON.txt', 'linux')).toBeNull();
+    expect(unsafePath('file.txt:secret', 'linux')).toBeNull();
+    expect(unsafePath('a\\b', 'linux')).toBeNull();
+    expect(unsafePath('docs/..hidden', 'linux')).toBeNull();
+    expect(unsafePath('console.txt', 'win32')).toBeNull();
+    expect(unsafePath('com10.txt', 'win32')).toBeNull();
+    expect(unsafePath('auxiliary.txt', 'win32')).toBeNull();
+  });
+
+  test('entry checks apply the Windows rules only on Windows', () => {
+    expect(unsafeEntryReason('./CON', { type: 'File' }, 'win32')).toMatch(/reserved/);
+    expect(unsafeEntryReason('./CON', { type: 'File' }, 'linux')).toBeNull();
+  });
+});
+
+describe('case-insensitive collisions', () => {
+  test('a name that differs only by case is renamed on Windows and macOS', () => {
+    const seen = new Map<string, string>();
+    expect(caseCollisionName(seen, './Readme.txt', false, 'win32')).toBeNull();
+    expect(caseCollisionName(seen, './README.txt', false, 'win32')).toBe('./README.txt (2)');
+    expect(caseCollisionName(seen, 'readme.TXT', false, 'darwin')).toBe('readme.TXT (3)');
+  });
+
+  test('the name is left alone on Linux, where both files can exist', () => {
+    const seen = new Map<string, string>();
+    expect(caseCollisionName(seen, 'Readme.txt', false, 'linux')).toBeNull();
+    expect(caseCollisionName(seen, 'README.txt', false, 'linux')).toBeNull();
+  });
+
+  test('folders that differ only by case merge and are not renamed', () => {
+    const seen = new Map<string, string>();
+    expect(caseCollisionName(seen, 'Photos/', true, 'win32')).toBeNull();
+    expect(caseCollisionName(seen, 'photos/', true, 'win32')).toBeNull();
+  });
+
+  test('extracting two names that differ only by case keeps both, renaming the later one', async () => {
+    const src = await scratch('lazybro-case-src-');
+    await fs.writeFile(path.join(src, 'Readme.txt'), 'first');
+    await fs.writeFile(path.join(src, 'README.txt'), 'second');
+    const dest = await scratch('lazybro-case-dest-');
+    const warnings: string[] = [];
+    await extractArchive(chunked(await packedBytes(src)), dest, quiet('win32', warnings));
+    // The archive lists README.txt first (ASCII order), so the Readme.txt that follows is the later one.
+    expect((await fs.readdir(dest)).sort()).toEqual(['README.txt', 'Readme.txt (2)']);
+    expect(await fs.readFile(path.join(dest, 'README.txt'), 'utf8')).toBe('second');
+    expect(await fs.readFile(path.join(dest, 'Readme.txt (2)'), 'utf8')).toBe('first');
+    expect(warnings.some((w) => w.includes('Readme.txt (2)'))).toBe(true);
+  });
+});
+
+describe('links on machines that refuse them', () => {
+  test('a link Windows will not create is skipped with a note and the rest are made', async () => {
+    const dest = await scratch('lazybro-links-');
+    const made: string[] = [];
+    const warnings: string[] = [];
+    const links: LinkEntry[] = [
+      { rel: 'blocked', target: 'a.txt' },
+      { rel: 'fine', target: 'a.txt' },
+    ];
+    await createLinks(links, dest, {
+      warn: (m) => warnings.push(m),
+      symlink: async (_target, file) => {
+        if (file.endsWith('blocked')) {
+          throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+        }
+        made.push(path.basename(file));
+      },
+    });
+    expect(made).toEqual(['fine']);
+    expect(warnings.some((w) => w.includes('skipped link blocked') && w.includes('EPERM'))).toBe(true);
+  });
+
+  test('an unexpected failure creating a link still fails the restore', async () => {
+    const dest = await scratch('lazybro-links-io-');
+    await expect(
+      createLinks([{ rel: 'x', target: 'y' }], dest, {
+        warn: () => {},
+        symlink: async () => {
+          throw Object.assign(new Error('io'), { code: 'EIO' });
+        },
+      })
+    ).rejects.toThrow('io');
+  });
+});
+
+describe('free space on the target', () => {
+  test('a restore that cannot fit fails early with a plain message naming the drive', async () => {
+    const error = (await rejection(
+      checkTargetRoom('/some/where', 10 * GIB, async () => 2 * GIB)
+    )) as OwnError;
+    expect(error).toBeInstanceOf(OwnError);
+    expect(error.code).toBe('failed');
+    expect(error.status).toBe(507);
+    expect(error.message).toMatch(/^Not enough free space on \/ to restore this backup/);
+  });
+
+  test('a restore that fits, with the spare gigabyte left over, is allowed', async () => {
+    await expect(checkTargetRoom('/some/where', GIB, async () => 3 * GIB)).resolves.toBeUndefined();
+  });
+
+  test('a disk that cannot be measured does not block the restore', async () => {
+    await expect(
+      checkTargetRoom('/some/where', 10 * GIB, async () => {
+        throw new Error('statfs unsupported');
+      })
+    ).resolves.toBeUndefined();
+  });
+});
+
+describe('plaintext bounds and cleanup', () => {
+  const ctx = { progress: () => {}, warn: () => {} } as unknown as JobContext;
+
+  /** A fake runtime whose store hands back the ciphertext we sealed. */
+  async function sealedFixture(): Promise<{ rt: OwnRuntime; identity: string; manifest: Manifest }> {
+    const src = await scratch('lazybro-bounds-src-');
+    await fs.writeFile(path.join(src, 'data.bin'), crypto.getRandomValues(new Uint8Array(50_000)));
+    const plain = await packedBytes(src);
+    const spool = await scratch('lazybro-bounds-spool-');
+    const plainPath = path.join(spool, 'plain.part');
+    await fs.writeFile(plainPath, plain);
+    const identity = await generateSecretKey();
+    const recipient = await recipientFor(identity);
+    const cipherPath = path.join(spool, 'cipher.age');
+    const sealed = await sealFile(recipient, plainPath, cipherPath, plain.byteLength);
+    const cipher = new Uint8Array(await fs.readFile(cipherPath));
+    await fs.rm(plainPath);
+    await fs.rm(cipherPath);
+    const rt = {
+      spoolDir: spool,
+      store: {
+        getToFile: async (input: { destPath: string }) => {
+          await fs.writeFile(input.destPath, cipher);
+        },
+      },
+    } as unknown as OwnRuntime;
+    const manifest = {
+      versionId: '20260101T030000Z-abcd',
+      plainBytes: plain.byteLength,
+      tarSha256: createHash('sha256').update(plain).digest('hex'),
+      parts: [{ n: 1, key: 'k', plainBytes: plain.byteLength, cipherBytes: sealed.bytes, sha256: sealed.sha256 }],
+    } as unknown as Manifest;
+    return { rt, identity, manifest };
+  }
+
+  async function drain(rt: OwnRuntime, manifest: Manifest, identities: string[]): Promise<number> {
+    let total = 0;
+    for await (const chunk of plaintextOfParts(rt, manifest, identities, ctx)) total += chunk.byteLength;
+    return total;
+  }
+
+  test('a sealed part decrypts back to the plaintext it came from', async () => {
+    const { rt, identity, manifest } = await sealedFixture();
+    expect(await drain(rt, manifest, [identity])).toBe(manifest.plainBytes);
+  });
+
+  test('a manifest that claims less than the stream holds stops the restore', async () => {
+    const { rt, identity, manifest } = await sealedFixture();
+    const small = { ...manifest, plainBytes: manifest.plainBytes - 100 } as Manifest;
+    const error = await rejection(drain(rt, small, [identity]));
+    expect(error).toBeInstanceOf(OwnError);
+    expect((error as OwnError).code).toBe('damaged');
+  });
+
+  test('a part whose size disagrees with its manifest entry is rejected', async () => {
+    const { rt, identity, manifest } = await sealedFixture();
+    const part = { ...manifest.parts[0]!, plainBytes: manifest.plainBytes + 1 };
+    const wrong = { ...manifest, parts: [part] } as Manifest;
+    const error = await rejection(drain(rt, wrong, [identity]));
+    expect((error as OwnError).code).toBe('damaged');
+  });
+
+  test('a wrong identity fails with the friend-facing key message', async () => {
+    const { rt, manifest } = await sealedFixture();
+    const other = await generateSecretKey();
+    const error = await rejection(drain(rt, manifest, [other]));
+    expect((error as OwnError).code).toBe('wrong_key');
+  });
+
+  fdTest('stopping early releases the descriptor and leaves no part file behind', async () => {
+    const { rt, identity, manifest } = await sealedFixture();
+    const before = openFds();
+    for await (const _chunk of plaintextOfParts(rt, manifest, [identity], ctx)) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(openFds()).toBe(before);
+    expect((await fs.readdir(rt.spoolDir)).filter((name) => name.startsWith('restore-'))).toEqual([]);
+  });
+});

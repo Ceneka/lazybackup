@@ -33,25 +33,31 @@ export async function sealFile(
   outPath: string,
   plainBytes: number
 ): Promise<{ bytes: number; sha256: string }> {
-  const encrypter = new age.Encrypter();
-  encrypter.addRecipient(recipient);
-  const input = Readable.toWeb(createReadStream(inPath)) as unknown as ReadableStream<Uint8Array>;
-  const encrypted = await encrypter.encrypt(input);
-  const expected = encrypted.size(plainBytes);
-  const hash = createHash('sha256');
-  let bytes = 0;
-  const tap = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      hash.update(chunk);
-      bytes += chunk.byteLength;
-      callback(null, chunk);
-    },
-  });
-  await pipeline(Readable.fromWeb(encrypted as never), tap, createWriteStream(outPath));
-  if (bytes !== expected) {
-    throw new Error(`Encryption produced ${bytes} bytes, expected ${expected}`);
+  const source = createReadStream(inPath);
+  try {
+    const encrypter = new age.Encrypter();
+    encrypter.addRecipient(recipient);
+    const input = Readable.toWeb(source) as unknown as ReadableStream<Uint8Array>;
+    const encrypted = await encrypter.encrypt(input);
+    const expected = encrypted.size(plainBytes);
+    const hash = createHash('sha256');
+    let bytes = 0;
+    const tap = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        hash.update(chunk);
+        bytes += chunk.byteLength;
+        callback(null, chunk);
+      },
+    });
+    await pipeline(Readable.fromWeb(encrypted as never), tap, createWriteStream(outPath));
+    if (bytes !== expected) {
+      throw new Error(`Encryption produced ${bytes} bytes, expected ${expected}`);
+    }
+    return { bytes, sha256: hash.digest('hex') };
+  } finally {
+    // Encryption can fail before it reads the source: never leave its file open.
+    source.destroy();
   }
-  return { bytes, sha256: hash.digest('hex') };
 }
 
 /** Encrypt a small in-memory payload (the manifest). */
@@ -61,19 +67,47 @@ export async function sealBytes(recipient: string, data: Uint8Array): Promise<Ui
   return encrypter.encrypt(data);
 }
 
-/** Decrypt a file with any of the identities. Resolves to a stream of plaintext. */
+/**
+ * Decrypt a file with any of the identities. Resolves to a stream of plaintext.
+ * The file is closed when the stream ends, fails or is cancelled, and at once
+ * when no identity matches.
+ */
 export async function openFileStream(
   identities: string[],
   inPath: string
 ): Promise<ReadableStream<Uint8Array>> {
+  const source = createReadStream(inPath);
   const decrypter = new age.Decrypter();
   for (const identity of identities) decrypter.addIdentity(identity);
-  const input = Readable.toWeb(createReadStream(inPath)) as unknown as ReadableStream<Uint8Array>;
+  let plain: ReadableStream<Uint8Array>;
   try {
-    return (await decrypter.decrypt(input)) as unknown as ReadableStream<Uint8Array>;
+    const input = Readable.toWeb(source) as unknown as ReadableStream<Uint8Array>;
+    plain = (await decrypter.decrypt(input)) as unknown as ReadableStream<Uint8Array>;
   } catch (error) {
+    source.destroy();
     throw translateDecryptError(error);
   }
+  const reader = plain.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          source.destroy();
+        } else {
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        source.destroy();
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      source.destroy();
+      return reader.cancel(reason);
+    },
+  });
 }
 
 export async function openBytes(identities: string[], data: Uint8Array): Promise<Uint8Array> {
