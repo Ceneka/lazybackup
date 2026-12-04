@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use tauri::menu::MenuItem;
 use tauri::{AppHandle, Manager, Wry};
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::sidecar;
 use crate::state::Shared;
+use crate::window;
 
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -50,10 +51,43 @@ pub async fn check(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Version of the update the last check found. Errors when there is none.
+pub fn pending_version(app: &AppHandle) -> Result<String, String> {
+    app.state::<Shared>()
+        .lock()
+        .pending_update
+        .as_ref()
+        .map(|update| update.version.clone())
+        .ok_or_else(|| "No update is available.".to_string())
+}
+
+/// Native OK/Cancel question before an update stops the agent and restarts the shell.
+/// The page can ask for an install, so the user must confirm it here. False on Cancel.
+pub async fn confirm_install(app: &AppHandle, version: &str) -> bool {
+    let (sender, mut receiver) = tauri::async_runtime::channel(1);
+    let mut dialog = app
+        .dialog()
+        .message(format!(
+            "Install LazyBro v{version} now? LazyBro will restart."
+        ))
+        .title("LazyBro")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancel);
+    if let Some(main) = app.get_webview_window(window::MAIN_LABEL) {
+        dialog = dialog.parent(&main);
+    }
+    dialog.show(move |confirmed| {
+        let _ = sender.try_send(confirmed);
+    });
+    receiver.recv().await.unwrap_or(false)
+}
+
 /// Installs the update found by the last check, then restarts the shell into it.
-/// Returns an error only when nothing was installed; on success the process restarts
-/// (on Windows the installer exits the process from inside `install`).
-pub async fn install(app: &AppHandle) -> Result<(), String> {
+/// `expected` is the version the user confirmed: if a newer check replaced it, nothing
+/// is installed and the caller asks again. Returns an error only when nothing was
+/// installed; on success the process restarts (on Windows the installer exits the
+/// process from inside `install`).
+pub async fn install(app: &AppHandle, expected: Option<&str>) -> Result<(), String> {
     let update = {
         let shared = app.state::<Shared>();
         let mut inner = shared.lock();
@@ -63,6 +97,9 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
         let Some(update) = inner.pending_update.clone() else {
             return Err("No update is available.".into());
         };
+        if expected.is_some_and(|version| version != update.version) {
+            return Err("A different update is available now. Check again and retry.".into());
+        }
         inner.installing = true;
         update
     };
@@ -92,7 +129,8 @@ async fn run_install(app: &AppHandle, update: &Update) -> Result<(), String> {
 pub fn install_from_tray(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(message) = install(&app).await {
+        // The tray item is a native menu click, so it needs no second question.
+        if let Err(message) = install(&app, None).await {
             app.dialog()
                 .message(format!(
                     "LazyBro could not install the update.\n\n{message}"

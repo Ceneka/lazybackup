@@ -9,20 +9,32 @@ pub enum Navigation {
     Allow,
     /// Any other http(s) page: open it in the system browser, keep the window as is.
     OpenExternally,
-    /// Everything else (file:, javascript:, data:, about:blank, custom schemes).
+    /// Everything else (file:, javascript:, data:, about:blank, custom schemes), and
+    /// everything while no agent is answering.
     Block,
 }
 
 /// `agent_origin` is the serialized origin of the serving agent (see `origin_of`).
-/// None means no agent is known yet, so nothing is same-origin.
+/// None means no agent is answering (not started yet, or it crashed and has not been
+/// restarted), so nothing may navigate: not to the agent, not to the browser.
 pub fn decide(target: &Url, agent_origin: Option<&str>) -> Navigation {
-    if agent_origin.is_some_and(|origin| target.origin().ascii_serialization() == origin) {
+    let Some(origin) = agent_origin else {
+        return Navigation::Block;
+    };
+    if target.origin().ascii_serialization() == origin {
         return Navigation::Allow;
     }
     match target.scheme() {
         "http" | "https" => Navigation::OpenExternally,
         _ => Navigation::Block,
     }
+}
+
+/// Whether the desktop commands may run for a call from a webview. Only the `main`
+/// window, and only while its page is on the agent's origin. `is_main` is the window
+/// label check made by the caller (the label constant lives in `window.rs`).
+pub fn may_use_commands(is_main: bool, page: &Url, agent_origin: Option<&str>) -> bool {
+    is_main && agent_origin.is_some_and(|origin| page.origin().ascii_serialization() == origin)
 }
 
 /// Serialized origin of an agent URL, e.g. `http://127.0.0.1:3789`.
@@ -85,7 +97,7 @@ mod tests {
             Navigation::OpenExternally
         );
         assert_eq!(
-            decide(&url("https://example.com/"), None),
+            decide(&url("https://example.com/"), Some(AGENT)),
             Navigation::OpenExternally
         );
     }
@@ -115,11 +127,46 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_same_origin_without_an_agent() {
-        assert_eq!(
-            decide(&url("http://127.0.0.1:3789/"), None),
-            Navigation::OpenExternally
-        );
+    fn nothing_navigates_without_an_agent() {
+        // Before the first ready, and after a crash until the next ready: even the
+        // old agent's own URL and the browser are off limits.
+        for text in [
+            "http://127.0.0.1:3789/",
+            "https://example.com/",
+            "http://localhost:3789/",
+        ] {
+            assert_eq!(decide(&url(text), None), Navigation::Block, "{text}");
+        }
+    }
+
+    #[test]
+    fn commands_need_the_main_window_on_the_agent_origin() {
+        let page = url("http://127.0.0.1:3789/backups/7");
+        assert!(may_use_commands(true, &page, Some(AGENT)));
+        // Another window, another origin, or no agent answering: refused.
+        assert!(!may_use_commands(false, &page, Some(AGENT)));
+        assert!(!may_use_commands(
+            true,
+            &url("http://127.0.0.1:4000/"),
+            Some(AGENT)
+        ));
+        assert!(!may_use_commands(
+            true,
+            &url("https://example.com/"),
+            Some(AGENT)
+        ));
+        assert!(!may_use_commands(
+            true,
+            &url("http://127.0.0.1:3789@evil.example/"),
+            Some(AGENT)
+        ));
+        assert!(!may_use_commands(true, &page, None));
+        // A blob created by the agent page shares its origin.
+        assert!(may_use_commands(
+            true,
+            &url("blob:http://127.0.0.1:3789/abc"),
+            Some(AGENT)
+        ));
     }
 
     #[test]

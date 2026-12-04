@@ -11,7 +11,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_shell::process::{CommandEvent, TerminatedPayload};
 use tauri_plugin_shell::ShellExt;
 
-use crate::protocol::{parse_protocol_line, Protocol};
+use crate::protocol::{self, parse_protocol_line, Line, Protocol, NONCE_ENV};
 use crate::state::Shared;
 use crate::{api, nav, paths, window};
 
@@ -53,12 +53,15 @@ pub fn start(app: &AppHandle) {
 fn spawn(app: &AppHandle) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("cannot find the shell executable: {error}"))?;
+    // Fresh for every child: only this child can produce a protocol event the shell trusts.
+    let nonce = protocol::new_nonce()?;
     let command = app
         .shell()
         .sidecar(SIDECAR_NAME)
         .map_err(|error| error.to_string())?
         .env("LAZYBRO_DESKTOP", "1")
-        .env("LAZYBRO_DESKTOP_EXE", exe);
+        .env("LAZYBRO_DESKTOP_EXE", exe)
+        .env(NONCE_ENV, nonce.as_str());
     let (events, child) = command.spawn().map_err(|error| error.to_string())?;
 
     let generation = {
@@ -68,39 +71,64 @@ fn spawn(app: &AppHandle) -> Result<(), String> {
         inner.child = Some(child);
         inner.generation
     };
-    tauri::async_runtime::spawn(watch(app.clone(), generation, events));
+    tauri::async_runtime::spawn(watch(app.clone(), generation, nonce, events));
     Ok(())
 }
 
 async fn watch(
     app: AppHandle,
     generation: u64,
+    nonce: String,
     mut events: tauri::async_runtime::Receiver<CommandEvent>,
 ) {
     // Set by the protocol line. Such a process exits 0 by design, not as a stop.
     let mut expected_exit = false;
+    // One protocol event per child. Once one is accepted, later ones are logged and
+    // ignored, so nothing the agent prints afterwards can move the window.
+    let mut accepted = false;
     while let Some(event) = events.recv().await {
         match event {
             CommandEvent::Stdout(line) => {
                 let text = String::from_utf8_lossy(&line);
-                match parse_protocol_line(&text) {
-                    Some(Protocol::Ready { url, token }) => {
-                        on_endpoint(&app, generation, url, token, false);
-                    }
-                    Some(Protocol::AlreadyRunning { url, token }) => {
-                        expected_exit = true;
-                        on_endpoint(&app, generation, url, token, true);
-                    }
-                    Some(Protocol::PortInUse { port }) => {
-                        expected_exit = true;
-                        on_port_in_use(&app, generation, port);
-                    }
-                    Some(Protocol::Locked { pid }) => {
-                        expected_exit = true;
-                        on_locked(&app, generation, pid);
-                    }
+                match parse_protocol_line(&text, &nonce) {
                     // Other stdout lines are the agent's own log; its log file has them.
-                    None => {}
+                    Line::Log => {}
+                    Line::Untrusted(reason) => {
+                        eprintln!("lazybro-desktop: ignored a line that looks like a protocol event ({reason})");
+                    }
+                    Line::Invalid(reason) => {
+                        if accepted {
+                            eprintln!(
+                                "lazybro-desktop: ignored a second protocol event ({reason})"
+                            );
+                        } else {
+                            accepted = true;
+                            fail_and_exit(&app, invalid_event_message(reason));
+                        }
+                    }
+                    Line::Event(_) if accepted => {
+                        eprintln!("lazybro-desktop: ignored a second protocol event from one agent process");
+                    }
+                    Line::Event(event) => {
+                        accepted = true;
+                        match event {
+                            Protocol::Ready { url, token } => {
+                                on_endpoint(&app, generation, url, token, false);
+                            }
+                            Protocol::AlreadyRunning { url, token } => {
+                                expected_exit = true;
+                                on_endpoint(&app, generation, url, token, true);
+                            }
+                            Protocol::PortInUse { port } => {
+                                expected_exit = true;
+                                on_port_in_use(&app, generation, port);
+                            }
+                            Protocol::Locked { pid } => {
+                                expected_exit = true;
+                                on_locked(&app, generation, pid);
+                            }
+                        }
+                    }
                 }
             }
             CommandEvent::Stderr(line) => {
@@ -182,6 +210,9 @@ fn on_terminated(app: AppHandle, generation: u64, payload: TerminatedPayload, ex
         }
         inner.url = None;
         inner.token = None;
+        // Nothing may navigate or call the commands until the next agent answers: a new
+        // process could bind the same port. See `nav::decide` and `commands.rs`.
+        inner.allowed_origin = None;
         let now = Instant::now();
         inner
             .crash_times
@@ -311,6 +342,7 @@ async fn stop_agent(app: &AppHandle) {
         let shared = app.state::<Shared>();
         let mut inner = shared.lock();
         inner.quitting = true;
+        inner.allowed_origin = None;
         inner.url.take().zip(inner.token.take())
     };
     set_sync_enabled(app, false);
@@ -356,6 +388,13 @@ fn set_sync_enabled(app: &AppHandle, enabled: bool) {
     if let Some(item) = item {
         let _ = item.set_enabled(enabled);
     }
+}
+
+fn invalid_event_message(reason: &str) -> String {
+    format!(
+        "LazyBro's agent sent a start message the desktop shell refuses ({reason}).\n\nRestart LazyBro. If it keeps happening, see the log file:\n{}",
+        paths::log_file().display()
+    )
 }
 
 /// Error dialog, then exit with code 1. Non-blocking: this may run on the main thread.

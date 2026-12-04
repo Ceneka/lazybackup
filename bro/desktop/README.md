@@ -29,9 +29,10 @@ bro/desktop/
     src/
       main.rs           # plugins, command handler, tray setup, run-event handling
       sidecar.rs        # spawn, supervision, restart/backoff, attach, quit, update stop/resume
-      protocol.rs       # parser for the agent's stdout protocol (unit tests)
+      protocol.rs       # parser for the agent's stdout protocol: nonce, URL rules (unit tests)
       window.rs         # the single "main" window, navigation guard; close hides it
-      nav.rs            # navigation decisions: agent origin / browser / block (unit tests)
+      nav.rs            # navigation decisions: agent origin / browser / block; command origin (unit tests)
+      files.rs          # file names for save_text_file, refused executable targets (unit tests)
       commands.rs       # get_update, install_update, pick_folder, save_text_file, open_text_file (the page's IPC)
       updates.rs        # update checks (60 s after start, then every 24 h) and install
       tray.rs           # tray icon and menu
@@ -113,7 +114,8 @@ machine or in CI.
   (`POST /api/quit`), waits up to 5 s, kills it if still alive, then exits the shell.
 - **Crashes**: if the agent exits non-zero it is restarted after 2 s, 5 s, 15 s and
   30 s. After 5 crashes in 10 minutes the shell stops restarting and shows a dialog
-  pointing at `lazybro.log` in the data directory.
+  pointing at `lazybro.log` in the data directory. Until the restarted agent sends a
+  valid `ready`, the shell trusts no origin (see Navigation above).
 - **Attached mode**: if a LazyBro is already serving the same data folder, the shell
   attaches to it instead of starting a second agent. It checks `/api/health` every 30 s
   and quits if the agent stops answering.
@@ -126,30 +128,48 @@ machine or in CI.
   and reads "Install update". Installing downloads the update first (a failed download
   leaves LazyBro running), then stops the agent the same way Quit does, runs the signed
   installer and restarts the shell. If the install fails, the agent starts again and a
-  dialog shows the error. The page can read the state and start the same flow (below).
+  dialog shows the error. The tray item is a native menu click and goes straight ahead.
+  The page's install needs a native confirmation first (below).
 - **Navigation**: the window only shows the agent's own origin
   (`http://127.0.0.1:<port>`; the port can change when the agent restarts). Other
   http(s) links and `target=_blank` links open in the system browser through
   `tauri-plugin-opener`. Everything else (`file:`, `javascript:`, `data:`, other
-  schemes) is blocked.
+  schemes) is blocked. While no agent is answering (before the first `ready`, or after
+  a crash or a stop for an update, until the next `ready`), nothing navigates at all,
+  and the page's commands are refused.
 
 The shell's own diagnostics go to stderr, which is hidden in Windows release builds.
 The agent's log file is the place to look.
 
 ## Sidecar protocol
 
-The shell starts the sidecar with `LAZYBRO_DESKTOP=1` and
-`LAZYBRO_DESKTOP_EXE=<absolute path of the shell executable>`. In desktop mode the
-agent never opens a browser. It prints exactly one protocol line to **stdout** (its
-log goes to the log file, not stdout). The line is `LAZYBRO_DESKTOP ` followed by
-single-line JSON:
+The shell starts the sidecar with `LAZYBRO_DESKTOP=1`,
+`LAZYBRO_DESKTOP_EXE=<absolute path of the shell executable>` and a fresh
+`LAZYBRO_DESKTOP_NONCE=<64 hex characters>` (32 random bytes, new for every spawn). In
+desktop mode the agent never opens a browser. It prints exactly one protocol line to
+**stdout** (its log goes to the log file, not stdout). The line is `LAZYBRO_DESKTOP `
+followed by single-line JSON that **must echo the nonce** in a `nonce` field:
 
 | Line | Meaning | Shell action |
 |---|---|---|
-| `{"event":"ready","url":"http://127.0.0.1:3789","token":"…"}` | Serving; keeps running | Show or refresh the window; the shell owns the process |
-| `{"event":"already-running","url":"…","token":"…"}` | Another working LazyBro serves here; the agent exits 0 | Attach to it, show the window |
-| `{"event":"port-in-use","port":3789}` | Port taken by something that is not a LazyBro; only when `LAZYBRO_PORT` pins the port (otherwise the agent takes a free port); exits 0 | Error dialog, then quit |
-| `{"event":"locked","pid":4321}` | The data folder is in use by a process (pid) that does not answer, so this agent stops without touching it; exits 0 | Error dialog naming the pid, then quit with code 1 |
+| `{"event":"ready","nonce":"…","url":"http://127.0.0.1:3789","token":"…"}` | Serving; keeps running | Show or refresh the window; the shell owns the process |
+| `{"event":"already-running","nonce":"…","url":"…","token":"…"}` | Another working LazyBro serves here; the agent exits 0 | Attach to it, show the window |
+| `{"event":"port-in-use","nonce":"…","port":3789}` | Port taken by something that is not a LazyBro; only when `LAZYBRO_PORT` pins the port (otherwise the agent takes a free port); exits 0 | Error dialog, then quit |
+| `{"event":"locked","nonce":"…","pid":4321}` | The data folder is in use by a process (pid) that does not answer, so this agent stops without touching it; exits 0 | Error dialog naming the pid, then quit with code 1 |
+
+The shell checks every stdout line that starts with `LAZYBRO_DESKTOP `:
+
+- **Nonce.** A line without the nonce, or with a different one, is ignored and logged to
+  stderr. The agent prints user-controlled text (such as folder paths), so a line can
+  carry the prefix without coming from the agent. Only the nonce makes it trusted.
+- **One event per agent process.** The first valid event is accepted. Later ones are
+  ignored and logged, so nothing printed afterwards can move the window.
+- **URLs.** `url` must be exactly `http://127.0.0.1:<port>`, with port 1 to 65535 and an
+  optional single trailing `/`. Other hosts (`localhost`, `127.0.0.1.example.com`),
+  schemes (`https`), userinfo, paths, queries and fragments are refused. A URL refused
+  after the nonce matched is a fatal protocol error: an error dialog, then exit code 1.
+  It is not restarted.
+- **Token.** Non-empty visible ASCII, at most 512 characters (it goes into a header).
 
 The data folder holds `lazybro.lock` (pid and URL of the running agent). The agent takes
 it before it opens the database. A second agent on the same folder reports
@@ -186,14 +206,31 @@ const { invoke } = window.__TAURI__.core;
 // { available: boolean, version: string | null, current: string }, from the last check.
 const update = await invoke('get_update');
 
-// Same flow as the tray item. Rejects with a message if nothing could be installed.
-// On success the app restarts, so the promise normally does not resolve.
+// Asks the user to confirm in a native dialog, then installs the update the last check
+// found, as the tray item does. Rejects with a message if nothing was installed (no update,
+// cancelled, or a failed install). On success the app restarts, so the promise normally
+// does not resolve.
 await invoke('install_update');
 
 // Native folder picker, parented to the LazyBro window. Resolves to the chosen path,
 // or null when cancelled. defaultPath is optional. Rejects for a path that is not UTF-8.
 const folder = await invoke('pick_folder', { defaultPath: '/home/me/Backups' });
+
+// Native "Save as" dialog, parented to the LazyBro window. The page's suggested name is
+// reduced to a base name with a .age or .txt extension (at most 100 characters). Resolves
+// to the saved path, or null when cancelled. Rejects for a name that would be an
+// executable or script (.exe, .bat, .ps1, .sh, .lnk, and similar) and for a path that
+// is not UTF-8.
+const saved = await invoke('save_text_file', { defaultName: 'backup-key.age', content: text });
 ```
+
+Every command checks its caller: it must be the `main` window, and that window's page
+must be on the origin of the agent the shell currently trusts. A call from anywhere
+else, or while no agent is answering, rejects with `not allowed`.
+
+`install_update` asks the user first, with a native OK/Cancel dialog ("Install LazyBro
+vX.Y.Z now? LazyBro will restart."). Cancelling rejects with "The update was not
+installed." The tray item needs no second question.
 
 Nothing else is reachable from the page: no `core:*`, plugin or filesystem permissions.
 
@@ -205,10 +242,11 @@ cargo fmt --check
 cargo test
 ```
 
-`protocol.rs` and `nav.rs` have the unit tests and use no Tauri types. `cargo test` for
-the whole crate needs the Tauri system libraries (on Linux: the WebKit GTK 4.1 development
+`protocol.rs`, `nav.rs` and `files.rs` have the unit tests and use no Tauri types. `cargo test`
+for the whole crate needs the Tauri system libraries (on Linux: the WebKit GTK 4.1 development
 packages and `pkg-config`, listed under Prerequisites). Without them, check the pure
-modules alone: copy both files into a scratch crate with `serde`, `serde_json` and `url`
-dependencies and run `cargo test` there.
+modules alone: copy the three files into a scratch crate with `serde` (derive), `serde_json`,
+`url` and `getrandom` 0.3 dependencies, add `mod protocol; mod nav; mod files;` to its
+`lib.rs`, and run `cargo test` there.
 - `bro/desktop/node_modules`, `src-tauri/binaries/`, `src-tauri/target/` and
   `src-tauri/gen/` are gitignored.
