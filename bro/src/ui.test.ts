@@ -1,313 +1,226 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'fs';
-import path from 'path';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { embeddedUiHash, uiSourceFiles, uiSourceHash, UI_OUTPUT_FILE, UI_SOURCE_DIR } from '../scripts/ui-source';
 
-const html = readFileSync(path.join(import.meta.dir, 'ui', 'index.html'), 'utf8');
-const setupHtml = html.slice(html.indexOf('<section id="setup"'), html.indexOf('<section id="onboarding"'));
-const onboardingHtml = html.slice(html.indexOf('<section id="onboarding"'), html.indexOf('<section id="paired"'));
-const pairedHtml = html.slice(html.indexOf('<section id="paired"'), html.indexOf('Your folder backup'));
-const overviewHtml = html.slice(html.indexOf('id="panel-overview"'), html.indexOf('id="panel-settings"'));
-const settingsHtml = html.slice(html.indexOf('id="panel-settings"'), html.indexOf('id="panel-about"'));
-const aboutHtml = html.slice(html.indexOf('id="panel-about"'), html.indexOf('<section hidden>'));
+const html = readFileSync(UI_OUTPUT_FILE, 'utf8');
+const BRO_DIR = path.resolve(import.meta.dir, '..');
 
-describe('LazyBro UI — unpaired setup', () => {
-  test('is one 3-step card: name, invite, folder after pairing', () => {
-    expect(setupHtml).toContain('Set up in 3 steps');
-    expect(setupHtml).toContain('Your name');
-    expect(setupHtml).toContain('placeholder="e.g. Alex"');
-    expect(setupHtml).toContain('Paste the invite your friend sent you');
-    expect(setupHtml).toContain('It starts with lb1.');
-    expect(setupHtml).toContain('Choose a folder');
-    expect(setupHtml).toContain('after you connect');
-    expect(setupHtml).toContain('>Connect<');
+function allUiSources(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const full = path.join(dir, name);
+    if (statSync(full).isDirectory()) return allUiSources(full);
+    return /\.(tsx?|css|html)$/.test(name) && !/\.test\.tsx?$/.test(name) ? [full] : [];
+  });
+}
+
+describe('LazyBro UI — build output', () => {
+  test('the committed page is built from the current sources', () => {
+    // Fails when ui/ changed without `bun run build:ui`.
+    expect(embeddedUiHash(html)).toBe(uiSourceHash());
   });
 
-  test('never defaults the name to the product name', () => {
-    expect(setupHtml).not.toContain('value="LazyBro"');
-    expect(setupHtml).not.toContain('value="lazybro"');
-  });
-
-  test('shows no status grid, autostart prompt, or sync button before pairing', () => {
-    expect(setupHtml).not.toContain('not paired yet');
-    expect(setupHtml).not.toContain('Space used');
-    expect(setupHtml).not.toContain('autostart');
-    expect(setupHtml).not.toContain('/api/sync');
-  });
-
-  test('keeps About and Quit reachable from a footer link before pairing', () => {
-    expect(setupHtml).toContain('id="setupAboutToggle"');
-    expect(setupHtml).toContain('About LazyBro &amp; quit');
-    expect(setupHtml).toContain('id="setupAbout"');
-  });
-});
-
-describe('LazyBro UI — paired state', () => {
-  test('renders the hero, usage, progress, and encrypted-files copy', () => {
-    expect(pairedHtml).toContain('Connected to ');
-    expect(pairedHtml).toContain('Last check-in:');
-    expect(pairedHtml).toContain('encrypted');
-    expect(pairedHtml).toContain('role="progressbar"');
-    expect(html).toContain("You're lending");
-    expect(html).toContain('used — ');
-    expect(html).toContain('aria-valuetext');
-  });
-
-  test('consumes the optional sync classification fields', () => {
-    expect(html).toContain('hostReachable');
-    expect(html).toContain('authRevoked');
-    expect(html).toContain('needsAttention');
-    expect(html).toContain("doesn't recognise this connection");
-    expect(html).toContain("your stored copies are kept until you disconnect");
-    expect(html).toContain("we'll keep trying");
-    expect(html).toContain('need more space than you agreed to lend');
-    expect(html).toContain('This disk is full');
-    expect(html).toContain('Your disk has less free space than you promised to lend');
-    expect(html).toContain('diskFreeBytes');
-    expect(html).toContain('over the limit');
-  });
-
-  test('offers folder suggestions, an autostart switch, and a guarded disconnect', () => {
-    expect(html).toContain('/api/folders');
-    expect(pairedHtml).toContain('Pick a folder with enough free space');
-    expect(pairedHtml).toContain('role="switch"');
-    expect(pairedHtml).toContain('Start LazyBro when I log in');
-    expect(pairedHtml).toContain('Disconnect');
-    expect(html).toContain('/api/unpair');
-    expect(html).toContain('confirm: true');
-    expect(html).toContain('Disconnect first');
-  });
-
-  test('keeps the disconnect danger zone at the bottom of Settings', () => {
-    expect(settingsHtml).toContain('id="disconnectBox"');
-    expect(settingsHtml.lastIndexOf('id="disconnectBox"')).toBeGreaterThan(
-      settingsHtml.indexOf('id="speedCard"')
-    );
-    expect(settingsHtml.lastIndexOf('id="disconnectBox"')).toBeGreaterThan(
-      settingsHtml.indexOf('class="card identity"')
-    );
-  });
-
-  test('humanizes sizes and relative times client-side', () => {
-    expect(html).toContain('function formatBytes');
-    expect(html).toContain('function timeAgo');
-    expect(html).toContain('minutes ago');
-  });
-});
-
-describe('LazyBro UI — safety', () => {
-  test('renders untrusted status fields without innerHTML and authenticates API calls', () => {
-    expect(html).not.toContain('.innerHTML');
-    expect(html).not.toContain('innerHTML');
-    expect(html).toContain('textContent');
-    expect(html).toContain('X-LazyBro-Token');
-    expect(html).toContain('X-LazyBro-CSRF');
-    expect(html).toContain('__LAZYBRO_API_TOKEN__');
-  });
-
-  test('keeps the reverse folder-backup API form hidden', () => {
-    expect(html).toContain('Your folder backup');
-    expect(html).toMatch(/<section[^>]*\bhidden\b[\s\S]{0,120}Your folder backup/);
-    expect(html).toContain('/api/backup');
-  });
-
-  test('has accessible labels and mobile layout rules', () => {
-    expect(html).toContain('for="label"');
-    expect(html).toContain('for="invite"');
-    expect(html).toContain('for="folderManual"');
-    expect(html).toContain('aria-describedby');
-    expect(html).toContain('@media (max-width: 460px)');
-    expect(html).toContain('prefers-color-scheme: dark');
-  });
-
-  test('keeps the hidden attribute stronger than component display rules', () => {
-    expect(html).toContain('[hidden] {');
-    expect(html).toContain('display: none !important;');
-  });
-});
-
-describe('LazyBro UI — transfer speed and retry', () => {
-  test('offers the speed presets and a custom limit in Settings', () => {
-    const speed = html.slice(html.indexOf('id="speedCard"'), html.indexOf('class="card identity"'));
-    expect(speed).toContain('Transfer speed');
-    expect(speed).toContain("Limit how much of your internet your friend's backups use.");
-    for (const label of ['Unlimited', '1 MB/s', '5 MB/s', '10 MB/s', '25 MB/s', '50 MB/s']) {
-      expect(speed).toContain(label);
+  test('every source the hash covers exists and is inside bro/', () => {
+    for (const rel of uiSourceFiles()) {
+      expect(existsSync(path.join(BRO_DIR, rel))).toBe(true);
     }
-    expect(speed).toContain('id="speedCustomInput"');
-    expect(settingsHtml).toContain('id="speedCard"');
+    expect(uiSourceFiles().some((rel) => rel.startsWith('ui/src/'))).toBe(true);
   });
 
-  test('retry now posts to the existing sync endpoint and sits in the status header', () => {
-    const header = html.slice(html.indexOf('class="card statusHeader"'), html.indexOf('role="tablist"'));
-    expect(header).toContain('id="retryNow"');
-    expect(html).toContain('"/api/sync"');
-    expect(html).toContain('sync.consecutiveFailures');
-    expect(html).toContain('sync.nextAttemptAt');
+  test('keeps the exact token line the agent rewrites when serving the page', () => {
+    expect(html).toContain('const localApiToken = "__LAZYBRO_API_TOKEN__";');
+    expect(html.split('__LAZYBRO_API_TOKEN__').length - 1).toBe(1);
+    expect(html.indexOf('__LAZYBRO_API_TOKEN__')).toBeLessThan(html.indexOf('id="root"'));
+  });
+
+  test('inlines its CSS and JS: no external scripts, stylesheets, frames or network URLs', () => {
+    expect(html).not.toMatch(/<script[^>]*\bsrc=/i);
+    expect(html).not.toMatch(/<link[^>]*rel=["']?stylesheet/i);
+    expect(html).not.toMatch(/<iframe/i);
+    expect(html).not.toMatch(/(?:src|href|action)=["']?https?:/i);
+    expect(html).not.toMatch(/@import\s+url\(\s*["']?https?:/i);
+    expect(html).not.toMatch(/url\(\s*["']?https?:/i);
+    expect(html).toContain('<style>');
+  });
+
+  test('closes exactly the two inline scripts and the one style block (escaped inside the bundle)', () => {
+    // Code strings may spell "<script>" (React does), but never a raw end tag.
+    expect(html.match(/<\/script>/g)?.length).toBe(2);
+    expect(html.match(/<\/style>/g)?.length).toBe(1);
+  });
+
+  test('is a document with a root element and a noscript fallback', () => {
+    expect(html.startsWith('<!doctype html>')).toBe(true);
+    expect(html).toContain('<div id="root">');
+    expect(html).toContain('<noscript>');
   });
 });
 
-describe('LazyBro UI — status header and tabs', () => {
-  test('header answers connection state, live activity, last check-in and space', () => {
-    const header = html.slice(html.indexOf('class="card statusHeader"'), html.indexOf('role="tablist"'));
-    expect(header).toContain('id="connState"');
-    expect(header).toContain('id="activity"');
-    expect(header).toContain('id="activityBar"');
-    expect(header).toContain('id="lastCheckin"');
-    expect(header).toContain('id="usageBar"');
-    expect(header).toContain('id="revokedRow"');
-    expect(header).toContain('id="syncAlert"');
-  });
-
-  test('exposes Overview, Settings and About as accessible tabs', () => {
-    expect(html).toContain('role="tablist"');
-    for (const name of ['overview', 'settings', 'about']) {
-      expect(html).toContain(`id="tab-${name}" aria-controls="panel-${name}"`);
-      expect(html).toContain(`id="panel-${name}" aria-labelledby="tab-${name}"`);
+describe('LazyBro UI — sources', () => {
+  test('never injects HTML: no innerHTML or dangerouslySetInnerHTML in our code', () => {
+    for (const file of allUiSources(UI_SOURCE_DIR)) {
+      const source = readFileSync(file, 'utf8');
+      expect({ file, hit: /innerHTML|dangerouslySetInnerHTML/.test(source) }).toEqual({ file, hit: false });
     }
-    expect(html.match(/<button[^>]*role="tab"/g)?.length).toBe(3);
-    expect(html.match(/role="tabpanel"/g)?.length).toBe(3);
   });
 
-  test('moves between tabs with arrow, Home and End keys', () => {
-    expect(html).toContain('ArrowRight');
-    expect(html).toContain('ArrowLeft');
-    expect(html).toContain('"Home"');
-    expect(html).toContain('"End"');
-    expect(html).toContain('tabIndex = selected ? 0 : -1');
+  test('sends the token and CSRF headers through the one API helper', () => {
+    const api = readFileSync(path.join(UI_SOURCE_DIR, 'src/lib/api.ts'), 'utf8');
+    expect(api).toContain("'X-LazyBro-Token'");
+    expect(api).toContain("headers['X-LazyBro-CSRF'] = '1'");
+    expect(api).toContain('localApiToken');
   });
 
-  test('remembers the selected tab in localStorage behind try/catch', () => {
-    expect(html).toContain('window.localStorage.getItem(TAB_STORAGE_KEY)');
-    expect(html).toMatch(/try \{\s*window\.localStorage\.setItem\(TAB_STORAGE_KEY/);
-    expect(html).toMatch(/catch \{[\s\S]{0,80}storage/);
+  test('reads the desktop bridge only through window.__TAURI__ and the three commands', () => {
+    const desktop = readFileSync(path.join(UI_SOURCE_DIR, 'src/lib/desktop.ts'), 'utf8');
+    expect(desktop).toContain('window.__TAURI__?.core?.invoke');
+    expect(desktop).toContain("'pick_folder'");
+    expect(desktop).toContain("'get_update'");
+    expect(desktop).toContain("'install_update'");
   });
+});
 
-  test('Overview lists stored backups with an empty state and a plain explainer', () => {
-    expect(overviewHtml).toContain('Stored backups');
-    expect(overviewHtml).toContain('id="backupList"');
-    expect(overviewHtml).toContain('id="backupEmpty"');
-    expect(overviewHtml).toContain('Your friend’s backups will appear here after their next backup.');
-    expect(overviewHtml).toContain('Don’t put your own files in it');
-    expect(overviewHtml).toContain('encrypted');
-    expect(html).toContain('function renderBackups');
-    expect(html).toContain('"Received " + formatDate');
-  });
-
-  test('Settings holds folder, speed, login start, name and disconnect', () => {
-    for (const marker of [
-      'id="shareDir"',
-      'id="copyPath"',
-      'id="autostartToggle"',
-      'id="speedCard"',
-      'id="changeName"',
-      'id="disconnectBox"',
+describe('LazyBro UI — built flows and copy', () => {
+  test('first run: name, invite and a folder step after connecting', () => {
+    for (const text of [
+      'Set up in 3 steps',
+      'Paste the invite your friend sent you',
+      'It starts with lb1.',
+      "Add your name first, so your friend knows it's you.",
+      'Choose a folder',
+      'You’ll pick the folder to share right after you connect.',
+      'About LazyBro & quit',
+      '/api/pair',
     ]) {
-      expect(settingsHtml).toContain(marker);
+      expect(html).toContain(text);
+    }
+    expect(html).not.toContain('value="LazyBro"');
+  });
+
+  test('guided onboarding: four steps, finishes through the config and autostart APIs', () => {
+    for (const text of [
+      'Choose the folder',
+      'Start LazyBro when I log in',
+      'Limit the speed (optional)',
+      'You’re all set',
+      'onboardingDone',
+      'prompted',
+      '/api/autostart',
+    ]) {
+      expect(html).toContain(text);
     }
   });
 
-  test('About shows the version and log path, and can quit', () => {
-    expect(aboutHtml).toContain('id="appVersion"');
-    expect(aboutHtml).toContain('id="logPath"');
-    expect(aboutHtml).toContain('Quit LazyBro');
-    expect(aboutHtml).toContain('Closing this browser tab does not stop LazyBro.');
-    expect(aboutHtml).toContain('id="aboutBlock"');
-  });
-
-  test('moves the About card between the About tab and the setup footer', () => {
-    expect(html).toContain('function placeAbout(paired)');
-    expect(html).toContain('"panel-about"');
-    expect(html).toContain('"setupAbout"');
-  });
-
-  test('the status header and tab panels contain no innerHTML', () => {
-    expect(html).not.toContain('innerHTML');
-  });
-});
-
-describe('LazyBro UI — first-run onboarding', () => {
-  test('has four one-per-screen steps with a progress count and Back/Next/Skip', () => {
-    for (let step = 1; step <= 4; step += 1) {
-      expect(onboardingHtml).toContain(`data-step="${step}"`);
+  test('status header: connection, usage, live activity, check-in and sync alerts', () => {
+    for (const text of [
+      "You’re lending",
+      'used — over the limit',
+      'Waiting to reconnect',
+      "Can't reach ",
+      'Last check-in: ',
+      'Downloading a backup from ',
+      'Removing an old backup…',
+      'Receiving ',
+      'Keep LazyBro open until it finishes.',
+      'This disk is full',
+      'Your disk has less free space than you promised to lend',
+      'your stored copies are kept until you disconnect',
+      'need more space than you agreed to lend',
+      '/api/sync',
+      'Retry now',
+      'Shared space used',
+      'Download progress',
+    ]) {
+      expect(html).toContain(text);
     }
-    expect(onboardingHtml).toContain('id="onbCount"');
-    expect(onboardingHtml.match(/class="onbDot"/g)?.length).toBe(4);
-    expect(onboardingHtml).toContain('id="onbBack"');
-    expect(onboardingHtml).toContain('id="onbNext"');
-    expect(onboardingHtml).toContain('id="onbSkip"');
-    expect(html).toContain('You’re all set');
   });
 
-  test('walks through connection, folder choice, login start and speed', () => {
-    expect(onboardingHtml).toContain('id="onbTitle1"');
-    expect(onboardingHtml).toContain('Connected to ');
-    expect(onboardingHtml).toContain('you can’t open what’s stored there');
-    expect(onboardingHtml).toContain('Choose the folder');
-    expect(onboardingHtml).toContain('It’s only for your friend’s backups');
-    expect(onboardingHtml).toContain('id="onbFolderList"');
-    expect(onboardingHtml).toContain('id="onbAutostartToggle"');
-    expect(onboardingHtml).toContain('Recommended.');
-    expect(onboardingHtml).toContain('Limit the speed (optional)');
-    expect(onboardingHtml).toContain('id="onbSpeedSelect"');
+  test('polls the agent every second while busy and every five seconds otherwise', () => {
+    const live = readFileSync(path.join(UI_SOURCE_DIR, 'src/lib/live.ts'), 'utf8');
+    expect(live).toContain('POLL_BUSY_MS = 1000');
+    expect(live).toContain('POLL_IDLE_MS = 5000');
+    expect(live).toContain("'focus'");
+    expect(live).toContain("'visibilitychange'");
   });
 
-  test('persists completion via the config and autostart APIs', () => {
-    expect(html).toContain('onboardingDone: true');
-    expect(html).toContain('prompted: true');
-    expect(html).toContain('"/api/autostart"');
-    expect(html).toContain('"/api/config"');
-    expect(html).toContain('selectTab("overview")');
+  test('settings: folder suggestions, typed path, copy, speed presets, name, disconnect', () => {
+    for (const text of [
+      '/api/folders',
+      'Folder',
+      'Copy folder path',
+      'Changing folders is locked while backups are stored here. Disconnect first',
+      'Transfer speed',
+      'Unlimited',
+      '1 MB/s',
+      '5 MB/s',
+      '10 MB/s',
+      '25 MB/s',
+      '50 MB/s',
+      'Custom limit in MB/s',
+      'Enter a speed between ',
+      'Change name',
+      'Disconnect from ',
+      'Are you sure? This can’t be undone without a new invite.',
+      '/api/unpair',
+      'Disconnected. You can connect again with a new invite.',
+    ]) {
+      expect(html).toContain(text);
+    }
   });
 
-  test('is shown only when the config says onboarding is not done', () => {
-    expect(html).toContain('s.config.onboardingDone === false');
-    expect(html).not.toContain('chooserAfterPair');
-  });
-});
-
-describe('LazyBro UI — live activity', () => {
-  test('renders the activity kinds the sync loop reports', () => {
-    expect(html).toContain('sync.activity');
-    expect(html).toContain('"downloading"');
-    expect(html).toContain('"deleting"');
-    expect(html).toContain('"checking"');
-    expect(html).toContain('"uploading"');
-    expect(html).toContain('act.bytesDone');
-    expect(html).toContain('act.bytesTotal');
-  });
-
-  test('polls every second while busy and every 5 seconds otherwise', () => {
-    expect(html).toContain('POLL_BUSY_MS = 1000');
-    expect(html).toContain('POLL_IDLE_MS = 5000');
-    expect(html).toContain('view.sync.activity.kind');
-  });
-});
-
-describe('LazyBro UI — quit, version and log file', () => {
-  test('offers Quit behind a confirm, posting to the token-guarded API', () => {
-    expect(html).toContain('id="quitApp"');
-    expect(html).toContain('Quit LazyBro');
-    expect(html).toContain('confirm("Quit LazyBro?');
-    expect(html).toContain('"/api/quit"');
+  test('about: version, update state, log path, quit with confirmation', () => {
+    for (const text of [
+      'Version ',
+      'You’re up to date.',
+      'Log file (for errors):',
+      'Quit LazyBro',
+      "Quit LazyBro? Your friend's backups stop arriving until you open LazyBro again.",
+      'Closing this browser tab does not stop LazyBro. Quit it here to stop it.',
+      'Closing this window does not stop LazyBro — it keeps running in your tray.',
+      '/api/quit',
+      'LazyBro stopped. Open it again from the app to restart.',
+    ]) {
+      expect(html).toContain(text);
+    }
   });
 
-  test('says what happens after quitting, and that closing the tab does not stop LazyBro', () => {
-    expect(html).toContain('LazyBro stopped. Open it again from the app to restart.');
-    expect(html).toContain('Closing this browser tab does not stop LazyBro.');
-    expect(html).toContain('id="stopped"');
+  test('update notices: desktop install with confirm, browser download link', () => {
+    expect(html).toContain('Install update');
+    expect(html).toContain('Browse…');
+    expect(html).toContain('Download version');
   });
 
-  test('switches the close hint to the tray wording in desktop mode', () => {
-    expect(html).toContain('id="quitHint"');
-    expect(html).toContain(
-      'Closing this window does not stop LazyBro — it keeps running in your tray. Quit it here or from the tray icon.'
+  test('the unfinished hidden "Your folder backup" form is gone', () => {
+    expect(html).not.toContain('Your folder backup');
+    expect(html).not.toContain('runBackup');
+  });
+
+  test('uses the local storage key for the remembered section, behind try/catch', () => {
+    const sections = readFileSync(path.join(UI_SOURCE_DIR, 'src/sections.ts'), 'utf8');
+    expect(sections).toContain("'lazybro.tab'");
+    expect(sections).toMatch(/try \{[\s\S]*?getItem[\s\S]*?\} catch/);
+    expect(sections).toMatch(/try \{[\s\S]*?setItem[\s\S]*?\} catch/);
+  });
+
+  test('exposes sections as accessible tabs and switches as role=switch (source)', () => {
+    const components = ['components/Shell.tsx', 'components/primitives.tsx'].map((f) =>
+      readFileSync(path.join(UI_SOURCE_DIR, 'src', f), 'utf8')
     );
-    expect(html).toContain('s.desktop');
+    const all = components.join('\n');
+    expect(all).toContain('role="tablist"');
+    expect(all).toContain('role="tab"');
+    expect(all).toContain('role="tabpanel"');
+    expect(all).toContain('role="switch"');
+    expect(all).toContain('role="progressbar"');
+    expect(all).toContain('aria-selected');
   });
 
-  test('shows the version and the log file path from /api/status', () => {
-    expect(html).toContain('id="logPath"');
-    expect(html).toContain('id="appVersion"');
-    expect(html).toContain('s.logPath');
+  test('responsive layout: sidebar from 768px, container queries for the cards', () => {
+    expect(html).toContain('@media (min-width:48rem)');
+    expect(html).toContain('@container (min-width:42rem)');
+  });
+
+  test('dark mode follows prefers-color-scheme', () => {
+    expect(html).toContain('prefers-color-scheme:dark');
   });
 });
