@@ -7,8 +7,6 @@ import {
   enableAutostart,
   getAutostartStatus,
 } from './autostart';
-import { pushFolderBackup } from './backup/push';
-import { ensureAgeKeys } from './backup/pack';
 import type { BroConfig } from './config';
 import {
   isAutostartLaunch,
@@ -42,6 +40,8 @@ import { scheduleQuit } from './quit';
 import { sweepPartialFiles } from './stream';
 import { setTransferLimitKBps, TRANSFER_KBPS_MAX } from './throttle';
 import { getSyncStatus, requestSyncNow, startSyncLoop, syncOnce } from './sync';
+import { handleOwnApi } from './own/api';
+import { createOwnService, defaultPartBytes } from './own/service';
 
 const NAME_REQUIRED_MESSAGE = "Please add your name so your friend knows it's you.";
 const INVITE_REQUIRED_MESSAGE =
@@ -59,8 +59,11 @@ getDb(cfg);
 // A crash mid-download leaves *.partial-* files behind forever; clear them.
 const swept = await sweepPartialFiles(objectsDir(cfg)).catch(() => 0);
 if (swept > 0) console.log(`[lazybro] removed ${swept} unfinished download(s)`);
-void ensureAgeKeys(cfg).then((c) => {
-  cfg = c;
+const own = createOwnService({
+  db: getDb(cfg),
+  getCfg,
+  isRevoked: () => getSyncStatus(getCfg()).authRevoked,
+  partBytes: defaultPartBytes(),
 });
 
 // Embedded at build time: `bun build --compile` does not ship loose files, so a
@@ -121,6 +124,11 @@ const server = await (async () => {
         });
         if (!control.ok) return json({ error: control.error }, control.status);
 
+        if (isApi && url.pathname.startsWith('/api/own/')) {
+          const ownResponse = await handleOwnApi(req, url, own);
+          if (ownResponse) return ownResponse;
+        }
+
         if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
           return new Response(injectLocalApiToken(uiHtmlTemplate, cfg.localApiToken), {
             headers: {
@@ -145,6 +153,7 @@ const server = await (async () => {
             autostart: getAutostartStatus(),
             desktop: isDesktopMode(),
             diskFreeBytes: await statusDiskFreeBytes(cfg.shareDir),
+            own: own.summary(),
           });
         }
 
@@ -160,7 +169,6 @@ const server = await (async () => {
             const body = (await req.json()) as {
               shareDir?: string;
               label?: string;
-              folderBackupPath?: string | null;
               maxTransferKBps?: number;
               onboardingDone?: boolean;
             };
@@ -201,9 +209,6 @@ const server = await (async () => {
               fs.mkdirSync(path.join(cfg.shareDir, 'objects'), { recursive: true });
             }
             if (nextLabel) cfg.label = nextLabel.slice(0, 80);
-            if (body.folderBackupPath !== undefined) {
-              cfg.folderBackupPath = body.folderBackupPath?.trim() || null;
-            }
             if (body.maxTransferKBps !== undefined) {
               cfg.maxTransferKBps = body.maxTransferKBps;
               setTransferLimitKBps(cfg.maxTransferKBps);
@@ -236,9 +241,24 @@ const server = await (async () => {
 
         if (req.method === 'POST' && url.pathname === '/api/unpair') {
           try {
-            const body = (await req.json()) as { confirm?: boolean };
+            const body = (await req.json()) as { confirm?: boolean; deleteMyBackups?: boolean };
             if (body.confirm !== true) {
               return json({ error: UNPAIR_CONFIRM_MESSAGE }, 400);
+            }
+            if (body.deleteMyBackups === true) {
+              // Remove the own backups from the host first: if that fails we stay
+              // connected, so nothing is orphaned on the friend's disk.
+              try {
+                await own.deleteAllRemote();
+              } catch (error) {
+                return json(
+                  {
+                    error: `Could not delete your backups on your friend's LazyBackup, so you are still connected (${friendlyError(error, 'try again')}).`,
+                  },
+                  409
+                );
+              }
+              own.clearCatalog();
             }
             const removed = await disconnectFromHost(cfg, {
               notifyHost: (current) => notifyHostDisconnect(current),
@@ -261,15 +281,6 @@ const server = await (async () => {
           requestSyncNow();
           const status = await syncOnce(cfg);
           return json({ ok: true, sync: status });
-        }
-
-        if (req.method === 'POST' && url.pathname === '/api/backup') {
-          try {
-            const result = await pushFolderBackup(cfg);
-            return json(result);
-          } catch (e) {
-            return json({ error: friendlyError(e, 'Backup failed') }, 400);
-          }
         }
 
         if (req.method === 'POST' && url.pathname === '/api/autostart') {
@@ -317,6 +328,7 @@ const server = await (async () => {
 })();
 
 startSyncLoop(cfg, getCfg);
+await own.start();
 
 const url = `http://127.0.0.1:${server.port}`;
 console.log(`LazyBro listening on ${url}`);

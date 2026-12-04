@@ -3,6 +3,7 @@ import os from 'os';
 import path from 'path';
 import { randomBytes } from 'crypto';
 import { clampTransferKBps } from './throttle';
+import { migrateLegacyIdentity } from './own/identity';
 
 export type BroConfig = {
   dataDir: string;
@@ -20,11 +21,24 @@ export type BroConfig = {
   remotePeerId: string | null;
   remoteLabel: string | null;
   quotaBytes: number;
-  folderBackupPath: string | null;
-  folderBackupIntervalMs: number;
-  lastFolderBackupAt: string | null;
-  ageIdentity: string | null;
+  /**
+   * Own-backup age public recipient. The secret key lives in identity.txt.
+   * Null until the key is first created.
+   */
   ageRecipient: string | null;
+  /** Random id, created once. Lets the host re-attach a re-pair to the same namespace. */
+  clientId: string;
+  /** Set once the friend confirms a copy of their LazyBro key. Backups need it. */
+  keyBackupConfirmedAt: string | null;
+  /** Host-reported store numbers, refreshed from ping and work replies. */
+  hostStoreLimitBytes: number | null;
+  hostAcceptBackups: boolean | null;
+  hostStoredBytes: number;
+  /**
+   * Prototype field. Read once on startup, migrated into an own folder, then
+   * cleared. Never written by new code.
+   */
+  folderBackupPath?: string | null;
   autostartPrompted: boolean;
   /**
    * False after a fresh pair until the guided first-run flow finishes. Missing in
@@ -50,11 +64,12 @@ const DEFAULTS: BroConfig = {
   remotePeerId: null,
   remoteLabel: null,
   quotaBytes: 0,
-  folderBackupPath: null,
-  folderBackupIntervalMs: 24 * 3600 * 1000,
-  lastFolderBackupAt: null,
-  ageIdentity: null,
   ageRecipient: null,
+  clientId: '',
+  keyBackupConfirmedAt: null,
+  hostStoreLimitBytes: null,
+  hostAcceptBackups: null,
+  hostStoredBytes: 0,
   autostartPrompted: false,
   onboardingDone: false,
   openUiOnStart: true,
@@ -125,22 +140,55 @@ export function onboardingDoneFromLoaded(loaded: Partial<BroConfig>): boolean {
   return Boolean(loaded.hostBaseUrl);
 }
 
+/** Keys the prototype wrote that now live elsewhere. Removed on load. */
+const RETIRED_CONFIG_KEYS = ['folderBackupIntervalMs', 'lastFolderBackupAt'] as const;
+
+export function newClientId(): string {
+  return randomBytes(32).toString('base64url');
+}
+
 export function loadConfig(): BroConfig {
   const dataDir = resolveDataDir();
   const cfgFile = configPath(dataDir);
-  let loaded: Partial<BroConfig> = {};
+  let loaded: Partial<BroConfig> & Record<string, unknown> = {};
   if (fs.existsSync(cfgFile)) {
-    loaded = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) as Partial<BroConfig>;
+    loaded = JSON.parse(fs.readFileSync(cfgFile, 'utf8')) as Partial<BroConfig> &
+      Record<string, unknown>;
   }
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  // The age secret used to live in config.json. Move it to identity.txt before
+  // anything else is written, so the key is never dropped on the way.
+  const legacySecret = loaded.ageIdentity;
+  if (typeof legacySecret === 'string' && legacySecret.trim()) {
+    migrateLegacyIdentity(dataDir, legacySecret);
+  }
+  const { ageIdentity: _dropped, ...withoutSecret } = loaded;
+  void _dropped;
+  const rest: Record<string, unknown> = { ...withoutSecret };
+  for (const key of RETIRED_CONFIG_KEYS) delete rest[key];
   const shareDir =
     loaded.shareDir ||
     process.env.LAZYBRO_SHARE_DIR ||
     path.join(dataDir, 'share');
   const cfg: BroConfig = {
     ...DEFAULTS,
-    ...loaded,
+    ...(rest as Partial<BroConfig>),
     maxTransferKBps: clampTransferKBps(loaded.maxTransferKBps),
     onboardingDone: onboardingDoneFromLoaded(loaded),
+    clientId:
+      typeof loaded.clientId === 'string' && loaded.clientId.length >= 16
+        ? loaded.clientId
+        : newClientId(),
+    keyBackupConfirmedAt:
+      typeof loaded.keyBackupConfirmedAt === 'string' ? loaded.keyBackupConfirmedAt : null,
+    hostStoreLimitBytes:
+      typeof loaded.hostStoreLimitBytes === 'number' ? loaded.hostStoreLimitBytes : null,
+    hostAcceptBackups:
+      typeof loaded.hostAcceptBackups === 'boolean' ? loaded.hostAcceptBackups : null,
+    hostStoredBytes:
+      typeof loaded.hostStoredBytes === 'number' && Number.isFinite(loaded.hostStoredBytes)
+        ? loaded.hostStoredBytes
+        : 0,
     dataDir,
     shareDir,
     port: Number(process.env.LAZYBRO_PORT || loaded.port || DEFAULTS.port),
