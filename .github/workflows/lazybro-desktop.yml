@@ -9,8 +9,13 @@ on:
       retention-days:
         type: number
         default: 1
+      # Only the release workflow sets this. PR and manual test builds never see the
+      # updater signing key, so a branch cannot exfiltrate it or sign an update.
+      sign:
+        type: boolean
+        default: false
     secrets:
-      # Signs the updater artifacts (.sig). Empty on fork PRs: the build then skips them.
+      # Signs the updater artifacts (.sig). Used only when `sign` is true.
       TAURI_SIGNING_PRIVATE_KEY:
         required: false
   pull_request:
@@ -109,13 +114,13 @@ jobs:
       - name: Check updater signing key
         id: signing
         env:
-          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          SIGNING_KEY: ${{ inputs.sign && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
         run: |
           if [ -n "$SIGNING_KEY" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; building without updater artifacts."
+            echo "::notice::Unsigned test build (no updater artifacts)."
           fi
       - name: Build desktop bundles
         working-directory: bro/desktop
@@ -125,7 +130,7 @@ jobs:
           # Only this runner's formats (tauri.conf.json lists every platform's).
           BUNDLES: ${{ matrix.tauri_bundles }}
           # Read by `tauri build` when createUpdaterArtifacts is on (tauri.conf.json).
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
           SIGNING: ${{ steps.signing.outputs.enabled }}
         run: |

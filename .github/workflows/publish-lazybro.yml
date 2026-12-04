@@ -118,6 +118,7 @@ jobs:
       contents: read
     with:
       retention-days: 1
+      sign: true
     secrets:
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
 
@@ -125,6 +126,9 @@ jobs:
   # release never lists a partial set and SHA256SUMS covers every file.
   release:
     needs: [build, desktop]
+    # A manual run from any other branch builds but never publishes: the release
+    # moves the floating tag and ships a signed latest.json every app trusts.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
