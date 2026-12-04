@@ -1,27 +1,23 @@
 //! Runs the LazyBro agent as a sidecar and supervises it.
 //!
-//! Protocol (stdout, one line, prefix `LAZYBRO_DESKTOP `, single-line JSON):
-//!   ready           the agent serves; it keeps running (we own it)
-//!   already-running a working LazyBro serves on the port; it exits 0 (we attach)
-//!   port-in-use     the port belongs to something else; it exits 0 (we show an error)
+//! The protocol lines are parsed in `protocol.rs` (see it for the events).
 //! Exit 0 without a protocol event is an intentional stop: the shell quits too.
 //! A non-zero exit is a crash: restart with backoff, give up after too many.
 
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_shell::process::{CommandEvent, TerminatedPayload};
 use tauri_plugin_shell::ShellExt;
 
+use crate::protocol::{parse_protocol_line, Protocol};
 use crate::state::Shared;
-use crate::{api, paths, window};
+use crate::{api, nav, paths, window};
 
 /// Passed by the autostart entry the agent writes at login.
 pub const AUTOSTART_ARG: &str = "--autostart";
 const SIDECAR_NAME: &str = "lazybro";
-const PROTOCOL_PREFIX: &str = "LAZYBRO_DESKTOP ";
 
 const CRASH_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// This many crashes inside CRASH_WINDOW and the shell stops restarting.
@@ -41,19 +37,6 @@ const ATTACH_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 const ATTACH_RECHECK_DELAY: Duration = Duration::from_secs(5);
 /// How long Quit waits for an owned sidecar to exit after POST /api/quit.
 const QUIT_GRACE: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "event", rename_all = "kebab-case")]
-enum Protocol {
-    Ready { url: String, token: String },
-    AlreadyRunning { url: String, token: String },
-    PortInUse { port: u16 },
-}
-
-fn parse_protocol_line(line: &str) -> Option<Protocol> {
-    let json = line.trim().strip_prefix(PROTOCOL_PREFIX)?;
-    serde_json::from_str(json).ok()
-}
 
 /// Starts the agent. Called once from setup, on the main thread.
 pub fn start(app: &AppHandle) {
@@ -112,6 +95,10 @@ async fn watch(
                         expected_exit = true;
                         on_port_in_use(&app, generation, port);
                     }
+                    Some(Protocol::Locked { pid }) => {
+                        expected_exit = true;
+                        on_locked(&app, generation, pid);
+                    }
                     // Other stdout lines are the agent's own log; its log file has them.
                     None => {}
                 }
@@ -140,6 +127,7 @@ fn on_endpoint(app: &AppHandle, generation: u64, url: String, token: String, att
         }
         inner.url = Some(url.clone());
         inner.token = Some(token.clone());
+        inner.allowed_origin = nav::origin_of(&url);
         std::mem::take(&mut inner.wants_window)
     };
     set_sync_enabled(app, true);
@@ -160,6 +148,18 @@ fn on_port_in_use(app: &AppHandle, generation: u64, port: u16) {
         app,
         format!(
             "Port {port} is in use by another program (or an older LazyBro that isn't responding). Close it in Task Manager / Activity Monitor and open LazyBro again."
+        ),
+    );
+}
+
+fn on_locked(app: &AppHandle, generation: u64, pid: u32) {
+    if app.state::<Shared>().lock().generation != generation {
+        return;
+    }
+    fail_and_exit(
+        app,
+        format!(
+            "Another LazyBro (pid {pid}) is running but not responding. End it in Task Manager / Activity Monitor and open LazyBro again."
         ),
     );
 }
@@ -273,32 +273,59 @@ pub fn sync_now(app: &AppHandle) {
     });
 }
 
-/// Tray "Quit LazyBro": ask the agent to stop, wait briefly, kill it if needed,
-/// then exit the shell. An attached instance gets the same request.
+/// Tray "Quit LazyBro": stop the agent, then exit the shell.
 pub fn quit(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let endpoint = {
-            let shared = app.state::<Shared>();
-            let mut inner = shared.lock();
-            inner.quitting = true;
-            inner.url.clone().zip(inner.token.clone())
-        };
-        if let Some((url, token)) = endpoint {
-            let _ =
-                tauri::async_runtime::spawn_blocking(move || api::request_quit(&url, &token)).await;
-        }
-        let poll = Duration::from_millis(100);
-        let attempts = QUIT_GRACE.as_millis() / poll.as_millis();
-        for _ in 0..attempts {
-            if app.state::<Shared>().lock().child.is_none() {
-                break;
-            }
-            tokio::time::sleep(poll).await;
-        }
-        kill_owned(&app).await;
+        stop_agent(&app).await;
         app.exit(0);
     });
+}
+
+/// Stops the agent before an update is installed. Call `resume` if the install fails.
+pub async fn stop_for_update(app: &AppHandle) {
+    stop_agent(app).await;
+}
+
+/// Starts the agent again after a failed update install.
+pub fn resume(app: &AppHandle) {
+    {
+        let shared = app.state::<Shared>();
+        let mut inner = shared.lock();
+        inner.quitting = false;
+        inner.wants_window = true;
+    }
+    if let Err(message) = spawn(app) {
+        fail_and_exit(
+            app,
+            format!("LazyBro could not restart its agent.\n\n{message}"),
+        );
+    }
+}
+
+/// Asks the agent to stop (`POST /api/quit`, also for an attached instance), waits up
+/// to QUIT_GRACE for the owned child to exit, then kills it. `quitting` stays set, so
+/// the exit is not treated as a crash and nothing restarts the agent.
+async fn stop_agent(app: &AppHandle) {
+    let endpoint = {
+        let shared = app.state::<Shared>();
+        let mut inner = shared.lock();
+        inner.quitting = true;
+        inner.url.take().zip(inner.token.take())
+    };
+    set_sync_enabled(app, false);
+    if let Some((url, token)) = endpoint {
+        let _ = tauri::async_runtime::spawn_blocking(move || api::request_quit(&url, &token)).await;
+    }
+    let poll = Duration::from_millis(100);
+    let attempts = QUIT_GRACE.as_millis() / poll.as_millis();
+    for _ in 0..attempts {
+        if app.state::<Shared>().lock().child.is_none() {
+            break;
+        }
+        tokio::time::sleep(poll).await;
+    }
+    kill_owned(app).await;
 }
 
 /// Last step of the app: make sure no owned sidecar outlives the shell.

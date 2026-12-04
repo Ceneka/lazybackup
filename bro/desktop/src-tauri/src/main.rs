@@ -2,10 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod commands;
+mod nav;
 mod paths;
+mod protocol;
 mod sidecar;
 mod state;
 mod tray;
+mod updates;
 mod window;
 
 use tauri::RunEvent;
@@ -18,10 +22,19 @@ fn main() {
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        // The only IPC the remote LazyBro page can reach; see capabilities/agent-page.json.
+        .invoke_handler(tauri::generate_handler![
+            commands::get_update,
+            commands::install_update,
+            commands::pick_folder,
+        ])
         .manage(state::Shared::default())
         .setup(|app| {
             tray::install(app)?;
             sidecar::start(app.handle());
+            updates::start(app.handle());
             Ok(())
         })
         .build(tauri::generate_context!())
