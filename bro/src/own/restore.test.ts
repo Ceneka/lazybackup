@@ -122,6 +122,30 @@ describe('pack then extract', () => {
   });
 });
 
+describe('uncompressed size bound', () => {
+  test('extraction stops once the tar stream passes maxBytes', async () => {
+    const src = await scratch('lazybro-bound-src-');
+    await fs.writeFile(path.join(src, 'blob.bin'), crypto.getRandomValues(new Uint8Array(300_000)));
+    const bytes = await packedBytes(src);
+    const tarBytes = zlib.gunzipSync(Buffer.from(bytes)).byteLength;
+    const out = path.join(await scratch('lazybro-bound-dest-'), 'out');
+    await fs.mkdir(out);
+    const error = await rejection(extractArchive(chunked(bytes), out, { ...quiet(), maxBytes: tarBytes - 512 }));
+    expect(error).toBeInstanceOf(OwnError);
+    expect((error as OwnError).code).toBe('damaged');
+  });
+
+  test('a stream within maxBytes extracts as before', async () => {
+    const src = await scratch('lazybro-bound-ok-src-');
+    await fs.writeFile(path.join(src, 'blob.bin'), crypto.getRandomValues(new Uint8Array(20_000)));
+    const bytes = await packedBytes(src);
+    const tarBytes = zlib.gunzipSync(Buffer.from(bytes)).byteLength;
+    const dest = await scratch('lazybro-bound-ok-dest-');
+    await extractArchive(chunked(bytes), dest, { ...quiet(), maxBytes: tarBytes });
+    expect(await fs.readFile(path.join(dest, 'blob.bin'))).toEqual(await fs.readFile(path.join(src, 'blob.bin')));
+  });
+});
+
 describe('Windows names and paths', () => {
   test('names Windows cannot store are refused on Windows', () => {
     expect(unsafePath('CON.txt', 'win32')).toMatch(/reserved/);

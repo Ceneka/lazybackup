@@ -114,6 +114,25 @@ describe('packFolder', () => {
     expect(await fs.readdir(spool)).toEqual([]);
   });
 
+  test('reports the uncompressed tar size, which is whole 512-byte blocks', async () => {
+    const root = await sourceWith({ 'a.bin': 70_000, 'nested/b.bin': 3 });
+    const spool = await spoolDir();
+    const parts: Buffer[] = [];
+    const result = await packFolder({
+      root,
+      partBytes: 16 * 1024,
+      spoolDir: spool,
+      spoolPrefix: 'v',
+      onPart: async (part) => {
+        parts.push(await fs.readFile(part.plainPath));
+      },
+    });
+    const tarStream = zlib.gunzipSync(Buffer.concat(parts));
+    expect(result.tarBytes).toBe(tarStream.byteLength);
+    expect(result.tarBytes % 512).toBe(0);
+    expect(result.tarBytes).toBeGreaterThan(70_000);
+  });
+
   test('skips unreadable files, outside links and special files with a note', async () => {
     const root = await tempDir('lazybro-pack-skip-');
     dirs.push(root);

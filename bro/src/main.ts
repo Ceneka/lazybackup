@@ -51,6 +51,7 @@ import { JsonLimitError, readRequestJson, SMALL_JSON_BODY_BYTES } from './json-l
 import { setTransferLimitKBps, TRANSFER_KBPS_MAX } from './throttle';
 import { getSyncStatus, requestSyncNow, startSyncLoop, syncOnce } from './sync';
 import { handleOwnApi } from './own/api';
+import { faviconResponse } from './favicon';
 import { createOwnService, defaultPartBytes } from './own/service';
 import {
   createUpdateChecker,
@@ -179,6 +180,10 @@ function serveOn(port: number) {
       if (isApi && url.pathname.startsWith('/api/own/')) {
         const ownResponse = await handleOwnApi(req, url, own);
         if (ownResponse) return ownResponse;
+      }
+
+      if (req.method === 'GET' && (url.pathname === '/favicon.ico' || url.pathname === '/favicon.png')) {
+        return faviconResponse();
       }
 
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {

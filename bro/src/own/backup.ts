@@ -234,6 +234,7 @@ async function uploadVersion(
       createdAt: now.toISOString(),
       plainBytes: packed.plainBytes,
       tarSha256: packed.tarSha256,
+      tarBytes: packed.tarBytes,
       parts,
     });
     ctx.progress({ phase: 'Saving index' });

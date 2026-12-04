@@ -9,7 +9,14 @@ import { MAX_PART_NUMBER } from './layout';
 
 export type PackPart = { n: number; plainPath: string; plainBytes: number };
 
-export type PackResult = { plainBytes: number; tarSha256: string; partCount: number };
+export type PackResult = {
+  /** Size of the gzip'd stream that was split into parts. */
+  plainBytes: number;
+  tarSha256: string;
+  partCount: number;
+  /** Size of the uncompressed tar stream (what extraction will write, headers included). */
+  tarBytes: number;
+};
 
 /** How a file is opened for reading. A seam so tests can simulate locked or vanished files. */
 export type OpenFile = (file: string) => Promise<FileHandle>;
@@ -87,10 +94,11 @@ export async function packFolder(options: PackOptions): Promise<PackResult> {
   const openHandles = new Set<FileHandle>();
   // A holder object: the open part is created and closed inside callbacks,
   // which plain `let` narrowing cannot follow.
-  const state: { partNumber: number; current: OpenPart | null; total: number } = {
+  const state: { partNumber: number; current: OpenPart | null; total: number; tarBytes: number } = {
     partNumber: 0,
     current: null,
     total: 0,
+    tarBytes: 0,
   };
 
   const openPart = async (): Promise<OpenPart> => {
@@ -146,7 +154,7 @@ export async function packFolder(options: PackOptions): Promise<PackResult> {
   };
 
   try {
-    await pipeline(tarSource(root, walk), zlib.createGzip(), consume);
+    await pipeline(countTar(tarSource(root, walk), state), zlib.createGzip(), consume);
   } finally {
     // A failure can leave a file open mid-read: close every handle it might hold.
     for (const handle of openHandles) await handle.close().catch(() => {});
@@ -163,7 +171,19 @@ export async function packFolder(options: PackOptions): Promise<PackResult> {
     plainBytes: state.total,
     tarSha256: hash.digest('hex'),
     partCount: state.partNumber,
+    tarBytes: state.tarBytes,
   };
+}
+
+/** Pass the uncompressed tar bytes through, counting them on the way to gzip. */
+async function* countTar(
+  source: AsyncIterable<Buffer>,
+  state: { tarBytes: number }
+): AsyncGenerator<Buffer> {
+  for await (const chunk of source) {
+    state.tarBytes += chunk.byteLength;
+    yield chunk;
+  }
 }
 
 /** Yield the tar bytes of the whole folder, then the end-of-archive blocks. */

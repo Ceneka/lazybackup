@@ -17,6 +17,8 @@ import { relativeEntryPath, symlinkStaysInside } from './pack';
 import type { JobContext } from './jobs';
 
 const MANIFEST_LIMIT_BYTES = 8 * 1024 * 1024;
+/** Allowed overshoot of the manifest's uncompressed size before a restore is stopped. */
+const TAR_SLACK_BYTES = 64 * 1024;
 
 const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
@@ -213,7 +215,9 @@ export async function runRestore(
   ctx.setVersion(versionId);
 
   const manifest = await fetchManifest(rt, folder.id, versionId, identities);
-  await checkTargetRoom(path.dirname(target), manifest.plainBytes);
+  // Extraction writes the uncompressed tar, so room is checked against that size when the
+  // manifest records it. Older manifests only know the compressed size.
+  await checkTargetRoom(path.dirname(target), manifest.tarBytes ?? manifest.plainBytes);
   ctx.progress({ phase: 'Preparing', bytesTotal: manifest.plainBytes, bytesDone: 0 });
 
   await fs.mkdir(path.dirname(target), { recursive: true });
@@ -224,7 +228,11 @@ export async function runRestore(
     const links = await extractArchive(
       plaintextOfParts(rt, manifest, identities, ctx, state),
       partial,
-      { platform: process.platform, warn: ctx.warn }
+      {
+        platform: process.platform,
+        warn: ctx.warn,
+        maxBytes: manifest.tarBytes === undefined ? undefined : manifest.tarBytes + TAR_SLACK_BYTES,
+      }
     );
     if (state.bytes !== manifest.plainBytes || state.hash.digest('hex') !== manifest.tarSha256) {
       throw new OwnError('damaged', "This backup didn't pass its checksum. Try an older version.");
@@ -299,13 +307,16 @@ export type SymlinkFn = (target: string, file: string, type?: 'dir' | 'file') =>
  * extraction: they are returned and made by `createLinks` after the bytes check
  * out, so no later entry can be written through a link.
  *
+ * `maxBytes` caps the uncompressed tar stream, so a part that inflates far beyond what
+ * the manifest recorded cannot fill the disk.
+ *
  * Every failure rejects the returned promise. Nothing here throws out of the
  * process, so a damaged or hostile archive fails only its own job.
  */
 export async function extractArchive(
   compressed: AsyncIterable<Uint8Array>,
   dest: string,
-  options: { platform: NodeJS.Platform; warn: (message: string) => void }
+  options: { platform: NodeJS.Platform; warn: (message: string) => void; maxBytes?: number }
 ): Promise<LinkEntry[]> {
   const violations: string[] = [];
   const links: LinkEntry[] = [];
@@ -396,8 +407,17 @@ export async function extractArchive(
 
   try {
     await pipeline(compressed, zlib.createGunzip(), async (source: AsyncIterable<Buffer>) => {
+      let tarBytes = 0;
       for await (const raw of source) {
-        await writeTar(Buffer.isBuffer(raw) ? raw : Buffer.from(raw));
+        const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        tarBytes += chunk.byteLength;
+        if (options.maxBytes !== undefined && tarBytes > options.maxBytes) {
+          throw new OwnError(
+            'damaged',
+            'This backup is bigger than its index says, so the restore was stopped.'
+          );
+        }
+        await writeTar(chunk);
       }
       throwIfFailed();
       extractor.end();

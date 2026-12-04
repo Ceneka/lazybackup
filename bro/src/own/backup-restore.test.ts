@@ -10,7 +10,7 @@ import { buildManifest } from './manifest';
 import { sealBytes, sealFile } from './age';
 import { readPrimaryIdentity, recipientFor, writeIdentityFile } from './identity';
 import { readFileSync } from 'fs';
-import { gzipSync } from 'zlib';
+import { gunzipSync, gzipSync } from 'zlib';
 
 const rigs: Rig[] = [];
 const dirs: string[] = [];
@@ -229,6 +229,33 @@ describe('own backup round trip', () => {
     await expect(fs.stat(target)).rejects.toThrow();
   });
 
+  test('a manifest from before the uncompressed size was recorded still restores', async () => {
+    const rig = await confirmedRig({ partBytes: 64 * 1024 });
+    const archive = await craftedArchive([{ name: 'note.txt', body: 'written before tarBytes' }]);
+    const version = await uploadCraftedVersion(rig, 'OldManifestFld01', archive);
+    const target = path.join(await tempDir('lazybro-old-manifest-'), 'out');
+    dirs.push(path.dirname(target));
+    const { job } = await rig.service.startRestore(version, target);
+    await rig.service.drain();
+    expect(rig.service.getJob(job.jobId)!.state).toBe('done');
+    expect(await fs.readFile(path.join(target, 'note.txt'), 'utf8')).toBe('written before tarBytes');
+  });
+
+  test('an archive that inflates far past the uncompressed size its index records is stopped', async () => {
+    const rig = await confirmedRig({ partBytes: 64 * 1024 });
+    const archive = await craftedArchive([{ name: 'big.txt', body: 'x'.repeat(1024 * 1024) }]);
+    // The index claims 4 KiB of tar; the real stream is over a megabyte.
+    const version = await uploadCraftedVersion(rig, 'InflatedIdx00001', archive, 4096);
+    const target = path.join(await tempDir('lazybro-inflated-'), 'out');
+    dirs.push(path.dirname(target));
+    const { job } = await rig.service.startRestore(version, target);
+    await rig.service.drain();
+    const done = rig.service.getJob(job.jobId)!;
+    expect(done.state).toBe('failed');
+    expect(done.code).toBe('damaged');
+    await expect(fs.stat(target)).rejects.toThrow();
+  });
+
   test('a symlink that points outside the folder is rejected on restore', async () => {
     const rig = await confirmedRig({ partBytes: 64 * 1024 });
     const folderId = 'HostileSymlink01';
@@ -344,7 +371,12 @@ async function craftedArchive(
 }
 
 /** Upload an arbitrary archive as a complete version of `folderId` (bypasses the packer). */
-async function uploadCraftedVersion(rig: Rig, folderId: string, archive: Uint8Array): Promise<string> {
+async function uploadCraftedVersion(
+  rig: Rig,
+  folderId: string,
+  archive: Uint8Array,
+  tarBytes?: number
+): Promise<string> {
   const versionId = '20260101T030000Z-' + createHash('md5').update(folderId + archive.length).digest('hex').slice(0, 4);
   const spool = await tempDir('lazybro-craft-');
   dirs.push(spool);
@@ -365,6 +397,7 @@ async function uploadCraftedVersion(rig: Rig, folderId: string, archive: Uint8Ar
     createdAt: '2026-01-01T03:00:00.000Z',
     plainBytes: archive.byteLength,
     tarSha256: tarSha,
+    ...(tarBytes === undefined ? {} : { tarBytes }),
     parts: [{ n: 1, key, plainBytes: archive.byteLength, cipherBytes: sealed.bytes, sha256: sealed.sha256 }],
   });
   const sealedManifest = await sealBytes(recipient, new TextEncoder().encode(JSON.stringify(manifest)));

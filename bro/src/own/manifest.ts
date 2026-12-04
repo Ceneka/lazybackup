@@ -25,6 +25,12 @@ export type Manifest = {
   plainBytes: number;
   /** sha256 of the whole tar.gz stream. */
   tarSha256: string;
+  /**
+   * Size of the uncompressed tar stream (headers, file bytes, padding). Restore
+   * caps extraction at this size and checks free disk space against it. Absent on
+   * manifests written before it was recorded; restore then falls back to plainBytes.
+   */
+  tarBytes?: number;
   parts: ManifestPart[];
 };
 
@@ -58,6 +64,10 @@ export function parseManifest(
   if (typeof m.createdAt !== 'string') throw damaged('created time missing');
   if (!isByteCount(m.plainBytes) || m.plainBytes < 1) throw damaged('size missing');
   if (typeof m.tarSha256 !== 'string' || !HEX64.test(m.tarSha256)) throw damaged('digest missing');
+  // A tar stream is always whole 512-byte blocks; anything else is not one we wrote.
+  if (m.tarBytes !== undefined && (!isByteCount(m.tarBytes) || m.tarBytes < 1024 || m.tarBytes % 512 !== 0)) {
+    throw damaged('uncompressed size invalid');
+  }
   if (!Array.isArray(m.parts) || m.parts.length === 0) throw damaged('no parts');
 
   const parts: ManifestPart[] = m.parts.map((raw, index) => {
@@ -84,6 +94,7 @@ export function parseManifest(
     createdAt: m.createdAt,
     plainBytes: m.plainBytes,
     tarSha256: m.tarSha256,
+    ...(m.tarBytes !== undefined ? { tarBytes: m.tarBytes as number } : {}),
     parts,
   };
 }
