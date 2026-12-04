@@ -202,7 +202,12 @@ export async function landLocalFileArtifact(options: {
     if (!options.destinationPeer) {
       throw new Error('Destination peer is required');
     }
-    const prefix = (options.peerPrefix || '').replace(/^\/+|\/+$/g, '');
+    // Drop empty segments (a doubled slash in the user's path) so the peer key
+    // never fails the store's key validation.
+    const prefix = (options.peerPrefix || '')
+      .split('/')
+      .filter((segment) => segment !== '')
+      .join('/');
     const objectKey = prefix ? `${prefix}/${archiveName}` : archiveName;
     const peer = options.destinationPeer;
     if (peer.status !== 'active') {

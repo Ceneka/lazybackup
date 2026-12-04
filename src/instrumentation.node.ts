@@ -42,7 +42,10 @@ export async function registerNode(): Promise<void> {
 
   console.log('🚀 Initializing server components...');
   const { sweepOrphanPeerUploadTemps } = await import('./lib/peer/capped-body');
-  const swept = await sweepOrphanPeerUploadTemps().catch(() => 0);
+  const { getPeerIncomingDir } = await import('./lib/peer/storage');
+  const swept = await sweepOrphanPeerUploadTemps(undefined, undefined, [
+    getPeerIncomingDir(),
+  ]).catch(() => 0);
   if (swept > 0) {
     console.log(`🧹 Removed ${swept} stale peer upload temp dir(s)`);
   }

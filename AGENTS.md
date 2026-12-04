@@ -198,6 +198,8 @@ CI publishes GHCR on `v*` tags only (`:latest` + `:vX.Y.Z`; amd64 and arm64 nati
 22. `/api/seed` is dev-only, replaces demo data, and generates a real ed25519 demo key when `ssh-keygen` exists (placeholder otherwise). Licensed under MIT (`LICENSE`).
 23. Tailscale is **not** bundled in the Docker image. Detect via LocalAPI socket or host CLI; optional `docker-compose.tailscale.yml` sidecar. Settings → Bro Space can fill `http://100.x:PORT`.
 24. Auth locks when an app password **or** ≥1 passkey is configured. Passkey login is public; registration requires a locked session (auth enabled + session), like token minting.
+25. Bro Space pairing trust: `peer_invites` has no kind, so an invite holder can be accepted as a full LazyBackup host even when the inviter meant a LazyBro. Re-pairs are kind-sticky (a LazyBro row never becomes a host row or the reverse), and a live LazyBro row is never re-attached by client id. Residual: an invite holder who presents a host row's URL or peer id can still re-claim it; the inviter trusts the invite recipient. `remote_client_id` holds only `sha256(clientId)` (hex, migrated in place); never store or return the raw value.
+26. Peer store budget: `MAX_PEER_OBJECTS` (20 000) counts files **and** folders, and writes are refused when free inodes would fall under 10 000 (skipped where statfs reports no inode counts). Keys: no empty or `.` segments, ≤ 1024 bytes, ≤ 32 segments; `destinationPath` is user-chosen, so those limits stay well above real prefixes. Upload temps stage in `<BACKUP_STORAGE_PATH>/peers/.incoming` (same filesystem, swept after 1 h), outside every peer namespace. Purging stored backups (`purgeStoredBackups`, `purgePeer`) needs a browser session; Bearer tokens get 403.
 
 ## Read first
 

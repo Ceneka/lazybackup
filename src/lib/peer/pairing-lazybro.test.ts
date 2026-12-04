@@ -20,11 +20,18 @@ process.env.BACKUP_STORAGE_PATH = path.join(dir, 'storage');
 const client = createClient({ url: `file:${dbPath}` });
 const testDb = drizzle(client, { schema });
 
+const realUrlGuard = await import('@/lib/net/url-guard-resolve');
 mock.module('@/lib/db', () => ({ db: testDb }));
+// Host-mode pairs resolve their URL; keep tests offline.
+mock.module('@/lib/net/url-guard-resolve', () => ({
+  ...realUrlGuard,
+  validatePeerUrlResolved: async (url: string) => ({ ok: true, url }),
+}));
 const { runMigration } = await import('@/lib/db/migrate');
 const pairing = await import('./pairing');
-const { generatePeerToken, hashInviteSecret } = await import('./tokens');
-const { peerInvites } = schema;
+const { generatePeerToken, hashInviteSecret, hashRemoteClientId } = await import('./tokens');
+const { peerInvites, peers } = schema;
+const { eq } = await import('drizzle-orm');
 
 const GB = 1024 * 1024 * 1024;
 const QUOTA_GB = 10;
@@ -59,7 +66,7 @@ async function createPendingInvite(id: string, secret: string): Promise<string> 
 
 async function pairAs(
   id: string,
-  acceptor: { peerId: string; clientId?: string }
+  acceptor: { peerId: string; clientId?: string; mode?: 'client' | 'host'; baseUrl?: string }
 ): Promise<string> {
   const secret = `secret-${id}`;
   const code = await createPendingInvite(id, secret);
@@ -68,7 +75,8 @@ async function pairAs(
     secret,
     acceptor: {
       peerId: acceptor.peerId,
-      mode: 'client',
+      mode: acceptor.mode ?? 'client',
+      ...(acceptor.baseUrl ? { baseUrl: acceptor.baseUrl } : {}),
       label: 'Their LazyBro',
       inboundToken: generatePeerToken().token,
       quotaBytes: QUOTA,
@@ -76,6 +84,11 @@ async function pairAs(
     },
   });
   return result.peerId;
+}
+
+/** Simulates the bro going offline: the host marks the row revoked. */
+async function disconnect(peerId: string): Promise<void> {
+  await pairing.revokePeer(peerId);
 }
 
 beforeAll(async () => {
@@ -93,23 +106,44 @@ afterAll(async () => {
 });
 
 describe('re-pairing a LazyBro by stable client id', () => {
-  test('a new pairing stores the client id', async () => {
+  test('a new pairing stores only the SHA-256 of the client id', async () => {
     const clientId = newClientId();
     const peerId = await pairAs(uniq('inv'), { peerId: uniq('bro'), clientId });
     const row = await pairing.findPeerRow(peerId);
-    expect(row?.remoteClientId).toBe(clientId);
+    expect(row?.remoteClientId).toBe(hashRemoteClientId(clientId));
+    expect(row?.remoteClientId).not.toBe(clientId);
+    expect(row?.remoteClientId).toMatch(/^[0-9a-f]{64}$/);
     expect(row?.remoteBaseUrl).toBe('');
   });
 
-  test('re-pair with the same client id reuses the row even when the bro changed its peer id', async () => {
+  test('a disconnected bro re-pairs onto its own row and namespace, even with a new peer id', async () => {
     const clientId = newClientId();
     const original = await pairAs(uniq('inv'), { peerId: uniq('bro-old'), clientId });
+    await disconnect(original);
     const newPeerId = uniq('bro-new');
     const again = await pairAs(uniq('inv'), { peerId: newPeerId, clientId });
     expect(again).toBe(original);
     const row = await pairing.findPeerRow(again);
+    expect(row?.status).toBe('active');
     expect(row?.remotePeerId).toBe(newPeerId);
-    expect(row?.remoteClientId).toBe(clientId);
+    expect(row?.remoteClientId).toBe(hashRemoteClientId(clientId));
+  });
+
+  test('a live row is never taken over by a second request presenting the same client id', async () => {
+    const clientId = newClientId();
+    const victimPeer = uniq('bro-victim');
+    const victim = await pairAs(uniq('inv'), { peerId: victimPeer, clientId });
+    const before = await pairing.findPeerRow(victim);
+
+    const attacker = await pairAs(uniq('inv'), { peerId: uniq('bro-attacker'), clientId });
+    expect(attacker).not.toBe(victim);
+
+    const after = await pairing.findPeerRow(victim);
+    expect(after?.status).toBe('active');
+    expect(after?.remotePeerId).toBe(victimPeer);
+    expect(after?.outboundToken).toBe(before?.outboundToken);
+    expect(after?.inboundTokenHash).toBe(before?.inboundTokenHash);
+    expect(after?.remoteClientId).toBe(hashRemoteClientId(clientId));
   });
 
   test('an old bro without a client id still matches by its peer id and keeps the stored client id', async () => {
@@ -118,7 +152,24 @@ describe('re-pairing a LazyBro by stable client id', () => {
     const original = await pairAs(uniq('inv'), { peerId, clientId });
     const again = await pairAs(uniq('inv'), { peerId });
     expect(again).toBe(original);
-    expect((await pairing.findPeerRow(again))?.remoteClientId).toBe(clientId);
+    expect((await pairing.findPeerRow(again))?.remoteClientId).toBe(hashRemoteClientId(clientId));
+  });
+
+  test('a different client id does not take over a live row that shares the peer id', async () => {
+    const peerId = uniq('bro-fallback');
+    const original = await pairAs(uniq('inv'), { peerId, clientId: newClientId() });
+    const again = await pairAs(uniq('inv'), { peerId, clientId: newClientId() });
+    expect(again).not.toBe(original);
+    expect((await pairing.findPeerRow(original))?.status).toBe('active');
+  });
+
+  test('a disconnected row with a different client id is not reclaimed by peer id', async () => {
+    const peerId = uniq('bro-stale');
+    const original = await pairAs(uniq('inv'), { peerId, clientId: newClientId() });
+    await disconnect(original);
+    const again = await pairAs(uniq('inv'), { peerId, clientId: newClientId() });
+    expect(again).not.toBe(original);
+    expect((await pairing.findPeerRow(original))?.status).toBe('revoked');
   });
 
   test('an unknown client id and unknown peer id is a new friend', async () => {
@@ -127,16 +178,76 @@ describe('re-pairing a LazyBro by stable client id', () => {
     expect(other).not.toBe(existing);
   });
 
-  test('an unknown client id falls back to the peer id match (existing behaviour)', async () => {
-    const peerId = uniq('bro-fallback');
-    const original = await pairAs(uniq('inv'), { peerId, clientId: newClientId() });
-    const again = await pairAs(uniq('inv'), { peerId, clientId: newClientId() });
-    expect(again).toBe(original);
-  });
-
   test('a friend without a client id gets no client id stored', async () => {
     const peerId = await pairAs(uniq('inv'), { peerId: uniq('bro-none') });
     expect((await pairing.findPeerRow(peerId))?.remoteClientId).toBeNull();
+  });
+
+  test('kind is sticky: a LazyBro row is never re-paired as a full LazyBackup host', async () => {
+    const peerId = uniq('bro-kind');
+    const clientId = newClientId();
+    const lazybro = await pairAs(uniq('inv'), { peerId, clientId });
+    await disconnect(lazybro);
+    const host = await pairAs(uniq('inv'), {
+      peerId,
+      mode: 'host',
+      baseUrl: 'https://friend.example',
+    });
+    expect(host).not.toBe(lazybro);
+    expect((await pairing.findPeerRow(lazybro))?.remoteBaseUrl).toBe('');
+    expect((await pairing.findPeerRow(lazybro))?.status).toBe('revoked');
+    expect((await pairing.findPeerRow(host))?.remoteBaseUrl).toBe('https://friend.example');
+  });
+
+  test('kind is sticky: a full LazyBackup host row is never re-paired as a LazyBro', async () => {
+    const peerId = uniq('host-kind');
+    const host = await pairAs(uniq('inv'), {
+      peerId,
+      mode: 'host',
+      baseUrl: 'https://kind-host.example',
+    });
+    await disconnect(host);
+    const lazybro = await pairAs(uniq('inv'), { peerId, clientId: newClientId() });
+    expect(lazybro).not.toBe(host);
+    expect((await pairing.findPeerRow(host))?.remoteBaseUrl).toBe('https://kind-host.example');
+  });
+
+  test('a legacy row with no stored client id is adopted by its peer id and gains the hash', async () => {
+    const peerId = uniq('bro-adopt');
+    const legacy = await pairAs(uniq('inv'), { peerId });
+    expect((await pairing.findPeerRow(legacy))?.remoteClientId).toBeNull();
+    const clientId = newClientId();
+    const adopted = await pairAs(uniq('inv'), { peerId, clientId });
+    expect(adopted).toBe(legacy);
+    expect((await pairing.findPeerRow(adopted))?.remoteClientId).toBe(hashRemoteClientId(clientId));
+  });
+});
+
+describe('remote client id migration', () => {
+  test('plaintext 43-char client ids are hashed in place, once', async () => {
+    const plain = newClientId();
+    const id = uniq('bro-plain');
+    await testDb.insert(peers).values({
+      id,
+      name: 'Legacy bro',
+      remoteBaseUrl: '',
+      remotePeerId: uniq('remote'),
+      inboundTokenHash: 'x'.repeat(64),
+      inboundTokenPrefix: 'lbpeer_x',
+      quotaBytes: QUOTA,
+      status: 'active',
+      remoteClientId: plain,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    await runMigration();
+    const once = await testDb.query.peers.findFirst({ where: eq(peers.id, id) });
+    expect(once?.remoteClientId).toBe(hashRemoteClientId(plain));
+
+    await runMigration();
+    const twice = await testDb.query.peers.findFirst({ where: eq(peers.id, id) });
+    expect(twice?.remoteClientId).toBe(hashRemoteClientId(plain));
   });
 });
 
