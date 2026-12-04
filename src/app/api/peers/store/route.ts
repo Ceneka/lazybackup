@@ -1,14 +1,22 @@
-import { verifyPeerBearer } from '@/lib/peer/pairing';
+import { authenticatePeerBearer, touchPeerSeen } from '@/lib/peer/pairing';
 import {
   deletePeerObjectFile,
   ingestPeerObjectUpload,
-  listPeerObjects,
+  listPeerObjectsPage,
   openPeerObjectStream,
 } from '@/lib/peer/storage';
 import {
   assertDeclaredUploadSize,
+  PeerUploadLimitError,
 } from '@/lib/peer/upload-limit';
 import { publicUploadErrorMessage } from '@/lib/peer/upload-errors';
+import {
+  assertLazybroStoreKey,
+  decodeStoreCursor,
+  effectiveStoreLimitBytes,
+  isLazybroPeer,
+  parseStoreListLimit,
+} from '@/lib/peer/store-policy';
 import { NextRequest, NextResponse } from 'next/server';
 import { Readable } from 'stream';
 
@@ -16,34 +24,64 @@ import { Readable } from 'stream';
  * Peer opaque object store.
  * Auth: Bearer lbpeer_… (inbound token for this peer).
  *
- * GET    /api/peers/store              — list objects (metadata)
- * PUT    /api/peers/store?key=…        — upload body
- * GET    /api/peers/store?key=…        — download
- * DELETE /api/peers/store?key=…        — delete
+ * GET    /api/peers/store                       — list objects (metadata)
+ *          ?prefix=…&limit=…&cursor=…           — optional page of a key-sorted listing
+ * PUT    /api/peers/store?key=…                 — upload body
+ *          X-Lazybro-Create-Only: 1             — 409 if the key already exists
+ *          X-Lazybro-Sha256: <hex>              — 422 (nothing stored) on mismatch
+ * GET    /api/peers/store?key=…                 — download
+ * DELETE /api/peers/store?key=…                 — delete (prunes empty folders)
+ * POST   /api/peers/store/delete                — batch delete {keys: string[]}
+ *
+ * LazyBro peers may only write the `v1/f/…` and `v1/k/…` layout (see store-policy.ts),
+ * and nothing is written while the owner has paused backups (`accept_backups = 0`).
  */
 
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
 async function requirePeer(request: NextRequest) {
-  const peer = await verifyPeerBearer(request.headers.get('authorization'));
-  if (!peer) {
+  const auth = await authenticatePeerBearer(request.headers.get('authorization'));
+  if (!auth) {
     return { error: NextResponse.json({ error: 'Unauthorized peer' }, { status: 401 }) };
   }
-  return { peer };
+  return { peer: auth.peer };
+}
+
+function errorResponse(error: unknown): NextResponse {
+  const { status, message } = publicUploadErrorMessage(error);
+  return NextResponse.json({ error: message }, { status });
 }
 
 export async function GET(request: NextRequest) {
   const auth = await requirePeer(request);
   if ('error' in auth && auth.error) return auth.error;
   const peer = auth.peer!;
+  await touchPeerSeen(peer.id);
 
-  const key = request.nextUrl.searchParams.get('key');
+  const params = request.nextUrl.searchParams;
+  const key = params.get('key');
   if (!key) {
-    const objects = await listPeerObjects(peer.id);
-    return NextResponse.json({
-      peerId: peer.id,
-      quotaBytes: peer.quotaBytes,
-      usedBytes: peer.usedBytes,
-      objects,
-    });
+    try {
+      const prefix = params.get('prefix') ?? undefined;
+      const limit = parseStoreListLimit(params.get('limit'));
+      const cursor = params.get('cursor');
+      const page = await listPeerObjectsPage(peer.id, {
+        prefix: prefix || undefined,
+        after: cursor ? decodeStoreCursor(cursor) : undefined,
+        limit,
+      });
+      return NextResponse.json({
+        peerId: peer.id,
+        quotaBytes: peer.quotaBytes,
+        usedBytes: peer.usedBytes,
+        storeLimitBytes: effectiveStoreLimitBytes(peer.quotaBytes, peer.storeLimitBytes),
+        acceptBackups: peer.acceptBackups !== false,
+        objects: page.objects,
+        nextCursor: page.nextCursor,
+      });
+    } catch (error) {
+      return errorResponse(error);
+    }
   }
 
   try {
@@ -71,22 +109,46 @@ export async function PUT(request: NextRequest) {
   }
 
   try {
+    if (isLazybroPeer(peer)) {
+      // Checked on the raw key, before any normalisation, so only the exact layout passes.
+      assertLazybroStoreKey(key);
+    }
+    if (peer.acceptBackups === false) {
+      throw new PeerUploadLimitError('Your friend paused backups to their LazyBackup', 403);
+    }
+
+    const sha256Header = request.headers.get('x-lazybro-sha256');
+    let expectedSha256: string | undefined;
+    if (sha256Header !== null) {
+      const normalized = sha256Header.trim().toLowerCase();
+      if (!SHA256_HEX.test(normalized)) {
+        throw new PeerUploadLimitError('X-Lazybro-Sha256 must be 64 hex characters', 400);
+      }
+      expectedSha256 = normalized;
+    }
+    const createOnly = request.headers.get('x-lazybro-create-only') === '1';
+
+    const storeLimit = effectiveStoreLimitBytes(peer.quotaBytes, peer.storeLimitBytes);
     const declaredBytes = assertDeclaredUploadSize({
       contentLengthHeader: request.headers.get('content-length'),
-      quotaBytes: peer.quotaBytes,
+      quotaBytes: storeLimit,
     });
     const result = await ingestPeerObjectUpload({
       peerId: peer.id,
       objectKey: key,
-      quotaBytes: peer.quotaBytes,
+      quotaBytes: storeLimit,
       declaredBytes,
       body: request.body,
+      createOnly,
+      expectedSha256,
     });
+    await touchPeerSeen(peer.id);
     return NextResponse.json(result);
   } catch (error) {
-    console.error('Peer store PUT failed:', error);
-    const { status, message } = publicUploadErrorMessage(error);
-    return NextResponse.json({ error: message }, { status });
+    if (!(error instanceof PeerUploadLimitError)) {
+      console.error('Peer store PUT failed:', error);
+    }
+    return errorResponse(error);
   }
 }
 
@@ -100,6 +162,11 @@ export async function DELETE(request: NextRequest) {
     return NextResponse.json({ error: 'key query parameter is required' }, { status: 400 });
   }
 
-  const result = await deletePeerObjectFile(peer.id, key);
-  return NextResponse.json(result);
+  try {
+    const result = await deletePeerObjectFile(peer.id, key);
+    await touchPeerSeen(peer.id);
+    return NextResponse.json(result);
+  } catch (error) {
+    return errorResponse(error);
+  }
 }

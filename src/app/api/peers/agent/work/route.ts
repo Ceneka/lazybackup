@@ -7,6 +7,7 @@ import { isInventoryPending } from '@/lib/peer/inventory';
 import { listOpenRecallsForPeer } from '@/lib/peer/recall';
 import { PEER_RECALL_CHUNK_MAX_BYTES } from '@/lib/peer/recall-chunk';
 import { listPendingDeletesForWork } from '@/lib/peer/retention';
+import { effectiveStoreLimitBytes } from '@/lib/peer/store-policy';
 import { listStagedObjects, stagingUsedBytes } from '@/lib/peer/staging';
 import { NextRequest, NextResponse } from 'next/server';
 
@@ -37,6 +38,11 @@ export async function GET(request: NextRequest) {
     quotaBytes: peer.quotaBytes,
     usedBytes: peer.usedBytes,
     stagedBytes,
+    /** Owner-facing store limit (agreed quota, lowered by the owner cap) and pause switch. */
+    storeLimitBytes: effectiveStoreLimitBytes(peer.quotaBytes, peer.storeLimitBytes),
+    acceptBackups: peer.acceptBackups !== false,
+    /** Bytes this host currently stores for the peer (its usedBytes). */
+    storedBytes: peer.usedBytes,
     pulls: advertisedPulls.map((p) => ({ key: p.key, size: p.size, mtime: p.mtime })),
     recalls,
     deletes,

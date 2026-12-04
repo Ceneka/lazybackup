@@ -18,6 +18,14 @@ describe('publicUploadErrorMessage', () => {
     ).toMatch(/SHA-256 mismatch/);
   });
 
+  test('passes the object-count limit message through so LazyBro can show it', () => {
+    expect(
+      publicUploadErrorMessage(
+        new Error('Peer object limit reached (20000 files); delete old objects first'),
+      ).message
+    ).toMatch(/Peer object limit reached/);
+  });
+
   test('hides filesystem paths from raw fs errors', () => {
     const result = publicUploadErrorMessage(
       new Error(

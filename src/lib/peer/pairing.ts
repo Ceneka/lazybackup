@@ -186,9 +186,18 @@ async function assertNotOwnInvite(payload: InvitePayload, ourBaseUrl: string): P
 }
 
 async function findExistingPeerForRemote(options: {
+  remoteClientId?: string | null;
   remotePeerId?: string | null;
   remoteBaseUrl?: string | null;
 }): Promise<typeof peers.$inferSelect | null> {
+  // The stable client id wins: a LazyBro that changed its peer id still maps
+  // onto its existing row and therefore its stored namespace.
+  if (options.remoteClientId) {
+    const byClient = await db.query.peers.findFirst({
+      where: eq(peers.remoteClientId, options.remoteClientId),
+    });
+    if (byClient) return byClient;
+  }
   if (options.remotePeerId) {
     const byId = await db.query.peers.findFirst({
       where: eq(peers.remotePeerId, options.remotePeerId),
@@ -674,6 +683,8 @@ export async function completePairFromAcceptor(body: {
     label: string;
     inboundToken: string;
     quotaBytes: number;
+    /** Stable LazyBro client id (base64url, 43 chars). Optional for older clients. */
+    clientId?: string;
   };
 }): Promise<{
   peerId: string;
@@ -733,6 +744,7 @@ export async function completePairFromAcceptor(body: {
   // Re-pairing the same remote instance updates its row instead of creating a
   // duplicate (the acceptor may have rotated its token/keys).
   const existing = await findExistingPeerForRemote({
+    remoteClientId: body.acceptor.clientId,
     remotePeerId: body.acceptor.peerId,
     remoteBaseUrl: storedAcceptorUrl,
   });
@@ -741,6 +753,8 @@ export async function completePairFromAcceptor(body: {
     name: body.acceptor.label || 'Bro',
     remoteBaseUrl: storedAcceptorUrl,
     remotePeerId: body.acceptor.peerId,
+    // Only set when the friend sends one; an old client keeps the stored value.
+    ...(body.acceptor.clientId ? { remoteClientId: body.acceptor.clientId } : {}),
     outboundToken: body.acceptor.inboundToken,
     inboundToken: ourInbound.token,
     inboundTokenHash: ourInbound.hash,
@@ -931,4 +945,38 @@ export async function markRemoteDisconnected(peerId: string): Promise<void> {
       updatedAt: now,
     })
     .where(eq(peers.id, peerId));
+}
+
+/** Owner cap on what a friend may store here (GB → bytes); null restores the agreed quota. */
+export async function setPeerStoreLimit(
+  peerId: string,
+  storeLimitGb: number | null
+): Promise<PeerPublic | null> {
+  const row = await db.query.peers.findFirst({ where: eq(peers.id, peerId) });
+  if (!row) return null;
+  const storeLimitBytes = storeLimitGb == null ? null : gbToBytes(storeLimitGb);
+  const [updated] = await db
+    .update(peers)
+    .set({ storeLimitBytes, updatedAt: new Date() })
+    .where(eq(peers.id, peerId))
+    .returning();
+  return updated ? redactPeer(updated) : null;
+}
+
+/** Owner switch: `false` makes the friend's uploads fail with 403 until re-enabled. */
+export async function setPeerAcceptBackups(
+  peerId: string,
+  enabled: boolean
+): Promise<PeerPublic | null> {
+  const [updated] = await db
+    .update(peers)
+    .set({ acceptBackups: enabled, updatedAt: new Date() })
+    .where(eq(peers.id, peerId))
+    .returning();
+  return updated ? redactPeer(updated) : null;
+}
+
+export async function findPeerRow(peerId: string): Promise<typeof peers.$inferSelect | null> {
+  const row = await db.query.peers.findFirst({ where: eq(peers.id, peerId) });
+  return row ?? null;
 }

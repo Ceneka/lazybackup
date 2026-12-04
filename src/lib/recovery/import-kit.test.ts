@@ -44,6 +44,9 @@ await client.execute(`
     purge_after INTEGER,
     inventory_requested_at INTEGER,
     inventory_reported_at INTEGER,
+    store_limit_bytes INTEGER,
+    accept_backups INTEGER NOT NULL DEFAULT 1,
+    remote_client_id TEXT,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
     updated_at INTEGER NOT NULL DEFAULT (unixepoch())
   )

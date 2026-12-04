@@ -8,6 +8,7 @@ import {
   acceptInvite,
   cancelInvite,
   createInvite,
+  findPeerRow,
   getInstanceBaseUrl,
   listInvites,
   listPeers,
@@ -17,10 +18,13 @@ import {
   renamePeer,
   revokePeer,
   setInstanceBaseUrl,
+  setPeerAcceptBackups,
+  setPeerStoreLimit,
 } from '@/lib/peer/pairing';
 import { requestPeerInventory } from '@/lib/peer/inventory';
+import { peerStoredBySummary, purgePeerStoredBackups } from '@/lib/peer/storage';
 import { syncPeerNow } from '@/lib/peer/sync-worker';
-import { bytesToGb } from '@/lib/peer/types';
+import { bytesToGb, type PeerPublic } from '@/lib/peer/types';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
@@ -48,10 +52,13 @@ export async function GET(request: NextRequest) {
     ]);
     return NextResponse.json({
       instanceBaseUrl,
-      peers: peerList.map((p) => ({
-        ...p,
-        quotaGb: Math.round(bytesToGb(p.quotaBytes) * 100) / 100,
-      })),
+      peers: await Promise.all(
+        peerList.map(async (p) => ({
+          ...p,
+          quotaGb: Math.round(bytesToGb(p.quotaBytes) * 100) / 100,
+          storedBy: await peerStoredBySummary(p.id).catch(() => EMPTY_STORED_BY),
+        }))
+      ),
       /** Removed friends whose stored copies are kept until `purgeAfter`. */
       removedPeers: removedList.map((p) => ({
         ...p,
@@ -73,6 +80,13 @@ export async function GET(request: NextRequest) {
     console.error('Failed to list peers:', error);
     return NextResponse.json({ error: 'Failed to list peers' }, { status: 500 });
   }
+}
+
+const EMPTY_STORED_BY = { folders: 0, versions: 0, bytes: 0, lastUploadAt: null } as const;
+
+/** Peer row for the UI: quota in GB next to the raw bytes. */
+function withQuotaGb(peer: PeerPublic) {
+  return { ...peer, quotaGb: Math.round(bytesToGb(peer.quotaBytes) * 100) / 100 };
 }
 
 const postSchema = z.discriminatedUnion('action', [
@@ -125,6 +139,21 @@ const postSchema = z.discriminatedUnion('action', [
   }),
   z.object({
     action: z.literal('requestInventory'),
+    peerId: z.string().min(1),
+  }),
+  z.object({
+    action: z.literal('setStoreLimit'),
+    peerId: z.string().min(1),
+    /** Owner cap in GB; null restores the agreed quota. */
+    storeLimitGb: z.number().positive().max(100000).nullable(),
+  }),
+  z.object({
+    action: z.literal('setAcceptBackups'),
+    peerId: z.string().min(1),
+    enabled: z.boolean(),
+  }),
+  z.object({
+    action: z.literal('purgeStoredBackups'),
     peerId: z.string().min(1),
   }),
 ]);
@@ -227,6 +256,30 @@ export async function POST(request: NextRequest) {
     if (body.action === 'requestInventory') {
       await requestPeerInventory(body.peerId);
       return NextResponse.json({ ok: true });
+    }
+
+    if (body.action === 'setStoreLimit') {
+      const peer = await setPeerStoreLimit(body.peerId, body.storeLimitGb);
+      if (!peer) {
+        return NextResponse.json({ error: 'Peer not found' }, { status: 404 });
+      }
+      return NextResponse.json({ peer: withQuotaGb(peer) });
+    }
+
+    if (body.action === 'setAcceptBackups') {
+      const peer = await setPeerAcceptBackups(body.peerId, body.enabled);
+      if (!peer) {
+        return NextResponse.json({ error: 'Peer not found' }, { status: 404 });
+      }
+      return NextResponse.json({ peer: withQuotaGb(peer) });
+    }
+
+    if (body.action === 'purgeStoredBackups') {
+      if (!(await findPeerRow(body.peerId))) {
+        return NextResponse.json({ error: 'Peer not found' }, { status: 404 });
+      }
+      const result = await purgePeerStoredBackups(body.peerId);
+      return NextResponse.json({ purged: true, usedBytes: result.usedBytes });
     }
 
     await revokePeer(body.peerId);
