@@ -1,11 +1,12 @@
 // The sections of the main screen, in navigation order.
 //
-// Extension point: to add a section (e.g. "My backups"), add an entry here, a
-// case in renderSection() in components/Shell.tsx, and an icon in Icons.tsx.
+// Extension point: to add a section, add an entry here, a case in
+// SectionContent (screens/SectionContent.tsx), and an icon in Icons.tsx.
 // The tab bar, sidebar, keyboard navigation and remembered choice pick it up.
 
 export const SECTIONS = [
   { id: 'overview', label: 'Overview', icon: 'overview' },
+  { id: 'own', label: 'My backups', icon: 'folder' },
   { id: 'settings', label: 'Settings', icon: 'settings' },
   { id: 'about', label: 'About', icon: 'about' },
 ] as const;

@@ -29,6 +29,7 @@ fn main() {
             commands::get_update,
             commands::install_update,
             commands::pick_folder,
+            commands::save_text_file,
         ])
         .manage(state::Shared::default())
         .setup(|app| {

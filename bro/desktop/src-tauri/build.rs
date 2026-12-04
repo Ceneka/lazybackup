@@ -5,6 +5,7 @@ fn main() {
             "get_update",
             "install_update",
             "pick_folder",
+            "save_text_file",
         ]));
     tauri_build::try_build(attributes).expect("failed to run tauri-build");
 }

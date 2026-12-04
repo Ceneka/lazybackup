@@ -1,5 +1,7 @@
 // Shapes of the local agent API (src/main.ts, src/sync.ts, src/folders.ts, src/autostart.ts).
 
+import type { OwnJob } from './own';
+
 export type ActivityKind = 'idle' | 'checking' | 'downloading' | 'uploading' | 'deleting';
 
 export type SyncActivity = {
@@ -63,6 +65,13 @@ export type UpdateInfo = {
   downloadUrl: string | null;
 };
 
+/** Summary of "My backups" for the status payload (optional: older agents omit it). */
+export type OwnSummary = {
+  folders: number;
+  keyConfirmed: boolean;
+  runningJob: OwnJob | null;
+};
+
 export type BroStatus = {
   version: string;
   logPath: string;
@@ -73,6 +82,7 @@ export type BroStatus = {
   desktop: boolean;
   diskFreeBytes: number | null;
   update?: UpdateInfo | null;
+  own?: OwnSummary;
 };
 
 export type FolderSuggestion = {

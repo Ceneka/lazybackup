@@ -1,0 +1,140 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { ApiError } from './api';
+import {
+  folderTitle,
+  hasActiveJobs,
+  hostUsage,
+  jobPercent,
+  keyNeedsSetup,
+  KEY_BACKUP_REQUIRED,
+  ownApi,
+} from './own';
+import { createOwnFake, FAKE_SECRET, type OwnFake } from '../testing/own-fake';
+
+let fake: OwnFake;
+
+beforeEach(() => {
+  (globalThis as { localApiToken?: string }).localApiToken = 'tok-own';
+  fake = createOwnFake();
+  fake.install();
+});
+
+afterEach(() => {
+  fake.uninstall();
+  delete (globalThis as { localApiToken?: string }).localApiToken;
+});
+
+describe('own-backups client: requests', () => {
+  test('mutations send the token, the CSRF header and a JSON body', async () => {
+    await ownApi.createFolder({ path: '/home/me/Photos', label: 'Photos', keep: 3, schedule: { kind: 'daily', time: '03:00' } });
+    const call = fake.calls[0];
+    expect(call.method).toBe('POST');
+    expect(call.path).toBe('/api/own/folders');
+    expect(call.token).toBe('tok-own');
+    expect(call.csrf).toBe('1');
+    expect(call.body).toEqual({ path: '/home/me/Photos', label: 'Photos', keep: 3, schedule: { kind: 'daily', time: '03:00' } });
+  });
+
+  test('folder ids are encoded and the delete says whether to remove the host copies', async () => {
+    const folder = await ownApi.createFolder({ path: '/a' });
+    await ownApi.deleteFolder(folder.id, true);
+    expect(fake.calls.at(-1)).toMatchObject({ method: 'DELETE', path: `/api/own/folders/${folder.id}`, body: { deleteRemote: true } });
+  });
+
+  test('versions asks the agent to refresh from the host by default', async () => {
+    const folder = await ownApi.createFolder({ path: '/a' });
+    await ownApi.versions(folder.id);
+    expect(fake.calls.at(-1)?.path).toBe(`/api/own/folders/${folder.id}/versions?refresh=1`);
+  });
+
+  test('the key export sends the passphrase and returns the file to save', async () => {
+    const exported = await ownApi.exportKey('correct horse battery');
+    expect(exported.filename).toBe('lazybro-key.age');
+    expect(exported.content).toContain('BEGIN AGE ENCRYPTED FILE');
+    expect(fake.calls.at(-1)?.body).toEqual({ passphrase: 'correct horse battery' });
+  });
+});
+
+describe('own-backups client: errors keep their code', () => {
+  test('a backup before the key is confirmed carries key_backup_required', async () => {
+    const folder = await ownApi.createFolder({ path: '/a' });
+    const error = await ownApi.startBackup(folder.id).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).code).toBe(KEY_BACKUP_REQUIRED);
+    expect((error as Error).message).toBe('Save your backup key first.');
+  });
+
+  test('a wrong last-four answer is refused by the agent', async () => {
+    await ownApi.revealKey();
+    const error = await ownApi.confirmKey('0000').catch((e: unknown) => e);
+    expect((error as ApiError).code).toBe('key_mismatch');
+  });
+
+  test('a restore into a non-empty folder explains itself', async () => {
+    const error = await ownApi.restoreVersion('v1', '/taken').catch((e: unknown) => e);
+    expect((error as Error).message).toBe('That folder already has files in it.');
+  });
+});
+
+describe('own-backups client: a whole key flow against the fake', () => {
+  test('reveal, then confirm with the last four, unlocks backups', async () => {
+    const folder = await ownApi.createFolder({ path: '/home/me/Documents' });
+    const before = await ownApi.state();
+    expect(before.key.confirmedAt).toBeNull();
+    expect(keyNeedsSetup(before.key)).toBe(true);
+
+    const { secretKey } = await ownApi.revealKey();
+    expect(secretKey).toBe(FAKE_SECRET);
+    await ownApi.confirmKey(secretKey.slice(-4));
+
+    const after = await ownApi.state();
+    expect(keyNeedsSetup(after.key)).toBe(false);
+    const { jobId } = await ownApi.startBackup(folder.id);
+    expect((await ownApi.job(jobId)).kind).toBe('backup');
+  });
+
+  test('a restore job reports done and the job endpoint answers for it', async () => {
+    const { jobId } = await ownApi.restoreVersion('v9', '/home/me/Restored');
+    const job = await ownApi.job(jobId);
+    expect(job).toMatchObject({ kind: 'restore', versionId: 'v9', state: 'done' });
+  });
+
+  test('an import is sent as the pasted key, with replace only when asked', async () => {
+    await ownApi.importKey({ secretKey: FAKE_SECRET });
+    expect(fake.calls.at(-1)?.body).toEqual({ secretKey: FAKE_SECRET });
+    await ownApi.importKey({ content: 'armored', passphrase: 'pw', replace: true });
+    expect(fake.calls.at(-1)?.body).toEqual({ content: 'armored', passphrase: 'pw', replace: true });
+  });
+});
+
+describe('own-backups view helpers', () => {
+  test('host usage uses the store limit, then the quota, and caps the bar at 100', () => {
+    expect(hostUsage({ name: 'Sam', usedBytes: 50, quotaBytes: 200, storeLimitBytes: 100, acceptBackups: true })).toEqual({
+      used: 50,
+      limit: 100,
+      percent: 50,
+    });
+    expect(hostUsage({ name: 'Sam', usedBytes: 50, quotaBytes: 200, storeLimitBytes: 0, acceptBackups: true }).limit).toBe(200);
+    expect(hostUsage({ name: 'Sam', usedBytes: 300, quotaBytes: 0, storeLimitBytes: 100, acceptBackups: true }).percent).toBe(100);
+    expect(hostUsage({ name: 'Sam', usedBytes: 9, quotaBytes: 0, storeLimitBytes: 0, acceptBackups: true }).limit).toBe(0);
+  });
+
+  test('a folder is named by its label, else its last path segment', () => {
+    expect(folderTitle({ label: 'Photos', path: '/x/Pictures' })).toBe('Photos');
+    expect(folderTitle({ label: '  ', path: '/home/me/Pictures/' })).toBe('Pictures');
+    expect(folderTitle({ label: '', path: 'C:\\Users\\me\\Docs' })).toBe('Docs');
+  });
+
+  test('job progress is a percentage only when the total is known', () => {
+    expect(jobPercent({ bytesDone: 25, bytesTotal: 100 })).toBe(25);
+    expect(jobPercent({ bytesDone: 500, bytesTotal: 100 })).toBe(100);
+    expect(jobPercent({ bytesDone: 0, bytesTotal: 0 })).toBeNull();
+  });
+
+  test('only queued or running jobs count as active', () => {
+    const base = { jobId: 'j', kind: 'backup' as const, folderId: null, versionId: null, phase: null, bytesDone: 0, bytesTotal: 0, error: null, startedAt: null, finishedAt: null };
+    expect(hasActiveJobs({ jobs: [{ ...base, state: 'done' }] })).toBe(false);
+    expect(hasActiveJobs({ jobs: [{ ...base, state: 'running' }] })).toBe(true);
+    expect(hasActiveJobs(null)).toBe(false);
+  });
+});

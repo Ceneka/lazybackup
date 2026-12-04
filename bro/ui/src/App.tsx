@@ -119,6 +119,7 @@ export function App() {
           <StatusHeader
             status={status}
             view={view}
+            compact={section !== 'overview'}
             onDisconnect={openDisconnect}
           />
         }
@@ -133,6 +134,7 @@ export function App() {
               void refresh();
             }}
             onStopped={onStopped}
+            onOpenSection={chooseSection}
           />
         </SectionPanel>
       </Shell>
