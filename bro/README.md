@@ -73,9 +73,14 @@ Once backups are stored, changing the folder is locked: moving the folder withou
 - **“…need more space than you agreed to lend”** — your friend’s backups reached the limit you agreed on. Ask them to keep fewer backups, or agree on a bigger limit (they create a new invite). LazyBro won’t receive new backups until there is room.
 - **“This disk is full”** — the disk holding your folder ran out of space. Free some up; LazyBro retries automatically.
 - **“Your friend removed this connection”** — ask them for a new invite, then disconnect here and connect again.
-- **“Port 3789 is in use by another program (or a LazyBro that is not responding)”** (in `lazybro.log`) — something else holds the port, or an old LazyBro is hung. Close that program or quit the old LazyBro, then start LazyBro again. “LazyBro is already running at …” is the normal message when a working LazyBro is found.
+- **“Port 3789 is in use by another program (or a LazyBro that is not responding)”** (in `lazybro.log`) — something else holds the port, or an old LazyBro is hung. Close that program or quit the old LazyBro, then start LazyBro again. “LazyBro is already running at …” is the normal message when a working LazyBro is found. The desktop app does not stop on a busy port: it uses another free port for that run.
+- **“Another LazyBro (pid N) is using … but not responding”** (in `lazybro.log`) — the data folder has a `lazybro.lock` file (it names the pid and URL of the LazyBro that uses the folder), and that process does not answer. Two copies never share one data folder. End the process (Task Manager on Windows, Activity Monitor on macOS, `kill` on Linux), then start LazyBro again. After a crash, the next start removes the stale lock by itself; delete `lazybro.lock` by hand only when LazyBro refuses to start and no LazyBro process is running.
 
 Data lives in `~/.local/share/lazybro` (Linux), `~/Library/Application Support/LazyBro` (macOS), or `%APPDATA%\LazyBro` (Windows). The folder you share is separate and is the only place backup files are stored.
+
+## Updates
+
+Once a day, LazyBro checks GitHub for a newer release (about 30 seconds after it starts). The result is in `GET /api/status` under `update`. Set `LAZYBRO_UPDATE_CHECK=0` in the environment to turn the check off. Nothing else is sent to GitHub.
 
 ## Build binaries
 

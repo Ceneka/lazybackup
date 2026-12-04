@@ -12,6 +12,7 @@ export type DesktopEvent =
   | { event: 'ready'; url: string; token: string }
   | { event: 'already-running'; url: string; token: string }
   | { event: 'port-in-use'; port: number }
+  | { event: 'locked'; pid: number }
 
 export function isDesktopMode(
   env: { LAZYBRO_DESKTOP?: string } = { LAZYBRO_DESKTOP: process.env.LAZYBRO_DESKTOP }

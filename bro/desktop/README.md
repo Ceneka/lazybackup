@@ -96,9 +96,12 @@ machine or in CI.
 - **Crashes**: if the agent exits non-zero it is restarted after 2 s, 5 s, 15 s and
   30 s. After 5 crashes in 10 minutes the shell stops restarting and shows a dialog
   pointing at `lazybro.log` in the data directory.
-- **Attached mode**: if a LazyBro is already serving on the port, the shell attaches to
-  it instead of starting a second agent. It checks `/api/health` every 30 s and quits if
-  the agent stops answering.
+- **Attached mode**: if a LazyBro is already serving the same data folder, the shell
+  attaches to it instead of starting a second agent. It checks `/api/health` every 30 s
+  and quits if the agent stops answering.
+- **Port**: the agent tries its usual port (3789 unless `config.json` says otherwise). If
+  that port is busy, it listens on a free port for this run and reports that port in
+  `ready`. The chosen port is not saved, so the next start tries the usual port again.
 
 The shell's own diagnostics go to stderr, which is hidden in Windows release builds.
 The agent's log file is the place to look.
@@ -115,7 +118,14 @@ single-line JSON:
 |---|---|---|
 | `{"event":"ready","url":"http://127.0.0.1:3789","token":"…"}` | Serving; keeps running | Show or refresh the window; the shell owns the process |
 | `{"event":"already-running","url":"…","token":"…"}` | Another working LazyBro serves here; the agent exits 0 | Attach to it, show the window |
-| `{"event":"port-in-use","port":3789}` | Port taken by something that is not a LazyBro; exits 0 | Error dialog, then quit |
+| `{"event":"port-in-use","port":3789}` | Port taken by something that is not a LazyBro; only when `LAZYBRO_PORT` pins the port (otherwise the agent takes a free port); exits 0 | Error dialog, then quit |
+| `{"event":"locked","pid":4321}` | The data folder is in use by a process (pid) that does not answer, so this agent stops without touching it; exits 0 | Error dialog naming the pid, then quit |
+
+The data folder holds `lazybro.lock` (pid and URL of the running agent). The agent takes
+it before it opens the database. A second agent on the same folder reports
+`already-running` when the first answers, `locked` when the first is alive but silent,
+and takes over only when the first is gone. A crash leaves the file behind; the next
+start removes it.
 
 Exit code 0 from the agent without one of the lines above means the user chose Quit in
 the web UI, so the shell quits too. A non-zero exit is a crash (see above).

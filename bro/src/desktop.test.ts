@@ -42,6 +42,12 @@ describe('desktopProtocolLine', () => {
     )
   })
 
+  test('locked carries only the pid of the process holding the data dir', () => {
+    expect(desktopProtocolLine({ event: 'locked', pid: 4321 })).toBe(
+      'LAZYBRO_DESKTOP {"event":"locked","pid":4321}\n'
+    )
+  })
+
   test('keeps a value with newlines or quotes on one line', () => {
     const line = desktopProtocolLine({
       event: 'ready',
