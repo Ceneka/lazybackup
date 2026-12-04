@@ -45,9 +45,35 @@ When you’re connected, a short guided flow walks you through the folder, start
 
 - Keep LazyBro running (or let it start at login). Restores and new backups only move while it’s open.
 - The status header at the top tells you whether the connection is healthy, and shows what LazyBro is doing right now: checking in, downloading a backup (with progress), removing an old copy, or idle.
-- **Overview** lists the backups your friend has stored here. **Settings** holds the folder, start at login, transfer speed, your name and disconnect. **About** has the version, the log file and Quit.
+- **Overview** lists the backups your friend has stored here. **My backups** backs up your own folders (see below). **Settings** holds the folder, start at login, transfer speed, your name, your backup key and disconnect. **About** has the version, the log file and Quit.
 - Your friend never sees the contents of what’s stored — only encrypted files.
 - If your friend’s LazyBackup is offline for a bit, LazyBro quietly retries.
+
+## My backups
+
+LazyBro can also back up your own folders to the same friend’s LazyBackup. Each backup is encrypted on this computer before it leaves, and only your backup key opens it.
+
+- **Add folder** — pick a folder, optionally give it a name, choose when it backs up (every day at a time you pick, or every few hours) and how many versions to keep (1 to 100, 3 by default).
+- **Back up now** starts a backup straight away and shows its progress. Backups and restores run one at a time.
+- **Versions** lists the copies your friend stores for that folder. **Restore…** writes a copy into a new or empty folder you choose. LazyBro never writes over files you already have. **Delete** removes one copy.
+- After each new backup, the oldest copies beyond the number you keep are removed from your friend’s LazyBackup.
+- Turn off **Back up automatically** to keep a folder for manual backups only; **Back up now** still works.
+- If your friend pauses accepting backups, or the space you agreed on is full, the backup stops with a message. It can run again once your friend allows it.
+
+### Your backup key
+
+Before the first backup, LazyBro asks you to save your backup key. Nobody else has it: not your friend, and not LazyBro’s developers. Without the key nobody can open your backups, including you.
+
+The wizard asks how you want to keep it. Choose one, or both:
+
+- **An encrypted key file** (`lazybro-key.age`), locked with a passphrase you choose (at least 12 characters). Keep it on a USB stick or somewhere off this computer.
+- **A copy in your password manager**, as a Secure Note named “LazyBackup key”.
+
+Then it asks you to show the key and type back its last four characters. That proves you saved a copy. The wizard does not show the whole key again, so save it before you confirm.
+
+Settings → **Your backup key** can export a new key file, show the key, or import one. Import a key file (with its passphrase) or pasted key text on a new computer to restore your backups there. Importing a different key asks you to confirm the replacement. The old key is kept, so backups made with it still open.
+
+If you lose both the key file and the password-manager copy, your backups cannot be restored, and nobody can recover them for you.
 
 ## Changing the folder
 
@@ -58,6 +84,8 @@ Once backups are stored, changing the folder is locked: moving the folder withou
 ## Disconnect
 
 **Disconnect from …** at the bottom of *Settings* removes the copies of your friend’s backups stored on this computer, forgets the connection, and stops sharing the folder. The folder itself stays where it is. Ask your friend first — they may still need those copies. Keep the invite message if you want to connect again later; otherwise your friend can send a new invite.
+
+If you have folders in *My backups*, the disconnect also offers **Also delete my backups stored on …**. Tick it to remove your own backups from your friend’s LazyBackup too. If you leave it unticked, those backups stay on your friend’s disk and you can’t reach them from here. Your backup key stays on this computer either way, so keep a copy of it before you disconnect.
 
 ## Quit, reopen and logs
 
