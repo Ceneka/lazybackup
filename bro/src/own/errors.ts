@@ -10,6 +10,8 @@ export type OwnErrorCode =
   | 'key_missing'
   | 'key_exists'
   | 'wrong_key'
+  | 'bad_passphrase'
+  | 'different_key'
   | 'target_not_empty'
   | 'busy'
   | 'conflict'
@@ -27,6 +29,8 @@ const DEFAULT_STATUS: Record<OwnErrorCode, number> = {
   key_missing: 409,
   key_exists: 409,
   wrong_key: 409,
+  bad_passphrase: 400,
+  different_key: 400,
   target_not_empty: 409,
   busy: 409,
   conflict: 409,

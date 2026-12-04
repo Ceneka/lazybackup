@@ -1,17 +1,22 @@
-// The backup-key wizard as data: which steps a route goes through, passphrase
-// checks, and the last-four check. Pure, so the flow can be tested without a
-// page. The component owns the form values and the API calls.
+// The backup-key wizard as data: which steps a route goes through, which proof
+// the user gives that the key is saved, and passphrase checks. Pure, so the flow
+// can be tested without a page. The component owns the form values and the API calls.
 
-export type KeyRoute = 'file' | 'copy' | 'both' | 'resume';
+export type KeyRoute = 'file' | 'copy' | 'both';
 
 export type KeyWizardStep = 'intro' | 'route' | 'file' | 'copy' | 'confirm' | 'done';
+
+/**
+ * How the user proves the key is saved. `file`: re-open the key file they saved
+ * and type its passphrase. `secret`: paste the whole key back from their password
+ * manager (it is not on screen at that point).
+ */
+export type ProofKind = 'file' | 'secret';
 
 const SEQUENCES: Record<KeyRoute, KeyWizardStep[]> = {
   file: ['intro', 'route', 'file', 'confirm', 'done'],
   copy: ['intro', 'route', 'copy', 'confirm', 'done'],
   both: ['intro', 'route', 'file', 'copy', 'confirm', 'done'],
-  // A key already exists on this computer but was never confirmed.
-  resume: ['confirm', 'done'],
 };
 
 export function stepsFor(route: KeyRoute): KeyWizardStep[] {
@@ -33,9 +38,20 @@ export function previousStep(route: KeyRoute, step: KeyWizardStep): KeyWizardSte
   return steps[index - 1];
 }
 
-/** Where the wizard starts: at the top, or at the confirmation when a key exists already. */
-export function startStep(route: KeyRoute): KeyWizardStep {
-  return SEQUENCES[route][0];
+/**
+ * Where the wizard starts. A key that already exists on this computer (it is
+ * made the first time the page opens) skips the intro and goes to the choice.
+ */
+export function startStep(keyExists: boolean): KeyWizardStep {
+  return keyExists ? 'route' : 'intro';
+}
+
+/**
+ * The proof for a route. A "both" user has the key file too, so the file is the
+ * check; the password-manager route can only be checked by pasting the key back.
+ */
+export function proofFor(route: KeyRoute): ProofKind {
+  return route === 'copy' ? 'secret' : 'file';
 }
 
 export const PASSPHRASE_MIN = 12;
@@ -60,21 +76,14 @@ export function checkPassphrase(passphrase: string, repeat: string): PassphraseC
   return { ok: true, strength: 'good', hint: 'Good. A longer phrase is stronger.' };
 }
 
-/** The last four characters of a key, the part the user is asked to type back. */
-export function lastFour(secretKey: string): string {
-  const trimmed = secretKey.trim();
-  return trimmed.slice(-4);
+/** A pasted key with every whitespace character removed (keys never contain any). */
+export function normaliseKeyText(text: string): string {
+  return text.replace(/\s+/g, '');
 }
 
-/** Hides everything but the last four characters, keeping the length visible. */
-export function maskKey(secretKey: string): string {
-  const trimmed = secretKey.trim();
-  const hidden = Math.max(0, trimmed.length - 4);
-  return '•'.repeat(hidden) + trimmed.slice(-4);
-}
+const KEY_SHAPE = /^AGE-SECRET-KEY-1[A-Z0-9]{50,80}$/;
 
-/** Typed answers are compared without spaces or case. */
-export function matchesLastFour(secretKey: string, typed: string): boolean {
-  const normalise = (value: string) => value.replace(/\s+/g, '').toUpperCase();
-  return normalise(typed) !== '' && normalise(typed) === normalise(lastFour(secretKey));
+/** A cheap local check before asking the agent; the agent compares the whole key. */
+export function looksLikeKey(text: string): boolean {
+  return KEY_SHAPE.test(normaliseKeyText(text));
 }

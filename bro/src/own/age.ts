@@ -8,6 +8,9 @@ import { OwnError } from './errors';
 
 const NO_MATCH = /no identity matched|no matching|identity matched/i;
 
+/** Friend-facing copy for a key file that the passphrase does not open. */
+export const BAD_PASSPHRASE = "That passphrase doesn't open this file";
+
 /** Map age's "no key matched" to a friend-facing error. Other failures pass through. */
 export function translateDecryptError(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error);
@@ -104,7 +107,7 @@ export async function openWithPassphrase(passphrase: string, armored: string): P
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (NO_MATCH.test(message)) {
-      throw new OwnError('invalid', 'Wrong passphrase for this key file.');
+      throw new OwnError('bad_passphrase', BAD_PASSPHRASE);
     }
     throw new OwnError('invalid', "This key file couldn't be opened.");
   }

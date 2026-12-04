@@ -23,7 +23,7 @@ bro/desktop/
     tauri.conf.json     # productName LazyBro, identifier ar.zic.lazybro, bundles, updater
     capabilities/
       default.json      # grants nothing
-      agent-page.json   # the remote LazyBro page: four app commands only
+      agent-page.json   # the remote LazyBro page: five app commands only
     icons/              # generated from public/logo.png
     binaries/           # generated sidecar (gitignored)
     src/
@@ -32,7 +32,7 @@ bro/desktop/
       protocol.rs       # parser for the agent's stdout protocol (unit tests)
       window.rs         # the single "main" window, navigation guard; close hides it
       nav.rs            # navigation decisions: agent origin / browser / block (unit tests)
-      commands.rs       # get_update, install_update, pick_folder, save_text_file (the page's IPC)
+      commands.rs       # get_update, install_update, pick_folder, save_text_file, open_text_file (the page's IPC)
       updates.rs        # update checks (60 s after start, then every 24 h) and install
       tray.rs           # tray icon and menu
       api.rs            # HTTP calls to the local API (127.0.0.1 only)
@@ -167,7 +167,7 @@ body (`{}`). The endpoints the shell uses are `GET /api/health`, `POST /api/sync
 
 ## Notes
 
-- The remote LazyBro page gets exactly four Tauri commands, granted by
+- The remote LazyBro page gets exactly five Tauri commands, granted by
   `capabilities/agent-page.json` to the `main` window for `http://127.0.0.1:*/*`.
   `default.json` grants nothing to any other webview. The shell's own work (sidecar
   spawn, tray, dialogs, updates) runs in Rust, which capabilities do not gate.

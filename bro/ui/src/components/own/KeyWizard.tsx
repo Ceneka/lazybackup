@@ -1,24 +1,25 @@
 import { useState } from 'react';
-import { Alert, Button, CardTitle, Hint, Label, TextInput, cx } from '../primitives';
+import { Alert, Button, CardTitle, Hint, Label, TextArea, TextInput, cx } from '../primitives';
 import { errorMessage } from '../../lib/api';
 import { copyText } from '../../lib/copy';
+import { isDesktopApp, openTextFile } from '../../lib/desktop';
+import { readKeyFileText } from '../../lib/open-file';
 import { ownApi } from '../../lib/own';
 import { saveTextAsFile } from '../../lib/save-file';
 import {
   checkPassphrase,
-  matchesLastFour,
-  maskKey,
+  looksLikeKey,
   nextStep,
+  normaliseKeyText,
   previousStep,
+  proofFor,
   stepsFor,
   startStep,
   type KeyRoute,
   type KeyWizardStep,
 } from '../../lib/key-wizard';
 
-type ChosenRoute = Exclude<KeyRoute, 'resume'>;
-
-const ROUTE_OPTIONS: Array<{ id: ChosenRoute; label: string; hint: string; recommended?: boolean }> = [
+const ROUTE_OPTIONS: Array<{ id: KeyRoute; label: string; hint: string; recommended?: boolean }> = [
   {
     id: 'file',
     label: 'Save an encrypted key file',
@@ -37,12 +38,14 @@ const ROUTE_OPTIONS: Array<{ id: ChosenRoute; label: string; hint: string; recom
   },
 ];
 
-const MISMATCH = 'Those don’t match the end of your key. Check the last four characters and try again.';
+const NOT_A_KEY = 'That doesn’t look like a backup key. Paste the whole key from your password manager.';
 
 /**
  * The backup-key wizard: explain, choose how to keep it, save it, then prove it
- * was saved by typing the key's last four characters. Blocking before the first
- * backup; also shown from Settings. The revealed key lives only in this component.
+ * was saved: re-open the key file and type its passphrase, or paste the whole key
+ * back from the password manager. Blocking before the first backup; also shown
+ * from Settings. The revealed key lives only in this component, and only until
+ * the user moves past the copy step.
  */
 export function KeyWizard({
   resume = false,
@@ -55,26 +58,34 @@ export function KeyWizard({
   /** Settings passes this to offer "Not now". The first-backup flow does not. */
   onClose?: () => void;
 }) {
-  const [route, setRoute] = useState<KeyRoute>(resume ? 'resume' : 'file');
-  const [step, setStep] = useState<KeyWizardStep>(resume ? startStep('resume') : 'intro');
+  const [route, setRoute] = useState<KeyRoute>('file');
+  const [step, setStep] = useState<KeyWizardStep>(startStep(resume));
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [passphrase, setPassphrase] = useState('');
   const [repeat, setRepeat] = useState('');
   const [secret, setSecret] = useState<string | null>(null);
-  const [typed, setTyped] = useState('');
+  const [keyFile, setKeyFile] = useState<{ text: string; name: string } | null>(null);
+  const [filePassphrase, setFilePassphrase] = useState('');
+  const [pasted, setPasted] = useState('');
 
   const steps = stepsFor(route);
   const position = steps.indexOf(step);
-  const forward = () => {
+  const proof = proofFor(route);
+
+  // Leaving the copy step hides the revealed key: the check must not read it off the screen.
+  const leaveStep = () => {
     setError('');
     setNotice('');
+    if (step === 'copy') setSecret(null);
+  };
+  const forward = () => {
+    leaveStep();
     setStep(nextStep(route, step));
   };
   const back = () => {
-    setError('');
-    setNotice('');
+    leaveStep();
     setStep(previousStep(route, step));
   };
 
@@ -122,18 +133,35 @@ export function KeyWizard({
     setNotice(ok ? 'Copied. Paste it into your password manager now.' : 'Select the key above and copy it by hand.');
   };
 
-  const confirm = () =>
+  /** Desktop: the native open dialog, filtered to key files. Cancelling changes nothing. */
+  const chooseDesktopKeyFile = () =>
     run(async () => {
-      if (!secret) throw new Error('Show your key first, then type its last four characters.');
-      if (!matchesLastFour(secret, typed)) throw new Error(MISMATCH);
-      try {
-        await ownApi.confirmKey(typed.trim());
-      } catch (err) {
-        // The agent compares the same four characters; its answer wins if they differ.
-        throw new Error(errorMessage(err) || MISMATCH);
-      }
-      setSecret(null);
-      setTyped('');
+      const text = await openTextFile();
+      if (text !== null) setKeyFile({ text, name: '' });
+    });
+
+  /** Browser: the file input's choice, read as text. */
+  const chooseBrowserKeyFile = (file: File | undefined) =>
+    run(async () => {
+      if (!file) return;
+      setKeyFile({ text: await readKeyFileText(file), name: file.name });
+    });
+
+  const checkKeyFile = () =>
+    run(async () => {
+      if (!keyFile) throw new Error('Choose the key file you saved.');
+      if (filePassphrase === '') throw new Error('Enter the passphrase you chose for the key file.');
+      await ownApi.verifyKeyFile(keyFile.text, filePassphrase);
+      setKeyFile(null);
+      setFilePassphrase('');
+      setStep('done');
+    });
+
+  const checkPasted = () =>
+    run(async () => {
+      if (!looksLikeKey(pasted)) throw new Error(NOT_A_KEY);
+      await ownApi.verifyKeySecret(normaliseKeyText(pasted));
+      setPasted('');
       setStep('done');
     });
 
@@ -249,7 +277,10 @@ export function KeyWizard({
       {step === 'copy' && (
         <div className="grid gap-3">
           <h3 className="text-xl font-semibold tracking-tight">Copy the key to your password manager</h3>
-          <Hint>Shown only when you ask for it. Store it as a Secure Note named “LazyBackup key”, then come back here.</Hint>
+          <Hint>
+            Shown only when you ask for it. Store it as a Secure Note named “LazyBackup key”, then come back here. You
+            will paste it back to check it.
+          </Hint>
           {secret === null ? (
             <RevealButton busy={busy} onReveal={reveal} />
           ) : (
@@ -275,48 +306,80 @@ export function KeyWizard({
         </div>
       )}
 
-      {step === 'confirm' && (
+      {step === 'confirm' && proof === 'file' && (
         <div className="grid gap-3">
-          <h3 className="text-xl font-semibold tracking-tight">Confirm the key is saved</h3>
-          {secret === null ? (
-            <>
-              <Hint>To check, show your key and type back its last four characters.</Hint>
-              <RevealButton busy={busy} onReveal={reveal} />
-            </>
+          <h3 className="text-xl font-semibold tracking-tight">Check your key file</h3>
+          <Hint>Open the key file you just saved and enter its passphrase. This proves you can get your key back.</Hint>
+          {isDesktopApp() ? (
+            <div>
+              <Button variant="secondary" disabled={busy} onClick={chooseDesktopKeyFile}>
+                Choose the key file
+              </Button>
+            </div>
           ) : (
-            <>
-              <Hint>Your key, with everything hidden except its last four characters:</Hint>
-              <p
-                aria-label="Your key, partly hidden"
-                className="rounded-[10px] border border-line bg-panel-soft px-3.5 py-2.5 font-mono text-[0.98rem] break-all"
-              >
-                {maskKey(secret)}
-              </p>
-              <div className="grid gap-1.5">
-                <Label htmlFor="key-last4">Type the last four characters</Label>
-                <TextInput
-                  id="key-last4"
-                  className="max-w-40 font-mono tracking-widest uppercase"
-                  autoComplete="off"
-                  spellCheck={false}
-                  maxLength={8}
-                  value={typed}
-                  onChange={(event) => setTyped(event.target.value)}
-                />
-              </div>
-            </>
+            <div className="grid gap-1.5">
+              <Label htmlFor="key-file">Key file</Label>
+              <input
+                id="key-file"
+                type="file"
+                accept=".age,.txt,text/plain"
+                disabled={busy}
+                className="text-sm"
+                onChange={(event) => void chooseBrowserKeyFile(event.target.files?.[0])}
+              />
+            </div>
           )}
+          {keyFile && (
+            <p role="status" className="text-sm text-muted">
+              {keyFile.name ? `Chosen: ${keyFile.name}.` : 'Key file chosen.'}
+            </p>
+          )}
+          <div className="grid gap-1.5">
+            <Label htmlFor="key-file-passphrase">Passphrase for the key file</Label>
+            <TextInput
+              id="key-file-passphrase"
+              type="password"
+              autoComplete="off"
+              value={filePassphrase}
+              onChange={(event) => setFilePassphrase(event.target.value)}
+            />
+          </div>
           <div className="flex flex-wrap gap-2">
-            {position > 0 && (
-              <Button variant="secondary" disabled={busy} onClick={back}>
-                Back
-              </Button>
-            )}
-            {secret !== null && (
-              <Button disabled={busy || typed.trim() === ''} onClick={confirm}>
-                {busy ? 'Checking…' : 'Confirm'}
-              </Button>
-            )}
+            <Button variant="secondary" disabled={busy} onClick={back}>
+              Back
+            </Button>
+            <Button disabled={busy || !keyFile || filePassphrase === ''} onClick={checkKeyFile}>
+              {busy ? 'Checking…' : 'Check the key file'}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {step === 'confirm' && proof === 'secret' && (
+        <div className="grid gap-3">
+          <h3 className="text-xl font-semibold tracking-tight">Paste your key from your password manager</h3>
+          <Hint>
+            Open the Secure Note named “LazyBackup key”, copy the whole key, and paste it here. The key isn’t shown on
+            this screen, so pasting it back proves it’s saved.
+          </Hint>
+          <div className="grid gap-1.5">
+            <Label htmlFor="key-paste">Your key</Label>
+            <TextArea
+              id="key-paste"
+              rows={3}
+              spellCheck={false}
+              autoComplete="off"
+              value={pasted}
+              onChange={(event) => setPasted(event.target.value)}
+            />
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="secondary" disabled={busy} onClick={back}>
+              Back
+            </Button>
+            <Button disabled={busy || pasted.trim() === ''} onClick={checkPasted}>
+              {busy ? 'Checking…' : 'Check the key'}
+            </Button>
           </div>
         </div>
       )}

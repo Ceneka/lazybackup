@@ -23,6 +23,8 @@ export type OwnFake = {
 };
 
 export const FAKE_SECRET = 'AGE-SECRET-KEY-1QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LFAKEXYZ2344';
+/** The passphrase the fake's key file opens with. */
+export const FAKE_PASSPHRASE = 'correct horse battery';
 
 export function createOwnFake(overrides: Partial<OwnState> = {}): OwnFake {
   const state: OwnState = {
@@ -136,9 +138,17 @@ export function createOwnFake(overrides: Partial<OwnState> = {}): OwnFake {
       state.key = { ...state.key, exists: true };
       return json(200, { secretKey: FAKE_SECRET });
     }
-    if (method === 'POST' && pathname === '/api/own/key/confirm') {
-      const typed = String(body?.last4 ?? '').trim().toUpperCase();
-      if (typed !== FAKE_SECRET.slice(-4)) return fail(400, 'Those characters don’t match the key.', 'key_mismatch');
+    if (method === 'POST' && pathname === '/api/own/key/verify-file') {
+      if (typeof body?.content !== 'string' || !body.content.trim()) return fail(400, 'Choose the LazyBro key file.', 'invalid');
+      if (body?.passphrase !== FAKE_PASSPHRASE) return fail(400, "That passphrase doesn't open this file", 'bad_passphrase');
+      state.key = { ...state.key, exists: true, confirmedAt: '2026-12-04T10:00:00Z' };
+      return json(200, { confirmedAt: state.key.confirmedAt });
+    }
+    if (method === 'POST' && pathname === '/api/own/key/verify-secret') {
+      const pasted = String(body?.secretKey ?? '').replace(/\s+/g, '');
+      if (pasted !== FAKE_SECRET) {
+        return fail(400, "That isn't your backup key. Paste the whole key from your password manager.", 'different_key');
+      }
       state.key = { ...state.key, exists: true, confirmedAt: '2026-12-04T10:00:00Z' };
       return json(200, { confirmedAt: state.key.confirmedAt });
     }

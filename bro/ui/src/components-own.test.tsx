@@ -212,11 +212,12 @@ describe('backup key wizard', () => {
     expect(markup).not.toContain('age');
   });
 
-  test('a key that exists but was never confirmed resumes at the check', () => {
+  test('a key that exists but was never confirmed starts at the choice, not the intro', () => {
     const markup = renderToStaticMarkup(<KeyWizard resume onDone={NOOP} />);
-    expect(markup).toContain('Confirm the key is saved');
-    expect(markup).toContain('Show my key');
-    expect(markup).not.toContain('Save an encrypted key file');
+    expect(markup).toContain('How do you want to keep it?');
+    expect(markup).toContain('Save an encrypted key file');
+    expect(markup).not.toContain('If this computer dies, you need it.');
+    expect(markup).not.toContain('Show my key');
   });
 
   test('Settings offers “Not now”, the first-backup flow does not', () => {

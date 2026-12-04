@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { getUpdate, installUpdate, isDesktopApp, pickFolder } from './desktop';
+import { getUpdate, installUpdate, isDesktopApp, openTextFile, pickFolder } from './desktop';
 
 type Call = { command: string; args?: Record<string, unknown> };
 let calls: Call[] = [];
@@ -36,6 +36,7 @@ describe('desktop bridge outside the desktop app', () => {
     expect(isDesktopApp()).toBe(false);
     expect(await pickFolder('/home')).toBeNull();
     expect(await getUpdate()).toBeNull();
+    await expect(openTextFile()).rejects.toThrow(/file picker/);
   });
 });
 
@@ -52,6 +53,15 @@ describe('desktop bridge inside the Tauri shell', () => {
     withTauri();
     answers.pick_folder = null;
     expect(await pickFolder('/home/me')).toBeNull();
+  });
+
+  test('openTextFile asks the shell for the chosen key file text, or null when cancelled', async () => {
+    withTauri();
+    answers.open_text_file = '-----BEGIN AGE ENCRYPTED FILE-----';
+    expect(await openTextFile()).toBe('-----BEGIN AGE ENCRYPTED FILE-----');
+    expect(calls.at(-1)).toEqual({ command: 'open_text_file', args: undefined });
+    answers.open_text_file = null;
+    expect(await openTextFile()).toBeNull();
   });
 
   test('getUpdate normalises the updater answer', async () => {

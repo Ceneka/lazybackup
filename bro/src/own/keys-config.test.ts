@@ -43,14 +43,68 @@ describe('key lifecycle', () => {
     expect((caught as OwnError).status).toBe(409);
   });
 
-  test('confirming with the wrong last four characters is refused; the right ones confirm', async () => {
+  test('pasting the whole key back confirms it; a different or partial key is refused', async () => {
     const rig = await rigFor();
     await rig.service.state();
     const secret = await rig.service.revealKey();
-    expect(() => rig.service.confirmKey('ZZZZ')).toThrow(/don't|not the end|Those four/);
-    const confirmedAt = rig.service.confirmKey(secret.slice(-4).toLowerCase());
+    await expect(rig.service.verifyKeySecret({ secretKey: secret.slice(-4) })).rejects.toMatchObject({
+      code: 'different_key',
+      status: 400,
+    });
+    await expect(rig.service.verifyKeySecret({ secretKey: undefined })).rejects.toMatchObject({ code: 'invalid' });
+    expect(rig.cfg.keyBackupConfirmedAt).toBeNull();
+
+    const pasted = `  ${secret.slice(0, 30)}\n${secret.slice(30)}\n`;
+    const confirmedAt = await rig.service.verifyKeySecret({ secretKey: pasted });
     expect(Date.parse(confirmedAt)).toBeGreaterThan(0);
     expect(rig.cfg.keyBackupConfirmedAt).toBe(confirmedAt);
+  });
+
+  test('the saved key file proves the key only with its passphrase', async () => {
+    const rig = await rigFor();
+    await rig.service.state();
+    const exported = await rig.service.exportKey('correct horse battery');
+
+    await expect(
+      rig.service.verifyKeyFile({ content: exported.content, passphrase: 'wrong passphrase here' })
+    ).rejects.toMatchObject({ code: 'bad_passphrase', status: 400, message: "That passphrase doesn't open this file" });
+    await expect(rig.service.verifyKeyFile({ content: exported.content, passphrase: '' })).rejects.toMatchObject({
+      code: 'invalid',
+    });
+    expect(rig.cfg.keyBackupConfirmedAt).toBeNull();
+
+    const confirmedAt = await rig.service.verifyKeyFile({
+      content: exported.content,
+      passphrase: 'correct horse battery',
+    });
+    expect(rig.cfg.keyBackupConfirmedAt).toBe(confirmedAt);
+  });
+
+  test('a key file from another key, or from another client, does not confirm this install', async () => {
+    const rig = await rigFor();
+    await rig.service.state();
+    const donor = await rigFor();
+    await donor.service.state();
+    const donorFile = await donor.service.exportKey('correct horse battery');
+    await expect(
+      rig.service.verifyKeyFile({ content: donorFile.content, passphrase: 'correct horse battery' })
+    ).rejects.toMatchObject({ code: 'different_key', message: 'This file holds a different backup key' });
+
+    // Same key, but made on an install with another client id: still not this install's file.
+    const mine = await rig.service.exportKey('correct horse battery');
+    rig.cfg.clientId = 'a-different-client-id-000';
+    await expect(
+      rig.service.verifyKeyFile({ content: mine.content, passphrase: 'correct horse battery' })
+    ).rejects.toMatchObject({ code: 'different_key' });
+    expect(rig.cfg.keyBackupConfirmedAt).toBeNull();
+  });
+
+  test('a file that is not a key file, or garbage, is a plain error', async () => {
+    const rig = await rigFor();
+    await rig.service.state();
+    await expect(
+      rig.service.verifyKeyFile({ content: 'not armored at all', passphrase: 'correct horse battery' })
+    ).rejects.toMatchObject({ code: 'invalid' });
   });
 
   test('export then import on another install restores the same key and client id', async () => {
@@ -89,7 +143,7 @@ describe('key lifecycle', () => {
     const other = await rigFor();
     await expect(
       other.service.importKey({ content: exported.content, passphrase: 'wrong passphrase here' })
-    ).rejects.toThrow(/Wrong passphrase/);
+    ).rejects.toMatchObject({ code: 'bad_passphrase' });
     expect(readPrimaryIdentity(other.dataDir)).toBeNull();
   });
 
@@ -99,7 +153,7 @@ describe('key lifecycle', () => {
     dirs.push(src);
     await makeSourceTree(src);
     await rig.service.state();
-    rig.service.confirmKey((await rig.service.revealKey()).slice(-4));
+    await rig.service.verifyKeySecret({ secretKey: await rig.service.revealKey() });
     const folder = await rig.service.addFolder({ path: src });
     const { job } = rig.service.startBackup(folder.id);
     await rig.service.drain();
@@ -139,7 +193,7 @@ describe('key lifecycle', () => {
     dirs.push(src);
     await makeSourceTree(src);
     await rig.service.state();
-    rig.service.confirmKey((await rig.service.revealKey()).slice(-4));
+    await rig.service.verifyKeySecret({ secretKey: await rig.service.revealKey() });
     const folder = await rig.service.addFolder({ path: src });
     const { job } = rig.service.startBackup(folder.id);
     await rig.service.drain();

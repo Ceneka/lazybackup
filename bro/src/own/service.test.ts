@@ -17,7 +17,7 @@ async function confirmedRig(options: Parameters<typeof makeRig>[0] = {}): Promis
   const rig = await makeRig({ partBytes: 64 * 1024, ...options });
   rigs.push(rig);
   await rig.service.state();
-  rig.service.confirmKey((await rig.service.revealKey()).slice(-4));
+  await rig.service.verifyKeySecret({ secretKey: await rig.service.revealKey() });
   return rig;
 }
 

@@ -89,7 +89,7 @@ describe('/api/own routes', () => {
     expect(typeof blocked.json!.error).toBe('string');
   });
 
-  test('confirm, reveal and export through the key endpoints', async () => {
+  test('reveal and export through the key endpoints', async () => {
     const rig = await makeRig();
     rigs.push(rig);
     const reveal = await call(rig, 'POST', '/api/own/key/reveal', { confirm: true });
@@ -100,16 +100,88 @@ describe('/api/own routes', () => {
     const noConfirm = await call(rig, 'POST', '/api/own/key/reveal', {});
     expect(noConfirm.status).toBe(400);
 
-    const wrong = await call(rig, 'POST', '/api/own/key/confirm', { last4: 'NOPE' });
-    expect(wrong.status).toBe(400);
-    const right = await call(rig, 'POST', '/api/own/key/confirm', { last4: secret.slice(-4) });
-    expect(right.status).toBe(200);
-    expect(typeof right.json!.confirmedAt).toBe('string');
-
     const exported = await call(rig, 'POST', '/api/own/key/export', { passphrase: 'long enough passphrase' });
     expect(exported.status).toBe(200);
     expect(exported.json!.filename).toBe('lazybro-key.age');
     expect(String(exported.json!.content)).toContain('BEGIN AGE ENCRYPTED FILE');
+  });
+
+  test('the password-manager proof: the whole key pasted back confirms, anything else is different_key', async () => {
+    const rig = await makeRig();
+    rigs.push(rig);
+    const reveal = await call(rig, 'POST', '/api/own/key/reveal', { confirm: true });
+    const secret = reveal.json!.secretKey as string;
+
+    const last4 = await call(rig, 'POST', '/api/own/key/verify-secret', { secretKey: secret.slice(-4) });
+    expect(last4.status).toBe(400);
+    expect(last4.json!.code).toBe('different_key');
+
+    const missing = await call(rig, 'POST', '/api/own/key/verify-secret', {});
+    expect(missing.status).toBe(400);
+    expect(missing.json!.code).toBe('invalid');
+
+    const right = await call(rig, 'POST', '/api/own/key/verify-secret', { secretKey: `${secret}\n` });
+    expect(right.status).toBe(200);
+    expect(typeof right.json!.confirmedAt).toBe('string');
+    const state = await call(rig, 'GET', '/api/own/state');
+    expect((state.json!.key as Record<string, unknown>).confirmedAt).toBe(right.json!.confirmedAt);
+  });
+
+  test('the key-file proof: the saved file and its passphrase confirm, with stable error codes', async () => {
+    const rig = await makeRig();
+    rigs.push(rig);
+    const exported = await call(rig, 'POST', '/api/own/key/export', { passphrase: 'correct horse battery' });
+    const content = exported.json!.content as string;
+
+    const wrong = await call(rig, 'POST', '/api/own/key/verify-file', { content, passphrase: 'not the passphrase' });
+    expect(wrong.status).toBe(400);
+    expect(wrong.json).toEqual({ error: "That passphrase doesn't open this file", code: 'bad_passphrase' });
+
+    const right = await call(rig, 'POST', '/api/own/key/verify-file', { content, passphrase: 'correct horse battery' });
+    expect(right.status).toBe(200);
+    expect(typeof right.json!.confirmedAt).toBe('string');
+    const state = await call(rig, 'GET', '/api/own/state');
+    expect((state.json!.key as Record<string, unknown>).confirmedAt).toBe(right.json!.confirmedAt);
+  });
+
+  test('a key file from a different key is refused as different_key', async () => {
+    const donor = await makeRig();
+    rigs.push(donor);
+    const exported = await call(donor, 'POST', '/api/own/key/export', { passphrase: 'correct horse battery' });
+
+    const rig = await makeRig();
+    rigs.push(rig);
+    await call(rig, 'GET', '/api/own/state');
+    const other = await call(rig, 'POST', '/api/own/key/verify-file', {
+      content: exported.json!.content,
+      passphrase: 'correct horse battery',
+    });
+    expect(other.status).toBe(400);
+    expect(other.json).toEqual({ error: 'This file holds a different backup key', code: 'different_key' });
+  });
+
+  test('verify routes refuse oversized bodies and missing fields', async () => {
+    const rig = await makeRig();
+    rigs.push(rig);
+    const huge = JSON.stringify({ content: 'A'.repeat(70 * 1024), passphrase: 'correct horse battery' });
+    const big = await call(rig, 'POST', '/api/own/key/verify-file', undefined, huge);
+    expect(big.status).toBe(413);
+
+    const hugeSecret = JSON.stringify({ secretKey: 'A'.repeat(70 * 1024) });
+    const bigSecret = await call(rig, 'POST', '/api/own/key/verify-secret', undefined, hugeSecret);
+    expect(bigSecret.status).toBe(413);
+
+    await call(rig, 'GET', '/api/own/state'); // the key exists on a real install from first start
+    const noFile = await call(rig, 'POST', '/api/own/key/verify-file', { passphrase: 'correct horse battery' });
+    expect(noFile.status).toBe(400);
+    expect(noFile.json!.code).toBe('invalid');
+  });
+
+  test('the old last-four confirm route is gone', async () => {
+    const rig = await makeRig();
+    rigs.push(rig);
+    const gone = await call(rig, 'POST', '/api/own/key/confirm', { last4: 'ABCD' });
+    expect(gone.status).toBe(404);
   });
 
   test('bad bodies, wrong methods and unknown routes get JSON errors', async () => {
