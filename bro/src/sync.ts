@@ -329,6 +329,40 @@ export function parseRotatedToken(body: unknown): string | null {
   return value;
 }
 
+/**
+ * Host store numbers from a ping or work reply (storeLimitBytes, acceptBackups,
+ * storedBytes). Saved only when something changed, so a 45 s loop does not
+ * rewrite config.json every pass.
+ */
+export function applyHostStoreFields(cfg: BroConfig, body: unknown): boolean {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  const row = body as Record<string, unknown>;
+  const limit =
+    typeof row.storeLimitBytes === 'number' && Number.isSafeInteger(row.storeLimitBytes) && row.storeLimitBytes >= 0
+      ? row.storeLimitBytes
+      : cfg.hostStoreLimitBytes;
+  const accept = typeof row.acceptBackups === 'boolean' ? row.acceptBackups : cfg.hostAcceptBackups;
+  const stored =
+    typeof row.storedBytes === 'number' && Number.isSafeInteger(row.storedBytes) && row.storedBytes >= 0
+      ? row.storedBytes
+      : cfg.hostStoredBytes;
+  if (limit === cfg.hostStoreLimitBytes && accept === cfg.hostAcceptBackups && stored === cfg.hostStoredBytes) {
+    return false;
+  }
+  cfg.hostStoreLimitBytes = limit;
+  cfg.hostAcceptBackups = accept;
+  cfg.hostStoredBytes = stored;
+  try {
+    saveConfig(cfg);
+  } catch (err) {
+    console.warn(
+      '[lazybro] could not persist host store numbers:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+  return true;
+}
+
 /** Adopt a host-offered token: used for later requests and persisted to config. */
 export function applyRotatedToken(cfg: BroConfig, body: unknown): boolean {
   const next = parseRotatedToken(body);
@@ -452,10 +486,9 @@ async function runSyncPass(cfg: BroConfig): Promise<SyncStatus> {
     status.hostReachable = true;
     status.lastPingAt = new Date().toISOString();
     status.lastError = null;
-    applyRotatedToken(
-      cfg,
-      await readCappedJson(ping, PEER_CONTROL_JSON_LIMIT).catch(() => null)
-    );
+    const pingBody = await readCappedJson(ping, PEER_CONTROL_JSON_LIMIT).catch(() => null);
+    applyRotatedToken(cfg, pingBody);
+    applyHostStoreFields(cfg, pingBody);
 
     const workRes = await hostFetch(cfg, '/api/peers/agent/work', {
       signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
@@ -479,6 +512,7 @@ async function runSyncPass(cfg: BroConfig): Promise<SyncStatus> {
       inventory?: boolean;
     };
     applyRotatedToken(cfg, work);
+    applyHostStoreFields(cfg, work);
 
     // Host asked what we hold: answer before the pass does any transfers.
     if (work.inventory === true) {
@@ -656,15 +690,7 @@ export function startSyncLoop(_cfg: BroConfig, getCfg: () => BroConfig): void {
   const baseMs = () => Math.max(10_000, getCfg().pollIntervalMs);
   syncLoop = createSyncLoop({
     run: async () => {
-      const c = getCfg();
-      await syncOnce(c);
-      // Optional folder backup
-      try {
-        const { maybeRunFolderBackup } = await import('./backup/push');
-        await maybeRunFolderBackup(c, getCfg);
-      } catch (err) {
-        console.warn('[lazybro] folder backup:', err instanceof Error ? err.message : err);
-      }
+      await syncOnce(getCfg());
     },
     delayMs: () => syncDelayMs(baseMs(), status.consecutiveFailures),
     onSchedule: (atMs) => {

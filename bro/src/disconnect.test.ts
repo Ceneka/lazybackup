@@ -20,11 +20,16 @@ function paired(overrides: Partial<BroConfig> = {}): BroConfig {
     remotePeerId: 'remote',
     remoteLabel: 'Host',
     quotaBytes: 1024,
-    folderBackupPath: null,
-    folderBackupIntervalMs: 0,
-    lastFolderBackupAt: null,
-    ageIdentity: null,
     ageRecipient: null,
+    clientId: 'test-client-id-0000000',
+    keyBackupConfirmedAt: null,
+    hostStoreLimitBytes: null,
+    hostAcceptBackups: null,
+    hostStoredBytes: 0,
+
+
+
+
     autostartPrompted: true,
     openUiOnStart: false,
     localApiToken: 't',
