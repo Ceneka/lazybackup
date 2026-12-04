@@ -63,8 +63,11 @@ export async function GET(request: NextRequest) {
   if (!key) {
     try {
       const prefix = params.get('prefix') ?? undefined;
-      const limit = parseStoreListLimit(params.get('limit'));
       const cursor = params.get('cursor');
+      // No paging params: the full listing, as before (older LazyBackup peers on the
+      // direct transport read it this way and would silently miss objects past a page).
+      const paged = Boolean(prefix || params.get('limit') || cursor);
+      const limit = paged ? parseStoreListLimit(params.get('limit')) : Number.MAX_SAFE_INTEGER;
       const page = await listPeerObjectsPage(peer.id, {
         prefix: prefix || undefined,
         after: cursor ? decodeStoreCursor(cursor) : undefined,
