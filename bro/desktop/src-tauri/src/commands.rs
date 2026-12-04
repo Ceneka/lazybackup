@@ -71,6 +71,40 @@ pub async fn save_text_file(
         .map_err(|_| "The selected file has a path that is not valid text.".to_string())
 }
 
+/// The largest file `open_text_file` reads. A LazyBro key file is a few hundred bytes.
+const KEY_FILE_MAX_BYTES: u64 = 64 * 1024;
+
+/// Native "Open" dialog filtered to key files, then the chosen file's text. `Ok(None)`
+/// when cancelled. The page checks the file with its passphrase; nothing is written.
+#[tauri::command]
+pub async fn open_text_file(window: WebviewWindow) -> Result<Option<String>, String> {
+    let (sender, mut receiver) = tauri::async_runtime::channel(1);
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .add_filter("LazyBackup key file", &["age", "txt"])
+        .pick_file(move |picked| {
+            let _ = sender.try_send(picked);
+        });
+    let Some(picked) = receiver.recv().await else {
+        return Ok(None);
+    };
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|error| error.to_string())?;
+    let size = std::fs::metadata(&path)
+        .map_err(|error| format!("The file couldn't be read: {error}"))?
+        .len();
+    if size > KEY_FILE_MAX_BYTES {
+        return Err("That file is too large to be a LazyBackup key file.".to_string());
+    }
+    std::fs::read_to_string(&path)
+        .map(Some)
+        .map_err(|error| format!("The file couldn't be read: {error}"))
+}
+
 /// Native folder picker, parented to the calling window. `Ok(None)` when cancelled.
 /// Errors if the chosen path is not valid UTF-8, since the page stores it as text.
 #[tauri::command]

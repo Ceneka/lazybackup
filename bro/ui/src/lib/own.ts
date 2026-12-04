@@ -131,8 +131,13 @@ export const ownApi = {
 
   revealKey: () => api<{ secretKey: string }>('/api/own/key/reveal', { method: 'POST', body: { confirm: true } }),
 
-  confirmKey: (last4: string) =>
-    api<{ confirmedAt: string }>('/api/own/key/confirm', { method: 'POST', body: { last4 } }),
+  /** Proof 1: the saved key file and the passphrase it was locked with. */
+  verifyKeyFile: (content: string, passphrase: string) =>
+    api<{ confirmedAt: string }>('/api/own/key/verify-file', { method: 'POST', body: { content, passphrase } }),
+
+  /** Proof 2: the whole key, pasted back from the password manager. */
+  verifyKeySecret: (secretKey: string) =>
+    api<{ confirmedAt: string }>('/api/own/key/verify-secret', { method: 'POST', body: { secretKey } }),
 
   importKey: (input: { content: string; passphrase: string; replace?: boolean } | { secretKey: string; replace?: boolean }) =>
     api<unknown>('/api/own/key/import', { method: 'POST', body: input }),

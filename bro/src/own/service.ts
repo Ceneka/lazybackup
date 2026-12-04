@@ -31,11 +31,12 @@ import { checkSourceFolder } from './paths';
 import { DEFAULT_KEEP_VERSIONS, DEFAULT_SCHEDULE, nextDueAt, parseKeep, parseSchedule, type Schedule } from './schedule';
 import { folderPrefix, newFolderId, parseObjectKey, versionStartedAt } from './layout';
 import {
-  confirmKeyBackup,
   exportKeyFile,
   importKeyFile,
   importSecretKey,
   type KeyDeps,
+  verifyKeyFile,
+  verifySecretKey,
 } from './keys';
 import {
   generateSecretKey,
@@ -539,12 +540,23 @@ export function createOwnService(options: OwnServiceOptions) {
     return currentSecret();
   }
 
-  function confirmKey(last4: unknown): string {
+  /** The key on disk, without creating one: a proof must check the key the user already has. */
+  function requireStoredKey(): string {
     const secret = readPrimaryIdentity(getCfg().dataDir);
     if (!secret) {
       throw new OwnError('key_missing', 'Your LazyBro key is missing. Import the key file or the key text you saved.');
     }
-    return confirmKeyBackup(keyDeps(), last4, secret);
+    return secret;
+  }
+
+  /** Proof that the saved key file opens with its passphrase and holds this key. */
+  async function verifyKeyFileProof(input: { content: unknown; passphrase: unknown }): Promise<string> {
+    return verifyKeyFile(keyDeps(), input, requireStoredKey());
+  }
+
+  /** Proof that the user pasted the whole key back from their password manager. */
+  async function verifyKeySecretProof(input: { secretKey: unknown }): Promise<string> {
+    return verifySecretKey(keyDeps(), input, requireStoredKey());
   }
 
   async function importKey(input: {
@@ -589,7 +601,8 @@ export function createOwnService(options: OwnServiceOptions) {
     clearCatalog,
     exportKey,
     revealKey,
-    confirmKey,
+    verifyKeyFile: verifyKeyFileProof,
+    verifyKeySecret: verifyKeySecretProof,
     importKey,
     summary,
     drain: () => jobs.drain(),

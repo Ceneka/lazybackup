@@ -9,7 +9,7 @@ import {
   KEY_BACKUP_REQUIRED,
   ownApi,
 } from './own';
-import { createOwnFake, FAKE_SECRET, type OwnFake } from '../testing/own-fake';
+import { createOwnFake, FAKE_PASSPHRASE, FAKE_SECRET, type OwnFake } from '../testing/own-fake';
 
 let fake: OwnFake;
 
@@ -64,10 +64,16 @@ describe('own-backups client: errors keep their code', () => {
     expect((error as Error).message).toBe('Save your backup key first.');
   });
 
-  test('a wrong last-four answer is refused by the agent', async () => {
+  test('a pasted key that is not this one is refused as different_key', async () => {
     await ownApi.revealKey();
-    const error = await ownApi.confirmKey('0000').catch((e: unknown) => e);
-    expect((error as ApiError).code).toBe('key_mismatch');
+    const error = await ownApi.verifyKeySecret('AGE-SECRET-KEY-1' + 'A'.repeat(58)).catch((e: unknown) => e);
+    expect((error as ApiError).code).toBe('different_key');
+  });
+
+  test('a key file opened with the wrong passphrase says so, with bad_passphrase', async () => {
+    const error = await ownApi.verifyKeyFile('-----BEGIN AGE ENCRYPTED FILE-----', 'not the passphrase').catch((e: unknown) => e);
+    expect((error as ApiError).code).toBe('bad_passphrase');
+    expect((error as Error).message).toBe("That passphrase doesn't open this file");
   });
 
   test('a restore into a non-empty folder explains itself', async () => {
@@ -77,7 +83,7 @@ describe('own-backups client: errors keep their code', () => {
 });
 
 describe('own-backups client: a whole key flow against the fake', () => {
-  test('reveal, then confirm with the last four, unlocks backups', async () => {
+  test('reveal, paste the whole key back, and that unlocks backups', async () => {
     const folder = await ownApi.createFolder({ path: '/home/me/Documents' });
     const before = await ownApi.state();
     expect(before.key.confirmedAt).toBeNull();
@@ -85,12 +91,25 @@ describe('own-backups client: a whole key flow against the fake', () => {
 
     const { secretKey } = await ownApi.revealKey();
     expect(secretKey).toBe(FAKE_SECRET);
-    await ownApi.confirmKey(secretKey.slice(-4));
+    await ownApi.verifyKeySecret(secretKey);
+    expect(fake.calls.at(-1)).toMatchObject({ method: 'POST', path: '/api/own/key/verify-secret', body: { secretKey } });
 
     const after = await ownApi.state();
     expect(keyNeedsSetup(after.key)).toBe(false);
     const { jobId } = await ownApi.startBackup(folder.id);
     expect((await ownApi.job(jobId)).kind).toBe('backup');
+  });
+
+  test('the key file is checked by sending its text and passphrase, and that unlocks backups', async () => {
+    const before = await ownApi.state();
+    expect(keyNeedsSetup(before.key)).toBe(true);
+    await ownApi.verifyKeyFile('-----BEGIN AGE ENCRYPTED FILE-----\nfake\n', FAKE_PASSPHRASE);
+    expect(fake.calls.at(-1)).toMatchObject({
+      method: 'POST',
+      path: '/api/own/key/verify-file',
+      body: { content: '-----BEGIN AGE ENCRYPTED FILE-----\nfake\n', passphrase: FAKE_PASSPHRASE },
+    });
+    expect(keyNeedsSetup((await ownApi.state()).key)).toBe(false);
   });
 
   test('a restore job reports done and the job endpoint answers for it', async () => {

@@ -48,6 +48,17 @@ export async function saveTextFile(defaultName: string, content: string): Promis
   return typeof result === 'string' && result.trim() !== '' ? result : null;
 }
 
+/**
+ * Native "Open" dialog, filtered to key files, then the chosen file's text. Resolves
+ * to null when the user cancelled. Throws when the file is too large or unreadable.
+ */
+export async function openTextFile(): Promise<string | null> {
+  const invoke = invoker();
+  if (!invoke) throw new Error('Choosing a file from the browser uses the file picker instead.');
+  const result = await invoke('open_text_file');
+  return typeof result === 'string' ? result : null;
+}
+
 export async function getUpdate(): Promise<DesktopUpdate | null> {
   const invoke = invoker();
   if (!invoke) return null;

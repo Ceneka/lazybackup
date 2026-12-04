@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'crypto';
 import type { BroConfig } from '../config';
 import { OwnError } from './errors';
 import {
@@ -95,16 +96,7 @@ export async function importKeyFile(
   if (typeof input.passphrase !== 'string' || !input.passphrase) {
     throw new OwnError('invalid', 'Enter the passphrase for this key file.');
   }
-  const plain = await openWithPassphrase(input.passphrase, input.content);
-  let payload: Partial<KeyFilePayload>;
-  try {
-    payload = JSON.parse(new TextDecoder().decode(plain)) as Partial<KeyFilePayload>;
-  } catch {
-    throw new OwnError('invalid', "That key file doesn't hold a LazyBro key.");
-  }
-  if (payload.v !== 1 || !isSecretKey(payload.identity)) {
-    throw new OwnError('invalid', "That key file doesn't hold a LazyBro key.");
-  }
+  const payload = parseKeyPayload(await openWithPassphrase(input.passphrase, input.content));
   const clientId = typeof payload.clientId === 'string' ? payload.clientId : null;
   return installIdentity(deps, payload.identity, { replace: input.replace, clientId });
 }
@@ -117,14 +109,70 @@ export async function importSecretKey(
   return installIdentity(deps, input.secretKey, { replace: input.replace });
 }
 
-/** Save-the-key step: the user types the last four characters back to prove they copied it. */
-export function confirmKeyBackup(deps: KeyDeps, last4: unknown, secret: string): string {
-  const typed = typeof last4 === 'string' ? last4.trim().toUpperCase() : '';
-  if (typed.length !== 4 || typed !== secret.slice(-4).toUpperCase()) {
-    throw new OwnError('invalid', 'Those four characters are not the end of your key. Check your copy and try again.');
+/** Decrypted key-file bytes → the payload, or a friend-facing error when it is not one of ours. */
+function parseKeyPayload(plain: Uint8Array): Partial<KeyFilePayload> & { identity: string } {
+  let payload: Partial<KeyFilePayload>;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(plain)) as Partial<KeyFilePayload>;
+  } catch {
+    throw new OwnError('invalid', "That key file doesn't hold a LazyBro key.");
   }
+  if (payload.v !== 1 || !isSecretKey(payload.identity)) {
+    throw new OwnError('invalid', "That key file doesn't hold a LazyBro key.");
+  }
+  return { ...payload, identity: payload.identity.trim() };
+}
+
+/** Equality of two key strings without an early exit; digests first so the length does not leak. */
+export function sameSecret(a: string, b: string): boolean {
+  const left = createHash('sha256').update(a).digest();
+  const right = createHash('sha256').update(b).digest();
+  return timingSafeEqual(left, right);
+}
+
+function markKeySaved(deps: KeyDeps): string {
   const confirmedAt = deps.now.toISOString();
   deps.cfg.keyBackupConfirmedAt = confirmedAt;
   deps.saveCfg(deps.cfg);
   return confirmedAt;
+}
+
+/**
+ * Proof for the key-file route: the user re-opens the file they saved and types
+ * its passphrase. The file must hold the key on this computer and this client id.
+ */
+export async function verifyKeyFile(
+  deps: KeyDeps,
+  input: { content: unknown; passphrase: unknown },
+  secret: string
+): Promise<string> {
+  if (typeof input.content !== 'string' || !input.content.trim()) {
+    throw new OwnError('invalid', 'Choose the LazyBro key file.');
+  }
+  if (typeof input.passphrase !== 'string' || !input.passphrase) {
+    throw new OwnError('invalid', 'Enter the passphrase for this key file.');
+  }
+  const payload = parseKeyPayload(await openWithPassphrase(input.passphrase, input.content));
+  if (!sameSecret(payload.identity, secret.trim()) || payload.clientId !== deps.cfg.clientId) {
+    throw new OwnError('different_key', 'This file holds a different backup key');
+  }
+  return markKeySaved(deps);
+}
+
+/**
+ * Proof for the password-manager route: the user pastes the whole key back from
+ * their password manager. Whitespace is ignored; keys never contain any.
+ */
+export function verifySecretKey(deps: KeyDeps, input: { secretKey: unknown }, secret: string): string {
+  if (typeof input.secretKey !== 'string' || !input.secretKey.trim()) {
+    throw new OwnError('invalid', 'Paste your LazyBro key.');
+  }
+  const pasted = input.secretKey.replace(/\s+/g, '');
+  if (!sameSecret(pasted, secret.trim())) {
+    throw new OwnError(
+      'different_key',
+      "That isn't your backup key. Paste the whole key from your password manager."
+    );
+  }
+  return markKeySaved(deps);
 }

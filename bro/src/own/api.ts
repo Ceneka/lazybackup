@@ -141,9 +141,14 @@ async function route(req: Request, url: URL, svc: OwnService): Promise<Response>
       }
       return json({ secretKey: await svc.revealKey() });
     }
-    if (a === 'confirm') {
-      const input = await body(req);
-      return json({ confirmedAt: svc.confirmKey(input.last4) });
+    if (a === 'verify-file') {
+      // The key file is small (a few hundred bytes); the shared 64 KiB ceiling is the limit.
+      const input = await body(req, SMALL_BODY);
+      return json({ confirmedAt: await svc.verifyKeyFile({ content: input.content, passphrase: input.passphrase }) });
+    }
+    if (a === 'verify-secret') {
+      const input = await body(req, SMALL_BODY);
+      return json({ confirmedAt: await svc.verifyKeySecret({ secretKey: input.secretKey }) });
     }
     if (a === 'import') {
       const input = await body(req, KEY_BODY);
