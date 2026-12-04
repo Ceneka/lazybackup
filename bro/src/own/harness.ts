@@ -59,6 +59,8 @@ export type FakeHost = {
   loseReplies: { remaining: number };
   /** Reject every request with 401 (token revoked). */
   revoked: { value: boolean };
+  /** Quota in bytes; change it mid-test to simulate a fuller or emptier host. */
+  quota: { value: number };
   quotaBytes: number;
   requests: Array<{ method: string; path: string; headers: Record<string, string> }>;
   stop(): void;
@@ -72,7 +74,7 @@ export function startFakeHost(options: { quotaBytes?: number } = {}): FakeHost {
   const failPuts = { remaining: 0 };
   const loseReplies = { remaining: 0 };
   const revoked = { value: false };
-  const quotaBytes = options.quotaBytes ?? 10 * 1024 * 1024 * 1024;
+  const quota = { value: options.quotaBytes ?? 10 * 1024 * 1024 * 1024 };
   const requests: Array<{ method: string; path: string; headers: Record<string, string> }> = [];
   const usedBytes = () => [...objects.values()].reduce((sum, bytes) => sum + bytes.byteLength, 0);
   const json = (value: unknown, status = 200) =>
@@ -105,7 +107,7 @@ export function startFakeHost(options: { quotaBytes?: number } = {}): FakeHost {
         if (req.headers.get('x-lazybro-create-only') === '1' && objects.has(key)) {
           return json({ error: 'exists' }, 409);
         }
-        if (usedBytes() + bytes.byteLength > quotaBytes) return json({ error: 'Quota exceeded' }, 400);
+        if (usedBytes() + bytes.byteLength > quota.value) return json({ error: 'Peer quota exceeded' }, 400);
         if (failPuts.remaining > 0) {
           failPuts.remaining -= 1;
           return json({ error: 'busy' }, 503);
@@ -138,9 +140,10 @@ export function startFakeHost(options: { quotaBytes?: number } = {}): FakeHost {
         const next = from + limit < keys.length ? page[page.length - 1]! : null;
         return json({
           peerId: 'peer-1',
-          quotaBytes,
+          quotaBytes: quota.value,
           usedBytes: usedBytes(),
-          storeLimitBytes: 20_000,
+          // The owner's byte cap is not set in the harness (the 20 000 is an object-count limit).
+          storeLimitBytes: null,
           acceptBackups: !paused.value,
           objects: page.map((key) => ({ key, size: objects.get(key)!.byteLength, mtime: 0 })),
           nextCursor: next,
@@ -171,7 +174,8 @@ export function startFakeHost(options: { quotaBytes?: number } = {}): FakeHost {
     failPuts,
     loseReplies,
     revoked,
-    quotaBytes,
+    quota,
+    quotaBytes: quota.value,
     requests,
     stop: () => server.stop(true),
     totalBytes: usedBytes,

@@ -11,6 +11,7 @@ export type OwnErrorCode =
   | 'key_exists'
   | 'wrong_key'
   | 'target_not_empty'
+  | 'remote_copies_remain'
   | 'busy'
   | 'conflict'
   | 'paused'
@@ -28,6 +29,7 @@ const DEFAULT_STATUS: Record<OwnErrorCode, number> = {
   key_exists: 409,
   wrong_key: 409,
   target_not_empty: 409,
+  remote_copies_remain: 409,
   busy: 409,
   conflict: 409,
   paused: 403,

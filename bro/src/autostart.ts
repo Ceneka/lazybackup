@@ -50,8 +50,15 @@ function programArguments(): string[] {
   return ['bun', path.resolve(import.meta.dir, 'main.ts')];
 }
 
-function exeQuoted(): string {
-  return programArguments().map((a) => `"${a}"`).join(' ');
+/**
+ * systemd ExecStart for the given argv. Each argument is double-quoted with `\` and `"`
+ * escaped; `%` is doubled (a specifier otherwise) and `$` is doubled (variable expansion
+ * otherwise). Paths with spaces or those characters survive intact.
+ */
+export function systemdExecLine(args: string[]): string {
+  return args
+    .map((arg) => `"${arg.replace(/[\\"]/g, '\\$&').replace(/%/g, '%%').replace(/\$/g, () => '$$')}"`)
+    .join(' ');
 }
 
 export function linuxSystemdUnitPath(): string {
@@ -153,10 +160,12 @@ ${argXml}
 }
 
 export function windowsStartupBat(exePath: string): string {
+  // cmd expands %VAR% even inside quotes, so a literal % is doubled (as in the desktop script).
+  const exe = exePath.replace(/%/g, '%%');
   return [
     '@echo off',
     'set LAZYBRO_AUTOSTART=1',
-    `start "LazyBro" /min "${exePath}"`,
+    `start "LazyBro" /min "${exe}"`,
     '',
   ].join('\r\n');
 }
@@ -263,7 +272,7 @@ export function enableAutostart(
     }
     const p = linuxSystemdUnitPath();
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, linuxSystemdUnit(exeQuoted()));
+    fs.writeFileSync(p, linuxSystemdUnit(systemdExecLine(programArguments())));
     try {
       fs.unlinkSync(linuxDesktopPath());
     } catch {

@@ -5,6 +5,12 @@ import { randomBytes } from 'crypto';
 import { clampTransferKBps } from './throttle';
 import { migrateLegacyIdentity } from './own/identity';
 
+/**
+ * A folder removed from this app while its copies were kept on the host. Recovery
+ * can re-adopt it; until then nothing else refers to it.
+ */
+export type OwnKeptFolder = { id: string; label: string; sourcePath: string; keptAt: string };
+
 export type BroConfig = {
   dataDir: string;
   shareDir: string;
@@ -48,6 +54,8 @@ export type BroConfig = {
   openUiOnStart: boolean;
   /** Random bearer used only by the loopback UI/control API. */
   localApiToken: string;
+  /** Own folders removed locally with their host copies kept (see own deleteFolder). */
+  ownKeptFolders?: OwnKeptFolder[];
 };
 
 const DEFAULTS: BroConfig = {
@@ -74,6 +82,7 @@ const DEFAULTS: BroConfig = {
   onboardingDone: false,
   openUiOnStart: true,
   localApiToken: '',
+  ownKeptFolders: [],
 };
 
 export function defaultDataDirFor(
@@ -147,6 +156,22 @@ export function newClientId(): string {
   return randomBytes(32).toString('base64url');
 }
 
+function sanitizeKeptFolders(value: unknown): OwnKeptFolder[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((row): row is OwnKeptFolder => {
+      if (!row || typeof row !== 'object') return false;
+      const r = row as Record<string, unknown>;
+      return (
+        typeof r.id === 'string' &&
+        typeof r.label === 'string' &&
+        typeof r.sourcePath === 'string' &&
+        typeof r.keptAt === 'string'
+      );
+    })
+    .slice(0, 200);
+}
+
 export function loadConfig(): BroConfig {
   const dataDir = resolveDataDir();
   const cfgFile = configPath(dataDir);
@@ -158,13 +183,21 @@ export function loadConfig(): BroConfig {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   // The age secret used to live in config.json. Move it to identity.txt before
   // anything else is written, so the key is never dropped on the way.
+  // If the move fails the secret stays in config.json, so it is never lost.
   const legacySecret = loaded.ageIdentity;
+  let keepLegacySecret = false;
   if (typeof legacySecret === 'string' && legacySecret.trim()) {
-    migrateLegacyIdentity(dataDir, legacySecret);
+    try {
+      keepLegacySecret = !migrateLegacyIdentity(dataDir, legacySecret);
+    } catch (error) {
+      keepLegacySecret = true;
+      console.error(`[lazybro] could not move the old key out of config.json: ${String(error)}`);
+    }
   }
   const { ageIdentity: _dropped, ...withoutSecret } = loaded;
   void _dropped;
   const rest: Record<string, unknown> = { ...withoutSecret };
+  if (keepLegacySecret) rest.ageIdentity = legacySecret;
   for (const key of RETIRED_CONFIG_KEYS) delete rest[key];
   const shareDir =
     loaded.shareDir ||
@@ -181,6 +214,7 @@ export function loadConfig(): BroConfig {
         : newClientId(),
     keyBackupConfirmedAt:
       typeof loaded.keyBackupConfirmedAt === 'string' ? loaded.keyBackupConfirmedAt : null,
+    ownKeptFolders: sanitizeKeptFolders(loaded.ownKeptFolders),
     hostStoreLimitBytes:
       typeof loaded.hostStoreLimitBytes === 'number' ? loaded.hostStoreLimitBytes : null,
     hostAcceptBackups:
@@ -205,13 +239,39 @@ export function loadConfig(): BroConfig {
   return cfg;
 }
 
+/**
+ * Writes config.json atomically: a temp file in the same folder, fsynced, then
+ * renamed over the old file. A crash leaves either the old or the new config.
+ */
 export function saveConfig(cfg: BroConfig): void {
   fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
   if (process.platform !== 'win32') fs.chmodSync(cfg.dataDir, 0o700);
-  fs.writeFileSync(configPath(cfg.dataDir), JSON.stringify(cfg, null, 2), {
-    mode: 0o600,
-  });
-  if (process.platform !== 'win32') fs.chmodSync(configPath(cfg.dataDir), 0o600);
+  const file = configPath(cfg.dataDir);
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    fs.writeSync(fd, JSON.stringify(cfg, null, 2));
+    fs.fsyncSync(fd);
+  } catch (error) {
+    fs.closeSync(fd);
+    fs.rmSync(tmp, { force: true });
+    throw error;
+  }
+  fs.closeSync(fd);
+  try {
+    try {
+      fs.renameSync(tmp, file);
+    } catch (error) {
+      // Windows can refuse a rename over a file another process has open; fall back to unlink + rename.
+      if (process.platform !== 'win32') throw error;
+      fs.rmSync(file, { force: true });
+      fs.renameSync(tmp, file);
+    }
+  } catch (error) {
+    fs.rmSync(tmp, { force: true });
+    throw error;
+  }
+  if (process.platform !== 'win32') fs.chmodSync(file, 0o600);
 }
 
 export function objectsDir(cfg: BroConfig): string {

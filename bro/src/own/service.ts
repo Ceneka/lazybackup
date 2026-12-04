@@ -1,22 +1,24 @@
 import type { Database } from 'bun:sqlite';
 import fs from 'fs/promises';
 import path from 'path';
-import type { BroConfig } from '../config';
+import type { BroConfig, OwnKeptFolder } from '../config';
 import { saveConfig } from '../config';
+import { singleLine } from '../log';
 import { errorMessage, OwnError } from './errors';
 import {
-  clearVersionCatalog,
   deleteFolderRow,
-  deleteVersionRow,
   failInterruptedVersions,
   folderSchedule,
   getFolder,
   getFolderBySource,
   getVersion,
   insertFolder,
+  insertPart,
   insertVersion,
   listFolders,
   listVersions,
+  clearVersionCatalog,
+  deleteVersionRow,
   updateFolder,
   updateVersion,
   versionSummaries,
@@ -26,10 +28,11 @@ import {
 import { createHostStore, type FetchLike } from './host-store';
 import { JobQueue, type OwnJob } from './jobs';
 import { runBackup } from './backup';
-import { runRestore, checkRestoreTarget } from './restore';
-import { checkSourceFolder } from './paths';
+import { checkRestoreTarget, fetchManifest, runRestore } from './restore';
+import { checkSourceFolder, normalizeAbsolutePath } from './paths';
 import { DEFAULT_KEEP_VERSIONS, DEFAULT_SCHEDULE, nextDueAt, parseKeep, parseSchedule, type Schedule } from './schedule';
 import { folderPrefix, newFolderId, parseObjectKey, versionStartedAt } from './layout';
+import type { Manifest } from './manifest';
 import {
   confirmKeyBackup,
   exportKeyFile,
@@ -56,6 +59,14 @@ import {
 export const DEFAULT_PART_BYTES = 512 * 1024 * 1024;
 const MIN_PART_BYTES = 1024;
 const DEFAULT_TICK_MS = 60_000;
+
+/** Retry delays after a failed scheduled backup: 15 min, then 1 h, then 4 h. Never past the normal slot. */
+export const RETRY_BACKOFF_MS = [15 * 60_000, 60 * 60_000, 4 * 60 * 60_000] as const;
+
+export function retryDelayMs(failures: number): number {
+  const index = Math.min(Math.max(failures, 1), RETRY_BACKOFF_MS.length) - 1;
+  return RETRY_BACKOFF_MS[index]!;
+}
 
 export type OwnServiceOptions = {
   db: Database;
@@ -97,6 +108,8 @@ export type VersionView = {
   parts: number;
   error: string | null;
 };
+
+export type RecoverResult = { folders: number; versions: number; skipped: number };
 
 export type OwnState = {
   connected: boolean;
@@ -153,6 +166,11 @@ function versionView(row: VersionRow): VersionView {
   };
 }
 
+const NOT_CONNECTED_MESSAGE = "Connect to your friend's LazyBackup first. Backups resume once you're connected.";
+const KEY_MISSING_MESSAGE =
+  'Your LazyBro key is missing. Import the key file or the key text you saved.';
+const REMOVING_MESSAGE = 'LazyBro is removing your backups. Try again in a moment.';
+
 export type OwnService = ReturnType<typeof createOwnService>;
 
 /**
@@ -164,10 +182,18 @@ export function createOwnService(options: OwnServiceOptions) {
   const { db, getCfg } = options;
   const now = options.now ?? (() => new Date());
   const saveCfg = options.saveCfg ?? saveConfig;
-  const log = options.log ?? ((message: string) => console.log(`[lazybro] ${message}`));
+  const log = options.log ?? ((message: string) => console.log(`[lazybro] ${singleLine(message, 1000)}`));
   const tickMs = options.tickMs ?? DEFAULT_TICK_MS;
   const jobs = new JobQueue(now);
   let authRejectedToken: string | null = null;
+  /** Consecutive failed scheduled runs per folder (in memory: a restart starts the backoff again). */
+  const failureStreak = new Map<string, number>();
+  /** Folders being removed: no new job may start for them. */
+  const deletingFolders = new Set<string>();
+  /** True while deleteMyBackups runs, and after it succeeds until the next pairing. */
+  let paused = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let recovering: Promise<RecoverResult> | null = null;
 
   const store = createHostStore({
     getCfg,
@@ -187,9 +213,8 @@ export function createOwnService(options: OwnServiceOptions) {
     spoolDir: path.join(getCfg().dataDir, 'own-spool'),
     partBytes: options.partBytes ?? defaultPartBytes(),
     now,
+    versionInUse: (versionId) => jobs.busyWith(null, versionId),
   };
-
-  let timer: ReturnType<typeof setInterval> | null = null;
 
   /** Connected, and the host has not rejected our token since it was issued. */
   function connected(): boolean {
@@ -201,7 +226,13 @@ export function createOwnService(options: OwnServiceOptions) {
   }
 
   function keyDeps(): KeyDeps {
-    return { cfg: getCfg(), saveCfg, now: now() };
+    const cfg = getCfg();
+    return {
+      cfg,
+      saveCfg,
+      now: now(),
+      inUse: hasLocalVersions(db) || Boolean(cfg.keyBackupConfirmedAt),
+    };
   }
 
   function requireFolder(id: string): FolderRow {
@@ -216,56 +247,105 @@ export function createOwnService(options: OwnServiceOptions) {
     return folderView(row, summary);
   }
 
+  function assertNotRemoving(): void {
+    if (paused) throw new OwnError('busy', REMOVING_MESSAGE);
+  }
+
   /** Why a backup cannot start right now, or null when it can. */
   function backupBlock(): OwnError | null {
     const cfg = getCfg();
+    if (paused) return new OwnError('busy', REMOVING_MESSAGE);
     if (!connected()) {
-      return new OwnError('not_connected', "Connect to your friend's LazyBackup first. Backups resume once you're connected.");
+      return new OwnError('not_connected', NOT_CONNECTED_MESSAGE);
     }
     if (!cfg.keyBackupConfirmedAt) {
       return new OwnError('key_backup_required', 'Save a copy of your LazyBro key before the first backup.');
     }
     if (!readPrimaryIdentity(cfg.dataDir)) {
-      return new OwnError('key_missing', 'Your LazyBro key is missing. Import the key file or the key text you saved.');
+      return new OwnError('key_missing', KEY_MISSING_MESSAGE);
     }
     return null;
   }
 
-  function enqueueBackup(folderId: string): OwnJob {
+  function enqueueBackup(folderId: string, origin: 'scheduled' | 'manual'): OwnJob {
     const existing = jobs.active('backup', folderId);
     if (existing) return existing;
     return jobs.enqueue({
       kind: 'backup',
       folderId,
-      run: (ctx) => runBackup(rt, folderId, ctx),
+      run: async (ctx) => {
+        try {
+          await runBackup(rt, folderId, ctx);
+        } catch (error) {
+          if (origin === 'scheduled') scheduleRetry(folderId);
+          throw error;
+        }
+        if (failureStreak.delete(folderId)) {
+          // Back to normal after a failing streak: the next slot is the normal one.
+          const row = getFolder(db, folderId);
+          if (row && row.enabled === 1) {
+            updateFolder(db, folderId, { next_due_at: nextDueAt(folderSchedule(row), now()).toISOString() });
+          }
+        }
+      },
     });
   }
 
-  /** Create the key on first use, but never when backups already exist. */
-  async function ensureFreshIdentity(): Promise<void> {
+  /** A failed scheduled run retries after a backoff, never later than its normal slot. */
+  function scheduleRetry(folderId: string): void {
+    const row = getFolder(db, folderId);
+    if (!row || row.enabled !== 1) return;
+    const failures = (failureStreak.get(folderId) ?? 0) + 1;
+    failureStreak.set(folderId, failures);
+    const at = now().getTime();
+    const normal = nextDueAt(folderSchedule(row), now()).getTime();
+    const retryAt = Math.min(at + retryDelayMs(failures), normal);
+    updateFolder(db, folderId, { next_due_at: new Date(retryAt).toISOString() });
+  }
+
+  /**
+   * The key used for backups and restores. A missing key on a fresh install is
+   * made here, when the user asks for it (the key wizard, export). It is never
+   * made once backups exist: a new key would strand them.
+   */
+  async function ensureKey(): Promise<string> {
     const cfg = getCfg();
     const existing = readPrimaryIdentity(cfg.dataDir);
     if (existing) {
-      const recipient = await recipientFor(existing);
-      if (cfg.ageRecipient !== recipient) {
-        cfg.ageRecipient = recipient;
-        saveCfg(cfg);
-      }
-      return;
+      await refreshRecipient();
+      return existing;
     }
-    if (hasLocalVersions(db)) return;
+    if (hasLocalVersions(db)) throw new OwnError('key_missing', KEY_MISSING_MESSAGE);
     const secret = await generateSecretKey();
     writeIdentityFile(cfg.dataDir, secret);
     cfg.ageRecipient = await recipientFor(secret);
     cfg.keyBackupConfirmedAt = null;
     saveCfg(cfg);
+    return secret;
   }
 
-  /** Prototype folderBackupPath becomes one own folder (daily 03:00, keep 3). */
+  /** Keep the recorded recipient in step with the key file. Never creates a key. */
+  async function refreshRecipient(): Promise<void> {
+    const cfg = getCfg();
+    const secret = readPrimaryIdentity(cfg.dataDir);
+    if (!secret) return;
+    const recipient = await recipientFor(secret);
+    if (cfg.ageRecipient !== recipient) {
+      cfg.ageRecipient = recipient;
+      saveCfg(cfg);
+    }
+  }
+
+  /**
+   * Prototype folderBackupPath becomes one own folder (daily 03:00, keep 3). The
+   * setting is cleared only when the folder is in place or the path can never work.
+   * A folder that is only temporarily missing (an unmounted disk) is tried again.
+   */
   async function migrateLegacyFolder(): Promise<void> {
     const cfg = getCfg();
     const legacy = cfg.folderBackupPath;
     if (!legacy) return;
+    let finished = false;
     try {
       const source = await checkSourceFolder(legacy, protectedPaths(cfg));
       if (!getFolderBySource(db, source.path)) {
@@ -284,22 +364,41 @@ export function createOwnService(options: OwnServiceOptions) {
         });
         log(`migrated the old folder backup of ${source.path} into your own backups`);
       }
+      finished = true;
     } catch (error) {
-      log(`old folder backup was not migrated: ${errorMessage(error)}`);
+      const permanent = legacyFailureIsPermanent(error, legacy);
+      log(
+        `old folder backup of ${legacy} was not migrated: ${errorMessage(error)}` +
+          (permanent ? '' : ' (will try again on the next start)')
+      );
+      finished = permanent;
     }
-    cfg.folderBackupPath = null;
-    saveCfg(cfg);
+    if (finished) {
+      cfg.folderBackupPath = null;
+      saveCfg(cfg);
+    }
+  }
+
+  function startTimer(): void {
+    stopTimer();
+    timer = setInterval(tick, tickMs);
+  }
+
+  function stopTimer(): void {
+    if (timer) clearInterval(timer);
+    timer = null;
   }
 
   /** Scheduler: enqueue each due folder once, then move its next run forward. */
   function tick(): void {
-    if (!connected()) return;
+    if (!connected() || paused) return;
     const at = now();
     for (const row of listFolders(db)) {
       if (row.enabled !== 1 || !row.next_due_at) continue;
+      if (deletingFolders.has(row.id)) continue;
       if (Date.parse(row.next_due_at) > at.getTime()) continue;
       if (backupBlock()) continue;
-      enqueueBackup(row.id);
+      enqueueBackup(row.id, 'scheduled');
       updateFolder(db, row.id, { next_due_at: nextDueAt(folderSchedule(row), at).toISOString() });
     }
   }
@@ -308,18 +407,17 @@ export function createOwnService(options: OwnServiceOptions) {
     failInterruptedVersions(db, now().toISOString());
     await fs.rm(rt.spoolDir, { recursive: true, force: true }).catch(() => {});
     await migrateLegacyFolder();
-    await ensureFreshIdentity().catch((error) => log(`key setup: ${errorMessage(error)}`));
+    await refreshRecipient().catch((error) => log(`key setup: ${errorMessage(error)}`));
     tick();
-    timer = setInterval(tick, tickMs);
+    startTimer();
   }
 
   function stop(): void {
-    if (timer) clearInterval(timer);
-    timer = null;
+    stopTimer();
   }
 
   async function state(): Promise<OwnState> {
-    await ensureFreshIdentity().catch(() => {});
+    await refreshRecipient().catch(() => {});
     const cfg = getCfg();
     const summaries = versionSummaries(db);
     return {
@@ -373,6 +471,7 @@ export function createOwnService(options: OwnServiceOptions) {
     patch: { label?: unknown; keep?: unknown; schedule?: unknown; enabled?: unknown }
   ): FolderView {
     const row = requireFolder(id);
+    if (deletingFolders.has(id)) throw new OwnError('busy', 'This folder is being removed.');
     const update: Parameters<typeof updateFolder>[2] = {};
     if (patch.label !== undefined) {
       if (typeof patch.label !== 'string' || !patch.label.trim()) {
@@ -397,29 +496,68 @@ export function createOwnService(options: OwnServiceOptions) {
       update.next_due_at = nextDueAt(schedule, now()).toISOString();
     }
     updateFolder(db, id, update);
+    failureStreak.delete(id);
     return folderViewById(id);
   }
 
-  async function deleteFolder(id: string, options: { deleteRemote: boolean }): Promise<{ removed: true }> {
-    requireFolder(id);
-    if (jobs.busyWith(id, null)) {
+  /**
+   * Remove an own folder. The host copies must be dealt with explicitly:
+   * `deleteRemote` removes them; `keepRemote` leaves them on the host and remembers
+   * the folder so recovery can re-adopt it. Without either, a folder that has
+   * versions is refused with `remote_copies_remain`.
+   */
+  async function deleteFolder(
+    id: string,
+    options: { deleteRemote: boolean; keepRemote?: boolean }
+  ): Promise<{ removed: true; remoteRemoved: boolean; remoteKept: boolean }> {
+    const row = requireFolder(id);
+    if (options.deleteRemote && options.keepRemote) {
+      throw new OwnError('invalid', 'Choose either to delete the copies on the host or to keep them, not both.');
+    }
+    if (deletingFolders.has(id)) throw new OwnError('busy', 'This folder is already being removed.');
+    if (jobs.isRunning((job) => job.folderId === id)) {
       throw new OwnError('busy', 'A backup or restore for this folder is running. Wait for it to finish.');
     }
-    if (options.deleteRemote) {
-      requireConnected(getCfg());
-      await store.removeFolder(id);
+    const hasVersions = listVersions(db, id).length > 0;
+    if (!options.deleteRemote && !options.keepRemote && hasVersions) {
+      throw new OwnError(
+        'remote_copies_remain',
+        'This folder still has copies on your friend’s LazyBackup. Delete them too, or keep them there.'
+      );
+    }
+    if (options.deleteRemote) requireConnected(getCfg());
+
+    // Nothing below awaits before the mark, so no job can start for this folder in between.
+    deletingFolders.add(id);
+    jobs.cancelQueued((job) => job.folderId === id);
+    updateFolder(db, id, { enabled: 0 });
+    try {
+      if (options.deleteRemote) await store.removeFolder(id);
+    } catch (error) {
+      deletingFolders.delete(id);
+      updateFolder(db, id, { enabled: row.enabled });
+      throw error;
+    }
+    if (!options.deleteRemote && options.keepRemote && hasVersions) {
+      const cfg = getCfg();
+      const kept: OwnKeptFolder = { id, label: row.label, sourcePath: row.source_path, keptAt: now().toISOString() };
+      cfg.ownKeptFolders = [...(cfg.ownKeptFolders ?? []).filter((entry) => entry.id !== id), kept].slice(-200);
+      saveCfg(cfg);
     }
     deleteFolderRow(db, id);
-    return { removed: true };
+    deletingFolders.delete(id);
+    failureStreak.delete(id);
+    return { removed: true, remoteRemoved: options.deleteRemote, remoteKept: !options.deleteRemote && hasVersions };
   }
 
   function startBackup(folderId: string): { job: OwnJob; created: boolean } {
     requireFolder(folderId);
+    if (deletingFolders.has(folderId)) throw new OwnError('busy', 'This folder is being removed.');
     const existing = jobs.active('backup', folderId);
     if (existing) return { job: existing, created: false };
     const block = backupBlock();
     if (block) throw block;
-    return { job: enqueueBackup(folderId), created: true };
+    return { job: enqueueBackup(folderId, 'manual'), created: true };
   }
 
   async function listFolderVersions(folderId: string, options: { refresh: boolean }): Promise<VersionView[]> {
@@ -428,9 +566,14 @@ export function createOwnService(options: OwnServiceOptions) {
     return listVersions(db, folderId).map(versionView);
   }
 
-  /** Make the local catalog match what the host holds for this folder. */
+  /**
+   * Make the local catalog match what the host holds for this folder. Rows that
+   * changed while the listing was in flight (a backup finished, a version was
+   * deleted) are left alone; a deleted row is never brought back.
+   */
   async function reconcile(folderId: string): Promise<void> {
     requireConnected(getCfg());
+    const before = new Map(listVersions(db, folderId).map((row) => [row.id, row.status] as const));
     const objects = await store.listAll(folderPrefix(folderId));
     const byVersion = new Map<string, { manifest: boolean; parts: number; bytes: number }>();
     for (const object of objects) {
@@ -442,19 +585,22 @@ export function createOwnService(options: OwnServiceOptions) {
       entry.bytes += object.size;
       byVersion.set(parsed.versionId, entry);
     }
-    for (const row of listVersions(db, folderId)) {
-      if (row.status === 'running') continue;
-      if (!byVersion.has(row.id)) deleteVersionRow(db, row.id);
+    for (const [versionId, status] of before) {
+      if (byVersion.has(versionId)) continue;
+      const row = getVersion(db, versionId);
+      if (!row || row.status !== status || status === 'running') continue;
+      deleteVersionRow(db, versionId);
     }
     for (const [versionId, info] of byVersion) {
       const row = getVersion(db, versionId);
-      if (row && row.status !== 'running') {
+      if (row) {
+        if (before.get(versionId) !== row.status || row.status === 'running') continue;
         const status = info.manifest ? (row.status === 'deleting' ? 'deleting' : 'complete') : 'failed';
         updateVersion(db, versionId, {
           status,
           error: info.manifest ? row.error : "Upload didn't finish. The next backup will remove it.",
         });
-      } else if (!row) {
+      } else if (!before.has(versionId)) {
         insertVersion(db, {
           id: versionId,
           folder_id: folderId,
@@ -489,9 +635,10 @@ export function createOwnService(options: OwnServiceOptions) {
     if (jobs.busyWith(null, versionId)) {
       throw new OwnError('busy', 'This version is already being restored.');
     }
+    assertNotRemoving();
     requireConnected(getCfg());
     if (readDecryptIdentities(getCfg().dataDir).length === 0) {
-      throw new OwnError('key_missing', 'Your LazyBro key is missing. Import the key file or the key text you saved.');
+      throw new OwnError('key_missing', KEY_MISSING_MESSAGE);
     }
     const target = await checkRestoreTarget(targetDir, protectedPaths(getCfg()));
     const job = jobs.enqueue({
@@ -517,17 +664,189 @@ export function createOwnService(options: OwnServiceOptions) {
     return (await store.removeKeys(manifests)) + (await store.removeKeys(others));
   }
 
+  /**
+   * Disconnect with "delete my backups": stop the scheduler, cancel queued work,
+   * wait for a running job, then remove everything on the host. Stays paused after
+   * success (until the next pairing), so nothing starts between this and the disconnect.
+   * On failure the scheduler resumes and the user stays connected.
+   */
+  async function deleteMyBackups(): Promise<number> {
+    paused = true;
+    stopTimer();
+    jobs.cancelQueued(() => true);
+    await jobs.settleRunning(() => true);
+    try {
+      const removed = await deleteAllRemote();
+      clearVersionCatalog(db);
+      const cfg = getCfg();
+      if (cfg.ownKeptFolders?.length) {
+        cfg.ownKeptFolders = [];
+        saveCfg(cfg);
+      }
+      return removed;
+    } catch (error) {
+      resume();
+      throw error;
+    }
+  }
+
+  /** Lift the pause that deleteMyBackups left behind (after a new pairing) and restart the scheduler. */
+  function resume(): void {
+    paused = false;
+    startTimer();
+  }
+
+  /**
+   * Rebuild the catalog from the host after a reinstall: every folder and version
+   * whose manifest this key can read. Folders come back disabled (their source
+   * path may not exist here). Versions this install already knows are left alone.
+   */
+  function recoverFromHost(): Promise<RecoverResult> {
+    if (recovering) return recovering;
+    recovering = doRecover().finally(() => {
+      recovering = null;
+    });
+    return recovering;
+  }
+
+  async function doRecover(): Promise<RecoverResult> {
+    const cfg = getCfg();
+    requireConnected(cfg);
+    const identities = readDecryptIdentities(cfg.dataDir);
+    if (identities.length === 0) throw new OwnError('key_missing', KEY_MISSING_MESSAGE);
+
+    type Seen = { manifest: boolean; bytes: number; sizes: Map<string, number> };
+    const byFolder = new Map<string, Map<string, Seen>>();
+    for (const object of await store.listAll('v1/f/')) {
+      const parsed = parseObjectKey(object.key);
+      if (!parsed) continue;
+      const versions = byFolder.get(parsed.folderId) ?? new Map<string, Seen>();
+      byFolder.set(parsed.folderId, versions);
+      const seen = versions.get(parsed.versionId) ?? { manifest: false, bytes: 0, sizes: new Map<string, number>() };
+      versions.set(parsed.versionId, seen);
+      if (parsed.kind === 'manifest') seen.manifest = true;
+      seen.bytes += object.size;
+      seen.sizes.set(object.key, object.size);
+    }
+
+    const result: RecoverResult = { folders: 0, versions: 0, skipped: 0 };
+    const kept = new Set((cfg.ownKeptFolders ?? []).map((entry) => entry.id));
+    let keptChanged = false;
+
+    for (const [folderId, found] of byFolder) {
+      const fresh = [...found.entries()]
+        .filter(([versionId]) => !getVersion(db, versionId))
+        .sort(([a], [b]) => (a < b ? 1 : a > b ? -1 : 0));
+      if (fresh.length === 0) continue;
+
+      const manifests = new Map<string, Manifest>();
+      for (const [versionId, seen] of fresh) {
+        if (!seen.manifest) continue;
+        try {
+          manifests.set(versionId, await fetchManifest(rt, folderId, versionId, identities));
+        } catch (error) {
+          result.skipped += 1;
+          log(`recovery skipped version ${versionId}: ${errorMessage(error)}`);
+        }
+      }
+
+      if (!getFolder(db, folderId)) {
+        const newest = [...manifests.values()][0];
+        if (!newest) continue;
+        if (!path.isAbsolute(newest.sourcePath)) {
+          result.skipped += manifests.size;
+          log(`recovery skipped folder ${folderId}: its source path is not absolute`);
+          continue;
+        }
+        const conflict = getFolderBySource(db, newest.sourcePath);
+        if (conflict) {
+          if (listVersions(db, conflict.id).length > 0 || jobs.busyWith(conflict.id, null)) {
+            result.skipped += manifests.size;
+            log(`recovery skipped folder ${folderId}: ${newest.sourcePath} is already in your backups`);
+            continue;
+          }
+          // An empty entry for the same folder (nothing backed up yet) gives way to the recovered one.
+          deleteFolderRow(db, conflict.id);
+        }
+        const at = now().toISOString();
+        insertFolder(db, {
+          id: folderId,
+          label: singleLine(newest.label.trim(), 80) || 'Recovered folder',
+          source_path: newest.sourcePath,
+          keep_versions: DEFAULT_KEEP_VERSIONS,
+          schedule: DEFAULT_SCHEDULE,
+          enabled: 0,
+          next_due_at: null,
+          last_run_at: null,
+          last_error: null,
+          created_at: at,
+        });
+        result.folders += 1;
+        if (kept.has(folderId)) {
+          cfg.ownKeptFolders = (cfg.ownKeptFolders ?? []).filter((entry) => entry.id !== folderId);
+          kept.delete(folderId);
+          keptChanged = true;
+        }
+        log(`recovered folder ${singleLine(newest.label, 80)} (disabled until you turn it on)`);
+      }
+
+      for (const [versionId, seen] of fresh) {
+        if (getVersion(db, versionId)) continue;
+        const manifest = manifests.get(versionId);
+        if (!manifest && seen.manifest) continue;
+        const complete = manifest !== undefined && manifest.parts.every((part) => seen.sizes.has(part.key));
+        if (manifest && complete) {
+          insertVersion(db, {
+            id: versionId,
+            folder_id: folderId,
+            status: 'complete',
+            started_at: versionStartedAt(versionId) ?? manifest.createdAt,
+            finished_at: manifest.createdAt,
+            plain_bytes: manifest.plainBytes,
+            cipher_bytes: seen.bytes,
+            part_count: manifest.parts.length,
+            tar_sha256: manifest.tarSha256,
+            error: null,
+          });
+          for (const part of manifest.parts) {
+            insertPart(db, {
+              version_id: versionId,
+              n: part.n,
+              key: part.key,
+              plain_bytes: part.plainBytes,
+              cipher_bytes: part.cipherBytes,
+              sha256_cipher: part.sha256,
+              uploaded_at: manifest.createdAt,
+            });
+          }
+          result.versions += 1;
+        } else {
+          insertVersion(db, {
+            id: versionId,
+            folder_id: folderId,
+            status: 'failed',
+            started_at: versionStartedAt(versionId) ?? now().toISOString(),
+            finished_at: null,
+            plain_bytes: null,
+            cipher_bytes: seen.bytes,
+            part_count: 0,
+            tar_sha256: null,
+            error: "Upload didn't finish. The next backup will remove it.",
+          });
+        }
+      }
+    }
+
+    if (keptChanged) saveCfg(cfg);
+    return result;
+  }
+
   function clearCatalog(): void {
     clearVersionCatalog(db);
   }
 
   async function currentSecret(): Promise<string> {
-    await ensureFreshIdentity().catch(() => {});
-    const secret = readPrimaryIdentity(getCfg().dataDir);
-    if (!secret) {
-      throw new OwnError('key_missing', 'Your LazyBro key is missing. Import the key file or the key text you saved.');
-    }
-    return secret;
+    return ensureKey();
   }
 
   async function exportKey(passphrase: unknown): Promise<{ filename: string; content: string }> {
@@ -541,9 +860,7 @@ export function createOwnService(options: OwnServiceOptions) {
 
   function confirmKey(last4: unknown): string {
     const secret = readPrimaryIdentity(getCfg().dataDir);
-    if (!secret) {
-      throw new OwnError('key_missing', 'Your LazyBro key is missing. Import the key file or the key text you saved.');
-    }
+    if (!secret) throw new OwnError('key_missing', KEY_MISSING_MESSAGE);
     return confirmKeyBackup(keyDeps(), last4, secret);
   }
 
@@ -552,15 +869,25 @@ export function createOwnService(options: OwnServiceOptions) {
     passphrase?: unknown;
     secretKey?: unknown;
     replace?: unknown;
-  }): Promise<{ unchanged: boolean; recipient: string; confirmedAt: string }> {
+  }): Promise<{ unchanged: boolean; recipient: string; confirmedAt: string; recovered: RecoverResult | null }> {
     const replace = input.replace === true;
+    let result: { unchanged: boolean; recipient: string; confirmedAt: string };
     if (input.content !== undefined) {
-      return importKeyFile(keyDeps(), { content: input.content, passphrase: input.passphrase, replace });
+      result = await importKeyFile(keyDeps(), { content: input.content, passphrase: input.passphrase, replace });
+    } else if (input.secretKey !== undefined) {
+      result = await importSecretKey(keyDeps(), { secretKey: input.secretKey, replace });
+    } else {
+      throw new OwnError('invalid', 'Choose a key file, or paste your key text.');
     }
-    if (input.secretKey !== undefined) {
-      return importSecretKey(keyDeps(), { secretKey: input.secretKey, replace });
+    // A key that opens backups on the host brings their folders and versions back.
+    let recovered: RecoverResult | null = null;
+    if (connected()) {
+      recovered = await recoverFromHost().catch((error) => {
+        log(`recovery after the key import failed: ${errorMessage(error)}`);
+        return null;
+      });
     }
-    throw new OwnError('invalid', 'Choose a key file, or paste your key text.');
+    return { ...result, recovered };
   }
 
   function summary(): { folders: number; keyConfirmed: boolean; runningJob: OwnJob | null } {
@@ -586,6 +913,9 @@ export function createOwnService(options: OwnServiceOptions) {
     startRestore,
     getJob,
     deleteAllRemote,
+    deleteMyBackups,
+    resume,
+    recoverFromHost,
     clearCatalog,
     exportKey,
     revealKey,
@@ -594,4 +924,15 @@ export function createOwnService(options: OwnServiceOptions) {
     summary,
     drain: () => jobs.drain(),
   };
+}
+
+/** A legacy folder path that can never work (relative, the disk root, or LazyBro's own data). */
+function legacyFailureIsPermanent(error: unknown, legacy: string): boolean {
+  if (!(error instanceof OwnError) || error.code !== 'invalid') return false;
+  try {
+    normalizeAbsolutePath(legacy, 'a folder');
+  } catch {
+    return true;
+  }
+  return /LazyBro's own data/.test(error.message);
 }
