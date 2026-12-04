@@ -4,9 +4,13 @@ import path from 'path';
 import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { peers } from '@/lib/db/schema';
-import { moveCappedTempToDest, writeCappedBodyToTempFile } from './capped-body';
+import {
+  moveCappedTempToDest,
+  sweepStaleUploadTemps,
+  writeCappedBodyToTempFile,
+} from './capped-body';
 import { withPeerLock } from './peer-lock';
-import { assertDiskHasRoom, type StatfsFn } from './disk';
+import { assertDiskHasRoom, assertInodesHaveRoom, type StatfsFn } from './disk';
 import { encodeStoreCursor, FOLDER_ID_RE, VERSION_ID_RE } from './store-policy';
 import { PeerUploadLimitError } from './upload-limit';
 
@@ -15,15 +19,50 @@ export function getPeerStorageRoot(): string {
   return path.resolve(root, 'peers');
 }
 
+/**
+ * Staging area for in-flight uploads. It sits beside the peer namespaces (never
+ * inside one), on the same filesystem as them, so the disk check covers it and
+ * the final rename is atomic.
+ */
+export const PEER_INCOMING_DIRNAME = '.incoming';
+
+export function getPeerIncomingDir(): string {
+  return path.join(getPeerStorageRoot(), PEER_INCOMING_DIRNAME);
+}
+
+/**
+ * Object keys are free-form for direct/mailbox LazyBackup peers: the destination
+ * prefix is user-chosen, so the limits sit well above any realistic path. The
+ * real protection against inode exhaustion is counting directories toward
+ * MAX_PEER_OBJECTS and the host inode floor, not the key shape.
+ */
+export const PEER_KEY_MAX_BYTES = 1024;
+export const PEER_KEY_MAX_SEGMENTS = 32;
+
 export function assertSafePeerObjectKey(objectKey: string): string {
   const safe = objectKey.replace(/\\/g, '/').replace(/^\/+/, '');
   if (!safe || safe.includes('..')) {
+    throw new Error('Invalid object key');
+  }
+  if (Buffer.byteLength(safe, 'utf8') > PEER_KEY_MAX_BYTES) {
+    throw new Error(`Object key exceeds ${PEER_KEY_MAX_BYTES} bytes`);
+  }
+  const segments = safe.split('/');
+  if (segments.length > PEER_KEY_MAX_SEGMENTS) {
+    throw new Error(`Object key exceeds ${PEER_KEY_MAX_SEGMENTS} path segments`);
+  }
+  if (segments.some((segment) => segment === '' || segment === '.')) {
     throw new Error('Invalid object key');
   }
   return safe;
 }
 
 export function peerDataDir(peerId: string): string {
+  // Peer ids are nanoid values. Refuse anything that could address the staging
+  // directory or escape the peers root.
+  if (!peerId || peerId.startsWith('.') || /[\\/]/.test(peerId)) {
+    throw new Error('Invalid peer id');
+  }
   return path.join(getPeerStorageRoot(), peerId);
 }
 
@@ -32,31 +71,60 @@ export function peerObjectPath(peerId: string, objectKey: string): string {
   return path.join(peerDataDir(peerId), safe);
 }
 
-/** Upper bound on files/inodes a single peer may create in its namespace. */
+/**
+ * Upper bound on inodes a single peer may create in its namespace: files AND
+ * directories. Counting only files let a peer create millions of empty
+ * directories with 1-byte objects under a long key.
+ */
 export const MAX_PEER_OBJECTS = 20_000;
 
-async function dirStats(dir: string): Promise<{ bytes: number; files: number }> {
-  let bytes = 0;
-  let files = 0;
+type PeerNamespaceStats = { bytes: number; files: number; dirs: number };
+
+async function dirStats(dir: string): Promise<PeerNamespaceStats> {
+  const totals: PeerNamespaceStats = { bytes: 0, files: 0, dirs: 0 };
   let entries: Dirent[];
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
   } catch {
-    return { bytes: 0, files: 0 };
+    return totals;
   }
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
+      totals.dirs += 1;
       const nested = await dirStats(full);
-      bytes += nested.bytes;
-      files += nested.files;
+      totals.bytes += nested.bytes;
+      totals.files += nested.files;
+      totals.dirs += nested.dirs;
     } else if (entry.isFile()) {
       const st = await fs.stat(full);
-      bytes += st.size;
-      files += 1;
+      totals.bytes += st.size;
+      totals.files += 1;
     }
   }
-  return { bytes, files };
+  return totals;
+}
+
+/** Files + directories currently in a peer's namespace (what MAX_PEER_OBJECTS limits). */
+export async function peerObjectCount(peerId: string): Promise<number> {
+  const stats = await dirStats(peerDataDir(peerId));
+  return stats.files + stats.dirs;
+}
+
+/**
+ * How many new directories writing `objectKey` would create, i.e. the leading
+ * path segments that do not exist yet (the walk stops at the first missing one).
+ */
+async function missingDirsFor(peerId: string, objectKey: string): Promise<number> {
+  const segments = assertSafePeerObjectKey(objectKey).split('/');
+  const root = peerDataDir(peerId);
+  for (let depth = 1; depth < segments.length; depth += 1) {
+    const exists = await fs
+      .stat(path.join(root, ...segments.slice(0, depth)))
+      .then(() => true, () => false);
+    if (!exists) return segments.length - depth;
+  }
+  return 0;
 }
 
 async function dirSize(dir: string): Promise<number> {
@@ -110,12 +178,22 @@ export async function assertPeerQuota(
   quotaBytes: number,
   additionalBytes: number,
   replacingObjectKey?: string,
-  statfn?: StatfsFn
+  statfn?: StatfsFn,
+  maxObjects: number = MAX_PEER_OBJECTS
 ): Promise<void> {
   const usage = await dirStats(peerDataDir(peerId));
-  if (usage.files >= MAX_PEER_OBJECTS) {
+  const replacingExisting =
+    replacingObjectKey !== undefined && (await existingObjectSize(peerId, replacingObjectKey)) > 0;
+  // Inodes the write adds: the object itself plus any directories it needs.
+  // Overwriting an existing file adds none.
+  const newInodes = replacingExisting
+    ? 0
+    : replacingObjectKey === undefined
+      ? 1
+      : 1 + (await missingDirsFor(peerId, replacingObjectKey));
+  if (usage.files + usage.dirs + newInodes > maxObjects) {
     throw new Error(
-      `Peer object limit reached (${MAX_PEER_OBJECTS} files); delete old objects first`
+      `Peer object limit reached (${maxObjects} files and folders); delete old objects first`
     );
   }
   let used = usage.bytes;
@@ -131,6 +209,12 @@ export async function assertPeerQuota(
   await assertDiskHasRoom({
     dir: getPeerStorageRoot(),
     neededBytes: additionalBytes,
+    statfn,
+  });
+  // +1: the staged temp file itself holds an inode until it is renamed into place.
+  await assertInodesHaveRoom({
+    dir: getPeerStorageRoot(),
+    neededInodes: newInodes + 1,
     statfn,
   });
 }
@@ -169,7 +253,8 @@ export async function ingestPeerObjectUpload(options: {
       throw new PeerUploadLimitError('Object already exists', 409);
     }
     await assertPeerQuota(peerId, quotaBytes, declaredBytes, objectKey, statfn);
-    const ingested = await writeCappedBodyToTempFile(body, declaredBytes);
+    const incoming = await ensurePeerIncomingDir();
+    const ingested = await writeCappedBodyToTempFile(body, declaredBytes, incoming);
     try {
       if (ingested.size !== declaredBytes) {
         throw new Error(
@@ -190,6 +275,21 @@ export async function ingestPeerObjectUpload(options: {
       await ingested.cleanup();
     }
   });
+}
+
+/** Upload temps older than this (by newest mtime) are orphans from a crash. */
+export const PEER_INCOMING_MAX_AGE_MS = 3600 * 1000;
+
+/**
+ * Create the staging dir (same filesystem as the peer namespaces) and drop
+ * orphaned upload temps left by a crash. Active uploads keep writing, so their
+ * mtime stays fresh and they are never swept.
+ */
+export async function ensurePeerIncomingDir(): Promise<string> {
+  const dir = getPeerIncomingDir();
+  await fs.mkdir(dir, { recursive: true });
+  await sweepStaleUploadTemps(dir, PEER_INCOMING_MAX_AGE_MS).catch(() => 0);
+  return dir;
 }
 
 export async function writePeerObject(
@@ -338,7 +438,13 @@ export async function listPeerObjectsPage(
   options: { prefix?: string; after?: string; limit: number }
 ): Promise<{ objects: PeerStoredObject[]; nextCursor: string | null }> {
   const root = peerDataDir(peerId);
-  const prefix = options.prefix ? assertSafePeerObjectKey(options.prefix) : '';
+  // A trailing slash is a legitimate "folder" prefix; keep it for the filter but
+  // validate the bare path.
+  const rawPrefix = options.prefix ?? '';
+  const bare = rawPrefix.replace(/\/+$/, '');
+  const prefix = bare
+    ? assertSafePeerObjectKey(bare) + (rawPrefix.endsWith('/') ? '/' : '')
+    : '';
   // Only walk the directory that can contain the prefix.
   const slash = prefix.lastIndexOf('/');
   const walkRel = slash >= 0 ? prefix.slice(0, slash) : '';

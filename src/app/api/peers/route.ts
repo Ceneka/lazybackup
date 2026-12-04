@@ -39,6 +39,20 @@ async function requireSession(request: NextRequest) {
   return null;
 }
 
+/**
+ * Irreversible owner actions (purges). Browser session only: an API token is
+ * refused even on an instance where the session check would otherwise pass.
+ */
+async function requireBrowserOwnerSession(request: NextRequest) {
+  if (request.headers.get('authorization')) {
+    return NextResponse.json(
+      { error: 'Purging backups needs a browser session, not an API token' },
+      { status: 403 }
+    );
+  }
+  return requireSession(request);
+}
+
 /** GET /api/peers — list peers + invites + instance URL */
 export async function GET(request: NextRequest) {
   const denied = await requireSession(request);
@@ -242,6 +256,8 @@ export async function POST(request: NextRequest) {
     }
 
     if (body.action === 'purgePeer') {
+      const denied = await requireBrowserOwnerSession(request);
+      if (denied) return denied;
       const result = await purgeRemovedPeer(body.peerId);
       if (!result) {
         return NextResponse.json({ error: 'Removed friend not found' }, { status: 404 });
@@ -275,6 +291,8 @@ export async function POST(request: NextRequest) {
     }
 
     if (body.action === 'purgeStoredBackups') {
+      const denied = await requireBrowserOwnerSession(request);
+      if (denied) return denied;
       if (!(await findPeerRow(body.peerId))) {
         return NextResponse.json({ error: 'Peer not found' }, { status: 404 });
       }
