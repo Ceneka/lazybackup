@@ -4,6 +4,7 @@ use std::time::Instant;
 use tauri::menu::MenuItem;
 use tauri::Wry;
 use tauri_plugin_shell::process::CommandChild;
+use tauri_plugin_updater::Update;
 
 /// Everything the shell knows about the LazyBro it talks to. Guarded by one mutex;
 /// never hold the guard across a blocking HTTP call or a window operation.
@@ -27,6 +28,15 @@ pub struct Inner {
     pub crash_times: Vec<Instant>,
     /// "Sync now" menu item; enabled only while a LazyBro is answering.
     pub sync_item: Option<MenuItem<Wry>>,
+    /// Origin (`http://127.0.0.1:<port>`) of the agent the window may show. Kept after
+    /// a crash, so the navigation guard still applies until the next agent answers.
+    pub allowed_origin: Option<String>,
+    /// Newest release found by the last update check, installed by `updates::install`.
+    pub pending_update: Option<Update>,
+    /// True while an update is being downloaded or installed.
+    pub installing: bool,
+    /// "Install update" tray item; enabled only while `pending_update` is set.
+    pub update_item: Option<MenuItem<Wry>>,
 }
 
 #[derive(Default)]

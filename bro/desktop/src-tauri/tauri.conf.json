@@ -8,10 +8,11 @@
   },
   "app": {
     "windows": [],
-    "withGlobalTauri": false
+    "withGlobalTauri": true
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "category": "Utility",
     "shortDescription": "Self-hosted backup sharing",
     "longDescription": "LazyBro runs in the background and keeps your folder backups in sync with friends. This desktop app adds a tray icon and a window to the LazyBro agent.",
@@ -27,6 +28,15 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERDN0QyNUUzREFGRTY4OEUKUldTT2FQN2E0eVY5M0UvSHptdG9ORXlRSXBEUitFU1E1WHNKUGluYThORGU3SHlmNTZjbVFqdFIK",
+      "endpoints": ["https://github.com/Ceneka/lazybackup/releases/download/lazybro/latest.json"],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }
