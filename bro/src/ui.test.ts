@@ -297,6 +297,14 @@ describe('LazyBro UI — quit, version and log file', () => {
     expect(html).toContain('id="stopped"');
   });
 
+  test('switches the close hint to the tray wording in desktop mode', () => {
+    expect(html).toContain('id="quitHint"');
+    expect(html).toContain(
+      'Closing this window does not stop LazyBro — it keeps running in your tray. Quit it here or from the tray icon.'
+    );
+    expect(html).toContain('s.desktop');
+  });
+
   test('shows the version and the log file path from /api/status', () => {
     expect(html).toContain('id="logPath"');
     expect(html).toContain('id="appVersion"');

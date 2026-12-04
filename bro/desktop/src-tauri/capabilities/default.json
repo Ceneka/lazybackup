@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Grants nothing to any webview. The LazyBro window loads a remote page, which must never reach Tauri IPC; the shell's sidecar spawn, tray, dialogs and window handling all run in Rust, which capabilities do not gate.",
+  "windows": [],
+  "permissions": []
+}

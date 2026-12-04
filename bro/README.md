@@ -73,6 +73,7 @@ Once backups are stored, changing the folder is locked: moving the folder withou
 - **“…need more space than you agreed to lend”** — your friend’s backups reached the limit you agreed on. Ask them to keep fewer backups, or agree on a bigger limit (they create a new invite). LazyBro won’t receive new backups until there is room.
 - **“This disk is full”** — the disk holding your folder ran out of space. Free some up; LazyBro retries automatically.
 - **“Your friend removed this connection”** — ask them for a new invite, then disconnect here and connect again.
+- **“Port 3789 is in use by another program (or a LazyBro that is not responding)”** (in `lazybro.log`) — something else holds the port, or an old LazyBro is hung. Close that program or quit the old LazyBro, then start LazyBro again. “LazyBro is already running at …” is the normal message when a working LazyBro is found.
 
 Data lives in `~/.local/share/lazybro` (Linux), `~/Library/Application Support/LazyBro` (macOS), or `%APPDATA%\LazyBro` (Windows). The folder you share is separate and is the only place backup files are stored.
 
@@ -84,6 +85,8 @@ bun run build
 
 Outputs go to `dist/`.
 
-## Desktop installers
+## Desktop app (tray)
 
-Tray apps and installers are planned — see [desktop/README.md](./desktop/README.md).
+The LazyBro desktop app (Windows installer, macOS dmg, Linux AppImage or deb; built in [`desktop/`](./desktop/README.md) with Tauri) runs the same agent with a tray icon (Open, Sync now, Quit) and a native window. Closing the window keeps LazyBro running in the tray; Quit stops it. Start at login opens the app in the tray.
+
+The plain binaries above stay the choice for headless machines, where there is no tray or window.

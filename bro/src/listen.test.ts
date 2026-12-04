@@ -1,12 +1,28 @@
 import { describe, expect, test } from 'bun:test'
 import net from 'node:net'
-import { alreadyRunningMessage, findRunningLazyBro, isAddressInUseError, isPortInUse } from './listen'
+import {
+  alreadyRunningMessage,
+  findRunningLazyBro,
+  isAddressInUseError,
+  isPortInUse,
+  portInUseMessage,
+  probeRunningLazyBro,
+} from './listen'
 
 describe('listen helpers', () => {
   test('already-running message points at localhost UI', () => {
     expect(alreadyRunningMessage(3789)).toBe(
       'LazyBro is already running at http://127.0.0.1:3789'
     )
+  })
+
+  test('port-in-use message is distinct from already-running and names the port', () => {
+    const message = portInUseMessage(3789)
+    expect(message).toBe(
+      'Port 3789 is in use by another program (or a LazyBro that is not responding); close it and start LazyBro again'
+    )
+    expect(message).not.toBe(alreadyRunningMessage(3789))
+    expect(message).not.toContain('already running')
   })
 
   test('isAddressInUseError matches EADDRINUSE', () => {
@@ -57,6 +73,56 @@ describe('findRunningLazyBro', () => {
     if (!port) throw new Error('expected a bound port')
     try {
       expect(await findRunningLazyBro(port)).toBe(`http://127.0.0.1:${port}`)
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test('probe returns the verified URL and the token the page embeds', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname
+        if (path === '/') {
+          return new Response(`<script>\n      const localApiToken = "${token}";\n</script>`, {
+            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+          })
+        }
+        if (path === '/api/health' && req.headers.get('x-lazybro-token') === token) {
+          return Response.json({ ok: true })
+        }
+        return new Response('Unauthorized', { status: 401 })
+      },
+    })
+    const port = server.port
+    if (!port) throw new Error('expected a bound port')
+    try {
+      expect(await probeRunningLazyBro(port)).toEqual({
+        url: `http://127.0.0.1:${port}`,
+        token,
+      })
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test('probe returns null when the page has a token but health rejects it', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname
+        if (path === '/') {
+          return new Response(`<script>const localApiToken = "${token}";</script>`)
+        }
+        return new Response('Unauthorized', { status: 401 })
+      },
+    })
+    const port = server.port
+    if (!port) throw new Error('expected a bound port')
+    try {
+      expect(await probeRunningLazyBro(port)).toBeNull()
     } finally {
       server.stop(true)
     }

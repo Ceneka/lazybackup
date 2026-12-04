@@ -965,7 +965,7 @@
             <div class="row">
               <button type="button" class="secondary" id="quitApp">Quit LazyBro</button>
             </div>
-            <p class="hint">Closing this browser tab does not stop LazyBro. Quit it here to stop it.</p>
+            <p class="hint" id="quitHint">Closing this browser tab does not stop LazyBro. Quit it here to stop it.</p>
             <p class="alert error" id="quitMsg" role="alert" hidden></p>
           </div>
         </div>
@@ -1156,6 +1156,12 @@
       function renderAbout(s) {
         setText("appVersion", s.version ? "v" + s.version : "unknown");
         setText("logPath", s.logPath || "unknown");
+        setText(
+          "quitHint",
+          s.desktop
+            ? "Closing this window does not stop LazyBro — it keeps running in your tray. Quit it here or from the tray icon."
+            : "Closing this browser tab does not stop LazyBro. Quit it here to stop it."
+        );
       }
 
       /** The About card lives in the About tab once paired, and in the setup footer before. */

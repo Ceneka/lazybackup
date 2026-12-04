@@ -26,8 +26,15 @@ import {
 import { disconnectFromHost, notifyHostDisconnect } from './disconnect';
 import { closeDb, deleteAllObjects, getDb, listObjects } from './db';
 import { statusDiskFreeBytes } from './disk';
+import { isDesktopMode, writeDesktopEvent } from './desktop';
 import { listFolderSuggestions, prepareShareDir, shareDirChangeError } from './folders';
-import { alreadyRunningMessage, findRunningLazyBro, isAddressInUseError, isPortInUse } from './listen';
+import {
+  alreadyRunningMessage,
+  isAddressInUseError,
+  isPortInUse,
+  portInUseMessage,
+  probeRunningLazyBro,
+} from './listen';
 import { logFilePath, startFileLog } from './log';
 import { openUrlInBrowser } from './open-url';
 import { acceptInvite, clearPairing } from './pair';
@@ -79,16 +86,25 @@ function friendlyError(error: unknown, fallback: string): string {
 
 /**
  * A second launch (double-click, login item) while LazyBro already runs: bring
- * its page up in the browser and exit. Autostart launches stay quiet.
+ * its page up in the browser and exit. Autostart launches stay quiet. Desktop
+ * mode never opens a browser; the shell gets the running instance's URL and token
+ * on stdout instead.
  */
 async function exitAfterRelaunch(port: number): Promise<never> {
-  const running = await findRunningLazyBro(port);
+  const running = await probeRunningLazyBro(port);
+  if (isDesktopMode()) {
+    await writeDesktopEvent(
+      running
+        ? { event: 'already-running', url: running.url, token: running.token }
+        : { event: 'port-in-use', port }
+    );
+  }
   if (!running) {
-    console.log(alreadyRunningMessage(port));
+    console.log(portInUseMessage(port));
     process.exit(0);
   }
-  console.log(`LazyBro is already running at ${running}`);
-  if (!isAutostartLaunch()) openUrlInBrowser(running);
+  console.log(`LazyBro is already running at ${running.url}`);
+  if (!isDesktopMode() && !isAutostartLaunch()) openUrlInBrowser(running.url);
   process.exit(0);
 }
 
@@ -127,6 +143,7 @@ const server = await (async () => {
             sync: getSyncStatus(cfg),
             objects: listObjects(cfg),
             autostart: getAutostartStatus(),
+            desktop: isDesktopMode(),
             diskFreeBytes: await statusDiskFreeBytes(cfg.shareDir),
           });
         }
@@ -303,6 +320,9 @@ startSyncLoop(cfg, getCfg);
 
 const url = `http://127.0.0.1:${server.port}`;
 console.log(`LazyBro listening on ${url}`);
-if (shouldOpenUiOnStart(cfg.openUiOnStart)) {
+if (isDesktopMode()) {
+  // Protocol line for the tray shell; never sent through console (see desktop.ts).
+  await writeDesktopEvent({ event: 'ready', url, token: cfg.localApiToken });
+} else if (shouldOpenUiOnStart(cfg.openUiOnStart)) {
   openUrlInBrowser(url);
 }
