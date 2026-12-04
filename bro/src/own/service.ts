@@ -812,7 +812,7 @@ export function createOwnService(options: OwnServiceOptions) {
             id: versionId,
             folder_id: folderId,
             status: 'complete',
-            started_at: versionStartedAt(versionId) ?? manifest.createdAt,
+            started_at: manifest.createdAt || versionStartedAt(versionId) || new Date(0).toISOString(),
             finished_at: manifest.createdAt,
             plain_bytes: manifest.plainBytes,
             cipher_bytes: seen.bytes,
