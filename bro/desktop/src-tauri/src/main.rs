@@ -3,6 +3,7 @@
 
 mod api;
 mod commands;
+mod files;
 mod nav;
 mod paths;
 mod protocol;

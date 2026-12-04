@@ -28,8 +28,10 @@ pub struct Inner {
     pub crash_times: Vec<Instant>,
     /// "Sync now" menu item; enabled only while a LazyBro is answering.
     pub sync_item: Option<MenuItem<Wry>>,
-    /// Origin (`http://127.0.0.1:<port>`) of the agent the window may show. Kept after
-    /// a crash, so the navigation guard still applies until the next agent answers.
+    /// Origin (`http://127.0.0.1:<port>`) of the agent the window may show and whose
+    /// page may call the commands. Cleared when the agent exits, crashes or is stopped
+    /// for an update, so nothing navigates or calls in between; set again by the next
+    /// validated `ready` (or `already-running`).
     pub allowed_origin: Option<String>,
     /// Newest release found by the last update check, installed by `updates::install`.
     pub pending_update: Option<Update>,
