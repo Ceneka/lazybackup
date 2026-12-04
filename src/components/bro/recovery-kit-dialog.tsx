@@ -33,6 +33,8 @@ function kitFileText(friend: string, kitText: string, createdAt: string): string
     "A secret that lets your friend's LazyBro reconnect to this LazyBackup",
     "instance. If this instance is lost, the kit plus your archive passphrase",
     "let you rebuild it from the encrypted copy your friend keeps.",
+    "It also restores your friend's access to the backups they keep on this",
+    "instance, so their LazyBro can keep storing and restoring them after a rebuild.",
     "",
     "KEEP IT SAFE",
     "Anyone with this text can act as your LazyBackup instance towards your",
@@ -160,7 +162,9 @@ export function RecoveryKitDialog({
           </DialogTitle>
           <DialogDescription>
             Use this kit to rebuild LazyBackup from {friend}&apos;s copy if this
-            instance is lost. It is a secret: keep it with your archive passphrase.
+            instance is lost. It also restores {friend}&apos;s access to the
+            backups they keep here, so their LazyBro can keep using this
+            LazyBackup. It is a secret: keep it with your archive passphrase.
           </DialogDescription>
         </DialogHeader>
 

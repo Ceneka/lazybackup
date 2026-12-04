@@ -544,6 +544,10 @@ export async function runMigration() {
       // Mailbox inventory: session request + friend's last report time (ms).
       ['inventory_requested_at', 'INTEGER'],
       ['inventory_reported_at', 'INTEGER'],
+      // LazyBro owner controls: store cap, accept switch, stable client id.
+      ['store_limit_bytes', 'INTEGER'],
+      ['accept_backups', 'INTEGER NOT NULL DEFAULT 1'],
+      ['remote_client_id', 'TEXT'],
     ];
     for (const [name, type] of peerReportColumns) {
       if (!peerReportCols.includes(name)) {

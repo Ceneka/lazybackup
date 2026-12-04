@@ -20,6 +20,11 @@ const pairSchema = z.object({
     label: z.string().min(1).max(80),
     inboundToken: z.string().min(20),
     quotaBytes: z.number().int().positive(),
+    /** Stable LazyBro client id (base64url, 43 chars); lets a re-pair reuse this row. */
+    clientId: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{43}$/, 'must be 43 base64url characters')
+      .optional(),
   }),
 });
 
@@ -48,6 +53,7 @@ export async function POST(request: NextRequest) {
         label: body.acceptor.label,
         inboundToken: body.acceptor.inboundToken,
         quotaBytes: body.acceptor.quotaBytes,
+        clientId: body.acceptor.clientId,
       },
     });
     return NextResponse.json(result);

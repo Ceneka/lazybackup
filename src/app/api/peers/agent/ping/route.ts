@@ -9,6 +9,7 @@ import {
   touchPeerSeen,
 } from '@/lib/peer/pairing';
 import { recordPeerReport, REMOTE_LAST_ERROR_MAX } from '@/lib/peer/reports';
+import { effectiveStoreLimitBytes } from '@/lib/peer/store-policy';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
@@ -61,8 +62,18 @@ export async function GET(request: NextRequest) {
     ok: true,
     peerId: peer.id,
     serverTime: new Date().toISOString(),
+    ...storeStatusFor(peer),
     ...rotationHintFor(auth),
   });
+}
+
+/** Store cap, pause switch and bytes held here, so the friend's app can show them. */
+function storeStatusFor(peer: { quotaBytes: number; storeLimitBytes?: number | null; acceptBackups?: boolean; usedBytes: number }) {
+  return {
+    storeLimitBytes: effectiveStoreLimitBytes(peer.quotaBytes, peer.storeLimitBytes),
+    acceptBackups: peer.acceptBackups !== false,
+    storedBytes: peer.usedBytes,
+  };
 }
 
 export async function POST(request: NextRequest) {
@@ -89,6 +100,7 @@ export async function POST(request: NextRequest) {
       ok: true,
       peerId: peer.id,
       serverTime: new Date().toISOString(),
+      ...storeStatusFor(peer),
       ...rotationHintFor(auth),
     });
   } catch (error) {

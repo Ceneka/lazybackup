@@ -41,6 +41,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { LoadingButton } from "@/components/ui/loading-button"
 import { Progress } from "@/components/ui/progress"
+import { TheirBackupsSection } from "@/components/bro/their-backups-section"
 import { formatBytesShort, percentUsed } from "@/lib/bro/format"
 import {
   derivePeerStatus,
@@ -89,6 +90,10 @@ export type PeerHealthCardProps = {
   onRevoke?: (peerId: string) => Promise<unknown>
   /** Pass one sync now; shown only for full-LazyBackup peers we pull from. */
   onSyncNow?: (peerId: string) => Promise<unknown>
+  /** LazyBro friends only: "Their backups here" controls (omit to hide the section). */
+  onSetStoreLimit?: (peerId: string, storeLimitGb: number | null) => Promise<unknown>
+  onSetAcceptBackups?: (peerId: string, enabled: boolean) => Promise<unknown>
+  onPurgeStoredBackups?: (peerId: string) => Promise<unknown>
 }
 
 /**
@@ -103,6 +108,9 @@ export function PeerHealthCard({
   onRemove,
   onRevoke,
   onSyncNow,
+  onSetStoreLimit,
+  onSetAcceptBackups,
+  onPurgeStoredBackups,
 }: PeerHealthCardProps) {
   const now = Date.now()
   const friend = peer.name?.trim() || "your friend"
@@ -115,6 +123,10 @@ export function PeerHealthCard({
       ? new Date(peer.remoteDisconnectedAt)
       : null
   const pullsFromPeer = active && kind === "LazyBackup" && peer.transport === "mailbox"
+  const showTheirBackups =
+    active &&
+    kind === "LazyBro app" &&
+    Boolean(onSetStoreLimit && onSetAcceptBackups && onPurgeStoredBackups)
   const [syncing, setSyncing] = useState(false)
 
   const usedPct = percentUsed(peer.usedBytes, peer.quotaBytes)
@@ -333,6 +345,15 @@ export function PeerHealthCard({
             ) : null}
           </AlertDescription>
         </Alert>
+      ) : null}
+
+      {showTheirBackups ? (
+        <TheirBackupsSection
+          peer={peer}
+          onSetStoreLimit={onSetStoreLimit!}
+          onSetAcceptBackups={onSetAcceptBackups!}
+          onPurgeStoredBackups={onPurgeStoredBackups!}
+        />
       ) : null}
 
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
