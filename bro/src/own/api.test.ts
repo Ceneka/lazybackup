@@ -41,7 +41,8 @@ describe('/api/own routes', () => {
     const { status, json } = await call(rig, 'GET', '/api/own/state');
     expect(status).toBe(200);
     expect(json!.connected).toBe(true);
-    expect((json!.key as Record<string, unknown>).exists).toBe(true);
+    // A fresh install has no key until the user starts the key wizard (or exports).
+    expect((json!.key as Record<string, unknown>).exists).toBe(false);
     expect((json!.key as Record<string, unknown>).confirmedAt).toBeNull();
     expect(json!.folders).toEqual([]);
     expect(json!.jobs).toEqual([]);
@@ -151,7 +152,7 @@ describe('/api/own routes', () => {
 
     const rig = await makeRig();
     rigs.push(rig);
-    await call(rig, 'GET', '/api/own/state');
+    await call(rig, 'POST', '/api/own/key/reveal', { confirm: true }); // creates the key, as the wizard does
     const other = await call(rig, 'POST', '/api/own/key/verify-file', {
       content: exported.json!.content,
       passphrase: 'correct horse battery',
@@ -171,7 +172,7 @@ describe('/api/own routes', () => {
     const bigSecret = await call(rig, 'POST', '/api/own/key/verify-secret', undefined, hugeSecret);
     expect(bigSecret.status).toBe(413);
 
-    await call(rig, 'GET', '/api/own/state'); // the key exists on a real install from first start
+    await call(rig, 'POST', '/api/own/key/reveal', { confirm: true }); // creates the key, as the wizard does
     const noFile = await call(rig, 'POST', '/api/own/key/verify-file', { passphrase: 'correct horse battery' });
     expect(noFile.status).toBe(400);
     expect(noFile.json!.code).toBe('invalid');
@@ -213,4 +214,41 @@ describe('/api/own routes', () => {
     const nothing = await call(rig, 'POST', '/api/own/key/import', {});
     expect(nothing.status).toBe(400);
   });
+});
+
+describe('/api/own recover and folder delete contract', () => {
+  test('POST /api/own/recover returns the counts; without a key it is key_missing (409)', async () => {
+    const rig = await makeRig();
+    rigs.push(rig);
+    const none = await call(rig, 'POST', '/api/own/recover', {});
+    expect(none.status).toBe(409);
+    expect(none.json!.code).toBe('key_missing');
+
+    await rig.service.state();
+    await rig.service.verifyKeySecret({ secretKey: await rig.service.revealKey() });
+    const ok = await call(rig, 'POST', '/api/own/recover', {});
+    expect(ok.status).toBe(200);
+    expect(ok.json).toEqual({ folders: 0, versions: 0, skipped: 0 });
+  });
+
+  test('a folder with copies on the host is refused without an explicit choice (409 remote_copies_remain)', async () => {
+    const rig = await makeRig({ partBytes: 64 * 1024 });
+    rigs.push(rig);
+    await rig.service.state();
+    await rig.service.verifyKeySecret({ secretKey: await rig.service.revealKey() });
+    const dir = await tempDir('lazybro-api-del-');
+    dirs.push(dir);
+    await makeSourceTree(dir);
+    const folder = await rig.service.addFolder({ path: dir });
+    rig.service.startBackup(folder.id);
+    await rig.service.drain();
+
+    const refused = await call(rig, 'DELETE', `/api/own/folders/${folder.id}`, {});
+    expect(refused.status).toBe(409);
+    expect(refused.json!.code).toBe('remote_copies_remain');
+
+    const kept = await call(rig, 'DELETE', `/api/own/folders/${folder.id}`, { deleteRemote: false, keepRemote: true });
+    expect(kept.status).toBe(200);
+    expect(kept.json).toEqual({ removed: true, remoteRemoved: false, remoteKept: true });
+  }, 60_000);
 });

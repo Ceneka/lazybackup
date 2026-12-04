@@ -1,4 +1,5 @@
 import { randomBytes } from 'crypto';
+import { singleLine } from '../log';
 import { errorMessage, OwnError } from './errors';
 
 export type JobKind = 'backup' | 'restore';
@@ -42,6 +43,8 @@ export class JobQueue {
   private readonly jobs = new Map<string, OwnJob>();
   private readonly runs = new Map<string, JobRun>();
   private readonly pending: string[] = [];
+  /** Settles when a job reaches done or failed (cancelled jobs included). */
+  private readonly settledJobs = new Map<string, { promise: Promise<void>; resolve: () => void }>();
   private worker: Promise<void> | null = null;
 
   constructor(
@@ -69,8 +72,60 @@ export class JobQueue {
     this.jobs.set(job.jobId, job);
     this.runs.set(job.jobId, input.run);
     this.pending.push(job.jobId);
+    this.trackSettled(job.jobId);
     this.kick();
     return { ...job, warnings: [...job.warnings] };
+  }
+
+  private trackSettled(jobId: string): void {
+    let resolve: () => void = () => {};
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    this.settledJobs.set(jobId, { promise, resolve });
+  }
+
+  private settle(jobId: string): void {
+    const entry = this.settledJobs.get(jobId);
+    this.settledJobs.delete(jobId);
+    entry?.resolve();
+  }
+
+  /** True while a job matching the predicate is running (not merely queued). */
+  isRunning(match: (job: OwnJob) => boolean): boolean {
+    return [...this.jobs.values()].some((row) => row.state === 'running' && match(row));
+  }
+
+  /**
+   * Cancel queued jobs that match. A job that has not started never runs; it is
+   * recorded as failed with code "cancelled". Running jobs are not touched.
+   */
+  cancelQueued(match: (job: OwnJob) => boolean): number {
+    let cancelled = 0;
+    for (const jobId of [...this.pending]) {
+      const job = this.jobs.get(jobId);
+      if (!job || !match(job)) continue;
+      this.pending.splice(this.pending.indexOf(jobId), 1);
+      this.runs.delete(jobId);
+      job.state = 'failed';
+      job.phase = 'Cancelled';
+      job.error = 'Cancelled before it started.';
+      job.code = 'cancelled';
+      job.finishedAt = this.now().toISOString();
+      this.settle(jobId);
+      cancelled += 1;
+    }
+    this.trim();
+    return cancelled;
+  }
+
+  /** Resolves once every running job matching the predicate has finished. */
+  async settleRunning(match: (job: OwnJob) => boolean): Promise<void> {
+    const waits = [...this.jobs.values()]
+      .filter((row) => row.state === 'running' && match(row))
+      .map((row) => this.settledJobs.get(row.jobId)?.promise)
+      .filter((promise): promise is Promise<void> => Boolean(promise));
+    await Promise.all(waits);
   }
 
   get(jobId: string): OwnJob | null {
@@ -114,9 +169,7 @@ export class JobQueue {
 
   private kick(): void {
     if (this.worker) return;
-    this.worker = this.work().finally(() => {
-      this.worker = null;
-    });
+    this.worker = this.work();
   }
 
   private async work(): Promise<void> {
@@ -142,7 +195,7 @@ export class JobQueue {
           job.versionId = versionId;
         },
         warn: (message) => {
-          if (job.warnings.length < MAX_WARNINGS) job.warnings.push(message.slice(0, 300));
+          if (job.warnings.length < MAX_WARNINGS) job.warnings.push(singleLine(message, 300));
         },
       };
       try {
@@ -158,9 +211,13 @@ export class JobQueue {
         job.code = error instanceof OwnError ? error.code : 'failed';
       } finally {
         job.finishedAt = this.now().toISOString();
+        this.settle(jobId);
         this.trim();
       }
     }
+    // Cleared in the same turn as the last check of `pending`: a job enqueued after this
+    // point starts its own worker instead of waiting for one that has already stopped.
+    this.worker = null;
   }
 
   private trim(): void {

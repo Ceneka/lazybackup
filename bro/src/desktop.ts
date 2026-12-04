@@ -2,11 +2,13 @@
  * Desktop mode: the LazyBro tray app runs this agent as a sidecar with
  * LAZYBRO_DESKTOP=1. The shell reads one protocol line from stdout. The token in
  * that line is a secret: it goes to stdout only, never through console (which is
- * mirrored into lazybro.log).
+ * mirrored into lazybro.log). Every event echoes LAZYBRO_DESKTOP_NONCE, which the
+ * shell set when it started us, so it can tell its own agent's lines apart.
  */
 
 export const DESKTOP_ENV = 'LAZYBRO_DESKTOP'
 export const DESKTOP_PROTOCOL_PREFIX = 'LAZYBRO_DESKTOP '
+export const DESKTOP_NONCE_ENV = 'LAZYBRO_DESKTOP_NONCE'
 
 export type DesktopEvent =
   | { event: 'ready'; url: string; token: string }
@@ -20,9 +22,16 @@ export function isDesktopMode(
   return env.LAZYBRO_DESKTOP === '1'
 }
 
-/** One line: the prefix, the event as single-line JSON, and a newline. */
-export function desktopProtocolLine(event: DesktopEvent): string {
-  return `${DESKTOP_PROTOCOL_PREFIX}${JSON.stringify(event)}\n`
+/** The shell's nonce for this run, or '' when none was passed. */
+export function desktopNonce(
+  env: { LAZYBRO_DESKTOP_NONCE?: string } = { LAZYBRO_DESKTOP_NONCE: process.env.LAZYBRO_DESKTOP_NONCE }
+): string {
+  return env.LAZYBRO_DESKTOP_NONCE ?? ''
+}
+
+/** One line: the prefix, the event (with its nonce) as single-line JSON, and a newline. */
+export function desktopProtocolLine(event: DesktopEvent, nonce: string = desktopNonce()): string {
+  return `${DESKTOP_PROTOCOL_PREFIX}${JSON.stringify({ ...event, nonce })}\n`
 }
 
 type LineSink = {
@@ -35,7 +44,8 @@ type LineSink = {
  */
 export function writeDesktopEvent(
   event: DesktopEvent,
-  sink: LineSink = process.stdout
+  sink: LineSink = process.stdout,
+  nonce: string = desktopNonce()
 ): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, 1000)
@@ -44,7 +54,7 @@ export function writeDesktopEvent(
       resolve()
     }
     try {
-      sink.write(desktopProtocolLine(event), done)
+      sink.write(desktopProtocolLine(event, nonce), done)
     } catch {
       done()
     }

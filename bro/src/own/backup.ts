@@ -3,17 +3,20 @@ import path from 'path';
 import { assertDiskRoom } from '../disk';
 import type { JobContext } from './jobs';
 import { errorMessage, OwnError } from './errors';
-import { getFolder, insertPart, insertVersion, updateVersion } from './catalog';
+import { getFolder, insertPart, insertVersion, listVersions, updateVersion } from './catalog';
 import { checkSourceFolder } from './paths';
 import { manifestKey, newVersionId, partKey } from './layout';
 import { buildManifest, type ManifestPart } from './manifest';
 import { packFolder } from './pack';
 import { removeFile, sealBytes, sealFile } from './age';
+import type { StoreInfo } from './host-store';
 import {
   applyRetention,
   cleanupLeftovers,
   protectedPaths,
+  pruneComplete,
   recordFolderRun,
+  removeVersion,
   requireConnected,
   requireKey,
   type OwnRuntime,
@@ -21,6 +24,63 @@ import {
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** True when the host refused an upload because the friend's space is used up. */
+export function isQuotaRefusal(error: unknown): boolean {
+  return error instanceof OwnError && error.code === 'rejected' && /quota/i.test(error.message);
+}
+
+/** Bytes this install may still add on the host, or null when the host reports no limit. */
+export function hostRoomBytes(info: StoreInfo): number | null {
+  const limits = [info.quotaBytes, info.storeLimitBytes].filter(
+    (value): value is number => typeof value === 'number' && value > 0
+  );
+  if (limits.length === 0) return null;
+  return Math.min(...limits) - info.usedBytes;
+}
+
+/** Fresh host numbers for the status page; null when the host cannot be asked right now. */
+async function readHostRoom(rt: OwnRuntime): Promise<number | null> {
+  let info: StoreInfo;
+  try {
+    info = await rt.store.info();
+  } catch {
+    return null;
+  }
+  const cfg = rt.getCfg();
+  if (
+    cfg.hostStoredBytes !== info.usedBytes ||
+    cfg.quotaBytes !== info.quotaBytes ||
+    cfg.hostStoreLimitBytes !== info.storeLimitBytes
+  ) {
+    cfg.hostStoredBytes = info.usedBytes;
+    if (info.quotaBytes > 0) cfg.quotaBytes = info.quotaBytes;
+    cfg.hostStoreLimitBytes = info.storeLimitBytes;
+    rt.saveCfg(cfg);
+  }
+  return hostRoomBytes(info);
+}
+
+/**
+ * Before a new version uploads: when the folder already keeps `keep` versions and
+ * the host has no room for another one of the same size, drop the oldest down to
+ * keep-1 first. The newest complete version is never removed. Without this a small
+ * quota makes every later run fail the same way.
+ */
+async function makeRoomBeforeUpload(
+  rt: OwnRuntime,
+  folderId: string,
+  keep: number,
+  ctx: JobContext
+): Promise<void> {
+  const complete = listVersions(rt.db, folderId).filter((row) => row.status === 'complete');
+  if (complete.length < keep) return;
+  const estimate = complete[0]?.cipher_bytes ?? 0;
+  const room = await readHostRoom(rt);
+  if (room === null || room >= estimate) return;
+  ctx.progress({ phase: 'Making room on your friend’s LazyBackup' });
+  await pruneComplete(rt, folderId, Math.max(1, keep - 1), ctx.warn);
 }
 
 /**
@@ -35,39 +95,85 @@ export async function runBackup(rt: OwnRuntime, folderId: string, ctx: JobContex
   if (!folder) throw new OwnError('not_found', 'That folder was removed.');
   requireConnected(cfg);
   if (!cfg.keyBackupConfirmedAt) {
-    throw new OwnError(
-      'key_backup_required',
-      'Save a copy of your LazyBro key before the first backup.'
-    );
+    throw new OwnError('key_backup_required', 'Save a copy of your LazyBro key before the first backup.');
   }
   const { recipient } = await requireKey(rt);
+  const keep = (): number => getFolder(rt.db, folderId)?.keep_versions ?? folder.keep_versions;
 
-  let versionId: string | null = null;
   try {
     const source = await checkSourceFolder(folder.source_path, protectedPaths(cfg));
-    await cleanupLeftovers(rt, folderId);
+    await cleanupLeftovers(rt, folderId, ctx.warn);
+    await makeRoomBeforeUpload(rt, folderId, keep(), ctx);
 
-    const now = rt.now();
-    const id = newVersionId(now);
-    versionId = id;
-    insertVersion(rt.db, {
-      id,
-      folder_id: folderId,
-      status: 'running',
-      started_at: now.toISOString(),
-      finished_at: null,
-      plain_bytes: null,
-      cipher_bytes: null,
-      part_count: 0,
-      tar_sha256: null,
-      error: null,
-    });
-    ctx.setVersion(id);
+    let result: UploadResult;
+    const first: AttemptState = { versionId: null };
+    try {
+      result = await uploadVersion(rt, folderId, { source: source.path, recipient }, ctx, first);
+    } catch (error) {
+      if (!isQuotaRefusal(error)) throw error;
+      // The host is full: drop the partial version, free room down to keep-1, retry once.
+      ctx.warn('Your friend’s LazyBackup is full. Removing an older backup and trying again.');
+      if (first.versionId) {
+        await removeVersion(rt, folderId, first.versionId).catch((cleanupError) =>
+          ctx.warn(`Could not remove the unfinished copy yet (${errorMessage(cleanupError)}).`)
+        );
+      }
+      await pruneComplete(rt, folderId, Math.max(1, keep() - 1), ctx.warn);
+      result = await uploadVersion(rt, folderId, { source: source.path, recipient }, ctx, {
+        versionId: null,
+      });
+    }
 
+    ctx.progress({ phase: 'Cleaning up old versions' });
+    await applyRetention(rt, folderId, keep(), ctx.warn);
+    recordFolderRun(rt, folderId, null);
+    ctx.progress({ phase: 'Saved', bytesDone: result.plainBytes, bytesTotal: result.plainBytes });
+  } catch (error) {
+    recordFolderRun(rt, folderId, errorMessage(error, 'The backup failed'));
+    throw error;
+  }
+}
+
+type AttemptState = { versionId: string | null };
+type UploadResult = { versionId: string; plainBytes: number };
+
+/**
+ * Pack, encrypt and upload one version, then write its manifest. A failure marks
+ * the version failed and rethrows; `attempt.versionId` names the version so the
+ * caller can remove what was already uploaded.
+ */
+async function uploadVersion(
+  rt: OwnRuntime,
+  folderId: string,
+  target: { source: string; recipient: string },
+  ctx: JobContext,
+  attempt: AttemptState
+): Promise<UploadResult> {
+  const cfg = rt.getCfg();
+  const folder = getFolder(rt.db, folderId);
+  if (!folder) throw new OwnError('not_found', 'That folder was removed.');
+  const now = rt.now();
+  const id = newVersionId(now);
+  attempt.versionId = id;
+  insertVersion(rt.db, {
+    id,
+    folder_id: folderId,
+    status: 'running',
+    started_at: now.toISOString(),
+    finished_at: null,
+    plain_bytes: null,
+    cipher_bytes: null,
+    part_count: 0,
+    tar_sha256: null,
+    error: null,
+  });
+  ctx.setVersion(id);
+
+  try {
     const parts: ManifestPart[] = [];
     let cipherTotal = 0;
     const packed = await packFolder({
-      root: source.path,
+      root: target.source,
       partBytes: rt.partBytes,
       spoolDir: rt.spoolDir,
       spoolPrefix: id,
@@ -78,7 +184,7 @@ export async function runBackup(rt: OwnRuntime, folderId: string, ctx: JobContex
         const cipherPath = path.join(rt.spoolDir, `${id}-${part.n}.age`);
         try {
           ctx.progress({ phase: `Encrypting part ${part.n}` });
-          const sealed = await sealFile(recipient, part.plainPath, cipherPath, part.plainBytes);
+          const sealed = await sealFile(target.recipient, part.plainPath, cipherPath, part.plainBytes);
           ctx.progress({ phase: `Uploading part ${part.n}` });
           const key = partKey(folderId, id, part.n);
           await rt.store.put({
@@ -88,7 +194,6 @@ export async function runBackup(rt: OwnRuntime, folderId: string, ctx: JobContex
             sha256: sealed.sha256,
             createOnly: true,
           });
-          const uploadedAt = rt.now().toISOString();
           insertPart(rt.db, {
             version_id: id,
             n: part.n,
@@ -96,7 +201,7 @@ export async function runBackup(rt: OwnRuntime, folderId: string, ctx: JobContex
             plain_bytes: part.plainBytes,
             cipher_bytes: sealed.bytes,
             sha256_cipher: sealed.sha256,
-            uploaded_at: uploadedAt,
+            uploaded_at: rt.now().toISOString(),
           });
           parts.push({
             n: part.n,
@@ -112,6 +217,9 @@ export async function runBackup(rt: OwnRuntime, folderId: string, ctx: JobContex
         }
       },
     });
+    // Notes the packer returns (skipped entries) reach the job log like the live ones.
+    const extra = (packed as { warnings?: unknown }).warnings;
+    if (Array.isArray(extra)) for (const note of extra) ctx.warn(String(note));
 
     if (packed.partCount !== parts.length) {
       throw new OwnError('failed', 'A part was not uploaded. Try the backup again.');
@@ -122,17 +230,14 @@ export async function runBackup(rt: OwnRuntime, folderId: string, ctx: JobContex
       folderId,
       versionId: id,
       label: folder.label,
-      sourcePath: source.path,
+      sourcePath: target.source,
       createdAt: now.toISOString(),
       plainBytes: packed.plainBytes,
       tarSha256: packed.tarSha256,
       parts,
     });
     ctx.progress({ phase: 'Saving index' });
-    const manifestBytes = await sealBytes(
-      recipient,
-      new TextEncoder().encode(JSON.stringify(manifest))
-    );
+    const manifestBytes = await sealBytes(target.recipient, new TextEncoder().encode(JSON.stringify(manifest)));
     await rt.store.put({
       key: manifestKey(folderId, id),
       body: { bytes: manifestBytes },
@@ -151,22 +256,14 @@ export async function runBackup(rt: OwnRuntime, folderId: string, ctx: JobContex
       tar_sha256: packed.tarSha256,
       error: null,
     });
-
-    ctx.progress({ phase: 'Cleaning up old versions' });
-    const current = getFolder(rt.db, folderId);
-    await applyRetention(rt, folderId, current?.keep_versions ?? folder.keep_versions, ctx.warn);
-    recordFolderRun(rt, folderId, null);
-    ctx.progress({ phase: 'Saved', bytesDone: packed.plainBytes, bytesTotal: packed.plainBytes });
+    return { versionId: id, plainBytes: packed.plainBytes };
   } catch (error) {
-    const message = errorMessage(error, 'The backup failed');
-    if (versionId) {
-      updateVersion(rt.db, versionId, {
-        status: 'failed',
-        finished_at: rt.now().toISOString(),
-        error: message,
-      });
-    }
-    recordFolderRun(rt, folderId, message);
+    updateVersion(rt.db, id, {
+      status: 'failed',
+      finished_at: rt.now().toISOString(),
+      error: errorMessage(error, 'The backup failed'),
+    });
     throw error;
   }
 }
+

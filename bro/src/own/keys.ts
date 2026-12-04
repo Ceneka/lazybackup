@@ -1,13 +1,7 @@
 import { createHash, timingSafeEqual } from 'crypto';
 import type { BroConfig } from '../config';
 import { OwnError } from './errors';
-import {
-  isSecretKey,
-  readPrimaryIdentity,
-  recipientFor,
-  retireIdentity,
-  writeIdentityFile,
-} from './identity';
+import { isSecretKey, readPrimaryIdentity, recipientFor, replaceIdentityFile } from './identity';
 import { openWithPassphrase, sealWithPassphrase } from './age';
 
 export const MIN_EXPORT_PASSPHRASE = 12;
@@ -17,6 +11,11 @@ export type KeyDeps = {
   cfg: BroConfig;
   saveCfg: (cfg: BroConfig) => void;
   now: Date;
+  /**
+   * True once this install has used its key: backups exist or the key was saved.
+   * An unused local key may be replaced without the replace flag.
+   */
+  inUse: boolean;
 };
 
 /** The payload inside the exported key file. */
@@ -52,7 +51,11 @@ export async function exportKeyFile(
   return { filename: KEY_FILE_NAME, content };
 }
 
-/** Put a key in place, keeping any different key as a retired identity. */
+/**
+ * Put a key in place. A different key that this install has used is kept as a
+ * retired identity, and only `replace` allows that swap. An unused key is replaced
+ * silently; it is still kept as a retired identity, so nothing is lost.
+ */
 async function installIdentity(
   deps: KeyDeps,
   secret: string,
@@ -71,14 +74,13 @@ async function installIdentity(
     saveCfg(cfg);
     return { unchanged: true, recipient, confirmedAt };
   }
-  if (current && !options.replace) {
+  if (current && deps.inUse && !options.replace) {
     throw new OwnError(
       'key_exists',
       'This install already has a different LazyBro key. Replace it only if you are sure the new key is the one your backups use.'
     );
   }
-  if (current) retireIdentity(dataDir, now);
-  writeIdentityFile(dataDir, next);
+  replaceIdentityFile(dataDir, next, now);
   cfg.ageRecipient = recipient;
   cfg.keyBackupConfirmedAt = confirmedAt;
   if (options.clientId && options.clientId.length >= 16) cfg.clientId = options.clientId;

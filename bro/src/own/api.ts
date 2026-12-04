@@ -91,8 +91,15 @@ async function route(req: Request, url: URL, svc: OwnService): Promise<Response>
       return json(svc.updateFolder(id, input));
     }
     if (method === 'DELETE') {
+      // deleteRemote removes the host copies; keepRemote leaves them there. One of them is required
+      // when the folder has versions (otherwise 409 remote_copies_remain).
       const input = await body(req);
-      return json(await svc.deleteFolder(id, { deleteRemote: input.deleteRemote === true }));
+      return json(
+        await svc.deleteFolder(id, {
+          deleteRemote: input.deleteRemote === true,
+          keepRemote: input.keepRemote === true,
+        })
+      );
     }
     return methodNotAllowed();
   }
@@ -126,6 +133,12 @@ async function route(req: Request, url: URL, svc: OwnService): Promise<Response>
     const job = svc.getJob(pathId(a));
     if (!job) throw new OwnError('not_found', 'That job was not found.');
     return json(job);
+  }
+
+  if (head === 'recover' && segments.length === 1) {
+    if (method !== 'POST') return methodNotAllowed();
+    await body(req);
+    return json(await svc.recoverFromHost());
   }
 
   if (head === 'key' && segments.length === 2 && a) {

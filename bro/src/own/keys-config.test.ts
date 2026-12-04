@@ -82,7 +82,7 @@ describe('key lifecycle', () => {
 
   test('a key file from another key, or from another client, does not confirm this install', async () => {
     const rig = await rigFor();
-    await rig.service.state();
+    await rig.service.revealKey();
     const donor = await rigFor();
     await donor.service.state();
     const donorFile = await donor.service.exportKey('correct horse battery');
@@ -101,7 +101,7 @@ describe('key lifecycle', () => {
 
   test('a file that is not a key file, or garbage, is a plain error', async () => {
     const rig = await rigFor();
-    await rig.service.state();
+    await rig.service.revealKey();
     await expect(
       rig.service.verifyKeyFile({ content: 'not armored at all', passphrase: 'correct horse battery' })
     ).rejects.toMatchObject({ code: 'invalid' });

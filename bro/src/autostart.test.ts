@@ -7,6 +7,7 @@ import {
   linuxDesktopEntry,
   linuxSystemdUnit,
   macosLaunchAgentPlist,
+  systemdExecLine,
   windowsDesktopStartupBat,
   windowsStartupBat,
 } from './autostart'
@@ -112,3 +113,19 @@ describe('desktop app autostart', () => {
     expect(autostartHint('darwin', false)).toBe('Installs a LaunchAgent so LazyBro starts at login')
   })
 })
+
+describe('escaping in generated launch files', () => {
+  test('systemd ExecStart escapes % (specifiers), $ (expansion), quotes and backslashes', () => {
+    const line = systemdExecLine(['/opt/Lazy%20Bro/lazybro', '/data/a$HOME/"x"\\y']);
+    expect(line).toBe('"/opt/Lazy%%20Bro/lazybro" "/data/a$$HOME/\\"x\\"\\\\y"');
+  });
+
+  test('systemd ExecStart keeps a plain path and spaces intact', () => {
+    expect(systemdExecLine(['/usr/bin/lazy bro'])).toBe('"/usr/bin/lazy bro"');
+  });
+
+  test('the headless Windows startup script doubles % so cmd does not expand it', () => {
+    const bat = windowsStartupBat('C:\\Apps\\100%\\lazybro.exe');
+    expect(bat).toContain('start "LazyBro" /min "C:\\Apps\\100%%\\lazybro.exe"');
+  });
+});

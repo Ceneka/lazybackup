@@ -14,6 +14,8 @@ export type OwnRuntime = {
   spoolDir: string;
   partBytes: number;
   now: () => Date;
+  /** True while a queued or running job (for example a restore) uses this version. */
+  versionInUse?: (versionId: string) => boolean;
 };
 
 /** The folder and host paths that a backup or restore must never touch. */
@@ -88,15 +90,20 @@ export function recordFolderRun(rt: OwnRuntime, folderId: string, error: string 
   updateFolder(rt.db, folderId, { last_run_at: rt.now().toISOString(), last_error: error });
 }
 
-/** Keep the newest `keep` complete versions; older ones go. Failures are warnings. */
-export async function applyRetention(
+/**
+ * Remove complete versions beyond the newest `keep`, oldest first. A version a
+ * queued or running job uses is skipped (it goes on a later run). Failures are
+ * warnings: they never stop the caller.
+ */
+export async function pruneComplete(
   rt: OwnRuntime,
   folderId: string,
   keep: number,
   warn: (message: string) => void
 ): Promise<void> {
   const complete = listVersions(rt.db, folderId).filter((row) => row.status === 'complete');
-  for (const row of complete.slice(keep)) {
+  for (const row of complete.slice(Math.max(1, keep))) {
+    if (rt.versionInUse?.(row.id)) continue;
     try {
       await removeVersion(rt, folderId, row.id);
     } catch (error) {
@@ -107,11 +114,33 @@ export async function applyRetention(
   }
 }
 
-/** Remove failed and half-deleted versions left by earlier runs. */
-export async function cleanupLeftovers(rt: OwnRuntime, folderId: string): Promise<void> {
+/** Keep the newest `keep` complete versions; older ones go. Failures are warnings. */
+export async function applyRetention(
+  rt: OwnRuntime,
+  folderId: string,
+  keep: number,
+  warn: (message: string) => void
+): Promise<void> {
+  await pruneComplete(rt, folderId, keep, warn);
+}
+
+/**
+ * Remove failed and half-deleted versions left by earlier runs. One row that
+ * cannot be removed yet is a warning; the rest still get their turn.
+ */
+export async function cleanupLeftovers(
+  rt: OwnRuntime,
+  folderId: string,
+  warn: (message: string) => void = () => {}
+): Promise<void> {
   for (const row of listVersions(rt.db, folderId)) {
-    if (row.status === 'failed' || row.status === 'deleting') {
+    if (row.status !== 'failed' && row.status !== 'deleting') continue;
+    try {
       await removeVersion(rt, folderId, row.id);
+    } catch (error) {
+      warn(
+        `Could not clean up an unfinished backup yet (${isOwnError(error) ? error.message : 'unknown error'}). It will be retried on the next backup.`
+      );
     }
   }
 }

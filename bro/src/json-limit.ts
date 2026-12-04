@@ -6,6 +6,9 @@
  * malicious. `response.json()` buffers without limit.
  */
 
+/** Ceiling for small local-API request bodies (settings, pairing, toggles). */
+export const SMALL_JSON_BODY_BYTES = 64 * 1024;
+
 export class JsonLimitError extends Error {
   constructor(message: string) {
     super(message);

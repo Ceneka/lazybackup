@@ -183,7 +183,7 @@ describe('host responses', () => {
     await rig.service.drain();
     const done = rig.service.getJob(job.jobId)!;
     expect(done.state).toBe('failed');
-    expect(done.error).toMatch(/Quota exceeded/);
+    expect(done.error).toMatch(/quota exceeded/i);
   });
 
   test('an unreachable host does not blank the versions list: the local list still shows, without retrying for minutes', async () => {
@@ -244,8 +244,13 @@ describe('folders and versions', () => {
     await rig.service.drain();
     expect(rig.host.objects.size).toBeGreaterThan(0);
 
-    await rig.service.deleteFolder(folder.id, { deleteRemote: false });
+    // Without an explicit choice the copies would be orphaned, so the delete is refused.
+    await expect(rig.service.deleteFolder(folder.id, { deleteRemote: false })).rejects.toMatchObject({
+      code: 'remote_copies_remain',
+    });
+    await rig.service.deleteFolder(folder.id, { deleteRemote: false, keepRemote: true });
     expect(rig.host.objects.size).toBeGreaterThan(0);
+    expect(rig.cfg.ownKeptFolders?.map((kept) => kept.id)).toEqual([folder.id]);
 
     const again = await rig.service.addFolder({ path: src });
     rig.service.startBackup(again.id);

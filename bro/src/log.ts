@@ -43,25 +43,49 @@ export function rotateLogIfNeeded(file: string, maxBytes: number = LOG_MAX_BYTES
 }
 
 /**
- * Mirrors console.log/warn/error into the data dir's log file and records fatal
- * errors before exiting with code 1. Call once, as early as possible in main.
+ * Makes a value safe for one log line or one stdout protocol line: control
+ * characters (newlines above all) are written as \xNN so a path with a line
+ * break cannot start a new line of its own.
+ */
+export function singleLine(text: string, max = 300): string {
+  return text
+    .replace(/[\u0000-\u001f\u007f]/g, (ch) => `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`)
+    .slice(0, max)
+}
+
+export type LogOptions = {
+  /**
+   * Desktop mode: the shell reads protocol lines from stdout, so every console
+   * line goes to stderr instead. The file mirror is unchanged.
+   */
+  desktop?: boolean
+  /** Rotate an oversized log before mirroring. Off when the caller rotates later. */
+  rotate?: boolean
+}
+
+/**
+ * Mirrors console.log/info/warn/error into the data dir's log file and records
+ * fatal errors before exiting with code 1. Call once, as early as possible in main.
  * Returns the log path so the UI can show it.
  */
-export function startFileLog(dataDir: string): string {
+export function startFileLog(dataDir: string, options: LogOptions = {}): string {
   const file = logFilePath(dataDir)
   try {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 })
   } catch {
     /* appendLogLine reports nothing; stdout keeps working */
   }
-  rotateLogIfNeeded(file)
+  if (options.rotate !== false) rotateLogIfNeeded(file)
 
-  const methods = ['log', 'warn', 'error'] as const
+  const toStderr = options.desktop === true
+  const methods = ['log', 'info', 'warn', 'error'] as const
   for (const method of methods) {
     const original = console[method].bind(console)
+    const sink = toStderr && method !== 'error' ? (text: string) => process.stderr.write(text) : null
     console[method] = (...args: unknown[]) => {
       try {
-        original(...args)
+        if (sink) sink(`${util.format(...args)}\n`)
+        else original(...args)
       } catch {
         /* no stdout (hidden Windows console): the file is the record */
       }

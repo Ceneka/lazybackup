@@ -42,11 +42,12 @@ import {
   releaseLockOnExit,
   type LockHandle,
 } from './lock';
-import { logFilePath, startFileLog } from './log';
+import { logFilePath, rotateLogIfNeeded, startFileLog } from './log';
 import { openUrlInBrowser } from './open-url';
 import { acceptInvite, clearPairing } from './pair';
 import { scheduleQuit } from './quit';
 import { sweepPartialFiles } from './stream';
+import { JsonLimitError, readRequestJson, SMALL_JSON_BODY_BYTES } from './json-limit';
 import { setTransferLimitKBps, TRANSFER_KBPS_MAX } from './throttle';
 import { getSyncStatus, requestSyncNow, startSyncLoop, syncOnce } from './sync';
 import { handleOwnApi } from './own/api';
@@ -62,12 +63,17 @@ const INVITE_REQUIRED_MESSAGE =
   'Paste the invite your friend sent you — it starts with lb1.';
 const UNPAIR_CONFIRM_MESSAGE = 'Confirm that you want to disconnect.';
 
-// Before loadConfig so a corrupt config.json still leaves a trace in the log.
-startFileLog(resolveDataDir());
+// Logging comes first, so a corrupt config.json still leaves a trace. In desktop mode
+// console output goes to stderr: stdout carries only protocol lines for the shell.
+// The data dir lock comes before anything writes config.json or rotates the log.
+const dataDir = resolveDataDir();
+fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+const logFile = startFileLog(dataDir, { desktop: isDesktopMode(), rotate: false });
+// One agent per data dir: the sqlite file and the objects dir need a single writer.
+const dataLock = await takeDataDirLock(dataDir);
+rotateLogIfNeeded(logFile);
 let cfg: BroConfig = loadConfig();
 setTransferLimitKBps(cfg.maxTransferKBps);
-// One agent per data dir: the sqlite file and the objects dir need a single writer.
-const dataLock = await takeDataDirLock(cfg.dataDir);
 // Desktop mode moves to a free port when the default is busy; a pinned LAZYBRO_PORT never moves.
 const mayMovePort = mayUseAnyFreePort(isDesktopMode());
 if (!mayMovePort && (await isPortInUse(cfg.port))) {
@@ -94,6 +100,12 @@ function json(data: unknown, status = 200): Response {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
+}
+
+/** A failed small request: an oversized body is 413, anything else is a 400 with its message. */
+function failure(error: unknown, fallback: string): Response {
+  if (error instanceof JsonLimitError) return json({ error: error.message }, 413);
+  return json({ error: friendlyError(error, fallback) }, 400);
 }
 
 function getCfg(): BroConfig {
@@ -207,7 +219,7 @@ function serveOn(port: number) {
 
       if (req.method === 'POST' && url.pathname === '/api/config') {
         try {
-          const body = (await req.json()) as {
+          const body = (await readRequestJson(req, SMALL_JSON_BODY_BYTES)) as {
             shareDir?: string;
             label?: string;
             maxTransferKBps?: number;
@@ -260,37 +272,39 @@ function serveOn(port: number) {
           saveConfig(cfg);
           return json({ ok: true, config: publicConfig(cfg) });
         } catch (e) {
-          return json({ error: friendlyError(e, 'Config failed') }, 400);
+          return failure(e, 'Config failed');
         }
       }
 
       if (req.method === 'POST' && url.pathname === '/api/pair') {
         try {
-          const body = (await req.json()) as { inviteCode?: string; label?: string };
+          const body = (await readRequestJson(req, SMALL_JSON_BODY_BYTES)) as { inviteCode?: string; label?: string };
           const name = body.label?.trim();
           if (!name) return json({ error: NAME_REQUIRED_MESSAGE }, 400);
           if (!body.inviteCode?.trim()) {
             return json({ error: INVITE_REQUIRED_MESSAGE }, 400);
           }
           cfg = await acceptInvite(cfg, body.inviteCode.trim(), name);
+          // A new pairing lifts the pause left by "delete my backups" on the old one.
+          own.resume();
           await syncOnce(cfg);
           return json({ ok: true, remoteLabel: cfg.remoteLabel });
         } catch (e) {
-          return json({ error: friendlyError(e, 'Pairing failed') }, 400);
+          return failure(e, 'Pairing failed');
         }
       }
 
       if (req.method === 'POST' && url.pathname === '/api/unpair') {
         try {
-          const body = (await req.json()) as { confirm?: boolean; deleteMyBackups?: boolean };
+          const body = (await readRequestJson(req, SMALL_JSON_BODY_BYTES)) as { confirm?: boolean; deleteMyBackups?: boolean };
           if (body.confirm !== true) {
             return json({ error: UNPAIR_CONFIRM_MESSAGE }, 400);
           }
           if (body.deleteMyBackups === true) {
-            // Remove the own backups from the host first: if that fails we stay
-            // connected, so nothing is orphaned on the friend's disk.
+            // Stops the scheduler, cancels queued work, waits for a running job, then removes
+            // the own backups from the host. If that fails we stay connected, so nothing is orphaned.
             try {
-              await own.deleteAllRemote();
+              await own.deleteMyBackups();
             } catch (error) {
               return json(
                 {
@@ -299,7 +313,6 @@ function serveOn(port: number) {
                 409
               );
             }
-            own.clearCatalog();
           }
           const removed = await disconnectFromHost(cfg, {
             notifyHost: (current) => notifyHostDisconnect(current),
@@ -314,7 +327,9 @@ function serveOn(port: number) {
             config: publicConfig(cfg),
           });
         } catch (e) {
-          return json({ error: friendlyError(e, 'Disconnect failed') }, 400);
+          // deleteMyBackups may have paused the scheduler; if we are still connected, resume it.
+          if (own.connected()) own.resume();
+          return failure(e, 'Disconnect failed');
         }
       }
 
@@ -326,7 +341,7 @@ function serveOn(port: number) {
 
       if (req.method === 'POST' && url.pathname === '/api/autostart') {
         try {
-          const body = (await req.json()) as { enabled?: boolean; prompted?: boolean };
+          const body = (await readRequestJson(req, SMALL_JSON_BODY_BYTES)) as { enabled?: boolean; prompted?: boolean };
           if (body.prompted || body.enabled !== undefined) {
             cfg.autostartPrompted = true;
             saveConfig(cfg);
@@ -339,7 +354,7 @@ function serveOn(port: number) {
           }
           return json({ ok: true, autostart: status });
         } catch (e) {
-          return json({ error: friendlyError(e, 'Autostart failed') }, 400);
+          return failure(e, 'Autostart failed');
         }
       }
 
