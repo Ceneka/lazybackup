@@ -124,6 +124,15 @@ describe('My backups screen', () => {
   test('an empty folder list invites the first folder', () => {
     expect(renderToStaticMarkup(<MyBackupsView state={own()} />)).toContain('Nothing here yet.');
   });
+
+  test('a fresh install (key created by the agent, never saved) starts the wizard at the intro, not the check', () => {
+    // The agent creates the key on the first state read, so key.exists is true here.
+    const markup = renderToStaticMarkup(
+      <MyBackupsView state={own({ key: { exists: true, recipient: 'age1x', confirmedAt: null } })} />
+    );
+    expect(markup).toContain('If this computer dies, you need it.');
+    expect(markup).not.toContain('Confirm the key is saved');
+  });
 });
 
 describe('folder card', () => {

@@ -39,7 +39,6 @@ export function KeyCard() {
   if (wizard || (needsSetup && key?.exists)) {
     return (
       <KeyWizard
-        resume={!wizard && key?.exists === true}
         onClose={wizard ? () => setWizard(false) : undefined}
         onDone={() => {
           setWizard(false);

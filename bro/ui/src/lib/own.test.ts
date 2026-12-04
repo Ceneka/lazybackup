@@ -8,6 +8,7 @@ import {
   keyNeedsSetup,
   KEY_BACKUP_REQUIRED,
   ownApi,
+  versionSizeLabel,
 } from './own';
 import { createOwnFake, FAKE_SECRET, type OwnFake } from '../testing/own-fake';
 
@@ -136,5 +137,11 @@ describe('own-backups view helpers', () => {
     expect(hasActiveJobs({ jobs: [{ ...base, state: 'done' }] })).toBe(false);
     expect(hasActiveJobs({ jobs: [{ ...base, state: 'running' }] })).toBe(true);
     expect(hasActiveJobs(null)).toBe(false);
+  });
+
+  test('a version found on the host shows its stored size, not 0 B', () => {
+    expect(versionSizeLabel({ plainBytes: 2_621_440, cipherBytes: 2_700_000 })).toBe('2.5 MB');
+    expect(versionSizeLabel({ plainBytes: null, cipherBytes: 2_621_440 })).toBe('2.5 MB stored');
+    expect(versionSizeLabel({ plainBytes: null, cipherBytes: null })).toBe('Size unknown');
   });
 });

@@ -4,6 +4,7 @@
 // goes through the one API helper (token + CSRF headers).
 
 import { api } from './api';
+import { formatBytes } from './format';
 
 export type Schedule = { kind: 'daily'; time: string } | { kind: 'every'; hours: number };
 
@@ -72,8 +73,9 @@ export type OwnVersion = {
   status: OwnVersionStatus;
   startedAt: string | null;
   finishedAt: string | null;
-  plainBytes: number;
-  cipherBytes: number;
+  /** Null for a version found on the host that this install never packed (only the stored size is known). */
+  plainBytes: number | null;
+  cipherBytes: number | null;
   parts: number;
 };
 
@@ -178,4 +180,15 @@ export function hostUsage(host: OwnHost): { used: number; limit: number; percent
   const limit = Math.max(0, Number(host.storeLimitBytes) || 0) || Math.max(0, Number(host.quotaBytes) || 0);
   const percent = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
   return { used, limit, percent };
+}
+
+/**
+ * Size text for a version row. The agent knows the plain size only for versions
+ * it packed itself; a version found on the host has just its stored size, so say so
+ * instead of showing "0 B".
+ */
+export function versionSizeLabel(version: Pick<OwnVersion, 'plainBytes' | 'cipherBytes'>): string {
+  if (version.plainBytes != null) return formatBytes(version.plainBytes);
+  if (version.cipherBytes != null) return `${formatBytes(version.cipherBytes)} stored`;
+  return 'Size unknown';
 }

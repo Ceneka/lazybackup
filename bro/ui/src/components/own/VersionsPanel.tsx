@@ -3,7 +3,7 @@ import { Alert, Button, Hint, Label, TextInput } from '../primitives';
 import { errorMessage } from '../../lib/api';
 import { formatBytes, formatDate } from '../../lib/format';
 import { isDesktopApp, pickFolder } from '../../lib/desktop';
-import { isTerminal, jobPercent, ownApi, type OwnFolder, type OwnJob, type OwnVersion } from '../../lib/own';
+import { isTerminal, jobPercent, ownApi, versionSizeLabel, type OwnFolder, type OwnJob, type OwnVersion } from '../../lib/own';
 
 const STATUS_TEXT: Record<OwnVersion['status'], string> = {
   running: 'Backing up…',
@@ -87,7 +87,7 @@ export function VersionsPanel({
               <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                 <span className="font-semibold">{version.startedAt ? formatDate(version.startedAt) : 'Unknown date'}</span>
                 <span className="text-[0.82rem] text-muted">
-                  {STATUS_TEXT[version.status]} · {formatBytes(version.plainBytes)}
+                  {STATUS_TEXT[version.status]} · {versionSizeLabel(version)}
                 </span>
               </div>
               {version.status === 'complete' && (

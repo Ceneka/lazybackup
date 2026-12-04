@@ -108,7 +108,9 @@ export function MyBackupsView({
     <div className="grid gap-4 @3xl:gap-5">
       <HostCard host={state.host} name={host} connected={state.connected} />
 
-      {!keyReady && <KeyWizard resume={state.key.exists} onDone={() => void reload()} />}
+      {/* Never resume at the check: the agent creates the key on the first read, so
+          "a key exists" does not mean the person has seen or saved it. */}
+      {!keyReady && <KeyWizard onDone={() => void reload()} />}
 
       <Card labelledBy="my-folders-title" className="grid gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
