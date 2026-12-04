@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import fs from 'fs/promises';
@@ -51,6 +51,10 @@ beforeAll(async () => {
     createdAt: new Date(),
     updatedAt: new Date(),
   });
+});
+
+// Each test starts with the stored copy present: --randomize may run the purge first.
+beforeEach(async () => {
   await storage.writePeerObject(PEER_ID, STORED_KEY, Buffer.from('data'), 1024 * 1024);
 });
 
