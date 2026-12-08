@@ -135,6 +135,9 @@ export async function updateBackupHistorySuccess(
     sourceSha256?: string;
     uploadSkipped?: boolean;
     artifactUploadedAt?: Date;
+    /** Server→server only (null for other directions). */
+    transferMode?: 'direct' | 'relay' | null;
+    transferModeReason?: string | null;
   }
 ) {
   const {
@@ -148,6 +151,8 @@ export async function updateBackupHistorySuccess(
     sourceSha256,
     uploadSkipped,
     artifactUploadedAt,
+    transferMode,
+    transferModeReason,
   } = stats;
   
   // Update the history entry with success status and stats
@@ -167,6 +172,8 @@ export async function updateBackupHistorySuccess(
       ...(sourceSha256 !== undefined ? { sourceSha256 } : {}),
       ...(uploadSkipped !== undefined ? { uploadSkipped } : {}),
       ...(artifactUploadedAt !== undefined ? { artifactUploadedAt } : {}),
+      ...(transferMode !== undefined ? { transferMode } : {}),
+      ...(transferModeReason !== undefined ? { transferModeReason } : {}),
     })
     .where(eq(backupHistory.id, historyId))
     .returning();
@@ -264,7 +271,13 @@ export function deliveryErrorForHistoryRow(
 export async function updateBackupHistoryFailure(
   historyId: string,
   error: Error | string,
-  options?: { logOutput?: string; configId?: string; backupName?: string }
+  options?: {
+    logOutput?: string;
+    configId?: string;
+    backupName?: string;
+    transferMode?: 'direct' | 'relay' | null;
+    transferModeReason?: string | null;
+  }
 ) {
   const errorMessage = error instanceof Error ? error.message : String(error);
   
@@ -279,6 +292,12 @@ export async function updateBackupHistoryFailure(
       mailboxPending: false,
       ...(options?.logOutput
         ? { logOutput: capLogOutput(options.logOutput) }
+        : {}),
+      ...(options?.transferMode !== undefined
+        ? { transferMode: options.transferMode }
+        : {}),
+      ...(options?.transferModeReason !== undefined
+        ? { transferModeReason: options.transferModeReason }
         : {}),
     })
     .where(eq(backupHistory.id, historyId))

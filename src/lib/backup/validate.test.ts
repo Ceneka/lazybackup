@@ -7,6 +7,7 @@ import {
   attachLastValidation,
   formatLastValidation,
   validateBackupConfig,
+  type ValidateBackupDeps,
 } from './validate';
 
 process.env.NEXT_RUNTIME = 'nodejs';
@@ -154,6 +155,142 @@ describe('validateBackupConfig', () => {
     expect(result.ok).toBe(false);
     expect(result.checks.some((c) => c.id === 'schedule' && c.status === 'fail')).toBe(
       true
+    );
+  });
+});
+
+describe('validateBackupConfig server → server transfer check', () => {
+  function serverRow(id: string, host: string, port = 22) {
+    return {
+      id,
+      name: id,
+      host,
+      port,
+      username: 'backup',
+      authType: 'key',
+      password: null,
+      privateKey: null,
+      sshKeyId: null,
+      systemKeyPath: null,
+    } as unknown as NonNullable<BackupConfigWithEndpoints['destinationServer']>;
+  }
+
+  function s2sConfig(
+    overrides: Partial<BackupConfigWithEndpoints> = {}
+  ): BackupConfigWithEndpoints {
+    return baseConfig({
+      sourceKind: 'server',
+      destinationKind: 'server',
+      sourceType: 'path',
+      sourcePath: '/srv/data',
+      destinationPath: '/srv/backups',
+      server: serverRow('src', '10.0.0.1'),
+      destinationServer: serverRow('dst', '10.0.0.2', 2222),
+      ...overrides,
+    });
+  }
+
+  function makeDeps(options: {
+    rsyncAvailable?: boolean;
+    sourceSuccess?: boolean;
+    probe?: { ok: boolean; detail?: string };
+    destPathWritable?: boolean;
+  } = {}) {
+    const probeCalls: Array<{ host: string; port: number }> = [];
+    const fakeSsh = {
+      execCommand: async () => ({
+        code: options.destPathWritable === false ? 1 : 0,
+        stdout: '',
+        stderr: '',
+      }),
+      dispose: () => {},
+    };
+    const deps: ValidateBackupDeps = {
+      testServerBackupCapabilities: (async () => ({
+        success: options.sourceSuccess ?? true,
+        rsyncAvailable: options.rsyncAvailable ?? true,
+        scpAvailable: true,
+        dockerAvailable: true,
+        message: 'ok',
+      })) as unknown as ValidateBackupDeps['testServerBackupCapabilities'],
+      connectToServer: (async () => fakeSsh) as unknown as ValidateBackupDeps['connectToServer'],
+      probeSourceCanReachDest: (async (_ssh, host, port) => {
+        probeCalls.push({ host, port });
+        return { ok: options.probe?.ok ?? true, detail: options.probe?.detail ?? 'reachable' };
+      }) as unknown as ValidateBackupDeps['probeSourceCanReachDest'],
+    };
+    return { deps, probeCalls };
+  }
+
+  function s2sCheck(result: Awaited<ReturnType<typeof validateBackupConfig>>) {
+    return result.checks.find((check) => check.id === 's2s-transfer');
+  }
+
+  test('passes with the destination host:port when the source can reach it', async () => {
+    const { deps, probeCalls } = makeDeps();
+    const result = await validateBackupConfig(s2sConfig(), deps);
+
+    expect(s2sCheck(result)).toEqual({
+      id: 's2s-transfer',
+      label: 'Source → destination',
+      status: 'pass',
+      message: 'Direct transfer possible (10.0.0.2:2222)',
+    });
+    expect(probeCalls).toEqual([{ host: '10.0.0.2', port: 2222 }]);
+    expect(result.ok).toBe(true);
+  });
+
+  test('warns with the exact relay reason when the TCP probe fails', async () => {
+    const { deps } = makeDeps({
+      probe: { ok: false, detail: 'Connection refused' },
+    });
+    const result = await validateBackupConfig(s2sConfig(), deps);
+
+    const check = s2sCheck(result);
+    expect(check?.status).toBe('warn');
+    expect(check?.message).toBe(
+      'Source cannot reach 10.0.0.2:2222; every run relays through this host (2× bandwidth, temp space on this host)'
+    );
+    // A warning is not a validation failure.
+    expect(result.ok).toBe(true);
+  });
+
+  test('warns without probing when the source has no rsync', async () => {
+    const { deps, probeCalls } = makeDeps({ rsyncAvailable: false });
+    const result = await validateBackupConfig(s2sConfig(), deps);
+
+    expect(probeCalls).toHaveLength(0);
+    expect(s2sCheck(result)?.status).toBe('warn');
+    expect(s2sCheck(result)?.message).toBe(
+      'Source server has no rsync; every run relays through this host'
+    );
+  });
+
+  test('warns without probing for encrypted path backups', async () => {
+    const { deps, probeCalls } = makeDeps();
+    const result = await validateBackupConfig(
+      s2sConfig({ enableEncryption: true }),
+      deps
+    );
+
+    expect(probeCalls).toHaveLength(0);
+    expect(s2sCheck(result)?.status).toBe('warn');
+    expect(s2sCheck(result)?.message).toBe(
+      'Encrypted backups are relayed through this host'
+    );
+  });
+
+  test('warns without probing for docker volume archives', async () => {
+    const { deps, probeCalls } = makeDeps();
+    const result = await validateBackupConfig(
+      s2sConfig({ sourceType: 'docker_volume' }),
+      deps
+    );
+
+    expect(probeCalls).toHaveLength(0);
+    expect(s2sCheck(result)?.status).toBe('warn');
+    expect(s2sCheck(result)?.message).toBe(
+      'Docker volume archives are relayed through this host'
     );
   });
 });
