@@ -22,12 +22,25 @@ type Calls = {
   cleanupKey: number;
 };
 
+type FakeSsh = NodeSSH & { disposed: boolean };
+
 function makeSsh(): NodeSSH {
-  return {
+  const ssh = {
+    disposed: false,
     execCommand: async () => ({ code: 0, stdout: '', stderr: '' }),
     putFile: async () => undefined,
-    dispose: () => {},
-  } as unknown as NodeSSH;
+    dispose: () => {
+      ssh.disposed = true;
+    },
+  };
+  return ssh as unknown as NodeSSH;
+}
+
+/** Like node-ssh: a disposed connection throws "Not connected to server". */
+async function assertConnected(ssh: NodeSSH): Promise<void> {
+  // Yield first so a `finally` that disposes too early has already run.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  if ((ssh as FakeSsh).disposed) throw new Error('Not connected to server');
 }
 
 function makeDeps(overrides: Partial<S2sTransferDeps> = {}) {
@@ -89,11 +102,13 @@ function makeDeps(overrides: Partial<S2sTransferDeps> = {}) {
       path: '/tmp/identity',
       cleanup: async () => {},
     })) as S2sTransferDeps['writeIdentity'],
-    pullPath: (async () => {
+    pullPath: (async ({ ssh }: { ssh: NodeSSH }) => {
+      await assertConnected(ssh);
       calls.pull += 1;
       return { stdout: 'pull ok', stderr: '' };
     }) as S2sTransferDeps['pullPath'],
-    pushPath: (async () => {
+    pushPath: (async ({ ssh }: { ssh: NodeSSH }) => {
+      await assertConnected(ssh);
       calls.push += 1;
       return { stdout: 'push ok', stderr: '', method: 'rsync' };
     }) as S2sTransferDeps['pushPath'],

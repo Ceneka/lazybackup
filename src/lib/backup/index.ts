@@ -909,7 +909,7 @@ export async function transferServerToServer(
     if (!probe.ok) {
       const reason = `source cannot reach ${destHostPort} (TCP probe failed)`;
       console.warn(`Source cannot reach destination; using relay via LazyBackup host: ${reason}`);
-      return finishRelay(reason, probe.detail);
+      return await finishRelay(reason, probe.detail);
     }
 
     // Direct attempt. Every setup step falls back to relay: the relay path
@@ -935,7 +935,7 @@ export async function transferServerToServer(
       if (!handshake.ok) {
         const reason = `source could not SSH to the destination with the ephemeral key (auth, host key or rsync on destination): ${errorSnippet(handshake.detail)}`;
         console.warn(`Ephemeral handshake failed; using relay via LazyBackup host: ${reason}`);
-        return finishRelay(reason);
+        return await finishRelay(reason);
       }
 
       phase = 'rsync';
@@ -979,7 +979,7 @@ export async function transferServerToServer(
         reason = `ephemeral key setup failed: ${detail}`;
       }
       console.warn(`Direct transfer failed; using relay via LazyBackup host: ${reason}`);
-      return finishRelay(reason);
+      return await finishRelay(reason);
     }
   } finally {
     if (credentials) {
