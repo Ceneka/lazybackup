@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import { gunzipSync } from 'zlib';
 
 process.env.NEXT_RUNTIME = 'nodejs';
 
@@ -159,6 +160,70 @@ describe('executeBackup', () => {
 
     const secondLog = (updateSuccess.mock.calls[1]![1] as { logOutput?: string }).logOutput;
     expect(secondLog).toContain('Incremental: unchanged files hard-linked from');
+  });
+
+  test('local sqlite database dump lands through the archive path', async () => {
+    const { Database } = await import('bun:sqlite');
+    const dbPath = path.join(tmpRoot, 'app.db');
+    const destDir = path.join(tmpRoot, 'db-dest');
+    const db = new Database(dbPath, { create: true });
+    db.run('CREATE TABLE t (x INTEGER)');
+    db.run('INSERT INTO t VALUES (7)');
+    db.close();
+
+    const config = baseLocalConfig({
+      sourcePath: dbPath,
+      destinationPath: destDir,
+      sourceType: 'database',
+      dbEngine: 'sqlite',
+      dbClient: 'native',
+      dbUser: 'sqlite',
+    });
+
+    await executeBackup(config, 'hist-db');
+
+    const files = await fs.readdir(destDir);
+    expect(files).toEqual(['app.sqlite.gz']);
+    expect(updateFailure).not.toHaveBeenCalled();
+
+    const successArgs = updateSuccess.mock.calls[0]!;
+    expect(successArgs[1]).toMatchObject({
+      artifactPath: path.join(destDir, 'app.sqlite.gz'),
+    });
+    const log = (successArgs[1] as { logOutput?: string }).logOutput ?? '';
+    expect(log).toContain('Database Dump Backup');
+    expect(log).toContain('Engine: sqlite');
+    expect(log).toContain('Database:');
+
+    const restored = path.join(tmpRoot, 'restored.db');
+    await fs.writeFile(
+      restored,
+      gunzipSync(await fs.readFile(path.join(destDir, 'app.sqlite.gz')))
+    );
+    const check = new Database(restored, { readonly: true });
+    const row = check.query('SELECT x FROM t').get() as { x: number };
+    check.close();
+    expect(row.x).toBe(7);
+  });
+
+  test('a failed direct local database dump leaves no partial archive', async () => {
+    const destDir = path.join(tmpRoot, 'db-fail-dest');
+    const config = baseLocalConfig({
+      sourcePath: 'nonexistent_db',
+      destinationPath: destDir,
+      sourceType: 'database',
+      dbEngine: 'postgres',
+      dbClient: 'native',
+      dbUser: 'postgres',
+      dbHost: '127.0.0.1',
+      dbPort: 1,
+      dbPassword: 'wrong',
+    });
+
+    await expect(executeBackup(config, 'hist-db-fail')).rejects.toThrow();
+    expect(updateFailure).toHaveBeenCalled();
+    const files = await fs.readdir(destDir).catch(() => [] as string[]);
+    expect(files).toEqual([]);
   });
 
   test('missing source server records failure and rethrows', async () => {

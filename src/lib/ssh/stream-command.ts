@@ -1,0 +1,454 @@
+/**
+ * Stream a command's stdout into a local file (or a local file into a command's
+ * stdin) over the system `ssh` binary.
+ *
+ * rsync/scp need a complete file on one side before the transfer starts, which
+ * forces commands like `tar czf <file>` to write a temporary archive on the
+ * remote host. A remote with a large volume and almost no free `/tmp` cannot do
+ * that (`gzip: short write: No space left on device`). Commands that can write
+ * to stdout (`tar czf -`, `pg_dump`, ...) use these helpers instead: bytes are
+ * piped straight from the remote command to a file on this host, respecting
+ * backpressure and never buffering the archive in memory.
+ *
+ * The ssh argv comes from {@link sshCliArgv}, so identity files, `-F /dev/null`,
+ * the pinned known_hosts file, the port and BatchMode behave exactly like the
+ * rsync/scp calls in this app.
+ *
+ * `spawnImpl` is an injectable seam: tests provide a fake child process instead
+ * of mocking `child_process` (Bun module mocks are process-wide).
+ */
+import { spawn } from 'child_process';
+import { createReadStream, createWriteStream } from 'fs';
+import fs from 'fs/promises';
+import path from 'path';
+import type { Readable, Writable } from 'stream';
+import { pipeline } from 'stream/promises';
+import { sshCliArgv, sshUserHost } from './rsync';
+
+/** Cap on remote stderr kept for error messages (logs are already size-capped). */
+const STDERR_LIMIT = 16 * 1024;
+
+export type StreamSpawnOptions = {
+  stdio: ['ignore' | 'pipe', 'ignore' | 'pipe', 'ignore' | 'pipe'];
+  signal?: AbortSignal;
+};
+
+/**
+ * Minimal surface of a spawned process used here. Kept structural so tests can
+ * pass a lightweight fake without typing all of `ChildProcess`.
+ */
+export type StreamChildProcess = {
+  stdout: Readable | null;
+  stderr: Readable | null;
+  stdin: Writable | null;
+  once(event: 'error', listener: (error: Error) => void): unknown;
+  once(
+    event: 'exit',
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void
+  ): unknown;
+  once(
+    event: 'close',
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void
+  ): unknown;
+  kill(signal?: NodeJS.Signals): boolean;
+};
+
+export type StreamSpawn = (
+  command: string,
+  args: readonly string[],
+  options: StreamSpawnOptions
+) => StreamChildProcess;
+
+const defaultSpawn: StreamSpawn = (command, args, options) =>
+  spawn(
+    command,
+    [...args],
+    options as Parameters<typeof spawn>[2]
+  ) as unknown as StreamChildProcess;
+
+/** SSH endpoint used by the remote streaming helpers (same fields as rsync/scp). */
+export type SshCommandTarget = {
+  username: string;
+  host: string;
+  port: number;
+  /** Path to the temporary identity file written by `writeTemporarySshIdentityFile`. */
+  identityKeyPath: string;
+};
+
+function collectStderr(): { onChunk: (chunk: unknown) => void; value: () => string } {
+  let text = '';
+  let truncated = false;
+  return {
+    onChunk(chunk: unknown) {
+      const piece = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      if (text.length >= STDERR_LIMIT) {
+        truncated = true;
+        return;
+      }
+      const room = STDERR_LIMIT - text.length;
+      text += piece.slice(0, room);
+      if (piece.length > room) truncated = true;
+    },
+    value() {
+      const trimmed = text.trim();
+      if (!trimmed) return '';
+      return truncated ? `${trimmed}\n…(stderr truncated)` : trimmed;
+    },
+  };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+type StreamingRunOptions = {
+  argv: string[];
+  outputPath?: string;
+  inputPath?: string;
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+  /** Short operation label used in error messages. */
+  label: string;
+};
+
+type StreamDirection = 'stdin' | 'stdout';
+type StreamTask = { kind: StreamDirection; done: Promise<void> };
+
+/**
+ * EPIPE / premature close / destroyed pipe mean the *other* side went away
+ * (the remote stopped reading stdin, or its stdout closed); pipeline copies the
+ * same error onto both ends, so they must not be reported as local file errors.
+ */
+function isPipeClosedError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return (
+    code === 'EPIPE' ||
+    code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+    code === 'ERR_STREAM_DESTROYED'
+  );
+}
+
+/** How long to wait for stdio EOF after the process exited (see `bounded`). */
+const STDIO_DRAIN_GRACE_MS = 500;
+
+/**
+ * Resolve when `promise` settles or after `ms`, whichever comes first. A
+ * descendant that inherited the child's stdio can keep the pipes open long
+ * after the direct child is gone; a failure report must not wait for it.
+ */
+function bounded(promise: Promise<void>, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    timer.unref?.();
+    promise.then(finish, finish);
+  });
+}
+
+async function runStreaming(
+  options: StreamingRunOptions
+): Promise<{ bytes: number; stderr: string }> {
+  const spawnImpl = options.spawnImpl ?? defaultSpawn;
+  const stderr = collectStderr();
+
+  // The output directory must exist *before* the process starts: an await
+  // between spawn and attaching the stdout pipeline leaves nobody draining the
+  // pipe, so a command that writes and exits immediately (`printf abc`) can
+  // lose its whole output and the run would "succeed" with 0 bytes.
+  if (options.outputPath) {
+    try {
+      await fs.mkdir(path.dirname(options.outputPath), { recursive: true });
+    } catch (error) {
+      throw new Error(
+        `${options.label} failed: cannot create the output directory for ${options.outputPath}: ${errorMessage(error)}`
+      );
+    }
+  }
+
+  let child: StreamChildProcess;
+  try {
+    child = spawnImpl(options.argv[0]!, options.argv.slice(1), {
+      stdio: [
+        options.inputPath ? 'pipe' : 'ignore',
+        options.outputPath ? 'pipe' : 'ignore',
+        'pipe',
+      ],
+      signal: options.signal,
+    });
+  } catch (error) {
+    // A custom spawn implementation may throw synchronously (invalid argv,
+    // already-aborted signal).
+    throw new Error(`${options.label} failed: ${errorMessage(error)}`);
+  }
+  child.stderr?.on('data', (chunk: unknown) => stderr.onChunk(chunk));
+
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
+  let spawnError: Error | null = null;
+  let exited = false;
+  // Never reject: under Node an unhandled rejection from a child 'error' event
+  // (ENOENT/EACCES/EMFILE, AbortSignal) terminates the whole process while
+  // another await is pending.
+  //
+  // Settle on 'exit' as well as 'close': 'close' waits for every stdio pipe to
+  // close, and a descendant that inherited them (or a command killed while a
+  // child still holds stdin) can delay it for seconds even though the process
+  // is gone. The stdout pipeline below still flushes the bytes.
+  const exit = new Promise<void>((resolve) => {
+    const settle = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (exited) return;
+      exitCode = code;
+      exitSignal = signal;
+      exited = true;
+      resolve();
+    };
+    child.once('error', (error) => {
+      spawnError = error as Error;
+      exited = true;
+      resolve();
+    });
+    child.once('exit', (code, signal) => settle(code, signal));
+    child.once('close', (code, signal) => settle(code, signal));
+  });
+  const closed = new Promise<void>((resolve) => {
+    child.once('close', () => resolve());
+  });
+
+  // Attach both directions synchronously, immediately after spawn. Any await
+  // here gives the child time to fill and close its stdout pipe before a reader
+  // exists; the bytes are then lost.
+  let inputReadError: Error | null = null;
+  let outputWriteError: Error | null = null;
+  const input = options.inputPath ? createReadStream(options.inputPath) : null;
+  input?.once('error', (error) => {
+    if (!isPipeClosedError(error)) inputReadError = error;
+  });
+  const output = options.outputPath ? createWriteStream(options.outputPath) : null;
+  output?.once('error', (error) => {
+    if (!isPipeClosedError(error)) outputWriteError = error;
+  });
+  // Destroying a not-yet-opened write stream still opens and closes the file
+  // asynchronously; wait for 'close' so a failed run cannot delete the partial
+  // file first and leave a fresh 0-byte one behind.
+  const outputClosed = output
+    ? new Promise<void>((resolve) => {
+        if (output.closed) resolve();
+        else output.once('close', () => resolve());
+      })
+    : Promise.resolve();
+
+  const structuralError =
+    options.inputPath && !child.stdin
+      ? new Error('the spawned process has no stdin stream')
+      : options.outputPath && !child.stdout
+        ? new Error('the spawned process has no stdout stream')
+        : null;
+
+  const streamTasks: StreamTask[] = [];
+  if (input) {
+    if (child.stdin) {
+      streamTasks.push({ kind: 'stdin', done: pipeline(input, child.stdin) });
+    } else {
+      input.destroy();
+    }
+  }
+  if (output) {
+    if (child.stdout) {
+      streamTasks.push({ kind: 'stdout', done: pipeline(child.stdout, output) });
+    } else {
+      output.destroy();
+    }
+  }
+  for (const task of streamTasks) {
+    // A local failure (unwritable output, missing input, ENOSPC) leaves the
+    // remote command running and waiting on a pipe nobody reads. Stop it; the
+    // error below names the local cause instead of the SIGTERM it produces.
+    task.done.catch(() => {
+      if (exited) return;
+      try {
+        child.kill();
+      } catch {
+        // Already gone.
+      }
+    });
+  }
+
+  await exit;
+
+  // A spawn error or an abort can leave descendants holding the stdio pipes
+  // open (Node kills only the direct child), so EOF may never arrive. Do not
+  // wait for the streams in that case: the process never ran (or was aborted)
+  // and there is no complete archive to flush.
+  let streamFailures: Array<{ kind: StreamDirection; error: unknown }> = [];
+  if (!spawnError) {
+    // stderr is a separate pipe: the process can 'exit' before its last bytes
+    // are read, so give 'close' (all stdio drained) a moment before building
+    // the message/log — bounded because a killed descendant may hold the pipes.
+    await bounded(closed, STDIO_DRAIN_GRACE_MS);
+    const results = await Promise.allSettled(streamTasks.map((task) => task.done));
+    streamFailures = results.flatMap((result, index) =>
+      result.status === 'rejected'
+        ? [{ kind: streamTasks[index]!.kind, error: result.reason }]
+        : []
+    );
+  } else {
+    input?.destroy();
+    output?.destroy();
+    await outputClosed;
+  }
+
+  const failureOf = (kind: StreamDirection): unknown =>
+    streamFailures.find((failure) => failure.kind === kind)?.error ?? null;
+
+  const fail = async (reason: string): Promise<never> => {
+    // Never leave a truncated archive behind: a caller retrying (or landing the
+    // file) must not mistake it for a complete backup.
+    if (options.outputPath) {
+      await fs.rm(options.outputPath, { force: true }).catch(() => {});
+    }
+    const detail = stderr.value();
+    throw new Error(`${options.label} failed: ${detail ? `${reason}: ${detail}` : reason}`);
+  };
+
+  if (spawnError) return fail(errorMessage(spawnError));
+  if (structuralError) return fail(structuralError.message);
+  // Local causes first: our own kill would otherwise mask them with SIGTERM.
+  if (inputReadError) {
+    return fail(`cannot read ${options.inputPath}: ${errorMessage(inputReadError)}`);
+  }
+  if (outputWriteError) {
+    return fail(`local write failed: ${errorMessage(outputWriteError)}`);
+  }
+  if (exitSignal) return fail(`terminated by signal ${exitSignal}`);
+  if (exitCode !== null && exitCode !== 0) {
+    return fail(`exited with code ${exitCode}`);
+  }
+  const stdinFailure = failureOf('stdin');
+  if (stdinFailure) {
+    // The remote stopped reading the input and left: a non-zero exit (with its
+    // stderr) explains more than the resulting EPIPE, and a successful exit
+    // means the input was simply never consumed.
+    return fail('remote command exited before consuming the input');
+  }
+  const stdoutFailure = failureOf('stdout');
+  if (stdoutFailure) {
+    return fail(`output stream failed: ${errorMessage(stdoutFailure)}`);
+  }
+  if (exitCode === null) return fail('exited without a status code');
+
+  const bytes = options.outputPath
+    ? (await fs.stat(options.outputPath)).size
+    : 0;
+  return { bytes, stderr: stderr.value() };
+}
+
+/** Build `ssh … user@host <remoteCommand>` argv (single argv token for the command). */
+export async function buildSshCommandArgv(
+  target: SshCommandTarget,
+  remoteCommand: string
+): Promise<string[]> {
+  if (!remoteCommand.trim()) {
+    throw new Error('Remote command is required');
+  }
+  if (remoteCommand.includes('\0')) {
+    throw new Error('Remote command contains a NUL byte');
+  }
+  const argv = await sshCliArgv({
+    port: target.port,
+    keyPath: target.identityKeyPath,
+  });
+  return [...argv, sshUserHost(target.username, target.host), remoteCommand];
+}
+
+/** Run `argv` and stream its stdout into `outputPath` (0 bytes / removed on failure). */
+export async function streamCommandOutputToFile(options: {
+  argv: string[];
+  outputPath: string;
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+  label?: string;
+}): Promise<{ bytes: number; stderr: string }> {
+  if (!options.argv.length) {
+    throw new Error('Command argv is empty');
+  }
+  return runStreaming({
+    argv: options.argv,
+    outputPath: options.outputPath,
+    signal: options.signal,
+    spawnImpl: options.spawnImpl,
+    label: options.label || 'Command',
+  });
+}
+
+/** Run `argv` with `inputPath` streamed into its stdin (backpressure-aware). */
+export async function streamFileToCommandInput(options: {
+  argv: string[];
+  inputPath: string;
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+  label?: string;
+}): Promise<{ stderr: string }> {
+  if (!options.argv.length) {
+    throw new Error('Command argv is empty');
+  }
+  const result = await runStreaming({
+    argv: options.argv,
+    inputPath: options.inputPath,
+    signal: options.signal,
+    spawnImpl: options.spawnImpl,
+    label: options.label || 'Command',
+  });
+  return { stderr: result.stderr };
+}
+
+/**
+ * Execute `remoteCommand` over SSH and stream stdout into `outputPath`.
+ * On a non-zero exit (or a killed process) the partial file is deleted and the
+ * error includes the remote stderr (truncated).
+ */
+export async function streamRemoteCommandToFile(
+  options: SshCommandTarget & {
+    remoteCommand: string;
+    outputPath: string;
+    signal?: AbortSignal;
+    spawnImpl?: StreamSpawn;
+  }
+): Promise<{ bytes: number; stderr: string }> {
+  const argv = await buildSshCommandArgv(options, options.remoteCommand);
+  return runStreaming({
+    argv,
+    outputPath: options.outputPath,
+    signal: options.signal,
+    spawnImpl: options.spawnImpl,
+    label: 'SSH command',
+  });
+}
+
+/**
+ * Stream `inputPath` into `remoteCommand`'s stdin over SSH (used by restores:
+ * the artifact stays on this host and is never copied to a remote temp dir).
+ */
+export async function streamFileToRemoteCommand(
+  options: SshCommandTarget & {
+    remoteCommand: string;
+    inputPath: string;
+    signal?: AbortSignal;
+    spawnImpl?: StreamSpawn;
+  }
+): Promise<{ stderr: string }> {
+  const argv = await buildSshCommandArgv(options, options.remoteCommand);
+  const result = await runStreaming({
+    argv,
+    inputPath: options.inputPath,
+    signal: options.signal,
+    spawnImpl: options.spawnImpl,
+    label: 'SSH command',
+  });
+  return { stderr: result.stderr };
+}

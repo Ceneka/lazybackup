@@ -15,6 +15,7 @@ import {
   writeTemporarySshIdentityFile,
   type Server,
 } from '@/lib/ssh';
+import { randomBytes } from 'crypto';
 import fs from 'fs/promises';
 import type { NodeSSH } from 'node-ssh';
 import path from 'path';
@@ -31,6 +32,71 @@ function normalizeServer(server: ServerRow): Server {
     systemKeyPath: server.systemKeyPath || null,
   };
 }
+
+export type DirectLocalArtifact = {
+  /** Write the streamed bytes here (inside the destination, same filesystem). */
+  outputPath: string;
+  /** Rename into place and report exactly like landLocalFileArtifact's local branch. */
+  commit: () => Promise<LandLocalFileArtifactResult>;
+  /** Remove the partial file; a no-op once committed. */
+  discard: () => Promise<void>;
+};
+
+/**
+ * Prepare a local destination to receive a streamed archive directly.
+ *
+ * Streaming to `os.tmpdir()` and then copying doubles the space needed and can
+ * fill the host's (often tmpfs) `/tmp`; large database dumps and volume
+ * archives go straight to `.<name>.<random>.partial` inside the destination
+ * and are renamed when complete, so a runner reading the folder never sees a
+ * half-written archive.
+ */
+export async function prepareDirectLocalArtifact(options: {
+  localDestination: string;
+  archiveName: string;
+}): Promise<DirectLocalArtifact> {
+  await fs.mkdir(options.localDestination, { recursive: true });
+  const finalPath = path.join(options.localDestination, options.archiveName);
+  const partialPath = path.join(
+    options.localDestination,
+    `.${options.archiveName}.${randomBytes(8).toString('hex')}.partial`
+  );
+  let committed = false;
+  return {
+    outputPath: partialPath,
+    async commit() {
+      const artifactSha256 = await sha256File(partialPath);
+      const stats = await fs.stat(partialPath);
+      await fs.rename(partialPath, finalPath);
+      committed = true;
+      return {
+        artifactPath: finalPath,
+        usedMethod: 'file-local',
+        stdout: `Archive: ${options.archiveName}\nLocal path: ${finalPath}\nSize: ${stats.size} bytes`,
+        destSsh: null,
+        artifactSha256,
+      };
+    },
+    async discard() {
+      if (committed) return;
+      await fs.rm(partialPath, { force: true }).catch(() => {});
+    },
+  };
+}
+
+export type LandLocalFileArtifactResult = {
+  artifactPath: string;
+  usedMethod: string;
+  stdout: string;
+  destSsh: NodeSSH | null;
+  cleanupDestIdentity?: () => Promise<void>;
+  mailboxPending?: boolean;
+  artifactSha256?: string;
+  /** Pre-encryption hash, recorded so the next run can detect "unchanged". */
+  sourceSha256?: string;
+  uploadSkipped?: boolean;
+  artifactUploadedAt?: Date;
+};
 
 /**
  * Land a single local file to local / server / S3 / peer destination.
@@ -67,19 +133,7 @@ export async function landLocalFileArtifact(options: {
     /** The destination keeps versions: match the previous run in any version folder. */
     versioned?: boolean;
   } | null;
-}): Promise<{
-  artifactPath: string;
-  usedMethod: string;
-  stdout: string;
-  destSsh: NodeSSH | null;
-  cleanupDestIdentity?: () => Promise<void>;
-  mailboxPending?: boolean;
-  artifactSha256?: string;
-  /** Pre-encryption hash, recorded so the next run can detect "unchanged". */
-  sourceSha256?: string;
-  uploadSkipped?: boolean;
-  artifactUploadedAt?: Date;
-}> {
+}): Promise<LandLocalFileArtifactResult> {
   const { localFilePath, archiveName, destinationKind } = options;
   const artifactSha256 = await sha256File(localFilePath);
   const skipCtx = options.unchangedSkip ?? null;

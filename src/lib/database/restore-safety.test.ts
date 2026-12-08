@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test';
+import { EventEmitter } from 'events';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { PassThrough } from 'stream';
 import { gzipSync } from 'zlib';
 import {
   buildRestoreDatabaseCommand,
@@ -10,6 +12,10 @@ import {
   restoreDatabaseRemote,
   type DatabaseConnection,
 } from './index';
+import type {
+  StreamChildProcess,
+  StreamSpawn,
+} from '@/lib/ssh/stream-command';
 
 function sqliteConn(dbPath: string): DatabaseConnection {
   return {
@@ -89,24 +95,162 @@ describe('non-sqlite restores verify the archive before touching the database', 
 });
 
 describe('remote restore exit status', () => {
+  class FakeChild extends EventEmitter {
+    readonly stdout = new PassThrough();
+    readonly stderr = new PassThrough();
+    readonly stdin = new PassThrough();
+    kill(): boolean {
+      return true;
+    }
+  }
+
+  function fakeUploadSpawn(result: {
+    code?: number | null;
+    signal?: NodeJS.Signals | null;
+    stderr?: string;
+  }): { spawnImpl: StreamSpawn; received: () => Buffer } {
+    const chunks: Buffer[] = [];
+    const spawnImpl: StreamSpawn = () => {
+      const child = new FakeChild();
+      child.stdin.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+      child.stdin.on('end', () => {
+        if (result.stderr) child.stderr.write(result.stderr);
+        child.stderr.end();
+        child.emit('close', result.code ?? 0, result.signal ?? null);
+      });
+      return child as unknown as StreamChildProcess;
+    };
+    return { spawnImpl, received: () => Buffer.concat(chunks) };
+  }
+
   test('a client killed by a signal is not reported as success', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-db-restore-'));
+    const archivePath = path.join(dir, 'app.sql.gz');
+    await fs.writeFile(archivePath, gzipSync(Buffer.from('SELECT 1;\n')));
     const ssh = {
       putFile: async () => {},
       execCommand: async (cmd: string) => {
-        if (cmd.includes('chmod') || cmd.startsWith('rm ')) {
-          return { code: 0, signal: null, stdout: '', stderr: '' };
+        if (cmd.includes('mktemp')) {
+          return {
+            code: 0,
+            signal: null,
+            stdout: '/tmp/lazybackup-dbpw-test\n',
+            stderr: '',
+          };
         }
-        // psql was OOM-killed mid-restore: node-ssh reports code=null.
-        return { code: null, signal: 'SIGKILL', stdout: '', stderr: '' };
+        return { code: 0, signal: null, stdout: '', stderr: '' };
       },
     };
+    // psql was OOM-killed mid-restore: node-ssh used to report code=null, and
+    // the streamed ssh exits with a signal too.
+    const { spawnImpl } = fakeUploadSpawn({ code: null, signal: 'SIGKILL' });
 
-    await expect(
-      restoreDatabaseRemote(
-        ssh as never,
-        postgresConn(),
-        '/tmp/app.sql.gz'
-      )
-    ).rejects.toThrow();
+    try {
+      await expect(
+        restoreDatabaseRemote({
+          ssh: ssh as never,
+          conn: postgresConn(),
+          inputPath: archivePath,
+          target: {
+            username: 'deploy',
+            host: '10.0.0.5',
+            port: 22,
+            identityKeyPath: '/tmp/lazybackup-ssh/id-test',
+          },
+          spawnImpl,
+        })
+      ).rejects.toThrow();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a corrupt archive is rejected before the remote client sees any bytes', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-db-restore-'));
+    const archivePath = path.join(dir, 'app.sql.gz');
+    const full = gzipSync(Buffer.from('SELECT 1;\n'.repeat(2_000)));
+    await fs.writeFile(archivePath, full.subarray(0, Math.floor(full.length * 0.6)));
+    let sshUsed = false;
+    let spawned = false;
+    const ssh = {
+      putFile: async () => {},
+      execCommand: async () => {
+        sshUsed = true;
+        return { code: 0, signal: null, stdout: '', stderr: '' };
+      },
+    };
+    const spawnImpl: StreamSpawn = () => {
+      spawned = true;
+      throw new Error('ssh must not be spawned');
+    };
+
+    try {
+      await expect(
+        restoreDatabaseRemote({
+          ssh: ssh as never,
+          conn: postgresConn(),
+          inputPath: archivePath,
+          target: {
+            username: 'deploy',
+            host: '10.0.0.5',
+            port: 22,
+            identityKeyPath: '/tmp/lazybackup-ssh/id-test',
+          },
+          spawnImpl,
+        })
+      ).rejects.toThrow(/gzip integrity/);
+      expect(sshUsed).toBe(false);
+      expect(spawned).toBe(false);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('streams the archive to the remote client instead of copying it', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-db-restore-'));
+    const archivePath = path.join(dir, 'app.sql.gz');
+    const payload = gzipSync(Buffer.from('SELECT 1;\n'));
+    await fs.writeFile(archivePath, payload);
+    const sshCommands: string[] = [];
+    const ssh = {
+      putFile: async () => {},
+      execCommand: async (cmd: string) => {
+        sshCommands.push(cmd);
+        if (cmd.includes('mktemp')) {
+          return {
+            code: 0,
+            signal: null,
+            stdout: '/tmp/lazybackup-dbpw-test\n',
+            stderr: '',
+          };
+        }
+        return { code: 0, signal: null, stdout: '', stderr: '' };
+      },
+    };
+    const { spawnImpl, received } = fakeUploadSpawn({ code: 0 });
+
+    try {
+      const result = await restoreDatabaseRemote({
+        ssh: ssh as never,
+        conn: postgresConn(),
+        inputPath: archivePath,
+        target: {
+          username: 'deploy',
+          host: '10.0.0.5',
+          port: 22,
+          identityKeyPath: '/tmp/lazybackup-ssh/id-test',
+        },
+        spawnImpl,
+      });
+
+      expect(result.stderr).toBe('');
+      // The artifact itself is piped, never scp'd into a remote temp dir.
+      expect(received().equals(payload)).toBe(true);
+      expect(sshCommands.some((cmd) => cmd.includes('mktemp -d /tmp/lazybackup-db-'))).toBe(
+        false
+      );
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -3,7 +3,16 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
+import { assertSafeTarGzArchiveStreaming } from '@/lib/backup/archive-safety';
 import { shellSingleQuote } from '@/lib/ssh/rsync';
+import {
+  streamCommandOutputToFile,
+  streamFileToCommandInput,
+  streamFileToRemoteCommand,
+  streamRemoteCommandToFile,
+  type SshCommandTarget,
+  type StreamSpawn,
+} from '@/lib/ssh/stream-command';
 import type { NodeSSH } from 'node-ssh';
 
 const execFileAsync = promisify(execFile);
@@ -47,10 +56,13 @@ export function buildTarExcludeArgs(excludePatterns: string[] = []): string {
     .join(' ');
 }
 
+/**
+ * Pack a named volume to stdout (`tar czf -`) so the archive can be streamed to
+ * the LazyBackup host. Nothing is written to the source's `/tmp` and the helper
+ * container has no bind mount.
+ */
 export function buildPackDockerVolumeCommand(
   volumeName: string,
-  remoteTmpDir: string,
-  archiveFileName: string,
   excludePatterns: string[] = []
 ): string {
   assertValidDockerVolumeName(volumeName);
@@ -59,17 +71,16 @@ export function buildPackDockerVolumeCommand(
   // or mistyped volume would pack an empty directory and look successful.
   // Re-inspect inside the same shell (defense in depth) and use --mount with
   // volume-nocopy so the helper container never seeds the volume from the image.
+  // No pipe: docker exits with tar's status, and ssh forwards that exit code.
   return [
     REMOTE_STANDARD_PATH,
     `docker volume inspect ${shellSingleQuote(volumeName)} >/dev/null`,
     '&&',
     REMOTE_STANDARD_PATH,
     'docker run --rm',
-    `--mount ${shellSingleQuote(`type=volume,source=${volumeName},target=/data,volume-nocopy`)}`,
-    `-v ${shellSingleQuote(`${remoteTmpDir}:/to`)}`,
+    `--mount ${shellSingleQuote(`type=volume,source=${volumeName},target=/data,readonly,volume-nocopy`)}`,
     HELPER_IMAGE,
-    'tar czf',
-    shellSingleQuote(`/to/${archiveFileName}`),
+    'tar czf -',
     excludeArgs,
     '-C /data .',
   ]
@@ -77,58 +88,34 @@ export function buildPackDockerVolumeCommand(
     .join(' ');
 }
 
-export function buildTarMemberSafetyCheck(archiveInContainer: string): string {
-  const quoted = shellSingleQuote(archiveInContainer);
-  // Newline-join: the case statements need statement separators (a plain space produces
-  // `esac case …`, which is a shell syntax error and broke every volume restore).
+/**
+ * Alpine-side script for volume restore: extract the tar stream from stdin.
+ * Member safety (absolute paths / `..` traversal) is validated on the LazyBackup
+ * host before streaming, because stdin can only be read once.
+ */
+export function buildDockerVolumeRestoreScript(): string {
   return [
-    `tar tzf ${quoted} | while IFS= read -r member || [ -n "$member" ]; do`,
-    `  case "$member" in`,
-    `    /*) echo "Refusing absolute tar member: $member" >&2; exit 1 ;;`,
-    `  esac`,
-    `  case "/$member/" in`,
-    `    */../*) echo "Refusing tar member path traversal: $member" >&2; exit 1 ;;`,
-    `  esac`,
-    `done`,
-  ].join('\n');
-}
-
-/** Alpine-side script for volume restore: member safety check + extract (testable in isolation). */
-export function buildDockerVolumeRestoreScript(archiveInContainer: string): string {
-  return [
-    buildTarMemberSafetyCheck(archiveInContainer),
-    '&&',
     'tar_extra=""',
     '&&',
     'if tar --help 2>&1 | grep -q -- --no-absolute-names; then tar_extra=--no-absolute-names; fi',
     '&&',
-    `tar xzf ${shellSingleQuote(archiveInContainer)} $tar_extra -C /to`,
+    'tar xzf - $tar_extra -C /data',
   ].join(' ');
 }
 
-export function buildRestoreDockerVolumeCommand(
-  volumeName: string,
-  remoteTarPath: string,
-  remoteTmpDir: string
-): string {
+export function buildRestoreDockerVolumeCommand(volumeName: string): string {
   assertValidDockerVolumeName(volumeName);
-  const archiveName = remoteTarPath.split('/').pop();
-  if (!archiveName) {
-    throw new Error('Invalid remote tar path');
-  }
-  const archiveInContainer = `/from/${archiveName}`;
-  const safety = buildDockerVolumeRestoreScript(archiveInContainer);
-  // BusyBox tar (alpine) strips leading '/' by default and has no --no-absolute-names.
-  // GNU tar: add the flag when advertised. Always pre-check members for `..` / absolute names.
+  // `-i` keeps stdin attached so `tar xzf -` receives the streamed artifact.
+  // The volume is created first on purpose: restore into a missing volume is
+  // allowed, unlike packing.
   const inner = [
     `docker volume create ${shellSingleQuote(volumeName)} >/dev/null`,
     '&&',
-    'docker run --rm',
-    `-v ${shellSingleQuote(`${volumeName}:/to`)}`,
-    `-v ${shellSingleQuote(`${remoteTmpDir}:/from:ro`)}`,
+    'docker run --rm -i',
+    `--mount ${shellSingleQuote(`type=volume,source=${volumeName},target=/data`)}`,
     HELPER_IMAGE,
     'sh -c',
-    shellSingleQuote(safety),
+    shellSingleQuote(buildDockerVolumeRestoreScript()),
   ].join(' ');
 
   return `${REMOTE_STANDARD_PATH} sh -c ${shellSingleQuote(inner)}`;
@@ -192,90 +179,127 @@ export async function listDockerVolumes(ssh: NodeSSH): Promise<string[]> {
 }
 
 export type PackDockerVolumeResult = {
-  remoteArchivePath: string;
-  remoteTmpDir: string;
-  stdout: string;
+  /** Archive on this host (caller picks the temp path). */
+  localArchivePath: string;
+  bytes: number;
   stderr: string;
 };
 
 /**
- * Create a remote temp dir, pack the volume into a .tar.gz via alpine helper, return paths.
- * Caller must clean up remoteTmpDir.
+ * Stream a remote volume's tar.gz straight to a local file over SSH.
+ * Fails without creating a (partial) archive when the volume is missing or tar
+ * exits non-zero; no temp directory is created on the source server.
  */
-export async function packDockerVolume(
-  ssh: NodeSSH,
-  volumeName: string,
-  excludePatterns: string[] = [],
-  hostLabel = 'the source server'
-): Promise<PackDockerVolumeResult> {
+export async function packDockerVolume(options: {
+  ssh: NodeSSH;
+  volumeName: string;
+  outputPath: string;
+  target: SshCommandTarget;
+  excludePatterns?: string[];
+  hostLabel?: string;
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+}): Promise<PackDockerVolumeResult> {
+  const { ssh, volumeName, outputPath, target } = options;
   assertValidDockerVolumeName(volumeName);
   await assertDockerAvailable(ssh);
-  await assertDockerVolumeExists(ssh, volumeName, hostLabel);
-
-  const mktemp = await ssh.execCommand(
-    `${REMOTE_STANDARD_PATH} mktemp -d /tmp/lazybackup-docker-XXXXXX`
-  );
-  if ((mktemp.code !== 0 && mktemp.code !== null && mktemp.code !== undefined) || !mktemp.stdout.trim()) {
-    throw new Error(`Failed to create remote temp directory: ${mktemp.stderr || mktemp.stdout}`);
-  }
-  const remoteTmpDir = mktemp.stdout.trim();
-  const archiveFileName = `${volumeName}.tar.gz`;
-  const remoteArchivePath = `${remoteTmpDir}/${archiveFileName}`;
-
-  const packCmd = buildPackDockerVolumeCommand(
+  await assertDockerVolumeExists(
+    ssh,
     volumeName,
-    remoteTmpDir,
-    archiveFileName,
-    excludePatterns
+    options.hostLabel ?? 'the source server'
   );
-  const packResult = await ssh.execCommand(packCmd);
-  if (commandFailed(packResult)) {
-    await ssh.execCommand(`rm -rf ${shellSingleQuote(remoteTmpDir)}`).catch(() => {});
-    throw new Error(
-      `Failed to pack Docker volume ${volumeName}: ${(packResult.stderr || packResult.stdout).trim()}`
-    );
-  }
 
-  return {
-    remoteArchivePath,
-    remoteTmpDir,
-    stdout: packResult.stdout,
-    stderr: packResult.stderr,
-  };
+  try {
+    const streamed = await streamRemoteCommandToFile({
+      ...target,
+      remoteCommand: buildPackDockerVolumeCommand(
+        volumeName,
+        options.excludePatterns ?? []
+      ),
+      outputPath,
+      signal: options.signal,
+      spawnImpl: options.spawnImpl,
+    });
+    return {
+      localArchivePath: outputPath,
+      bytes: streamed.bytes,
+      stderr: streamed.stderr,
+    };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to pack Docker volume ${volumeName}: ${detail}`);
+  }
 }
 
 export type RestoreDockerVolumeResult = {
-  stdout: string;
   stderr: string;
-  remoteTmpDir: string;
 };
 
 /**
- * Extract a remote .tar.gz into a Docker volume (creates volume if missing).
- * Caller should remove remoteTmpDir after transfer cleanup.
+ * A restore artifact failed validation (or could not be parsed) before any
+ * byte was streamed into the volume. Typed so the restore entry point can map
+ * it to "not restorable" instead of a generic write failure.
  */
-export async function restoreDockerVolume(
-  ssh: NodeSSH,
-  volumeName: string,
-  remoteTarPath: string,
-  remoteTmpDir: string
-): Promise<RestoreDockerVolumeResult> {
-  assertValidDockerVolumeName(volumeName);
-  await assertDockerAvailable(ssh);
+export class DockerVolumeArchiveError extends Error {
+  override name = 'DockerVolumeArchiveError';
+}
 
-  const restoreCmd = buildRestoreDockerVolumeCommand(volumeName, remoteTarPath, remoteTmpDir);
-  const result = await ssh.execCommand(restoreCmd);
-  if (commandFailed(result)) {
-    throw new Error(
-      `Failed to restore Docker volume ${volumeName}: ${(result.stderr || result.stdout).trim()}`
+/**
+ * Volume restores stream stdin, so the archive can only be read once. Validate
+ * every member on this host first (absolute names, `..` traversal, and
+ * symlink/hardlink targets escaping the volume root) with a streaming parser:
+ * volume archives can have hundreds of thousands of members and listing them
+ * would hit the in-memory cap used by path restores.
+ *
+ * Extraction is not transactional, so the caller reports a mid-stream failure
+ * as "partially restored".
+ */
+async function assertSafeDockerVolumeArchive(archivePath: string): Promise<void> {
+  try {
+    await assertSafeTarGzArchiveStreaming(archivePath);
+  } catch (error) {
+    throw new DockerVolumeArchiveError(
+      `archive failed the safe-extract check: ${
+        error instanceof Error ? error.message : String(error)
+      }`
     );
   }
+}
 
-  return {
-    stdout: result.stdout,
-    stderr: result.stderr,
-    remoteTmpDir,
-  };
+/**
+ * Stream a local .tar.gz into a Docker volume on a remote host over SSH.
+ * The volume is created when missing (restore semantics); the artifact never
+ * lands in a remote temp directory.
+ */
+export async function restoreDockerVolume(options: {
+  ssh: NodeSSH;
+  volumeName: string;
+  inputPath: string;
+  target: SshCommandTarget;
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+}): Promise<RestoreDockerVolumeResult> {
+  const { ssh, volumeName, inputPath, target } = options;
+  assertValidDockerVolumeName(volumeName);
+  // Always validate here (not in a caller) so no future caller can skip it.
+  await assertSafeDockerVolumeArchive(inputPath);
+  await assertDockerAvailable(ssh);
+
+  try {
+    const streamed = await streamFileToRemoteCommand({
+      ...target,
+      remoteCommand: buildRestoreDockerVolumeCommand(volumeName),
+      inputPath,
+      signal: options.signal,
+      spawnImpl: options.spawnImpl,
+    });
+    return { stderr: streamed.stderr };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Failed to restore Docker volume ${volumeName}: ${detail}. The volume may be partially restored; re-run the restore.`
+    );
+  }
 }
 
 export async function cleanupRemoteDir(ssh: NodeSSH, remoteDir: string): Promise<void> {
@@ -413,71 +437,90 @@ export async function listLocalDockerVolumes(): Promise<string[]> {
 
 export type PackLocalDockerVolumeResult = {
   localArchivePath: string;
-  localTmpDir: string;
-  stdout: string;
+  /** Temp directory created for the archive (`null` when the caller supplied `outputPath`). */
+  localTmpDir: string | null;
+  bytes: number;
   stderr: string;
 };
 
-/** Pack a named volume on this host via alpine helper (`sh -c` of the remote command). */
+/**
+ * Pack a named volume on this host via the alpine helper and write the tar
+ * stream to a local temp file. No bind mount is used, so this also works when
+ * LazyBackup runs in a container and only `/var/run/docker.sock` is mounted
+ * (the host daemon cannot see the app container's `/tmp`).
+ *
+ * `outputPath` streams straight to a caller-provided path (a local backup
+ * destination), avoiding a second copy through `os.tmpdir()`.
+ */
 export async function packDockerVolumeLocal(
   volumeName: string,
   excludePatterns: string[] = [],
-  runShell: DockerShellRunner = execLocalSh
+  runShell: DockerShellRunner = execLocalSh,
+  options?: { signal?: AbortSignal; spawnImpl?: StreamSpawn; outputPath?: string }
 ): Promise<PackLocalDockerVolumeResult> {
   assertValidDockerVolumeName(volumeName);
   await assertLocalDockerAvailable(runShell);
   await assertLocalDockerVolumeExists(volumeName, 'this host', runShell);
 
-  const localTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-docker-'));
-  const archiveFileName = `${volumeName}.tar.gz`;
-  const packCmd = buildPackDockerVolumeCommand(
-    volumeName,
-    localTmpDir,
-    archiveFileName,
-    excludePatterns
-  );
-  const packResult = await runShell(packCmd);
-  if (packResult.code !== 0) {
-    await fs.rm(localTmpDir, { recursive: true, force: true }).catch(() => {});
-    throw new Error(
-      `Failed to pack Docker volume ${volumeName}: ${(packResult.stderr || packResult.stdout).trim()}`
-    );
+  const localTmpDir = options?.outputPath
+    ? null
+    : await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-docker-'));
+  const localArchivePath =
+    options?.outputPath ?? path.join(localTmpDir!, `${volumeName}.tar.gz`);
+  try {
+    const streamed = await streamCommandOutputToFile({
+      argv: ['sh', '-c', buildPackDockerVolumeCommand(volumeName, excludePatterns)],
+      outputPath: localArchivePath,
+      signal: options?.signal,
+      spawnImpl: options?.spawnImpl,
+      label: 'Docker volume pack',
+    });
+    return {
+      localArchivePath,
+      localTmpDir,
+      bytes: streamed.bytes,
+      stderr: streamed.stderr,
+    };
+  } catch (error) {
+    if (localTmpDir) {
+      await fs.rm(localTmpDir, { recursive: true, force: true }).catch(() => {});
+    } else {
+      await fs.rm(localArchivePath, { force: true }).catch(() => {});
+    }
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to pack Docker volume ${volumeName}: ${detail}`);
   }
-
-  return {
-    localArchivePath: path.join(localTmpDir, archiveFileName),
-    localTmpDir,
-    stdout: packResult.stdout,
-    stderr: packResult.stderr,
-  };
 }
 
+/** Stream a local archive into a named volume on this host (creates it if missing). */
 export async function restoreDockerVolumeLocal(
   volumeName: string,
-  localTarPath: string
-): Promise<{ stdout: string; stderr: string; localTmpDir: string }> {
+  localTarPath: string,
+  options?: {
+    runShell?: DockerShellRunner;
+    signal?: AbortSignal;
+    spawnImpl?: StreamSpawn;
+  }
+): Promise<{ stderr: string }> {
   assertValidDockerVolumeName(volumeName);
-  await assertLocalDockerAvailable();
+  await assertSafeDockerVolumeArchive(localTarPath);
+  await assertLocalDockerAvailable(options?.runShell ?? execLocalSh);
 
-  const localTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-docker-'));
-  const archiveName = path.basename(localTarPath);
-  const destTar = path.join(localTmpDir, archiveName);
-  await fs.copyFile(localTarPath, destTar);
-
-  const restoreCmd = buildRestoreDockerVolumeCommand(volumeName, destTar, localTmpDir);
-  const result = await execLocalSh(restoreCmd);
-  if (result.code !== 0) {
-    await fs.rm(localTmpDir, { recursive: true, force: true }).catch(() => {});
+  try {
+    const streamed = await streamFileToCommandInput({
+      argv: ['sh', '-c', buildRestoreDockerVolumeCommand(volumeName)],
+      inputPath: localTarPath,
+      signal: options?.signal,
+      spawnImpl: options?.spawnImpl,
+      label: 'Docker volume restore',
+    });
+    return { stderr: streamed.stderr };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
-      `Failed to restore Docker volume ${volumeName}: ${(result.stderr || result.stdout).trim()}`
+      `Failed to restore Docker volume ${volumeName}: ${detail}. The volume may be partially restored; re-run the restore.`
     );
   }
-
-  return {
-    stdout: result.stdout,
-    stderr: result.stderr,
-    localTmpDir,
-  };
 }
 
 export async function cleanupLocalDockerTmpDir(localDir: string): Promise<void> {

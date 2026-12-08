@@ -336,7 +336,7 @@ describe('sqlite dump cp-fallback warning', () => {
         check.close();
         expect(row.x).toBe(7);
       } finally {
-        await fs.rm(packed.tmpDir, { recursive: true, force: true });
+        if (packed.tmpDir) await fs.rm(packed.tmpDir, { recursive: true, force: true });
       }
     });
   });

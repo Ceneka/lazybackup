@@ -48,49 +48,45 @@ describe('buildTarExcludeArgs', () => {
 });
 
 describe('buildPackDockerVolumeCommand', () => {
-  test('builds a safe docker+tar pack command', () => {
-    const cmd = buildPackDockerVolumeCommand('myvol', '/tmp/lazybackup-abc', 'myvol.tar.gz', [
-      'lost+found',
-    ]);
+  test('streams tar to stdout with a read-only docker mount', () => {
+    const cmd = buildPackDockerVolumeCommand('myvol', ['lost+found']);
     expect(cmd).toContain('docker volume inspect \'myvol\' >/dev/null');
     expect(cmd).toContain('docker run --rm');
     // --mount + volume-nocopy: `-v` would auto-create a missing volume (empty backup).
     expect(cmd).toContain(
-      `--mount 'type=volume,source=myvol,target=/data,volume-nocopy'`
+      `--mount 'type=volume,source=myvol,target=/data,readonly,volume-nocopy'`
     );
-    expect(cmd).toContain(`-v '/tmp/lazybackup-abc:/to'`);
     expect(cmd).toContain('alpine');
-    expect(cmd).toContain(`tar czf '/to/myvol.tar.gz'`);
+    // stdout tar: no archive or temp directory is written on the source.
+    expect(cmd).toContain('tar czf -');
+    expect(cmd).not.toContain('/to');
+    expect(cmd).not.toContain('mktemp');
     expect(cmd).toContain(`--exclude='lost+found'`);
     expect(cmd).toContain('-C /data .');
   });
 
   test('rejects invalid volume names before building', () => {
-    expect(() =>
-      buildPackDockerVolumeCommand('bad;name', '/tmp/lazybackup-x', 'x.tar.gz')
-    ).toThrow();
+    expect(() => buildPackDockerVolumeCommand('bad;name')).toThrow();
   });
 });
 
 describe('buildRestoreDockerVolumeCommand', () => {
-  test('builds create+extract command with quoted paths', () => {
-    const cmd = buildRestoreDockerVolumeCommand(
-      'myvol',
-      '/tmp/lazybackup-abc/myvol.tar.gz',
-      '/tmp/lazybackup-abc'
-    );
+  test('builds create+extract-from-stdin command with quoted volume', () => {
+    const cmd = buildRestoreDockerVolumeCommand('myvol');
     expect(cmd).toContain('docker volume create');
-    expect(cmd).toContain('myvol');
-    expect(cmd).toContain('myvol:/to');
-    expect(cmd).toContain('/from/myvol.tar.gz');
-    expect(cmd).toContain('-C /to');
+    expect(cmd).toContain("'myvol'");
+    expect(cmd).toContain('docker run --rm -i');
+    expect(cmd).toContain('type=volume,source=myvol,target=/data');
+    expect(cmd).toContain('tar xzf -');
+    expect(cmd).toContain('-C /data');
     expect(cmd).toContain('sh -c');
-    expect(cmd).toContain('*/../*');
-    expect(cmd).toContain('Refusing absolute tar member');
+    // Nothing is copied to the remote host first.
+    expect(cmd).not.toContain('/from');
+    expect(cmd).not.toContain('mktemp');
   });
 
   test('alpine restore script is valid POSIX shell', () => {
-    const script = buildDockerVolumeRestoreScript('/from/myvol.tar.gz');
+    const script = buildDockerVolumeRestoreScript();
     expect(() =>
       execFileSync('sh', ['-n', '-c', script], { stdio: 'pipe' })
     ).not.toThrow();
@@ -98,62 +94,56 @@ describe('buildRestoreDockerVolumeCommand', () => {
 });
 
 describe('buildDockerVolumeRestoreScript behaviour (fake tar)', () => {
-  async function runWithMembers(members: string[]) {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tar-safety-'));
+  async function runRestoreScript(input: string) {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tar-stream-'));
     const bin = path.join(root, 'bin');
     await fs.mkdir(bin);
-    const listFile = path.join(root, 'members.txt');
     const marker = path.join(root, 'extracted.txt');
-    await fs.writeFile(listFile, members.join('\n') + '\n');
+    const argsFile = path.join(root, 'args.txt');
     await fs.writeFile(
       path.join(bin, 'tar'),
       [
         '#!/bin/sh',
+        `echo "$@" > '${argsFile}'`,
         'case "$1" in',
-        `  tzf) cat '${listFile}' ;;`,
         '  --help) echo "busybox tar" ;;',
-        `  xzf) echo extracted > '${marker}' ;;`,
+        // `xzf -`: copy the tar stream from stdin to the marker.
+        `  xzf) cat > '${marker}' ;;`,
         'esac',
         'exit 0',
       ].join('\n'),
       { mode: 0o755 }
     );
     try {
-      execFileSync('sh', ['-c', buildDockerVolumeRestoreScript('/from/vol.tar.gz')], {
+      execFileSync('sh', ['-c', buildDockerVolumeRestoreScript()], {
         env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-        stdio: 'pipe',
+        input,
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
-      return { ok: true, markerExists: (await fs.stat(marker).catch(() => null)) !== null };
+      return {
+        ok: true,
+        marker: await fs.readFile(marker, 'utf8').catch(() => null),
+        args: await fs.readFile(argsFile, 'utf8').catch(() => ''),
+      };
     } catch (error) {
       const err = error as { stderr?: Buffer; status?: number };
       return {
         ok: false,
         status: err.status,
         stderr: err.stderr?.toString() ?? '',
-        markerExists: (await fs.stat(marker).catch(() => null)) !== null,
       };
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
   }
 
-  test('extracts ordinary members', async () => {
-    const result = await runWithMembers(['./', './a.txt', './sub/', './sub/b.txt']);
-    expect(result).toEqual({ ok: true, markerExists: true });
-  });
-
-  test('rejects absolute member names', async () => {
-    const result = await runWithMembers(['a.txt', '/etc/passwd']);
-    expect(result.ok).toBe(false);
-    expect(result.markerExists).toBe(false);
-    expect(result.stderr).toContain('Refusing absolute tar member');
-  });
-
-  test('rejects traversal member names', async () => {
-    const result = await runWithMembers(['a.txt', '../outside']);
-    expect(result.ok).toBe(false);
-    expect(result.markerExists).toBe(false);
-    expect(result.stderr).toContain('Refusing tar member path traversal');
+  test('extracts the archive stream from stdin into the volume', async () => {
+    const result = await runRestoreScript('tar-bytes');
+    expect(result).toEqual({
+      ok: true,
+      marker: 'tar-bytes',
+      args: 'xzf - -C /data\n',
+    });
   });
 });
 

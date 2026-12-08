@@ -1,11 +1,17 @@
 import { shellSingleQuote } from '@/lib/ssh/rsync';
+import {
+  streamFileToRemoteCommand,
+  streamRemoteCommandToFile,
+  type SshCommandTarget,
+  type StreamSpawn,
+} from '@/lib/ssh/stream-command';
 import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { spawn, execFile, type ChildProcess } from 'child_process';
 import { constants as fsConstants, createReadStream, createWriteStream } from 'fs';
 import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
-import { pipeline } from 'stream/promises';
+import { finished, pipeline } from 'stream/promises';
 import { promisify } from 'util';
 import { createGzip } from 'zlib';
 import type { NodeSSH } from 'node-ssh';
@@ -329,25 +335,21 @@ function withMysqlDefaultsFile(dumpArgs: string, passwordFile: string, engine: D
 }
 
 /**
- * Host-side command that dumps to archiveFilePath (.sql.gz).
- * Password is never interpolated: pass a chmod-600 file via `passwordFile`.
- */
-/**
  * Pipe `dumpPart` through gzip while still failing when the dump itself failed.
  *
  * A plain `dump | gzip > out` reports gzip's status: a dump that dies after
  * writing a few lines (bad password, missing table, killed process) still leaves
  * a valid gzip and the backup would be recorded as a success. Capture the
  * dump's exit code in a temp file, then require both stages to succeed.
+ *
+ * `redirect` is either ` > '<archive>'` (dump to a file on this host) or empty
+ * (dump to stdout, streamed over SSH by the caller). The status file holds one
+ * byte, so streaming still needs no meaningful space on the source.
  */
-export function buildDumpToGzipWithStatus(
-  dumpPart: string,
-  archiveFilePath: string
-): string {
-  const quotedOut = shellSingleQuote(archiveFilePath);
+function buildGzipDumpPipeline(dumpPart: string, redirect: string): string {
   return [
     'status=$(mktemp /tmp/lazybackup-dbstatus-XXXXXX) || exit 1',
-    `{ ${dumpPart}; echo $? > "$status"; } | gzip > ${quotedOut}`,
+    `{ ${dumpPart}; echo $? > "$status"; } | gzip${redirect}`,
     'gz=$?',
     'ec=$(cat "$status" 2>/dev/null || echo 1)',
     'rm -f "$status"',
@@ -355,6 +357,51 @@ export function buildDumpToGzipWithStatus(
   ].join('; ');
 }
 
+/** Dump to archiveFilePath (.sql.gz) on the machine that runs the command. */
+export function buildDumpToGzipWithStatus(
+  dumpPart: string,
+  archiveFilePath: string
+): string {
+  return buildGzipDumpPipeline(dumpPart, ` > ${shellSingleQuote(archiveFilePath)}`);
+}
+
+/** Dump to stdout so the caller can stream the gzip bytes over SSH. */
+export function buildDumpToStdoutWithStatus(dumpPart: string): string {
+  return buildGzipDumpPipeline(dumpPart, '');
+}
+
+/**
+ * Dump invocation with the password handled out of argv: a chmod-600 file
+ * passed through `PGPASSFILE` / `--defaults-extra-file`, or exported into the
+ * docker CLI env from that file.
+ */
+function buildDumpPart(conn: DatabaseConnection, passwordFile?: string): string {
+  const dumpArgs = buildDumpArgs(conn);
+
+  if (conn.client === 'docker') {
+    const container = requireContainer(conn);
+    const envFlag = passwordFile ? dockerPasswordEnvFlag(conn.engine) : '';
+    const envPrefix = passwordFile
+      ? `${dockerPasswordPrefix(conn.engine, passwordFile)} `
+      : '';
+    return `${envPrefix}docker exec ${envFlag} ${shellSingleQuote(container)} ${dumpArgs}`.replace(
+      /  +/g,
+      ' '
+    );
+  }
+  if (passwordFile && conn.engine === 'postgres') {
+    return `${nativePasswordPrefix(conn, passwordFile)} ${dumpArgs}`;
+  }
+  if (passwordFile) {
+    return withMysqlDefaultsFile(dumpArgs, passwordFile, conn.engine);
+  }
+  return dumpArgs;
+}
+
+/**
+ * Host-side command that dumps to archiveFilePath (.sql.gz).
+ * Password is never interpolated: pass a chmod-600 file via `passwordFile`.
+ */
 export function buildPackDatabaseCommand(
   conn: DatabaseConnection,
   archiveFilePath: string,
@@ -364,30 +411,62 @@ export function buildPackDatabaseCommand(
     return buildPackSqliteCommand(conn.database, archiveFilePath);
   }
   assertValidDatabaseName(conn.database);
-  let dumpArgs = buildDumpArgs(conn);
-  const passwordFile = options?.passwordFile;
+  return buildDumpToGzipWithStatus(
+    `${REMOTE_STANDARD_PATH} ${buildDumpPart(conn, options?.passwordFile)}`,
+    archiveFilePath
+  );
+}
 
-  let dumpPart: string;
+/**
+ * Remote command that writes the dump's gzip stream to stdout. No archive file
+ * is created on the source; the caller pipes stdout into a file on this host.
+ */
+export function buildPackDatabaseStreamCommand(
+  conn: DatabaseConnection,
+  options?: { passwordFile?: string }
+): string {
+  if (conn.engine === 'sqlite') {
+    return buildPackSqliteStreamCommand(conn.database);
+  }
+  assertValidDatabaseName(conn.database);
+  return buildDumpToStdoutWithStatus(
+    `${REMOTE_STANDARD_PATH} ${buildDumpPart(conn, options?.passwordFile)}`
+  );
+}
+
+/** Client side of a restore: the command that consumes SQL on stdin. */
+function buildRestoreClientPart(conn: DatabaseConnection, passwordFile?: string): string {
+  let clientArgs = buildRestoreClientArgs(conn);
+
   if (conn.client === 'docker') {
     const container = requireContainer(conn);
     const envFlag = passwordFile ? dockerPasswordEnvFlag(conn.engine) : '';
     const envPrefix = passwordFile
       ? `${dockerPasswordPrefix(conn.engine, passwordFile)} `
       : '';
-    dumpPart =
-      `${envPrefix}docker exec ${envFlag} ${shellSingleQuote(container)} ${dumpArgs}`.replace(
-        /  +/g,
-        ' '
-      );
-  } else if (passwordFile && conn.engine === 'postgres') {
-    dumpPart = `${nativePasswordPrefix(conn, passwordFile)} ${dumpArgs}`;
-  } else if (passwordFile) {
-    dumpPart = withMysqlDefaultsFile(dumpArgs, passwordFile, conn.engine);
-  } else {
-    dumpPart = dumpArgs;
+    return `${envPrefix}docker exec -i ${envFlag} ${shellSingleQuote(container)} ${clientArgs}`.replace(
+      /  +/g,
+      ' '
+    );
   }
+  if (passwordFile && conn.engine === 'postgres') {
+    return `${nativePasswordPrefix(conn, passwordFile)} ${clientArgs}`;
+  }
+  if (passwordFile) {
+    const bin = clientBinary(conn.engine);
+    clientArgs = clientArgs.replace(
+      bin,
+      `${bin} --defaults-extra-file=${shellSingleQuote(passwordFile)}`
+    );
+  }
+  return clientArgs;
+}
 
-  return buildDumpToGzipWithStatus(`${REMOTE_STANDARD_PATH} ${dumpPart}`, archiveFilePath);
+/** MySQL/MariaDB defuse: strip dumped DEFINER clauses before the client parses them. */
+function definerStripPrefix(conn: DatabaseConnection): string {
+  return conn.engine === 'mysql' || conn.engine === 'mariadb'
+    ? `${buildMysqlDefinerStripCommand()} | `
+    : '';
 }
 
 export function buildRestoreDatabaseCommand(
@@ -400,46 +479,41 @@ export function buildRestoreDatabaseCommand(
   }
   assertValidDatabaseName(conn.database);
   const quotedIn = shellSingleQuote(archiveFilePath);
-  let clientArgs = buildRestoreClientArgs(conn);
-  const passwordFile = options?.passwordFile;
-
-  let restorePart: string;
-  if (conn.client === 'docker') {
-    const container = requireContainer(conn);
-    const envFlag = passwordFile ? dockerPasswordEnvFlag(conn.engine) : '';
-    const envPrefix = passwordFile
-      ? `${dockerPasswordPrefix(conn.engine, passwordFile)} `
-      : '';
-    restorePart =
-      `${envPrefix}docker exec -i ${envFlag} ${shellSingleQuote(container)} ${clientArgs}`.replace(
-        /  +/g,
-        ' '
-      );
-  } else if (passwordFile && conn.engine === 'postgres') {
-    restorePart = `${nativePasswordPrefix(conn, passwordFile)} ${clientArgs}`;
-  } else if (passwordFile) {
-    const bin = clientBinary(conn.engine);
-    clientArgs = clientArgs.replace(
-      bin,
-      `${bin} --defaults-extra-file=${shellSingleQuote(passwordFile)}`
-    );
-    restorePart = clientArgs;
-  } else {
-    restorePart = clientArgs;
-  }
-
-  // MySQL/MariaDB dumps embed the dumping user's DEFINER; restoring them as a
-  // non-superuser fails with ERROR 1227 and leaves a partial restore. Strip
-  // the clauses before the client parses them so objects use the restore user.
-  const definerStrip =
-    conn.engine === 'mysql' || conn.engine === 'mariadb'
-      ? `${buildMysqlDefinerStripCommand()} | `
-      : '';
+  const restorePart = buildRestoreClientPart(conn, options?.passwordFile);
 
   // Verify the whole archive before the client sees a byte: `gzip -dc | client`
   // reports only the client's exit status, so a truncated/corrupt dump would
   // otherwise be restored partially and reported as success.
-  return `${REMOTE_STANDARD_PATH} gzip -t ${quotedIn} && gzip -dc ${quotedIn} | ${definerStrip}${restorePart}`;
+  return `${REMOTE_STANDARD_PATH} gzip -t ${quotedIn} && gzip -dc ${quotedIn} | ${definerStripPrefix(conn)}${restorePart}`;
+}
+
+/**
+ * Restore from a dump streamed on stdin (no archive file on the target host).
+ *
+ * `gzip -dc | client` reports only the client's status, and a truncated stream
+ * can make the MySQL client exit 0 at EOF. Record the decompressor's status in a
+ * one-byte temp file and require both stages to succeed, so a partial restore is
+ * never reported as success. PostgreSQL additionally rolls back on error
+ * (`ON_ERROR_STOP` + `--single-transaction`).
+ */
+export function buildRestoreDatabaseStreamCommand(
+  conn: DatabaseConnection,
+  options?: { passwordFile?: string }
+): string {
+  if (conn.engine === 'sqlite') {
+    return buildRestoreSqliteStreamCommand(conn.database);
+  }
+  assertValidDatabaseName(conn.database);
+  const restorePart = buildRestoreClientPart(conn, options?.passwordFile);
+
+  return [
+    'status=$(mktemp /tmp/lazybackup-dbstatus-XXXXXX) || exit 1',
+    `{ ${REMOTE_STANDARD_PATH} gzip -dc; echo $? > "$status"; } | ${definerStripPrefix(conn)}${restorePart}`,
+    'client=$?',
+    'gz=$(cat "$status" 2>/dev/null || echo 1)',
+    'rm -f "$status"',
+    '[ "$gz" -eq 0 ] && [ "$client" -eq 0 ]',
+  ].join('; ');
 }
 
 export function buildDatabaseTestCommand(
@@ -512,20 +586,34 @@ export function archiveFileNameForDatabase(
   return `${database}.sql.gz`;
 }
 
-/** Copy or sqlite3 .backup, then gzip to .sqlite.gz. Native only. */
-export function buildPackSqliteCommand(dbPath: string, archiveFilePath: string): string {
+/**
+ * SQLite pack pipeline. `.backup`/`VACUUM INTO` can only write a file, so a
+ * temporary snapshot of the database's size is unavoidable on the source; it is
+ * removed on every exit path. The compressed archive itself goes to `redirect`
+ * (a file, or stdout when streamed to the LazyBackup host).
+ */
+function buildPackSqliteScript(dbPath: string, redirect: string): string {
   assertValidSqlitePath(dbPath);
   const quotedDb = shellSingleQuote(dbPath.trim());
-  const quotedOut = shellSingleQuote(archiveFilePath);
   return [
     REMOTE_STANDARD_PATH,
     'tmp=$(mktemp /tmp/lazybackup-sqlite-XXXXXX)',
     `; if command -v sqlite3 >/dev/null 2>&1; then sqlite3 ${quotedDb} ".backup $tmp"; else echo ${shellSingleQuote(
       'WARNING: sqlite3 is not installed on the source host; falling back to cp of the live SQLite file. The backup can be inconsistent if the database is being written. Install sqlite3 for a consistent snapshot.'
     )} >&2; cp ${quotedDb} "$tmp"; fi`,
-    `&& gzip -c "$tmp" > ${quotedOut}`,
+    `&& gzip -c "$tmp"${redirect}`,
     '; ec=$?; rm -f "$tmp"; exit $ec',
   ].join(' ');
+}
+
+/** Copy or sqlite3 .backup, then gzip to .sqlite.gz. Native only. */
+export function buildPackSqliteCommand(dbPath: string, archiveFilePath: string): string {
+  return buildPackSqliteScript(dbPath, ` > ${shellSingleQuote(archiveFilePath)}`);
+}
+
+/** SQLite snapshot gzipped to stdout for streaming (snapshot temp cleaned up). */
+export function buildPackSqliteStreamCommand(dbPath: string): string {
+  return buildPackSqliteScript(dbPath, '');
 }
 
 /** `VACUUM INTO` statement for a consistent SQLite snapshot (quoting is SQL, not shell). */
@@ -689,11 +777,17 @@ export async function packSqliteSnapshotLocal(
   }
 }
 
-export function buildRestoreSqliteCommand(dbPath: string, archiveFilePath: string): string {
+/**
+ * SQLite restore script. `source` is the quoted archive path, or empty to read
+ * the gzip stream from stdin (remote restore: the artifact is never copied).
+ * The decompressed database still needs a temp file next to the target for the
+ * atomic rename, so the target host needs free space equal to the database.
+ */
+function buildRestoreSqliteScript(dbPath: string, source: string): string {
   assertValidSqlitePath(dbPath);
   const target = dbPath.trim();
   const quotedDb = shellSingleQuote(target);
-  const quotedIn = shellSingleQuote(archiveFilePath);
+  const sourceArg = source ? ` ${source}` : '';
   const tempTemplate = shellSingleQuote(`${target}.restore-XXXXXX`);
   // A replaced database must not inherit rollback/WAL sidecars from the old
   // file: SQLite would replay frames that belong to the previous database into
@@ -707,9 +801,18 @@ export function buildRestoreSqliteCommand(dbPath: string, archiveFilePath: strin
   return [
     `${REMOTE_STANDARD_PATH} mkdir -p "$(dirname -- ${quotedDb})"`,
     `&& tmp=$(mktemp ${tempTemplate})`,
-    `&& { gzip -dc ${quotedIn} > "$tmp" && mv -f "$tmp" ${quotedDb} && rm -f ${staleSidecars}; ec=$?`,
+    `&& { gzip -dc${sourceArg} > "$tmp" && mv -f "$tmp" ${quotedDb} && rm -f ${staleSidecars}; ec=$?`,
     `; [ "$ec" -eq 0 ] || rm -f "$tmp"; exit "$ec"; }`,
   ].join(' ');
+}
+
+export function buildRestoreSqliteCommand(dbPath: string, archiveFilePath: string): string {
+  return buildRestoreSqliteScript(dbPath, shellSingleQuote(archiveFilePath));
+}
+
+/** Restore SQLite from a gzip stream on stdin (temp snapshot next to target). */
+export function buildRestoreSqliteStreamCommand(dbPath: string): string {
+  return buildRestoreSqliteScript(dbPath, '');
 }
 
 export function buildSqliteTestCommand(dbPath: string): string {
@@ -780,7 +883,8 @@ function isFailedExit(result: {
 
 export type PackDatabaseResult = {
   archivePath: string;
-  tmpDir: string;
+  /** Temp directory created for the archive (`null` when the caller supplied `outputPath`). */
+  tmpDir: string | null;
   stdout: string;
   stderr: string;
 };
@@ -831,17 +935,23 @@ async function pipeDumpToGzip(
   const out = createWriteStream(archivePath, { mode: 0o600 });
   dump.stdout.pipe(gzip.stdin);
   gzip.stdout.pipe(out);
+  // Observe the write stream before waiting on the children: `pipe` ends it as
+  // soon as gzip closes stdout, so a 'finish' listener attached afterwards can
+  // miss the event and hang the run forever (seen with a fast-failing pg_dump).
+  const outDone = finished(out).then(
+    () => null,
+    (error: unknown) => (error instanceof Error ? error : new Error(String(error)))
+  );
   const dumpStd = collectStd(dump);
   const gzipStd = collectStd(gzip);
   const [dumpCode, gzipCode] = await Promise.all([waitChild(dump), waitChild(gzip)]);
-  await new Promise<void>((resolve, reject) => {
-    out.on('finish', resolve);
-    out.on('error', reject);
-    out.end();
-  }).catch(() => undefined);
-  const stderr = `${dumpStd.stderr}${gzipStd.stderr}`;
+  const writeError = await outDone;
+  const stderr = `${dumpStd.stderr}${gzipStd.stderr}${
+    writeError ? `\nFailed to write ${archivePath}: ${writeError.message}` : ''
+  }`;
   const stdout = `${dumpStd.stdout}${gzipStd.stdout}`;
-  return { stdout, stderr, code: dumpCode !== 0 ? dumpCode : gzipCode };
+  const code = dumpCode !== 0 ? dumpCode : gzipCode !== 0 ? gzipCode : writeError ? 1 : 0;
+  return { stdout, stderr, code };
 }
 
 async function withLocalPasswordFile<T>(
@@ -962,13 +1072,20 @@ export function formatSqliteFallbackWarning(error: unknown): string {
   return `SQLite consistent snapshot unavailable (${compactErrorReason(error)}); using cp fallback`;
 }
 
-/** Dump database to a temp .sql.gz on the local host. Caller must clean up tmpDir. */
+/**
+ * Dump database to a temp .sql.gz on the local host. Caller must clean up
+ * `tmpDir`. With `outputPath` the dump is written straight to that path (a
+ * local backup destination) and `tmpDir` is `null`.
+ */
 export async function packDatabaseDumpLocal(
-  conn: DatabaseConnection
+  conn: DatabaseConnection,
+  options?: { outputPath?: string }
 ): Promise<PackDatabaseResult> {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-db-'));
+  const tmpDir = options?.outputPath
+    ? null
+    : await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-db-'));
   const archiveName = archiveFileNameForDatabase(conn.database, conn.engine);
-  const archivePath = path.join(tmpDir, archiveName);
+  const archivePath = options?.outputPath ?? path.join(tmpDir!, archiveName);
   try {
     let result: { stdout: string; stderr: string; code: number };
     if (conn.engine === 'sqlite') {
@@ -1013,7 +1130,11 @@ export async function packDatabaseDumpLocal(
       stderr: result.stderr,
     };
   } catch (error) {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (tmpDir) {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    } else {
+      await fs.rm(archivePath, { force: true }).catch(() => {});
+    }
     throw new Error(
       `Failed to dump database ${conn.database}: ${
         error instanceof Error ? error.message : 'Command failed'
@@ -1022,39 +1143,62 @@ export async function packDatabaseDumpLocal(
   }
 }
 
-/** Dump database to a remote temp .sql.gz via SSH. Caller must clean up tmpDir. */
-export async function packDatabaseDumpRemote(
-  ssh: NodeSSH,
-  conn: DatabaseConnection
-): Promise<PackDatabaseResult> {
-  const mktemp = await ssh.execCommand(
-    `${REMOTE_STANDARD_PATH} mktemp -d /tmp/lazybackup-db-XXXXXX`
-  );
-  if (isFailedExit(mktemp) || !mktemp.stdout.trim()) {
-    throw new Error(`Failed to create remote temp directory: ${mktemp.stderr || mktemp.stdout}`);
-  }
-  const tmpDir = mktemp.stdout.trim();
-  const archiveName = archiveFileNameForDatabase(conn.database, conn.engine);
-  const archivePath = `${tmpDir}/${archiveName}`;
+export type StreamedDatabaseArchive = {
+  /** Archive written on the LazyBackup host (caller picks the temp path). */
+  archivePath: string;
+  bytes: number;
+  stderr: string;
+};
+
+/**
+ * Dump a database on a remote host and stream its gzip output straight into a
+ * local file over SSH.
+ *
+ * Nothing is written to the source's `/tmp` except the one-byte pipeline status
+ * file (Postgres/MySQL/MariaDB) or the temporary SQLite snapshot that
+ * `.backup`/`VACUUM INTO` requires (removed on every exit path). The source's
+ * exit status reflects the dump stage, not just gzip.
+ */
+export async function packDatabaseDumpRemote(options: {
+  ssh: NodeSSH;
+  conn: DatabaseConnection;
+  outputPath: string;
+  target: SshCommandTarget;
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+}): Promise<StreamedDatabaseArchive> {
+  const { ssh, conn, outputPath, target } = options;
   try {
-    const packResult =
+    const streamed =
       conn.engine === 'sqlite'
-        ? await ssh.execCommand(buildPackDatabaseCommand(conn, archivePath))
+        ? await streamRemoteCommandToFile({
+            ...target,
+            remoteCommand: buildPackDatabaseStreamCommand(conn),
+            outputPath,
+            signal: options.signal,
+            spawnImpl: options.spawnImpl,
+          })
         : await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
-            const cmd = buildPackDatabaseCommand(conn, archivePath, { passwordFile });
-            return ssh.execCommand(cmd);
+            const remoteCommand = buildPackDatabaseStreamCommand(conn, {
+              passwordFile,
+            });
+            return streamRemoteCommandToFile({
+              ...target,
+              remoteCommand,
+              outputPath,
+              signal: options.signal,
+              spawnImpl: options.spawnImpl,
+            });
           });
-    if (isFailedExit(packResult)) {
-      throw new Error((packResult.stderr || packResult.stdout).trim() || 'dump failed');
-    }
+    // The stream is created with the process umask; the archive holds full DB
+    // contents, so always restrict it to the owner.
+    await fs.chmod(outputPath, 0o600).catch(() => undefined);
     return {
-      archivePath,
-      tmpDir,
-      stdout: packResult.stdout,
-      stderr: packResult.stderr,
+      archivePath: outputPath,
+      bytes: streamed.bytes,
+      stderr: streamed.stderr,
     };
   } catch (error) {
-    await ssh.execCommand(`rm -rf ${shellSingleQuote(tmpDir)}`).catch(() => {});
     throw new Error(
       `Failed to dump database ${conn.database}: ${
         error instanceof Error ? error.message : 'Command failed'
@@ -1106,24 +1250,73 @@ export async function restoreDatabaseLocal(
   return { stdout: result.stdout, stderr: result.stderr };
 }
 
-export async function restoreDatabaseRemote(
-  ssh: NodeSSH,
-  conn: DatabaseConnection,
-  remoteArchivePath: string
-): Promise<{ stdout: string; stderr: string }> {
-  const result =
-    conn.engine === 'sqlite'
-      ? await ssh.execCommand(buildRestoreDatabaseCommand(conn, remoteArchivePath))
-      : await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
-          const cmd = buildRestoreDatabaseCommand(conn, remoteArchivePath, { passwordFile });
-          return ssh.execCommand(cmd);
-        });
-  if (isFailedExit(result)) {
+/**
+ * Fail early when a local dump is not a complete gzip. `gzip` is already a
+ * dependency of local database restores; if the binary is missing, skip the
+ * pre-check (the streamed remote command still propagates decompressor errors).
+ */
+async function assertLocalGzipArchive(filePath: string): Promise<void> {
+  try {
+    await execFileAsync('gzip', ['-t', filePath]);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw new Error('archive failed the gzip integrity check');
+  }
+}
+
+/**
+ * Restore a database on a remote host by streaming a local artifact into the
+ * client's stdin over SSH. The dump is never copied to a remote temp directory;
+ * the remote exit code covers both decompression and the SQL client.
+ *
+ * Non-SQLite dumps are verified with a local `gzip -t` first: stdin cannot be
+ * rewound, and a truncated dump could otherwise be partially applied (MySQL has
+ * no enclosing transaction) before the remote check reports the failure.
+ * SQLite decompresses into a temp file next to the target and only renames it on
+ * success, so it is atomic without the pre-check.
+ */
+export async function restoreDatabaseRemote(options: {
+  ssh: NodeSSH;
+  conn: DatabaseConnection;
+  inputPath: string;
+  target: SshCommandTarget;
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+}): Promise<{ stderr: string }> {
+  const { ssh, conn, inputPath, target } = options;
+  try {
+    if (conn.engine !== 'sqlite') {
+      await assertLocalGzipArchive(inputPath);
+    }
+    const streamed =
+      conn.engine === 'sqlite'
+        ? await streamFileToRemoteCommand({
+            ...target,
+            remoteCommand: buildRestoreDatabaseStreamCommand(conn),
+            inputPath,
+            signal: options.signal,
+            spawnImpl: options.spawnImpl,
+          })
+        : await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
+            const remoteCommand = buildRestoreDatabaseStreamCommand(conn, {
+              passwordFile,
+            });
+            return streamFileToRemoteCommand({
+              ...target,
+              remoteCommand,
+              inputPath,
+              signal: options.signal,
+              spawnImpl: options.spawnImpl,
+            });
+          });
+    return { stderr: streamed.stderr };
+  } catch (error) {
     throw new Error(
-      `Failed to restore database ${conn.database}: ${(result.stderr || result.stdout).trim()}`
+      `Failed to restore database ${conn.database}: ${
+        error instanceof Error ? error.message : 'Command failed'
+      }`
     );
   }
-  return { stdout: result.stdout, stderr: result.stderr };
 }
 
 export async function testDatabaseConnectionLocal(
@@ -1169,11 +1362,4 @@ export async function cleanupLocalDbTmpDir(tmpDir: string): Promise<void> {
     throw new Error(`Refusing to delete unexpected local path: ${tmpDir}`);
   }
   await fs.rm(tmpDir, { recursive: true, force: true });
-}
-
-export async function cleanupRemoteDbTmpDir(ssh: NodeSSH, remoteDir: string): Promise<void> {
-  if (!remoteDir.startsWith('/tmp/lazybackup-db-')) {
-    throw new Error(`Refusing to delete unexpected remote path: ${remoteDir}`);
-  }
-  await ssh.execCommand(`rm -rf ${shellSingleQuote(remoteDir)}`);
 }

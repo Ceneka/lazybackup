@@ -38,7 +38,7 @@ export function resolveSystemKeyPath(inputPath: string): string {
 export async function resolvePrivateKeyForServer(server: Server): Promise<string> {
   if (server.authType !== 'key') {
     throw new Error(
-      'Host-side rsync/scp requires SSH key authentication (password-only is not supported for pulling backups).'
+      'Transfers to or from this server require SSH key authentication (password-only servers can be tested but cannot move backup data).'
     );
   }
   if (server.sshKeyId) {

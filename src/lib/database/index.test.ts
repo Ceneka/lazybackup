@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { execFile, execFileSync } from 'child_process';
+import { EventEmitter } from 'events';
+import { execFile, execFileSync, spawnSync } from 'child_process';
 import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
+import { PassThrough } from 'stream';
 import { promisify } from 'util';
 import { gunzipSync, gzipSync } from 'zlib';
 import {
@@ -10,21 +12,31 @@ import {
   buildDatabaseTestCommand,
   buildDumpArgs,
   buildDumpToGzipWithStatus,
+  buildDumpToStdoutWithStatus,
   buildMysqlDefinerStripCommand,
   buildPackDatabaseCommand,
+  buildPackDatabaseStreamCommand,
   buildPackSqliteCommand,
+  buildPackSqliteStreamCommand,
   buildRestoreDatabaseCommand,
+  buildRestoreDatabaseStreamCommand,
   buildRestoreSqliteCommand,
+  buildRestoreSqliteStreamCommand,
   buildSqliteVacuumIntoStatement,
   databaseArtifactEngine,
   defaultPortForEngine,
   MYSQL_DEFINER_STRIP_SED_EXPRESSIONS,
   packDatabaseDumpLocal,
+  packDatabaseDumpRemote,
   packSqliteSnapshotLocal,
   restoreDatabaseLocal,
   snapshotSqliteLocal,
   type DatabaseConnection,
 } from './index';
+import type {
+  StreamChildProcess,
+  StreamSpawn,
+} from '@/lib/ssh/stream-command';
 
 const basePostgres: DatabaseConnection = {
   engine: 'postgres',
@@ -210,6 +222,132 @@ describe('database command builders', () => {
   });
 });
 
+describe('streaming database dumps', () => {
+  test('postgres dump writes gzip to stdout and keeps the dump exit status', () => {
+    const cmd = buildPackDatabaseStreamCommand(basePostgres, { passwordFile: '/tmp/pw' });
+    expect(cmd).toContain('} | gzip; gz=$?');
+    expect(cmd).not.toMatch(/gzip\s*>/);
+    expect(cmd).toContain('echo $? > "$status"');
+    expect(cmd).toContain('[ "$ec" -eq 0 ] && [ "$gz" -eq 0 ]');
+    expect(cmd).toContain("PGPASSFILE='/tmp/pw'");
+    expect(cmd).toContain('pg_dump');
+    expect(cmd).not.toContain("s'ecret");
+  });
+
+  test('mysql/mariadb stream uses the defaults-extra-file and no archive path', () => {
+    for (const engine of ['mysql', 'mariadb'] as const) {
+      const cmd = buildPackDatabaseStreamCommand(
+        { ...baseMysql, engine },
+        { passwordFile: '/tmp/pw' }
+      );
+      expect(cmd).toContain(`--defaults-extra-file='/tmp/pw'`);
+      expect(cmd).toContain('} | gzip; gz=$?');
+      expect(cmd).not.toContain('lazybackup-db-');
+      expect(cmd).not.toContain('.sql.gz');
+    }
+  });
+
+  test('docker exec dump streams stdout with the password out of argv', () => {
+    const cmd = buildPackDatabaseStreamCommand(
+      { ...basePostgres, client: 'docker', container: 'postgres_1' },
+      { passwordFile: '/tmp/pw' }
+    );
+    expect(cmd).toContain('docker exec');
+    expect(cmd).toContain(`PGPASSWORD="$(cat '/tmp/pw')" docker exec`);
+    expect(cmd).toContain('-e PGPASSWORD ');
+    expect(cmd).not.toContain('-e PGPASSWORD=');
+    expect(cmd).toContain('} | gzip; gz=$?');
+  });
+
+  test('sqlite stream keeps only the snapshot temp on the source', () => {
+    const cmd = buildPackSqliteStreamCommand('/var/lib/app/data.db');
+    expect(cmd).toContain('gzip -c "$tmp"');
+    expect(cmd).toContain('rm -f "$tmp"');
+    expect(cmd).toContain('exit $ec');
+    expect(cmd).not.toContain('.sqlite.gz');
+    expect(cmd).not.toMatch(/gzip -c "\$tmp"\s*>/);
+  });
+
+  test('a failed dump stage fails the stdout pipeline even though gzip succeeds', () => {
+    const ok = execFileSync('sh', ['-c', buildDumpToStdoutWithStatus("printf 'dump-ok'")]);
+    expect(gunzipSync(ok).toString()).toBe('dump-ok');
+
+    expect(() =>
+      execFileSync('sh', ['-c', buildDumpToStdoutWithStatus('exit 3')], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    ).toThrow();
+  });
+});
+
+describe('streaming database restores', () => {
+  test('postgres/mysql restore reads gzip from stdin and checks both stages', () => {
+    const pg = buildRestoreDatabaseStreamCommand(basePostgres);
+    expect(pg).toContain('gzip -dc; echo $? > "$status"');
+    expect(pg).not.toMatch(/gzip -dc \S/);
+    expect(pg).toContain('client=$?');
+    expect(pg).toContain('[ "$gz" -eq 0 ] && [ "$client" -eq 0 ]');
+    expect(pg).toContain('ON_ERROR_STOP=1');
+    expect(pg).toContain('--single-transaction');
+
+    const mysql = buildRestoreDatabaseStreamCommand(baseMysql);
+    expect(mysql).toContain('gzip -dc; echo $? > "$status"');
+    expect(mysql).toMatch(/\} \| sed .* \| mysql /);
+    expect(mysql).toContain('[ "$gz" -eq 0 ] && [ "$client" -eq 0 ]');
+  });
+
+  test('docker client restore keeps stdin attached and the password file out of argv', () => {
+    const cmd = buildRestoreDatabaseStreamCommand(
+      { ...baseMysql, client: 'docker', container: 'mysql' },
+      { passwordFile: '/tmp/pw' }
+    );
+    expect(cmd).toContain('docker exec -i');
+    expect(cmd).toContain(`MYSQL_PWD="$(cat '/tmp/pw')" docker exec -i`);
+    expect(cmd).not.toContain('-e MYSQL_PWD=');
+    expect(cmd).toContain('[ "$gz" -eq 0 ] && [ "$client" -eq 0 ]');
+  });
+
+  test('sqlite restore streams stdin through a temp file next to the target', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-sqlite-stream-restore-'));
+    const db = path.join(dir, 'app.db');
+    const precious = 'PRECIOUS-LIVE-DATA';
+    try {
+      await fs.writeFile(db, precious);
+      await fs.writeFile(`${db}-wal`, 'stale wal');
+
+      const ok = execFileSync('sh', ['-c', buildRestoreSqliteStreamCommand(db)], {
+        input: gzipSync(Buffer.from('new database')),
+      });
+      expect(ok.length).toBe(0);
+      expect(await fs.readFile(db, 'utf8')).toBe('new database');
+      expect(await fs.stat(`${db}-wal`).catch(() => null)).toBeNull();
+
+      // A truncated stream must fail the command without touching the live file.
+      const full = gzipSync(Buffer.from('replacement'.repeat(500)));
+      const truncated = full.subarray(0, Math.floor(full.length * 0.6));
+      await fs.writeFile(db, precious);
+      const bad = await runShellWithInput(buildRestoreSqliteStreamCommand(db), truncated);
+      expect(bad.code).not.toBe(0);
+      expect(await fs.readFile(db, 'utf8')).toBe(precious);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+/** Run a shell command with a Buffer on stdin (execFileAsync has no input option). */
+function runShellWithInput(
+  command: string,
+  input: Buffer
+): { code: number | null; stdout: string; stderr: string } {
+  const result = spawnSync('sh', ['-c', command], { input });
+  return {
+    code: result.status,
+    stdout: String(result.stdout),
+    stderr: String(result.stderr),
+  };
+}
+
 describe('postgres restore atomicity', () => {
   test('native/docker/remote restore command uses ON_ERROR_STOP and --single-transaction', () => {
     const native = buildRestoreDatabaseCommand(basePostgres, '/backups/appdb.sql.gz');
@@ -362,7 +500,7 @@ describe('sqlite snapshot without the sqlite3 CLI', () => {
       const row = check.query('SELECT x FROM t').get() as { x: number };
       check.close();
       expect(row.x).toBe(7);
-      await fs.rm(packed.tmpDir, { recursive: true, force: true });
+      if (packed.tmpDir) await fs.rm(packed.tmpDir, { recursive: true, force: true });
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
@@ -475,7 +613,215 @@ describe.skipIf(!hasSqlite3)('sqlite live dump', () => {
       );
       const { stdout } = await execFileAsync('sqlite3', [restored, 'SELECT x FROM t;']);
       expect(stdout.trim()).toBe('1');
-      await fs.rm(packed.tmpDir, { recursive: true, force: true });
+      if (packed.tmpDir) await fs.rm(packed.tmpDir, { recursive: true, force: true });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('packDatabaseDumpRemote streams over ssh', () => {
+  class FakeChild extends EventEmitter {
+    readonly stdout = new PassThrough();
+    readonly stderr = new PassThrough();
+    readonly stdin = new PassThrough();
+    killed = false;
+    kill(): boolean {
+      this.killed = true;
+      return true;
+    }
+  }
+
+  type Invocation = { command: string; args: readonly string[] };
+
+  function fakeDownloadSpawn(result: {
+    chunks?: Buffer[];
+    code?: number | null;
+    signal?: NodeJS.Signals | null;
+    stderr?: string;
+  }): { spawnImpl: StreamSpawn; invocations: Invocation[] } {
+    const invocations: Invocation[] = [];
+    const spawnImpl: StreamSpawn = (command, args) => {
+      invocations.push({ command, args: [...args] });
+      const child = new FakeChild();
+      queueMicrotask(() => {
+        for (const chunk of result.chunks ?? []) child.stdout.write(chunk);
+        child.stdout.end();
+        if (result.stderr) child.stderr.write(result.stderr);
+        child.stderr.end();
+        child.emit('close', result.code ?? 0, result.signal ?? null);
+      });
+      return child as unknown as StreamChildProcess;
+    };
+    return { spawnImpl, invocations };
+  }
+
+  function fakePasswordSsh(): {
+    ssh: { putFile: () => Promise<void>; execCommand: (cmd: string) => Promise<unknown> };
+    commands: string[];
+  } {
+    const commands: string[] = [];
+    return {
+      commands,
+      ssh: {
+        putFile: async () => {},
+        execCommand: async (cmd: string) => {
+          commands.push(cmd);
+          if (cmd.includes('mktemp')) {
+            return {
+              code: 0,
+              signal: null,
+              stdout: '/tmp/lazybackup-dbpw-test\n',
+              stderr: '',
+            };
+          }
+          return { code: 0, signal: null, stdout: '', stderr: '' };
+        },
+      },
+    };
+  }
+
+  const target = {
+    username: 'deploy',
+    host: '10.0.0.5',
+    port: 22,
+    identityKeyPath: '/tmp/lazybackup-ssh/id-test',
+  };
+
+  test('writes the gzip stream to a local 0600 file and removes remote temp dirs', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-db-stream-'));
+    const outputPath = path.join(dir, 'appdb.sql.gz');
+    const payload = gzipSync(Buffer.from('dump-data'));
+    const { spawnImpl, invocations } = fakeDownloadSpawn({ chunks: [payload] });
+    const { ssh, commands } = fakePasswordSsh();
+
+    try {
+      const result = await packDatabaseDumpRemote({
+        ssh: ssh as never,
+        conn: basePostgres,
+        outputPath,
+        target,
+        spawnImpl,
+      });
+
+      expect(result.archivePath).toBe(outputPath);
+      expect(result.bytes).toBe(payload.length);
+      expect(gunzipSync(await fs.readFile(outputPath)).toString()).toBe('dump-data');
+      expect((await fs.stat(outputPath)).mode & 0o777).toBe(0o600);
+
+      const remoteCommand = invocations[0]!.args.at(-1)!;
+      expect(remoteCommand).toContain('pg_dump');
+      expect(remoteCommand).toContain('} | gzip; gz=$?');
+      expect(remoteCommand).not.toMatch(/gzip\s*>/);
+      expect(invocations[0]!.args.at(-2)).toBe('deploy@10.0.0.5');
+      // The dump file is not written on the source; only the byte-sized status
+      // file and the tiny password dir are created there.
+      expect(commands.some((cmd) => cmd.includes('mktemp -d /tmp/lazybackup-db-'))).toBe(
+        false
+      );
+      expect(commands.some((cmd) => cmd.includes('lazybackup-dbstatus'))).toBe(false);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('deletes the partial local file and reports remote stderr on failure', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-db-stream-'));
+    const outputPath = path.join(dir, 'appdb.sql.gz');
+    const { spawnImpl } = fakeDownloadSpawn({
+      chunks: [Buffer.from('partial-gzip')],
+      code: 1,
+      stderr: 'pg_dump: error: connection to server failed',
+    });
+    const { ssh } = fakePasswordSsh();
+
+    try {
+      const error = await packDatabaseDumpRemote({
+        ssh: ssh as never,
+        conn: basePostgres,
+        outputPath,
+        target,
+        spawnImpl,
+      }).catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain('Failed to dump database appdb');
+      expect((error as Error).message).toContain('pg_dump: error: connection to server failed');
+      expect(await fs.stat(outputPath).catch(() => null)).toBeNull();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('sqlite streams without creating a remote password file or temp dir', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-db-stream-'));
+    const outputPath = path.join(dir, 'data.sqlite.gz');
+    const payload = gzipSync(Buffer.from('sqlite-bytes'));
+    const { spawnImpl, invocations } = fakeDownloadSpawn({ chunks: [payload] });
+    const failingSsh = {
+      putFile: async () => {
+        throw new Error('putFile must not be called for sqlite');
+      },
+      execCommand: async () => {
+        throw new Error('execCommand must not be called for sqlite');
+      },
+    };
+
+    try {
+      const result = await packDatabaseDumpRemote({
+        ssh: failingSsh as never,
+        conn: baseSqlite,
+        outputPath,
+        target,
+        spawnImpl,
+      });
+
+      expect(result.bytes).toBe(payload.length);
+      const remoteCommand = invocations[0]!.args.at(-1)!;
+      expect(remoteCommand).toContain('sqlite3');
+      expect(remoteCommand).toContain('gzip -c "$tmp"');
+      expect(remoteCommand).not.toMatch(/gzip -c "\$tmp"\s*>/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('packDatabaseDumpLocal direct output', () => {
+  test('writes the dump to the caller path without creating a temp directory', async () => {
+    const { Database } = await import('bun:sqlite');
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-sqlite-direct-'));
+    const dbPath = path.join(dir, 'live.db');
+    const destDir = path.join(dir, 'dest');
+    await fs.mkdir(destDir);
+    try {
+      const db = new Database(dbPath, { create: true });
+      db.run('CREATE TABLE t (x INTEGER)');
+      db.run('INSERT INTO t VALUES (7)');
+      db.close();
+
+      const outputPath = path.join(destDir, '.live.sqlite.gz.test.partial');
+      const packed = await packDatabaseDumpLocal(
+        {
+          engine: 'sqlite',
+          client: 'native',
+          user: 'sqlite',
+          database: dbPath,
+        },
+        { outputPath }
+      );
+
+      expect(packed.tmpDir).toBeNull();
+      expect(packed.archivePath).toBe(outputPath);
+      expect(await fs.readdir(destDir)).toEqual(['.live.sqlite.gz.test.partial']);
+      const restored = path.join(dir, 'restored.db');
+      await fs.writeFile(restored, gunzipSync(await fs.readFile(packed.archivePath)));
+      const check = new Database(restored, { readonly: true });
+      const row = check.query('SELECT x FROM t').get() as { x: number };
+      check.close();
+      expect(row.x).toBe(7);
+      // SQLite dumps from a server are 0600; local direct dumps keep that too.
+      expect((await fs.stat(outputPath)).mode & 0o777).toBe(0o600);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

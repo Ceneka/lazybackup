@@ -1,7 +1,11 @@
 import { describe, expect, mock, test , afterAll} from 'bun:test';
+import { createWriteStream } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import { pipeline } from 'stream/promises';
+import { createGzip } from 'zlib';
+import { pack } from 'tar-stream';
 import {
   PeerRecallPendingError,
   PEER_RECALL_WAITING_MESSAGE,
@@ -290,6 +294,36 @@ describe('restoreDockerVolumeBackup guards', () => {
     await expect(
       restoreDockerVolumeBackup('h-local-vol', { confirm: true })
     ).rejects.toThrow(/not found on disk/i);
+  });
+
+  test('refuses an unsafe volume archive before touching docker', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-unsafe-vol-'));
+    const archivePath = path.join(dir, 'unsafe.tar.gz');
+    const archive = pack();
+    const writing = pipeline(archive, createGzip(), createWriteStream(archivePath));
+    archive.entry({ name: '/etc/passwd', type: 'file' }, 'x');
+    archive.finalize();
+    await writing;
+
+    try {
+      historyFixture = {
+        id: 'h-unsafe-vol',
+        status: 'success',
+        artifactPath: archivePath,
+        backupConfig: {
+          sourceType: 'docker_volume',
+          sourceKind: 'local',
+          sourcePath: 'vol',
+          destinationKind: 'local',
+          server: null,
+        },
+      };
+      await expect(
+        restoreDockerVolumeBackup('h-unsafe-vol', { confirm: true })
+      ).rejects.toThrow(/Refusing to restore Docker volume.*absolute/i);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 
   test('throws when artifactPath is missing', async () => {
