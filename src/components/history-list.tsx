@@ -58,6 +58,9 @@ export type HistoryListItem = {
   mailboxError?: string | null
   artifactPath?: string | null
   artifactRemoved?: boolean | null
+  /** Server→server only: direct (ephemeral key) or relay (through this host). */
+  transferMode?: "direct" | "relay" | null
+  transferModeReason?: string | null
   backupConfig?: {
     id?: string
     name?: string | null
@@ -157,6 +160,19 @@ function runStatusBadge(status: string) {
   )
 }
 
+function transferModeBadge(item: HistoryListItem) {
+  if (!item.transferMode) return null
+  const direct = item.transferMode === "direct"
+  return (
+    <Badge
+      variant={direct ? "success" : "muted"}
+      title={item.transferModeReason || undefined}
+    >
+      {direct ? "Direct" : "Relay"}
+    </Badge>
+  )
+}
+
 function statusBadge(item: HistoryListItem, peers: readonly PeerSummary[]) {
   const state = historyDeliveryState(item)
   if (state) {
@@ -174,6 +190,7 @@ function statusBadge(item: HistoryListItem, peers: readonly PeerSummary[]) {
   return (
     <div className="flex flex-wrap items-center justify-end gap-1">
       {runStatusBadge(item.status)}
+      {transferModeBadge(item)}
     </div>
   )
 }

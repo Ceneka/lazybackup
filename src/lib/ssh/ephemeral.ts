@@ -138,18 +138,139 @@ export function buildReachabilityProbeCommand(
   ].join(' ');
 }
 
+export type ReachabilityProbeResult = {
+  ok: boolean;
+  /** Human-readable outcome (`reachable`, exit status, or captured stderr). */
+  detail: string;
+};
+
 /**
  * Probe whether the source host can open a TCP connection to dest host:port.
+ *
+ * Only exit code 0 means reachable. `code === null` is what node-ssh returns
+ * when the channel closed without an exit status (e.g. timeout); treating it
+ * as success produced false positives and sent every run into a direct attempt
+ * that then failed and relayed anyway.
  */
 export async function probeSourceCanReachDest(
   sourceSsh: NodeSSH,
   destHost: string,
   destPort: number,
   timeoutSeconds = 5
-): Promise<boolean> {
+): Promise<ReachabilityProbeResult> {
   const cmd = buildReachabilityProbeCommand(destHost, destPort, timeoutSeconds);
   const result = await sourceSsh.execCommand(cmd);
-  return result.code === 0 || result.code === null;
+  if (result.code === 0) {
+    return { ok: true, detail: 'reachable' };
+  }
+  const captured = (result.stderr || result.stdout || '').trim();
+  const detail = captured || `probe failed (exit ${result.code ?? 'unknown'})`;
+  return { ok: false, detail };
+}
+
+/**
+ * OpenSSH CLI options for the direct source→dest leg: the ephemeral key and the
+ * pinned known_hosts file copied to the source. Shared by the handshake probe
+ * and the direct rsync so both trust exactly the same destination key.
+ */
+export function buildEphemeralSshCliOptions(options: {
+  destPort: number;
+  keyPath: string;
+  knownHostsPath: string;
+}): string[] {
+  return [
+    '-p',
+    String(assertSshPort(options.destPort)),
+    '-i',
+    options.keyPath,
+    '-F',
+    '/dev/null',
+    ...sshStrictHostKeyPinnedCliOptions(options.knownHostsPath),
+  ];
+}
+
+/**
+ * Quote ssh option parts for a remote shell command string. Flags stay bare;
+ * values (`-p 22`, `-i /tmp/...`, `-o BatchMode=yes`) are single-quoted.
+ */
+export function quoteEphemeralSshCliOptions(parts: string[]): string {
+  return parts
+    .map((part) => (part.startsWith('-') && !part.includes('=') ? part : shellSingleQuote(part)))
+    .join(' ');
+}
+
+export type EphemeralRemoteCredentials = {
+  keyPath: string;
+  knownHostsPath: string;
+};
+
+/**
+ * Copy the ephemeral private key and the pinned known_hosts file to the source.
+ * The caller cleans them up with {@link cleanupEphemeralCredentials}.
+ */
+export async function uploadEphemeralCredentials(
+  sourceSsh: NodeSSH,
+  ephemeralPrivateKeyPath: string
+): Promise<EphemeralRemoteCredentials> {
+  const keyPath = `/tmp/lazybackup-eph-${randomBytes(8).toString('hex')}`;
+  const knownHostsPath = `/tmp/lazybackup-known-hosts-${randomBytes(8).toString('hex')}`;
+  const localKnownHosts = await ensureKnownHostsFile();
+
+  await sourceSsh.putFile(ephemeralPrivateKeyPath, keyPath);
+  await sourceSsh.execCommand(`chmod 600 ${shellSingleQuote(keyPath)}`);
+  await sourceSsh.putFile(localKnownHosts, knownHostsPath);
+  await sourceSsh.execCommand(`chmod 600 ${shellSingleQuote(knownHostsPath)}`);
+
+  return { keyPath, knownHostsPath };
+}
+
+/** Remove the copied key/known_hosts from the source (best effort). */
+export async function cleanupEphemeralCredentials(
+  sourceSsh: NodeSSH,
+  credentials: EphemeralRemoteCredentials
+): Promise<void> {
+  await sourceSsh
+    .execCommand(
+      `rm -f ${shellSingleQuote(credentials.keyPath)} ${shellSingleQuote(credentials.knownHostsPath)}`
+    )
+    .catch(() => {});
+}
+
+/**
+ * One-line real SSH handshake from the source to the destination using the
+ * ephemeral key before the big rsync:
+ *
+ * - destination rejected the key (authorized_keys not effective)
+ * - host key mismatch (pinned known_hosts)
+ * - rsync missing on the destination
+ *
+ * Running `command -v rsync` proves all three plus reachability at once.
+ */
+export async function handshakeEphemeralDestination(options: {
+  sourceSsh: NodeSSH;
+  destUsername: string;
+  destHost: string;
+  destPort: number;
+  credentials: EphemeralRemoteCredentials;
+}): Promise<ReachabilityProbeResult> {
+  const destUserHost = sshUserHost(options.destUsername, options.destHost);
+  const sshOptions = quoteEphemeralSshCliOptions(
+    buildEphemeralSshCliOptions({
+      destPort: options.destPort,
+      keyPath: options.credentials.keyPath,
+      knownHostsPath: options.credentials.knownHostsPath,
+    })
+  );
+  const command = `${REMOTE_STANDARD_PATH} ssh ${sshOptions} ${shellSingleQuote(destUserHost)} ${shellSingleQuote('command -v rsync')}`;
+  const result = await options.sourceSsh.execCommand(command);
+  if (result.code === 0) {
+    return { ok: true, detail: (result.stdout || '').trim() || 'ok' };
+  }
+  const captured = (result.stderr || result.stdout || '').trim();
+  return {
+    ok: false,
+    detail: captured || `handshake failed (exit ${result.code ?? 'unknown'})`,
+  };
 }
 
 /**
@@ -167,20 +288,23 @@ export async function runEphemeralDirectRsync(options: {
   deleteExtraneous?: boolean;
   /** Previous version (`../<version>`) on the destination to hard-link from. */
   linkDest?: string | null;
+  /**
+   * Key/known_hosts already copied to the source by the caller (handshake
+   * step). When set, this function neither uploads nor removes them.
+   */
+  remoteCredentials?: EphemeralRemoteCredentials;
 }): Promise<{ stdout: string; stderr: string }> {
   const destPort = assertSshPort(options.destPort);
   assertSafePositionalPath(options.sourcePath, 'Source path');
   assertSafePositionalPath(options.destPath, 'Destination path');
   const destUserHost = sshUserHost(options.destUsername, options.destHost);
-  const remoteKeyPath = `/tmp/lazybackup-eph-${randomBytes(8).toString('hex')}`;
-  const knownHostsPath = await ensureKnownHostsFile();
-  const remoteKnownHosts = `/tmp/lazybackup-known-hosts-${randomBytes(8).toString('hex')}`;
+  const ownsCredentials = !options.remoteCredentials;
+  let credentials: EphemeralRemoteCredentials | null = null;
 
   try {
-    await options.sourceSsh.putFile(options.ephemeralPrivateKeyPath, remoteKeyPath);
-    await options.sourceSsh.execCommand(`chmod 600 ${shellSingleQuote(remoteKeyPath)}`);
-    await options.sourceSsh.putFile(knownHostsPath, remoteKnownHosts);
-    await options.sourceSsh.execCommand(`chmod 600 ${shellSingleQuote(remoteKnownHosts)}`);
+    credentials =
+      options.remoteCredentials ??
+      (await uploadEphemeralCredentials(options.sourceSsh, options.ephemeralPrivateKeyPath));
 
     const excludeArgs = (options.excludePatterns || [])
       .map((pattern) => {
@@ -194,21 +318,13 @@ export async function runEphemeralDirectRsync(options: {
       : `${options.sourcePath}/`;
     const destArg = `${destUserHost}:${options.destPath}`;
 
-    const sshOptParts: string[] = [
-      '-p',
-      String(destPort),
-      '-i',
-      remoteKeyPath,
-      '-F',
-      '/dev/null',
-      // The copied known_hosts holds the destination's pinned key (the app
-      // verified it when connecting). Unknown keys must fail here -> caller
-      // falls back to relay instead of trusting a key on first sight.
-      ...sshStrictHostKeyPinnedCliOptions(remoteKnownHosts),
-    ];
-    const sshOptsQuoted = sshOptParts
-      .map((part) => (part.startsWith('-') && !part.includes('=') ? part : shellSingleQuote(part)))
-      .join(' ');
+    const sshOptsQuoted = quoteEphemeralSshCliOptions(
+      buildEphemeralSshCliOptions({
+        destPort,
+        keyPath: credentials.keyPath,
+        knownHostsPath: credentials.knownHostsPath,
+      })
+    );
     const deleteArg = options.deleteExtraneous ? '--delete ' : '';
     const linkDestArg = options.linkDest
       ? `${shellSingleQuote(`--link-dest=${assertLinkDest(options.linkDest)}`)} `
@@ -224,11 +340,9 @@ export async function runEphemeralDirectRsync(options: {
 
     return { stdout: result.stdout || '', stderr: result.stderr || '' };
   } finally {
-    await options.sourceSsh
-      .execCommand(
-        `rm -f ${shellSingleQuote(remoteKeyPath)} ${shellSingleQuote(remoteKnownHosts)}`
-      )
-      .catch(() => {});
+    if (ownsCredentials && credentials) {
+      await cleanupEphemeralCredentials(options.sourceSsh, credentials);
+    }
   }
 }
 

@@ -6,6 +6,7 @@ import path from 'path';
 import {
   buildAuthorizedKeysEntry,
   buildEphemeralKeyMarker,
+  buildEphemeralSshCliOptions,
   buildReachabilityProbeCommand,
   buildRemoteFileListCommand,
   buildRemoveAuthorizedKeysCommand,
@@ -13,7 +14,9 @@ import {
   EPHEMERAL_KEY_MARKER_PREFIX,
   cleanupRemoteOldFiles,
   cleanupRemoteOldVersions,
+  handshakeEphemeralDestination,
   parseRemoteFileListing,
+  probeSourceCanReachDest,
   runEphemeralDirectRsync,
   stripAuthorizedKeysMarker,
 } from '@/lib/ssh/ephemeral';
@@ -299,5 +302,101 @@ describe('runEphemeralDirectRsync option injection', () => {
     expect(rsyncCommand).toContain('StrictHostKeyChecking=yes');
     expect(rsyncCommand).not.toContain('accept-new');
     expect(rsyncCommand).toContain('backup@10.0.0.2:~/dest');
+  });
+});
+
+describe('server→server reachability probe strictness', () => {
+  function fakeSsh(result: { code: number | null; stdout?: string; stderr?: string }) {
+    return {
+      execCommand: async () => ({
+        code: result.code,
+        stdout: result.stdout || '',
+        stderr: result.stderr || '',
+      }),
+    } as unknown as NodeSSH;
+  }
+
+  test('exit 0 is reachable', async () => {
+    const probe = await probeSourceCanReachDest(fakeSsh({ code: 0 }), '10.0.0.2', 22);
+    expect(probe.ok).toBe(true);
+    expect(probe.detail).toBe('reachable');
+  });
+
+  test('code === null is NOT reachable (timeout/closed channel)', async () => {
+    const probe = await probeSourceCanReachDest(fakeSsh({ code: null }), '10.0.0.2', 22);
+    expect(probe.ok).toBe(false);
+    expect(probe.detail).toContain('probe failed');
+  });
+
+  test('non-zero exit surfaces stderr as the detail', async () => {
+    const probe = await probeSourceCanReachDest(
+      fakeSsh({ code: 1, stderr: 'nc: connect to 10.0.0.2 port 22 (tcp) failed: Connection refused' }),
+      '10.0.0.2',
+      22
+    );
+    expect(probe.ok).toBe(false);
+    expect(probe.detail).toContain('Connection refused');
+  });
+});
+
+describe('ephemeral ssh handshake', () => {
+  test('builds pinned ssh options for the direct leg', () => {
+    const options = buildEphemeralSshCliOptions({
+      destPort: 2222,
+      keyPath: '/tmp/eph-key',
+      knownHostsPath: '/tmp/eph-known-hosts',
+    });
+    expect(options).toContain('-F');
+    expect(options).toContain('/dev/null');
+    expect(options).toContain('StrictHostKeyChecking=yes');
+    expect(options).toContain('UserKnownHostsFile=/tmp/eph-known-hosts');
+    expect(options).not.toContain('StrictHostKeyChecking=accept-new');
+  });
+
+  test('runs command -v rsync on the destination with the pinned key', async () => {
+    const commands: string[] = [];
+    const fakeSsh = {
+      execCommand: async (command: string) => {
+        commands.push(command);
+        return { code: 0, stdout: '/usr/bin/rsync\n', stderr: '' };
+      },
+    } as unknown as NodeSSH;
+
+    const result = await handshakeEphemeralDestination({
+      sourceSsh: fakeSsh,
+      destUsername: 'backup',
+      destHost: '10.0.0.2',
+      destPort: 2222,
+      credentials: { keyPath: '/tmp/eph-key', knownHostsPath: '/tmp/eph-kh' },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toContain('command -v rsync');
+    expect(commands[0]).toContain('StrictHostKeyChecking=yes');
+    expect(commands[0]).toContain('BatchMode=yes');
+    expect(commands[0]).toContain('/tmp/eph-key');
+    expect(commands[0]).toContain('backup@10.0.0.2');
+  });
+
+  test('handshake failure carries the remote error', async () => {
+    const fakeSsh = {
+      execCommand: async () => ({
+        code: 255,
+        stdout: '',
+        stderr: 'Host key verification failed.',
+      }),
+    } as unknown as NodeSSH;
+
+    const result = await handshakeEphemeralDestination({
+      sourceSsh: fakeSsh,
+      destUsername: 'backup',
+      destHost: '10.0.0.2',
+      destPort: 22,
+      credentials: { keyPath: '/tmp/eph-key', knownHostsPath: '/tmp/eph-kh' },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.detail).toContain('Host key verification failed');
   });
 });

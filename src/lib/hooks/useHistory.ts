@@ -34,6 +34,9 @@ export type BackupHistory = {
   artifactSha256?: string | null
   mailboxPending?: boolean
   artifactRemoved?: boolean
+  /** Server→server only: direct (ephemeral key) or relay (through this host). */
+  transferMode?: "direct" | "relay" | null
+  transferModeReason?: string | null
   /** Contract C4 — composite delivery state for Bro Space destinations. */
   deliveryState?: "stored" | "waiting" | "failed" | null
   deliveryError?: string | null

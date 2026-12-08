@@ -65,6 +65,15 @@ describe('backup_history indexes', () => {
     expect(Number(column?.notnull ?? 1)).toBe(0);
   });
 
+  test('adds the nullable transfer_mode / transfer_mode_reason columns', async () => {
+    const result = await client.execute('PRAGMA table_info(backup_history)');
+    for (const name of ['transfer_mode', 'transfer_mode_reason']) {
+      const column = result.rows.find((row) => row.name === name);
+      expect(column).toBeDefined();
+      expect(Number(column?.notnull ?? 1)).toBe(0);
+    }
+  });
+
   test('the peers pending query is covered by an index', async () => {
     // STRICT: the query planner must be able to use the mailbox_pending index.
     const plan = await testDb.run(

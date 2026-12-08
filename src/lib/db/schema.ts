@@ -193,6 +193,13 @@ export const backupHistory = sqliteTable('backup_history', {
    * instead of the live config. Null on legacy rows.
    */
   configSnapshot: text('config_snapshot'),
+  /**
+   * Server→server only: `direct` (ephemeral key, source rsyncs to dest) or
+   * `relay` (through this host). Null for every other direction/type.
+   */
+  transferMode: text('transfer_mode', { enum: ['direct', 'relay'] }),
+  /** Why the relay was used (probe failed, direct rsync failed, fixed type). */
+  transferModeReason: text('transfer_mode_reason'),
 });
 
 /** Machine API tokens for MCP / Bearer auth (hash only; plaintext shown once) */

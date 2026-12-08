@@ -52,13 +52,16 @@ import {
   writeTemporarySshIdentityFile,
 } from '@/lib/ssh';
 import {
+  cleanupEphemeralCredentials,
   cleanupRemoteOldFiles,
   ensureRemoteDirectory,
   generateEphemeralEd25519KeyPair,
+  handshakeEphemeralDestination,
   installEphemeralAuthorizedKey,
   probeSourceCanReachDest,
   removeEphemeralAuthorizedKey,
   runEphemeralDirectRsync,
+  uploadEphemeralCredentials,
 } from '@/lib/ssh/ephemeral';
 import {
   buildFindCommand,
@@ -120,6 +123,7 @@ import {
   parseRemotePathKind,
 } from './remote-path-probe';
 import { createBackupHistoryEntry, updateBackupHistoryFailure, updateBackupHistorySuccess } from './history';
+import { errorSnippet } from './error-snippet';
 import {
   buildFileRetentionLog,
   buildPeerRetentionLog,
@@ -732,118 +736,271 @@ async function localPathCopy(
   );
 }
 
-async function transferServerToServer(options: {
-  sourceServer: ServerRow;
-  destServer: ServerRow;
-  sourcePath: string;
-  destPath: string;
-  excludePatterns: string[];
-  deleteExtraneous?: boolean;
-  linkDest?: string | null;
-}): Promise<{ stdout: string; stderr: string; mode: 'ephemeral' | 'relay' }> {
+export type ServerToServerMode = 'direct' | 'relay';
+
+export type ServerToServerTransferResult = {
+  stdout: string;
+  stderr: string;
+  mode: ServerToServerMode;
+  /** Why the relay was used. Only set when mode === 'relay'. */
+  reason?: string;
+};
+
+/** Injectable seams so unit tests never touch SSH, ssh-keygen, or the network. */
+export type S2sTransferDeps = {
+  connectToServer: typeof connectToServer;
+  generateKeyPair: typeof generateEphemeralEd25519KeyPair;
+  installKey: typeof installEphemeralAuthorizedKey;
+  removeKey: typeof removeEphemeralAuthorizedKey;
+  probeReachable: typeof probeSourceCanReachDest;
+  uploadCredentials: typeof uploadEphemeralCredentials;
+  cleanupCredentials: typeof cleanupEphemeralCredentials;
+  handshake: typeof handshakeEphemeralDestination;
+  directRsync: typeof runEphemeralDirectRsync;
+  ensureDir: typeof ensureRemoteDirectory;
+  resolveKey: typeof resolvePrivateKeyForServer;
+  writeIdentity: typeof writeTemporarySshIdentityFile;
+  pullPath: typeof pullPathFromServer;
+  pushPath: typeof pushPathToServer;
+};
+
+const defaultS2sTransferDeps: S2sTransferDeps = {
+  connectToServer,
+  generateKeyPair: generateEphemeralEd25519KeyPair,
+  installKey: installEphemeralAuthorizedKey,
+  removeKey: removeEphemeralAuthorizedKey,
+  probeReachable: probeSourceCanReachDest,
+  uploadCredentials: uploadEphemeralCredentials,
+  cleanupCredentials: cleanupEphemeralCredentials,
+  handshake: handshakeEphemeralDestination,
+  directRsync: runEphemeralDirectRsync,
+  ensureDir: ensureRemoteDirectory,
+  resolveKey: resolvePrivateKeyForServer,
+  writeIdentity: writeTemporarySshIdentityFile,
+  pullPath: pullPathFromServer,
+  pushPath: pushPathToServer,
+};
+
+/** Mirror the file through this host: pull to a temp dir, then push to dest. */
+async function relayServerToServer(
+  options: {
+    sourceServer: ServerRow;
+    destServer: ServerRow;
+    sourcePath: string;
+    destPath: string;
+    excludePatterns: string[];
+    deleteExtraneous?: boolean;
+    linkDest?: string | null;
+    sourceSsh: Awaited<ReturnType<typeof connectToServer>>;
+    destSsh: Awaited<ReturnType<typeof connectToServer>>;
+  },
+  deps: S2sTransferDeps
+): Promise<{ stdout: string; stderr: string }> {
   const sourceConfig = normalizeServer(options.sourceServer);
   const destConfig = normalizeServer(options.destServer);
+  const relayDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-relay-'));
+  try {
+    const sourceKey = await deps.resolveKey(sourceConfig);
+    const { path: sourceKeyPath, cleanup: cleanupSourceKey } =
+      await deps.writeIdentity(sourceKey);
+    try {
+      await deps.pullPath({
+        ssh: options.sourceSsh,
+        server: options.sourceServer,
+        remotePath: options.sourcePath,
+        localDestination: relayDir,
+        keyPath: sourceKeyPath,
+        excludePatterns: options.excludePatterns,
+      });
+    } finally {
+      await cleanupSourceKey();
+    }
 
-  const sourceSsh = await connectToServer(sourceConfig);
-  const destSsh = await connectToServer(destConfig);
+    const destKey = await deps.resolveKey(destConfig);
+    const { path: destKeyPath, cleanup: cleanupDestKey } =
+      await deps.writeIdentity(destKey);
+    try {
+      const push = await deps.pushPath({
+        ssh: options.destSsh,
+        server: options.destServer,
+        localSource: relayDir,
+        remoteDestination: options.destPath,
+        keyPath: destKeyPath,
+        excludePatterns: [],
+        deleteExtraneous: options.deleteExtraneous,
+        linkDest: options.linkDest,
+      });
+      return { stdout: push.stdout, stderr: push.stderr };
+    } finally {
+      await cleanupDestKey();
+    }
+  } finally {
+    await fs.rm(relayDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function transferModeSummary(mode: ServerToServerMode, reason?: string): string {
+  return reason ? `Transfer mode: ${mode} (${reason})` : `Transfer mode: ${mode}`;
+}
+
+/** Fixed relay reasons for server→server types that never go direct. */
+const S2S_RELAY_REASON_DATABASE = 'database dumps are relayed through this host';
+const S2S_RELAY_REASON_VOLUME = 'Docker volume archives are relayed through this host';
+const S2S_RELAY_REASON_ENCRYPTED = 'encrypted backups are relayed through this host';
+
+export async function transferServerToServer(
+  options: {
+    sourceServer: ServerRow;
+    destServer: ServerRow;
+    sourcePath: string;
+    destPath: string;
+    excludePatterns: string[];
+    deleteExtraneous?: boolean;
+    linkDest?: string | null;
+  },
+  deps: S2sTransferDeps = defaultS2sTransferDeps
+): Promise<ServerToServerTransferResult> {
+  const destHostPort = `${options.destServer.host}:${options.destServer.port}`;
+  const sourceSsh = await deps.connectToServer(normalizeServer(options.sourceServer));
+  const destSsh = await deps.connectToServer(normalizeServer(options.destServer));
 
   let ephemeralCleanup: (() => Promise<void>) | undefined;
   let marker: string | undefined;
+  let credentials: { keyPath: string; knownHostsPath: string } | undefined;
 
   try {
-    await ensureRemoteDirectory(destSsh, options.destPath);
+    await deps.ensureDir(destSsh, options.destPath);
 
-    const ephemeral = await generateEphemeralEd25519KeyPair();
-    ephemeralCleanup = ephemeral.cleanup;
-    marker = ephemeral.marker;
+    const finishRelay = async (
+      relayReason: string,
+      extraDetail?: string
+    ): Promise<ServerToServerTransferResult> => {
+      const relay = await relayServerToServer(
+        {
+          ...options,
+          sourceSsh,
+          destSsh,
+        },
+        deps
+      );
+      const lines = [
+        transferModeSummary('relay', relayReason),
+        extraDetail ? `Probe: ${extraDetail}` : '',
+        relay.stdout,
+        // Repeat at the end: the 512 KiB log cap keeps the tail only.
+        transferModeSummary('relay', relayReason),
+      ];
+      return {
+        mode: 'relay',
+        reason: relayReason,
+        stdout: lines.filter(Boolean).join('\n'),
+        stderr: relay.stderr,
+      };
+    };
 
-    await installEphemeralAuthorizedKey(destSsh, ephemeral.marker, ephemeral.publicKey);
-
-    const reachable = await probeSourceCanReachDest(
+    // Probe first: generating/installing a key (and touching authorized_keys)
+    // is pointless when the source cannot open a TCP connection to the dest.
+    const probe = await deps.probeReachable(
       sourceSsh,
       options.destServer.host,
       options.destServer.port
     );
 
-    if (reachable) {
-      try {
-        const result = await runEphemeralDirectRsync({
-          sourceSsh,
-          sourcePath: options.sourcePath,
-          destUsername: options.destServer.username,
-          destHost: options.destServer.host,
-          destPort: options.destServer.port,
-          destPath: options.destPath,
-          ephemeralPrivateKeyPath: ephemeral.privateKeyPath,
-          excludePatterns: options.excludePatterns,
-          deleteExtraneous: options.deleteExtraneous,
-          linkDest: options.linkDest,
-        });
-        return {
-          mode: 'ephemeral',
-          stdout: `Transfer mode: ephemeral (direct source→dest)\n${result.stdout}`,
-          stderr: result.stderr,
-        };
-      } catch (directError) {
-        console.warn(`Ephemeral direct transfer failed, falling back to relay: ${directError}`);
-      }
-    } else {
-      console.log('Source cannot reach destination; using relay via LazyBackup host');
+    if (!probe.ok) {
+      const reason = `source cannot reach ${destHostPort} (TCP probe failed)`;
+      console.warn(`Source cannot reach destination; using relay via LazyBackup host: ${reason}`);
+      return await finishRelay(reason, probe.detail);
     }
 
-    // Relay: pull to temp on host, push to dest
-    const relayDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-relay-'));
+    // Direct attempt. Every setup step falls back to relay: the relay path
+    // needs none of this (no ssh-keygen, no SFTP, no authorized_keys write).
+    let phase: 'setup' | 'handshake' | 'rsync' = 'setup';
     try {
-      const sourceKey = await resolvePrivateKeyForServer(sourceConfig);
-      const { path: sourceKeyPath, cleanup: cleanupSourceKey } =
-        await writeTemporarySshIdentityFile(sourceKey);
-      try {
-        await pullPathFromServer({
-          ssh: sourceSsh,
-          server: options.sourceServer,
-          remotePath: options.sourcePath,
-          localDestination: relayDir,
-          keyPath: sourceKeyPath,
-          excludePatterns: options.excludePatterns,
-        });
-      } finally {
-        await cleanupSourceKey();
+      const ephemeral = await deps.generateKeyPair();
+      ephemeralCleanup = ephemeral.cleanup;
+      marker = ephemeral.marker;
+
+      await deps.installKey(destSsh, ephemeral.marker, ephemeral.publicKey);
+
+      credentials = await deps.uploadCredentials(sourceSsh, ephemeral.privateKeyPath);
+
+      phase = 'handshake';
+      const handshake = await deps.handshake({
+        sourceSsh,
+        destUsername: options.destServer.username,
+        destHost: options.destServer.host,
+        destPort: options.destServer.port,
+        credentials,
+      });
+      if (!handshake.ok) {
+        const reason = `source could not SSH to the destination with the ephemeral key (auth, host key or rsync on destination): ${errorSnippet(handshake.detail)}`;
+        console.warn(`Ephemeral handshake failed; using relay via LazyBackup host: ${reason}`);
+        return await finishRelay(reason);
       }
 
-      const destKey = await resolvePrivateKeyForServer(destConfig);
-      const { path: destKeyPath, cleanup: cleanupDestKey } =
-        await writeTemporarySshIdentityFile(destKey);
-      try {
-        const push = await pushPathToServer({
-          ssh: destSsh,
-          server: options.destServer,
-          localSource: relayDir,
-          remoteDestination: options.destPath,
-          keyPath: destKeyPath,
-          excludePatterns: [],
-          deleteExtraneous: options.deleteExtraneous,
-          linkDest: options.linkDest,
-        });
-        return {
-          mode: 'relay',
-          stdout: `Transfer mode: relay (via LazyBackup host)\n${push.stdout}`,
-          stderr: push.stderr,
-        };
-      } finally {
-        await cleanupDestKey();
+      phase = 'rsync';
+      const result = await deps.directRsync({
+        sourceSsh,
+        sourcePath: options.sourcePath,
+        destUsername: options.destServer.username,
+        destHost: options.destServer.host,
+        destPort: options.destServer.port,
+        destPath: options.destPath,
+        ephemeralPrivateKeyPath: ephemeral.privateKeyPath,
+        excludePatterns: options.excludePatterns,
+        deleteExtraneous: options.deleteExtraneous,
+        linkDest: options.linkDest,
+        remoteCredentials: credentials,
+      });
+      return {
+        mode: 'direct',
+        stdout: [
+          transferModeSummary('direct'),
+          result.stdout,
+          transferModeSummary('direct'),
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        stderr: result.stderr,
+      };
+    } catch (directError) {
+      const detail =
+        errorSnippet(
+          directError instanceof Error ? directError.message : String(directError)
+        ) ?? 'unknown error';
+      let reason: string;
+      if (phase === 'rsync') {
+        reason = isMissingSourceRsync(detail)
+          ? 'source has no rsync'
+          : `direct rsync failed: ${detail}`;
+      } else if (phase === 'handshake') {
+        reason = `source could not SSH to the destination with the ephemeral key (auth, host key or rsync on destination): ${detail}`;
+      } else {
+        reason = `ephemeral key setup failed: ${detail}`;
       }
-    } finally {
-      await fs.rm(relayDir, { recursive: true, force: true }).catch(() => {});
+      console.warn(`Direct transfer failed; using relay via LazyBackup host: ${reason}`);
+      return await finishRelay(reason);
     }
   } finally {
+    if (credentials) {
+      await deps.cleanupCredentials(sourceSsh, credentials).catch(() => {});
+    }
     if (marker) {
-      await removeEphemeralAuthorizedKey(destSsh, marker).catch(() => {});
+      await deps.removeKey(destSsh, marker).catch(() => {});
     }
     await ephemeralCleanup?.();
     sourceSsh.dispose();
     destSsh.dispose();
   }
 }
+
+/** Map an rsync failure that means the *source* lacks the binary. */
+function isMissingSourceRsync(snippetText: string): boolean {
+  return /rsync: (?:command )?not found|rsync: not found|command not found|exit 127/i.test(
+    snippetText
+  );
+}
+
 
 type LandProvenance = {
   sourceSha256?: string;
@@ -874,6 +1031,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   /** Remove the allocated version folder when the transfer never landed. */
   let failedVersionCleanup: (() => Promise<void>) | null = null;
   let landed = false;
+  /** Server→server only: how bytes moved, and why the relay was chosen. */
+  let transferMode: ServerToServerMode | null = null;
+  let transferModeReason: string | null = null;
 
   try {
     console.log(`Starting backup: ${config.name} (${historyId})`);
@@ -1376,6 +1536,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       mailboxPending = Boolean(landed.mailboxPending);
       artifactSha256 = landed.artifactSha256;
       landProvenance = landProvenanceOf(landed);
+      if (sourceKind === 'server' && destinationKind === 'server') {
+        transferMode = 'relay';
+        transferModeReason = S2S_RELAY_REASON_DATABASE;
+      }
       backupResult = {
         stdout: [
           `Engine: ${dbConn.engine}`,
@@ -1385,13 +1549,17 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           `Packed size: ${packBytes} bytes`,
           // A remote dump always streams through this host first, even when the
           // destination is another server (relay, not ephemeral).
-          sourceKind === 'server' && destinationKind === 'server'
-            ? 'Transfer mode: relay (dump streams through the LazyBackup host)'
+          transferModeReason
+            ? transferModeSummary('relay', transferModeReason)
             : '',
           landedEncrypted ? 'Encryption: age' : '',
           landed.stdout,
           packStdout?.trim() ? `--- dump stdout ---\n${packStdout.trim()}` : '',
           dumpStderrLog,
+          // Repeat at the end: the 512 KiB log cap keeps the tail only.
+          transferModeReason
+            ? transferModeSummary('relay', transferModeReason)
+            : '',
         ]
           .filter(Boolean)
           .join('\n'),
@@ -1518,6 +1686,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       mailboxPending = Boolean(landed.mailboxPending);
       artifactSha256 = landed.artifactSha256;
       landProvenance = landProvenanceOf(landed);
+      if (sourceKind === 'server' && destinationKind === 'server') {
+        transferMode = 'relay';
+        transferModeReason = S2S_RELAY_REASON_VOLUME;
+      }
       backupResult = {
         stdout: [
           `Volume: ${config.sourcePath}`,
@@ -1525,12 +1697,16 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           `Packed size: ${packBytes} bytes`,
           // From a source server the archive always streams to this host first,
           // even when the destination is another server (relay, not ephemeral).
-          destinationKind === 'server'
-            ? 'Transfer mode: relay (archive streams through the LazyBackup host)'
+          transferModeReason
+            ? transferModeSummary('relay', transferModeReason)
             : '',
           landedEncrypted ? 'Encryption: age' : '',
           landed.stdout,
           packStderr?.trim() ? `--- pack stderr ---\n${packStderr.trim()}` : '',
+          // Repeat at the end: the 512 KiB log cap keeps the tail only.
+          transferModeReason
+            ? transferModeSummary('relay', transferModeReason)
+            : '',
         ]
           .filter(Boolean)
           .join('\n'),
@@ -1605,8 +1781,24 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       mailboxPending = Boolean(landed.mailboxPending);
       artifactSha256 = landed.artifactSha256;
       landProvenance = landProvenanceOf(landed);
+      if (sourceKind === 'server' && destinationKind === 'server') {
+        transferMode = 'relay';
+        transferModeReason = S2S_RELAY_REASON_ENCRYPTED;
+      }
       backupResult = {
-        stdout: [`Encryption: age`, landed.stdout].join('\n'),
+        stdout: [
+          transferModeReason
+            ? transferModeSummary('relay', transferModeReason)
+            : '',
+          `Encryption: age`,
+          landed.stdout,
+          // Repeat at the end: the 512 KiB log cap keeps the tail only.
+          transferModeReason
+            ? transferModeSummary('relay', transferModeReason)
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
         stderr: '',
       };
     } else if (sourceKind === 'local' && destinationKind === 'local' && localDestination) {
@@ -1690,8 +1882,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         deleteExtraneous,
         linkDest,
       });
-      backupResult = transfer;
+      backupResult = { stdout: transfer.stdout, stderr: transfer.stderr };
       usedMethod = `s2s-${transfer.mode}`;
+      transferMode = transfer.mode;
+      transferModeReason = transfer.reason ?? null;
       artifactPath = remoteDestination;
     } else if (sourceKind === 'local' && destinationKind === 's3' && s3DestProfile && s3DestinationPrefix != null) {
       const localSource = expandLocalPath(config.sourcePath);
@@ -2088,6 +2282,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       artifactPath,
       artifactSha256,
       mailboxPending,
+      transferMode,
+      transferModeReason,
       ...landProvenance,
     });
   } catch (error) {
@@ -2103,13 +2299,21 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     if (localDockerTmpDir) {
       await cleanupLocalDockerTmpDir(localDockerTmpDir).catch(() => {});
     }
+    // Keep the transfer mode in the failure log too (the tail is what survives
+    // the cap); the column is set independently in updateBackupHistoryFailure.
+    const transferLog = transferMode
+      ? transferModeSummary(transferMode, transferModeReason ?? undefined)
+      : '';
+    const failureLog = [preBackupLog, transferLog].filter(Boolean).join('\n');
     await updateBackupHistoryFailure(
       historyId,
       error instanceof Error ? error.message : 'Unknown error',
       {
-        ...(preBackupLog ? { logOutput: preBackupLog } : {}),
+        ...(failureLog ? { logOutput: failureLog } : {}),
         configId: config.id,
         backupName: config.name,
+        transferMode,
+        transferModeReason,
       }
     );
     throw error;

@@ -600,6 +600,14 @@ export async function runMigration() {
       await db.run(sql`ALTER TABLE backup_history ADD COLUMN delivery_error TEXT`);
     }
 
+    // --- s2s-transfer-mode: how a server→server run moved bytes + why ---
+    if (!historyRestoreCoreColumns.includes('transfer_mode')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN transfer_mode TEXT`);
+    }
+    if (!historyRestoreCoreColumns.includes('transfer_mode_reason')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN transfer_mode_reason TEXT`);
+    }
+
     // --- fix-db: hot-path indexes for history / dashboard / peers ---
     // /api/history (config + start_time), dashboard/status (start_time/status),
     // and GET /api/peers (mailbox_pending) previously full-scanned the table,

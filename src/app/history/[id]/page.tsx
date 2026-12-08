@@ -545,6 +545,20 @@ export default function HistoryDetailPage() {
                                 </span>
                               </>
                             ) : null}
+                            {query.data.transferMode ? (
+                              <Badge
+                                variant={
+                                  query.data.transferMode === "direct"
+                                    ? "success"
+                                    : "muted"
+                                }
+                                title={query.data.transferModeReason || undefined}
+                              >
+                                {query.data.transferMode === "direct"
+                                  ? "Direct"
+                                  : "Relay"}
+                              </Badge>
+                            ) : null}
                           </div>
                           <div className="font-mono text-sm break-all">
                             {query.data.artifactPath}

@@ -59,7 +59,9 @@ describe('success ping timing for peer deliveries', () => {
         delivery_error TEXT,
         artifact_removed INTEGER NOT NULL DEFAULT 0,
         artifact_removed_reason TEXT,
-        config_snapshot TEXT
+        config_snapshot TEXT,
+        transfer_mode TEXT,
+        transfer_mode_reason TEXT
       )
     `);
     await client.execute(`DELETE FROM backup_history`);

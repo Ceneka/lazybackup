@@ -13,6 +13,7 @@ import {
   listLocalDockerVolumes,
 } from '@/lib/docker/volumes';
 import { connectToServer, testServerBackupCapabilities } from '@/lib/ssh';
+import { probeSourceCanReachDest } from '@/lib/ssh/ephemeral';
 import { CronJob } from 'cron';
 import * as fs from 'fs/promises';
 
@@ -116,12 +117,26 @@ function push(
   checks.push({ id, label, status, message });
 }
 
+/** Injectable seams for tests (no SSH/probes against real hosts). */
+export type ValidateBackupDeps = {
+  testServerBackupCapabilities: typeof testServerBackupCapabilities;
+  connectToServer: typeof connectToServer;
+  probeSourceCanReachDest: typeof probeSourceCanReachDest;
+};
+
+const defaultValidateDeps: ValidateBackupDeps = {
+  testServerBackupCapabilities,
+  connectToServer,
+  probeSourceCanReachDest,
+};
+
 /**
  * Probe a backup config without transferring data or writing history.
  * May create local destination directories (mkdir) so the first real run can succeed.
  */
 export async function validateBackupConfig(
-  config: BackupConfigWithEndpoints
+  config: BackupConfigWithEndpoints,
+  deps: ValidateBackupDeps = defaultValidateDeps
 ): Promise<ValidateBackupResult> {
   const checks: ValidateCheck[] = [];
   const sourceKind = config.sourceKind || 'server';
@@ -282,6 +297,11 @@ export async function validateBackupConfig(
   }
 
   // --- Source probes ---
+  // Kept open for the server→server reachability check below (one SSH
+  // connection instead of two), then disposed.
+  let sourceCapabilities: Awaited<ReturnType<typeof testServerBackupCapabilities>> | null = null;
+  let sourceSshForS2s: Awaited<ReturnType<typeof connectToServer>> | null = null;
+
   if (sourceKind === 'local' && sourceType === 'path') {
     const sourcePath = expandLocalPath(config.sourcePath);
     try {
@@ -336,7 +356,8 @@ export async function validateBackupConfig(
   }
 
   if (sourceKind === 'server' && config.server) {
-    const result = await testServerBackupCapabilities(normalizeServer(config.server));
+    const result = await deps.testServerBackupCapabilities(normalizeServer(config.server));
+    sourceCapabilities = result;
     if (!result.success) {
       push(
         checks,
@@ -378,7 +399,7 @@ export async function validateBackupConfig(
     }
 
     if (sourceType === 'path' && result.success) {
-      const ssh = await connectToServer(normalizeServer(config.server)).catch(() => null);
+      const ssh = await deps.connectToServer(normalizeServer(config.server)).catch(() => null);
       if (ssh) {
         try {
           const quoted = config.sourcePath.replace(/'/g, `'\\''`);
@@ -401,11 +422,73 @@ export async function validateBackupConfig(
             );
           }
         } finally {
-          ssh.dispose();
+          // Reused below for the s2s TCP probe, then disposed.
+          sourceSshForS2s = ssh;
         }
       }
     }
   }
+
+  // --- Server → server transfer mode (no keys are installed here) ---
+  if (sourceKind === 'server' && destinationKind === 'server' && config.server && config.destinationServer) {
+    const dest = config.destinationServer;
+    const hostPort = `${dest.host}:${dest.port}`;
+    let reason: string | null = null;
+
+    if (config.enableEncryption) {
+      reason = 'Encrypted backups are relayed through this host';
+    } else if (sourceType === 'docker_volume') {
+      reason = 'Docker volume archives are relayed through this host';
+    } else if (sourceType === 'database') {
+      reason = 'Database dumps are relayed through this host';
+    } else if (sourceType !== 'path') {
+      reason = `${sourceType} backups are relayed through this host`;
+    } else if (!sourceCapabilities?.success) {
+      reason = 'Source SSH check failed; every run relays through this host';
+    } else if (!sourceCapabilities.rsyncAvailable) {
+      reason = 'Source server has no rsync; every run relays through this host';
+    } else {
+      let probeSsh = sourceSshForS2s;
+      let openedForProbe = false;
+      if (!probeSsh) {
+        probeSsh = await deps.connectToServer(normalizeServer(config.server)).catch(() => null);
+        openedForProbe = probeSsh !== null;
+      }
+      if (!probeSsh) {
+        reason = `Could not connect to source to probe ${hostPort}; every run relays through this host`;
+      } else {
+        try {
+          const probe = await deps.probeSourceCanReachDest(probeSsh, dest.host, dest.port);
+          if (!probe.ok) {
+            reason = `Source cannot reach ${hostPort}; every run relays through this host (2× bandwidth, temp space on this host)`;
+          }
+        } catch (error) {
+          reason = `Source could not probe ${hostPort} (${
+            error instanceof Error ? error.message : 'unknown error'
+          }); every run relays through this host (2× bandwidth, temp space on this host)`;
+        } finally {
+          if (openedForProbe) probeSsh.dispose();
+        }
+      }
+    }
+
+    if (reason) {
+      push(checks, 's2s-transfer', 'Source → destination', 'warn', reason);
+    } else {
+      push(
+        checks,
+        's2s-transfer',
+        'Source → destination',
+        'pass',
+        `Direct transfer possible (${hostPort})`
+      );
+    }
+  }
+
+  // Whatever the destination kind, the source connection kept open above must
+  // not leak.
+  sourceSshForS2s?.dispose();
+  sourceSshForS2s = null;
 
   if (sourceKind === 's3' && config.sourceS3Profile) {
     try {
@@ -480,7 +563,7 @@ export async function validateBackupConfig(
           result.stdout?.trim() || 'SELECT 1 OK'
         );
       } else if (config.server) {
-        const ssh = await connectToServer(normalizeServer(config.server));
+        const ssh = await deps.connectToServer(normalizeServer(config.server));
         try {
           const result = await testDatabaseConnectionRemote(ssh, conn);
           push(
@@ -524,7 +607,7 @@ export async function validateBackupConfig(
   }
 
   if (destinationKind === 'server' && config.destinationServer) {
-    const result = await testServerBackupCapabilities(
+    const result = await deps.testServerBackupCapabilities(
       normalizeServer(config.destinationServer)
     );
     if (!result.success) {
@@ -554,7 +637,7 @@ export async function validateBackupConfig(
     }
 
     if (result.success) {
-      const ssh = await connectToServer(normalizeServer(config.destinationServer)).catch(
+      const ssh = await deps.connectToServer(normalizeServer(config.destinationServer)).catch(
         () => null
       );
       if (ssh) {
