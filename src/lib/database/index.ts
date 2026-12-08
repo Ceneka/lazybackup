@@ -11,7 +11,7 @@ import { constants as fsConstants, createReadStream, createWriteStream } from 'f
 import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
-import { pipeline } from 'stream/promises';
+import { finished, pipeline } from 'stream/promises';
 import { promisify } from 'util';
 import { createGzip } from 'zlib';
 import type { NodeSSH } from 'node-ssh';
@@ -935,17 +935,23 @@ async function pipeDumpToGzip(
   const out = createWriteStream(archivePath, { mode: 0o600 });
   dump.stdout.pipe(gzip.stdin);
   gzip.stdout.pipe(out);
+  // Observe the write stream before waiting on the children: `pipe` ends it as
+  // soon as gzip closes stdout, so a 'finish' listener attached afterwards can
+  // miss the event and hang the run forever (seen with a fast-failing pg_dump).
+  const outDone = finished(out).then(
+    () => null,
+    (error: unknown) => (error instanceof Error ? error : new Error(String(error)))
+  );
   const dumpStd = collectStd(dump);
   const gzipStd = collectStd(gzip);
   const [dumpCode, gzipCode] = await Promise.all([waitChild(dump), waitChild(gzip)]);
-  await new Promise<void>((resolve, reject) => {
-    out.on('finish', resolve);
-    out.on('error', reject);
-    out.end();
-  }).catch(() => undefined);
-  const stderr = `${dumpStd.stderr}${gzipStd.stderr}`;
+  const writeError = await outDone;
+  const stderr = `${dumpStd.stderr}${gzipStd.stderr}${
+    writeError ? `\nFailed to write ${archivePath}: ${writeError.message}` : ''
+  }`;
   const stdout = `${dumpStd.stdout}${gzipStd.stdout}`;
-  return { stdout, stderr, code: dumpCode !== 0 ? dumpCode : gzipCode };
+  const code = dumpCode !== 0 ? dumpCode : gzipCode !== 0 ? gzipCode : writeError ? 1 : 0;
+  return { stdout, stderr, code };
 }
 
 async function withLocalPasswordFile<T>(
