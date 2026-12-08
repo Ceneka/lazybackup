@@ -123,6 +123,93 @@ function tarMemberType(type: Header['type']): string {
   return type ?? 'unknown';
 }
 
+/**
+ * Cap per member path/link target. Real member names are far below this
+ * (Linux PATH_MAX is 4 KiB); it only stops a malicious pax header from
+ * allocating an unbounded string.
+ */
+const MAX_STREAMED_MEMBER_PATH_BYTES = 64 * 1024;
+
+function validateStreamedHeader(header: Header): void {
+  const nameBytes = Buffer.byteLength(header.name ?? '');
+  if (!header.name || nameBytes > MAX_STREAMED_MEMBER_PATH_BYTES) {
+    throw new Error(
+      `Unsafe tar member: name is ${header.name ? `${nameBytes} bytes` : 'missing'} (limit ${MAX_STREAMED_MEMBER_PATH_BYTES})`
+    );
+  }
+  // Same rules as validateTarMembers: no absolute paths, no `..` segments,
+  // no NUL/backslash encoding tricks.
+  const name = safeArchivePath(header.name, 'member');
+
+  if (header.type !== 'symlink' && header.type !== 'link') return;
+  const kind = header.type === 'symlink' ? 'symlink' : 'hardlink';
+  const target = header.linkname;
+  const targetBytes = Buffer.byteLength(target ?? '');
+  if (!target || targetBytes > MAX_STREAMED_MEMBER_PATH_BYTES) {
+    throw new Error(
+      `Unsafe tar ${kind} "${header.name}": target is ${target ? `${targetBytes} bytes` : 'missing'}`
+    );
+  }
+  if (path.posix.isAbsolute(target)) {
+    throw new Error(`Unsafe tar ${kind} "${header.name}": absolute target`);
+  }
+  if (header.type === 'symlink') {
+    // Relative to the member's directory, so `app/link -> ../../outside`
+    // escapes the root even though the target itself has no leading '/'.
+    safeArchivePath(path.posix.join(path.posix.dirname(name), target), 'symlink target');
+  } else {
+    safeArchivePath(target, 'hardlink target');
+  }
+}
+
+/**
+ * Streaming archive validation for archives too large to list in memory
+ * (Docker volume restores routinely exceed 500 000 members). Applies the same
+ * path and link-target rules as {@link validateTarMembers} one member at a
+ * time: no member list and no count limit, only a per-member path cap.
+ */
+export async function assertSafeTarGzArchiveStreaming(archivePath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const source = createReadStream(archivePath);
+    const gunzip = createGunzip();
+    const parser = extract();
+
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      source.destroy();
+      gunzip.destroy();
+      parser.destroy();
+      reject(error instanceof Error ? error : new Error(String(error)));
+    };
+
+    source.on('error', fail);
+    gunzip.on('error', fail);
+    parser.on('error', fail);
+    parser.on('entry', (header, stream, next) => {
+      try {
+        validateStreamedHeader(header);
+      } catch (error) {
+        stream.on('error', () => {});
+        stream.resume();
+        fail(error);
+        return;
+      }
+      stream.on('error', fail);
+      stream.on('end', next);
+      stream.resume();
+    });
+    parser.on('finish', () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    });
+
+    source.pipe(gunzip).pipe(parser);
+  });
+}
+
 export async function readTarGzMembers(archivePath: string): Promise<TarMember[]> {
   return new Promise((resolve, reject) => {
     const members: TarMember[] = [];

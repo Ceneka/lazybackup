@@ -1,12 +1,17 @@
 import { describe, expect, test } from 'bun:test';
 import fs from 'fs/promises';
 import { createWriteStream } from 'fs';
+import { Readable } from 'stream';
 import os from 'os';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { createGzip } from 'zlib';
 import { pack, type Headers } from 'tar-stream';
-import { assertSafeTarGzArchive, validateTarMembers } from './archive-safety';
+import {
+  assertSafeTarGzArchive,
+  assertSafeTarGzArchiveStreaming,
+  validateTarMembers,
+} from './archive-safety';
 
 async function writeTarGz(
   archivePath: string,
@@ -169,6 +174,112 @@ describe('assertSafeTarGzArchive', () => {
         allowExternalSymlinks: true,
       });
       expect(external.map((m) => m.name)).toEqual(['app/abs', 'app/up']);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+/** Build a valid ustar header block (tar-stream rejects a wrong checksum). */
+function rawTarHeader(options: {
+  name: string;
+  type?: string;
+  size?: number;
+  linkname?: string;
+}): Buffer {
+  const header = Buffer.alloc(512);
+  header.write(options.name, 0, 100, 'utf8');
+  header.write('0000644\0', 100, 8, 'ascii');
+  header.write('0000000\0', 108, 8, 'ascii');
+  header.write('0000000\0', 116, 8, 'ascii');
+  header.write(`${(options.size ?? 0).toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+  header.write('00000000000\0', 136, 12, 'ascii');
+  header.write('        ', 148, 8, 'ascii');
+  header.write(options.type ?? '0', 156, 1, 'ascii');
+  header.write(options.linkname ?? '', 157, 100, 'utf8');
+  header.write('ustar\0', 257, 6, 'ascii');
+  header.write('00', 263, 2, 'ascii');
+  let checksum = 0;
+  for (const byte of header) checksum += byte;
+  header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+  return header;
+}
+
+async function writeManyEmptyMembers(
+  archivePath: string,
+  count: number
+): Promise<void> {
+  const header = rawTarHeader({ name: 'data/file' });
+  const endOfArchive = Buffer.alloc(1024);
+  const blocks = Readable.from(
+    (function* generate() {
+      for (let i = 0; i < count; i++) yield header;
+      yield endOfArchive;
+    })()
+  );
+  await pipeline(blocks, createGzip({ level: 1 }), createWriteStream(archivePath));
+}
+
+describe('assertSafeTarGzArchiveStreaming', () => {
+  test(
+    'accepts an archive with far more members than the in-memory list cap',
+    async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tar-stream-'));
+      const archive = path.join(root, 'many.tar.gz');
+      try {
+        // The old readTarGzMembers-based check refused > 500 000 members; a
+        // Docker volume restore must not fail only because it has many files.
+        await writeManyEmptyMembers(archive, 600_000);
+        await expect(assertSafeTarGzArchiveStreaming(archive)).resolves.toBeUndefined();
+      } finally {
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    },
+    120_000
+  );
+
+  test('rejects an absolute symlink target', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tar-stream-'));
+    const archive = path.join(root, 'symlink.tar.gz');
+    try {
+      await writeTarGz(archive, [
+        { header: { type: 'file', name: 'app/data.txt' }, body: 'ok' },
+        { header: { type: 'symlink', name: 'app/link', linkname: '/etc/passwd' } },
+      ]);
+      await expect(assertSafeTarGzArchiveStreaming(archive)).rejects.toThrow(/absolute/i);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('rejects a hardlink target that escapes the archive root', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tar-stream-'));
+    const archive = path.join(root, 'hardlink.tar.gz');
+    try {
+      await writeTarGz(archive, [
+        { header: { type: 'file', name: 'app/data.txt' }, body: 'ok' },
+        { header: { type: 'link', name: 'app/copy', linkname: '../outside' } },
+      ]);
+      await expect(assertSafeTarGzArchiveStreaming(archive)).rejects.toThrow(/hardlink|traversal/i);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('rejects absolute and traversal member names', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tar-stream-'));
+    try {
+      const absolute = path.join(root, 'absolute.tar.gz');
+      await writeTarGz(absolute, [
+        { header: { type: 'file', name: '/etc/passwd' }, body: 'bad' },
+      ]);
+      await expect(assertSafeTarGzArchiveStreaming(absolute)).rejects.toThrow(/absolute/i);
+
+      const traversal = path.join(root, 'traversal.tar.gz');
+      await writeTarGz(traversal, [
+        { header: { type: 'file', name: 'app/../../outside' }, body: 'bad' },
+      ]);
+      await expect(assertSafeTarGzArchiveStreaming(traversal)).rejects.toThrow(/traversal/i);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

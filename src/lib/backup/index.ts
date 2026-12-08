@@ -1,7 +1,7 @@
 import { db } from '@/lib/db';
 import { backupConfigs, backupHistory, gitRepos, peers, s3Profiles, servers } from '@/lib/db/schema';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
-import { landLocalFileArtifact } from '@/lib/backup/land-file';
+import { landLocalFileArtifact, prepareDirectLocalArtifact } from '@/lib/backup/land-file';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
 import { packLazybackupInstance } from '@/lib/backup/instance-export';
@@ -9,7 +9,6 @@ import {
   archiveFileNameForDatabase,
   databaseArtifactEngine,
   cleanupLocalDbTmpDir,
-  cleanupRemoteDbTmpDir,
   connectionFromConfig,
   packDatabaseDumpLocal,
   packDatabaseDumpRemote,
@@ -19,6 +18,7 @@ import {
 import {
   cleanupLocalDockerTmpDir,
   cleanupRemoteDir,
+  DockerVolumeArchiveError,
   packDockerVolume,
   packDockerVolumeLocal,
   restoreDockerVolume,
@@ -239,14 +239,16 @@ export function shouldRunPreBackupCommands(
 }
 
 /**
- * Volume archives land through `landLocalFileArtifact`, producing methods like
- * `docker-file-local`. Instance packs do the same with `lazybackup-instance-*`.
- * `combineBackupLog` checks "local" before "docker" and before the instance
- * label, which would otherwise show a misleading header; collapse both to their
- * section names for the log while keeping the stored method.
+ * Volume and database archives land through `landLocalFileArtifact`, producing
+ * methods like `docker-file-local` / `database-file-local`. Instance packs do
+ * the same with `lazybackup-instance-*`. `combineBackupLog` checks "local"
+ * before "docker"/"database" and before the instance label, which would
+ * otherwise show a misleading header; collapse both to their section names for
+ * the log while keeping the stored method.
  */
 export function transferLogMethod(method: string): string {
   if (method.startsWith('docker')) return 'docker';
+  if (method.startsWith('database')) return 'database';
   if (method.startsWith('lazybackup-instance')) return 'lazybackup-instance';
   return method;
 }
@@ -866,11 +868,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   let cleanupIdentity: (() => Promise<void>) | undefined;
   let cleanupDestIdentity: (() => Promise<void>) | undefined;
   let preBackupLog = '';
-  let remoteTmpDir: string | null = null;
   let localDbTmpDir: string | null = null;
   let localDockerTmpDir: string | null = null;
-  /** 'docker' | 'database' — how to clean remoteTmpDir */
-  let remoteTmpKind: 'docker' | 'database' | null = null;
   const encryptTmpPaths: string[] = [];
   /** Remove the allocated version folder when the transfer never landed. */
   let failedVersionCleanup: (() => Promise<void>) | null = null;
@@ -1253,296 +1252,75 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const archiveName = archiveFileNameForDatabase(dbConn.database, dbConn.engine);
       console.log(`Dumping database: ${dbConn.engine}/${dbConn.database}`);
 
-      let packedArchivePath: string;
+      // A local, unencrypted destination receives the dump directly (partial
+      // file inside the destination, renamed on success). The old path staged
+      // in os.tmpdir() and copied, needing twice the space and filling the
+      // host's /tmp. Other destinations keep the staging file.
+      const directLanding =
+        destinationKind === 'local' && localDestination && !useEncryptedLand
+          ? await prepareDirectLocalArtifact({ localDestination, archiveName })
+          : null;
+
+      let packedLocalPath: string;
+      let packBytes = 0;
       let packStdout = '';
       let packStderr = '';
+      let packLog: string;
+      let landed: Awaited<ReturnType<typeof landLocalFileArtifact>>;
+      let landedEncrypted = false;
 
-      if (sourceKind === 'local') {
-        const packed = await packDatabaseDumpLocal(dbConn);
-        localDbTmpDir = packed.tmpDir;
-        packedArchivePath = packed.archivePath;
-        packStdout = packed.stdout;
-        packStderr = packed.stderr;
-      } else {
-        if (!config.server) {
-          throw new Error('Source server required for remote database backup');
-        }
-        if (!sourceSsh) {
-          sourceSsh = await connectToServer(normalizeServer(config.server));
-        }
-        const packed = await packDatabaseDumpRemote(sourceSsh, dbConn);
-        remoteTmpDir = packed.tmpDir;
-        remoteTmpKind = 'database';
-        packedArchivePath = packed.archivePath;
-        packStdout = packed.stdout;
-        packStderr = packed.stderr;
-      }
-      // sqlite3-less remote hosts fall back to cp and print a warning on
-      // stderr; keep it in the backup log instead of discarding it.
-      const dumpStderrLog = packStderr?.trim()
-        ? `--- dump stderr ---\n${packStderr.trim()}`
-        : '';
-
-      if (useEncryptedLand) {
-        const materialized = await materializeLocalArtifact({
-          hashSource: unchangedSkipEnabled,
-          enableEncryption: true,
-          archiveName,
-          localPath: sourceKind === 'local' ? packedArchivePath : null,
-          remotePath: sourceKind === 'server' ? packedArchivePath : null,
-          sourceServer: config.server ? normalizeServer(config.server) : null,
-          sourceSsh,
-        });
-        encryptTmpPaths.push(...materialized.tmpPaths);
-        if (materialized.cleanupIdentity) {
-          cleanupIdentity = materialized.cleanupIdentity;
-        }
-        const landed = await landLocalFileArtifact({
-          localFilePath: materialized.localPath,
-          archiveName: materialized.archiveName,
-          destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
-          localDestination,
-          remoteDestination,
-          destinationServer: config.destinationServer,
-          destSsh,
-          s3DestProfile,
-          s3DestinationPrefix,
-          destinationPeer: config.destinationPeer,
-          peerPrefix: peerPrefix || '',
-          clearStalePeerDeletes: true,
-          unchangedSkip: unchangedSkipFor(materialized.encrypted, materialized.sourceSha256),
-        });
-        if (landed.cleanupDestIdentity) {
-          cleanupDestIdentity = landed.cleanupDestIdentity;
-        }
-        destSsh = landed.destSsh;
-        usedMethod = `database-${landed.usedMethod}${materialized.encrypted ? '-age' : ''}`;
-        artifactPath = landed.artifactPath;
-        mailboxPending = Boolean(landed.mailboxPending);
-        artifactSha256 = landed.artifactSha256;
-        landProvenance = landProvenanceOf(landed);
-        backupResult = {
-          stdout: [
-            `Engine: ${dbConn.engine}`,
-            `Database: ${dbConn.database}`,
-            `Client: ${dbConn.client}`,
-            materialized.encrypted ? 'Encryption: age' : '',
-            landed.stdout,
-            packStdout?.trim() ? `--- dump stdout ---\n${packStdout.trim()}` : '',
-            dumpStderrLog,
-          ]
-            .filter(Boolean)
-            .join('\n'),
-          stderr: '',
-        };
-      } else if (sourceKind === 'local' && destinationKind === 'local' && localDestination) {
-        const localArchivePath = path.join(localDestination, archiveName);
-        await fs.copyFile(packedArchivePath, localArchivePath);
-        usedMethod = 'database';
-        artifactPath = localArchivePath;
-        const stats = await fs.stat(localArchivePath);
-        backupResult = {
-          stdout: [
-            `Engine: ${dbConn.engine}`,
-            `Database: ${dbConn.database}`,
-            `Client: ${dbConn.client}`,
-            `Archive: ${archiveName}`,
-            `Local path: ${localArchivePath}`,
-            `Size: ${stats.size} bytes`,
-            packStdout?.trim() ? `--- dump stdout ---\n${packStdout.trim()}` : '',
-            dumpStderrLog,
-          ]
-            .filter(Boolean)
-            .join('\n'),
-          stderr: '',
-        };
-      } else if (sourceKind === 'local' && destinationKind === 'server' && config.destinationServer && remoteDestination) {
-        if (!destSsh) {
-          destSsh = await connectToServer(normalizeServer(config.destinationServer));
-        }
-        const destKey = await resolvePrivateKeyForServer(normalizeServer(config.destinationServer));
-        const { path: destKeyPath, cleanup: cleanupDestKey } =
-          await writeTemporarySshIdentityFile(destKey);
-        cleanupDestIdentity = cleanupDestKey;
-        const { rsyncAvailable: destRsync, scpAvailable: destScp } =
-          await getBackupTransportCapabilities(destSsh);
-        const remoteArchivePath = `${remoteDestination.replace(/\/+$/, '')}/${archiveName}`;
-        const push = await pushFileToRemote({
-          localPath: packedArchivePath,
-          remotePath: remoteArchivePath,
-          username: config.destinationServer.username,
-          host: config.destinationServer.host,
-          port: config.destinationServer.port,
-          identityKeyPath: destKeyPath,
-          rsyncAvailable: destRsync,
-          scpAvailable: destScp,
-        });
-        usedMethod = 'database';
-        artifactPath = remoteArchivePath;
-        backupResult = {
-          stdout: [
-            `Engine: ${dbConn.engine}`,
-            `Database: ${dbConn.database}`,
-            `Archive: ${archiveName}`,
-            `Remote path: ${remoteArchivePath}`,
-            push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
-          ]
-            .filter(Boolean)
-            .join('\n'),
-          stderr: '',
-        };
-      } else if (sourceKind === 'server' && config.server && destinationKind === 'local' && localDestination) {
-        const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
-        const { path: keyPath, cleanup: cleanupKeyFile } = await writeTemporarySshIdentityFile(privateKey);
-        cleanupIdentity = cleanupKeyFile;
-        const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(sourceSsh!);
-        const localArchivePath = path.join(localDestination, archiveName);
-        const pull = await pullFileFromRemote({
-          remotePath: packedArchivePath,
-          localPath: localArchivePath,
-          username: config.server.username,
-          host: config.server.host,
-          port: config.server.port,
-          identityKeyPath: keyPath,
-          rsyncAvailable,
-          scpAvailable,
-        });
-        usedMethod = 'database';
-        artifactPath = localArchivePath;
-        const stats = await fs.stat(localArchivePath);
-        backupResult = {
-          stdout: [
-            `Engine: ${dbConn.engine}`,
-            `Database: ${dbConn.database}`,
-            `Archive: ${archiveName}`,
-            `Local path: ${localArchivePath}`,
-            `Size: ${stats.size} bytes`,
-            `Transfer: ${pull.method}`,
-            packStdout?.trim() ? `--- dump stdout ---\n${packStdout.trim()}` : '',
-            dumpStderrLog,
-            pull.stdout?.trim() ? `--- transfer stdout ---\n${pull.stdout.trim()}` : '',
-          ]
-            .filter(Boolean)
-            .join('\n'),
-          stderr: '',
-        };
-      } else if (
-        sourceKind === 'server' &&
-        config.server &&
-        destinationKind === 'server' &&
-        config.destinationServer &&
-        remoteDestination
-      ) {
-        const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
-        const { path: keyPath, cleanup: cleanupKeyFile } = await writeTemporarySshIdentityFile(privateKey);
-        cleanupIdentity = cleanupKeyFile;
-        const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(sourceSsh!);
-        const relayFile = path.join(os.tmpdir(), `lazybackup-db-${Date.now()}-${archiveName}`);
-        try {
-          await pullFileFromRemote({
-            remotePath: packedArchivePath,
-            localPath: relayFile,
-            username: config.server.username,
-            host: config.server.host,
-            port: config.server.port,
-            identityKeyPath: keyPath,
-            rsyncAvailable,
-            scpAvailable,
+      try {
+        if (sourceKind === 'local') {
+          const packed = await packDatabaseDumpLocal(dbConn, {
+            outputPath: directLanding?.outputPath,
           });
-          if (!destSsh) {
-            destSsh = await connectToServer(normalizeServer(config.destinationServer));
+          localDbTmpDir = packed.tmpDir;
+          packedLocalPath = packed.archivePath;
+          packBytes = (await fs.stat(packed.archivePath)).size;
+          packStdout = packed.stdout;
+          packStderr = packed.stderr;
+          packLog = `Packed database dump on this host (${dbConn.engine})`;
+        } else {
+          if (!config.server) {
+            throw new Error('Source server required for remote database backup');
           }
-          const destKey = await resolvePrivateKeyForServer(normalizeServer(config.destinationServer));
-          const { path: destKeyPath, cleanup: cleanupDestKey } =
-            await writeTemporarySshIdentityFile(destKey);
-          cleanupDestIdentity = cleanupDestKey;
-          const { rsyncAvailable: destRsync, scpAvailable: destScp } =
-            await getBackupTransportCapabilities(destSsh);
-          const remoteArchivePath = `${remoteDestination.replace(/\/+$/, '')}/${archiveName}`;
-          const push = await pushFileToRemote({
-            localPath: relayFile,
-            remotePath: remoteArchivePath,
-            username: config.destinationServer.username,
-            host: config.destinationServer.host,
-            port: config.destinationServer.port,
-            identityKeyPath: destKeyPath,
-            rsyncAvailable: destRsync,
-            scpAvailable: destScp,
-          });
-          usedMethod = 'database-relay';
-          artifactPath = remoteArchivePath;
-          backupResult = {
-            stdout: [
-              `Engine: ${dbConn.engine}`,
-              `Database: ${dbConn.database}`,
-              `Archive: ${archiveName}`,
-              `Remote path: ${remoteArchivePath}`,
-              `Transfer mode: relay`,
-              push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
-            ]
-              .filter(Boolean)
-              .join('\n'),
-            stderr: '',
-          };
-        } finally {
-          await fs.unlink(relayFile).catch(() => {});
-        }
-      } else if (destinationKind === 's3' && s3DestProfile && s3DestinationPrefix != null) {
-        let localArchiveForUpload = packedArchivePath;
-        let relayFile: string | null = null;
-        try {
-          if (sourceKind === 'server' && config.server) {
-            const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
-            const { path: keyPath, cleanup: cleanupKeyFile } =
-              await writeTemporarySshIdentityFile(privateKey);
-            cleanupIdentity = cleanupKeyFile;
-            const { rsyncAvailable, scpAvailable } =
-              await getBackupTransportCapabilities(sourceSsh!);
-            relayFile = path.join(os.tmpdir(), `lazybackup-db-s3-${Date.now()}-${archiveName}`);
-            await pullFileFromRemote({
-              remotePath: packedArchivePath,
-              localPath: relayFile,
+          if (!sourceSsh) {
+            sourceSsh = await connectToServer(normalizeServer(config.server));
+          }
+          const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
+          const { path: keyPath, cleanup: cleanupKeyFile } =
+            await writeTemporarySshIdentityFile(privateKey);
+          cleanupIdentity = cleanupKeyFile;
+
+          const hostLabel =
+            config.server.name?.trim() || config.server.host?.trim() || 'the source server';
+          const dumpTmpDir = directLanding
+            ? null
+            : await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-db-'));
+          localDbTmpDir = dumpTmpDir;
+          console.log(
+            `Streaming database dump from ${hostLabel} over SSH (no temp archive on the source)`
+          );
+          const packed = await packDatabaseDumpRemote({
+            ssh: sourceSsh,
+            conn: dbConn,
+            outputPath: directLanding?.outputPath ?? path.join(dumpTmpDir!, archiveName),
+            target: {
               username: config.server.username,
               host: config.server.host,
               port: config.server.port,
               identityKeyPath: keyPath,
-              rsyncAvailable,
-              scpAvailable,
-            });
-            localArchiveForUpload = relayFile;
-          }
-          const key = joinS3Key(s3DestinationPrefix, archiveName);
-          const uploaded = await uploadFile(s3DestProfile, localArchiveForUpload, key);
-          usedMethod = sourceKind === 'server' ? 'database-s3-relay' : 'database-s3';
-          artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, key);
-          backupResult = {
-            stdout: [
-              `Engine: ${dbConn.engine}`,
-              `Database: ${dbConn.database}`,
-              `Archive: ${archiveName}`,
-              `S3: ${artifactPath}`,
-              `Size: ${uploaded.size} bytes`,
-              packStdout?.trim() ? `--- dump stdout ---\n${packStdout.trim()}` : '',
-              dumpStderrLog,
-            ]
-              .filter(Boolean)
-              .join('\n'),
-            stderr: '',
-          };
-        } finally {
-          if (relayFile) await fs.unlink(relayFile).catch(() => {});
+            },
+          });
+          packedLocalPath = packed.archivePath;
+          packBytes = packed.bytes;
+          packStderr = packed.stderr;
+          packLog = `Streaming database dump from ${hostLabel} over SSH (no temp archive on the source)`;
         }
-      } else {
-        throw new Error('Invalid destination for database backup');
-      }
-    } else if (sourceType === 'docker_volume') {
-      const archiveName = `${config.sourcePath}.tar.gz`;
 
-      if (sourceKind === 'local') {
-        console.log(`Packing local Docker volume: ${config.sourcePath}`);
-        const packed = await packDockerVolumeLocal(config.sourcePath, excludePatterns);
-        localDockerTmpDir = packed.localTmpDir;
-        let landPath = packed.localArchivePath;
+        // Converge every database run on the same local-artifact landing path as
+        // volume archives (age, S3, peer/mailbox, SSH destination, unchanged skip).
+        let landPath = packedLocalPath;
         let landName = archiveName;
         let encrypted = false;
         let landSourceSha256: string | undefined;
@@ -1551,7 +1329,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             hashSource: unchangedSkipEnabled,
             enableEncryption: true,
             archiveName,
-            localPath: packed.localArchivePath,
+            localPath: packedLocalPath,
           });
           encryptTmpPaths.push(...materialized.tmpPaths);
           landPath = materialized.localPath;
@@ -1559,238 +1337,205 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           encrypted = materialized.encrypted;
           landSourceSha256 = materialized.sourceSha256;
         }
-        const landed = await landLocalFileArtifact({
-          localFilePath: landPath,
-          archiveName: landName,
-          destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
-          localDestination,
-          remoteDestination,
-          destinationServer: config.destinationServer,
-          destSsh,
-          s3DestProfile,
-          s3DestinationPrefix,
-          destinationPeer: config.destinationPeer,
-          peerPrefix: peerPrefix || '',
-          clearStalePeerDeletes: true,
-          unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
-        });
-        if (landed.cleanupDestIdentity) {
-          cleanupDestIdentity = landed.cleanupDestIdentity;
-        }
-        destSsh = landed.destSsh;
-        usedMethod = `docker-${landed.usedMethod}${encrypted ? '-age' : ''}`;
-        artifactPath = landed.artifactPath;
-        mailboxPending = Boolean(landed.mailboxPending);
-        artifactSha256 = landed.artifactSha256;
-        landProvenance = landProvenanceOf(landed);
-        backupResult = {
-          stdout: [
-            `Volume: ${config.sourcePath}`,
-            encrypted ? 'Encryption: age' : '',
-            landed.stdout,
-            packed.stdout?.trim() ? `--- pack stdout ---\n${packed.stdout.trim()}` : '',
-          ]
-            .filter(Boolean)
-            .join('\n'),
-          stderr: '',
-        };
-      } else {
-      if (!config.server) {
-        throw new Error('Source server required for docker volume backup');
-      }
-      if (!sourceSsh) {
-        sourceSsh = await connectToServer(normalizeServer(config.server));
+        landed = directLanding
+          ? await directLanding.commit()
+          : await landLocalFileArtifact({
+              localFilePath: landPath,
+              archiveName: landName,
+              destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
+              localDestination,
+              remoteDestination,
+              destinationServer: config.destinationServer,
+              destSsh,
+              s3DestProfile,
+              s3DestinationPrefix,
+              destinationPeer: config.destinationPeer,
+              peerPrefix: peerPrefix || '',
+              clearStalePeerDeletes: true,
+              unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+            });
+        landedEncrypted = encrypted;
+      } catch (error) {
+        await directLanding?.discard();
+        throw error;
       }
 
-      const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
-      const { path: keyPath, cleanup: cleanupKeyFile } = await writeTemporarySshIdentityFile(privateKey);
-      cleanupIdentity = cleanupKeyFile;
-
-      console.log(`Packing Docker volume: ${config.sourcePath}`);
-      const volumeHostLabel =
-        config.server.name?.trim() || config.server.host?.trim() || 'the source server';
-      const packed = await packDockerVolume(
-        sourceSsh,
-        config.sourcePath,
-        excludePatterns,
-        volumeHostLabel
-      );
-      remoteTmpDir = packed.remoteTmpDir;
-      remoteTmpKind = 'docker';
+      // Remote sqlite3-less hosts fall back to cp and print a warning on
+      // stderr; keep it in the backup log instead of discarding it.
+      const dumpStderrLog = packStderr?.trim()
+        ? `--- dump stderr ---\n${packStderr.trim()}`
+        : '';
+      if (landed.cleanupDestIdentity) {
+        cleanupDestIdentity = landed.cleanupDestIdentity;
+      }
+      destSsh = landed.destSsh;
+      usedMethod = directLanding
+        ? `database-${landed.usedMethod}`
+        : `database-${landed.usedMethod}${landedEncrypted ? '-age' : ''}`;
+      artifactPath = landed.artifactPath;
+      mailboxPending = Boolean(landed.mailboxPending);
+      artifactSha256 = landed.artifactSha256;
+      landProvenance = landProvenanceOf(landed);
+      backupResult = {
+        stdout: [
+          `Engine: ${dbConn.engine}`,
+          `Database: ${dbConn.database}`,
+          `Client: ${dbConn.client}`,
+          packLog,
+          `Packed size: ${packBytes} bytes`,
+          // A remote dump always streams through this host first, even when the
+          // destination is another server (relay, not ephemeral).
+          sourceKind === 'server' && destinationKind === 'server'
+            ? 'Transfer mode: relay (dump streams through the LazyBackup host)'
+            : '',
+          landedEncrypted ? 'Encryption: age' : '',
+          landed.stdout,
+          packStdout?.trim() ? `--- dump stdout ---\n${packStdout.trim()}` : '',
+          dumpStderrLog,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        stderr: '',
+      };
+    } else if (sourceType === 'docker_volume') {
       const archiveName = `${config.sourcePath}.tar.gz`;
+      // Same direct landing as database dumps: a local, unencrypted destination
+      // is written in place instead of staging in os.tmpdir() and copying.
+      const directLanding =
+        destinationKind === 'local' && localDestination && !useEncryptedLand
+          ? await prepareDirectLocalArtifact({ localDestination, archiveName })
+          : null;
 
-      const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(sourceSsh);
+      let packedLocalPath: string;
+      let packBytes = 0;
+      let packStderr = '';
+      let packLog: string;
+      let landed: Awaited<ReturnType<typeof landLocalFileArtifact>>;
+      let landedEncrypted = false;
 
-      if (useEncryptedLand) {
-        const materialized = await materializeLocalArtifact({
-          hashSource: unchangedSkipEnabled,
-          enableEncryption: true,
-          archiveName,
-          remotePath: packed.remoteArchivePath,
-          sourceServer: normalizeServer(config.server),
-          sourceSsh,
-        });
-        encryptTmpPaths.push(...materialized.tmpPaths);
-        if (materialized.cleanupIdentity) {
-          cleanupIdentity = materialized.cleanupIdentity;
-        }
-        const landed = await landLocalFileArtifact({
-          localFilePath: materialized.localPath,
-          archiveName: materialized.archiveName,
-          destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
-          localDestination,
-          remoteDestination,
-          destinationServer: config.destinationServer,
-          destSsh,
-          s3DestProfile,
-          s3DestinationPrefix,
-          destinationPeer: config.destinationPeer,
-          peerPrefix: peerPrefix || '',
-          clearStalePeerDeletes: true,
-          unchangedSkip: unchangedSkipFor(materialized.encrypted, materialized.sourceSha256),
-        });
-        if (landed.cleanupDestIdentity) {
-          cleanupDestIdentity = landed.cleanupDestIdentity;
-        }
-        destSsh = landed.destSsh;
-        usedMethod = `docker-${landed.usedMethod}${materialized.encrypted ? '-age' : ''}`;
-        artifactPath = landed.artifactPath;
-        mailboxPending = Boolean(landed.mailboxPending);
-        artifactSha256 = landed.artifactSha256;
-        landProvenance = landProvenanceOf(landed);
-        backupResult = {
-          stdout: [
-            `Volume: ${config.sourcePath}`,
-            materialized.encrypted ? 'Encryption: age' : '',
-            landed.stdout,
-            packed.stdout?.trim() ? `--- pack stdout ---\n${packed.stdout.trim()}` : '',
-          ]
-            .filter(Boolean)
-            .join('\n'),
-          stderr: '',
-        };
-      } else if (destinationKind === 'local' && localDestination) {
-        const localArchivePath = path.join(localDestination, archiveName);
-        const pull = await pullFileFromRemote({
-          remotePath: packed.remoteArchivePath,
-          localPath: localArchivePath,
-          username: config.server.username,
-          host: config.server.host,
-          port: config.server.port,
-          identityKeyPath: keyPath,
-          rsyncAvailable,
-          scpAvailable,
-        });
-        usedMethod = 'docker';
-        artifactPath = localArchivePath;
-        const stats = await fs.stat(localArchivePath);
-        backupResult = {
-          stdout: [
-            `Volume: ${config.sourcePath}`,
-            `Archive: ${archiveName}`,
-            `Local path: ${localArchivePath}`,
-            `Size: ${stats.size} bytes`,
-            `Transfer: ${pull.method}`,
-            packed.stdout?.trim() ? `--- pack stdout ---\n${packed.stdout.trim()}` : '',
-            pull.stdout?.trim() ? `--- transfer stdout ---\n${pull.stdout.trim()}` : '',
-          ]
-            .filter(Boolean)
-            .join('\n'),
-          stderr: '',
-        };
-      } else if (destinationKind === 'server' && config.destinationServer && remoteDestination) {
-        // Pack on source → relay/ephemeral to dest path as .tar.gz
-        const relayFile = path.join(os.tmpdir(), `lazybackup-docker-${Date.now()}-${archiveName}`);
-        try {
-          await pullFileFromRemote({
-            remotePath: packed.remoteArchivePath,
-            localPath: relayFile,
-            username: config.server.username,
-            host: config.server.host,
-            port: config.server.port,
-            identityKeyPath: keyPath,
-            rsyncAvailable,
-            scpAvailable,
-          });
-
-          if (!destSsh) {
-            destSsh = await connectToServer(normalizeServer(config.destinationServer));
+      try {
+        if (sourceKind === 'local') {
+          console.log(`Streaming local Docker volume: ${config.sourcePath}`);
+          const packed = await packDockerVolumeLocal(
+            config.sourcePath,
+            excludePatterns,
+            undefined,
+            { outputPath: directLanding?.outputPath }
+          );
+          localDockerTmpDir = packed.localTmpDir;
+          packedLocalPath = packed.localArchivePath;
+          packBytes = packed.bytes;
+          packStderr = packed.stderr;
+          packLog = `Streaming docker volume ${config.sourcePath} from this host's Docker socket`;
+        } else {
+          if (!config.server) {
+            throw new Error('Source server required for docker volume backup');
           }
-          const destKey = await resolvePrivateKeyForServer(normalizeServer(config.destinationServer));
-          const { path: destKeyPath, cleanup: cleanupDestKey } =
-            await writeTemporarySshIdentityFile(destKey);
-          cleanupDestIdentity = cleanupDestKey;
+          if (!sourceSsh) {
+            sourceSsh = await connectToServer(normalizeServer(config.server));
+          }
 
-          const { rsyncAvailable: destRsync, scpAvailable: destScp } =
-            await getBackupTransportCapabilities(destSsh);
-          const remoteArchivePath = `${remoteDestination.replace(/\/+$/, '')}/${archiveName}`;
-          const push = await pushFileToRemote({
-            localPath: relayFile,
-            remotePath: remoteArchivePath,
-            username: config.destinationServer.username,
-            host: config.destinationServer.host,
-            port: config.destinationServer.port,
-            identityKeyPath: destKeyPath,
-            rsyncAvailable: destRsync,
-            scpAvailable: destScp,
-          });
+          const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
+          const { path: keyPath, cleanup: cleanupKeyFile } =
+            await writeTemporarySshIdentityFile(privateKey);
+          cleanupIdentity = cleanupKeyFile;
 
-          usedMethod = 'docker-relay';
-          artifactPath = remoteArchivePath;
-          backupResult = {
-            stdout: [
-              `Volume: ${config.sourcePath}`,
-              `Archive: ${archiveName}`,
-              `Remote path: ${remoteArchivePath}`,
-              `Transfer mode: relay`,
-              push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
-            ]
-              .filter(Boolean)
-              .join('\n'),
-            stderr: '',
-          };
-        } finally {
-          await fs.unlink(relayFile).catch(() => {});
-        }
-      } else if (destinationKind === 's3' && s3DestProfile && s3DestinationPrefix != null) {
-        const relayFile = path.join(
-          os.tmpdir(),
-          `lazybackup-docker-s3-${Date.now()}-${archiveName}`
-        );
-        try {
-          await pullFileFromRemote({
-            remotePath: packed.remoteArchivePath,
-            localPath: relayFile,
-            username: config.server.username,
-            host: config.server.host,
-            port: config.server.port,
-            identityKeyPath: keyPath,
-            rsyncAvailable,
-            scpAvailable,
+          const volumeHostLabel =
+            config.server.name?.trim() || config.server.host?.trim() || 'the source server';
+          console.log(`Streaming Docker volume from ${volumeHostLabel}: ${config.sourcePath}`);
+
+          const packTmpDir = directLanding
+            ? null
+            : await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-docker-'));
+          localDockerTmpDir = packTmpDir;
+          const packed = await packDockerVolume({
+            ssh: sourceSsh,
+            volumeName: config.sourcePath,
+            outputPath: directLanding?.outputPath ?? path.join(packTmpDir!, archiveName),
+            target: {
+              username: config.server.username,
+              host: config.server.host,
+              port: config.server.port,
+              identityKeyPath: keyPath,
+            },
+            excludePatterns,
+            hostLabel: volumeHostLabel,
           });
-          const key = joinS3Key(s3DestinationPrefix, archiveName);
-          const uploaded = await uploadFile(s3DestProfile, relayFile, key);
-          usedMethod = 'docker-s3';
-          artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, key);
-          backupResult = {
-            stdout: [
-              `Volume: ${config.sourcePath}`,
-              `Archive: ${archiveName}`,
-              `S3: ${artifactPath}`,
-              `Size: ${uploaded.size} bytes`,
-              packed.stdout?.trim() ? `--- pack stdout ---\n${packed.stdout.trim()}` : '',
-            ]
-              .filter(Boolean)
-              .join('\n'),
-            stderr: '',
-          };
-        } finally {
-          await fs.unlink(relayFile).catch(() => {});
+          packedLocalPath = packed.localArchivePath;
+          packBytes = packed.bytes;
+          packStderr = packed.stderr;
+          packLog = `Streaming docker volume ${config.sourcePath} from ${volumeHostLabel} over SSH (no temp space used on the source)`;
         }
-      } else {
-        throw new Error('Invalid destination for docker volume backup');
+
+        let landPath = packedLocalPath;
+        let landName = archiveName;
+        let encrypted = false;
+        let landSourceSha256: string | undefined;
+        if (useEncryptedLand) {
+          const materialized = await materializeLocalArtifact({
+            hashSource: unchangedSkipEnabled,
+            enableEncryption: true,
+            archiveName,
+            localPath: packedLocalPath,
+          });
+          encryptTmpPaths.push(...materialized.tmpPaths);
+          landPath = materialized.localPath;
+          landName = materialized.archiveName;
+          encrypted = materialized.encrypted;
+          landSourceSha256 = materialized.sourceSha256;
+        }
+        landed = directLanding
+          ? await directLanding.commit()
+          : await landLocalFileArtifact({
+              localFilePath: landPath,
+              archiveName: landName,
+              destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
+              localDestination,
+              remoteDestination,
+              destinationServer: config.destinationServer,
+              destSsh,
+              s3DestProfile,
+              s3DestinationPrefix,
+              destinationPeer: config.destinationPeer,
+              peerPrefix: peerPrefix || '',
+              clearStalePeerDeletes: true,
+              unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+            });
+        landedEncrypted = encrypted;
+      } catch (error) {
+        await directLanding?.discard();
+        throw error;
       }
+
+      if (landed.cleanupDestIdentity) {
+        cleanupDestIdentity = landed.cleanupDestIdentity;
       }
+      destSsh = landed.destSsh;
+      usedMethod = directLanding
+        ? `docker-${landed.usedMethod}`
+        : `docker-${landed.usedMethod}${landedEncrypted ? '-age' : ''}`;
+      artifactPath = landed.artifactPath;
+      mailboxPending = Boolean(landed.mailboxPending);
+      artifactSha256 = landed.artifactSha256;
+      landProvenance = landProvenanceOf(landed);
+      backupResult = {
+        stdout: [
+          `Volume: ${config.sourcePath}`,
+          packLog,
+          `Packed size: ${packBytes} bytes`,
+          // From a source server the archive always streams to this host first,
+          // even when the destination is another server (relay, not ephemeral).
+          destinationKind === 'server'
+            ? 'Transfer mode: relay (archive streams through the LazyBackup host)'
+            : '',
+          landedEncrypted ? 'Encryption: age' : '',
+          landed.stdout,
+          packStderr?.trim() ? `--- pack stderr ---\n${packStderr.trim()}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        stderr: '',
+      };
     } else if (useEncryptedLand) {
       // Path (or any remaining) source → single encrypted archive → land
       let localSourceDir: string | null = null;
@@ -2120,14 +1865,6 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       };
     }
 
-    if (remoteTmpDir && sourceSsh) {
-      const cleanup =
-        remoteTmpKind === 'database'
-          ? cleanupRemoteDbTmpDir(sourceSsh, remoteTmpDir)
-          : cleanupRemoteDir(sourceSsh, remoteTmpDir);
-      await cleanup.catch((err) => console.warn(`Failed to clean remote temp dir: ${err}`));
-      remoteTmpDir = null;
-    }
     if (localDbTmpDir) {
       await cleanupLocalDbTmpDir(localDbTmpDir).catch((err) =>
         console.warn(`Failed to clean local db temp dir: ${err}`)
@@ -2359,13 +2096,6 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       await failedVersionCleanup().catch((cleanupError) =>
         console.warn(`Failed to remove partial version directory: ${cleanupError}`)
       );
-    }
-    if (remoteTmpDir && sourceSsh) {
-      const cleanup =
-        remoteTmpKind === 'database'
-          ? cleanupRemoteDbTmpDir(sourceSsh, remoteTmpDir)
-          : cleanupRemoteDir(sourceSsh, remoteTmpDir);
-      await cleanup.catch(() => {});
     }
     if (localDbTmpDir) {
       await cleanupLocalDbTmpDir(localDbTmpDir).catch(() => {});
@@ -2882,28 +2612,20 @@ async function restoreDockerVolumeBackupUnlocked(
 
   try {
     if (host.kind === 'local') {
-      let localTmpDir: string | null = null;
-      try {
-        const restored = await restoreDockerVolumeLocal(targetVolume, artifactPath);
-        localTmpDir = restored.localTmpDir;
-        const log = [
-          LOG_SECTION.restore,
-          '',
-          `Volume: ${targetVolume}`,
-          `Artifact: ${historyEntry.artifactPath}`,
-          downloadTempDir ? 'Materialized artifact on this host for restore' : '',
-          restored.stdout?.trim() ? `--- extract stdout ---\n${restored.stdout.trim()}` : '',
-          restored.stderr?.trim() ? `--- extract stderr ---\n${restored.stderr.trim()}` : '',
-          'Restore completed successfully.',
-        ]
-          .filter(Boolean)
-          .join('\n');
-        return { log, volumeName: targetVolume };
-      } finally {
-        if (localTmpDir) {
-          await cleanupLocalDockerTmpDir(localTmpDir).catch(() => {});
-        }
-      }
+      const restored = await restoreDockerVolumeLocal(targetVolume, artifactPath);
+      const log = [
+        LOG_SECTION.restore,
+        '',
+        `Volume: ${targetVolume}`,
+        `Artifact: ${historyEntry.artifactPath}`,
+        downloadTempDir ? 'Materialized artifact on this host for restore' : '',
+        'Transfer: streamed into the volume (no temp copy on disk)',
+        restored.stderr?.trim() ? `--- extract stderr ---\n${restored.stderr.trim()}` : '',
+        'Restore completed successfully.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      return { log, volumeName: targetVolume };
     }
 
     const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
@@ -2911,42 +2633,28 @@ async function restoreDockerVolumeBackupUnlocked(
 
     let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
     let cleanupIdentity: (() => Promise<void>) | undefined;
-    let remoteTmpDir: string | null = null;
 
     try {
       ssh = await connectToServer(serverConfig);
 
       const privateKey = await resolvePrivateKeyForServer(serverConfig);
-      const { path: keyPath, cleanup: cleanupKeyFile } = await writeTemporarySshIdentityFile(privateKey);
+      const { path: keyPath, cleanup: cleanupKeyFile } =
+        await writeTemporarySshIdentityFile(privateKey);
       cleanupIdentity = cleanupKeyFile;
-
-      const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(ssh);
-
-      const mktemp = await ssh.execCommand(
-        'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" mktemp -d /tmp/lazybackup-docker-XXXXXX'
-      );
-      if ((mktemp.code !== 0 && mktemp.code !== null && mktemp.code !== undefined) || !mktemp.stdout.trim()) {
-        throw new Error(`Failed to create remote temp directory: ${mktemp.stderr || mktemp.stdout}`);
-      }
-      remoteTmpDir = mktemp.stdout.trim();
-
-      const archiveName = path.basename(artifactPath);
-      const remoteTarPath = `${remoteTmpDir}/${archiveName}`;
-
-      const push = await pushFileToRemote({
-        localPath: artifactPath,
-        remotePath: remoteTarPath,
-        username: targetServer.username,
-        host: targetServer.host,
-        port: targetServer.port,
-        identityKeyPath: keyPath,
-        rsyncAvailable,
-        scpAvailable,
-      });
 
       let restored: Awaited<ReturnType<typeof restoreDockerVolume>>;
       try {
-        restored = await restoreDockerVolume(ssh, targetVolume, remoteTarPath, remoteTmpDir);
+        restored = await restoreDockerVolume({
+          ssh,
+          volumeName: targetVolume,
+          inputPath: artifactPath,
+          target: {
+            username: targetServer.username,
+            host: targetServer.host,
+            port: targetServer.port,
+            identityKeyPath: keyPath,
+          },
+        });
       } catch (error) {
         if (host.retargeted) {
           throw restoreRetargetHostError(targetServer.name, error);
@@ -2961,10 +2669,7 @@ async function restoreDockerVolumeBackupUnlocked(
         `Host: ${targetServer.name} (${targetServer.host})`,
         `Artifact: ${historyEntry.artifactPath}`,
         downloadTempDir ? 'Materialized artifact on this host for restore' : '',
-        `Transfer: ${push.method}`,
-        push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
-        push.stderr?.trim() ? `--- push stderr ---\n${push.stderr.trim()}` : '',
-        restored.stdout?.trim() ? `--- extract stdout ---\n${restored.stdout.trim()}` : '',
+        'Transfer: streamed over SSH (no temp space used on the host)',
         restored.stderr?.trim() ? `--- extract stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',
       ]
@@ -2973,13 +2678,16 @@ async function restoreDockerVolumeBackupUnlocked(
 
       return { log, volumeName: targetVolume };
     } finally {
-      if (remoteTmpDir && ssh) {
-        await cleanupRemoteDir(ssh, remoteTmpDir).catch(() => {});
-      }
       await cleanupIdentity?.();
       ssh?.dispose();
     }
   } catch (error) {
+    if (error instanceof DockerVolumeArchiveError) {
+      throw restoreRequestError(
+        `Refusing to restore Docker volume ${targetVolume}: ${error.message}`,
+        'not-restorable'
+      );
+    }
     throw translateRestoreWriteError(error, targetVolume);
   } finally {
     if (downloadTempDir) {
@@ -3152,7 +2860,6 @@ async function restoreDatabaseBackupUnlocked(
     const serverConfig = normalizeServer(targetServer);
     let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
     let cleanupIdentity: (() => Promise<void>) | undefined;
-    let remoteTmpDir: string | null = null;
 
     try {
       ssh = await connectToServer(serverConfig);
@@ -3160,35 +2867,20 @@ async function restoreDatabaseBackupUnlocked(
       const { path: keyPath, cleanup: cleanupKeyFile } =
         await writeTemporarySshIdentityFile(privateKey);
       cleanupIdentity = cleanupKeyFile;
-      const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(ssh);
-
-      const mktemp = await ssh.execCommand(
-        'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" mktemp -d /tmp/lazybackup-db-XXXXXX'
-      );
-      if (
-        (mktemp.code !== 0 && mktemp.code !== null && mktemp.code !== undefined) ||
-        !mktemp.stdout.trim()
-      ) {
-        throw new Error(`Failed to create remote temp directory: ${mktemp.stderr || mktemp.stdout}`);
-      }
-      remoteTmpDir = mktemp.stdout.trim();
-      const archiveName = path.basename(artifactPath);
-      const remoteArchivePath = `${remoteTmpDir}/${archiveName}`;
-
-      const push = await pushFileToRemote({
-        localPath: artifactPath,
-        remotePath: remoteArchivePath,
-        username: targetServer.username,
-        host: targetServer.host,
-        port: targetServer.port,
-        identityKeyPath: keyPath,
-        rsyncAvailable,
-        scpAvailable,
-      });
 
       let restored: Awaited<ReturnType<typeof restoreDatabaseRemote>>;
       try {
-        restored = await restoreDatabaseRemote(ssh, dbConn, remoteArchivePath);
+        restored = await restoreDatabaseRemote({
+          ssh,
+          conn: dbConn,
+          inputPath: artifactPath,
+          target: {
+            username: targetServer.username,
+            host: targetServer.host,
+            port: targetServer.port,
+            identityKeyPath: keyPath,
+          },
+        });
       } catch (error) {
         if (host.retargeted) {
           throw restoreRetargetHostError(targetServer.name, error);
@@ -3205,10 +2897,7 @@ async function restoreDatabaseBackupUnlocked(
         `Host: ${targetServer.name} (${targetServer.host})`,
         `Artifact: ${historyEntry.artifactPath}`,
         downloadTempDir ? 'Materialized artifact on this host for restore' : '',
-        `Transfer: ${push.method}`,
-        push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
-        push.stderr?.trim() ? `--- push stderr ---\n${push.stderr.trim()}` : '',
-        restored.stdout?.trim() ? `--- restore stdout ---\n${restored.stdout.trim()}` : '',
+        'Transfer: streamed over SSH (no temp archive on the host)',
         restored.stderr?.trim() ? `--- restore stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',
       ]
@@ -3217,9 +2906,6 @@ async function restoreDatabaseBackupUnlocked(
 
       return { log, database: dbConn.database };
     } finally {
-      if (remoteTmpDir && ssh) {
-        await cleanupRemoteDbTmpDir(ssh, remoteTmpDir).catch(() => {});
-      }
       await cleanupIdentity?.();
       ssh?.dispose();
     }
