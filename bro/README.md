@@ -12,7 +12,35 @@ bun install
 bun run dev
 ```
 
-Or download a binary from the [LazyBro release](https://github.com/Ceneka/lazybackup/releases/tag/lazybro):
+Or download the desktop app from the [LazyBro release](https://github.com/Ceneka/lazybackup/releases/tag/lazybro). The desktop app is the normal install: it lives in the tray, opens a window, and updates itself.
+
+- Windows installer: https://github.com/Ceneka/lazybackup/releases/download/lazybro/LazyBro-setup-windows-x64.exe
+- macOS Apple Silicon: https://github.com/Ceneka/lazybackup/releases/download/lazybro/LazyBro-macos-arm64.dmg
+- macOS Intel: https://github.com/Ceneka/lazybackup/releases/download/lazybro/LazyBro-macos-x64.dmg
+- Linux AppImage: https://github.com/Ceneka/lazybackup/releases/download/lazybro/LazyBro-linux-x64.AppImage
+- Linux .deb (Debian/Ubuntu): https://github.com/Ceneka/lazybackup/releases/download/lazybro/LazyBro-linux-x64.deb
+
+**Windows:** run the installer. SmartScreen may say *Windows protected your PC* because the build is not code-signed yet: click **More info**, then **Run anyway**.
+
+**macOS:** open the `.dmg` and drag LazyBro into Applications. The app is not notarized yet, so the first time macOS may say it *is damaged* or *can’t be opened*. Open Terminal and run this once, then open LazyBro again:
+
+```bash
+xattr -cr /Applications/LazyBro.app
+```
+
+If macOS shows an *unverified developer* dialog instead, open System Settings → Privacy & Security and click **Open Anyway**.
+
+**Linux:** make the AppImage runnable and start it, or install the `.deb`:
+
+```bash
+chmod +x LazyBro-linux-x64.AppImage && ./LazyBro-linux-x64.AppImage
+# or, on Debian/Ubuntu:
+sudo apt install ./LazyBro-linux-x64.deb
+```
+
+From this version on the desktop app updates itself. If you run the old command-line binary, download the desktop app once.
+
+**Command line and servers (no window)** — for servers, headless machines, and Linux ARM64 (which has no desktop app yet):
 
 - Linux x64: https://github.com/Ceneka/lazybackup/releases/download/lazybro/lazybro-linux-x64
 - Linux ARM64: https://github.com/Ceneka/lazybackup/releases/download/lazybro/lazybro-linux-arm64
@@ -27,11 +55,11 @@ curl -fsSLO https://github.com/Ceneka/lazybackup/releases/download/lazybro/SHA25
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
-On macOS use `shasum -a 256 -c SHA256SUMS --ignore-missing`; on Windows compare `certutil -hashfile lazybro-windows-x64.exe SHA256` with the matching line.
+On macOS use `shasum -a 256 -c SHA256SUMS --ignore-missing`; on Windows compare `certutil -hashfile LazyBro-setup-windows-x64.exe SHA256` (or `lazybro-windows-x64.exe` for the command-line build) with the matching line.
 
-A page opens on your computer (`http://127.0.0.1:3789`). If LazyBro is already running, a second launch (for example, double-clicking it again) opens that page in your browser and exits.
+The command-line build opens a page on your computer (`http://127.0.0.1:3789`). If it is already running, a second launch (for example, double-clicking it again) opens that page in your browser and exits. The desktop app opens its window instead.
 
-On Windows the app runs without a console window, so there is no terminal output to read. Use the page to quit, and see the log file below when something goes wrong.
+On Windows the command-line build runs without a console window, so there is no terminal output to read. Use the page to quit, and see the log file below when something goes wrong.
 
 ## Setup
 

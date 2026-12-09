@@ -3,7 +3,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { BroHeroDiagram } from "@/components/landing/bro/bro-hero-diagram";
 import { CopyShareLink } from "@/components/landing/bro/copy-share-link";
-import { LAZYBRO_BUILDS } from "@/components/landing/bro/downloads";
+import { LAZYBRO_APP_BUILDS } from "@/components/landing/bro/downloads";
 import {
   LAZYBRO_RELEASE_URL,
   OG_IMAGE,
@@ -490,9 +490,9 @@ export default function BroPage() {
                 Open the download page →
               </Link>
             </div>
-            <p className="mt-6 text-sm font-medium text-slate-200">Or pick a build</p>
+            <p className="mt-6 text-sm font-medium text-slate-200">Or pick a desktop app</p>
             <div className="mt-4 grid gap-2 sm:grid-cols-2">
-              {LAZYBRO_BUILDS.map((build) => (
+              {LAZYBRO_APP_BUILDS.map((build) => (
                 <a
                   key={build.id}
                   href={build.href}
