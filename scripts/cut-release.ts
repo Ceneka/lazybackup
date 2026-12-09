@@ -24,6 +24,7 @@ const SKIP_SUBJECT_RE =
 const VERSION_PACKAGES = [
   "package.json",
   "bro/package.json",
+  "bro/desktop/package.json",
   "landing/package.json",
 ] as const;
 
@@ -239,7 +240,7 @@ function printUsage(): never {
 
 Example:
   bun run release -- 0.2.0
-  git add CHANGELOG.md package.json bro/package.json landing/package.json
+  git add CHANGELOG.md package.json bro/package.json bro/desktop/package.json landing/package.json
   git commit -m "Release v0.2.0"
   git tag v0.2.0
   git push origin main --tags`);
@@ -308,7 +309,7 @@ function main(): void {
   console.log(`Commit subjects taken from git log ${range}`);
   console.log(`
 Next:
-  git add CHANGELOG.md package.json bro/package.json landing/package.json
+  git add CHANGELOG.md package.json bro/package.json bro/desktop/package.json landing/package.json
   git commit -m "Release v${version}"
   git tag v${version}
   git push origin main --tags

@@ -91,7 +91,8 @@ git diff
 ```
 
 Release commits touch exactly: `CHANGELOG.md`, `package.json`,
-`bro/package.json`, `landing/package.json`, `landing/src/lib/changelog.ts`.
+`bro/package.json`, `bro/desktop/package.json`, `landing/package.json`,
+`landing/src/lib/changelog.ts`.
 
 **Stop here and show the user the notes + diff.** Committing, tagging and
 pushing are outward-facing — get explicit approval first (unless the user
@@ -105,7 +106,7 @@ its own Unreleased notes — merge yours under them), re-run the checks, then
 ship. Push `main` **first** and tag only after it succeeds, in one chain:
 
 ```bash
-git add CHANGELOG.md package.json bro/package.json landing/package.json landing/src/lib/changelog.ts
+git add CHANGELOG.md package.json bro/package.json bro/desktop/package.json landing/package.json landing/src/lib/changelog.ts
 git commit -m "Release vX.Y.Z"           # plus the session's attribution trailer
 git fetch origin && test -z "$(git log HEAD..origin/main --oneline)" \
   && git push origin main \
