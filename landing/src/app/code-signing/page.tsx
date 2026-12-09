@@ -104,9 +104,12 @@ export default function CodeSigningPage() {
             </h2>
             <ul className="mt-4 list-disc space-y-2 pl-5 text-sm leading-relaxed text-slate-400 marker:text-emerald-500/70">
               <li>
-                Only the Windows LazyBro executable,{" "}
-                <code className={CODE}>lazybro-windows-x64.exe</code>, built
-                from the public source in{" "}
+                The Windows command-line executable,{" "}
+                <code className={CODE}>lazybro-windows-x64.exe</code>, is the
+                file in the signing request. The Windows desktop installer,{" "}
+                <code className={CODE}>LazyBro-setup-windows-x64.exe</code>, is
+                not code-signed yet, so SmartScreen warns about it until a
+                release says otherwise. Both are built from the public source in{" "}
                 <a href={GITHUB_URL} className={LINK} target="_blank" rel="noopener noreferrer">
                   {GITHUB_URL.replace("https://", "")}
                 </a>

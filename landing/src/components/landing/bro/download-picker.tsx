@@ -9,12 +9,18 @@ import {
 } from "@/components/landing/bro/detect";
 import {
   getLazyBroBuild,
-  LAZYBRO_BUILDS,
+  LAZYBRO_APP_BUILDS,
+  LAZYBRO_CLI_BUILDS,
+  LAZYBRO_DEFAULT_APP,
   LAZYBRO_SHA256SUMS_URL,
+  type LazyBroBuild,
   type LazyBroBuildId,
   type LazyBroOs,
 } from "@/components/landing/bro/downloads";
-import { LAZYBRO_RELEASE_URL } from "@/components/landing/features-data";
+import {
+  LAZYBRO_LINUX_DEB_URL,
+  LAZYBRO_RELEASE_URL,
+} from "@/components/landing/features-data";
 
 type UserAgentDataLike = {
   platform?: string;
@@ -35,14 +41,14 @@ const HINTS: Record<
   { build: LazyBroBuildId; text: string; cta: string }
 > = {
   "intel-mac": {
-    build: "darwin-x64",
+    build: "macos-x64-app",
     text: "Intel Mac?",
-    cta: "Download the Intel build",
+    cta: "Download the Intel app",
   },
   "arm-linux": {
-    build: "linux-arm64",
-    text: "ARM computer (Raspberry Pi, Linux on Apple silicon)?",
-    cta: "Download the ARM64 build",
+    build: "linux-arm64-cli",
+    text: "ARM computer (Raspberry Pi, Linux on ARM servers)?",
+    cta: "Download the ARM64 command-line build",
   },
 };
 
@@ -50,12 +56,6 @@ const OS_TITLE: Record<LazyBroOs, string> = {
   linux: "Linux",
   macos: "macOS",
   windows: "Windows",
-};
-
-const DEFAULT_FILE: Record<LazyBroOs, string> = {
-  linux: "lazybro-linux-x64",
-  macos: "lazybro-darwin-arm64",
-  windows: "lazybro-windows-x64.exe",
 };
 
 const PRIMARY_BUTTON =
@@ -68,77 +68,204 @@ const CODE =
   "rounded-md bg-slate-950/80 px-1.5 py-0.5 font-mono text-[0.85em] text-emerald-100/90 break-all";
 
 const BLOCK =
-  "mt-4 block whitespace-pre-wrap break-all rounded-xl border border-white/[0.06] bg-slate-950/80 px-4 py-3 font-mono text-[12px] leading-relaxed text-slate-300";
+  "mt-3 block whitespace-pre-wrap break-all rounded-xl border border-white/[0.06] bg-slate-950/80 px-4 py-3 font-mono text-[12px] leading-relaxed text-slate-300";
 
-function nextSteps(os: LazyBroOs, file: string): ReactNode[] {
+const CALLOUT =
+  "rounded-xl border border-amber-300/40 bg-amber-300/[0.06] p-3";
+
+type Step = { text: ReactNode; important?: boolean };
+
+const MACOS_XATTR = "xattr -cr /Applications/LazyBro.app";
+
+/** Steps for the desktop app, by OS. */
+function appSteps(os: LazyBroOs, file: string): Step[] {
   switch (os) {
-    case "linux":
+    case "windows":
       return [
-        <>
-          Open a terminal in the folder you downloaded it to and make it
-          runnable: <code className={CODE}>chmod +x {file}</code>
-        </>,
-        <>
-          Start it with <code className={CODE}>./{file}</code>. If no page
-          appears, open <code className={CODE}>http://127.0.0.1:3789</code> in
-          your browser.
-        </>,
+        {
+          text: (
+            <>
+              Run <code className={CODE}>{file}</code> and follow the installer.
+            </>
+          ),
+        },
+        {
+          text: (
+            <>
+              If SmartScreen says <strong>Windows protected your PC</strong>,
+              that is expected: this build is not code-signed yet. Click{" "}
+              <strong>More info</strong>, then <strong>Run anyway</strong>. See
+              the{" "}
+              <Link href="/code-signing" className={LINK}>
+                code signing policy
+              </Link>
+              .
+            </>
+          ),
+        },
+        {
+          text: (
+            <>
+              LazyBro lives in the system tray, the icons next to the clock
+              (click the <strong>^</strong> arrow if it is hidden). Click its
+              icon to open the window.
+            </>
+          ),
+        },
       ];
     case "macos":
       return [
-        <>
-          Open Terminal in your Downloads folder and run{" "}
-          <code className={CODE}>chmod +x {file}</code>.
-        </>,
-        <>
-          If macOS blocks it, right-click the file and choose <strong>Open</strong>,
-          or run once:{" "}
-          <code className={CODE}>xattr -d com.apple.quarantine {file}</code>
-        </>,
-        <>
-          Start it with <code className={CODE}>./{file}</code>. If no page
-          appears, open <code className={CODE}>http://127.0.0.1:3789</code>.
-        </>,
+        {
+          text: (
+            <>
+              Open the <code className={CODE}>.dmg</code> and drag{" "}
+              <strong>LazyBro</strong> into <strong>Applications</strong>.
+            </>
+          ),
+        },
+        {
+          important: true,
+          text: (
+            <>
+              <strong>Before the first start:</strong> the app is not
+              notarized yet, so macOS may say it <strong>is damaged</strong> or{" "}
+              <strong>can&rsquo;t be opened</strong>. Open Terminal and run:
+              <code className={BLOCK}>{MACOS_XATTR}</code>
+              Then open LazyBro again from Applications.
+            </>
+          ),
+        },
+        {
+          text: (
+            <>
+              Alternative: if macOS shows an <strong>unverified developer</strong>{" "}
+              dialog instead, open <strong>System Settings → Privacy &amp; Security</strong>{" "}
+              and click <strong>Open Anyway</strong>.
+            </>
+          ),
+        },
       ];
-    case "windows":
+    case "linux":
       return [
-        <>Double-click <code className={CODE}>{file}</code>.</>,
-        <>
-          If SmartScreen says <strong>Windows protected your PC</strong>, that
-          is expected: this build is new and not code-signed yet. Click{" "}
-          <strong>More info</strong>, then <strong>Run anyway</strong>. See the{" "}
-          <Link href="/code-signing" className={LINK}>
-            code signing policy
-          </Link>
-          .
-        </>,
-        <>
-          LazyBro has no window. It runs in the background and opens its page
-          at <code className={CODE}>http://127.0.0.1:3789</code> in your
-          browser. Double-click the file again to reopen that tab.
-        </>,
-        <>
-          To stop LazyBro, click <strong>Quit LazyBro</strong> in its page.
-          Closing the tab does not stop it.
-        </>,
+        {
+          text: (
+            <>
+              Make the AppImage runnable:{" "}
+              <code className={CODE}>chmod +x {file}</code>
+            </>
+          ),
+        },
+        {
+          text: (
+            <>
+              Start it with <code className={CODE}>./{file}</code>. Or, on
+              Debian or Ubuntu, install the package instead:{" "}
+              <code className={CODE}>sudo apt install ./LazyBro-linux-x64.deb</code>
+            </>
+          ),
+        },
       ];
   }
 }
 
-function StepCard({ os, file }: { os: LazyBroOs; file: string }) {
-  const steps = nextSteps(os, file);
+/** Steps for the windowless command-line binary. */
+function cliSteps(os: LazyBroOs, file: string): Step[] {
+  const open = (
+    <>
+      open <code className={CODE}>http://127.0.0.1:3789</code> in your browser.
+    </>
+  );
+  if (os === "windows") {
+    return [
+      { text: <>Double-click <code className={CODE}>{file}</code>.</> },
+      {
+        text: (
+          <>
+            If SmartScreen says <strong>Windows protected your PC</strong>, click{" "}
+            <strong>More info</strong>, then <strong>Run anyway</strong> (the
+            build is not code-signed yet).
+          </>
+        ),
+      },
+      {
+        text: (
+          <>
+            It has no window. It runs in the background and opens its page at{" "}
+            <code className={CODE}>http://127.0.0.1:3789</code>. Double-click
+            the file again to reopen that tab. Click <strong>Quit LazyBro</strong>{" "}
+            in its page to stop it; closing the tab does not stop it.
+          </>
+        ),
+      },
+    ];
+  }
+  return [
+    {
+      text: (
+        <>
+          Make it runnable: <code className={CODE}>chmod +x {file}</code>
+        </>
+      ),
+    },
+    {
+      text: (
+        <>
+          Start it with <code className={CODE}>./{file}</code>. If no page
+          appears, {open}
+        </>
+      ),
+    },
+  ];
+}
+
+function stepsFor(build: LazyBroBuild): Step[] {
+  return build.kind === "cli"
+    ? cliSteps(build.os, build.file)
+    : appSteps(build.os, build.file);
+}
+
+function StepCard({ title, steps }: { title: string; steps: Step[] }) {
   return (
     <div className="rounded-2xl border border-white/[0.08] bg-white/[0.02] p-6">
-      <h3 className="text-base font-medium text-slate-100">{OS_TITLE[os]}</h3>
+      <h3 className="text-base font-medium text-slate-100">{title}</h3>
       <ol className="mt-4 space-y-3 text-sm leading-relaxed text-slate-400">
         {steps.map((step, i) => (
-          <li key={i} className="flex gap-3">
+          <li
+            key={i}
+            className={`flex gap-3 ${step.important ? CALLOUT : ""}`}
+          >
             <span className="font-mono text-xs text-emerald-300/80">{i + 1}</span>
-            <span className="min-w-0">{step}</span>
+            <span className="min-w-0">{step.text}</span>
           </li>
         ))}
       </ol>
     </div>
+  );
+}
+
+function BuildRow({ build, yours }: { build: LazyBroBuild; yours: boolean }) {
+  return (
+    <li>
+      <a
+        href={build.href}
+        className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-3 transition hover:border-emerald-400/30 hover:bg-emerald-400/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
+      >
+        <span className="min-w-0">
+          <span className="flex flex-wrap items-center gap-2 text-sm text-slate-200">
+            {build.label}
+            {yours ? (
+              <span className="rounded-full bg-emerald-400/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300 ring-1 ring-emerald-400/30">
+                Your system
+              </span>
+            ) : null}
+          </span>
+          <span className="mt-1 block break-all font-mono text-[11px] text-slate-500">
+            {build.file}
+          </span>
+        </span>
+        <span aria-hidden className="shrink-0 text-slate-500">↓</span>
+      </a>
+    </li>
   );
 }
 
@@ -187,9 +314,12 @@ export function DownloadPicker() {
   const guess = detection.ready ? detection.guess : null;
   const primary = guess ? getLazyBroBuild(guess.id) : null;
   const hint = guess?.hint ? HINTS[guess.hint] : null;
-  const stepOses: LazyBroOs[] = primary ? [primary.os] : ["linux", "macos", "windows"];
-  const stepFile = (os: LazyBroOs) =>
-    primary && primary.os === os ? primary.file : DEFAULT_FILE[os];
+  // Steps for the detected build only; otherwise one card per desktop app.
+  const stepBuilds: LazyBroBuild[] = primary
+    ? [primary]
+    : (["windows", "macos", "linux"] as const).map((os) =>
+        getLazyBroBuild(LAZYBRO_DEFAULT_APP[os]),
+      );
 
   return (
     <div className="space-y-16">
@@ -202,10 +332,25 @@ export function DownloadPicker() {
               Not right? Pick another system below.
             </p>
             <a href={primary.href} className={`mt-5 ${PRIMARY_BUTTON}`}>
-              Download for {primary.label}
+              Download for {OS_TITLE[primary.os]}
               <span aria-hidden>↓</span>
             </a>
             <p className="mt-3 break-all font-mono text-xs text-slate-500">{primary.file}</p>
+            {primary.kind === "app" && primary.os === "linux" ? (
+              <p className="mt-3 text-sm text-slate-400">
+                On Debian or Ubuntu you can use the{" "}
+                <a href={LAZYBRO_LINUX_DEB_URL} className={LINK}>
+                  .deb package
+                </a>{" "}
+                instead.
+              </p>
+            ) : null}
+            {primary.kind === "cli" ? (
+              <p className="mt-3 text-sm text-slate-400">
+                This is the command-line build: it has no window, so it suits
+                servers and machines without a desktop.
+              </p>
+            ) : null}
             {hint ? (
               <p className="mt-5 text-sm text-slate-400">
                 {hint.text}{" "}
@@ -228,6 +373,11 @@ export function DownloadPicker() {
             </a>
           </>
         )}
+        <p className="mt-6 rounded-xl border border-white/[0.06] bg-slate-950/50 px-4 py-3 text-[13px] leading-relaxed text-slate-400">
+          From this version on, the desktop app updates itself. If you already
+          run the old command-line binary, download the desktop app once; you
+          should not need to download it again.
+        </p>
       </div>
 
       {/* Next steps */}
@@ -239,14 +389,22 @@ export function DownloadPicker() {
           Next steps
         </h2>
         <p className="mt-3 max-w-2xl text-sm leading-relaxed text-slate-400">
-          LazyBro is one file, with no installer and no account. Run it on the
-          computer that will hold your friend&rsquo;s backups.
+          LazyBro has no account. Install it on the computer that will hold your
+          friend&rsquo;s backups, and leave it running.
         </p>
         <div
-          className={`mt-6 grid gap-5 ${stepOses.length > 1 ? "md:grid-cols-3" : ""}`}
+          className={`mt-6 grid gap-5 ${stepBuilds.length > 1 ? "md:grid-cols-3" : ""}`}
         >
-          {stepOses.map((os) => (
-            <StepCard key={os} os={os} file={stepFile(os)} />
+          {stepBuilds.map((build) => (
+            <StepCard
+              key={build.id}
+              title={
+                build.kind === "cli"
+                  ? `${OS_TITLE[build.os]} · command line`
+                  : OS_TITLE[build.os]
+              }
+              steps={stepsFor(build)}
+            />
           ))}
         </div>
         <div className="mt-5 rounded-2xl border border-white/[0.08] bg-white/[0.02] p-6">
@@ -288,36 +446,29 @@ export function DownloadPicker() {
           Other systems
         </h2>
         <p className="mt-3 max-w-2xl text-sm leading-relaxed text-slate-400">
-          Every build is the same LazyBro. Pick the one that matches the computer
-          you&rsquo;re installing on.
+          The desktop app is the one most people want. Pick the file that matches
+          the computer you&rsquo;re installing on.
         </p>
-        <ul className="mt-6 grid gap-3 sm:grid-cols-2">
-          {LAZYBRO_BUILDS.map((build) => {
-            const yours = primary?.id === build.id;
-            return (
-              <li key={build.id}>
-                <a
-                  href={build.href}
-                  className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-3 transition hover:border-emerald-400/30 hover:bg-emerald-400/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300"
-                >
-                  <span className="min-w-0">
-                    <span className="flex flex-wrap items-center gap-2 text-sm text-slate-200">
-                      {build.label}
-                      {yours ? (
-                        <span className="rounded-full bg-emerald-400/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300 ring-1 ring-emerald-400/30">
-                          Your system
-                        </span>
-                      ) : null}
-                    </span>
-                    <span className="mt-1 block break-all font-mono text-[11px] text-slate-500">
-                      {build.file}
-                    </span>
-                  </span>
-                  <span aria-hidden className="shrink-0 text-slate-500">↓</span>
-                </a>
-              </li>
-            );
-          })}
+
+        <h3 className="mt-8 text-base font-medium text-slate-200">Desktop app</h3>
+        <ul className="mt-3 grid gap-3 sm:grid-cols-2">
+          {LAZYBRO_APP_BUILDS.map((build) => (
+            <BuildRow key={build.id} build={build} yours={primary?.id === build.id} />
+          ))}
+        </ul>
+
+        <h3 className="mt-8 text-base font-medium text-slate-200">
+          Command line / server (no window)
+        </h3>
+        <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-500">
+          For servers and headless machines, and for Linux ARM64, which has no
+          desktop app yet. These run without a window and open their page at{" "}
+          <code className={CODE}>http://127.0.0.1:3789</code>.
+        </p>
+        <ul className="mt-3 grid gap-3 sm:grid-cols-2">
+          {LAZYBRO_CLI_BUILDS.map((build) => (
+            <BuildRow key={build.id} build={build} yours={primary?.id === build.id} />
+          ))}
         </ul>
       </section>
 
@@ -344,8 +495,9 @@ export function DownloadPicker() {
         </code>
         <p className="mt-4 text-sm leading-relaxed text-slate-400">
           On Windows, run{" "}
-          <code className={CODE}>certutil -hashfile lazybro-windows-x64.exe SHA256</code>{" "}
-          and compare the result with the matching line.
+          <code className={CODE}>certutil -hashfile LazyBro-setup-windows-x64.exe SHA256</code>{" "}
+          and compare the result with the matching line. For the command-line
+          build, use <code className={CODE}>lazybro-windows-x64.exe</code>.
         </p>
         <p className="mt-5 text-sm">
           <a href={LAZYBRO_RELEASE_URL} className={LINK}>

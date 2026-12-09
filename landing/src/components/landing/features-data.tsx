@@ -405,7 +405,7 @@ export const detailedFeatures: readonly DetailedFeature[] = [
       "Removing a friend keeps their copies for 7 days (grace period) unless you delete them now. The friend sees \"friend disconnected\" instead of silent errors.",
       "New backups and restores only move while the friend's LazyBro is running. Restores are as fast as the friend's upload. Your LazyBackup needs an address LazyBro can reach (HTTPS URL or Tailscale). LB↔LB pairs need URLs on both sides.",
       "Restore/download while the blob is still on the peer returns HTTP 202 (waiting). Keep LazyBro running so the recall can finish. This is not a backup failure.",
-      "Download LazyBro: https://github.com/Ceneka/lazybackup/releases/tag/lazybro (linux-x64, linux-arm64, darwin-arm64, darwin-x64, windows-x64).",
+      "Download LazyBro: https://github.com/Ceneka/lazybackup/releases/tag/lazybro. The desktop app is the default for Windows, macOS and Linux (x64); command-line binaries are there for servers and Linux ARM64.",
     ],
     Icon: IconUsers,
   },
@@ -578,11 +578,23 @@ export const SITE_URL = "https://lazy.zic.ar";
 export const DOCKER_IMAGE = "ghcr.io/ceneka/lazybackup:latest";
 /** Floating GitHub Release updated by Publish LazyBro (not the repo “latest”). */
 export const LAZYBRO_RELEASE_URL = `${GITHUB_URL}/releases/tag/lazybro`;
-export const LAZYBRO_LINUX_URL = `${GITHUB_URL}/releases/download/lazybro/lazybro-linux-x64`;
-export const LAZYBRO_LINUX_ARM64_URL = `${GITHUB_URL}/releases/download/lazybro/lazybro-linux-arm64`;
-export const LAZYBRO_MACOS_ARM64_URL = `${GITHUB_URL}/releases/download/lazybro/lazybro-darwin-arm64`;
-export const LAZYBRO_MACOS_X64_URL = `${GITHUB_URL}/releases/download/lazybro/lazybro-darwin-x64`;
-export const LAZYBRO_WINDOWS_URL = `${GITHUB_URL}/releases/download/lazybro/lazybro-windows-x64.exe`;
+/**
+ * Asset names come from the `files:` list of the release step in
+ * `.github/workflows/publish-lazybro.yml`. `src/lib/bro/release-assets.test.ts`
+ * fails if any of these URLs points at a name the workflow does not publish.
+ */
+/** Desktop app (tray + window). Primary downloads. */
+export const LAZYBRO_WINDOWS_URL = `${GITHUB_URL}/releases/download/lazybro/LazyBro-setup-windows-x64.exe`;
+export const LAZYBRO_MACOS_ARM64_URL = `${GITHUB_URL}/releases/download/lazybro/LazyBro-macos-arm64.dmg`;
+export const LAZYBRO_MACOS_X64_URL = `${GITHUB_URL}/releases/download/lazybro/LazyBro-macos-x64.dmg`;
+export const LAZYBRO_LINUX_URL = `${GITHUB_URL}/releases/download/lazybro/LazyBro-linux-x64.AppImage`;
+export const LAZYBRO_LINUX_DEB_URL = `${GITHUB_URL}/releases/download/lazybro/LazyBro-linux-x64.deb`;
+/** Command-line binaries (no window): servers, headless machines, Linux ARM64. */
+export const LAZYBRO_CLI_LINUX_X64_URL = `${GITHUB_URL}/releases/download/lazybro/lazybro-linux-x64`;
+export const LAZYBRO_CLI_LINUX_ARM64_URL = `${GITHUB_URL}/releases/download/lazybro/lazybro-linux-arm64`;
+export const LAZYBRO_CLI_MACOS_ARM64_URL = `${GITHUB_URL}/releases/download/lazybro/lazybro-darwin-arm64`;
+export const LAZYBRO_CLI_MACOS_X64_URL = `${GITHUB_URL}/releases/download/lazybro/lazybro-darwin-x64`;
+export const LAZYBRO_CLI_WINDOWS_URL = `${GITHUB_URL}/releases/download/lazybro/lazybro-windows-x64.exe`;
 
 /** Default Open Graph / Twitter share image (landing public/og.png, 1200×630). */
 export const OG_IMAGE = {

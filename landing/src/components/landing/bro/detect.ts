@@ -48,20 +48,20 @@ export function guessLazyBroBuild(signals: PlatformSignals): BuildGuess | null {
 
   const family = familyOf(platform, ua);
 
-  if (family === "windows") return { id: "windows-x64" };
+  if (family === "windows") return { id: "windows-app" };
 
   if (family === "mac") {
-    if (arch === "arm") return { id: "darwin-arm64" };
-    if (arch === "x86") return { id: "darwin-x64" };
+    if (arch === "arm") return { id: "macos-arm64-app" };
+    if (arch === "x86") return { id: "macos-x64-app" };
     // Safari and Firefox don't expose the CPU architecture, and every Mac
     // since late 2020 is Apple Silicon, so guess that and offer Intel too.
-    return { id: "darwin-arm64", hint: "intel-mac" };
+    return { id: "macos-arm64-app", hint: "intel-mac" };
   }
 
   if (family === "linux") {
-    if (arch === "arm" || /aarch64|arm64/i.test(ua)) return { id: "linux-arm64" };
-    if (arch === "x86") return { id: "linux-x64" };
-    return { id: "linux-x64", hint: "arm-linux" };
+    if (arch === "arm" || /aarch64|arm64/i.test(ua)) return { id: "linux-arm64-cli" };
+    if (arch === "x86") return { id: "linux-x64-app" };
+    return { id: "linux-x64-app", hint: "arm-linux" };
   }
 
   return null;
