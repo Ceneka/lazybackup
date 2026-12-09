@@ -24,6 +24,40 @@ export const changelogEntries: readonly ChangelogEntry[] = [
     "sections": []
   },
   {
+    "id": "0-6-0",
+    "title": "0.6.0",
+    "date": "2026-12-09",
+    "sections": [
+      {
+        "heading": "Added",
+        "items": [
+          "LazyBro desktop app — LazyBro is now a real app on Windows (installer), macOS (.dmg) and Linux (AppImage / .deb): a tray icon (Open, Sync now, Install update, Quit), its own window instead of a browser tab, and native folder pickers. It updates itself from this version on; anyone on the old LazyBro download needs to install the app once from lazy.zic.ar/bro/download. The command-line builds stay available for servers.",
+          "My backups in LazyBro — your friend can now back up their own folders to your LazyBackup. Folders are encrypted on their computer before upload (only they hold the key), split into parts, kept as versions (keep N) on a daily or every-N-hours schedule, and can be restored to any folder. Files that are locked or vanish while packing become warnings, not failures.",
+          "Backup key wizard — LazyBro walks your friend through saving their backup key (a passphrase-protected file or a copy for a password manager) and proves it worked by re-opening the file or pasting the key back. After a reinstall, importing the key recovers the folders and versions already stored on the host.",
+          "\"Their backups here\" on the Bro Space card — see how much a LazyBro stores on this host (folders, versions, size, last upload), pause new uploads, cap the space they may use, or purge what they stored.",
+          "Direct or relay, explained — server-to-server runs record whether they went direct or through this host and why (History badge), and Validate says up front which way every run will go."
+        ]
+      },
+      {
+        "heading": "Fixed",
+        "items": [
+          "Almost-full servers can be backed up — Docker volume and database backups stream straight to this host over SSH instead of writing the archive to the source server's /tmp first; restores stream back the same way (#67).",
+          "Server-to-server relay works again — relayed runs failed with \"Not connected to server\" because the SSH sessions closed before the copy.",
+          "Local database dumps no longer hang — a fast pg_dump / mysqldump could leave the run stuck in \"running\" forever.",
+          "LazyBro no longer closes silently when an old copy is running — the new app takes over or tells you what holds its port, instead of exiting.",
+          "Forms — the SSH port field can be cleared while typing, forms are no longer stretched on wide screens, and a few mobile screens no longer scroll sideways."
+        ]
+      },
+      {
+        "heading": "Changed",
+        "items": [
+          "LazyBro's page was rebuilt — new responsive interface that fits the app window and small screens.",
+          "Bro Space hardening — tighter limits on what a LazyBro can store (object count includes folders, inode floor, key length/depth), a LazyBro's stable id is stored only as a hash, and re-pairing never swaps a LazyBro for a full LazyBackup or the reverse."
+        ]
+      }
+    ]
+  },
+  {
     "id": "0-5-2",
     "title": "0.5.2",
     "date": "2026-12-03",
