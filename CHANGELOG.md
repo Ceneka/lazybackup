@@ -11,6 +11,14 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-09
+
+### Fixed
+
+- **Docker image for 0.6.0** — the 0.6.0 tag published LazyBro but not the
+  LazyBackup image (a release check failed inside the Alpine test image).
+  0.6.1 is the first image with every 0.6.0 change; see the 0.6.0 notes below.
+
 ## [0.6.0] - 2026-12-09
 
 ### Added
@@ -717,7 +725,7 @@ optional `remote_exec`.
    ignored) and opens a GitHub Release from that changelog section. Landing
    `/changelog` syncs on the next landing build.
 
-[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.6.1...HEAD
 [0.2.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.0
 [0.2.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.1
 [0.2.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.2
@@ -735,3 +743,4 @@ optional `remote_exec`.
 [0.5.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.5.0
 [0.5.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.5.2
 [0.6.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.6.0
+[0.6.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.6.1

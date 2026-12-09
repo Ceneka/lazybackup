@@ -24,6 +24,19 @@ export const changelogEntries: readonly ChangelogEntry[] = [
     "sections": []
   },
   {
+    "id": "0-6-1",
+    "title": "0.6.1",
+    "date": "2026-12-09",
+    "sections": [
+      {
+        "heading": "Fixed",
+        "items": [
+          "Docker image for 0.6.0 — the 0.6.0 tag published LazyBro but not the LazyBackup image (a release check failed inside the Alpine test image). 0.6.1 is the first image with every 0.6.0 change; see the 0.6.0 notes below."
+        ]
+      }
+    ]
+  },
+  {
     "id": "0-6-0",
     "title": "0.6.0",
     "date": "2026-12-09",
