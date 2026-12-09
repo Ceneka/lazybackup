@@ -5,6 +5,7 @@ import {
   AlertTriangleIcon,
   ClockIcon,
   HardDriveIcon,
+  KeyRoundIcon,
   PencilIcon,
   Trash2Icon,
   UploadIcon,
@@ -12,11 +13,7 @@ import {
 import Link from "next/link"
 import { useState } from "react"
 
-import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
-} from "@/components/ui/alert"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -58,12 +55,10 @@ const TONE_BADGE: Record<PeerStatusTone, string> = {
   online:
     "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300",
   idle: "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300",
-  never:
-    "border-border bg-muted text-muted-foreground dark:bg-muted/50",
+  never: "border-border bg-muted text-muted-foreground dark:bg-muted/50",
   attention:
     "border-destructive/30 bg-destructive/10 text-destructive dark:border-destructive/40",
-  revoked:
-    "border-border bg-muted text-muted-foreground dark:bg-muted/50",
+  revoked: "border-border bg-muted text-muted-foreground dark:bg-muted/50",
 }
 
 const TONE_DOT: Record<PeerStatusTone, string> = {
@@ -91,9 +86,14 @@ export type PeerHealthCardProps = {
   /** Pass one sync now; shown only for full-LazyBackup peers we pull from. */
   onSyncNow?: (peerId: string) => Promise<unknown>
   /** LazyBro friends only: "Their backups here" controls (omit to hide the section). */
-  onSetStoreLimit?: (peerId: string, storeLimitGb: number | null) => Promise<unknown>
+  onSetStoreLimit?: (
+    peerId: string,
+    storeLimitGb: number | null,
+  ) => Promise<unknown>
   onSetAcceptBackups?: (peerId: string, enabled: boolean) => Promise<unknown>
   onPurgeStoredBackups?: (peerId: string) => Promise<unknown>
+  /** Opens the recovery kit for this friend (active friends only). */
+  onRecoveryKit?: (peerId: string) => void
 }
 
 /**
@@ -111,6 +111,7 @@ export function PeerHealthCard({
   onSetStoreLimit,
   onSetAcceptBackups,
   onPurgeStoredBackups,
+  onRecoveryKit,
 }: PeerHealthCardProps) {
   const now = Date.now()
   const friend = peer.name?.trim() || "your friend"
@@ -122,7 +123,8 @@ export function PeerHealthCard({
     peer.status === "revoked" && peer.remoteDisconnectedAt
       ? new Date(peer.remoteDisconnectedAt)
       : null
-  const pullsFromPeer = active && kind === "LazyBackup" && peer.transport === "mailbox"
+  const pullsFromPeer =
+    active && kind === "LazyBackup" && peer.transport === "mailbox"
   const showTheirBackups =
     active &&
     kind === "LazyBro app" &&
@@ -227,20 +229,20 @@ export function PeerHealthCard({
               {kind}
             </Badge>
           </div>
-          <p className="text-xs text-muted-foreground">
-            {active
-              ? "Backups are encrypted before they leave this machine."
-              : friendDisconnectedAt
+          {active ? null : (
+            <p className="text-xs text-muted-foreground">
+              {friendDisconnectedAt
                 ? `${friend} disconnected on ${format(friendDisconnectedAt, "MMM d, yyyy")}. Backups stored on their computer can’t be reached from here anymore. Remove this connection to clear it.`
                 : "This connection is disconnected. Files already on their disk remain there."}
-          </p>
+            </p>
+          )}
         </div>
 
         <span
           title={lastSeenAbsolute}
           className={cn(
             "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium",
-            TONE_BADGE[status.tone]
+            TONE_BADGE[status.tone],
           )}
         >
           <span
@@ -252,26 +254,30 @@ export function PeerHealthCard({
       </div>
 
       <div className="space-y-4">
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm">
-            <span className="flex items-center gap-1.5">
-              <HardDriveIcon className="h-3.5 w-3.5 text-muted-foreground" />
-              Space {friend} uses on this disk
-            </span>
-            <span className="text-xs text-muted-foreground tabular-nums">
-              {formatBytesShort(peer.usedBytes)} of{" "}
-              {formatBytesShort(peer.quotaBytes)}
-            </span>
+        {showTheirBackups ? null : (
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm">
+              <span className="flex items-center gap-1.5">
+                <HardDriveIcon className="h-3.5 w-3.5 text-muted-foreground" />
+                <span className="font-medium">
+                  Space {friend} uses on this disk
+                </span>
+              </span>
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {formatBytesShort(peer.usedBytes)} of{" "}
+                {formatBytesShort(peer.quotaBytes)}
+              </span>
+            </div>
+            <Progress
+              value={usedPct}
+              aria-label={`Space ${friend} uses on this disk`}
+            />
           </div>
-          <Progress
-            value={usedPct}
-            aria-label={`Space ${friend} uses on this disk`}
-          />
-        </div>
+        )}
 
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm">
-            <span className="flex items-center gap-1.5">
+            <span className="flex items-center gap-1.5 font-medium">
               <UploadIcon className="h-3.5 w-3.5 text-muted-foreground" />
               Your backups on {friend}’s disk
             </span>
@@ -356,9 +362,9 @@ export function PeerHealthCard({
         />
       ) : null}
 
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-2 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
         {active ? (
-          <Button asChild className="w-full sm:w-auto">
+          <Button asChild size="sm" className="w-full sm:w-auto">
             <Link href={`/backups/new?peerId=${encodeURIComponent(peer.id)}`}>
               Back up to {friend}
             </Link>
@@ -367,11 +373,12 @@ export function PeerHealthCard({
           <span />
         )}
 
-        <div className="grid grid-cols-2 gap-2 sm:flex">
+        <div className="flex flex-wrap items-center justify-end gap-1">
           {pullsFromPeer && onSyncNow ? (
             <LoadingButton
               type="button"
-              variant="outline"
+              variant="ghost"
+              size="sm"
               isLoading={syncing}
               loadingText="Syncing…"
               onClick={async () => {
@@ -386,15 +393,33 @@ export function PeerHealthCard({
               Sync now
             </LoadingButton>
           ) : null}
+          {active && onRecoveryKit ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => onRecoveryKit(peer.id)}
+            >
+              <KeyRoundIcon className="h-4 w-4" />
+              Recovery kit
+            </Button>
+          ) : null}
           {active ? (
-            <Button type="button" variant="outline" onClick={openRename}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={openRename}
+            >
               <PencilIcon className="h-4 w-4" />
               Rename
             </Button>
           ) : null}
           <Button
             type="button"
-            variant="destructive"
+            variant="ghost"
+            size="sm"
+            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
             onClick={() => setRemoveOpen(true)}
           >
             <Trash2Icon className="h-4 w-4" />
@@ -404,7 +429,8 @@ export function PeerHealthCard({
             <Button
               type="button"
               variant="outline"
-              className="col-span-2 border-destructive/40 text-destructive hover:text-destructive sm:col-span-1"
+              size="sm"
+              className="border-destructive/40 text-destructive hover:text-destructive"
               onClick={() => setRevokeOpen(true)}
             >
               Revoke access

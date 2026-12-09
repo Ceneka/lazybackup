@@ -1,7 +1,6 @@
 "use client"
 
 import {
-  KeyRoundIcon,
   NetworkIcon,
   Settings2Icon,
   UserPlusIcon,
@@ -198,29 +197,18 @@ export function BroSpaceSettingsPanel() {
 
                 <div className="space-y-3">
                   {activePeers.map((peer) => (
-                    <div key={peer.id} className="space-y-1">
-                      <PeerHealthCard
-                        peer={peer}
-                        onRename={renamePeer}
-                        onRemove={removePeer}
-                        onRevoke={revokePeer}
-                        onSyncNow={syncNow}
-                        onSetStoreLimit={setStoreLimit}
-                        onSetAcceptBackups={setAcceptBackups}
-                        onPurgeStoredBackups={purgeStoredBackups}
-                      />
-                      <div className="flex justify-end">
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setKitPeer({ id: peer.id, name: peer.name })}
-                        >
-                          <KeyRoundIcon className="h-4 w-4" />
-                          Recovery kit
-                        </Button>
-                      </div>
-                    </div>
+                    <PeerHealthCard
+                      key={peer.id}
+                      peer={peer}
+                      onRename={renamePeer}
+                      onRemove={removePeer}
+                      onRevoke={revokePeer}
+                      onSyncNow={syncNow}
+                      onSetStoreLimit={setStoreLimit}
+                      onSetAcceptBackups={setAcceptBackups}
+                      onPurgeStoredBackups={purgeStoredBackups}
+                      onRecoveryKit={() => setKitPeer({ id: peer.id, name: peer.name })}
+                    />
                   ))}
                 </div>
               </>
