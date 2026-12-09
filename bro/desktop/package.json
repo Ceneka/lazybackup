@@ -1,0 +1,17 @@
+{
+  "name": "lazybro-desktop",
+  "version": "0.5.2",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "LazyBro desktop shell: tray icon and native window around the LazyBro sidecar.",
+  "scripts": {
+    "sidecar": "bun run scripts/prepare-sidecar.ts",
+    "tauri": "tauri",
+    "build": "bun run sidecar && tauri build",
+    "dev": "bun run sidecar && tauri dev"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

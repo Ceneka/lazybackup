@@ -34,6 +34,21 @@ export type PeerSummary = {
   remoteDisconnectedAt?: string | null
   /** Removed friends only: their stored copies are deleted after this (ISO). */
   purgeAfter?: string | null
+  /** Bytes this friend may store here: agreed quota, lowered by the owner cap. */
+  storeLimitBytes?: number
+  /** Owner cap in bytes; null/absent = the agreed quota applies. */
+  storeLimitCustomBytes?: number | null
+  /** Owner switch: false pauses this friend's uploads here. */
+  acceptBackups?: boolean
+  /** What a LazyBro friend stores on this host (from the peer's v1/ namespace). */
+  storedBy?: PeerStoredBy
+}
+
+export type PeerStoredBy = {
+  folders: number
+  versions: number
+  bytes: number
+  lastUploadAt: string | null
 }
 
 export type PeerInviteSummary = {
@@ -279,6 +294,44 @@ export function usePeers(options?: { wizardOpen?: boolean }) {
     onError: (e: Error) => toast.error(e.message),
   })
 
+  /** Owner cap on what a LazyBro friend stores here; null = the agreed quota. */
+  const setStoreLimit = useMutation({
+    mutationFn: (input: { peerId: string; storeLimitGb: number | null }) =>
+      post({ action: "setStoreLimit", ...input }),
+    onSuccess: (_data, input) => {
+      invalidate()
+      toast.success(
+        input.storeLimitGb == null
+          ? "Limit reset to the agreed space"
+          : `Limit set to ${input.storeLimitGb} GB`
+      )
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  /** Pause or resume accepting a LazyBro friend's backups here. */
+  const setAcceptBackups = useMutation({
+    mutationFn: (input: { peerId: string; enabled: boolean }) =>
+      post({ action: "setAcceptBackups", ...input }),
+    onSuccess: (_data, input) => {
+      invalidate()
+      toast.success(
+        input.enabled ? "Accepting their backups again" : "Paused their backups here"
+      )
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  /** Delete everything the friend stored here (their folders and versions). */
+  const purgeStoredBackups = useMutation({
+    mutationFn: (peerId: string) => post({ action: "purgeStoredBackups", peerId }),
+    onSuccess: () => {
+      invalidate()
+      toast.success("Their backups here were deleted")
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
   /** Clears the peer's sync backoff and runs one pass now (full-LB peers only do work). */
   const syncNow = useMutation({
     mutationFn: (peerId: string) =>
@@ -302,6 +355,9 @@ export function usePeers(options?: { wizardOpen?: boolean }) {
     renamePeer,
     removePeer,
     purgePeer,
+    setStoreLimit,
+    setAcceptBackups,
+    purgeStoredBackups,
   }
 }
 

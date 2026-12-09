@@ -300,6 +300,18 @@ export const peers = sqliteTable('peers', {
   inventoryRequestedAt: integer('inventory_requested_at', { mode: 'timestamp_ms' }),
   /** When the friend last reported its object inventory for this peer. */
   inventoryReportedAt: integer('inventory_reported_at', { mode: 'timestamp_ms' }),
+  /**
+   * Owner cap on bytes the friend may store here, in bytes. NULL = same as the
+   * agreed quota. Effective limit = min(quotaBytes, storeLimitBytes ?? quotaBytes).
+   */
+  storeLimitBytes: integer('store_limit_bytes'),
+  /** Owner switch: 0 pauses new uploads (403); reads and deletes still work. */
+  acceptBackups: integer('accept_backups', { mode: 'boolean' }).notNull().default(true),
+  /**
+   * Stable client id a LazyBro sends on pairing (base64url, 43 chars). Lets a
+   * re-pair reuse this row (and its stored namespace) even if the friend's peer id changes.
+   */
+  remoteClientId: text('remote_client_id'),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });

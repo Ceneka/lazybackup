@@ -26,8 +26,10 @@ import {
   generatePeerToken,
   hashInviteSecret,
   hashPeerToken,
+  hashRemoteClientId,
   type InvitePayload,
 } from './tokens';
+import { isLazybroPeer } from './store-policy';
 import {
   INSTANCE_BASE_URL_KEY,
   PEER_REMOVED_GRACE_MS,
@@ -200,6 +202,58 @@ async function findExistingPeerForRemote(options: {
       where: eq(peers.remoteBaseUrl, options.remoteBaseUrl),
     });
     if (byUrl) return byUrl;
+  }
+  return null;
+}
+
+/**
+ * Inviter side: which existing row (if any) a pairing request re-attaches to.
+ *
+ * - A LazyBro that presents its client id re-attaches only to a row that is no
+ *   longer live (revoked/removed: it disconnected and came back). A live row is
+ *   never taken over, so a second holder of the invite cannot replace it.
+ * - Without a matching client id, a row sharing the peer id is reclaimed only
+ *   when it predates client ids (adopting it gains the id). A row that holds a
+ *   client id is a different install: the request becomes a new friend.
+ * - Requests without a client id (older clients) keep matching by peer id.
+ * - Kind is sticky: a LazyBro (no remote URL) never matches a full LazyBackup
+ *   row and vice versa, so the acceptor cannot change which kind a row is.
+ */
+async function findInviterPeerMatch(options: {
+  mode: 'client' | 'host';
+  clientIdHash: string | null;
+  remotePeerId: string;
+  remoteBaseUrl: string;
+}): Promise<typeof peers.$inferSelect | null> {
+  const wantLazybro = options.mode === 'client';
+  const sameKind = (row: typeof peers.$inferSelect) => isLazybroPeer(row) === wantLazybro;
+
+  if (options.clientIdHash) {
+    const byClient = await db.query.peers.findFirst({
+      where: eq(peers.remoteClientId, options.clientIdHash),
+    });
+    if (byClient) {
+      return byClient.status !== 'active' && sameKind(byClient) ? byClient : null;
+    }
+  }
+
+  if (options.remotePeerId) {
+    const candidates = await db.query.peers.findMany({
+      where: eq(peers.remotePeerId, options.remotePeerId),
+    });
+    // A row that already holds a client id is only ever reached through that id.
+    // Without one, only a legacy row (no client id yet) can be adopted by peer id.
+    const hit = candidates.find(
+      (row) => sameKind(row) && (!options.clientIdHash || !row.remoteClientId)
+    );
+    if (hit) return hit;
+  }
+
+  if (options.remoteBaseUrl) {
+    const byUrl = await db.query.peers.findFirst({
+      where: eq(peers.remoteBaseUrl, options.remoteBaseUrl),
+    });
+    if (byUrl && sameKind(byUrl)) return byUrl;
   }
   return null;
 }
@@ -674,6 +728,8 @@ export async function completePairFromAcceptor(body: {
     label: string;
     inboundToken: string;
     quotaBytes: number;
+    /** Stable LazyBro client id (base64url, 43 chars). Optional for older clients. */
+    clientId?: string;
   };
 }): Promise<{
   peerId: string;
@@ -730,9 +786,15 @@ export async function completePairFromAcceptor(body: {
   const ourBase = invite.localBaseUrl;
   const storedAcceptorUrl = mode === 'client' ? '' : acceptorUrl;
 
-  // Re-pairing the same remote instance updates its row instead of creating a
-  // duplicate (the acceptor may have rotated its token/keys).
-  const existing = await findExistingPeerForRemote({
+  // Re-pairing a disconnected friend updates its row instead of creating a
+  // duplicate (the acceptor may have rotated its token/keys). See
+  // findInviterPeerMatch for when a row is matched.
+  const clientIdHash = body.acceptor.clientId
+    ? hashRemoteClientId(body.acceptor.clientId)
+    : null;
+  const existing = await findInviterPeerMatch({
+    mode,
+    clientIdHash,
     remotePeerId: body.acceptor.peerId,
     remoteBaseUrl: storedAcceptorUrl,
   });
@@ -741,6 +803,8 @@ export async function completePairFromAcceptor(body: {
     name: body.acceptor.label || 'Bro',
     remoteBaseUrl: storedAcceptorUrl,
     remotePeerId: body.acceptor.peerId,
+    // Only set when the friend sends one (stored as a hash); an old client keeps the stored value.
+    ...(clientIdHash ? { remoteClientId: clientIdHash } : {}),
     outboundToken: body.acceptor.inboundToken,
     inboundToken: ourInbound.token,
     inboundTokenHash: ourInbound.hash,
@@ -931,4 +995,38 @@ export async function markRemoteDisconnected(peerId: string): Promise<void> {
       updatedAt: now,
     })
     .where(eq(peers.id, peerId));
+}
+
+/** Owner cap on what a friend may store here (GB → bytes); null restores the agreed quota. */
+export async function setPeerStoreLimit(
+  peerId: string,
+  storeLimitGb: number | null
+): Promise<PeerPublic | null> {
+  const row = await db.query.peers.findFirst({ where: eq(peers.id, peerId) });
+  if (!row) return null;
+  const storeLimitBytes = storeLimitGb == null ? null : gbToBytes(storeLimitGb);
+  const [updated] = await db
+    .update(peers)
+    .set({ storeLimitBytes, updatedAt: new Date() })
+    .where(eq(peers.id, peerId))
+    .returning();
+  return updated ? redactPeer(updated) : null;
+}
+
+/** Owner switch: `false` makes the friend's uploads fail with 403 until re-enabled. */
+export async function setPeerAcceptBackups(
+  peerId: string,
+  enabled: boolean
+): Promise<PeerPublic | null> {
+  const [updated] = await db
+    .update(peers)
+    .set({ acceptBackups: enabled, updatedAt: new Date() })
+    .where(eq(peers.id, peerId))
+    .returning();
+  return updated ? redactPeer(updated) : null;
+}
+
+export async function findPeerRow(peerId: string): Promise<typeof peers.$inferSelect | null> {
+  const row = await db.query.peers.findFirst({ where: eq(peers.id, peerId) });
+  return row ?? null;
 }

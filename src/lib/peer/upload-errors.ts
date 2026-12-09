@@ -19,6 +19,7 @@ export function publicUploadErrorMessage(error: unknown): {
   const message = error instanceof Error ? error.message : '';
   const safe =
     /quota exceeded/i.test(message) ||
+    /Peer object limit reached/i.test(message) ||
     /^Invalid object key$/.test(message) ||
     /^Recall not found$/.test(message) ||
     /^Recall is (expired|not ready|consumed|failed)/i.test(message) ||

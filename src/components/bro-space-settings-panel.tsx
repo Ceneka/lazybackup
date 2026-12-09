@@ -133,6 +133,15 @@ export function BroSpaceSettingsPanel() {
   const revokePeer = async (peerId: string) => {
     await peers.revokePeer.mutateAsync(peerId)
   }
+  const setStoreLimit = async (peerId: string, storeLimitGb: number | null) => {
+    await peers.setStoreLimit.mutateAsync({ peerId, storeLimitGb })
+  }
+  const setAcceptBackups = async (peerId: string, enabled: boolean) => {
+    await peers.setAcceptBackups.mutateAsync({ peerId, enabled })
+  }
+  const purgeStoredBackups = async (peerId: string) => {
+    await peers.purgeStoredBackups.mutateAsync(peerId)
+  }
   const syncNow = async (peerId: string) => {
     await peers.syncNow.mutateAsync(peerId)
   }
@@ -196,6 +205,9 @@ export function BroSpaceSettingsPanel() {
                         onRemove={removePeer}
                         onRevoke={revokePeer}
                         onSyncNow={syncNow}
+                        onSetStoreLimit={setStoreLimit}
+                        onSetAcceptBackups={setAcceptBackups}
+                        onPurgeStoredBackups={purgeStoredBackups}
                       />
                       <div className="flex justify-end">
                         <Button

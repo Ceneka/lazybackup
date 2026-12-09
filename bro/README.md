@@ -45,9 +45,39 @@ When you’re connected, a short guided flow walks you through the folder, start
 
 - Keep LazyBro running (or let it start at login). Restores and new backups only move while it’s open.
 - The status header at the top tells you whether the connection is healthy, and shows what LazyBro is doing right now: checking in, downloading a backup (with progress), removing an old copy, or idle.
-- **Overview** lists the backups your friend has stored here. **Settings** holds the folder, start at login, transfer speed, your name and disconnect. **About** has the version, the log file and Quit.
+- **Overview** lists the backups your friend has stored here. **My backups** backs up your own folders (see below). **Settings** holds the folder, start at login, transfer speed, your name, your backup key and disconnect. **About** has the version, the log file and Quit.
 - Your friend never sees the contents of what’s stored — only encrypted files.
 - If your friend’s LazyBackup is offline for a bit, LazyBro quietly retries.
+
+## My backups
+
+LazyBro can also back up your own folders to the same friend’s LazyBackup. Each backup is encrypted on this computer before it leaves, and only your backup key opens it.
+
+- **Add folder** — pick a folder, optionally give it a name, choose when it backs up (every day at a time you pick, or every few hours) and how many versions to keep (1 to 100, 3 by default).
+- **Back up now** starts a backup straight away and shows its progress. Backups and restores run one at a time.
+- **Versions** lists the copies your friend stores for that folder. **Restore…** writes a copy into a new or empty folder you choose. LazyBro never writes over files you already have. **Delete** removes one copy.
+- **Remove** takes a folder off the list. If the folder has copies on your friend’s LazyBackup, LazyBro asks what to do with them: **Remove and delete its backups on {host}** (the default; it can’t be undone), or **Remove from this list but keep the backups on {host}**. Kept backups stay there until you bring them back with **Look for my backups** (see below). Your files on this computer are never touched.
+- After each new backup, the oldest copies beyond the number you keep are removed from your friend’s LazyBackup.
+- After a failed backup the folder shows **Will retry at HH:MM**: the scheduled backup is retried after a short wait, never later than its next normal time.
+- Files that vanish or are locked while a backup runs are skipped, and the run still finishes. The card then says **Done, with N warnings**; open it to see which files were skipped. A restore shows the same kind of note for anything it could not write exactly, such as a link this computer does not allow or a name it had to change. The list is capped at 20 lines.
+- **Look for my backups on {host}** (in Settings → **Your backup key**, and on My backups while the list is empty) asks your friend’s LazyBackup for every folder and backup your key can open. After a reinstall or on a new computer, this brings them back. A folder that comes back is **paused**: LazyBro can’t know whether its path still exists here, so check the path and turn on **Back up automatically**.
+- Turn off **Back up automatically** to keep a folder for manual backups only; **Back up now** still works.
+- If your friend pauses accepting backups, or the space you agreed on is full, the backup stops with a message. It can run again once your friend allows it.
+
+### Your backup key
+
+Before the first backup, LazyBro asks you to set up your backup key. The key is made the first time you save or show it, not before. Nobody else has it: not your friend, and not LazyBro’s developers. Without the key nobody can open your backups, including you.
+
+The wizard asks how you want to keep it. Choose one, or both:
+
+- **An encrypted key file** (`lazybro-key.age`), locked with a passphrase you choose (at least 12 characters). Keep it on a USB stick or somewhere off this computer.
+- **A copy in your password manager**, as a Secure Note named “LazyBackup key”.
+
+Then it asks you to show the key and type back its last four characters. That proves you saved a copy. The wizard does not show the whole key again, so save it before you confirm.
+
+Settings → **Your backup key** can export a new key file, show the key, or import one. Import a key file (with its passphrase) or pasted key text on a new computer to restore your backups there. After an import, LazyBro looks for the backups that key can open on your friend’s LazyBackup and reports what it found. Importing a different key, when you already have one in use, asks you to confirm the replacement. Your current key is kept so older backups still open.
+
+If you lose both the key file and the password-manager copy, your backups cannot be restored, and nobody can recover them for you.
 
 ## Changing the folder
 
@@ -58,6 +88,8 @@ Once backups are stored, changing the folder is locked: moving the folder withou
 ## Disconnect
 
 **Disconnect from …** at the bottom of *Settings* removes the copies of your friend’s backups stored on this computer, forgets the connection, and stops sharing the folder. The folder itself stays where it is. Ask your friend first — they may still need those copies. Keep the invite message if you want to connect again later; otherwise your friend can send a new invite.
+
+If you have folders in *My backups*, the disconnect also offers **Also delete my backups stored on …**. Tick it to remove your own backups from your friend’s LazyBackup too. If you leave it unticked, those backups stay on your friend’s disk and you can’t reach them from here. Your backup key stays on this computer either way, so keep a copy of it before you disconnect.
 
 ## Quit, reopen and logs
 
@@ -73,8 +105,14 @@ Once backups are stored, changing the folder is locked: moving the folder withou
 - **“…need more space than you agreed to lend”** — your friend’s backups reached the limit you agreed on. Ask them to keep fewer backups, or agree on a bigger limit (they create a new invite). LazyBro won’t receive new backups until there is room.
 - **“This disk is full”** — the disk holding your folder ran out of space. Free some up; LazyBro retries automatically.
 - **“Your friend removed this connection”** — ask them for a new invite, then disconnect here and connect again.
+- **“Port 3789 is in use by another program (or a LazyBro that is not responding)”** (in `lazybro.log`) — something else holds the port, or an old LazyBro is hung. Close that program or quit the old LazyBro, then start LazyBro again. “LazyBro is already running at …” is the normal message when a working LazyBro is found. The desktop app does not stop on a busy port: it uses another free port for that run.
+- **“Another LazyBro (pid N) is using … but not responding”** (in `lazybro.log`) — the data folder has a `lazybro.lock` file (it names the pid and URL of the LazyBro that uses the folder), and that process does not answer. Two copies never share one data folder. End the process (Task Manager on Windows, Activity Monitor on macOS, `kill` on Linux), then start LazyBro again. After a crash, the next start removes the stale lock by itself; delete `lazybro.lock` by hand only when LazyBro refuses to start and no LazyBro process is running.
 
 Data lives in `~/.local/share/lazybro` (Linux), `~/Library/Application Support/LazyBro` (macOS), or `%APPDATA%\LazyBro` (Windows). The folder you share is separate and is the only place backup files are stored.
+
+## Updates
+
+Once a day, LazyBro checks GitHub for a newer release (about 30 seconds after it starts). The result is in `GET /api/status` under `update`. Set `LAZYBRO_UPDATE_CHECK=0` in the environment to turn the check off. Nothing else is sent to GitHub.
 
 ## Build binaries
 
@@ -84,6 +122,18 @@ bun run build
 
 Outputs go to `dist/`.
 
-## Desktop installers
+## Web UI
 
-Tray apps and installers are planned — see [desktop/README.md](./desktop/README.md).
+The page is a React + Tailwind app in [`ui/`](./ui). It builds to one self-contained file, `src/ui/index.html` (CSS and JS inlined, no external requests), which is committed and embedded in the binaries. After changing anything under `ui/`:
+
+```bash
+bun run build:ui
+```
+
+`bun test` fails when the committed page is older than the sources, so commit the rebuilt `src/ui/index.html` with your change.
+
+## Desktop app (tray)
+
+The LazyBro desktop app (Windows installer, macOS dmg, Linux AppImage or deb; built in [`desktop/`](./desktop/README.md) with Tauri) runs the same agent with a tray icon (Open, Sync now, Quit) and a native window. Closing the window keeps LazyBro running in the tray; Quit stops it. Start at login opens the app in the tray.
+
+The plain binaries above stay the choice for headless machines, where there is no tray or window.

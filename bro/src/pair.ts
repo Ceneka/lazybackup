@@ -1,6 +1,6 @@
 import { nanoid } from 'nanoid';
 import type { BroConfig } from './config';
-import { saveConfig } from './config';
+import { newClientId, saveConfig } from './config';
 import { readCappedJson } from './json-limit';
 import { decodeInvitePayload, generatePeerToken } from './tokens';
 import { assertPeerHostUrl, safeRemoteFetch } from './remote';
@@ -138,6 +138,10 @@ export function clearPairing(cfg: BroConfig): BroConfig {
   cfg.remotePeerId = null;
   cfg.remoteLabel = null;
   cfg.quotaBytes = 0;
+  cfg.hostStoreLimitBytes = null;
+  cfg.hostAcceptBackups = null;
+  cfg.hostStoredBytes = 0;
+  // clientId and the key confirmation survive: they belong to the friend, not the host.
   return cfg;
 }
 
@@ -154,6 +158,7 @@ export async function acceptInvite(
   const ourInbound = generatePeerToken();
   const ourPeerId = nanoid();
   const pairUrl = `${payload.u.replace(/\/+$/, '')}/api/peers/pair`;
+  if (!cfg.clientId || cfg.clientId.length < 16) cfg.clientId = newClientId();
 
   let res: Response;
   try {
@@ -170,6 +175,8 @@ export async function acceptInvite(
           label: name,
           inboundToken: ourInbound.token,
           quotaBytes: payload.q,
+          // Lets the host attach a re-pair to the same backup namespace.
+          clientId: cfg.clientId,
         },
       }),
     });

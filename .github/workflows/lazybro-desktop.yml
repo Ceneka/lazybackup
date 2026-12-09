@@ -1,0 +1,179 @@
+name: LazyBro desktop
+
+# Builds the LazyBro tray app (Tauri 2) installers. Called by publish-lazybro.yml
+# for releases; on its own (PRs touching LazyBro, or a manual run) it only uploads
+# the installers as workflow artifacts for testing and never publishes anything.
+on:
+  workflow_call:
+    inputs:
+      retention-days:
+        type: number
+        default: 1
+      # Only the release workflow sets this. PR and manual test builds never see the
+      # updater signing key, so a branch cannot exfiltrate it or sign an update.
+      sign:
+        type: boolean
+        default: false
+    secrets:
+      # Signs the updater artifacts (.sig). Used only when `sign` is true.
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+  pull_request:
+    paths:
+      - "bro/**"
+      - ".github/workflows/lazybro-desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Tray app (bro/desktop): a Tauri 2 shell that runs the same LazyBro code as a
+  # sidecar. Each target builds on a native runner; x86_64 macOS is cross-compiled
+  # on the arm64 runner. Bundles are renamed to stable names and uploaded; the
+  # release job publishes them. The Windows NSIS installer is not code-signed yet.
+  # The updater artifacts (the bundle that the in-app updater downloads, plus its
+  # .sig) are signed with TAURI_SIGNING_PRIVATE_KEY when that secret is set.
+  desktop:
+    name: Desktop ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            # "<bundle subdir>/<glob>=<published name>", space separated.
+            tauri_bundles: nsis
+            bundles: "nsis/*.exe=LazyBro-setup-windows-x64.exe"
+            # Same format, collected only when signing is enabled. The updater installs
+            # the NSIS setup itself, so its signature is what gets published.
+            updater_bundles: "nsis/*.exe.sig=LazyBro-setup-windows-x64.exe.sig"
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            # app builds the .app that the updater archives (.app.tar.gz).
+            tauri_bundles: app,dmg
+            bundles: "dmg/*.dmg=LazyBro-macos-arm64.dmg"
+            updater_bundles: "macos/*.app.tar.gz=LazyBro-macos-arm64.app.tar.gz macos/*.app.tar.gz.sig=LazyBro-macos-arm64.app.tar.gz.sig"
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            tauri_bundles: app,dmg
+            bundles: "dmg/*.dmg=LazyBro-macos-x64.dmg"
+            updater_bundles: "macos/*.app.tar.gz=LazyBro-macos-x64.app.tar.gz macos/*.app.tar.gz.sig=LazyBro-macos-x64.app.tar.gz.sig"
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            tauri_bundles: appimage,deb
+            bundles: "appimage/*.AppImage=LazyBro-linux-x64.AppImage deb/*.deb=LazyBro-linux-x64.deb"
+            # On Linux the updater replaces the AppImage itself.
+            updater_bundles: "appimage/*.AppImage.sig=LazyBro-linux-x64.AppImage.sig"
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        # Windows runners default to PowerShell; every step here is POSIX shell.
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - name: Install Tauri Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf build-essential libssl-dev libxdo-dev file curl wget
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Cache Cargo
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bro/desktop/src-tauri -> target
+          key: ${{ matrix.target }}
+      - name: Install LazyBro dependencies
+        working-directory: bro
+        run: bun install --frozen-lockfile
+      - name: Install desktop dependencies
+        working-directory: bro/desktop
+        run: |
+          if [ -f bun.lock ]; then
+            bun install --frozen-lockfile
+          else
+            bun install
+          fi
+      - name: Compile LazyBro sidecar
+        working-directory: bro/desktop
+        run: bun run sidecar --target "$TARGET"
+      # Secrets cannot be used in `if:`, so the check goes through the environment.
+      - name: Check updater signing key
+        id: signing
+        env:
+          SIGNING_KEY: ${{ inputs.sign && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+        run: |
+          if [ -n "$SIGNING_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Unsigned test build (no updater artifacts)."
+          fi
+      - name: Build desktop bundles
+        working-directory: bro/desktop
+        env:
+          # linuxdeploy (AppImage) runs without FUSE on the stock runner image.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          # Only this runner's formats (tauri.conf.json lists every platform's).
+          BUNDLES: ${{ matrix.tauri_bundles }}
+          # Read by `tauri build` when createUpdaterArtifacts is on (tauri.conf.json).
+          TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          SIGNING: ${{ steps.signing.outputs.enabled }}
+        run: |
+          # Without a key (fork PRs), leave the updater artifacts out so the build passes.
+          config=()
+          if [ "$SIGNING" != "true" ]; then
+            config=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+          fi
+          bunx tauri build --target "$TARGET" --bundles "$BUNDLES" "${config[@]}"
+      - name: Collect bundles under stable names
+        env:
+          COPIES: ${{ matrix.bundles }}
+          UPDATER_COPIES: ${{ matrix.updater_bundles }}
+          SIGNING: ${{ steps.signing.outputs.enabled }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundle_dir="bro/desktop/src-tauri/target/${TARGET}/release/bundle"
+          out_dir="bro/desktop/dist"
+          mkdir -p "$out_dir"
+          pairs_text="$COPIES"
+          if [ "$SIGNING" = "true" ]; then
+            # A missing updater file fails here, so a release never ships without its .sig.
+            pairs_text="$COPIES $UPDATER_COPIES"
+          fi
+          read -r -a pairs <<< "$pairs_text"
+          for pair in "${pairs[@]}"; do
+            pattern="${bundle_dir}/${pair%%=*}"
+            dest="${pair#*=}"
+            matches=( ${pattern} )
+            if [ "${#matches[@]}" -ne 1 ]; then
+              echo "::error::expected exactly one bundle matching ${pattern}, found ${#matches[@]}"
+              find "$bundle_dir" -maxdepth 2 || true
+              exit 1
+            fi
+            cp "${matches[0]}" "$out_dir/$dest"
+          done
+          ls -l "$out_dir"
+      - name: Upload desktop bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.target }}
+          path: bro/desktop/dist/*
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days || 7 }}
+

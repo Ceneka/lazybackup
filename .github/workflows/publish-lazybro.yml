@@ -14,7 +14,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       # Only the SignPath steps need this (they read the uploaded artifact's
       # metadata). Harmless when signing is not configured.
       actions: read
@@ -94,16 +94,131 @@ jobs:
             exit 1
           fi
           cp "${signed[0]}" dist/lazybro-windows-x64.exe
-      - name: Generate SHA256SUMS
-        working-directory: bro
+      # SHA256SUMS and the release publish live in the `release` job, which runs
+      # after the desktop bundles exist too. The (signed) CLI binaries go there
+      # through this artifact.
+      - name: Upload LazyBro CLI binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lazybro-cli
+          path: |
+            bro/dist/lazybro-linux-x64
+            bro/dist/lazybro-linux-arm64
+            bro/dist/lazybro-darwin-arm64
+            bro/dist/lazybro-darwin-x64
+            bro/dist/lazybro-windows-x64.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  # Tray app (bro/desktop): built by the reusable lazybro-desktop.yml, which
+  # uploads desktop-<triple> artifacts into this run for the release job.
+  desktop:
+    uses: ./.github/workflows/lazybro-desktop.yml
+    permissions:
+      contents: read
+    with:
+      retention-days: 1
+      sign: true
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+
+  # Runs after both the CLI binaries and the desktop bundles exist, so the
+  # release never lists a partial set and SHA256SUMS covers every file.
+  release:
+    needs: [build, desktop]
+    # A manual run from any other branch builds but never publishes: the release
+    # moves the floating tag and ships a signed latest.json every app trusts.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download LazyBro CLI binaries
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: lazybro-cli
+          path: bro/dist
+      - name: Download desktop bundles
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: bro/dist
+      # Static manifest the desktop app's updater reads (plugins.updater.endpoints in
+      # bro/desktop/src-tauri/tauri.conf.json). Each platform needs its .sig, so a
+      # missing signature fails the release here.
+      - name: Generate latest.json for the desktop updater
         run: |
-          cd dist
-          sha256sum \
-            lazybro-linux-x64 \
-            lazybro-linux-arm64 \
-            lazybro-darwin-arm64 \
-            lazybro-darwin-x64 \
-            lazybro-windows-x64.exe > SHA256SUMS
+          set -euo pipefail
+          dist=bro/dist
+          for f in LazyBro-setup-windows-x64.exe.sig \
+            LazyBro-macos-arm64.app.tar.gz.sig LazyBro-macos-x64.app.tar.gz.sig \
+            LazyBro-linux-x64.AppImage.sig; do
+            if [ ! -s "$dist/$f" ]; then
+              echo "::error::missing updater signature $f"
+              exit 1
+            fi
+          done
+          # Signature files are one base64 line; drop the trailing newline.
+          sig() { tr -d '[:space:]' < "$dist/$1"; }
+          base="https://github.com/${{ github.repository }}/releases/download/lazybro"
+          version="$(jq -r .version bro/package.json)"
+          jq -n \
+            --arg version "$version" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg notes "LazyBro v${version}" \
+            --arg win_sig "$(sig LazyBro-setup-windows-x64.exe.sig)" \
+            --arg win_url "$base/LazyBro-setup-windows-x64.exe" \
+            --arg arm_sig "$(sig LazyBro-macos-arm64.app.tar.gz.sig)" \
+            --arg arm_url "$base/LazyBro-macos-arm64.app.tar.gz" \
+            --arg x64_sig "$(sig LazyBro-macos-x64.app.tar.gz.sig)" \
+            --arg x64_url "$base/LazyBro-macos-x64.app.tar.gz" \
+            --arg lin_sig "$(sig LazyBro-linux-x64.AppImage.sig)" \
+            --arg lin_url "$base/LazyBro-linux-x64.AppImage" \
+            '{
+              version: $version,
+              notes: $notes,
+              pub_date: $pub_date,
+              platforms: {
+                "windows-x86_64": {signature: $win_sig, url: $win_url},
+                "darwin-aarch64": {signature: $arm_sig, url: $arm_url},
+                "darwin-x86_64": {signature: $x64_sig, url: $x64_url},
+                "linux-x86_64": {signature: $lin_sig, url: $lin_url}
+              }
+            }' > "$dist/latest.json"
+          jq -e . "$dist/latest.json"
+      - name: Generate SHA256SUMS
+        working-directory: bro/dist
+        run: |
+          set -euo pipefail
+          files=(
+            lazybro-linux-x64
+            lazybro-linux-arm64
+            lazybro-darwin-arm64
+            lazybro-darwin-x64
+            lazybro-windows-x64.exe
+            LazyBro-setup-windows-x64.exe
+            LazyBro-setup-windows-x64.exe.sig
+            LazyBro-macos-arm64.dmg
+            LazyBro-macos-arm64.app.tar.gz
+            LazyBro-macos-arm64.app.tar.gz.sig
+            LazyBro-macos-x64.dmg
+            LazyBro-macos-x64.app.tar.gz
+            LazyBro-macos-x64.app.tar.gz.sig
+            LazyBro-linux-x64.AppImage
+            LazyBro-linux-x64.AppImage.sig
+            LazyBro-linux-x64.deb
+            latest.json
+          )
+          for f in "${files[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::missing release file $f"
+              exit 1
+            fi
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
       # The floating `lazybro` tag is created once; action-gh-release replaces
       # the assets but never moves an existing tag, so the release page kept
       # showing the August commit/date. Point it at this build first.
@@ -126,11 +241,19 @@ jobs:
           body: |
             Current LazyBro agent (v${{ steps.bro.outputs.version }}, built from ${{ github.sha }}). Replaced on each publish.
 
+            Plain binaries (for servers / headless):
             - Linux x64: https://github.com/Ceneka/lazybackup/releases/download/lazybro/lazybro-linux-x64
             - Linux ARM64: https://github.com/Ceneka/lazybackup/releases/download/lazybro/lazybro-linux-arm64
             - macOS Apple Silicon: https://github.com/Ceneka/lazybackup/releases/download/lazybro/lazybro-darwin-arm64
             - macOS Intel: https://github.com/Ceneka/lazybackup/releases/download/lazybro/lazybro-darwin-x64
             - Windows: https://github.com/Ceneka/lazybackup/releases/download/lazybro/lazybro-windows-x64.exe
+
+            Desktop app (tray):
+            - Windows installer: https://github.com/Ceneka/lazybackup/releases/download/lazybro/LazyBro-setup-windows-x64.exe
+            - macOS Apple Silicon: https://github.com/Ceneka/lazybackup/releases/download/lazybro/LazyBro-macos-arm64.dmg
+            - macOS Intel: https://github.com/Ceneka/lazybackup/releases/download/lazybro/LazyBro-macos-x64.dmg
+            - Linux AppImage: https://github.com/Ceneka/lazybackup/releases/download/lazybro/LazyBro-linux-x64.AppImage
+            - Linux .deb: https://github.com/Ceneka/lazybackup/releases/download/lazybro/LazyBro-linux-x64.deb
 
             Verify a download with `sha256sum -c SHA256SUMS` (macOS: `shasum -a 256 -c SHA256SUMS`).
           files: |
@@ -139,6 +262,18 @@ jobs:
             bro/dist/lazybro-darwin-arm64
             bro/dist/lazybro-darwin-x64
             bro/dist/lazybro-windows-x64.exe
+            bro/dist/LazyBro-setup-windows-x64.exe
+            bro/dist/LazyBro-macos-arm64.dmg
+            bro/dist/LazyBro-macos-x64.dmg
+            bro/dist/LazyBro-linux-x64.AppImage
+            bro/dist/LazyBro-linux-x64.deb
+            bro/dist/LazyBro-setup-windows-x64.exe.sig
+            bro/dist/LazyBro-macos-arm64.app.tar.gz
+            bro/dist/LazyBro-macos-arm64.app.tar.gz.sig
+            bro/dist/LazyBro-macos-x64.app.tar.gz
+            bro/dist/LazyBro-macos-x64.app.tar.gz.sig
+            bro/dist/LazyBro-linux-x64.AppImage.sig
+            bro/dist/latest.json
             bro/dist/SHA256SUMS
           fail_on_unmatched_files: true
           make_latest: false
@@ -154,6 +289,18 @@ jobs:
             bro/dist/lazybro-darwin-arm64
             bro/dist/lazybro-darwin-x64
             bro/dist/lazybro-windows-x64.exe
+            bro/dist/LazyBro-setup-windows-x64.exe
+            bro/dist/LazyBro-macos-arm64.dmg
+            bro/dist/LazyBro-macos-x64.dmg
+            bro/dist/LazyBro-linux-x64.AppImage
+            bro/dist/LazyBro-linux-x64.deb
+            bro/dist/LazyBro-setup-windows-x64.exe.sig
+            bro/dist/LazyBro-macos-arm64.app.tar.gz
+            bro/dist/LazyBro-macos-arm64.app.tar.gz.sig
+            bro/dist/LazyBro-macos-x64.app.tar.gz
+            bro/dist/LazyBro-macos-x64.app.tar.gz.sig
+            bro/dist/LazyBro-linux-x64.AppImage.sig
+            bro/dist/latest.json
             bro/dist/SHA256SUMS
           fail_on_unmatched_files: true
           make_latest: ${{ startsWith(github.ref, 'refs/tags/v') }}

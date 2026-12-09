@@ -2,7 +2,13 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { sweepOrphanPeerUploadTemps, writeCappedResponseToFile } from './capped-body';
+import { Readable } from 'stream';
+import {
+  sweepOrphanPeerUploadTemps,
+  writeCappedBodyToTempFile,
+  writeCappedBufferToTempFile,
+  writeCappedResponseToFile,
+} from './capped-body';
 
 const cleanup: string[] = [];
 afterEach(async () => {
@@ -98,5 +104,24 @@ describe('sweepOrphanPeerUploadTemps', () => {
     expect(removed).toBeGreaterThanOrEqual(1);
     expect(await fs.stat(oldDir).catch(() => null)).toBeNull();
     expect(await fs.stat(freshDir).catch(() => null)).not.toBeNull();
+  });
+});
+
+describe('writeCappedBodyToTempFile temp root', () => {
+  test('writes the temp file under the requested root (same filesystem as the destination)', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-temp-root-'));
+    try {
+      const result = await writeCappedBufferToTempFile(Buffer.from('hello'), 10);
+      await result.cleanup();
+
+      const body = Readable.toWeb(Readable.from(Buffer.from('hello'))) as ReadableStream<Uint8Array>;
+      const placed = await writeCappedBodyToTempFile(body, 10, root);
+      expect(placed.tempPath.startsWith(root + path.sep)).toBe(true);
+      expect(placed.size).toBe(5);
+      await placed.cleanup();
+      expect(await fs.readdir(root)).toEqual([]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 });

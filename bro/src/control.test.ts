@@ -89,12 +89,17 @@ describe('LazyBro response redaction', () => {
       hostBaseUrl: 'https://host.example',
       remoteLabel: 'Friend',
       quotaBytes: 10,
-      folderBackupPath: null,
-      lastFolderBackupAt: null,
+      ageRecipient: null,
+      clientId: 'test-client-id-0000000',
+      keyBackupConfirmedAt: null,
+      hostStoreLimitBytes: null,
+      hostAcceptBackups: null,
+      hostStoredBytes: 0,
+
       autostartPrompted: false,
       port: 3789,
       outboundToken: 'lbpeer_secret',
-      ageIdentity: 'AGE-SECRET-KEY-secret',
+
       localApiToken: token,
     } as BroConfig;
     const serialized = JSON.stringify(publicConfig(cfg));
