@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
 
 /**
@@ -35,6 +35,13 @@ function referencedReleaseAssets(text: string): string[] {
   return [...text.matchAll(pattern)].map((m) => m[1])
 }
 
+/**
+ * The Docker test image excludes `landing/` (.dockerignore), so the landing
+ * checks only run where the landing site is checked out (CI `test`, local).
+ */
+const HAS_LANDING = existsSync(resolve(ROOT, "landing/src"))
+const needsFile = (file: string) => !file.startsWith("landing/") || HAS_LANDING
+
 const PUBLISHED = publishedReleaseAssets(read(".github/workflows/publish-lazybro.yml"))
 
 const SCANNED_FILES = [
@@ -65,7 +72,7 @@ describe("LazyBro release assets", () => {
   })
 
   for (const file of SCANNED_FILES) {
-    test(`every release URL in ${file} is a published asset`, () => {
+    test.skipIf(!needsFile(file))(`every release URL in ${file} is a published asset`, () => {
       const names = referencedReleaseAssets(read(file))
       for (const name of names) {
         expect(PUBLISHED).toContain(name)
@@ -73,7 +80,7 @@ describe("LazyBro release assets", () => {
     })
   }
 
-  test("every file: name in landing downloads.ts is a published asset", () => {
+  test.skipIf(!HAS_LANDING)("every file: name in landing downloads.ts is a published asset", () => {
     const text = read("landing/src/components/landing/bro/downloads.ts")
     const files = [...text.matchAll(/file:\s*"([^"]+)"/g)].map((m) => m[1])
     expect(files.length).toBeGreaterThan(0)
