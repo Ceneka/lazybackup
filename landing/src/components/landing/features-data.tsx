@@ -342,7 +342,7 @@ export const detailedFeatures: readonly DetailedFeature[] = [
       "Five source types. Destinations are always paths or object prefixes—never “to a volume.”",
     points: [
       "path — filesystem tree or S3 prefix; rsync preferred, scp fallback.",
-      "docker_volume — named volume on a source server or this host’s Docker socket; alpine packs .tar.gz (not a consistent live-DB backup).",
+      "docker_volume — named volume on a source server or this host; alpine packs .tar.gz and streams it over SSH, so nothing is written to the source’s /tmp (not a consistent live-DB backup). The official image has no Docker CLI: for volumes on the same machine, add the host as a Server over SSH.",
       "database — Postgres / MySQL / MariaDB logical dump → .sql.gz via native client or docker exec (local or server). SQLite → .sqlite.gz (native file / sqlite3 .backup only).",
       "lazybackup_instance — packs SQLite + age vault + SSH keys; optional age passphrase wrap (not the instance age key).",
       "git_repo — git clone --mirror on the LazyBackup host (vault SSH key for SSH remotes), tar the bare mirror, then land it like a volume archive. Pre-backup commands and rsync --delete do not apply.",
@@ -447,7 +447,7 @@ export const detailedFeatures: readonly DetailedFeature[] = [
       "The dialog summarizes the selected run (date, size) and the From → To endpoints. Path restores are a merge: files at the target that are not in the backup are not deleted.",
       "Restoring to a different host or path asks for an extra confirmation. Results stay on the page with a clear error.",
       "Path: rsync/push the backed-up tree back to the local path, SSH host, or S3 source prefix. History offers a host picker to restore onto a different server (key auth required).",
-      "Docker volume: push/extract into a named volume on the original source or a retargeted host (SSH server or this host’s Docker socket).",
+      "Docker volume: push/extract into a named volume on the original source or a retargeted host (SSH server, or this host with the Docker CLI).",
       "Database: pipe into psql/mysql/sqlite (native or docker exec) on the original or a retargeted host.",
       ".age archives decrypt automatically. Download the artifact from History without restoring in place. Password-only SSH destinations cannot pull for restore or download.",
     ],

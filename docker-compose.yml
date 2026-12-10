@@ -48,13 +48,20 @@ services:
       # Prefer a dedicated directory holding only the keys backups need
       # (e.g. SSH_KEYS_PATH=./lazybackup-ssh) over the whole ~/.ssh.
       - "${SSH_KEYS_PATH:-~/.ssh}:/root/.ssh:ro"
-      # Optional: pack Docker volumes / docker-exec DB dumps on this host.
-      # Mounting the socket grants the container root-equivalent control of the
-      # host Docker daemon — only do this if you trust this instance.
+      # Docker volumes / docker-exec DB dumps on THIS host: the official image
+      # has no Docker CLI, so the socket alone is NOT enough. Easiest: add this
+      # host as a Server over SSH (see extra_hosts below) and use it as the
+      # source. Or build a custom image (FROM this image + `apk add docker-cli`)
+      # and mount the socket — root-equivalent control of the host Docker
+      # daemon, only if you trust this instance. README → "Docker volume notes".
       # - /var/run/docker.sock:/var/run/docker.sock
       # Optional: if Tailscale is installed on the host, uncomment to auto-detect
       # 100.x URL in Settings → Bro Space (adds 0 bytes to the LazyBackup image):
       # - /var/run/tailscale:/var/run/tailscale:ro
+    # Optional: reach this host over SSH as host.docker.internal (Linux), e.g.
+    # to add it as a Server and back up its Docker volumes.
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/api/health || exit 1"]
       interval: 30s
