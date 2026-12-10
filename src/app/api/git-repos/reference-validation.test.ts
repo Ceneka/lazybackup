@@ -31,7 +31,7 @@ mock.module('@/lib/db', () => ({
 const { POST } = await import('@/app/api/git-repos/route');
 const { PUT } = await import('@/app/api/git-repos/[id]/route');
 
-/** PKCS#1 PEM: ssh2 parses it, so the route accepts it as usable key material. */
+/** PKCS#1 PEM: ssh-keygen accepts it, so the route treats it as usable key material. */
 const VALID_PRIVATE_KEY = generateKeyPairSync('rsa', {
   modulusLength: 2048,
   privateKeyEncoding: { type: 'pkcs1', format: 'pem' },

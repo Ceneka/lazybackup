@@ -471,7 +471,7 @@ export const detailedFeatures: readonly DetailedFeature[] = [
   {
     id: "servers",
     title: "Servers & SSH keys",
-    tags: ["node-ssh", "authType password|key"],
+    tags: ["OpenSSH", "authType password|key"],
     summary:
       "Manage VPS connections—host, port, user, credentials—then reuse them as From or To. Cards show whether each host is key-ready.",
     points: [

@@ -91,7 +91,7 @@ RUN apk add --no-cache openssh-client rsync curl git sqlite
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/public ./public
-# Overlay completes under-traced native/SSH/DB packages without replacing
+# Overlay completes under-traced native/DB packages without replacing
 # the slim Next standalone tree.
 COPY --from=prod-dependencies /app/node_modules ./node_modules
 

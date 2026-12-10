@@ -3,7 +3,7 @@ import { EventEmitter } from 'events';
 import fs from 'fs/promises';
 import path from 'path';
 import { PassThrough } from 'stream';
-import type { NodeSSH } from 'node-ssh';
+import type { SshSession } from '@/lib/ssh/session';
 import {
   packDockerVolume,
   packDockerVolumeLocal,
@@ -50,7 +50,7 @@ function fakeStreamSpawn(options: {
   };
 }
 
-function fakeRemoteSsh(options: { exists: boolean; calls: string[] }): NodeSSH {
+function fakeRemoteSsh(options: { exists: boolean; calls: string[] }): SshSession {
   const execCommand = async (command: string): Promise<RemoteResult> => {
     options.calls.push(command);
     if (command.includes('docker info')) return { stdout: 'ok', stderr: '', code: 0 };
@@ -61,7 +61,7 @@ function fakeRemoteSsh(options: { exists: boolean; calls: string[] }): NodeSSH {
     }
     return { stdout: '', stderr: '', code: 0 };
   };
-  return { execCommand } as unknown as NodeSSH;
+  return { execCommand } as unknown as SshSession;
 }
 
 function fakeLocalShell(options: {

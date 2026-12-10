@@ -1,0 +1,376 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { EventEmitter } from 'events';
+import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { promises as fs } from 'fs';
+import { tmpdir } from 'os';
+import path from 'path';
+import { PassThrough } from 'stream';
+import {
+  openSshSession,
+  type SshChildProcess,
+  type SshSpawn,
+  type SshSpawnOptions,
+} from './session';
+
+type SpawnCall = {
+  command: string;
+  args: string[];
+  options: SshSpawnOptions;
+  stdin: Buffer[];
+};
+
+type FakeResult = {
+  code?: number | null;
+  signal?: NodeJS.Signals | null;
+  stdout?: string;
+  stderr?: string;
+  /** Finish on stdin EOF instead of on the next tick (putFile). */
+  afterStdin?: boolean;
+};
+
+class FakeProcess extends EventEmitter {
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  readonly stdin = new PassThrough();
+  private finished = false;
+
+  constructor(private readonly result: FakeResult) {
+    super();
+  }
+
+  kill(): boolean {
+    this.finish(null, 'SIGTERM');
+    return true;
+  }
+
+  finish(
+    code: number | null = this.result.code ?? 0,
+    signal: NodeJS.Signals | null = this.result.signal ?? null
+  ): void {
+    if (this.finished) return;
+    this.finished = true;
+    this.stdout.end(this.result.stdout ?? '');
+    this.stderr.end(this.result.stderr ?? '');
+    this.emit('exit', code, signal);
+    this.emit('close', code, signal);
+  }
+}
+
+function fakeSpawn(
+  handler: (call: SpawnCall) => FakeResult
+): { spawnImpl: SshSpawn; calls: SpawnCall[] } {
+  const calls: SpawnCall[] = [];
+  const spawnImpl: SshSpawn = (command, args, options) => {
+    const call: SpawnCall = { command, args: [...args], options, stdin: [] };
+    calls.push(call);
+    const result = handler(call);
+    const child = new FakeProcess(result);
+    const proc = child as unknown as SshChildProcess & FakeProcess;
+    // Attach before the caller starts writing: stdin is piped only for putFile.
+    child.stdin.on('data', (chunk: Buffer) => call.stdin.push(chunk));
+    if (result.afterStdin) {
+      // stdin is piped for putFile; finish once the file has been consumed.
+      void (async () => {
+        await new Promise<void>((resolve) => child.stdin.once('end', resolve));
+        child.finish();
+      })();
+    } else {
+      setTimeout(() => child.finish(), 0);
+    }
+    return proc;
+  };
+  return { spawnImpl, calls };
+}
+
+function isMaster(call: SpawnCall): boolean {
+  return call.args.includes('-M');
+}
+
+function isClose(call: SpawnCall): boolean {
+  return call.args.includes('-O') && call.args.includes('exit');
+}
+
+function controlPathOf(call: SpawnCall): string {
+  const option = call.args.find((arg) => arg.startsWith('ControlPath='));
+  if (!option) throw new Error('no ControlPath in argv');
+  return option.slice('ControlPath='.length);
+}
+
+function keyServer(overrides: Record<string, unknown> = {}) {
+  return {
+    name: 'srv',
+    host: 'example.com',
+    port: 2222,
+    username: 'root',
+    authType: 'key' as const,
+    password: null,
+    privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE KEY-----\n',
+    sshKeyId: null,
+    systemKeyPath: null,
+    ...overrides,
+  };
+}
+
+function passwordServer(overrides: Record<string, unknown> = {}) {
+  return keyServer({
+    authType: 'password' as const,
+    privateKey: null,
+    password: 'hunter2-secret',
+    ...overrides,
+  });
+}
+
+const defaultHandler = (call: SpawnCall): FakeResult => {
+  if (isMaster(call) || isClose(call)) return { code: 0 };
+  return { code: 0, stdout: ' hi \n' };
+};
+
+let root: string;
+let previousKnownHosts: string | undefined;
+let previousKeysPath: string | undefined;
+
+beforeEach(() => {
+  root = mkdtempSync(path.join(tmpdir(), 'lazybackup-session-'));
+  previousKnownHosts = process.env.LAZYBACKUP_KNOWN_HOSTS;
+  previousKeysPath = process.env.SSH_KEYS_PATH;
+  process.env.LAZYBACKUP_KNOWN_HOSTS = path.join(root, 'ssh_known_hosts');
+  process.env.SSH_KEYS_PATH = path.join(root, 'keys');
+});
+
+afterEach(() => {
+  if (previousKnownHosts === undefined) delete process.env.LAZYBACKUP_KNOWN_HOSTS;
+  else process.env.LAZYBACKUP_KNOWN_HOSTS = previousKnownHosts;
+  if (previousKeysPath === undefined) delete process.env.SSH_KEYS_PATH;
+  else process.env.SSH_KEYS_PATH = previousKeysPath;
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('openSshSession (key auth)', () => {
+  test('opens one master and runs commands over its ControlPath', async () => {
+    const { spawnImpl, calls } = fakeSpawn(defaultHandler);
+    const session = await openSshSession(keyServer(), { spawnImpl });
+
+    expect(calls).toHaveLength(1);
+    const master = calls[0]!;
+    expect(master.command).toBe('ssh');
+    expect(master.args).toContain('-M');
+    expect(master.args).toContain('-N');
+    expect(master.args).toContain('-f');
+    expect(master.args).toContain('BatchMode=yes');
+    expect(master.args).toContain('IdentitiesOnly=yes');
+    expect(master.args.join(' ')).toContain('ControlMaster=yes');
+    expect(master.args.join(' ')).toContain('ControlPersist=600');
+    expect(master.args).toContain('root@example.com');
+    expect(master.args[master.args.indexOf('-p') + 1]).toBe('2222');
+    expect(master.args).toContain('UserKnownHostsFile=' + process.env.LAZYBACKUP_KNOWN_HOSTS);
+    // No password path for a key server.
+    expect(master.options.env).toBeUndefined();
+    expect(master.options.stdio[0]).toBe('ignore');
+    const identityPath = master.args[master.args.indexOf('-i') + 1]!;
+    expect(identityPath).toContain('id-');
+
+    const result = await session.execCommand('echo hi');
+    expect(result).toEqual({
+      code: 0,
+      signal: null,
+      stdout: 'hi',
+      stderr: '',
+    });
+
+    const exec = calls[1]!;
+    expect(exec.args).toContain('ControlMaster=no');
+    expect(controlPathOf(exec)).toBe(controlPathOf(master));
+    expect(exec.args).toContain('--');
+    expect(exec.args[exec.args.length - 2]).toBe('root@example.com');
+    expect(exec.args[exec.args.length - 1]).toBe('echo hi');
+
+    await session.disposeAsync();
+    await expect(fs.access(identityPath)).rejects.toThrow();
+  });
+
+  test('returns non-zero exits instead of throwing', async () => {
+    const { spawnImpl } = fakeSpawn((call) => {
+      if (isMaster(call)) return { code: 0 };
+      return { code: 3, stdout: 'out', stderr: 'boom' };
+    });
+    const session = await openSshSession(keyServer(), { spawnImpl });
+    await expect(session.execCommand('false')).resolves.toMatchObject({
+      code: 3,
+      stdout: 'out',
+      stderr: 'boom',
+    });
+    await session.disposeAsync();
+  });
+
+  test('throws "Not connected to server" after dispose', async () => {
+    const { spawnImpl } = fakeSpawn(defaultHandler);
+    const session = await openSshSession(keyServer(), { spawnImpl });
+    await session.disposeAsync();
+    await expect(session.execCommand('echo hi')).rejects.toThrow(
+      'Not connected to server'
+    );
+  });
+});
+
+describe('openSshSession (password auth)', () => {
+  test('uses SSH_ASKPASS and never puts the password in argv or env', async () => {
+    const { spawnImpl, calls } = fakeSpawn(defaultHandler);
+    const session = await openSshSession(passwordServer(), { spawnImpl });
+
+    const master = calls[0]!;
+    expect(master.args.join(' ')).not.toContain('hunter2-secret');
+    expect(Object.values(master.options.env ?? {}).join(' ')).not.toContain(
+      'hunter2-secret'
+    );
+    expect(master.args).toContain('BatchMode=no');
+    expect(master.args.join(' ')).toContain(
+      'PreferredAuthentications=password,keyboard-interactive'
+    );
+    expect(master.args).toContain('PubkeyAuthentication=no');
+    expect(master.args).toContain('NumberOfPasswordPrompts=1');
+    expect(master.args).not.toContain('-i');
+    expect(master.options.stdio[0]).toBe('ignore');
+
+    const env = master.options.env!;
+    expect(env.SSH_ASKPASS_REQUIRE).toBe('force');
+    const askpass = env.SSH_ASKPASS!;
+    const script = readFileSync(askpass, 'utf8');
+    expect(script).toContain('LAZYBACKUP_ASKPASS_FILE');
+    expect(script).toStartWith('#!/bin/sh');
+
+    const passwordFile = env.LAZYBACKUP_ASKPASS_FILE!;
+    expect(readFileSync(passwordFile, 'utf8')).toBe('hunter2-secret');
+
+    const exec = await session.execCommand('whoami');
+    expect(exec.stdout).toBe('hi');
+    expect(calls[1]!.args).toContain('BatchMode=no');
+    expect(calls[1]!.options.env?.SSH_ASKPASS).toBe(askpass);
+
+    await session.disposeAsync();
+    await expect(fs.access(passwordFile)).rejects.toThrow();
+  });
+
+  test('classifies a wrong password as an authentication failure', async () => {
+    const { spawnImpl, calls } = fakeSpawn(() => ({
+      code: 255,
+      stderr: 'root@example.com: Permission denied (publickey,password).',
+    }));
+    await expect(openSshSession(passwordServer(), { spawnImpl })).rejects.toThrow(
+      'SSH authentication failed for root@example.com:2222'
+    );
+
+    const master = calls[0]!;
+    const passwordFile = master.options.env?.LAZYBACKUP_ASKPASS_FILE;
+    expect(passwordFile).toBeDefined();
+    await expect(fs.access(passwordFile!)).rejects.toThrow();
+  });
+});
+
+describe('session error classification', () => {
+  async function rejectWith(stderr: string): Promise<Error> {
+    const { spawnImpl } = fakeSpawn(() => ({ code: 255, stderr }));
+    try {
+      await openSshSession(keyServer(), { spawnImpl });
+    } catch (error) {
+      return error as Error;
+    }
+    throw new Error('expected openSshSession to fail');
+  }
+
+  test('host key mismatch keeps the actionable known_hosts message', async () => {
+    const error = await rejectWith(
+      '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n' +
+        'Host key verification failed.'
+    );
+    expect(error.message).toMatch(/host key mismatch/i);
+    expect(error.message).toContain('[example.com]:2222');
+    expect(error.message).toContain('known_hosts');
+  });
+
+  test('connection refused', async () => {
+    const error = await rejectWith(
+      'ssh: connect to host example.com port 2222: Connection refused'
+    );
+    expect(error.message).toContain('was refused');
+    expect(error.message).toContain('root@example.com:2222');
+  });
+
+  test('unknown host', async () => {
+    const error = await rejectWith(
+      'ssh: Could not resolve hostname example.com: Name or service not known'
+    );
+    expect(error.message).toContain('Could not resolve SSH host example.com');
+  });
+
+  test('awkward askpass execution is explained', async () => {
+    const { spawnImpl, calls } = fakeSpawn(() => ({
+      code: 255,
+      stderr: 'ssh_askpass: exec(/tmp/askpass.sh): Permission denied',
+    }));
+    try {
+      await openSshSession(passwordServer(), { spawnImpl });
+      throw new Error('expected openSshSession to fail');
+    } catch (error) {
+      expect((error as Error).message).toMatch(/executable SSH temp dir/i);
+      expect((error as Error).message).toMatch(/askpass\.sh/);
+    }
+    // The password file and control dir are cleaned up on failure.
+    const env = calls[0]!.options.env!;
+    await expect(fs.access(env.LAZYBACKUP_ASKPASS_FILE!)).rejects.toThrow();
+    await expect(fs.access(path.dirname(controlPathOf(calls[0]!)))).rejects.toThrow();
+  });
+});
+
+describe('putFile and dispose', () => {
+  test('streams the file through cat with umask 077', async () => {
+    const { spawnImpl, calls } = fakeSpawn((call) => {
+      if (isMaster(call) || isClose(call)) return { code: 0 };
+      return { code: 0, afterStdin: true };
+    });
+    const session = await openSshSession(keyServer(), { spawnImpl });
+    const local = path.join(root, 'payload');
+    await fs.writeFile(local, 'secret-bytes');
+    await session.putFile(local, '/remote/~/dir/file.txt');
+
+    const upload = calls[1]!;
+    expect(upload.args[upload.args.length - 1]).toBe(
+      `umask 077 && cat > '/remote/~/dir/file.txt'`
+    );
+    expect(Buffer.concat(upload.stdin).toString('utf8')).toBe('secret-bytes');
+    await session.disposeAsync();
+  });
+
+  test('putFile rejects a non-zero remote exit', async () => {
+    const { spawnImpl } = fakeSpawn((call) => {
+      if (isMaster(call) || isClose(call)) return { code: 0 };
+      return { code: 1, stderr: 'cat: permission denied', afterStdin: true };
+    });
+    const session = await openSshSession(keyServer(), { spawnImpl });
+    const local = path.join(root, 'payload');
+    await fs.writeFile(local, 'x');
+    await expect(session.putFile(local, '/nope')).rejects.toThrow(
+      /Failed to upload file to \/nope/
+    );
+    await session.disposeAsync();
+  });
+
+  test('dispose is idempotent, closes the master and removes temp files', async () => {
+    const { spawnImpl, calls } = fakeSpawn(defaultHandler);
+    const session = await openSshSession(keyServer(), { spawnImpl });
+    const master = calls[0]!;
+    const controlDir = path.dirname(controlPathOf(master));
+    const identityPath = master.args[master.args.indexOf('-i') + 1]!;
+    expect(await fs.stat(controlDir)).toBeTruthy();
+
+    session.dispose();
+    session.dispose();
+    await session.disposeAsync();
+    await session.disposeAsync();
+
+    const closeCalls = calls.filter(isClose);
+    expect(closeCalls).toHaveLength(1);
+    expect(closeCalls[0]!.args).toContain(`ControlPath=${path.join(controlDir, 'sock')}`);
+    await expect(fs.access(controlDir)).rejects.toThrow();
+    await expect(fs.access(identityPath)).rejects.toThrow();
+  });
+});

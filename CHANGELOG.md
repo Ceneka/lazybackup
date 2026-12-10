@@ -11,6 +11,12 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- SSH control connections now use the system OpenSSH client (one multiplexed
+  connection per operation); the `node-ssh`/`ssh2` dependency is gone.
+  Password servers keep working through `SSH_ASKPASS` (no sshpass needed).
+
 ## [0.6.1] - 2026-12-09
 
 ### Fixed

@@ -14,7 +14,7 @@ import path from 'path';
 import { finished, pipeline } from 'stream/promises';
 import { promisify } from 'util';
 import { createGzip } from 'zlib';
-import type { NodeSSH } from 'node-ssh';
+import type { SshSession } from '@/lib/ssh/session';
 
 const execFileAsync = promisify(execFile);
 
@@ -873,7 +873,7 @@ function isFailedExit(result: {
   code?: number | null;
   signal?: string | null;
 }): boolean {
-  // node-ssh reports code=null when the remote command is killed; a signal
+  // A control channel reports code=null when the remote command is killed; a signal
   // means the command did not finish, so the operation must not be called a
   // success (a SIGKILLed psql leaves a partially restored database).
   if (result.signal) return true;
@@ -970,7 +970,7 @@ async function withLocalPasswordFile<T>(
 }
 
 async function withRemotePasswordFile<T>(
-  ssh: NodeSSH,
+  ssh: SshSession,
   conn: DatabaseConnection,
   fn: (passwordFile: string) => Promise<T>
 ): Promise<T> {
@@ -1160,7 +1160,7 @@ export type StreamedDatabaseArchive = {
  * exit status reflects the dump stage, not just gzip.
  */
 export async function packDatabaseDumpRemote(options: {
-  ssh: NodeSSH;
+  ssh: SshSession;
   conn: DatabaseConnection;
   outputPath: string;
   target: SshCommandTarget;
@@ -1276,7 +1276,7 @@ async function assertLocalGzipArchive(filePath: string): Promise<void> {
  * success, so it is atomic without the pre-check.
  */
 export async function restoreDatabaseRemote(options: {
-  ssh: NodeSSH;
+  ssh: SshSession;
   conn: DatabaseConnection;
   inputPath: string;
   target: SshCommandTarget;
@@ -1341,7 +1341,7 @@ export async function testDatabaseConnectionLocal(
 }
 
 export async function testDatabaseConnectionRemote(
-  ssh: NodeSSH,
+  ssh: SshSession,
   conn: DatabaseConnection
 ): Promise<{ ok: true; stdout: string }> {
   const result =

@@ -6,7 +6,7 @@ import {
   isValidDockerVolumeName,
 } from '@/lib/docker/volumes';
 import { shellSingleQuote } from '@/lib/ssh/rsync';
-import type { NodeSSH } from 'node-ssh';
+import type { SshSession } from '@/lib/ssh/session';
 
 const REMOTE_STANDARD_PATH =
   'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
@@ -153,7 +153,7 @@ export function parseDockerEnvArray(envLines: string[]): Record<string, string> 
   return out;
 }
 
-export async function listDockerContainers(ssh: NodeSSH): Promise<string[]> {
+export async function listDockerContainers(ssh: SshSession): Promise<string[]> {
   await assertDockerAvailable(ssh);
   const result = await ssh.execCommand(
     `${REMOTE_STANDARD_PATH} docker ps --format '{{.Names}}'`
@@ -210,7 +210,7 @@ function hintsFromInspectStdout(
  * Inspect a running/existing container and infer DB connection hints from env + image.
  */
 export async function inspectContainerDatabaseHints(
-  ssh: NodeSSH,
+  ssh: SshSession,
   containerName: string
 ): Promise<ContainerDatabaseHints> {
   if (!isValidDockerVolumeName(containerName)) {

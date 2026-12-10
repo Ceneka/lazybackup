@@ -1,6 +1,6 @@
 import { ensureRemoteDirectory } from '@/lib/ssh/ephemeral';
 import { remotePathShellWord } from '@/lib/ssh/rsync';
-import type { NodeSSH } from 'node-ssh';
+import type { SshSession } from '@/lib/ssh/session';
 import {
   formatVersionDirName,
   parseVersionDirName,
@@ -33,7 +33,7 @@ export async function createUniqueRemoteVersionDir(
   timestamp: string
 ): Promise<string> {
   const base = baseDir.replace(/\/+$/, '') || '/';
-  await ensureRemoteDirectory(ssh as unknown as NodeSSH, base);
+  await ensureRemoteDirectory(ssh as unknown as SshSession, base);
 
   for (let ordinal = 1; ordinal <= 10_000; ordinal += 1) {
     const candidate = `${base}/${formatVersionDirName(timestamp, ordinal)}`;
