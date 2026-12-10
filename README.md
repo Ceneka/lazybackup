@@ -80,7 +80,7 @@ Do these before the instance is reachable from anything you do not trust:
 
 - **Close the door first.** Compose publishes port 3000 on all interfaces and a fresh instance has **no password** until you set one. Bind loopback only (`-p 127.0.0.1:3000:3000`) or firewall the port before the first start, then add an app password and/or a passkey in **Settings → General**.
 - **Mount only the SSH keys backups need.** Point `SSH_KEYS_PATH` at a dedicated directory (e.g. `./lazybackup-ssh`) instead of `~/.ssh`; the container can read every key in that directory.
-- **The Docker socket is root-equivalent.** Only mount `/var/run/docker.sock` if you run a custom image that also contains the Docker CLI; treat such an instance as having host root. The official image has no Docker CLI, so local Docker-volume packing and local `docker exec` dumps need an SSH server source or a custom image.
+- **The Docker socket is root-equivalent.** Only mount `/var/run/docker.sock` if you run a custom image that also contains the Docker CLI; treat such an instance as having host root. The official image has no Docker CLI, so local Docker-volume packing and local `docker exec` dumps need an SSH server source (the host itself works) or a custom image — see [Docker volume notes](#docker-volume-notes).
 - **HTTPS settings only behind HTTPS.** Set `AUTH_COOKIE_SECURE=true` and `ENABLE_HSTS=true` only when every request is HTTPS (HSTS is usually better at the reverse proxy). On plain HTTP they break login or pin browsers to a broken origin.
 - **Proxy trust is opt-in.** Set `AUTH_TRUST_PROXY=true` only behind a proxy that **overwrites** `X-Forwarded-Host` / `X-Forwarded-Proto` / `X-Forwarded-For`, and set `AUTH_PUBLIC_URL=https://backup.example.com` so passkeys use the right origin.
 - **Never echo secrets in pre-backup commands.** Their output is stored in the run's history log (readable from History and by `remote_exec` API tokens). Use credentials already stored in the app instead.
@@ -289,8 +289,19 @@ Cookie-authenticated mutations are same-origin only. The server rejects `POST`/`
 
 ### Docker volume notes
 
-- Volume sources are a **source server** (SSH) **or this host**. The official image does **not** include the Docker CLI, so local volume packing needs a custom image (or use an SSH server source). Mounting `/var/run/docker.sock` alone is not enough.
-- If you do run local Docker (custom image), the Docker user needs permission to run `docker` (typically membership in the `docker` group, or the socket mount — root-equivalent on the daemon).
+- Volume sources are a **source server** (SSH) **or this host**. Either way LazyBackup runs the `docker` CLI there (`docker volume inspect`, then an `alpine` helper), so the machine that owns the volume needs Docker and a user allowed to use it (`docker` group or root).
+- **The official image does not include the Docker CLI.** Mounting `/var/run/docker.sock` alone is not enough; with only the socket you get `docker: not found`. To back up volumes that live on the **same machine** as a Docker-deployed LazyBackup, pick one:
+  1. **Add the host as a Server (recommended).** Connections → Servers → add this machine over SSH with a key, then use it as the backup source like any VPS. Volumes stream over SSH and the app container needs no socket. From inside the container, reach the host with its LAN IP, or add `extra_hosts: ["host.docker.internal:host-gateway"]` to the service and use `host.docker.internal`. Put the key's public half in the host user's `~/.ssh/authorized_keys`; that user must be able to run `docker`.
+  2. **Custom image + socket.** Extend the official image with the Docker CLI and mount the socket (root-equivalent on the host — see the hardening checklist):
+     ```dockerfile
+     FROM ghcr.io/ceneka/lazybackup:latest
+     RUN apk add --no-cache docker-cli
+     ```
+     ```yaml
+     volumes:
+       - /var/run/docker.sock:/var/run/docker.sock
+     ```
+  3. **[Manual install](#manual-install) with Bun** on the host. LazyBackup then uses the host's own `docker` CLI; the user running it needs Docker access.
 - Packing uses a temporary `alpine` helper container; the host must be able to pull/run that image. The volume is inspected first, so a typo fails the run instead of backing up an auto-created empty volume. `tar` writes to stdout and the archive is streamed straight to the LazyBackup host (over SSH for a source server, via the local Docker CLI otherwise), so **no temporary archive is written on the source** — a VPS whose `/tmp` is a small tmpfs or nearly full can still back up a large volume. On LazyBackup, an unencrypted **local** destination receives the stream in place (`.<name>.<random>.partial`, renamed on success, removed on failure), so it is not copied through `/tmp`; S3, peer, SSH and encrypted destinations need free space for the staged archive in the host's `os.tmpdir()`. Restore validates members in streaming (large volumes are not capped at 500 000 entries) and streams the stored archive into `tar xzf -`; it deletes nothing from the volume before extracting, and a mid-stream failure leaves a partially restored volume (re-run the restore).
 - Live database volumes can be inconsistent if written during backup — prefer the **database** source type for logical dumps, or stop the service first via pre-backup commands when you need a consistent filesystem snapshot.
 

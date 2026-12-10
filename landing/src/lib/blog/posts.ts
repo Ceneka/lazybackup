@@ -804,7 +804,7 @@ If anything failed in the last day, summarize the error from history.`,
         type: "ul",
         items: [
           "Paths — rsync/scp between filesystems or object prefixes",
-          "Docker volumes — pack a named volume on a source server or this host’s Docker socket to .tar.gz",
+          "Docker volumes — pack a named volume on a source server (or this host, with the Docker CLI available) to .tar.gz, streamed over SSH",
           "Databases — Postgres / MySQL / MariaDB / SQLite logical dumps to .sql.gz or .sqlite.gz",
           "Bro Space — land age-encrypted blobs on a friend’s LazyBro or another LazyBackup (mailbox sync)",
         ],
@@ -968,7 +968,7 @@ If anything failed in the last day, summarize the error from history.`,
       },
       {
         type: "p",
-        text: "If Postgres/MySQL runs in Docker on that server, choose Client → Docker exec. LazyBackup lists running containers and can fill engine, user, password, and database name from common env vars (POSTGRES_*, MYSQL_*, MARIADB_*). It runs pg_dump or mysqldump inside the container, writes a temp .sql.gz, then transfers that file to your destination—no dump SQL streamed through SSH stdout.",
+        text: "If Postgres/MySQL runs in Docker on that server, choose Client → Docker exec. LazyBackup lists running containers and can fill engine, user, password, and database name from common env vars (POSTGRES_*, MYSQL_*, MARIADB_*). It runs pg_dump or mysqldump inside the container, gzips on the server, and streams the compressed dump straight to LazyBackup over SSH—no dump file is written to the server's /tmp, so a nearly full box can still be backed up.",
       },
       {
         type: "code",
