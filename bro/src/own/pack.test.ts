@@ -27,16 +27,11 @@ const fdTest = openFds() === null ? test.skip : test;
 async function archiveEntries(parts: Uint8Array[]): Promise<Array<{ path: string; type: string }>> {
   const tarBytes = zlib.gunzipSync(Buffer.concat(parts));
   const entries: Array<{ path: string; type: string }> = [];
-  await new Promise<void>((resolve, reject) => {
-    const parser = tar.t({
-      onReadEntry: (entry) => {
-        entries.push({ path: entry.path, type: entry.type ?? '' });
-        entry.resume();
-      },
-    });
-    parser.on('end', () => resolve());
-    parser.on('error', reject);
-    parser.end(tarBytes);
+  await tar.t({
+    input: tarBytes,
+    onEntry: (entry) => {
+      entries.push({ path: entry.path, type: entry.type ?? '' });
+    },
   });
   return entries;
 }

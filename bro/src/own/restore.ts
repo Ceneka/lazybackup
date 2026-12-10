@@ -2,7 +2,6 @@ import { createHash } from 'crypto';
 import fsSync from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
-import { pipeline } from 'stream/promises';
 import zlib from 'zlib';
 import * as tar from 'tar';
 import { assertDiskRoom, DISK_SAFETY_MARGIN_BYTES, freeDiskBytes } from '../disk';
@@ -74,7 +73,8 @@ export function unsafeEntryReason(
       return `link points outside the folder: ${entryPath}`;
     }
   }
-  if (type === 'BlockDevice' || type === 'CharacterDevice' || type === 'FIFOFile') {
+  // tar v7 called a FIFO `FIFOFile`; tar v8 calls it `FIFO`.
+  if (type === 'BlockDevice' || type === 'CharacterDevice' || type === 'FIFO' || type === 'FIFOFile') {
     return `device or pipe: ${entryPath}`;
   }
   return null;
@@ -322,114 +322,125 @@ export async function extractArchive(
   const links: LinkEntry[] = [];
   const seenNames = new Map<string, string>();
 
-  const extractor = tar.x({
-    cwd: dest,
-    strict: true,
-    preservePaths: false,
-    // On the extract path node-tar passes a ReadEntry; the Stats arm is never used here.
-    filter: (entryPath: string, entry: fsSync.Stats | tar.ReadEntry) => {
-      const readEntry = entry as tar.ReadEntry;
-      const reason = unsafeEntryReason(entryPath, readEntry, options.platform);
-      if (reason) {
-        violations.push(reason);
-        return false;
-      }
-      if (readEntry.type === 'SymbolicLink') {
-        links.push({ rel: relativeEntryPath(entryPath), target: readEntry.linkpath ?? '' });
-        return false;
-      }
-      // Rename before node-tar resolves the path: the file is opened at that point.
-      const renamed = caseCollisionName(
-        seenNames,
-        entryPath,
-        readEntry.type === 'Directory',
-        options.platform
-      );
-      if (renamed) {
-        readEntry.path = renamed;
-        options.warn(`Restore note: ${entryPath} differs only by case from an earlier entry, so it was saved as ${renamed}`);
-      }
-      return true;
-    },
-    onwarn: (_code: string, message: string) => options.warn(`Restore note: ${message}`),
-  });
-
-  let failure: unknown = null;
-  let drained = true;
-  let closed = false;
-  // Each wait re-checks its own condition on every event, so an unrelated event
-  // (a drain while we wait for close) can never end it early.
-  const waiters: Array<() => void> = [];
-  const notify = () => {
-    for (const wake of waiters.splice(0)) wake();
-  };
-  const until = (ready: () => boolean) =>
-    new Promise<void>((resolve) => {
-      const check = () => {
-        if (ready() || failure !== null) resolve();
-        else waiters.push(check);
+  // tar v8 pulls the input lazily. Gunzip feeds it through a small writer loop,
+  // so the decompressed size stays capped and every part is read to the end
+  // (the checks in the part source run while the bytes stream through).
+  const gunzip = zlib.createGunzip();
+  const decoded = gunzip[Symbol.asyncIterator]();
+  let feedError: unknown = null;
+  const waitDrain = () => {
+    // The extraction can stop while the source is still being read; never wait
+    // for an event that a destroyed stream will not emit again.
+    if (gunzip.destroyed) return Promise.reject(new Error('The restore was stopped'));
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        gunzip.off('drain', onDrain);
+        gunzip.off('error', onError);
+        gunzip.off('close', onClose);
       };
-      check();
+      const onDrain = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = (error: Error) => {
+        cleanup();
+        reject(error);
+      };
+      const onClose = () => {
+        cleanup();
+        reject(new Error('The restore was stopped'));
+      };
+      gunzip.once('drain', onDrain);
+      gunzip.once('error', onError);
+      gunzip.once('close', onClose);
     });
+  };
+  const feed = (async () => {
+    try {
+      for await (const raw of compressed) {
+        if (gunzip.destroyed) throw new Error('The restore was stopped');
+        if (!gunzip.write(raw)) await waitDrain();
+      }
+      gunzip.end();
+    } catch (error) {
+      feedError = error;
+      gunzip.destroy(error instanceof Error ? error : new Error(String(error)));
+    }
+  })();
 
-  extractor.on('error', (error: unknown) => {
-    failure ??= error ?? new Error('The restore failed');
-    notify();
-  });
-  extractor.on('close', () => {
-    closed = true;
-    notify();
-  });
-  extractor.on('drain', () => {
-    drained = true;
-    notify();
-  });
+  let tarBytes = 0;
+  const nextChunk = async (): Promise<Uint8Array | null> => {
+    const { done, value } = await decoded.next();
+    if (done) return null;
+    const chunk = value as Uint8Array;
+    tarBytes += chunk.byteLength;
+    if (options.maxBytes !== undefined && tarBytes > options.maxBytes) {
+      throw new OwnError(
+        'damaged',
+        'This backup is bigger than its index says, so the restore was stopped.'
+      );
+    }
+    return chunk;
+  };
+  const tarInput = async function* (): AsyncGenerator<Uint8Array> {
+    for (;;) {
+      const chunk = await nextChunk();
+      if (!chunk) return;
+      yield chunk;
+    }
+  };
 
-  const throwIfFailed = () => {
-    if (failure !== null) throw failure;
+  try {
+    await tar.x({
+      input: tarInput(),
+      cwd: dest,
+      strict: true,
+      preservePaths: false,
+      filter: (entryPath: string, entry: tar.ReadEntry) => {
+        const reason = unsafeEntryReason(entryPath, entry, options.platform);
+        if (reason) {
+          violations.push(reason);
+          return false;
+        }
+        if (entry.type === 'SymbolicLink') {
+          links.push({ rel: relativeEntryPath(entryPath), target: entry.linkpath ?? '' });
+          return false;
+        }
+        // Rename before node-tar resolves the path: the file is opened at that point.
+        const renamed = caseCollisionName(
+          seenNames,
+          entryPath,
+          entry.type === 'Directory',
+          options.platform
+        );
+        if (renamed) {
+          entry.path = renamed;
+          options.warn(`Restore note: ${entryPath} differs only by case from an earlier entry, so it was saved as ${renamed}`);
+        }
+        return true;
+      },
+      onwarn: (_code: string, message: string) => options.warn(`Restore note: ${message}`),
+    });
     if (violations.length > 0) {
       throw new OwnError(
         'damaged',
         `This backup contains unsafe entries, so the restore was stopped (${violations[0]}).`
       );
     }
-  };
-  const writeTar = async (chunk: Buffer) => {
-    throwIfFailed();
-    drained = false;
-    if (extractor.write(chunk)) {
-      drained = true;
-    } else {
-      await until(() => drained);
+    // tar stops at the end-of-archive blocks. Read the rest so the last part's
+    // bytes are checked and a truncated part cannot look complete.
+    while (await nextChunk()) {
+      // Discard: only the checks that run while the bytes stream matter here.
     }
-    throwIfFailed();
-  };
-
-  try {
-    await pipeline(compressed, zlib.createGunzip(), async (source: AsyncIterable<Buffer>) => {
-      let tarBytes = 0;
-      for await (const raw of source) {
-        const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-        tarBytes += chunk.byteLength;
-        if (options.maxBytes !== undefined && tarBytes > options.maxBytes) {
-          throw new OwnError(
-            'damaged',
-            'This backup is bigger than its index says, so the restore was stopped.'
-          );
-        }
-        await writeTar(chunk);
-      }
-      throwIfFailed();
-      extractor.end();
-      // Files are only complete once node-tar has closed the stream.
-      await until(() => closed);
-      throwIfFailed();
-    });
+    await feed;
+    if (feedError) throw feedError;
   } catch (error) {
+    gunzip.destroy();
+    await feed.catch(() => {});
     if (error instanceof OwnError) throw error;
+    if (feedError instanceof OwnError) throw feedError;
     throw restoreError(error, dest);
   }
-  throwIfFailed();
   return links;
 }
 

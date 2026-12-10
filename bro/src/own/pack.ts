@@ -310,14 +310,17 @@ function* headerBlocks(input: {
     linkpath: input.linkpath,
   });
   if (header.encode()) {
-    yield new tar.Pax({
-      path: input.path,
-      linkpath: input.linkpath,
-      size: input.size,
-      mtime: input.mtime,
-    }).encode();
+    // tar v8 works in Uint8Array; the pack pipeline and its hash want Buffers.
+    yield Buffer.from(
+      new tar.Pax({
+        path: input.path,
+        linkpath: input.linkpath,
+        size: input.size,
+        mtime: input.mtime,
+      }).encode()
+    );
   }
-  yield header.block!;
+  yield Buffer.from(header.block!);
 }
 
 function vanishedOr(error: unknown, fallback: string): string {

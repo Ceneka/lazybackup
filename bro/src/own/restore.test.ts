@@ -4,6 +4,7 @@ import fsSync from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import zlib from 'zlib';
+import * as tar from 'tar';
 import { OwnError } from './errors';
 import { sealFile } from './age';
 import { generateSecretKey, recipientFor } from './identity';
@@ -119,6 +120,31 @@ describe('pack then extract', () => {
     const error = await rejection(extractArchive(chunked(cut), out, quiet()));
     expect(error).toBeInstanceOf(OwnError);
     expect((error as OwnError).code).toBe('damaged');
+  });
+});
+
+describe('hostile archives', () => {
+  test('an entry that climbs out of the destination is refused and writes nothing', async () => {
+    const parent = await scratch('lazybro-escape-');
+    const dest = path.join(parent, 'out');
+    await fs.mkdir(dest);
+    const header = new tar.Header({
+      path: '../escape.txt',
+      type: 'File',
+      mode: 0o644,
+      size: 4,
+      mtime: new Date(),
+    });
+    header.encode();
+    // 4 bytes of data, its padding, and the two end-of-archive blocks.
+    const body = Buffer.alloc(512 * 3);
+    Buffer.from('evil').copy(body);
+    const bytes = zlib.gzipSync(Buffer.concat([Buffer.from(header.block!), body]));
+    const error = await rejection(extractArchive(chunked(bytes), dest, quiet()));
+    expect(error).toBeInstanceOf(OwnError);
+    expect((error as OwnError).code).toBe('damaged');
+    expect((error as Error).message).toMatch(/unsafe entries/);
+    expect(await fs.readdir(parent)).toEqual(['out']);
   });
 });
 
