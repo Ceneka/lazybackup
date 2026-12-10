@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { createWriteStream } from 'fs';
+import { createWriteStream, type Dirent } from 'fs';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -118,7 +118,7 @@ export async function sweepStaleUploadTemps(
   maxAgeMs: number,
   nowMs: number = Date.now()
 ): Promise<number> {
-  let entries: Awaited<ReturnType<typeof fs.readdir>>;
+  let entries: Dirent[];
   try {
     entries = await fs.readdir(root, { withFileTypes: true });
   } catch {
