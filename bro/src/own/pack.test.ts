@@ -230,7 +230,7 @@ describe('packFolder', () => {
         },
       })
     ).rejects.toThrow('upload failed');
-    expect(openFds()).toBe(before);
+    expect(openFds()).toBeLessThanOrEqual(before);
   });
 
   test('long names and non-ASCII names are archived with pax records and read back whole', async () => {

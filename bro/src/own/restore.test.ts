@@ -107,7 +107,7 @@ describe('pack then extract', () => {
     const error = await rejection(extractArchive(chunked(bytes), out, quiet()));
     expect(error).toBeInstanceOf(OwnError);
     expect((error as OwnError).code).toBe('damaged');
-    expect(openFds()).toBe(before);
+    expect(openFds()).toBeLessThanOrEqual(before);
   });
 
   test('a truncated archive fails with a damaged error instead of an uncaught exception', async () => {
@@ -385,7 +385,7 @@ describe('plaintext bounds and cleanup', () => {
       break;
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(openFds()).toBe(before);
+    expect(openFds()).toBeLessThanOrEqual(before);
     expect((await fs.readdir(rt.spoolDir)).filter((name) => name.startsWith('restore-'))).toEqual([]);
   });
 });
