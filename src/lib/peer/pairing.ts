@@ -39,6 +39,7 @@ import {
 } from './types';
 import { parsePeerArtifactPath } from './delivery-state';
 import fs from 'fs/promises';
+import type { Dirent } from 'fs';
 import path from 'path';
 import { peerRecallDir } from './recall';
 import { peerDataDir } from './storage';
@@ -283,7 +284,7 @@ export async function renamePeer(peerId: string, name: string): Promise<PeerPubl
 }
 
 async function dirBytes(dir: string): Promise<number> {
-  let entries: Awaited<ReturnType<typeof fs.readdir>>;
+  let entries: Dirent[];
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
   } catch {

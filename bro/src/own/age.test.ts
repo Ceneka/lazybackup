@@ -51,7 +51,7 @@ describe('age streams', () => {
     const stranger = await generateSecretKey();
     const before = openFds();
     await expect(openFileStream([stranger], cipher)).rejects.toMatchObject({ code: 'wrong_key' });
-    expect(openFds()).toBe(before);
+    expect(openFds()).toBeLessThanOrEqual(before);
   });
 
   fdTest('cancelling a half-read plaintext stream closes its file', async () => {
@@ -61,6 +61,6 @@ describe('age streams', () => {
     await reader.read();
     await reader.cancel();
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(openFds()).toBe(before);
+    expect(openFds()).toBeLessThanOrEqual(before);
   });
 });

@@ -24,7 +24,7 @@ jobs:
         with:
           # Same Bun as the Dockerfile / ci.yml: a floating version changes the
           # compiled-binary behavior between releases.
-          bun-version: "1.4.4"
+          bun-version: "1.4.5"
       - name: Install and compile
         working-directory: bro
         run: |
