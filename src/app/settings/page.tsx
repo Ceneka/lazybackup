@@ -20,6 +20,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { LoadingButton } from "@/components/ui/loading-button"
 import { QueryState } from "@/components/ui/query-state"
+import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { MIN_PASSWORD_LENGTH } from "@/lib/auth/constants"
@@ -73,6 +74,7 @@ function SettingsPageInner() {
   const [localDefaultSshKeyPath, setLocalDefaultSshKeyPath] = useState("")
   const [localSshKeepAliveInterval, setLocalSshKeepAliveInterval] = useState("")
   const [localTimezone, setLocalTimezone] = useState(DEFAULT_TIMEZONE)
+  const [localRunMissedAfterStartup, setLocalRunMissedAfterStartup] = useState(false)
   const [timePreview, setTimePreview] = useState<string | null>(null)
 
   const [newPassword, setNewPassword] = useState("")
@@ -92,6 +94,8 @@ function SettingsPageInner() {
   const savedDefaultSshKeyPath = settingsQuery.settings.defaultSshKeyPath || ""
   const savedSshKeepAliveInterval = settingsQuery.settings.sshKeepAliveInterval || "60"
   const savedTimezone = settingsQuery.settings.timezone || DEFAULT_TIMEZONE
+  const savedRunMissedAfterStartup =
+    settingsQuery.settings.runMissedBackupsAfterStartup === "true"
 
   // Sync local state with settings data. Depend on the individual saved values
   // so saving an unrelated setting does not overwrite unsaved edits here.
@@ -100,11 +104,13 @@ function SettingsPageInner() {
     setLocalDefaultSshKeyPath(savedDefaultSshKeyPath)
     setLocalSshKeepAliveInterval(savedSshKeepAliveInterval)
     setLocalTimezone(savedTimezone)
+    setLocalRunMissedAfterStartup(savedRunMissedAfterStartup)
   }, [
     settingsQuery.hasLoaded,
     savedDefaultSshKeyPath,
     savedSshKeepAliveInterval,
     savedTimezone,
+    savedRunMissedAfterStartup,
   ])
 
   // Preview the current time in the selected zone (client-only to avoid a
@@ -139,6 +145,7 @@ function SettingsPageInner() {
 
   const generalDirty =
     localTimezone !== savedTimezone ||
+    localRunMissedAfterStartup !== savedRunMissedAfterStartup ||
     localDefaultSshKeyPath.trim() !== savedDefaultSshKeyPath ||
     localSshKeepAliveInterval.trim() !== savedSshKeepAliveInterval
 
@@ -150,6 +157,9 @@ function SettingsPageInner() {
     }
     const values: Record<string, string> = {}
     if (localTimezone !== savedTimezone) values.timezone = localTimezone
+    if (localRunMissedAfterStartup !== savedRunMissedAfterStartup) {
+      values.runMissedBackupsAfterStartup = localRunMissedAfterStartup ? "true" : "false"
+    }
     if (localDefaultSshKeyPath.trim() !== savedDefaultSshKeyPath) {
       values.defaultSshKeyPath = localDefaultSshKeyPath.trim()
     }
@@ -439,6 +449,27 @@ function SettingsPageInner() {
                             <span className="font-medium text-foreground">{timePreview}</span>
                           </p>
                         ) : null}
+                      </div>
+
+                      <div>
+                        <div className="flex items-start justify-between gap-4">
+                          <div>
+                            <Label htmlFor="runMissedBackupsAfterStartup">
+                              Run missed backups after startup
+                            </Label>
+                            <p className="mt-1 text-sm text-muted-foreground">
+                              After LazyBackup restarts, run each backup that missed a
+                              scheduled time while it was down — one at a time. Off: missed
+                              runs wait for the next scheduled time.
+                            </p>
+                          </div>
+                          <Switch
+                            id="runMissedBackupsAfterStartup"
+                            className="mt-1"
+                            checked={localRunMissedAfterStartup}
+                            onCheckedChange={setLocalRunMissedAfterStartup}
+                          />
+                        </div>
                       </div>
 
                       <div>

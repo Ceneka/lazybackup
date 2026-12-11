@@ -54,6 +54,12 @@ export async function registerNode(): Promise<void> {
     console.log(`🧹 Removed ${swept} stale peer upload temp dir(s)`);
   }
   await initializeScheduler();
+  // Opt-in: replay runs missed while the app was down, strictly one at a time.
+  // Fire-and-forget so a long catch-up does not block startup.
+  const { runMissedBackups } = await import('./lib/scheduler/catch-up');
+  void runMissedBackups().catch((error) => {
+    console.error('❌ Catch-up of missed backups failed:', error);
+  });
   startPeerSyncWorker();
   // Warm the dashboard storage totals so the first visit does not walk the tree.
   watchBackupStorageStats();

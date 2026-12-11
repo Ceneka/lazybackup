@@ -16,6 +16,7 @@ import {
   TIMEZONE_SETTING_KEY,
   clearTimezoneCache,
 } from '@/lib/settings/timezone';
+import { RUN_MISSED_BACKUPS_SETTING_KEY } from '@/lib/scheduler/catch-up';
 import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { NextRequest, NextResponse } from 'next/server';
@@ -59,6 +60,13 @@ function validateSettingValue(key: string, value: string | undefined): string | 
     return value && !isValidTimezone(value)
       ? 'Invalid timezone. Use an IANA name like America/Argentina/Buenos_Aires.'
       : null;
+  }
+
+  if (key === RUN_MISSED_BACKUPS_SETTING_KEY) {
+    const normalized = value.trim().toLowerCase();
+    return normalized === 'true' || normalized === 'false'
+      ? null
+      : `Invalid ${key}: use true or false.`;
   }
 
   if (WEBHOOK_URL_KEYS.has(key)) {

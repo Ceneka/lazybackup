@@ -16,6 +16,7 @@ type SettingsPayload = Record<string, string>
 
 const SETTING_LABELS: Record<string, string> = {
   timezone: "Timezone",
+  runMissedBackupsAfterStartup: "Run missed backups after startup",
   defaultSshKeyPath: "Default SSH key path",
   sshKeepAliveInterval: "SSH keep-alive interval",
   failureWebhookUrl: "Failure webhook URL",

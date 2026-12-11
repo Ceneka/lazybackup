@@ -121,4 +121,22 @@ describe('POST /api/settings webhook validation', () => {
     expect(response.status).toBe(400)
     expect(writes).toHaveLength(0)
   })
+
+  test('accepts only true/false for the missed-run catch-up toggle', async () => {
+    for (const value of ['yes', '1', 'on', '']) {
+      const response = await POST(
+        request({ key: 'runMissedBackupsAfterStartup', value })
+      )
+      expect(response.status).toBe(400)
+    }
+    expect(writes).toHaveLength(0)
+
+    for (const value of ['true', 'false']) {
+      const response = await POST(
+        request({ key: 'runMissedBackupsAfterStartup', value })
+      )
+      expect(response.status).toBe(201)
+    }
+    expect(writes).toHaveLength(2)
+  })
 })
