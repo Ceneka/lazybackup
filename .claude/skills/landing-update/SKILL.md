@@ -87,7 +87,9 @@ labels, no hype words.
 ## 4. Ship
 
 Landing-only commits don't publish images (CI `paths-ignore` skips
-`landing`), but pushing `main` deploys lazy.zic.ar via Cloudflare Pages. Commit
+`landing`), and pushing `main` does **not** deploy lazy.zic.ar: the site goes
+live on the next `v*` release, or right away via **Actions → Deploy landing**
+(`gh workflow run deploy-landing.yml`) once the commit is on `main`. Commit
 with a message like `docs(landing): refresh for vX.Y.Z` (plus the session's
 attribution trailer), show the user the summary + a few key screenshots, and
 push only with their approval. Don't bundle landing changes into a `Release

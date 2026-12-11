@@ -1,0 +1,17 @@
+# LazyBackup docs
+
+| Doc | What's inside |
+|-----|---------------|
+| [Install](./install.md) | Prerequisites, Docker / Compose, Unraid and TrueNAS, manual install, upgrading |
+| [Using LazyBackup](./usage.md) | From first login to restore, step by step |
+| [Features](./features.md) | Full feature reference |
+| [Configuration](./configuration.md) | Environment variables |
+| [Security](../SECURITY.md) | Hardening checklist, operator notes, reporting vulnerabilities |
+| [Docker volumes](./docker-volumes.md) | Backing up volumes, same-host setups, restore behaviour |
+| [Bro Space](./bro-space.md) | Peer storage with a friend, LazyBro, Tailscale behind CGNAT |
+| [MCP and API tokens](./mcp.md) | Connecting agents, token permissions |
+| [Notifications](./notifications.md) | Failure webhooks and success pings |
+| [HTTP API notes](./api.md) | Secret redaction, conventions, CSRF rules |
+
+Release notes live in [CHANGELOG.md](../CHANGELOG.md); contributor setup in
+[CONTRIBUTING.md](../CONTRIBUTING.md) and [AGENTS.md](../AGENTS.md).

@@ -53,7 +53,7 @@ services:
       # host as a Server over SSH (see extra_hosts below) and use it as the
       # source. Or build a custom image (FROM this image + `apk add docker-cli`)
       # and mount the socket — root-equivalent control of the host Docker
-      # daemon, only if you trust this instance. README → "Docker volume notes".
+      # daemon, only if you trust this instance. docs/docker-volumes.md.
       # - /var/run/docker.sock:/var/run/docker.sock
       # Optional: if Tailscale is installed on the host, uncomment to auto-detect
       # 100.x URL in Settings → Bro Space (adds 0 bytes to the LazyBackup image):

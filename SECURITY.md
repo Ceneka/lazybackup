@@ -21,15 +21,16 @@ You should get an acknowledgement within a few days. Please give a reasonable wi
 
 ## Hardening checklist
 
-Full checklist and deployment notes: [README → Hardening checklist](./README.md#hardening-checklist). The essentials:
+Do these before the instance is reachable from anything you do not trust:
 
-- A fresh instance is **open until an app password or passkey is set**. Bind the published port to loopback (`127.0.0.1:3000`) or firewall it before first start.
-- Mount a **dedicated SSH key directory**, not all of `~/.ssh`.
-- A mounted **Docker socket is root-equivalent** on the host.
-- `AUTH_COOKIE_SECURE=true` and `ENABLE_HSTS=true` only when every request is HTTPS. `AUTH_TRUST_PROXY=true` only behind a proxy that overwrites `X-Forwarded-*`; set `AUTH_PUBLIC_URL` for passkeys.
-- **Pre-backup command output is stored in history logs** — never echo secrets there.
-- Bro Space: public peer URLs must be `https://` (plain `http://` is accepted only for Tailscale, or for LAN with `ALLOW_PRIVATE_PEER_URLS=true`). Mailbox transfers move in 4 MiB chunks, so proxy request-body caps are not the limit; very large pulls and downloads still depend on the proxy's response limits and timeouts.
-- The SSH `known_hosts` TOFU file defaults next to `DATABASE_URL`; keep it on persistent storage with `LAZYBACKUP_KNOWN_HOSTS`.
+- **Close the door first.** Compose publishes port 3000 on all interfaces and a fresh instance has **no password** until you set one. Bind loopback only (`-p 127.0.0.1:3000:3000`) or firewall the port before the first start, then add an app password and/or a passkey in **Settings → General**.
+- **Mount only the SSH keys backups need.** Point `SSH_KEYS_PATH` at a dedicated directory (e.g. `./lazybackup-ssh`) instead of `~/.ssh`; the container can read every key in that directory.
+- **The Docker socket is root-equivalent.** Only mount `/var/run/docker.sock` if you run a custom image that also contains the Docker CLI; treat such an instance as having host root. The official image has no Docker CLI, so local Docker-volume packing and local `docker exec` dumps need an SSH server source (the host itself works) or a custom image — see [Docker volumes](./docs/docker-volumes.md).
+- **HTTPS settings only behind HTTPS.** Set `AUTH_COOKIE_SECURE=true` and `ENABLE_HSTS=true` only when every request is HTTPS (HSTS is usually better at the reverse proxy). On plain HTTP they break login or pin browsers to a broken origin.
+- **Proxy trust is opt-in.** Set `AUTH_TRUST_PROXY=true` only behind a proxy that **overwrites** `X-Forwarded-Host` / `X-Forwarded-Proto` / `X-Forwarded-For`, and set `AUTH_PUBLIC_URL=https://backup.example.com` so passkeys use the right origin.
+- **Never echo secrets in pre-backup commands.** Their output is stored in the run's history log (readable from History and by `remote_exec` API tokens). Use credentials already stored in the app instead.
+- **Bro Space through a tunnel.** Mailbox transfers move in **4 MiB chunks**, so proxy request-body caps are not the limit; very large pulls and downloads still depend on the proxy's response limits and timeouts. Keep Bro Space on Tailscale/LAN for big datasets. Public peer URLs must be `https://`; plain `http://` is accepted only for Tailscale, or for LAN when `ALLOW_PRIVATE_PEER_URLS=true`.
+- **Keep the TOFU pins.** The SSH `known_hosts` file defaults next to `DATABASE_URL` (`ssh_known_hosts`); set `LAZYBACKUP_KNOWN_HOSTS` to put it on persistent storage.
 
 ## Operator notes
 

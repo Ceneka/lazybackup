@@ -29,7 +29,7 @@ Set AUTH_COOKIE_SECURE=true only when the UI is served over HTTPS (prefer HSTS a
   <License>MIT</License>
   <MinVer>6.12</MinVer>
   <Beta>true</Beta>
-  <Changes>Initial Community Applications submission (v0.4.1). Bro Space rebuilt around friends with confirmed delivery, restore from the run's own snapshot, chunked peer restores, atomic database and fixed volume restores, pre-backup commands that fail the run, and a security pass (CSRF, step-up auth, SSRF, option injection).</Changes>
+  <Changes>Release notes: https://github.com/Ceneka/lazybackup/blob/main/CHANGELOG.md</Changes>
   <ExtraSearchTerms>backup rsync ssh s3 docker volume database postgres mysql mariadb sqlite git mirror encryption age peer restore cron retention webhook</ExtraSearchTerms>
   <Screenshot>https://lazy.zic.ar/screenshots/dashboard.png</Screenshot>
   <Screenshot>https://lazy.zic.ar/screenshots/backups.png</Screenshot>

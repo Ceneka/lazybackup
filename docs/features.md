@@ -1,0 +1,27 @@
+# Features
+
+Full feature reference. For the overview, see the [README](../README.md) or [lazy.zic.ar/features](https://lazy.zic.ar/features).
+
+- **From → To** — Endpoints: this host, SSH servers, S3-compatible storage (MinIO, R2, B2, AWS, …), **Bro Space peers**, or Git remotes (source only)
+- **Server → Server** — Ephemeral SSH key for direct rsync, or relay via the LazyBackup host when peers can’t reach each other
+- **Server management** — Add, edit, and test VPS connections (password or SSH key auth; keys are parsed on save)
+- **Backup jobs** — Paths, Docker volumes, database dumps, Git bare mirrors, or the LazyBackup instance; 5-field cron schedules (validated on save); exclude patterns; pre-backup shell commands (a command exiting non-zero aborts the run before transferring and creates no recovery point)
+- **Docker volumes** — Discover named volumes on this host or a source server, pack as `.tar.gz` to a destination path/prefix, restore from History. A missing volume fails the run instead of producing an empty archive. Packing streams `tar czf -` to LazyBackup; an unencrypted local destination is written in place (partial file, renamed on success), while S3/peer/SSH/encrypted destinations stage in the host's temp directory.
+- **Database dumps** — Postgres / MySQL / MariaDB → `.sql.gz` (native client or `docker exec`); SQLite → `.sqlite.gz` (Bun `VACUUM INTO`, `sqlite3 .backup`, or a clearly-warned `cp` fallback); restore from History. A server source compresses on the server and **streams the dump straight to LazyBackup over SSH** — no dump file is written in the source's `/tmp`, only a one-byte pipeline status file and a `0600` password file (SQLite still needs a short-lived snapshot there because `.backup`/`VACUUM INTO` write a file; it is deleted afterwards). Dumps land `0600`; an unencrypted local destination is written directly (no second temp copy), other destinations stage in the host's temp directory. Remote restores stream the stored archive into the database client over SSH.
+- **S3 profiles** — Source prefixes and destination prefixes for path trees and archives; bucket names and endpoints validated on save
+- **Git repositories** — Connections → Git; clone `--mirror` with a vault SSH key (or public HTTPS) and land `.tar.gz` anywhere; unreachable hosts fail in ~20 s
+- **Versioned backups** — Optional timestamped snapshots with automatic count-based retention
+- **File retention** — Optional age-based cleanup for dump-style destinations (keep a minimum number of files); mutually exclusive with versioning
+- **Automated scheduling** — In-process cron scheduler; set an app timezone so schedules run when you expect
+- **History & dashboard** — Track runs, view logs, next run times, storage usage, and success rates; run logs keep the last 512 KiB (tail + truncation marker)
+- **Restore** — One-click restore of paths, volumes, databases and Git mirrors from History, back to the source or onto another host; artifacts on S3, Bro or an SSH destination are pulled first, and SSH-destination pulls need key auth
+- **Validate before run** — Probe SSH/S3/paths/DB without transferring (backup detail → Validate); last result is stored with a timestamp
+- **Failure webhooks** — Customizable HTTPS webhook on backup failure (method, headers, `{{tag}}` body/URL templates; Discord / Telegram / Gotify / Kuma / ntfy / Slack presets)
+- **Success pings** — Optional Healthchecks.io / Uptime Kuma-style ping (GET, POST or PUT) when a backup is actually delivered (Bro Space: after your friend confirms it stored it)
+- **Optional app password** — Single-operator lock (set on first run or later in Settings); session cookie lasts 30 days
+- **MCP / API tokens** — Let Cursor, Claude, or other agents manage backups via Streamable HTTP MCP at `/mcp` (Settings → API)
+- **Encryption** — Age vault (active / retired / compromised keys), recovery recipients, passphrase-wrapped export (Settings → Encrypt); works with local, server, and S3 destinations
+- **Instance backup** — Back up LazyBackup itself (SQLite + age vault + SSH key rows) as a schedulable job; a passphrase is required for any non-local destination
+- **Passkeys** — WebAuthn login alongside or instead of the app password (Settings → General)
+- **Bro Space** — Share encrypted backup space with a friend (Settings → Bro). Invite them to install **LazyBro**, or pair with another LazyBackup.
+- **Update check** — Settings shows the running version and whether a newer GitHub release exists

@@ -1,0 +1,36 @@
+name: Deploy landing
+
+# Triggers a production build of lazy.zic.ar through a Cloudflare Pages deploy
+# hook. Automatic production deploys on push to `main` are disabled in the
+# Pages project, so the landing (and its changelog / LATEST_VERSION) changes
+# only on a release (called from ci.yml after `github-release`) or when run by
+# hand from the Actions tab.
+#
+# Setup: Pages project → Settings → Builds & deployments → Deploy hooks →
+# create a hook for `main`, then store its URL as the CF_PAGES_DEPLOY_HOOK
+# repository secret.
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions: {}
+
+concurrency:
+  group: deploy-landing
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Cloudflare Pages build
+        env:
+          HOOK: ${{ secrets.CF_PAGES_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$HOOK" ]; then
+            echo "::warning::CF_PAGES_DEPLOY_HOOK is not set; skipping landing deploy."
+            exit 0
+          fi
+          curl -fsS --retry 3 -X POST "$HOOK" -o /dev/null
+          echo "Cloudflare Pages build triggered for main."
