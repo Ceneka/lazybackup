@@ -13,6 +13,7 @@ import { ConfirmActionDialog } from "@/components/settings/confirm-action-dialog
 import { copyText } from "@/components/settings/copy-button"
 import { SecretRevealProvider } from "@/components/settings/secret-reveal"
 import { DeleteConfirmationDialog } from "@/components/ui/delete-confirmation-dialog"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -720,7 +721,8 @@ function SettingsPageInner() {
                       {keysQuery.keys.map((key: SSHKey) => {
                         const servers = key.usedByServers ?? []
                         const gitReposUsed = key.usedByGitRepos ?? []
-                        const inUse = servers.length > 0 || gitReposUsed.length > 0
+                        const inUse =
+                          key.inUse ?? (servers.length > 0 || gitReposUsed.length > 0)
                         const hasMaterial = Boolean(
                           key.privateKeyPath || key.hasPrivateKeyContent || key.privateKeyContent
                         )
@@ -734,7 +736,28 @@ function SettingsPageInner() {
                         return (
                           <div key={key.id} className="flex items-start justify-between gap-2 rounded-md border p-3">
                             <div className="min-w-0">
-                              <p className="truncate font-medium">{key.name}</p>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="truncate font-medium">{key.name}</p>
+                                {!inUse ? (
+                                  key.provisional ? (
+                                    <Badge
+                                      variant="warning"
+                                      className="shrink-0"
+                                      title="Created from a server or Git form. Removed automatically 24 h after creation unless a server or Git repository uses it."
+                                    >
+                                      Unused · auto-removed
+                                    </Badge>
+                                  ) : (
+                                    <Badge
+                                      variant="muted"
+                                      className="shrink-0"
+                                      title="Not used by any server or Git repository. You can delete it."
+                                    >
+                                      Unused
+                                    </Badge>
+                                  )
+                                ) : null}
+                              </div>
                               {!hasMaterial ? (
                                 <p className="text-sm text-amber-600 dark:text-amber-400">
                                   No key material — delete this entry and add the key again

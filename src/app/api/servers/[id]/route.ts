@@ -6,6 +6,7 @@ import {
   validateServerCredentials,
   validateSshKeyMaterial,
 } from '@/lib/ssh/key-validate';
+import { claimSshKey } from '@/lib/ssh/provisional-keys';
 import { eq, or } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
@@ -171,6 +172,9 @@ export async function PUT(
         updatedAt: new Date(),
       })
       .where(eq(servers.id, id));
+
+    // A key picked in the form is now really used; stop the provisional sweep.
+    await claimSshKey(validatedData.authType === 'key' ? sshKeyId : null);
 
     // Get the updated server
     const updatedServer = await db.query.servers.findFirst({

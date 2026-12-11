@@ -69,6 +69,15 @@ export async function runMigration() {
       );
     `);
 
+    // Provisional keys (generated from a server/Git form) are swept if unused.
+    const sshKeysInfo = await db.run(sql`PRAGMA table_info(ssh_keys)`);
+    const sshKeyColumns = sshKeysInfo.rows.map((row: any) => row.name);
+    if (!sshKeyColumns.includes('provisional')) {
+      await db.run(
+        sql`ALTER TABLE ssh_keys ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+
     // Add Settings table
     await db.run(sql`
       CREATE TABLE IF NOT EXISTS settings (

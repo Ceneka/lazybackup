@@ -396,6 +396,7 @@ export default function EditServerPage() {
               </div>
 
               <SSHKeyBootstrap
+                provisional
                 selectedKeyId={
                   authType === "key" ? formData.sshKeyId || undefined : undefined
                 }
@@ -410,6 +411,11 @@ export default function EditServerPage() {
                   }))
                   clearTestState()
                 }}
+                onKeyDiscarded={(id) =>
+                  setFormData((prev) =>
+                    prev.sshKeyId === id ? { ...prev, sshKeyId: "" } : prev
+                  )
+                }
               />
 
               <div>

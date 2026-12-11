@@ -67,7 +67,7 @@ Storage totals: on demand (`/api/dashboard/storage`, `/api/backups/[id]/storage`
 | Table | Notes |
 |-------|--------|
 | `servers` | host/port/user (1–65535), `authType` password\|key, password / privateKey / `sshKeyId` / `systemKeyPath` (`~` expanded); keys are parsed on write |
-| `ssh_keys` | name + content or path (exactly one; validated) |
+| `ssh_keys` | name + content or path (exactly one; validated); `provisional` keys (created from a server/Git form) are claimed when a server/repo saves them and swept 24 h after creation if unused (`lib/ssh/provisional-keys.ts`) |
 | `s3_profiles` | endpoint, region, bucket (provider naming rules), access/secret keys, `forcePathStyle`; loopback/private endpoints refused on save unless `ALLOW_PRIVATE_S3_ENDPOINTS=true` |
 | `git_repos` | name, URL (`git@…` / `ssh://` / public `https://`), optional `sshKeyId` → `ssh_keys` `ON DELETE SET NULL` (existence + key material validated) |
 | `backup_configs` | `sourceKind`/`destinationKind` local\|server\|s3\|**peer** (source also **git**), nullable `serverId` / `destinationServerId` / `sourceS3ProfileId` / `destinationS3ProfileId` / **`destinationPeerId`** / **`sourceGitRepoId`**, `sourceType` path\|docker_volume\|database\|**`lazybackup_instance`**\|**`git_repo`**, `sourcePath`/`destinationPath` (prefix when S3/peer), `db_*` for dumps, `instanceBackupPassphrase`, 5-field cron, excludes, pre-cmds, **`enableEncryption`**, **`deleteExtraneous`**, versioning + file retention (**mutually exclusive**), last validation (stored flat; `GET` exposes nested `lastValidation: { ok, at, checks }`). Save validates referenced ids (400), never stores dangling peers. |

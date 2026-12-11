@@ -6,6 +6,7 @@ import {
   validateServerCredentials,
   validateSshKeyMaterial,
 } from '@/lib/ssh/key-validate';
+import { claimSshKey } from '@/lib/ssh/provisional-keys';
 import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { NextRequest, NextResponse } from 'next/server';
@@ -104,6 +105,8 @@ export async function POST(request: NextRequest) {
 
     // Insert the server into the database
     await db.insert(servers).values(newServer);
+    // A key picked in the form is now really used; stop the provisional sweep.
+    await claimSshKey(newServer.sshKeyId);
 
     return NextResponse.json(
       redactServer(newServer as unknown as Record<string, unknown>),

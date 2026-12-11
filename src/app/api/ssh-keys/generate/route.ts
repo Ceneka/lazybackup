@@ -10,13 +10,15 @@ import { z } from 'zod';
 
 const generateSchema = z.object({
   name: z.string().min(1).max(120).optional(),
+  /** Created from a server/Git form: removed if nothing uses it within 24 h. */
+  provisional: z.boolean().optional(),
 });
 
 /** POST /api/ssh-keys/generate — create an Ed25519 key and return a paste-on-host install command. */
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json().catch(() => ({}));
-    const { name: requestedName } = generateSchema.parse(body);
+    const { name: requestedName, provisional } = generateSchema.parse(body);
 
     const id = nanoid();
     const name =
@@ -31,6 +33,7 @@ export async function POST(request: NextRequest) {
       id,
       name,
       privateKeyContent: privateKey,
+      provisional: provisional === true,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -43,6 +46,7 @@ export async function POST(request: NextRequest) {
         name: newKey.name,
         publicKey,
         installCommand: buildAuthorizedKeysInstallCommand(publicKey),
+        provisional: newKey.provisional,
         createdAt: newKey.createdAt,
         updatedAt: newKey.updatedAt,
       },

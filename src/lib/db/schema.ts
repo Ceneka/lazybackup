@@ -17,6 +17,8 @@ export const sshKeys = sqliteTable('ssh_keys', {
   privateKeyPath: text('private_key_path'),
   publicKeyPath: text('public_key_path'),
   privateKeyContent: text('private_key_content'),
+  /** Created from a server/Git form; swept 24 h after creation if nothing uses it. */
+  provisional: integer('provisional', { mode: 'boolean' }).notNull().default(false),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });

@@ -85,11 +85,17 @@ export async function GET(request: NextRequest) {
       .select({ id: gitRepos.id, name: gitRepos.name, sshKeyId: gitRepos.sshKeyId })
       .from(gitRepos);
 
-    const storedKeysWithUsage = storedKeys.map((key) => ({
-      ...redactSshKey(key as unknown as Record<string, unknown>),
-      usedByServers: findServersUsingSshKey(allServers, key.id),
-      usedByGitRepos: findGitReposUsingSshKey(allGitRepos, key.id),
-    }));
+    const storedKeysWithUsage = storedKeys.map((key) => {
+      const usedByServers = findServersUsingSshKey(allServers, key.id);
+      const usedByGitRepos = findGitReposUsingSshKey(allGitRepos, key.id);
+      return {
+        ...redactSshKey(key as unknown as Record<string, unknown>),
+        provisional: Boolean(key.provisional),
+        inUse: usedByServers.length > 0 || usedByGitRepos.length > 0,
+        usedByServers,
+        usedByGitRepos,
+      };
+    });
 
     // If system keys are requested, find and include them
     let systemKeys: SystemSSHKey[] = [];

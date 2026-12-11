@@ -40,6 +40,10 @@ export async function registerNode(): Promise<void> {
     console.log(`⚠️ Marked ${staleCount} stale running backup(s) as failed`);
   }
 
+  // SSH keys generated in server/Git forms but never used are swept hourly.
+  const { startProvisionalKeySweeper } = await import('./lib/ssh/provisional-keys');
+  startProvisionalKeySweeper();
+
   console.log('🚀 Initializing server components...');
   const { sweepOrphanPeerUploadTemps } = await import('./lib/peer/capped-body');
   const { getPeerIncomingDir } = await import('./lib/peer/storage');

@@ -3,6 +3,7 @@ import { db } from '@/lib/db';
 import { backupConfigs, gitRepos, sshKeys } from '@/lib/db/schema';
 import { gitRepoSchema } from '@/lib/git/schema';
 import { validateSshKeyMaterial } from '@/lib/ssh/key-validate';
+import { claimSshKey } from '@/lib/ssh/provisional-keys';
 import { eq } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
@@ -100,6 +101,9 @@ export async function PUT(
         updatedAt: new Date(),
       })
       .where(eq(gitRepos.id, id));
+
+    // A key picked in the form is now really used; stop the provisional sweep.
+    await claimSshKey(validatedData.sshKeyId);
 
     const updated = await db.query.gitRepos.findFirst({
       where: eq(gitRepos.id, id),

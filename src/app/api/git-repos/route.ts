@@ -3,6 +3,7 @@ import { db } from '@/lib/db';
 import { gitRepos, sshKeys } from '@/lib/db/schema';
 import { gitRepoSchema } from '@/lib/git/schema';
 import { validateSshKeyMaterial } from '@/lib/ssh/key-validate';
+import { claimSshKey } from '@/lib/ssh/provisional-keys';
 import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { NextRequest, NextResponse } from 'next/server';
@@ -67,6 +68,8 @@ export async function POST(request: NextRequest) {
     };
 
     await db.insert(gitRepos).values(newRepo);
+    // A key picked in the form is now really used; stop the provisional sweep.
+    await claimSshKey(validatedData.sshKeyId);
     return NextResponse.json(
       redactGitRepo(newRepo as unknown as Record<string, unknown>),
       { status: 201 }

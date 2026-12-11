@@ -9,7 +9,7 @@ import {
   isSystemKeyId,
 } from "@/lib/hooks/useSSHKeys"
 import { useQueryClient } from "@tanstack/react-query"
-import { CheckIcon, ClipboardIcon, KeyRoundIcon, Loader2Icon } from "lucide-react"
+import { CheckIcon, ClipboardIcon, KeyRoundIcon, Loader2Icon, Trash2Icon } from "lucide-react"
 import Link from "next/link"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
@@ -21,19 +21,32 @@ type Props = {
   suggestedName?: string
   /** Called after a key is generated so the parent can select it. */
   onKeyGenerated?: (key: GeneratedSSHKey) => void
+  /** Called after a key generated here is discarded so the parent can deselect it. */
+  onKeyDiscarded?: (keyId: string) => void
   /**
    * `host` (default): shell command that appends the key to a server's
    * authorized_keys. `deploy-key`: show the public key to paste as a read-only
    * deploy key on a Git host (GitHub, GitLab, Gitea…).
    */
   target?: "host" | "deploy-key"
+  /**
+   * Created from a server/Git form: removed automatically 24 h after creation
+   * unless a server or Git repository ends up using the key.
+   */
+  provisional?: boolean
 }
 
-async function generateSSHKey(name?: string): Promise<GeneratedSSHKey> {
+async function generateSSHKey(
+  name: string | undefined,
+  provisional: boolean,
+): Promise<GeneratedSSHKey> {
   const response = await fetch("/api/ssh-keys/generate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(name ? { name } : {}),
+    body: JSON.stringify({
+      ...(name ? { name } : {}),
+      ...(provisional ? { provisional: true } : {}),
+    }),
   })
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
@@ -46,7 +59,9 @@ export function SSHKeyBootstrap({
   selectedKeyId,
   suggestedName,
   onKeyGenerated,
+  onKeyDiscarded,
   target = "host",
+  provisional = false,
 }: Props) {
   const deployKey = target === "deploy-key"
   const queryClient = useQueryClient()
@@ -55,6 +70,9 @@ export function SSHKeyBootstrap({
   const [generating, setGenerating] = useState(false)
   const [copied, setCopied] = useState(false)
   const [showCommand, setShowCommand] = useState(false)
+  /** Key created by this panel (only that one can be discarded from here). */
+  const [generatedId, setGeneratedId] = useState<string | null>(null)
+  const [discarding, setDiscarding] = useState(false)
   const commandRef = useRef<HTMLTextAreaElement>(null)
 
   const dbKeyId =
@@ -99,7 +117,7 @@ export function SSHKeyBootstrap({
       : undefined
     setGenerating(true)
     try {
-      const key = await generateSSHKey(name)
+      const key = await generateSSHKey(name, provisional)
       setInstall({
         id: key.id,
         name: key.name,
@@ -107,6 +125,7 @@ export function SSHKeyBootstrap({
         installCommand: key.installCommand,
       })
       setShowCommand(true)
+      setGeneratedId(key.id)
       toast.success(
         deployKey
           ? "SSH key generated — add the public key as a deploy key"
@@ -118,6 +137,29 @@ export function SSHKeyBootstrap({
       toast.error(error instanceof Error ? error.message : "Failed to generate SSH key")
     } finally {
       setGenerating(false)
+    }
+  }
+
+  const handleDiscard = async () => {
+    if (!generatedId) return
+    setDiscarding(true)
+    try {
+      const response = await fetch(`/api/ssh-keys/${generatedId}`, { method: "DELETE" })
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}))
+        throw new Error(error.error || "Failed to delete SSH key")
+      }
+      const id = generatedId
+      setGeneratedId(null)
+      setInstall(null)
+      setShowCommand(false)
+      queryClient.invalidateQueries({ queryKey: ["ssh-keys"] })
+      onKeyDiscarded?.(id)
+      toast.success("Key discarded")
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to delete SSH key")
+    } finally {
+      setDiscarding(false)
     }
   }
 
@@ -162,7 +204,9 @@ export function SSHKeyBootstrap({
             <Link href="/settings?tab=ssh-keys" className="underline underline-offset-2">
               Settings → SSH keys
             </Link>{" "}
-            even if you cancel this form.
+            {provisional
+              ? "and removed automatically after 24 h if no server or Git repository uses it."
+              : "even if you cancel this form."}
           </p>
         </div>
         <Button
@@ -211,6 +255,24 @@ export function SSHKeyBootstrap({
                   ? "Hide command"
                   : "Show command"}
             </button>
+            <div className="flex items-center gap-2">
+            {generatedId && install?.id === generatedId ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={discarding}
+                onClick={handleDiscard}
+                title="Delete this new key from Settings → SSH keys (created by mistake)"
+              >
+                {discarding ? (
+                  <Loader2Icon className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2Icon className="h-3.5 w-3.5" />
+                )}
+                Discard key
+              </Button>
+            ) : null}
             <Button type="button" variant="outline" size="sm" onClick={handleCopy}>
               {copied ? (
                 <>
@@ -224,6 +286,7 @@ export function SSHKeyBootstrap({
                 </>
               )}
             </Button>
+            </div>
           </div>
           {showCommand ? (
             <>

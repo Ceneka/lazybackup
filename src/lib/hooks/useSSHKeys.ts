@@ -10,6 +10,10 @@ export interface SSHKey {
   publicKeyPath?: string
   privateKeyContent?: string
   hasPrivateKeyContent?: boolean
+  /** Generated from a server/Git form and not claimed yet. */
+  provisional?: boolean
+  /** Referenced by at least one server or Git repository. */
+  inUse?: boolean
   createdAt: string
   updatedAt: string
   isSystemKey?: boolean // Flag to indicate if this is a system key reference

@@ -289,6 +289,7 @@ export default function NewServerPage() {
                 </div>
 
                 <SSHKeyBootstrap
+                  provisional
                   selectedKeyId={
                     authType === "key" ? formData.sshKeyId || undefined : undefined
                   }
@@ -303,6 +304,11 @@ export default function NewServerPage() {
                     }))
                     clearTestState()
                   }}
+                  onKeyDiscarded={(id) =>
+                    setFormData((prev) =>
+                      prev.sshKeyId === id ? { ...prev, sshKeyId: "" } : prev
+                    )
+                  }
                 />
 
                 <div>

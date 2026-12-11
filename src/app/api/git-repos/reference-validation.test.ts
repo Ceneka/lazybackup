@@ -104,8 +104,11 @@ describe('POST /api/git-repos sshKeyId reference', () => {
     const response = await POST(post(SSH_REPO));
 
     expect(response.status).toBe(201);
-    expect(writes).toHaveLength(1);
+    expect(writes).toHaveLength(2);
+    expect(writes[0].kind).toBe('insert');
     expect((writes[0].values as { sshKeyId: string }).sshKeyId).toBe('key-1');
+    // The key is now in use, so it stops being provisional.
+    expect(writes[1]).toEqual({ kind: 'update', values: { provisional: false } });
   });
 
   test('HTTPS repos need no key reference', async () => {
@@ -164,8 +167,10 @@ describe('PUT /api/git-repos/[id] sshKeyId reference', () => {
     });
 
     expect(response.status).toBe(200);
-    expect(writes).toHaveLength(1);
+    expect(writes).toHaveLength(2);
     expect(writes[0].kind).toBe('update');
     expect((writes[0].values as { sshKeyId: string }).sshKeyId).toBe('key-1');
+    // The key is now in use, so it stops being provisional.
+    expect(writes[1]).toEqual({ kind: 'update', values: { provisional: false } });
   });
 });

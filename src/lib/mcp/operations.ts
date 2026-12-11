@@ -31,6 +31,7 @@ import {
   validateServerCredentials,
   validateSshKeyMaterial,
 } from '@/lib/ssh/key-validate'
+import { claimSshKey } from '@/lib/ssh/provisional-keys'
 import { and, desc, eq, or } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { z } from 'zod'
@@ -566,6 +567,8 @@ export async function createServerOp(ctx: McpOpsContext, input: unknown) {
       updatedAt: new Date(),
     }
     await db.insert(servers).values(newServer)
+    // A stored key referenced by this server is now really used; stop the sweep.
+    await claimSshKey(newServer.sshKeyId)
     return jsonResult({
       created: redactServer(newServer as unknown as Record<string, unknown>),
       note: 'Password-only servers cannot execute transfers — attach an SSH key for backups.',
@@ -619,6 +622,8 @@ export async function updateServerOp(ctx: McpOpsContext, id: string, input: unkn
       .update(servers)
       .set({ ...validated, password, privateKey, sshKeyId, systemKeyPath, updatedAt: new Date() })
       .where(eq(servers.id, id))
+    // A stored key referenced by this server is now really used; stop the sweep.
+    await claimSshKey(validated.authType === 'key' ? sshKeyId : null)
     const updated = await db.query.servers.findFirst({ where: eq(servers.id, id) })
     return jsonResult({
       updated: redactServer(updated as unknown as Record<string, unknown>),

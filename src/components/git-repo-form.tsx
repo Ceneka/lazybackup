@@ -193,9 +193,13 @@ export function GitRepoForm({
         {needsKey || formData.sshKeyId ? (
           <SSHKeyBootstrap
             target="deploy-key"
+            provisional
             selectedKeyId={formData.sshKeyId || undefined}
             suggestedName={formData.name || formData.url}
             onKeyGenerated={(key) => updateField("sshKeyId", key.id)}
+            onKeyDiscarded={(id) => {
+              if (formData.sshKeyId === id) updateField("sshKeyId", null)
+            }}
           />
         ) : null}
 
