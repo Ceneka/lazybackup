@@ -24,6 +24,42 @@ export const changelogEntries: readonly ChangelogEntry[] = [
     "sections": []
   },
   {
+    "id": "0-7-0",
+    "title": "0.7.0",
+    "date": "2026-12-11",
+    "sections": [
+      {
+        "heading": "Added",
+        "items": [
+          "\"Switch to SSH key\" on password servers — LazyBackup generates an Ed25519 key in its vault, installs it on the server with the saved password, verifies that key login works, and switches the server to key authentication in one click. The server's own password login is unchanged; LazyBackup stops storing the password.",
+          "Run missed backups after startup (opt-in) — Settings → General. After a power cut or other downtime, each backup that missed a scheduled time runs once, oldest first and strictly one at a time, so a restart does not hit every server at once. Off by default: missed runs wait for the next scheduled time.",
+          "Overdue badge on backup cards — the Backups list flags active backups that have not finished a run within their schedule (plus 2 h), the same rule the Status page uses.",
+          "Deploy-key flow for Git repositories — \"Create key\" on a Git repository now shows the public key to add as a read-only deploy key (GitHub, GitLab…) instead of a server authorized_keys command, and only appears for SSH URLs."
+        ]
+      },
+      {
+        "heading": "Fixed",
+        "items": [
+          "Keys created by mistake no longer pile up — a key made with \"Create key\" in a server or Git form is removed automatically 24 h later if no server or repository ends up using it, and can be discarded right away from the form. Settings → SSH keys marks keys nothing uses."
+        ]
+      },
+      {
+        "heading": "Security",
+        "items": [
+          "LazyBro uses tar 8 — restores in LazyBro move off tar 7, which had published advisories about archive extraction."
+        ]
+      },
+      {
+        "heading": "Changed",
+        "items": [
+          "Key requirements are checked when saving a backup — configurations that move data through a password-only server (any server source, or a server destination for any source type) are rejected at save time with a pointer to \"Switch to SSH key\", instead of failing on the next scheduled run.",
+          "SSH control connections now use the system OpenSSH client (one multiplexed connection per operation); the node-ssh/ssh2 dependency is gone. Password servers keep working through SSH_ASKPASS (no sshpass needed).",
+          "Dependency updates (AWS SDK, Radix UI, TanStack Query, MCP handler, lucide-react 1.x, TypeScript 6 and newer Node types) and Bun 1.4.5 in the Docker image."
+        ]
+      }
+    ]
+  },
+  {
     "id": "0-6-1",
     "title": "0.6.1",
     "date": "2026-12-09",
