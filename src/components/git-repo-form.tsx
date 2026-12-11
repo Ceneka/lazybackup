@@ -190,11 +190,14 @@ export function GitRepoForm({
           </p>
         </div>
 
-        <SSHKeyBootstrap
-          selectedKeyId={formData.sshKeyId || undefined}
-          suggestedName={formData.name || formData.url}
-          onKeyGenerated={(key) => updateField("sshKeyId", key.id)}
-        />
+        {needsKey || formData.sshKeyId ? (
+          <SSHKeyBootstrap
+            target="deploy-key"
+            selectedKeyId={formData.sshKeyId || undefined}
+            suggestedName={formData.name || formData.url}
+            onKeyGenerated={(key) => updateField("sshKeyId", key.id)}
+          />
+        ) : null}
 
         <div>
           <label className="mb-2 block text-sm font-medium" htmlFor="git-ssh-key">

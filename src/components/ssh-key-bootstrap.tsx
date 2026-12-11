@@ -21,6 +21,12 @@ type Props = {
   suggestedName?: string
   /** Called after a key is generated so the parent can select it. */
   onKeyGenerated?: (key: GeneratedSSHKey) => void
+  /**
+   * `host` (default): shell command that appends the key to a server's
+   * authorized_keys. `deploy-key`: show the public key to paste as a read-only
+   * deploy key on a Git host (GitHub, GitLab, Gitea…).
+   */
+  target?: "host" | "deploy-key"
 }
 
 async function generateSSHKey(name?: string): Promise<GeneratedSSHKey> {
@@ -40,7 +46,9 @@ export function SSHKeyBootstrap({
   selectedKeyId,
   suggestedName,
   onKeyGenerated,
+  target = "host",
 }: Props) {
+  const deployKey = target === "deploy-key"
   const queryClient = useQueryClient()
   const [install, setInstall] = useState<SSHKeyInstallCommand | null>(null)
   const [loadingInstall, setLoadingInstall] = useState(false)
@@ -99,7 +107,11 @@ export function SSHKeyBootstrap({
         installCommand: key.installCommand,
       })
       setShowCommand(true)
-      toast.success("SSH key generated — paste the install command on the host")
+      toast.success(
+        deployKey
+          ? "SSH key generated — add the public key as a deploy key"
+          : "SSH key generated — paste the install command on the host",
+      )
       queryClient.invalidateQueries({ queryKey: ["ssh-keys"] })
       onKeyGenerated?.(key)
     } catch (error) {
@@ -109,17 +121,23 @@ export function SSHKeyBootstrap({
     }
   }
 
+  const shownText = deployKey ? install?.publicKey : install?.installCommand
+
   const handleCopy = async () => {
-    if (!install?.installCommand) return
-    const copied = await copyToClipboard(install.installCommand)
+    if (!shownText) return
+    const copied = await copyToClipboard(shownText)
     if (copied) {
       setCopied(true)
-      toast.success("Install command copied")
+      toast.success(deployKey ? "Public key copied" : "Install command copied")
       window.setTimeout(() => setCopied(false), 2000)
     } else {
       setShowCommand(true)
       window.setTimeout(() => commandRef.current?.select(), 0)
-      toast.error("Could not copy — select the command and copy manually")
+      toast.error(
+        deployKey
+          ? "Could not copy — select the key and copy manually"
+          : "Could not copy — select the command and copy manually",
+      )
     }
   }
 
@@ -127,10 +145,20 @@ export function SSHKeyBootstrap({
     <div className="space-y-2 rounded-md border border-dashed border-border bg-muted/30 p-3">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0">
-          <p className="text-sm font-medium">Authorize without sharing your key</p>
+          <p className="text-sm font-medium">
+            {deployKey ? "Add a deploy key" : "Authorize without sharing your key"}
+          </p>
           <p className="text-xs text-muted-foreground">
-            Create a dedicated key, then paste the command on the host. A new key is
-            saved immediately to{" "}
+            {deployKey ? (
+              <>
+                Create a dedicated key, then add its public key to the repository as a
+                read-only deploy key (GitHub: Settings → Deploy keys; GitLab: Settings →
+                Repository → Deploy keys).
+              </>
+            ) : (
+              "Create a dedicated key, then paste the command on the host."
+            )}{" "}
+            A new key is saved immediately to{" "}
             <Link href="/settings?tab=ssh-keys" className="underline underline-offset-2">
               Settings → SSH keys
             </Link>{" "}
@@ -162,7 +190,7 @@ export function SSHKeyBootstrap({
       {loadingInstall && !install && (
         <p className="flex items-center text-xs text-muted-foreground">
           <Loader2Icon className="mr-2 h-3.5 w-3.5 animate-spin" />
-          Loading install command…
+          {deployKey ? "Loading public key…" : "Loading install command…"}
         </p>
       )}
 
@@ -175,7 +203,13 @@ export function SSHKeyBootstrap({
               onClick={() => setShowCommand((open) => !open)}
               aria-expanded={showCommand}
             >
-              {showCommand ? "Hide command" : "Show command"}
+              {deployKey
+                ? showCommand
+                  ? "Hide public key"
+                  : "Show public key"
+                : showCommand
+                  ? "Hide command"
+                  : "Show command"}
             </button>
             <Button type="button" variant="outline" size="sm" onClick={handleCopy}>
               {copied ? (
@@ -200,15 +234,15 @@ export function SSHKeyBootstrap({
                 spellCheck={false}
                 autoCorrect="off"
                 autoCapitalize="off"
-                value={install.installCommand}
+                value={shownText ?? ""}
                 onFocus={(e) => e.currentTarget.select()}
                 onClick={(e) => e.currentTarget.select()}
                 className="w-full resize-none rounded-md border bg-background p-2 font-mono text-xs leading-relaxed select-all"
-                aria-label="Host install command"
+                aria-label={deployKey ? "Public key for deploy key" : "Host install command"}
               />
               <p className="text-xs text-muted-foreground">
-                Tap the command to select it, then copy — needed on HTTP/LAN where the
-                copy button cannot use the clipboard.
+                Tap the {deployKey ? "key" : "command"} to select it, then copy — needed
+                on HTTP/LAN where the copy button cannot use the clipboard.
               </p>
             </>
           ) : null}
