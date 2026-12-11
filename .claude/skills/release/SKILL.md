@@ -129,6 +129,9 @@ gh release view vX.Y.Z                             # title "LazyBackup vX.Y.Z", 
 docker manifest inspect ghcr.io/ceneka/lazybackup:vX.Y.Z   # amd64 + arm64
 ```
 
+The `deploy-landing` job (after `github-release`) triggers the lazy.zic.ar
+build; pushes to `main` alone never publish the landing.
+
 Report: tag, Release URL, image tags, and any failed job with its log excerpt.
 If `github-release` failed but images pushed, re-running that job is safe
 (it edits an existing Release).
@@ -137,4 +140,5 @@ If `github-release` failed but images pushed, re-running that job is safe
 
 If the release has `### Added` items or visible UI/behavior changes, offer to
 run the `landing-update` skill (screenshots, home/features copy, release blog
-post) once the tag is out.
+post) once the tag is out. Those landing commits go live only on the next
+release, so after pushing them run `gh workflow run deploy-landing.yml`.

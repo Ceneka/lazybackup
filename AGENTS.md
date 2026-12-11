@@ -1,6 +1,6 @@
 # AGENTS.md — LazyBackup
 
-Guide for AI coding agents. User-facing setup lives in [README.md](./README.md) and [`.env.example`](./.env.example).
+Guide for AI coding agents. User-facing docs live in [README.md](./README.md), [`docs/`](./docs/) and [`.env.example`](./.env.example); keep them in sync when behaviour changes.
 
 ## Mental model
 
@@ -20,7 +20,7 @@ Guide for AI coding agents. User-facing setup lives in [README.md](./README.md) 
 - Cookies default **non-Secure**; set `AUTH_COOKIE_SECURE=true` only behind HTTPS.
 - Cron runs in the app **timezone** setting. Migrations are **`src/lib/db/migrate.ts`** only (never `bun run db:generate`, which writes `./migrations`).
 
-Links: [GitHub](https://github.com/Ceneka/lazybackup) · [landing](https://lazy.zic.ar) (`landing/` static export; Cloudflare Pages root = `landing`, output `out`) · image `ghcr.io/ceneka/lazybackup:latest`
+Links: [GitHub](https://github.com/Ceneka/lazybackup) · [landing](https://lazy.zic.ar) (`landing/` static export; Cloudflare Pages root = `landing`, output `out`; deploys only on `v*` releases or a manual `Deploy landing` run, via the `CF_PAGES_DEPLOY_HOOK` deploy hook) · image `ghcr.io/ceneka/lazybackup:latest`
 
 ## Stack
 
@@ -134,7 +134,7 @@ Pattern: Zod → Drizzle → `NextResponse.json`; errors `{ error, details? }`. 
 
 ## Env & commands
 
-See README / `.env.example`. Important: `DATABASE_URL`, `PORT`, `BACKUP_STORAGE_PATH`, `SSH_KEYS_PATH`, `AUTH_SECRET`, `AUTH_COOKIE_SECURE`. Local path/SSRF/TOFU knobs: `ALLOW_ARBITRARY_LOCAL_PATHS`, `ALLOW_PRIVATE_S3_ENDPOINTS`, `LAZYBACKUP_KNOWN_HOSTS`, `ALLOW_PRIVATE_PEER_URLS`, `ALLOW_LAN_WEBHOOKS`, `AUTH_TRUST_PROXY`, `AUTH_PUBLIC_URL`, `ENABLE_HSTS`.
+See [`docs/configuration.md`](./docs/configuration.md) / `.env.example`. Important: `DATABASE_URL`, `PORT`, `BACKUP_STORAGE_PATH`, `SSH_KEYS_PATH`, `AUTH_SECRET`, `AUTH_COOKIE_SECURE`. Local path/SSRF/TOFU knobs: `ALLOW_ARBITRARY_LOCAL_PATHS`, `ALLOW_PRIVATE_S3_ENDPOINTS`, `LAZYBACKUP_KNOWN_HOSTS`, `ALLOW_PRIVATE_PEER_URLS`, `ALLOW_LAN_WEBHOOKS`, `AUTH_TRUST_PROXY`, `AUTH_PUBLIC_URL`, `ENABLE_HSTS`.
 
 ```bash
 bun install && bun run dev

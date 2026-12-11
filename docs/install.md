@@ -1,0 +1,100 @@
+# Install
+
+## Prerequisites
+
+- **Bun 1.4+**. The Next.js process can also run on **Node 20+**, but `bun` must be on `PATH`: the SQLite snapshot helper shells out to it, and `bun run db:migrate` is Bun-only.
+- SSH access to your servers.
+- **SSH key authentication** on each server endpoint used in a backup transfer (rsync/scp run from the LazyBackup host and need a key). Password auth still works for **Test connection** and other SSH control operations (list volumes/containers, etc.).
+- `rsync`, `openssh-client`, and `git` on the host running LazyBackup (Git repository sources clone a bare mirror on this host).
+- **Not in the official image:** the Docker CLI and `pg_dump`/`mysqldump`. Local Docker-volume packing and local database dumps need an SSH server source, or a custom image with those tools. The image ships `rsync`, `ssh`, `git`, `curl` and SQLite.
+
+## Docker (recommended)
+
+```bash
+docker run -d \
+  --name lazybackup \
+  --restart unless-stopped \
+  -p 3000:3000 \
+  -v lazybackup_data:/app/data \
+  -v ./backups:/backups \
+  -v ~/.ssh:/root/.ssh:ro \
+  -e DATABASE_URL=file:/app/data/data.db \
+  -e BACKUP_STORAGE_PATH=/backups \
+  ghcr.io/ceneka/lazybackup:latest
+```
+
+The image is multi-arch (`linux/amd64` and `linux/arm64`). `:latest` moves on every `v*` release;
+pin a release tag (`ghcr.io/ceneka/lazybackup:vX.Y.Z`, see the
+[latest release](https://github.com/Ceneka/lazybackup/releases/latest)) if you prefer reproducible upgrades.
+
+Or with Docker Compose (pulls the image, persists the database volume). No `.env` is required —
+defaults are port 3000 and `./backups` on the host.
+
+```bash
+docker compose up -d
+```
+
+**`.env` and Compose:** Compose uses `.env` only for **interpolation** — `PORT`,
+`BACKUP_STORAGE_PATH` and `SSH_KEYS_PATH` change the published port and the bind mounts. Other
+variables (`AUTH_COOKIE_SECURE`, `ENABLE_HSTS`, `AUTH_TRUST_PROXY`, `AUTH_PUBLIC_URL`,
+`ALLOW_*`, …) are commented in the compose `environment:` block: uncomment them there, or add an
+`env_file: .env`, for them to reach the container. `DATABASE_URL` is fixed to
+`file:/app/data/data.db` by Compose.
+
+To build a local image instead of pulling GHCR:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+```
+
+Open [http://localhost:3000](http://localhost:3000) (or `http://<lan-ip>:3000` on your network).
+
+> **HTTP vs HTTPS:** On plain HTTP (typical LAN), leave `AUTH_COOKIE_SECURE` unset so the app password session cookie works. Set `AUTH_COOKIE_SECURE=true` only when the UI is served over HTTPS.
+
+Before the instance is reachable from anything you do not trust, go through the
+[hardening checklist](../SECURITY.md#hardening-checklist). All environment variables are listed in
+[Configuration](./configuration.md).
+
+## Install catalogs
+
+- **Unraid** — Community Applications XML: [`deploy/unraid/lazybackup.xml`](../deploy/unraid/lazybackup.xml) (`ghcr.io/ceneka/lazybackup:latest`, port 3000, data / backups / SSH mounts).
+- **TrueNAS SCALE** — Compose: [`deploy/truenas/compose.yml`](../deploy/truenas/compose.yml) (same mounts as the root `docker-compose.yml`).
+
+## Manual install
+
+```bash
+git clone https://github.com/Ceneka/lazybackup.git
+cd lazybackup
+cp .env.example .env   # optional
+bun install
+bun run db:migrate
+bun run dev        # development
+# bun run build && bun run start   # production
+```
+
+Set `DATABASE_URL` if you want a custom SQLite path (default: `file:./data.db`).
+
+## Upgrade
+
+Back up the SQLite file first (`data.db` plus any `-wal`/`-shm`), then pull the new image:
+
+```bash
+docker compose pull && docker compose up -d      # or: docker pull ghcr.io/ceneka/lazybackup:vX.Y.Z
+```
+
+Migrations run automatically at startup; there is no manual migration step. 
+### Coming from 0.3.x
+
+Behavior changes worth knowing:
+
+- **API body + CSRF:** cookie-authenticated mutations must be same-origin and send
+  `Content-Type: application/json`; Bearer tokens are exempt from CSRF.
+- **Tokens:** `read_only` tokens lost the ad-hoc probe endpoints (`POST /api/servers/test`, …); a
+  token can only be created while the instance is locked (password or passkey).
+- **Restores** require `confirm`, and retargeting requires `allowRetarget`.
+- **Run logs** are capped at 512 KiB (the tail is kept, with a truncation marker).
+- **Invalid cron** expressions are rejected when a backup is saved.
+- **Partial config edits** keep the fields you did not send (omitted = keep, `null` = clear).
+- **Bro Space:** public peer URLs must be `https://`.
+- **Unknown `/api/*` paths** return JSON `404`; unsupported methods on static API paths return
+  JSON `405` + `Allow` (dynamic routes keep Next's empty 405).

@@ -1,7 +1,7 @@
 # Optional Tailscale — LazyBackup image stays lean (no Tailscale binary baked in).
 #
 # Preferred (LAN ports keep working): install Tailscale on the *host*, then mount
-# the LocalAPI socket into the app container. See README “Bro Space + Tailscale”.
+# the LocalAPI socket into the app container. See docs/bro-space.md.
 #
 # This overlay instead runs an official Tailscale sidecar and puts LazyBackup on
 # that network namespace (bros reach http://100.x.x.x:3000). Host port publish is
