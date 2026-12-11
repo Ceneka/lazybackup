@@ -16,7 +16,7 @@ import {
   TIMEZONE_SETTING_KEY,
   clearTimezoneCache,
 } from '@/lib/settings/timezone';
-import { RUN_MISSED_BACKUPS_SETTING_KEY } from '@/lib/scheduler/catch-up';
+import { RUN_MISSED_BACKUPS_SETTING_KEY } from '@/lib/scheduler/catch-up-plan';
 import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { NextRequest, NextResponse } from 'next/server';

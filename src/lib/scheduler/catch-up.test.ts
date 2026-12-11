@@ -5,7 +5,7 @@ import {
   MISSED_RUN_MARGIN_MS,
   planMissedRuns,
   type CatchUpConfig,
-} from './catch-up'
+} from './catch-up-plan'
 
 function config(
   id: string,
