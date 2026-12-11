@@ -1,6 +1,6 @@
 # AGENTS.md — LazyBackup
 
-Guide for AI coding agents. User-facing setup lives in [README.md](./README.md) and [`.env.example`](./.env.example).
+Guide for AI coding agents. User-facing docs live in [README.md](./README.md), [`docs/`](./docs/) and [`.env.example`](./.env.example); keep them in sync when behaviour changes.
 
 ## Mental model
 
@@ -134,7 +134,7 @@ Pattern: Zod → Drizzle → `NextResponse.json`; errors `{ error, details? }`. 
 
 ## Env & commands
 
-See README / `.env.example`. Important: `DATABASE_URL`, `PORT`, `BACKUP_STORAGE_PATH`, `SSH_KEYS_PATH`, `AUTH_SECRET`, `AUTH_COOKIE_SECURE`. Local path/SSRF/TOFU knobs: `ALLOW_ARBITRARY_LOCAL_PATHS`, `ALLOW_PRIVATE_S3_ENDPOINTS`, `LAZYBACKUP_KNOWN_HOSTS`, `ALLOW_PRIVATE_PEER_URLS`, `ALLOW_LAN_WEBHOOKS`, `AUTH_TRUST_PROXY`, `AUTH_PUBLIC_URL`, `ENABLE_HSTS`.
+See [`docs/configuration.md`](./docs/configuration.md) / `.env.example`. Important: `DATABASE_URL`, `PORT`, `BACKUP_STORAGE_PATH`, `SSH_KEYS_PATH`, `AUTH_SECRET`, `AUTH_COOKIE_SECURE`. Local path/SSRF/TOFU knobs: `ALLOW_ARBITRARY_LOCAL_PATHS`, `ALLOW_PRIVATE_S3_ENDPOINTS`, `LAZYBACKUP_KNOWN_HOSTS`, `ALLOW_PRIVATE_PEER_URLS`, `ALLOW_LAN_WEBHOOKS`, `AUTH_TRUST_PROXY`, `AUTH_PUBLIC_URL`, `ENABLE_HSTS`.
 
 ```bash
 bun install && bun run dev
