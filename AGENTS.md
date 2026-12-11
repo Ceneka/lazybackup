@@ -20,7 +20,7 @@ Guide for AI coding agents. User-facing docs live in [README.md](./README.md), [
 - Cookies default **non-Secure**; set `AUTH_COOKIE_SECURE=true` only behind HTTPS.
 - Cron runs in the app **timezone** setting. Migrations are **`src/lib/db/migrate.ts`** only (never `bun run db:generate`, which writes `./migrations`).
 
-Links: [GitHub](https://github.com/Ceneka/lazybackup) · [landing](https://lazy.zic.ar) (`landing/` static export; Cloudflare Pages root = `landing`, output `out`) · image `ghcr.io/ceneka/lazybackup:latest`
+Links: [GitHub](https://github.com/Ceneka/lazybackup) · [landing](https://lazy.zic.ar) (`landing/` static export; Cloudflare Pages root = `landing`, output `out`; deploys only on `v*` releases or a manual `Deploy landing` run, via the `CF_PAGES_DEPLOY_HOOK` deploy hook) · image `ghcr.io/ceneka/lazybackup:latest`
 
 ## Stack
 

@@ -342,3 +342,12 @@ jobs:
           else
             gh release create "$TAG" --title "LazyBackup $TAG" --notes "$NOTES"
           fi
+
+  # lazy.zic.ar only goes live on releases (Cloudflare Pages automatic
+  # production deploys are off). Run "Deploy landing" by hand for out-of-band
+  # landing fixes.
+  deploy-landing:
+    needs: [github-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/deploy-landing.yml
+    secrets: inherit

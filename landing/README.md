@@ -24,6 +24,11 @@ Keep the Pages build the same as the old standalone repo; only set the project r
 
 The app uses `output: "export"` so the build produces a static `out/` directory.
 
+**When it deploys:** automatic production deployments are **off** in the Pages project, so pushing
+`main` does not publish the site. It goes live on each `v*` release (CI `deploy-landing` job after the
+GitHub Release) or when you run **Actions → Deploy landing** by hand. Both call the Pages deploy hook
+stored in the `CF_PAGES_DEPLOY_HOOK` secret ([`.github/workflows/deploy-landing.yml`](../.github/workflows/deploy-landing.yml)).
+
 ## Changelog
 
 Repo-root [`CHANGELOG.md`](../CHANGELOG.md) is the single source of truth.
