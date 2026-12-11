@@ -121,7 +121,7 @@ export async function PUT(
         ? validatedData.systemKeyPath?.trim() || null
         : existingServer.systemKeyPath;
 
-    // A stored key must exist and hold material node-ssh can actually load.
+    // A stored key must exist and hold material the OpenSSH client can actually load.
     if (validatedData.authType === 'key' && sshKeyId) {
       const storedKey = await db.query.sshKeys.findFirst({
         where: eq(sshKeys.id, sshKeyId),

@@ -72,3 +72,70 @@ describe('assertTransferServersHaveKeys encryption preflight', () => {
     ).resolves.toBeUndefined()
   })
 })
+
+describe('assertTransferServersHaveKeys transfer preflight', () => {
+  const password = { id: 's1', name: 'Legacy', authType: 'password' }
+  const key = { id: 's2', name: 'Prod', authType: 'key' }
+
+  test('refuses a password-only server source for path, volume, and database jobs', async () => {
+    activeKey = null
+    for (const sourceType of ['path', 'docker_volume', 'database'] as const) {
+      await expect(
+        assertTransferServersHaveKeys({
+          sourceType,
+          sourceKind: 'server',
+          destinationKind: 'local',
+          server: password,
+        })
+      ).rejects.toThrow(/"Legacy" uses password login/)
+    }
+  })
+
+  test('refuses a password-only server source even when the S3/peer destination needs no key', async () => {
+    for (const destinationKind of ['s3', 'peer'] as const) {
+      activeKey = destinationKind === 'peer' ? { id: 'k1', status: 'active' } : null
+      await expect(
+        assertTransferServersHaveKeys({
+          sourceType: 'path',
+          sourceKind: 'server',
+          destinationKind,
+          server: password,
+        })
+      ).rejects.toThrow(/"Legacy" uses password login/)
+    }
+    activeKey = null
+  })
+
+  test('refuses a password-only server destination for every source type', async () => {
+    activeKey = null
+    for (const sourceType of [
+      'path',
+      'docker_volume',
+      'database',
+      'git_repo',
+      'lazybackup_instance',
+    ] as const) {
+      await expect(
+        assertTransferServersHaveKeys({
+          sourceType,
+          sourceKind: 'local',
+          destinationKind: 'server',
+          destinationServer: password,
+        })
+      ).rejects.toThrow(/"Legacy" uses password login/)
+    }
+  })
+
+  test('passes when both server endpoints use keys', async () => {
+    activeKey = null
+    await expect(
+      assertTransferServersHaveKeys({
+        sourceType: 'path',
+        sourceKind: 'server',
+        destinationKind: 'server',
+        server: key,
+        destinationServer: key,
+      })
+    ).resolves.toBeUndefined()
+  })
+})

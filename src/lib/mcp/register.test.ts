@@ -44,6 +44,7 @@ const WRITE_TOOLS = [
   'restore_history',
   'create_server',
   'update_server',
+  'convert_server_to_key',
   'delete_server',
 ] as const
 

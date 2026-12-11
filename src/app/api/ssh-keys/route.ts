@@ -137,7 +137,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Parse the material node-ssh will use so a bad key is not stored.
+    // Validate the material the OpenSSH client will use so a bad key is not stored.
     if (privateKeyContent) {
       const result = validatePrivateKeyMaterial(privateKeyContent);
       if (!result.ok) {

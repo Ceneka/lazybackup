@@ -45,7 +45,7 @@ export async function POST(request: NextRequest) {
     // Validate the request body
     const validatedData = serverInputSchema.parse(body);
 
-    // A stored key must exist and hold material node-ssh can actually load.
+    // A stored key must exist and hold material the OpenSSH client can actually load.
     const sshKeyId = validatedData.sshKeyId?.trim() || null;
     if (validatedData.authType === 'key' && sshKeyId) {
       const storedKey = await db.query.sshKeys.findFirst({

@@ -4,7 +4,7 @@
 
 - **Bun 1.4+**. The Next.js process can also run on **Node 20+**, but `bun` must be on `PATH`: the SQLite snapshot helper shells out to it, and `bun run db:migrate` is Bun-only.
 - SSH access to your servers.
-- **SSH key authentication** on each server endpoint used in a backup transfer (rsync/scp run from the LazyBackup host and need a key). Password auth still works for **Test connection** and other SSH control operations (list volumes/containers, etc.).
+- **SSH key authentication** on each server endpoint used in a backup transfer (rsync/scp run from the LazyBackup host and need a key). Password auth still works for **Test connection** and other SSH control operations (list volumes/containers, etc.); a password server can switch to a generated key in one click with **Switch to SSH key** on its page.
 - `rsync`, `openssh-client`, and `git` on the host running LazyBackup (Git repository sources clone a bare mirror on this host).
 - **Not in the official image:** the Docker CLI and `pg_dump`/`mysqldump`. Local Docker-volume packing and local database dumps need an SSH server source, or a custom image with those tools. The image ships `rsync`, `ssh`, `git`, `curl` and SQLite.
 

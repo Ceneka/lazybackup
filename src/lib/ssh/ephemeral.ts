@@ -3,7 +3,7 @@ import { promises as fs } from 'fs';
 import path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import type { NodeSSH } from 'node-ssh';
+import type { SshSession } from './session';
 import {
   isBackupArtifactFileName,
   selectFilesToDelete,
@@ -95,7 +95,7 @@ export async function generateEphemeralEd25519KeyPair(): Promise<{
 }
 
 export async function installEphemeralAuthorizedKey(
-  destSsh: NodeSSH,
+  destSsh: SshSession,
   marker: string,
   publicKey: string
 ): Promise<void> {
@@ -109,7 +109,7 @@ export async function installEphemeralAuthorizedKey(
   }
 }
 
-export async function removeEphemeralAuthorizedKey(destSsh: NodeSSH, marker: string): Promise<void> {
+export async function removeEphemeralAuthorizedKey(destSsh: SshSession, marker: string): Promise<void> {
   const result = await destSsh.execCommand(buildRemoveAuthorizedKeysCommand(marker));
   if (result.code !== 0 && result.code !== null && result.code !== undefined) {
     console.warn(`Failed to remove ephemeral SSH key from destination: ${result.stderr || result.stdout}`);
@@ -147,13 +147,13 @@ export type ReachabilityProbeResult = {
 /**
  * Probe whether the source host can open a TCP connection to dest host:port.
  *
- * Only exit code 0 means reachable. `code === null` is what node-ssh returns
- * when the channel closed without an exit status (e.g. timeout); treating it
+ * Only exit code 0 means reachable. `code === null` is what a control channel
+ * reports when it closed without an exit status (e.g. timeout); treating it
  * as success produced false positives and sent every run into a direct attempt
  * that then failed and relayed anyway.
  */
 export async function probeSourceCanReachDest(
-  sourceSsh: NodeSSH,
+  sourceSsh: SshSession,
   destHost: string,
   destPort: number,
   timeoutSeconds = 5
@@ -209,7 +209,7 @@ export type EphemeralRemoteCredentials = {
  * The caller cleans them up with {@link cleanupEphemeralCredentials}.
  */
 export async function uploadEphemeralCredentials(
-  sourceSsh: NodeSSH,
+  sourceSsh: SshSession,
   ephemeralPrivateKeyPath: string
 ): Promise<EphemeralRemoteCredentials> {
   const keyPath = `/tmp/lazybackup-eph-${randomBytes(8).toString('hex')}`;
@@ -226,7 +226,7 @@ export async function uploadEphemeralCredentials(
 
 /** Remove the copied key/known_hosts from the source (best effort). */
 export async function cleanupEphemeralCredentials(
-  sourceSsh: NodeSSH,
+  sourceSsh: SshSession,
   credentials: EphemeralRemoteCredentials
 ): Promise<void> {
   await sourceSsh
@@ -247,7 +247,7 @@ export async function cleanupEphemeralCredentials(
  * Running `command -v rsync` proves all three plus reachability at once.
  */
 export async function handshakeEphemeralDestination(options: {
-  sourceSsh: NodeSSH;
+  sourceSsh: SshSession;
   destUsername: string;
   destHost: string;
   destPort: number;
@@ -277,7 +277,7 @@ export async function handshakeEphemeralDestination(options: {
  * Copy ephemeral private key to source, run rsync from source → dest, then remove key from source.
  */
 export async function runEphemeralDirectRsync(options: {
-  sourceSsh: NodeSSH;
+  sourceSsh: SshSession;
   sourcePath: string;
   destUsername: string;
   destHost: string;
@@ -349,7 +349,7 @@ export async function runEphemeralDirectRsync(options: {
 /**
  * Ensure a remote directory exists (for versioned destinations).
  */
-export async function ensureRemoteDirectory(ssh: NodeSSH, remotePath: string): Promise<void> {
+export async function ensureRemoteDirectory(ssh: SshSession, remotePath: string): Promise<void> {
   const result = await ssh.execCommand(
     `${REMOTE_STANDARD_PATH} mkdir -p -- ${remotePathShellWord(remotePath)}`
   );
@@ -362,7 +362,7 @@ export async function ensureRemoteDirectory(ssh: NodeSSH, remotePath: string): P
  * List remote version directories (YYYY-MM-DD_HH-mm-ss) and delete oldest beyond keep count.
  */
 export async function cleanupRemoteOldVersions(
-  ssh: NodeSSH,
+  ssh: SshSession,
   baseDir: string,
   versionsToKeep: number
 ): Promise<void> {
@@ -440,7 +440,7 @@ export function parseRemoteFileListing(stdout: string): ParsedRemoteFileListing 
  * Age-based file retention on a remote destination directory.
  */
 export async function cleanupRemoteOldFiles(
-  ssh: NodeSSH,
+  ssh: SshSession,
   destinationPath: string,
   maxAge: number,
   unit: 'days' | 'months',

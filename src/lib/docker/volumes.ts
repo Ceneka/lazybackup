@@ -13,7 +13,7 @@ import {
   type SshCommandTarget,
   type StreamSpawn,
 } from '@/lib/ssh/stream-command';
-import type { NodeSSH } from 'node-ssh';
+import type { SshSession } from '@/lib/ssh/session';
 
 const execFileAsync = promisify(execFile);
 
@@ -121,7 +121,7 @@ export function buildRestoreDockerVolumeCommand(volumeName: string): string {
   return `${REMOTE_STANDARD_PATH} sh -c ${shellSingleQuote(inner)}`;
 }
 
-export async function assertDockerAvailable(ssh: NodeSSH): Promise<void> {
+export async function assertDockerAvailable(ssh: SshSession): Promise<void> {
   const result = await ssh.execCommand(`${REMOTE_STANDARD_PATH} docker info`);
   if (commandFailed(result)) {
     const detail = (result.stderr || result.stdout || 'docker info failed').trim();
@@ -145,7 +145,7 @@ function missingVolumeError(volumeName: string, hostLabel: string): Error {
  * directory and report a green (86-byte) backup.
  */
 export async function assertDockerVolumeExists(
-  ssh: NodeSSH,
+  ssh: SshSession,
   volumeName: string,
   hostLabel = 'the source server'
 ): Promise<void> {
@@ -162,7 +162,7 @@ export async function assertDockerVolumeExists(
   throw new Error(`Failed to inspect Docker volume ${volumeName} on ${hostLabel}: ${detail}`);
 }
 
-export async function listDockerVolumes(ssh: NodeSSH): Promise<string[]> {
+export async function listDockerVolumes(ssh: SshSession): Promise<string[]> {
   await assertDockerAvailable(ssh);
   const result = await ssh.execCommand(
     `${REMOTE_STANDARD_PATH} docker volume ls --format '{{.Name}}'`
@@ -191,7 +191,7 @@ export type PackDockerVolumeResult = {
  * exits non-zero; no temp directory is created on the source server.
  */
 export async function packDockerVolume(options: {
-  ssh: NodeSSH;
+  ssh: SshSession;
   volumeName: string;
   outputPath: string;
   target: SshCommandTarget;
@@ -272,7 +272,7 @@ async function assertSafeDockerVolumeArchive(archivePath: string): Promise<void>
  * lands in a remote temp directory.
  */
 export async function restoreDockerVolume(options: {
-  ssh: NodeSSH;
+  ssh: SshSession;
   volumeName: string;
   inputPath: string;
   target: SshCommandTarget;
@@ -302,14 +302,14 @@ export async function restoreDockerVolume(options: {
   }
 }
 
-export async function cleanupRemoteDir(ssh: NodeSSH, remoteDir: string): Promise<void> {
+export async function cleanupRemoteDir(ssh: SshSession, remoteDir: string): Promise<void> {
   if (!remoteDir.startsWith('/tmp/lazybackup-')) {
     throw new Error(`Refusing to delete unexpected remote path: ${remoteDir}`);
   }
   await ssh.execCommand(`rm -rf ${shellSingleQuote(remoteDir)}`);
 }
 
-export async function checkRemoteDockerAvailable(ssh: NodeSSH): Promise<boolean> {
+export async function checkRemoteDockerAvailable(ssh: SshSession): Promise<boolean> {
   try {
     await assertDockerAvailable(ssh);
     return true;

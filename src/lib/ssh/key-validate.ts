@@ -8,9 +8,9 @@ import { resolveSystemKeyPath } from '@/lib/ssh';
 /**
  * Write-time validation for SSH credential material.
  *
- * These helpers parse the exact private key node-ssh will use, so routes can
- * reject unusable credentials with a 400 field error instead of storing them
- * and failing later inside a backup run.
+ * These helpers validate the exact private key the OpenSSH client will use, so
+ * routes can reject unusable credentials with a 400 field error instead of
+ * storing them and failing later inside a backup run.
  */
 
 export type KeyValidationResult = { ok: true } | { ok: false; message: string };
@@ -58,28 +58,10 @@ const PUBLIC_KEY_MESSAGE =
 const MAX_PRIVATE_KEY_BYTES = 128 * 1024;
 const SSH_KEYGEN_TIMEOUT_MS = 5_000;
 
-type ParseKeyFn = (data: string | Buffer) => unknown;
-
-let cachedParseKey: ParseKeyFn | null | undefined;
-
-/**
- * `ssh2.utils.parseKey` (ssh2 ships with node-ssh and Next keeps it external).
- * Resolved lazily so an install without the module falls back to ssh-keygen
- * instead of breaking the route import.
- */
-function getParseKey(): ParseKeyFn | null {
-  if (cachedParseKey !== undefined) {
-    return cachedParseKey;
-  }
-  try {
-    const ssh2 = require('ssh2') as { utils?: { parseKey?: ParseKeyFn } };
-    cachedParseKey =
-      typeof ssh2.utils?.parseKey === 'function' ? ssh2.utils.parseKey : null;
-  } catch {
-    cachedParseKey = null;
-  }
-  return cachedParseKey;
-}
+/** OpenSSH authorized_keys line (`ssh-ed25519 AAAA… comment`). */
+const OPENSSH_PUBLIC_KEY_RE =
+  /^(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp\d+|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]+/;
+const PEM_PUBLIC_KEY_RE = /^-----BEGIN (?:RSA |EC |OPENSSH )?PUBLIC KEY-----/;
 
 /** Accept keys stored with literal `\n` escapes or CRLF line endings. */
 function normalizeKeyText(content: string | null | undefined): string {
@@ -90,35 +72,22 @@ function normalizeKeyText(content: string | null | undefined): string {
   return text.replace(/\r\n?/g, '\n').trim();
 }
 
-function describeParseError(message: string): string {
-  if (/encrypt|passphrase/i.test(message)) {
-    return PASSPHRASE_MESSAGE;
-  }
-  return `Private key is not valid: ${message}`;
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isParsedPrivateKey(value: unknown): boolean {
-  if (!value || typeof value !== 'object') {
-    return false;
-  }
-  const key = value as { type?: unknown; isPrivateKey?: () => boolean };
-  if (typeof key.type !== 'string') {
-    return false;
-  }
-  return typeof key.isPrivateKey === 'function' ? key.isPrivateKey() : true;
+/** `ssh-keygen` says "invalid format" for a public key; keep the actionable hint. */
+function looksLikePublicKey(text: string): boolean {
+  const firstLine = text.split('\n', 1)[0]?.trim() ?? '';
+  return OPENSSH_PUBLIC_KEY_RE.test(firstLine) || PEM_PUBLIC_KEY_RE.test(firstLine);
 }
 
 /**
- * Parse PGP/OpenSSH/PEM private key content without touching disk.
- * Returns `ok: false` with a human-readable reason when the key is unusable.
+ * Validate PGP/OpenSSH/PEM private key content without touching this app's
+ * disk for longer than the check: `ssh-keygen -y -f` accepts the key only when
+ * it can derive the public key (no passphrase prompt; encrypted keys fail).
  */
-export function validatePrivateKeyMaterial(
-  content: string
-): KeyValidationResult {
+export function validatePrivateKeyMaterial(content: string): KeyValidationResult {
   const text = normalizeKeyText(content);
   if (!text) {
     return { ok: false, message: 'Private key is empty' };
@@ -129,33 +98,10 @@ export function validatePrivateKeyMaterial(
       message: 'Private key is too large to be a valid SSH key',
     };
   }
-
-  const parseKey = getParseKey();
-  if (!parseKey) {
-    return validateWithSshKeygen(text);
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = parseKey(text);
-  } catch (error) {
-    return { ok: false, message: `Private key is not valid: ${errorMessage(error)}` };
-  }
-
-  if (parsed instanceof Error) {
-    return { ok: false, message: describeParseError(parsed.message) };
-  }
-
-  const entries = Array.isArray(parsed) ? parsed : [parsed];
-  if (entries.length === 0) {
-    return { ok: false, message: 'Private key is not valid: no keys found' };
-  }
-
-  const hasPrivateKey = entries.some(isParsedPrivateKey);
-  if (!hasPrivateKey) {
+  if (looksLikePublicKey(text)) {
     return { ok: false, message: PUBLIC_KEY_MESSAGE };
   }
-  return { ok: true };
+  return validateWithSshKeygen(text);
 }
 
 /**
@@ -169,7 +115,7 @@ export async function validatePrivateKeyPath(
   if (!target) {
     return { ok: false, message: 'Private key path is required' };
   }
-  // Same expansion node-ssh gets at connect time, so `~/.ssh/id_ed25519`
+  // Same expansion the OpenSSH client gets at connect time, so `~/.ssh/id_ed25519`
   // validates instead of failing on a literal `~` directory.
   const resolved = resolveSystemKeyPath(target);
 
@@ -278,16 +224,17 @@ export async function validateServerCredentials(input: {
 }
 
 /**
- * Fallback when ssh2's parser is unavailable: `ssh-keygen -y -f` accepts the
- * key only when it can derive the public key (no passphrase prompt in `-P ''`
- * mode; encrypted keys fail fast).
+ * `ssh-keygen -y -f` accepts the key only when it can derive the public key
+ * (no passphrase prompt — stdin is ignored, so encrypted keys fail fast).
  */
 function validateWithSshKeygen(text: string): KeyValidationResult {
   const dir = mkdtempSync(path.join(tmpdir(), 'lazybackup-key-check-'));
   const keyPath = path.join(dir, 'key');
   try {
     writeFileSync(keyPath, `${text}\n`, { mode: 0o600 });
-    execFileSync('ssh-keygen', ['-y', '-f', keyPath], {
+    // `-P ''` makes ssh-keygen fail immediately on an encrypted key instead of
+    // prompting for a passphrase (which can block on /dev/tty).
+    execFileSync('ssh-keygen', ['-y', '-f', keyPath, '-P', ''], {
       timeout: SSH_KEYGEN_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -305,8 +252,7 @@ function validateWithSshKeygen(text: string): KeyValidationResult {
     if (err.code === 'ENOENT') {
       return {
         ok: false,
-        message:
-          'Cannot validate private key: the ssh2 key parser and ssh-keygen are both unavailable',
+        message: 'Cannot validate private key: ssh-keygen is not available on this host',
       };
     }
     return {

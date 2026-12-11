@@ -383,6 +383,19 @@ Setting or changing preBackupCommands requires remote_exec.`,
     )
 
     server.registerTool(
+      'convert_server_to_key',
+      {
+        title: 'Switch server to SSH key',
+        description:
+          'Generate an SSH key in the vault, install it on a password-only server with the saved password, verify key login, and switch the server to key authentication. The server keeps its own password login; LazyBackup stops storing the password. Required before backups that move data through this server.',
+        inputSchema: z.object({
+          serverId: z.string().describe('Server id from find_server or list_servers'),
+        }),
+      },
+      async ({ serverId }) => ops.convertServerToKeyOp(c, serverId)
+    )
+
+    server.registerTool(
       'delete_server',
       {
         title: 'Delete server',

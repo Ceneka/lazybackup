@@ -54,7 +54,7 @@ import {
 } from "@/lib/cron/format"
 import { getNextCronDate } from "@/lib/cron/next"
 import { useSettings } from "@/lib/hooks/useSettings"
-import { pathJobUsesServerEndpoint } from "@/lib/backup/transfer-keys"
+import { jobTransfersThroughServer } from "@/lib/backup/transfer-keys"
 import {
   RETENTION_WINDOW_PRESETS,
   versionsForRetentionWindow,
@@ -862,6 +862,19 @@ export function BackupConfigForm({
 
   const sourceServer = servers.find((s) => s.id === formData.serverId)
   const destServer = servers.find((s) => s.id === formData.destinationServerId)
+  const passwordOnlyTransferServers = jobTransfersThroughServer({
+    sourceKind: formData.sourceKind,
+    destinationKind: formData.destinationKind,
+  })
+    ? [
+        formData.sourceKind === "server" && sourceServer?.authType === "password"
+          ? sourceServer
+          : null,
+        formData.destinationKind === "server" && destServer?.authType === "password"
+          ? destServer
+          : null,
+      ].filter((server): server is Server => Boolean(server))
+    : []
 
   useEffect(() => {
     if (!autoSuggestDestination || destinationTouched) {
@@ -2200,37 +2213,28 @@ export function BackupConfigForm({
       </div>
 
       <div className="space-y-4 border-t pt-4">
-        {pathJobUsesServerEndpoint({
-          sourceType: formData.sourceType,
-          sourceKind: formData.sourceKind,
-          destinationKind: formData.destinationKind,
-        }) &&
-          ((sourceServer?.authType === "password" && formData.sourceKind === "server") ||
-            (destServer?.authType === "password" && formData.destinationKind === "server")) && (
-            <Alert>
-              <AlertTriangleIcon className="h-4 w-4" />
-              <AlertTitle>SSH key required for path transfers</AlertTitle>
-              <AlertDescription>
-                Password-only servers can be tested and used for volume/container lists and
-                database dumps. Path jobs (rsync/scp) need an SSH key on{" "}
-                {[
-                  sourceServer?.authType === "password" && formData.sourceKind === "server"
-                    ? sourceServer.name
-                    : null,
-                  destServer?.authType === "password" && formData.destinationKind === "server"
-                    ? destServer.name
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(" and ")}
-                .{" "}
-                <Link href="/connections?tab=servers" className="underline underline-offset-2">
-                  Edit the server
-                </Link>{" "}
-                to attach a key.
-              </AlertDescription>
-            </Alert>
-          )}
+        {passwordOnlyTransferServers.length > 0 && (
+          <Alert>
+            <AlertTriangleIcon className="h-4 w-4" />
+            <AlertTitle>SSH key required for this backup</AlertTitle>
+            <AlertDescription>
+              Backups that move data through a server need SSH key authentication on{" "}
+              {passwordOnlyTransferServers.map((server, index) => (
+                <span key={server.id}>
+                  {index > 0 ? " and " : ""}
+                  <Link
+                    href={`/servers/${server.id}`}
+                    className="underline underline-offset-2"
+                  >
+                    {server.name}
+                  </Link>
+                </span>
+              ))}. Password-only servers can still be tested and browsed. Open
+              the server and use &quot;Switch to SSH key&quot; to install a key
+              with the saved password.
+            </AlertDescription>
+          </Alert>
+        )}
 
         <div className="space-y-2">
           <label htmlFor="schedule" className="block text-sm font-medium">

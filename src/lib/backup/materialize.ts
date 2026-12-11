@@ -9,7 +9,7 @@ import {
   writeTemporarySshIdentityFile,
   type Server,
 } from '@/lib/ssh';
-import type { NodeSSH } from 'node-ssh';
+import type { SshSession } from '@/lib/ssh/session';
 import { sha256File } from '@/lib/peer/digest';
 
 /**
@@ -24,7 +24,7 @@ export async function materializeLocalArtifact(options: {
   /** Remote path when packed on a server */
   remotePath?: string | null;
   sourceServer?: Server | null;
-  sourceSsh?: NodeSSH | null;
+  sourceSsh?: SshSession | null;
   /** Hash the archive before encryption (unchanged-upload detection). */
   hashSource?: boolean;
 }): Promise<{

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import type { NodeSSH } from 'node-ssh';
+import type { SshSession } from '@/lib/ssh/session';
 import type { S2sTransferDeps, ServerToServerTransferResult } from './index';
 
 process.env.NEXT_RUNTIME = 'nodejs';
@@ -22,9 +22,9 @@ type Calls = {
   cleanupKey: number;
 };
 
-type FakeSsh = NodeSSH & { disposed: boolean };
+type FakeSsh = SshSession & { disposed: boolean };
 
-function makeSsh(): NodeSSH {
+function makeSsh(): SshSession {
   const ssh = {
     disposed: false,
     execCommand: async () => ({ code: 0, stdout: '', stderr: '' }),
@@ -33,11 +33,11 @@ function makeSsh(): NodeSSH {
       ssh.disposed = true;
     },
   };
-  return ssh as unknown as NodeSSH;
+  return ssh as unknown as SshSession;
 }
 
-/** Like node-ssh: a disposed connection throws "Not connected to server". */
-async function assertConnected(ssh: NodeSSH): Promise<void> {
+/** Like the OpenSSH session: a disposed connection throws "Not connected to server". */
+async function assertConnected(ssh: SshSession): Promise<void> {
   // Yield first so a `finally` that disposes too early has already run.
   await new Promise((resolve) => setTimeout(resolve, 0));
   if ((ssh as FakeSsh).disposed) throw new Error('Not connected to server');
@@ -102,12 +102,12 @@ function makeDeps(overrides: Partial<S2sTransferDeps> = {}) {
       path: '/tmp/identity',
       cleanup: async () => {},
     })) as S2sTransferDeps['writeIdentity'],
-    pullPath: (async ({ ssh }: { ssh: NodeSSH }) => {
+    pullPath: (async ({ ssh }: { ssh: SshSession }) => {
       await assertConnected(ssh);
       calls.pull += 1;
       return { stdout: 'pull ok', stderr: '' };
     }) as S2sTransferDeps['pullPath'],
-    pushPath: (async ({ ssh }: { ssh: NodeSSH }) => {
+    pushPath: (async ({ ssh }: { ssh: SshSession }) => {
       await assertConnected(ssh);
       calls.push += 1;
       return { stdout: 'push ok', stderr: '', method: 'rsync' };

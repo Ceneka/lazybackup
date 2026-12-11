@@ -22,7 +22,7 @@ import {
 } from '@/lib/ssh/ephemeral';
 import { remotePathShellWord } from '@/lib/ssh/rsync';
 import { sshStrictHostKeyPinnedCliOptions } from '@/lib/ssh/known-hosts';
-import type { NodeSSH } from 'node-ssh';
+import type { SshSession } from './session';
 
 describe('ephemeral authorized_keys helpers', () => {
   test('builds marker with prefix', () => {
@@ -92,7 +92,7 @@ describe('remote path expansion and mkdir safety', () => {
         commands.push(command);
         return { code: 0, stdout: '', stderr: '' };
       },
-    } as unknown as NodeSSH;
+    } as unknown as SshSession;
 
     await ensureRemoteDirectory(fakeSsh, '~/my backups');
     await ensureRemoteDirectory(fakeSsh, '-leading-dash');
@@ -126,7 +126,7 @@ describe('remote path expansion and mkdir safety', () => {
         }
         return { code: 0, stdout: '', stderr: '' };
       },
-    } as unknown as NodeSSH;
+    } as unknown as SshSession;
 
     await cleanupRemoteOldVersions(fakeSsh, '~/versions', 1);
     await cleanupRemoteOldFiles(fakeSsh, '~/files', 1, 'days', 0);
@@ -188,7 +188,7 @@ describe('remote file retention listing (BusyBox + GNU)', () => {
         commands.push(command);
         return { code: 127, stdout: '', stderr: 'stat: not found' };
       },
-    } as unknown as NodeSSH;
+    } as unknown as SshSession;
 
     const warnings: unknown[][] = [];
     const originalWarn = console.warn;
@@ -216,7 +216,7 @@ describe('remote file retention listing (BusyBox + GNU)', () => {
         stdout: '1600000000 ./old.sql.gz\nmystery output\n',
         stderr: '',
       }),
-    } as unknown as NodeSSH;
+    } as unknown as SshSession;
 
     const warnings: unknown[][] = [];
     const originalWarn = console.warn;
@@ -258,7 +258,7 @@ describe('runEphemeralDirectRsync option injection', () => {
         commands.push(command);
         return { code: 0, stdout: '', stderr: '' };
       },
-    } as unknown as NodeSSH;
+    } as unknown as SshSession;
 
     await expect(
       runEphemeralDirectRsync({
@@ -285,7 +285,7 @@ describe('runEphemeralDirectRsync option injection', () => {
         commands.push(command);
         return { code: 0, stdout: '', stderr: '' };
       },
-    } as unknown as NodeSSH;
+    } as unknown as SshSession;
 
     await runEphemeralDirectRsync({
       sourceSsh: fakeSsh,
@@ -313,7 +313,7 @@ describe('server→server reachability probe strictness', () => {
         stdout: result.stdout || '',
         stderr: result.stderr || '',
       }),
-    } as unknown as NodeSSH;
+    } as unknown as SshSession;
   }
 
   test('exit 0 is reachable', async () => {
@@ -360,7 +360,7 @@ describe('ephemeral ssh handshake', () => {
         commands.push(command);
         return { code: 0, stdout: '/usr/bin/rsync\n', stderr: '' };
       },
-    } as unknown as NodeSSH;
+    } as unknown as SshSession;
 
     const result = await handshakeEphemeralDestination({
       sourceSsh: fakeSsh,
@@ -386,7 +386,7 @@ describe('ephemeral ssh handshake', () => {
         stdout: '',
         stderr: 'Host key verification failed.',
       }),
-    } as unknown as NodeSSH;
+    } as unknown as SshSession;
 
     const result = await handshakeEphemeralDestination({
       sourceSsh: fakeSsh,

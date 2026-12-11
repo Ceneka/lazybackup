@@ -141,7 +141,7 @@ describe('remote restore exit status', () => {
         return { code: 0, signal: null, stdout: '', stderr: '' };
       },
     };
-    // psql was OOM-killed mid-restore: node-ssh used to report code=null, and
+    // psql was OOM-killed mid-restore: the SSH channel reported code=null, and
     // the streamed ssh exits with a signal too.
     const { spawnImpl } = fakeUploadSpawn({ code: null, signal: 'SIGKILL' });
 

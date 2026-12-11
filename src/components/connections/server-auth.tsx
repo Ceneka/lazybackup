@@ -56,7 +56,7 @@ export function PasswordAuthWarning({
       />
       <div>
         <p className="font-medium text-amber-900 dark:text-amber-200">
-          Password auth can test this host; path backups need an SSH key.
+          Password auth can test this host; backups that move files need an SSH key.
         </p>
         <p className="mt-1 text-muted-foreground">
           Add a key to this server to run path, volume, or database transfers.

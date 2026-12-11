@@ -17,7 +17,7 @@ import {
 } from '@/lib/ssh';
 import { randomBytes } from 'crypto';
 import fs from 'fs/promises';
-import type { NodeSSH } from 'node-ssh';
+import type { SshSession } from '@/lib/ssh/session';
 import path from 'path';
 
 type ServerRow = typeof servers.$inferSelect;
@@ -88,7 +88,7 @@ export type LandLocalFileArtifactResult = {
   artifactPath: string;
   usedMethod: string;
   stdout: string;
-  destSsh: NodeSSH | null;
+  destSsh: SshSession | null;
   cleanupDestIdentity?: () => Promise<void>;
   mailboxPending?: boolean;
   artifactSha256?: string;
@@ -108,7 +108,7 @@ export async function landLocalFileArtifact(options: {
   localDestination?: string | null;
   remoteDestination?: string | null;
   destinationServer?: ServerRow | null;
-  destSsh?: NodeSSH | null;
+  destSsh?: SshSession | null;
   s3DestProfile?: S3ProfileConfig | null;
   s3DestinationPrefix?: string | null;
   destinationPeer?: PeerRow | null;

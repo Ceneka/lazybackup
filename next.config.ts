@@ -42,9 +42,6 @@ const nextConfig: NextConfig = {
     "cron",
     "@libsql/client",
     "libsql",
-    "node-ssh",
-    "ssh2",
-    "cpu-features",
   ],
   async headers() {
     return [
@@ -64,7 +61,7 @@ const nextConfig: NextConfig = {
   },
   webpack: (config, { nextRuntime }) => {
     // instrumentation.ts is compiled for Edge too; stub Node-only entry so Edge
-    // does not try to resolve fs/child_process via cron/ssh.
+    // does not try to resolve fs/child_process via cron.
     if (nextRuntime === "edge") {
       config.resolve.alias = {
         ...config.resolve.alias,
