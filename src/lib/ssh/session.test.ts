@@ -145,10 +145,29 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+/**
+ * Real identity files under this test's root. Injected so a `mock.module` of
+ * `@/lib/ssh` leaked from another file (Alpine runs without --isolate) cannot
+ * replace the helpers that re-export from ./identity.
+ */
+function identitySeams() {
+  let counter = 0;
+  return {
+    resolvePrivateKey: async () => 'TEST PRIVATE KEY\n',
+    writeIdentityFile: async (content: string) => {
+      const dir = path.join(root, 'keys');
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+      const keyPath = path.join(dir, `id-test-${counter++}`);
+      await fs.writeFile(keyPath, content, { mode: 0o600 });
+      return { path: keyPath, cleanup: async () => { await fs.unlink(keyPath).catch(() => {}); } };
+    },
+  };
+}
+
 describe('openSshSession (key auth)', () => {
   test('opens one master and runs commands over its ControlPath', async () => {
     const { spawnImpl, calls } = fakeSpawn(defaultHandler);
-    const session = await openSshSession(keyServer(), { spawnImpl });
+    const session = await openSshSession(keyServer(), { spawnImpl, ...identitySeams() });
 
     expect(calls).toHaveLength(1);
     const master = calls[0]!;
@@ -167,7 +186,7 @@ describe('openSshSession (key auth)', () => {
     expect(master.options.env).toBeUndefined();
     expect(master.options.stdio[0]).toBe('ignore');
     const identityPath = master.args[master.args.indexOf('-i') + 1]!;
-    expect(identityPath).toContain('id-');
+    expect(identityPath.startsWith(path.join(root, 'keys', 'id-test-'))).toBe(true);
 
     const result = await session.execCommand('echo hi');
     expect(result).toEqual({
@@ -193,7 +212,7 @@ describe('openSshSession (key auth)', () => {
       if (isMaster(call)) return { code: 0 };
       return { code: 3, stdout: 'out', stderr: 'boom' };
     });
-    const session = await openSshSession(keyServer(), { spawnImpl });
+    const session = await openSshSession(keyServer(), { spawnImpl, ...identitySeams() });
     await expect(session.execCommand('false')).resolves.toMatchObject({
       code: 3,
       stdout: 'out',
@@ -204,7 +223,7 @@ describe('openSshSession (key auth)', () => {
 
   test('throws "Not connected to server" after dispose', async () => {
     const { spawnImpl } = fakeSpawn(defaultHandler);
-    const session = await openSshSession(keyServer(), { spawnImpl });
+    const session = await openSshSession(keyServer(), { spawnImpl, ...identitySeams() });
     await session.disposeAsync();
     await expect(session.execCommand('echo hi')).rejects.toThrow(
       'Not connected to server'
@@ -215,7 +234,7 @@ describe('openSshSession (key auth)', () => {
 describe('openSshSession (password auth)', () => {
   test('uses SSH_ASKPASS and never puts the password in argv or env', async () => {
     const { spawnImpl, calls } = fakeSpawn(defaultHandler);
-    const session = await openSshSession(passwordServer(), { spawnImpl });
+    const session = await openSshSession(passwordServer(), { spawnImpl, ...identitySeams() });
 
     const master = calls[0]!;
     expect(master.args.join(' ')).not.toContain('hunter2-secret');
@@ -255,7 +274,7 @@ describe('openSshSession (password auth)', () => {
       code: 255,
       stderr: 'root@example.com: Permission denied (publickey,password).',
     }));
-    await expect(openSshSession(passwordServer(), { spawnImpl })).rejects.toThrow(
+    await expect(openSshSession(passwordServer(), { spawnImpl, ...identitySeams() })).rejects.toThrow(
       'SSH authentication failed for root@example.com:2222'
     );
 
@@ -270,7 +289,7 @@ describe('session error classification', () => {
   async function rejectWith(stderr: string): Promise<Error> {
     const { spawnImpl } = fakeSpawn(() => ({ code: 255, stderr }));
     try {
-      await openSshSession(keyServer(), { spawnImpl });
+      await openSshSession(keyServer(), { spawnImpl, ...identitySeams() });
     } catch (error) {
       return error as Error;
     }
@@ -308,7 +327,7 @@ describe('session error classification', () => {
       stderr: 'ssh_askpass: exec(/tmp/askpass.sh): Permission denied',
     }));
     try {
-      await openSshSession(passwordServer(), { spawnImpl });
+      await openSshSession(passwordServer(), { spawnImpl, ...identitySeams() });
       throw new Error('expected openSshSession to fail');
     } catch (error) {
       expect((error as Error).message).toMatch(/executable SSH temp dir/i);
@@ -327,7 +346,7 @@ describe('putFile and dispose', () => {
       if (isMaster(call) || isClose(call)) return { code: 0 };
       return { code: 0, afterStdin: true };
     });
-    const session = await openSshSession(keyServer(), { spawnImpl });
+    const session = await openSshSession(keyServer(), { spawnImpl, ...identitySeams() });
     const local = path.join(root, 'payload');
     await fs.writeFile(local, 'secret-bytes');
     await session.putFile(local, '/remote/~/dir/file.txt');
@@ -345,7 +364,7 @@ describe('putFile and dispose', () => {
       if (isMaster(call) || isClose(call)) return { code: 0 };
       return { code: 1, stderr: 'cat: permission denied', afterStdin: true };
     });
-    const session = await openSshSession(keyServer(), { spawnImpl });
+    const session = await openSshSession(keyServer(), { spawnImpl, ...identitySeams() });
     const local = path.join(root, 'payload');
     await fs.writeFile(local, 'x');
     await expect(session.putFile(local, '/nope')).rejects.toThrow(
@@ -356,7 +375,7 @@ describe('putFile and dispose', () => {
 
   test('dispose is idempotent, closes the master and removes temp files', async () => {
     const { spawnImpl, calls } = fakeSpawn(defaultHandler);
-    const session = await openSshSession(keyServer(), { spawnImpl });
+    const session = await openSshSession(keyServer(), { spawnImpl, ...identitySeams() });
     const master = calls[0]!;
     const controlDir = path.dirname(controlPathOf(master));
     const identityPath = master.args[master.args.indexOf('-i') + 1]!;
