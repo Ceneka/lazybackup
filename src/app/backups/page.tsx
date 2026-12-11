@@ -311,6 +311,15 @@ function BackupsPageContent() {
                         {backup.enabled ? "Active" : "Paused"}
                       </Badge>
                       <RunStatusBadge run={backup.latestRun} />
+                      {backup.overdue ? (
+                        <Badge
+                          variant="warning"
+                          className="pointer-events-auto"
+                          title="No run finished within the last scheduled interval (+2h grace). Was LazyBackup offline?"
+                        >
+                          Overdue
+                        </Badge>
+                      ) : null}
                       {backup.lastValidation && !backup.lastValidation.ok ? (
                         <Badge
                           variant="warning"

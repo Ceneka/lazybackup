@@ -15,6 +15,7 @@ import { TransferKeyRequiredError } from '@/lib/backup/transfer-keys';
 import { attachLastValidation } from '@/lib/backup/validate';
 import { listLatestRunsByConfig } from '@/lib/backup/latest-run';
 import { buildUpcomingEntry } from '@/lib/cron/next';
+import { isScheduleOverdue } from '@/lib/cron/overdue';
 import { db } from '@/lib/db';
 import { backupConfigs } from '@/lib/db/schema';
 import { getAppTimezone } from '@/lib/settings/timezone';
@@ -42,10 +43,23 @@ export async function GET() {
       getAppTimezone(),
     ]);
     const latestRuns = await listLatestRunsByConfig(configs.map((c) => c.id));
+    const now = new Date();
 
     return NextResponse.json(
       configs.map((c) => {
         const upcoming = buildUpcomingEntry(c, timeZone);
+        const latestRun = latestRuns.get(c.id) ?? null;
+        // Same rule as the Status page; a run in progress is not overdue.
+        const overdue =
+          c.enabled &&
+          latestRun?.status !== 'running' &&
+          isScheduleOverdue(
+            c.schedule,
+            latestRun?.endTime ? new Date(latestRun.endTime) : null,
+            now,
+            timeZone,
+            c.createdAt
+          );
         return {
           ...attachLastValidation(
             redactBackup(c as unknown as Record<string, unknown>) as Record<string, unknown>
@@ -54,7 +68,8 @@ export async function GET() {
           timezone: timeZone,
           nextRun: c.enabled ? upcoming.nextRun : null,
           nextRunFormatted: c.enabled ? upcoming.nextRunFormatted : null,
-          latestRun: latestRuns.get(c.id) ?? null,
+          latestRun,
+          overdue,
         };
       })
     );

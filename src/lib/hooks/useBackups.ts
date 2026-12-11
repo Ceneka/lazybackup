@@ -35,6 +35,8 @@ export interface Backup {
   timezone?: string
   nextRun?: string | null
   nextRunFormatted?: string | null
+  /** List endpoint only: enabled schedule missed its last expected run (+2h grace). */
+  overdue?: boolean
   excludePatterns?: string | null
   preBackupCommands?: string | null
   dbEngine?: 'postgres' | 'mysql' | 'mariadb' | 'sqlite' | null
