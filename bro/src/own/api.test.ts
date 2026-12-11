@@ -1,4 +1,8 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+
+// age passphrase wraps use scrypt; under the full parallel suite a single
+// export/import can take longer than bun's 5 s default.
+setDefaultTimeout(30_000);
 import fs from 'fs/promises';
 import { handleOwnApi } from './api';
 import { makeRig, makeSourceTree, tempDir, type Rig } from './harness';
