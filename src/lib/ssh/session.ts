@@ -115,6 +115,12 @@ export type SshSessionTarget = {
 
 export type OpenSshSessionOptions = {
   spawnImpl?: SshSpawn;
+  /**
+   * Key-auth seams. Tests pass their own so a process-wide `mock.module` of
+   * `@/lib/ssh` from another file (non-isolated Alpine runs) cannot swap them.
+   */
+  resolvePrivateKey?: typeof resolvePrivateKeyForServer;
+  writeIdentityFile?: typeof writeTemporarySshIdentityFile;
 };
 
 type Collector = { onChunk: (chunk: unknown) => void; value: () => string };
@@ -668,8 +674,10 @@ export async function openSshSession(
         LAZYBACKUP_ASKPASS_FILE: passwordFile,
       };
     } else if (server.authType === 'key') {
-      const privateKey = await resolvePrivateKeyForServer(server);
-      const written = await writeTemporarySshIdentityFile(privateKey);
+      const resolveKey = options.resolvePrivateKey ?? resolvePrivateKeyForServer;
+      const writeIdentity = options.writeIdentityFile ?? writeTemporarySshIdentityFile;
+      const privateKey = await resolveKey(server);
+      const written = await writeIdentity(privateKey);
       identityPath = written.path;
       identityCleanup = written.cleanup;
     } else {
