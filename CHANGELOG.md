@@ -11,8 +11,20 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **"Switch to SSH key" on password servers** — LazyBackup generates an
+  Ed25519 key in its vault, installs it on the server with the saved password,
+  verifies that key login works, and switches the server to key
+  authentication in one click. The server's own password login is unchanged;
+  LazyBackup stops storing the password.
+
 ### Changed
 
+- **Key requirements are checked when saving a backup** — configurations that
+  move data through a password-only server (any server source, or a server
+  destination for any source type) are rejected at save time with a pointer to
+  "Switch to SSH key", instead of failing on the next scheduled run.
 - SSH control connections now use the system OpenSSH client (one multiplexed
   connection per operation); the `node-ssh`/`ssh2` dependency is gone.
   Password servers keep working through `SSH_ASKPASS` (no sshpass needed).

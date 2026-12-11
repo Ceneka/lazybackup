@@ -25,6 +25,7 @@ import {
 } from '@/lib/db/schema'
 import { scheduleBackup, stopBackup } from '@/lib/scheduler'
 import { execRemoteCommand } from '@/lib/ssh/exec-remote'
+import { convertServerToKeyAuth } from '@/lib/ssh/convert-to-key'
 import {
   serverInputSchema,
   validateServerCredentials,
@@ -624,6 +625,23 @@ export async function updateServerOp(ctx: McpOpsContext, id: string, input: unkn
     })
   }).catch((error) =>
     errorResult(error instanceof Error ? error.message : 'Failed to update server')
+  )
+}
+
+export async function convertServerToKeyOp(ctx: McpOpsContext, id: string) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'convert_server_to_key', id, async () => {
+    const result = await convertServerToKeyAuth(id)
+    return jsonResult({
+      serverId: result.serverId,
+      sshKeyId: result.sshKeyId,
+      fingerprint: result.fingerprint,
+    })
+  }).catch((error) =>
+    errorResult(
+      error instanceof Error ? error.message : 'Failed to switch server to SSH key auth'
+    )
   )
 }
 

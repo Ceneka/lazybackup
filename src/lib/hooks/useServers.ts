@@ -312,6 +312,43 @@ export function useTestNewServerBackupCapabilities() {
   }
 }
 
+export type ConvertServerToKeyResult = {
+  serverId: string
+  sshKeyId: string
+  fingerprint: string
+}
+
+/** Generate + install a vault key and switch a password server to key auth. */
+export function useConvertServerToKey() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async (id: string) => {
+      const response = await fetch(`/api/servers/${id}/convert-to-key`, {
+        method: 'POST',
+      })
+
+      if (!response.ok) {
+        const { message, fieldErrors } = await readApiError(response)
+        throw new ApiError(message, { status: response.status, fieldErrors })
+      }
+
+      return (await response.json()) as ConvertServerToKeyResult
+    },
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({ queryKey: serverKeys.all })
+      queryClient.invalidateQueries({ queryKey: serverKeys.detail(result.serverId) })
+      queryClient.invalidateQueries({ queryKey: ['ssh-keys'] })
+      toast.success('Server switched to SSH key authentication')
+    },
+    onError: (error) => {
+      toast.error(
+        error instanceof Error ? error.message : 'Failed to switch server to SSH key'
+      )
+    },
+  })
+}
+
 // Delete a server
 export function useDeleteServer() {
   const queryClient = useQueryClient()

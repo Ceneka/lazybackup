@@ -5,7 +5,7 @@ import {
   DetailFields,
   ResourceDetailLayout,
 } from "@/components/resource-detail-layout"
-import { PasswordAuthWarning } from "@/components/connections/server-auth"
+import { SwitchToKeyCard } from "@/components/connections/switch-to-key-card"
 import {
   InUseBlockers,
   UsedByBackupsCard,
@@ -94,7 +94,7 @@ export default function ServerPage() {
                 <DetailField label="Credential">
                   {query.data.authType === "password" ? (
                     <span className="text-sm text-amber-700 dark:text-amber-300">
-                      Password stored — path transfers need an SSH key
+                      Password stored — backups that move files need an SSH key
                     </span>
                   ) : query.data.sshKey?.name ? (
                     <Link
@@ -117,7 +117,7 @@ export default function ServerPage() {
                 </DetailField>
               </DetailFields>
               {query.data.authType === "password" ? (
-                <PasswordAuthWarning editHref={`/servers/${serverId}/edit`} />
+                <SwitchToKeyCard server={query.data} />
               ) : null}
             </div>
           }

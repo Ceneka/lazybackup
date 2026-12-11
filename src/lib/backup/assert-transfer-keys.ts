@@ -3,8 +3,8 @@ import { servers } from '@/lib/db/schema'
 import { eq } from 'drizzle-orm'
 import { getActiveAgeKey } from '@/lib/crypto/keys'
 import {
-  passwordOnlyPathTransferError,
-  pathJobUsesServerEndpoint,
+  jobTransfersThroughServer,
+  passwordOnlyTransferError,
   TransferKeyRequiredError,
   type ServerAuth,
 } from './transfer-keys'
@@ -18,8 +18,10 @@ async function loadServer(id: string): Promise<ServerAuth | null> {
 }
 
 /**
- * Throws when a path backup would rsync/scp through a password-only server.
- * Database dumps, volume packs, and Test connection are not gated.
+ * Throws when a backup moves data through a password-only server endpoint.
+ * Every server source (path, Docker volume, database dump) streams over SSH
+ * with an identity file, and every server destination receives the artifact
+ * by rsync/scp. Test connection and read-only probes are not gated.
  */
 export async function assertTransferServersHaveKeys(config: {
   sourceType?: string | null
@@ -43,7 +45,7 @@ export async function assertTransferServersHaveKeys(config: {
     )
   }
 
-  if (!pathJobUsesServerEndpoint(config)) return
+  if (!jobTransfersThroughServer(config)) return
 
   const toCheck: ServerAuth[] = []
 
@@ -63,7 +65,7 @@ export async function assertTransferServersHaveKeys(config: {
     if (dest) toCheck.push(dest)
   }
 
-  const message = passwordOnlyPathTransferError(toCheck)
+  const message = passwordOnlyTransferError(toCheck)
   if (message) {
     throw new TransferKeyRequiredError(message)
   }
