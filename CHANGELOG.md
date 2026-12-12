@@ -32,6 +32,11 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   path copies, archive uploads to S3, Bro Space and SSH destinations, and
   streamed Docker-volume/database archives; restores always run unlimited.
   Leave it empty for no limit.
+- **Smart version retention (daily / weekly / monthly)** — versioned backups can
+  now keep the newest copy of each of the last N days, weeks and months
+  (grandfather-father-son), instead of only the newest N copies. Set it per
+  backup under the versioning options; existing "keep last N" backups are
+  unchanged.
 
 ## [0.7.0] - 2026-12-11
 

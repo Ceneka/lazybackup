@@ -37,6 +37,10 @@ export type BackupFormData = {
   bandwidthLimitMbps: string
   enableVersioning: boolean
   versionsToKeep: number
+  versionRetentionMode: "count" | "gfs"
+  gfsKeepDaily: number
+  gfsKeepWeekly: number
+  gfsKeepMonthly: number
   enableFileRetention: boolean
   retentionMaxAge: number
   retentionMaxAgeUnit: "days" | "months"
@@ -118,6 +122,10 @@ export function formDataToPayload(data: BackupFormData) {
     bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
     enableVersioning: data.destinationKind === "peer" ? true : data.enableVersioning,
     versionsToKeep: data.versionsToKeep,
+    versionRetentionMode: data.versionRetentionMode,
+    gfsKeepDaily: data.gfsKeepDaily,
+    gfsKeepWeekly: data.gfsKeepWeekly,
+    gfsKeepMonthly: data.gfsKeepMonthly,
     enableFileRetention: data.destinationKind === "peer" ? false : data.enableFileRetention,
     retentionMaxAge: data.retentionMaxAge,
     retentionMaxAgeUnit: data.retentionMaxAgeUnit,

@@ -89,6 +89,10 @@ export type ExportBackupRow = {
   deleteExtraneous: boolean
   enableVersioning: boolean
   versionsToKeep?: number | null
+  versionRetentionMode?: string | null
+  gfsKeepDaily?: number | null
+  gfsKeepWeekly?: number | null
+  gfsKeepMonthly?: number | null
   enableFileRetention: boolean
   retentionMaxAge?: number | null
   retentionMaxAgeUnit?: string | null
@@ -177,6 +181,10 @@ export type ConfigExportSnapshot = {
     deleteExtraneous: boolean
     enableVersioning: boolean
     versionsToKeep: number | null
+    versionRetentionMode: string | null
+    gfsKeepDaily: number | null
+    gfsKeepWeekly: number | null
+    gfsKeepMonthly: number | null
     enableFileRetention: boolean
     retentionMaxAge: number | null
     retentionMaxAgeUnit: string | null
@@ -339,6 +347,10 @@ function exportBackup(row: ExportBackupRow) {
     deleteExtraneous: Boolean(row.deleteExtraneous),
     enableVersioning: Boolean(row.enableVersioning),
     versionsToKeep: row.versionsToKeep ?? null,
+    versionRetentionMode: row.versionRetentionMode ?? "count",
+    gfsKeepDaily: row.gfsKeepDaily ?? null,
+    gfsKeepWeekly: row.gfsKeepWeekly ?? null,
+    gfsKeepMonthly: row.gfsKeepMonthly ?? null,
     enableFileRetention: Boolean(row.enableFileRetention),
     retentionMaxAge: row.retentionMaxAge ?? null,
     retentionMaxAgeUnit: row.retentionMaxAgeUnit ?? null,

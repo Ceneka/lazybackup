@@ -4,6 +4,7 @@ import { eq, inArray } from 'drizzle-orm';
 
 /** Why a history row's artifact no longer exists at the destination. */
 export const ARTIFACT_REMOVED_BY_VERSION_RETENTION = 'removed by version retention';
+export const ARTIFACT_REMOVED_BY_SMART_RETENTION = 'removed by smart retention';
 export const ARTIFACT_REMOVED_BY_FILE_RETENTION = 'removed by file retention';
 
 /** True when `artifactPath` is exactly `deletedPath` or lives inside it. */

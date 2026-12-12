@@ -131,6 +131,17 @@ export const backupConfigs = sqliteTable('backup_configs', {
   bandwidthLimitKbps: integer('bandwidth_limit_kbps'),
   enableVersioning: integer('enable_versioning', { mode: 'boolean' }).notNull().default(false),
   versionsToKeep: integer('versions_to_keep').default(5),
+  /**
+   * How versioned destinations prune: 'count' keeps the newest
+   * `versionsToKeep`; 'gfs' keeps the newest copy per calendar day / ISO week /
+   * month (grandfather-father-son). GFS numbers stay stored when switching back.
+   */
+  versionRetentionMode: text('version_retention_mode', { enum: ['count', 'gfs'] })
+    .notNull()
+    .default('count'),
+  gfsKeepDaily: integer('gfs_keep_daily'),
+  gfsKeepWeekly: integer('gfs_keep_weekly'),
+  gfsKeepMonthly: integer('gfs_keep_monthly'),
   enableFileRetention: integer('enable_file_retention', { mode: 'boolean' }).notNull().default(false),
   retentionMaxAge: integer('retention_max_age').default(30),
   retentionMaxAgeUnit: text('retention_max_age_unit', { enum: ['days', 'months'] }).default('days'),

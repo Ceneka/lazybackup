@@ -56,6 +56,10 @@ export interface Backup {
   bandwidthLimitKbps?: number | null
   enableVersioning?: boolean
   versionsToKeep?: number
+  versionRetentionMode?: 'count' | 'gfs' | null
+  gfsKeepDaily?: number | null
+  gfsKeepWeekly?: number | null
+  gfsKeepMonthly?: number | null
   enableFileRetention?: boolean
   retentionMaxAge?: number
   retentionMaxAgeUnit?: 'days' | 'months'
