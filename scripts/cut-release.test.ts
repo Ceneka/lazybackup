@@ -5,6 +5,7 @@ import {
   cutChangelog,
   extractChangelogSection,
   isSkippedSubject,
+  releaseNotes,
   subjectAlreadyDocumented,
 } from "./cut-release";
 
@@ -127,5 +128,15 @@ describe("bumpPackageVersion", () => {
     expect(
       bumpPackageVersion(`{\n  "name": "lazybackup",\n  "version": "0.1.0"\n}\n`, "0.2.0"),
     ).toBe(`{\n  "name": "lazybackup",\n  "version": "0.2.0"\n}\n`);
+  });
+});
+
+describe("releaseNotes", () => {
+  test("appends the image tag and names the LazyBro version of the assets", () => {
+    const body = releaseNotes("## [1.2.3] - 2026-01-01\n\n### Fixed\n\n- A fix.\n", "1.2.3", "1.3.0");
+    expect(body.startsWith("## [1.2.3] - 2026-01-01")).toBe(true);
+    expect(body).toContain("- A fix.\n\n---");
+    expect(body).toContain("docker pull ghcr.io/ceneka/lazybackup:v1.2.3");
+    expect(body).toContain("### LazyBro v1.3.0");
   });
 });

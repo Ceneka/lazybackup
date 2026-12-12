@@ -4,7 +4,7 @@ import { DownloadPicker } from "@/components/landing/bro/download-picker";
 import { OG_IMAGE, SITE_URL } from "@/components/landing/features-data";
 import { SiteFooter } from "@/components/landing/site-footer";
 import { SiteHeader } from "@/components/landing/site-header";
-import { LATEST_VERSION } from "@/lib/version";
+import { LAZYBRO_VERSION } from "@/lib/version";
 
 const TITLE = "Download LazyBro";
 const DESCRIPTION =
@@ -48,7 +48,7 @@ export default function BroDownloadPage() {
           <div className="min-w-0 max-w-3xl">
             <span className="inline-flex items-center gap-2 rounded-full border border-amber-300/20 bg-amber-300/[0.06] px-3 py-1 text-sm text-amber-100/90">
               <span className="h-1.5 w-1.5 rounded-full bg-amber-300" />
-              LazyBro v{LATEST_VERSION}
+              LazyBro v{LAZYBRO_VERSION}
             </span>
             <h1 className="mt-7 text-[2.5rem] font-semibold leading-[1.04] tracking-tight sm:text-6xl">
               Get <span className="text-gradient">LazyBro</span>

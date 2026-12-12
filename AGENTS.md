@@ -130,7 +130,7 @@ Pattern: Zod → Drizzle → `NextResponse.json`; errors `{ error, details? }`. 
 - Mobile `Sheet` uses `modal={false}` (avoids stuck body `pointer-events`).
 - Failure webhooks: Settings KV `failureWebhookUrl` / `Method` / `Headers` / `Body` with `{{tag}}` templates (`lib/notify/failure-webhook.ts`); URL/method validated on write.
 - Success pings: Settings KV `successPingUrl` / `Method` / `Headers` / `Body` (default GET; Healthchecks-style); fire-and-forget once a run is actually delivered (`lib/notify/success-ping.ts`). Bro Space mailbox runs are staged first: no ping while `mailboxPending`, the verified ACK (or the success-write race reconciliation) fires it exactly once. Soft "friend offline / waiting" is not a failure and must not fire failure webhooks.
-- Landing: `landing/` pages are static; `prebuild`/`predev` run `sync-changelog`, which also writes `src/lib/version.ts` (`LATEST_VERSION`) used by the hero — never hardcode a version.
+- Landing: `landing/` pages are static; `prebuild`/`predev` run `sync-changelog`, which also writes `src/lib/version.ts` (`LATEST_VERSION` from CHANGELOG, `LAZYBRO_VERSION` from `bro/package.json`). Badge/"what's new" copy lives in `landing/src/lib/release-highlights.ts`, refreshed on every release; `scripts/release-sync.test.ts` pins its versions to what is built and rejects hardcoded versions on the main pages — never hardcode a version.
 
 ## Env & commands
 

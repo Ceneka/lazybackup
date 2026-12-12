@@ -14,7 +14,12 @@ import { InstallTabs } from "@/components/landing/install-tabs";
 import { ScreenshotsGallery } from "@/components/landing/screenshots-gallery";
 import { SiteHeader } from "@/components/landing/site-header";
 import { SiteFooter } from "@/components/landing/site-footer";
-import { LATEST_VERSION } from "@/lib/version";
+import {
+  highlightHref,
+  lazybackupHighlights,
+  lazybroHighlights,
+} from "@/lib/release-highlights";
+import { LATEST_VERSION, LAZYBRO_VERSION } from "@/lib/version";
 
 export const metadata: Metadata = {
   title: {
@@ -102,15 +107,6 @@ const broPoints = [
     title: "Survive losing your server",
     desc: "Make a recovery kit. On a fresh install, /recover fetches your instance backup from the friend and restores it.",
   },
-] as const;
-
-const whatsNew = [
-  "Recover from a friend",
-  "Hard-linked versions",
-  "Unchanged S3 uploads skipped",
-  "Bro retention presets",
-  "Suggested friend quota",
-  "LazyBro speed limit",
 ] as const;
 
 const worksWith = [
@@ -239,7 +235,7 @@ export default function Home() {
             <div className="min-w-0">
               <p className="inline-flex items-center gap-2 font-mono text-xs uppercase tracking-[0.2em] text-emerald-400/80">
                 <span className="rounded-full bg-emerald-400/15 px-2 py-0.5 text-[11px] tracking-normal text-emerald-300 ring-1 ring-emerald-400/30">
-                  0.5.0: recovery kits
+                  LazyBro v{LAZYBRO_VERSION}: {lazybroHighlights.label}
                 </span>
                 Bro Space
               </p>
@@ -277,10 +273,10 @@ export default function Home() {
       <section className="relative border-b border-white/[0.06] bg-white/[0.015]">
         <div className="container mx-auto flex flex-col gap-4 px-5 py-6 md:flex-row md:items-center md:gap-6 md:px-8">
           <p className="shrink-0 font-mono text-[11px] uppercase tracking-[0.2em] text-slate-500">
-            What&rsquo;s new in 0.5.0
+            What&rsquo;s new in {LATEST_VERSION}
           </p>
           <ul className="flex flex-wrap gap-2">
-            {whatsNew.map((item) => (
+            {lazybackupHighlights.items.map((item) => (
               <li
                 key={item}
                 className="rounded-full border border-white/10 bg-white/[0.03] px-3 py-1 text-sm text-slate-300"
@@ -291,10 +287,13 @@ export default function Home() {
           </ul>
           <div className="flex shrink-0 gap-4 text-sm font-medium">
             <Link
-              href="/blog/lazybackup-0-5-0-bro-recovery"
+              href={highlightHref(lazybackupHighlights)}
               className="text-emerald-300 transition hover:text-emerald-200"
             >
-              Read the release post &rarr;
+              {lazybackupHighlights.post
+                ? "Read the release post"
+                : "Read the release notes"}{" "}
+              &rarr;
             </Link>
             <Link
               href="/changelog"

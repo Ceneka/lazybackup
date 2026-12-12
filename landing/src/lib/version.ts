@@ -3,3 +3,5 @@
  * Do not edit by hand — `prebuild` / `predev` / `bun run sync-changelog` refresh it.
  */
 export const LATEST_VERSION = "0.7.0"
+/** LazyBro version from bro/package.json (what the lazybro release ships). */
+export const LAZYBRO_VERSION = "0.7.0"

@@ -8,6 +8,8 @@ import {
 } from "@/components/landing/features-data";
 import { SiteFooter } from "@/components/landing/site-footer";
 import { SiteHeader } from "@/components/landing/site-header";
+import { lazybackupHighlights } from "@/lib/release-highlights";
+import { LATEST_VERSION } from "@/lib/version";
 
 export const metadata: Metadata = {
   title: "Features",
@@ -53,12 +55,13 @@ export default function FeaturesPage() {
             restores, validation, webhooks, encryption, or MCP.
           </p>
           <p className="mt-3 max-w-2xl text-sm text-slate-500">
-            Version 0.5.0 adds recovery kits and Bro Space retention (
+            Version {LATEST_VERSION} adds {lazybackupHighlights.summary}.
+            Earlier releases added recovery kits and{" "}
             <Link href="/bro" className="text-emerald-300 transition hover:text-emerald-200">
               Bro Space
-            </Link>
-            ), hard-linked versions, and skipped unchanged uploads. Earlier releases added
-            health at a glance, pause/resume, and safer restores—see the{" "}
+            </Link>{" "}
+            retention, hard-linked versions, and skipped unchanged uploads—see
+            the{" "}
             <Link
               href="/changelog"
               className="text-emerald-300 transition hover:text-emerald-200"
@@ -67,10 +70,10 @@ export default function FeaturesPage() {
             </Link>{" "}
             or the{" "}
             <Link
-              href="/blog/lazybackup-0-3-0-ui-ux"
+              href="/blog"
               className="text-emerald-300 transition hover:text-emerald-200"
             >
-              release notes
+              blog
             </Link>
             .
           </p>

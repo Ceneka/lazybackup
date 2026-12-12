@@ -279,10 +279,15 @@ jobs:
           make_latest: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # On a v* tag this usually runs before ci.yml's github-release job (which
+      # waits for the Docker images), so it creates the LazyBackup Release.
+      # Give it the final title right away; github-release then writes the
+      # notes (CHANGELOG + install footer explaining these LazyBro files).
       - name: Attach binaries to version tag
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('LazyBackup {0}', github.ref_name) || github.ref_name }}
           files: |
             bro/dist/lazybro-linux-x64
             bro/dist/lazybro-linux-arm64

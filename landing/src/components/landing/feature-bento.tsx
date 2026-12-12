@@ -305,7 +305,7 @@ export function FeatureBento() {
             }
           >
             Pair with an invite code and trade disk space. They only ever see
-            encrypted blobs. Since 0.5.0 a recovery kit (<code className="font-mono text-[13px] text-slate-300">lbrk1.</code>) lets a fresh install fetch its instance backup back from a friend.{" "}
+            encrypted blobs. A recovery kit (<code className="font-mono text-[13px] text-slate-300">lbrk1.</code>) lets a fresh install fetch its instance backup back from a friend.{" "}
             <Link href="/bro" className="text-emerald-300 hover:text-emerald-200">
               Learn more →
             </Link>

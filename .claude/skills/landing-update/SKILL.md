@@ -50,7 +50,7 @@ switch). Each brief starts with "Read <BRIEF.md> first and follow its rules."
 | Agent | Owns | Job |
 |---|---|---|
 | **Screenshots + fake data** | `src/lib/db/seed-demo.ts`, `landing/scripts/*screenshots*`, `landing/public/screenshots/`, README "Screenshots" | Extend the seed so the new screens look rich; run the app in **dev** on a disposable DB + port 3917; capture; open every PNG and iterate until nothing is empty/loading/errored; stop the server |
-| **Home + features** | `landing/src/app/page.tsx`, `features/page.tsx`, `features-data.tsx`, `screenshots-gallery.tsx`, `layout.tsx` metadata, header/footer | Weave the themes into existing copy, add/refresh a compact "What's new" strip for big releases, gallery entries + alt text matching the new UI, fix now-outdated claims |
+| **Home + features** | `landing/src/app/page.tsx`, `features/page.tsx`, `features-data.tsx`, `screenshots-gallery.tsx`, `layout.tsx` metadata, header/footer | Weave the themes into existing copy, refresh the "What's new" strip / Bro badges through `landing/src/lib/release-highlights.ts` (set `post` to the new blog slug; never hardcode a version in pages), gallery entries + alt text matching the new UI, fix now-outdated claims |
 | **Blog + compare** | `landing/src/lib/blog/posts.ts`, `blog-blocks.tsx`, `landing/src/app/blog/**`, `compare/page.tsx`, README "Routes" | New post (slug agreed in the brief so Home can link it) for releases/features worth a story; audit old posts + compare for statements the change made wrong |
 
 Add more agents only for genuinely separate work (e.g. a new docs-style page),

@@ -104,6 +104,43 @@ export function extractChangelogSection(
   return (match[0] + body).trim() + "\n";
 }
 
+const GHCR_IMAGE = "ghcr.io/ceneka/lazybackup";
+
+/**
+ * GitHub Release body for a v* tag: the CHANGELOG section plus how to get
+ * LazyBackup (a Docker image, so the Release has no LazyBackup binary) and what
+ * the attached files are (publish-lazybro.yml uploads the LazyBro builds to the
+ * same tag). LazyBro has its own version (bro/package.json).
+ */
+export function releaseNotes(
+  section: string,
+  version: string,
+  broVersion: string,
+): string {
+  return `${section.trimEnd()}
+
+---
+
+### Install or upgrade LazyBackup
+
+LazyBackup ships as a Docker image (amd64 + arm64):
+
+\`\`\`bash
+docker pull ${GHCR_IMAGE}:v${version}   # also tagged :latest
+\`\`\`
+
+Already running it with Docker Compose: \`docker compose pull && docker compose up -d\`.
+New install: [quick start](https://github.com/Ceneka/lazybackup#quick-start) · [lazy.zic.ar](https://lazy.zic.ar).
+
+### LazyBro v${broVersion}
+
+The files attached below are **LazyBro** builds (desktop app and command-line
+agent) for the friend who keeps your Bro Space backups. Friendly download page:
+[lazy.zic.ar/bro/download](https://lazy.zic.ar/bro/download). Installed desktop
+apps update themselves; verify downloads with \`sha256sum -c SHA256SUMS\`.
+`;
+}
+
 function splitChangelog(markdown: string): {
   header: string;
   unreleased: string;
@@ -278,7 +315,10 @@ function main(): void {
       );
       process.exit(1);
     }
-    process.stdout.write(section);
+    const bro = JSON.parse(
+      readFileSync(join(REPO_ROOT, "bro/package.json"), "utf8"),
+    ) as { version?: string };
+    process.stdout.write(releaseNotes(section, version, bro.version ?? version));
     return;
   }
 
@@ -309,10 +349,11 @@ function main(): void {
   console.log(`Commit subjects taken from git log ${range}`);
   console.log(`
 Next:
-  git add CHANGELOG.md package.json bro/package.json bro/desktop/package.json landing/package.json
+  Update landing/src/lib/release-highlights.ts (versions + what's new copy)
+  (cd landing && bun run sync-changelog)
+  git add CHANGELOG.md package.json bro/package.json bro/desktop/package.json landing/package.json landing/src/lib/changelog.ts landing/src/lib/version.ts landing/src/lib/release-highlights.ts
   git commit -m "Release v${version}"
-  git tag v${version}
-  git push origin main --tags
+  git push origin main && git tag v${version} && git push origin v${version}
 
 CI will publish ghcr.io/ceneka/lazybackup:v${version} and open the GitHub Release
 from the changelog section. Landing /changelog syncs on the next landing build.`);

@@ -11,6 +11,8 @@ import {
 } from "@/components/landing/features-data";
 import { SiteFooter } from "@/components/landing/site-footer";
 import { SiteHeader } from "@/components/landing/site-header";
+import { lazybroHighlights } from "@/lib/release-highlights";
+import { LAZYBRO_VERSION } from "@/lib/version";
 
 const TITLE = "Bro Space: offsite backups at a friend's place";
 const DESCRIPTION =
@@ -208,7 +210,7 @@ export default function BroPage() {
           <div className="min-w-0">
             <span className="inline-flex items-center gap-2 rounded-full border border-amber-300/20 bg-amber-300/[0.06] px-3 py-1 text-sm text-amber-100/90">
               <span className="h-1.5 w-1.5 rounded-full bg-amber-300 animate-pulse-glow" />
-              Bro Space · new in 0.5.0: recovery kits
+              Bro Space · LazyBro v{LAZYBRO_VERSION}: {lazybroHighlights.label}
             </span>
             <h1 className="mt-7 text-[2.5rem] font-semibold leading-[1.04] tracking-tight sm:text-6xl xl:text-[4.25rem]">
               Your offsite backup
@@ -389,7 +391,7 @@ export default function BroPage() {
         />
         <div className="relative container mx-auto px-5 md:px-8">
           <SectionHeading
-            eyebrow="New in 0.5.0 · disaster recovery"
+            eyebrow="Disaster recovery"
             title={
               <>
                 Lose the server, <span className="text-gradient">keep everything.</span>

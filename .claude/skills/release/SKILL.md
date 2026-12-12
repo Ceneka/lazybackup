@@ -85,14 +85,30 @@ The final section should read as curated notes, not a git log.
 
 ```bash
 bun run release -- X.Y.Z
-(cd landing && bun run sync-changelog)    # regenerates landing/src/lib/changelog.ts
+(cd landing && bun run sync-changelog)    # regenerates landing changelog.ts + version.ts
 bun run release -- notes X.Y.Z           # eyeball the exact Release body
 git diff
 ```
 
+Then refresh **`landing/src/lib/release-highlights.ts`** — the landing's
+"What's new in X" strip, the Bro badges and the /features intro read from it:
+
+- `lazybackupHighlights`: `version` = X.Y.Z; `label`, `items` (3–6 short
+  chips) and `summary` from this release's Added/Changed; `post` = the release
+  blog slug if one exists (else `null` → links `/changelog#x-y-z`).
+- `lazybroHighlights`: `version` = `bro/package.json` (the same today, may
+  diverge). If LazyBro got nothing user-visible, bump only `version` and keep
+  the copy; phrase items as what the build has, never "new in X".
+
+`scripts/release-sync.test.ts` fails (so does the pre-push hook) until both
+versions and `landing/src/lib/version.ts` match what is built, and it rejects
+hardcoded `X.Y.Z` strings on the landing home, /bro, /bro/download and
+/features pages — use `LATEST_VERSION` / `LAZYBRO_VERSION` there.
+
 Release commits touch exactly: `CHANGELOG.md`, `package.json`,
 `bro/package.json`, `bro/desktop/package.json`, `landing/package.json`,
-`landing/src/lib/changelog.ts`.
+`landing/src/lib/changelog.ts`, `landing/src/lib/version.ts`,
+`landing/src/lib/release-highlights.ts`.
 
 **Stop here and show the user the notes + diff.** Committing, tagging and
 pushing are outward-facing — get explicit approval first (unless the user
@@ -106,7 +122,8 @@ its own Unreleased notes — merge yours under them), re-run the checks, then
 ship. Push `main` **first** and tag only after it succeeds, in one chain:
 
 ```bash
-git add CHANGELOG.md package.json bro/package.json bro/desktop/package.json landing/package.json landing/src/lib/changelog.ts
+git add CHANGELOG.md package.json bro/package.json bro/desktop/package.json landing/package.json \
+  landing/src/lib/changelog.ts landing/src/lib/version.ts landing/src/lib/release-highlights.ts
 git commit -m "Release vX.Y.Z"           # plus the session's attribution trailer
 git fetch origin && test -z "$(git log HEAD..origin/main --oneline)" \
   && git push origin main \
@@ -125,7 +142,7 @@ the next patch.
 ```bash
 gh run list --limit 5                              # CI + Publish LazyBro on the tag
 gh run watch <run-id> --exit-status                # or check back later
-gh release view vX.Y.Z                             # title "LazyBackup vX.Y.Z", notes, 5 lazybro binaries
+gh release view vX.Y.Z                             # title "LazyBackup vX.Y.Z", notes + install footer, LazyBro files
 docker manifest inspect ghcr.io/ceneka/lazybackup:vX.Y.Z   # amd64 + arm64
 ```
 
@@ -135,6 +152,13 @@ build; pushes to `main` alone never publish the landing.
 Report: tag, Release URL, image tags, and any failed job with its log excerpt.
 If `github-release` failed but images pushed, re-running that job is safe
 (it edits an existing Release).
+
+The v* Release appears a few minutes before its notes: `Publish LazyBro`
+attaches the LazyBro files (and sets the title) while `github-release` still
+waits for the Docker images. LazyBackup itself has no binary asset — the
+footer `bun run release -- notes` appends gives the `docker pull` tag and says
+the attached files are LazyBro. The floating `lazybro` Release ("LazyBro
+vX.Y.Z", never Latest) is the stable download URL the landing links.
 
 ## 7. Landing follow-up
 
