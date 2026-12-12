@@ -20,6 +20,7 @@ async function defaultParentLookup(id: string): Promise<LinkedCopyParentLike | n
       id: true,
       name: true,
       copyOfConfigId: true,
+      sourceType: true,
       destinationKind: true,
       destinationServerId: true,
       destinationS3ProfileId: true,
@@ -54,7 +55,12 @@ export async function assertLinkedCopyRules(
     ]);
   }
   const parent = await lookup(parentId);
-  const issues = linkedCopyRuleIssues({ parent, copy });
+  const issues = linkedCopyRuleIssues({
+    parent,
+    copy,
+    // Creating a copy rejects an instance parent; an existing copy stays editable.
+    creating: !copy.copyId,
+  });
   if (issues.length > 0) throw new LinkedCopyValidationError(issues);
 }
 

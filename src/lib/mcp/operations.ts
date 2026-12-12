@@ -223,21 +223,29 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'update_backup', id, async () => {
-    const validatedData = backupConfigSchema.parse(input)
     const existing = await db.query.backupConfigs.findFirst({
       where: eq(backupConfigs.id, id),
     })
     if (!existing) throw new Error(`Backup not found: ${id}`)
     // A copy is never re-parented; keep the stored parent when the caller omits it.
-    const rawCopyOf =
-      input && typeof input === 'object'
-        ? (input as Record<string, unknown>).copyOfConfigId
-        : undefined
+    const rawInput =
+      input && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, unknown>)
+        : null
+    const rawCopyOf = rawInput?.copyOfConfigId
     const copyChange = copyOfConfigIdChangeIssue(
       existing.copyOfConfigId,
       rawCopyOf as string | null | undefined
     )
     if (copyChange) throw new Error(copyChange.message)
+    // The create schema requires a schedule unless `copyOfConfigId` is present,
+    // and a partial update of a copy may not send it: inject the stored parent
+    // before parsing (a different value is still rejected above).
+    const inputToParse =
+      rawInput && existing.copyOfConfigId && rawCopyOf === undefined
+        ? { ...rawInput, copyOfConfigId: existing.copyOfConfigId }
+        : input
+    const validatedData = backupConfigSchema.parse(inputToParse)
     await assertLinkedCopyRules({
       ...validatedData,
       copyOfConfigId: existing.copyOfConfigId,

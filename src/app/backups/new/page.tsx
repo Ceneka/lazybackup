@@ -35,7 +35,7 @@ function NewBackupForm() {
   const prefillGitRepoId = searchParams.get("gitRepoId") || undefined
   const prefillS3ProfileId = searchParams.get("s3ProfileId") || undefined
   const cloneFromId = searchParams.get("cloneFrom") || ""
-  const copyOfId = searchParams.get("copyOf") || ""
+  const requestedCopyOfId = searchParams.get("copyOf") || ""
   const recipeParam = searchParams.get("recipe")
   const recipe = isBackupRecipeId(recipeParam) ? recipeParam : null
   const prefillInstance =
@@ -44,6 +44,13 @@ function NewBackupForm() {
   const peerFlow = Boolean(peerIdParam) || recipe === "bro-peer"
 
   const cloneQuery = useBackup(cloneFromId)
+  // Cloning a copy would prefill its placeholder source ("linked-copy"); treat
+  // it as "add another copy of the same parent" instead.
+  const clonedCopyParentId =
+    !requestedCopyOfId && cloneQuery.data?.copyOfConfigId
+      ? cloneQuery.data.copyOfConfigId
+      : ""
+  const copyOfId = requestedCopyOfId || clonedCopyParentId
   const copyParentQuery = useBackup(copyOfId)
   const peersQuery = usePeers()
   const peerTarget = peerIdParam
@@ -121,15 +128,17 @@ function NewBackupForm() {
                 }
               : defaultCreateFormData(prefillServerId)
 
+  const copyParentIsCopy = Boolean(addingCopy && copyParentQuery.data?.copyOfConfigId)
+  const copyParentIsInstance =
+    addingCopy && copyParentQuery.data?.sourceType === "lazybackup_instance"
   const formReady =
     !serversQuery.isLoading &&
     cloneReady &&
     copyParentReady &&
     !(cloning && cloneQuery.isError) &&
     !(addingCopy && copyParentQuery.isError) &&
+    !copyParentIsInstance &&
     (!peerFlow || !peersQuery.isLoading)
-
-  const copyParentIsCopy = Boolean(addingCopy && copyParentQuery.data?.copyOfConfigId)
 
   const title = addingCopy
     ? "Add linked copy"
@@ -236,7 +245,18 @@ function NewBackupForm() {
                 </AlertDescription>
               </Alert>
             )}
-            {formReady ? (
+            {copyParentIsInstance && (
+              <Alert variant="destructive">
+                <AlertTriangleIcon className="h-4 w-4" />
+                <AlertTitle>Instance backups cannot be copied yet</AlertTitle>
+                <AlertDescription>
+                  A LazyBackup instance archive is passphrase-wrapped, not
+                  age-vault encrypted, so it cannot be re-landed as a linked copy.
+                  Create a separate instance backup job for the second destination.
+                </AlertDescription>
+              </Alert>
+            )}
+            {copyParentIsInstance ? null : formReady ? (
               <BackupConfigForm
                 mode="create"
                 servers={servers}

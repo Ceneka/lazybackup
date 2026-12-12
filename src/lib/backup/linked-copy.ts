@@ -6,7 +6,11 @@
  * (no DB / Node imports) so the form, API validation and tests can share them.
  */
 
-import { destinationEndpointKey } from './destination';
+import {
+  destinationEndpointIdentity,
+  normalizeDestinationPathForCompare,
+  pathsNest,
+} from './destination';
 import {
   buildRestoreSnapshot,
   type RestoreConfigSnapshot,
@@ -32,6 +36,10 @@ export const LINKED_COPY_PEER_PARENT_MESSAGE =
   'Cannot copy from a Bro Space destination yet; the parent destination must be local, server or S3';
 export const LINKED_COPY_SAME_DESTINATION_MESSAGE =
   "Copy destination must differ from the parent's destination";
+export const LINKED_COPY_NESTED_DESTINATION_MESSAGE =
+  "Copy destination must not be inside the parent's destination (or contain it)";
+export const LINKED_COPY_INSTANCE_PARENT_MESSAGE =
+  'LazyBackup instance backups cannot be linked-copied yet: their archive is passphrase-wrapped, not age-vault encrypted. Create a separate instance backup for the second destination.';
 export const LINKED_COPY_IMMUTABLE_MESSAGE =
   'copyOfConfigId cannot be changed after creation';
 
@@ -39,6 +47,8 @@ export type LinkedCopyParentLike = {
   id: string;
   name: string;
   copyOfConfigId?: string | null;
+  /** Parent source type; `lazybackup_instance` parents are not supported (v1). */
+  sourceType?: string | null;
   destinationKind?: string | null;
   destinationServerId?: string | null;
   destinationS3ProfileId?: string | null;
@@ -62,6 +72,11 @@ export type LinkedCopyIssue = { path: string[]; message: string };
 export function linkedCopyRuleIssues(options: {
   parent: LinkedCopyParentLike | null;
   copy: LinkedCopyDestinationLike;
+  /**
+   * Only creating a copy must reject an unsupported parent: an existing copy
+   * of an instance backup must stay editable (e.g. paused) and deletable.
+   */
+  creating?: boolean;
 }): LinkedCopyIssue[] {
   const { parent, copy } = options;
   if (!parent) {
@@ -71,6 +86,12 @@ export function linkedCopyRuleIssues(options: {
   const issues: LinkedCopyIssue[] = [];
   if (parent.copyOfConfigId) {
     issues.push({ path: ['copyOfConfigId'], message: LINKED_COPY_NO_CHAIN_MESSAGE });
+  }
+  if (parent.sourceType === 'lazybackup_instance' && options.creating !== false) {
+    issues.push({
+      path: ['copyOfConfigId'],
+      message: LINKED_COPY_INSTANCE_PARENT_MESSAGE,
+    });
   }
   if ((parent.destinationKind || 'local') === 'peer') {
     issues.push({ path: ['copyOfConfigId'], message: LINKED_COPY_PEER_PARENT_MESSAGE });
@@ -89,8 +110,24 @@ export function linkedCopyRuleIssues(options: {
       path: ['destinationPath'],
       message: LINKED_COPY_SAME_DESTINATION_MESSAGE,
     });
+  } else if (isDestinationNested(parent, copy)) {
+    issues.push({
+      path: ['destinationPath'],
+      message: LINKED_COPY_NESTED_DESTINATION_MESSAGE,
+    });
   }
   return issues;
+}
+
+function rulePath(value: LinkedCopyDestinationLike): string {
+  return normalizeDestinationPathForCompare({
+    destinationKind: (value.destinationKind || 'local') as
+      | 'local'
+      | 'server'
+      | 's3'
+      | 'peer',
+    destinationPath: value.destinationPath,
+  });
 }
 
 /** True when the copy would land on exactly the parent's destination endpoint. */
@@ -98,19 +135,25 @@ export function isSameDestination(
   parent: LinkedCopyParentLike | LinkedCopyDestinationLike,
   copy: LinkedCopyDestinationLike
 ): boolean {
-  const keyOf = (value: LinkedCopyDestinationLike) =>
-    destinationEndpointKey({
-      destinationKind: (value.destinationKind || 'local') as
-        | 'local'
-        | 'server'
-        | 's3'
-        | 'peer',
-      destinationServerId: value.destinationServerId,
-      destinationS3ProfileId: value.destinationS3ProfileId,
-      destinationPeerId: value.destinationPeerId,
-      destinationPath: value.destinationPath,
-    });
-  return keyOf(parent) === keyOf(copy);
+  return (
+    destinationEndpointIdentity(parent) === destinationEndpointIdentity(copy) &&
+    rulePath(parent) === rulePath(copy)
+  );
+}
+
+/**
+ * True when copy and parent share an endpoint and one path contains the other
+ * (`/backups/web` vs `/backups/web/copy`). Dot segments and duplicate slashes
+ * are normalized first, so `web/../web/copy` cannot slip through.
+ */
+export function isDestinationNested(
+  parent: LinkedCopyParentLike | LinkedCopyDestinationLike,
+  copy: LinkedCopyDestinationLike
+): boolean {
+  if (destinationEndpointIdentity(parent) !== destinationEndpointIdentity(copy)) {
+    return false;
+  }
+  return pathsNest(rulePath(parent), rulePath(copy));
 }
 
 /** Whether `copyOfConfigId` may be written: only on create, never changed. */

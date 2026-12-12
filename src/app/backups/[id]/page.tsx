@@ -328,6 +328,7 @@ export default function BackupDetailPage() {
   const backup = query.data
   const timezone = backup?.timezone || "UTC"
   const isLinkedCopy = Boolean(backup?.copyOfConfigId)
+  const isInstanceBackup = backup?.sourceType === "lazybackup_instance"
   const linkedCopyParentName = backup?.parent?.name || backup?.parentName || "parent backup"
   const linkedCopies = backup?.copies ?? []
 
@@ -738,10 +739,12 @@ export default function BackupDetailPage() {
 
                   {isLinkedCopy ? null : (
                     <>
-                      <DetailActionLink href={`/backups/new?copyOf=${backup.id}`}>
-                        <CopyIcon />
-                        Add copy
-                      </DetailActionLink>
+                      {isInstanceBackup ? null : (
+                        <DetailActionLink href={`/backups/new?copyOf=${backup.id}`}>
+                          <CopyIcon />
+                          Add copy
+                        </DetailActionLink>
+                      )}
                       <DetailActionLink href={`/backups/new?cloneFrom=${backup.id}`}>
                         <CopyIcon />
                         Clone
@@ -898,7 +901,7 @@ export default function BackupDetailPage() {
                 )
               }
             >
-              {!isLinkedCopy && (
+              {!isLinkedCopy && !isInstanceBackup && (
                 <div className="rounded-lg border bg-card p-6 text-card-foreground shadow">
                   <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">

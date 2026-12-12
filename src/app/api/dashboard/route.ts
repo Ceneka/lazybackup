@@ -11,7 +11,7 @@ import {
 } from "@/lib/db/schema"
 import { getAppTimezone } from "@/lib/settings/timezone"
 import { dateKeyInTimeZone, zonedDayStart } from "@/lib/backup/local-date"
-import { and, desc, eq, gt, gte, sql } from "drizzle-orm"
+import { and, desc, eq, gt, gte, isNull, sql } from "drizzle-orm"
 import { NextRequest, NextResponse } from "next/server"
 
 
@@ -271,7 +271,9 @@ export async function GET(request: NextRequest) {
       : null
 
     const enabledConfigs = await db.query.backupConfigs.findMany({
-      where: eq(backupConfigs.enabled, true),
+      // Copies have no schedule of their own (placeholder cron): a parent run
+      // triggers them, so they never belong in "Upcoming backups".
+      where: and(eq(backupConfigs.enabled, true), isNull(backupConfigs.copyOfConfigId)),
       with: { server: true, destinationServer: true, sourceS3Profile: true, destinationS3Profile: true },
     })
     const upcomingBackups = enabledConfigs

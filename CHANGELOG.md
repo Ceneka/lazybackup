@@ -45,7 +45,10 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   restoring a copy run restores to the parent's original source. Copies have no
   schedule of their own and are skipped by the scheduler, startup catch-up and
   the overdue badge. Manual **Run now** on a copy re-copies the parent's latest
-  successful run when its artifact still exists.
+  successful run when its artifact still exists. LazyBackup instance backups
+  cannot be used as copy parents yet (their archive is passphrase-wrapped, not
+  age-vault encrypted) — use a separate instance backup for the second
+  destination.
 
 ## [0.7.0] - 2026-12-11
 

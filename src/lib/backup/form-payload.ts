@@ -88,9 +88,14 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       enableEncryption:
         data.destinationKind === "peer" ? true : data.enableEncryption,
       deleteExtraneous: false,
+      bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
       enableVersioning:
         data.destinationKind === "peer" ? true : data.enableVersioning,
       versionsToKeep: data.versionsToKeep,
+      versionRetentionMode: data.versionRetentionMode,
+      gfsKeepDaily: data.gfsKeepDaily,
+      gfsKeepWeekly: data.gfsKeepWeekly,
+      gfsKeepMonthly: data.gfsKeepMonthly,
       enableFileRetention:
         data.destinationKind === "peer" ? false : data.enableFileRetention,
       retentionMaxAge: data.retentionMaxAge,

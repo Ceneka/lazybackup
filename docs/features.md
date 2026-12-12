@@ -53,22 +53,30 @@ pause switch, but **no source and no cron of its own**.
   the parent's result.
 - **Path** parents copy the destination tree from the parent run (local path,
   SSH path or S3 prefix) and still use the normal rsync / push / server→server
-  direct-or-relay transfers.
-- **Archive** parents (Docker volume, database dump, Git mirror, LazyBackup
-  instance) pull the parent artifact to this host, verify its checksum, decrypt
-  it with the age vault when the parent encrypted it, and land it with the
-  copy's settings. Unchanged-upload skipping works as usual for Bro/S3 copies.
+  direct-or-relay transfers. A path parent that packed its tree into an
+  encrypted `.tar.gz` is copied as that archive.
+- **Archive** parents (Docker volume, database dump, Git mirror) pull the
+  parent artifact to this host, verify its checksum, decrypt it with the age
+  vault when the parent encrypted it, and land it with the copy's settings.
+  Unchanged-upload skipping works as usual for Bro/S3 copies.
+- **LazyBackup instance** parents are not supported yet: their archive is
+  passphrase-wrapped, not age-vault encrypted, so it cannot be re-landed safely.
+  Use a separate instance backup for the second destination.
 - **Restore** uses the parent's original source (paths, database connection,
   volume name, Git repo) merged with the copy's destination, so restoring a
   copy run restores to the original place exactly like restoring the parent
-  run; History can still retarget onto another host.
+  run; History can still retarget onto another host. The copy run's restore is
+  serialized with the parent, and a database copy restores with the parent's
+  database credentials.
 - **Manual Run now** on a copy re-copies the parent's latest successful run
   whose artifact still exists. If none exists, it fails with a clear message.
   A parent does not start while one of its copies is running, and a copy does
   not start while the parent is running.
 - **Rules**: the parent must exist and must not itself be a copy (no chains),
-  the parent's destination cannot be Bro Space yet, the copy must land on a
-  different destination, and the parent link cannot be changed after creation.
-  Deleting a parent deletes its copies (the delete dialog warns).
+  the parent must not be a LazyBackup instance backup, the parent's destination
+  cannot be Bro Space yet, the copy must land on a different destination (and
+  not inside/around the parent's destination), and the parent link cannot be
+  changed after creation. Deleting a parent deletes its copies (the delete
+  dialog warns).
 - Copies are skipped by the cron scheduler, the startup catch-up planner and
   the overdue badge: their work follows the parent's schedule.

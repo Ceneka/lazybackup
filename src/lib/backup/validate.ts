@@ -131,11 +131,143 @@ const defaultValidateDeps: ValidateBackupDeps = {
 };
 
 /**
+ * Probe the destination endpoint (local writability, SSH capabilities + dir,
+ * S3 bucket, Bro peer status). Shared by normal backups and linked copies,
+ * whose only transfer target is their destination.
+ */
+async function validateDestination(
+  config: BackupConfigWithEndpoints,
+  deps: ValidateBackupDeps,
+  checks: ValidateCheck[]
+): Promise<void> {
+  const destinationKind = config.destinationKind || 'local';
+
+  if (destinationKind === 'local') {
+    try {
+      const dest = assertLocalDestinationPath(config.destinationPath);
+      await fs.mkdir(dest, { recursive: true });
+      await fs.access(dest);
+      push(checks, 'dest-local', 'Local destination', 'pass', `Writable: ${dest}`);
+    } catch (error) {
+      push(
+        checks,
+        'dest-local',
+        'Local destination',
+        'fail',
+        error instanceof Error ? error.message : 'Cannot write local destination'
+      );
+    }
+  }
+
+  if (destinationKind === 'server' && config.destinationServer) {
+    const result = await deps.testServerBackupCapabilities(
+      normalizeServer(config.destinationServer)
+    );
+    if (!result.success) {
+      push(
+        checks,
+        'dest-ssh',
+        'Destination SSH',
+        'fail',
+        result.message || 'Could not connect to destination server'
+      );
+    } else if (!result.rsyncAvailable && !result.scpAvailable) {
+      push(
+        checks,
+        'dest-ssh',
+        'Destination SSH',
+        'fail',
+        result.message || 'No rsync or scp available on destination path'
+      );
+    } else {
+      push(
+        checks,
+        'dest-ssh',
+        'Destination SSH',
+        result.rsyncAvailable ? 'pass' : 'warn',
+        result.message || 'Connected'
+      );
+    }
+
+    if (result.success) {
+      const ssh = await deps.connectToServer(normalizeServer(config.destinationServer)).catch(
+        () => null
+      );
+      if (ssh) {
+        try {
+          const destPath = config.destinationPath.replace(/\/+$/, '') || config.destinationPath;
+          const probe = await ssh.execCommand(buildRemoteDestWritableCommand(destPath));
+          if (probe.code === 0) {
+            push(
+              checks,
+              'dest-remote-path',
+              'Destination path on server',
+              'pass',
+              `Path exists or parent is writable: ${destPath}`
+            );
+          } else {
+            push(
+              checks,
+              'dest-remote-path',
+              'Destination path on server',
+              'warn',
+              `Could not verify writability of ${destPath} (may still work if mkdir succeeds at run time)`
+            );
+          }
+        } finally {
+          ssh.dispose();
+        }
+      }
+    }
+  }
+
+  if (destinationKind === 's3' && config.destinationS3Profile) {
+    try {
+      await testS3Connection(toS3ProfileConfig(config.destinationS3Profile));
+      const prefix = normalizeS3Prefix(config.destinationPath);
+      push(
+        checks,
+        'dest-s3',
+        'Destination S3',
+        'pass',
+        `Connection OK (prefix: ${prefix || '(bucket root)'})`
+      );
+    } catch (error) {
+      push(
+        checks,
+        'dest-s3',
+        'Destination S3',
+        'fail',
+        error instanceof Error ? error.message : 'S3 destination check failed'
+      );
+    }
+  }
+
+  if (destinationKind === 'peer' && config.destinationPeer) {
+    const peer = config.destinationPeer;
+    if (peer.status !== 'active') {
+      push(checks, 'dest-peer', 'Bro peer', 'fail', `Peer status is ${peer.status}`);
+    } else if (!peer.outboundToken) {
+      push(checks, 'dest-peer', 'Bro peer', 'fail', 'Peer has no outbound token; re-pair');
+    } else {
+      push(
+        checks,
+        'dest-peer',
+        'Bro peer',
+        'pass',
+        `${peer.name} · quota ${peer.quotaBytes} bytes · used ${peer.usedBytes}`
+      );
+    }
+  }
+}
+
+/**
  * Linked copies have no source of their own: validate the parent link and the
  * destination endpoint instead of probing a placeholder source path.
  */
 async function validateLinkedCopyConfig(
-  config: BackupConfigWithEndpoints
+  config: BackupConfigWithEndpoints,
+  deps: ValidateBackupDeps
 ): Promise<ValidateBackupResult> {
   const checks: ValidateCheck[] = [];
   const destinationKind = config.destinationKind || 'local';
@@ -153,6 +285,14 @@ async function validateLinkedCopyConfig(
       push(checks, 'copy-parent', 'Parent backup', 'fail', 'Parent backup no longer exists');
     } else if (parent.copyOfConfigId) {
       push(checks, 'copy-parent', 'Parent backup', 'fail', 'Linked copies cannot chain');
+    } else if (parent.sourceType === 'lazybackup_instance') {
+      push(
+        checks,
+        'copy-parent',
+        'Parent backup',
+        'fail',
+        'LazyBackup instance backups cannot be linked-copied yet'
+      );
     } else if ((parent.destinationKind || 'local') === 'peer') {
       push(
         checks,
@@ -231,6 +371,8 @@ async function validateLinkedCopyConfig(
       'pass',
       `Destination kind: ${destinationKind}`
     );
+    // Actually probe the destination the same way a normal backup does.
+    await validateDestination(config, deps, checks);
   }
 
   if (config.enableEncryption || destinationKind === 'peer') {
@@ -259,7 +401,7 @@ export async function validateBackupConfig(
   deps: ValidateBackupDeps = defaultValidateDeps
 ): Promise<ValidateBackupResult> {
   if (config.copyOfConfigId) {
-    return validateLinkedCopyConfig(config);
+    return validateLinkedCopyConfig(config, deps);
   }
 
   const checks: ValidateCheck[] = [];
@@ -713,123 +855,7 @@ export async function validateBackupConfig(
   }
 
   // --- Destination probes ---
-  if (destinationKind === 'local') {
-    try {
-      const dest = assertLocalDestinationPath(config.destinationPath);
-      await fs.mkdir(dest, { recursive: true });
-      await fs.access(dest);
-      push(checks, 'dest-local', 'Local destination', 'pass', `Writable: ${dest}`);
-    } catch (error) {
-      push(
-        checks,
-        'dest-local',
-        'Local destination',
-        'fail',
-        error instanceof Error ? error.message : 'Cannot write local destination'
-      );
-    }
-  }
-
-  if (destinationKind === 'server' && config.destinationServer) {
-    const result = await deps.testServerBackupCapabilities(
-      normalizeServer(config.destinationServer)
-    );
-    if (!result.success) {
-      push(
-        checks,
-        'dest-ssh',
-        'Destination SSH',
-        'fail',
-        result.message || 'Could not connect to destination server'
-      );
-    } else if (!result.rsyncAvailable && !result.scpAvailable) {
-      push(
-        checks,
-        'dest-ssh',
-        'Destination SSH',
-        'fail',
-        result.message || 'No rsync or scp available on destination path'
-      );
-    } else {
-      push(
-        checks,
-        'dest-ssh',
-        'Destination SSH',
-        result.rsyncAvailable ? 'pass' : 'warn',
-        result.message || 'Connected'
-      );
-    }
-
-    if (result.success) {
-      const ssh = await deps.connectToServer(normalizeServer(config.destinationServer)).catch(
-        () => null
-      );
-      if (ssh) {
-        try {
-          const destPath = config.destinationPath.replace(/\/+$/, '') || config.destinationPath;
-          const probe = await ssh.execCommand(buildRemoteDestWritableCommand(destPath));
-          if (probe.code === 0) {
-            push(
-              checks,
-              'dest-remote-path',
-              'Destination path on server',
-              'pass',
-              `Path exists or parent is writable: ${destPath}`
-            );
-          } else {
-            push(
-              checks,
-              'dest-remote-path',
-              'Destination path on server',
-              'warn',
-              `Could not verify writability of ${destPath} (may still work if mkdir succeeds at run time)`
-            );
-          }
-        } finally {
-          ssh.dispose();
-        }
-      }
-    }
-  }
-
-  if (destinationKind === 's3' && config.destinationS3Profile) {
-    try {
-      await testS3Connection(toS3ProfileConfig(config.destinationS3Profile));
-      const prefix = normalizeS3Prefix(config.destinationPath);
-      push(
-        checks,
-        'dest-s3',
-        'Destination S3',
-        'pass',
-        `Connection OK (prefix: ${prefix || '(bucket root)'})`
-      );
-    } catch (error) {
-      push(
-        checks,
-        'dest-s3',
-        'Destination S3',
-        'fail',
-        error instanceof Error ? error.message : 'S3 destination check failed'
-      );
-    }
-  }
-
-  if (destinationKind === 'peer' && config.destinationPeer) {
-    const peer = config.destinationPeer;
-    if (peer.status !== 'active') {
-      push(checks, 'dest-peer', 'Bro peer', 'fail', `Peer status is ${peer.status}`);
-    } else if (!peer.outboundToken) {
-      push(checks, 'dest-peer', 'Bro peer', 'fail', 'Peer has no outbound token; re-pair');
-    } else {
-      push(
-        checks,
-        'dest-peer',
-        'Bro peer',
-        'pass',
-        `${peer.name} · quota ${peer.quotaBytes} bytes · used ${peer.usedBytes}`
-      );
-    }
-  }
+  await validateDestination(config, deps, checks);
 
   const ok = checks.every((c) => c.status !== 'fail');
   return { ok, checks };

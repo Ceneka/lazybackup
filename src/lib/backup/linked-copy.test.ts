@@ -4,9 +4,12 @@ import {
   buildLinkedCopySnapshot,
   copyOfConfigIdChangeIssue,
   deriveLinkedCopySource,
+  isDestinationNested,
   isSameDestination,
   linkedCopyRuleIssues,
   LINKED_COPY_IMMUTABLE_MESSAGE,
+  LINKED_COPY_INSTANCE_PARENT_MESSAGE,
+  LINKED_COPY_NESTED_DESTINATION_MESSAGE,
   LINKED_COPY_NO_CHAIN_MESSAGE,
   LINKED_COPY_PEER_PARENT_MESSAGE,
   LINKED_COPY_SAME_DESTINATION_MESSAGE,
@@ -92,6 +95,88 @@ describe('linkedCopyRuleIssues', () => {
     expect(issues.map((issue) => issue.message)).toContain(
       LINKED_COPY_SAME_DESTINATION_MESSAGE
     );
+  });
+
+  test('dot segments / duplicate slashes cannot bypass the same-destination rule', () => {
+    for (const destinationPath of [
+      '/backups/./web',
+      '/backups//web',
+      '/backups/other/../web',
+      '/backups/web/.',
+    ]) {
+      expect(isSameDestination(baseParent, { ...baseCopy, destinationPath })).toBe(
+        true
+      );
+      const issues = linkedCopyRuleIssues({
+        parent: baseParent,
+        copy: { ...baseCopy, destinationPath },
+      });
+      expect(issues.map((issue) => issue.message)).toContain(
+        LINKED_COPY_SAME_DESTINATION_MESSAGE
+      );
+    }
+  });
+
+  test('rejects a copy nested inside the parent destination (or containing it)', () => {
+    const inside = linkedCopyRuleIssues({
+      parent: baseParent,
+      copy: { ...baseCopy, destinationPath: '/backups/web/copy' },
+    });
+    expect(inside.map((issue) => issue.message)).toContain(
+      LINKED_COPY_NESTED_DESTINATION_MESSAGE
+    );
+
+    const contains = linkedCopyRuleIssues({
+      parent: baseParent,
+      copy: { ...baseCopy, destinationPath: '/backups' },
+    });
+    expect(contains.map((issue) => issue.message)).toContain(
+      LINKED_COPY_NESTED_DESTINATION_MESSAGE
+    );
+
+    // A sibling with a shared prefix is not nested.
+    expect(isDestinationNested(baseParent, { ...baseCopy, destinationPath: '/backups/web2/copy' })).toBe(false);
+  });
+
+  test('nested prefixes are compared per endpoint (server/S3)', () => {
+    const s3Parent: LinkedCopyParentLike = {
+      ...baseParent,
+      destinationKind: 's3',
+      destinationS3ProfileId: 's3-1',
+      destinationPath: 'web',
+    };
+    expect(
+      isDestinationNested(s3Parent, {
+        destinationKind: 's3',
+        destinationServerId: null,
+        destinationS3ProfileId: 's3-1',
+        destinationPeerId: null,
+        destinationPath: './web//copy',
+      })
+    ).toBe(true);
+    expect(
+      isDestinationNested(s3Parent, {
+        destinationKind: 's3',
+        destinationServerId: null,
+        destinationS3ProfileId: 's3-2',
+        destinationPeerId: null,
+        destinationPath: 'web/copy',
+      })
+    ).toBe(false);
+  });
+
+  test('rejects LazyBackup instance parents on create, keeps existing copies editable', () => {
+    const instanceParent = { ...baseParent, sourceType: 'lazybackup_instance' };
+    const created = linkedCopyRuleIssues({
+      parent: instanceParent,
+      copy: baseCopy,
+    });
+    expect(created.map((issue) => issue.message)).toContain(
+      LINKED_COPY_INSTANCE_PARENT_MESSAGE
+    );
+    expect(
+      linkedCopyRuleIssues({ parent: instanceParent, copy: baseCopy, creating: false })
+    ).toEqual([]);
   });
 
   test('same server + path is the same destination; another server is not', () => {
