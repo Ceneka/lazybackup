@@ -6,6 +6,8 @@ import {
   deriveLinkedCopySource,
   isDestinationNested,
   isSameDestination,
+  linkedCopyParentIssue,
+  linkedCopyParentIssueTitle,
   linkedCopyRuleIssues,
   LINKED_COPY_IMMUTABLE_MESSAGE,
   LINKED_COPY_INSTANCE_PARENT_MESSAGE,
@@ -227,6 +229,55 @@ describe('linkedCopyRuleIssues', () => {
         destinationPath: 'web',
       })
     ).toBe(false);
+  });
+});
+
+describe('linkedCopyParentIssue', () => {
+  test('accepts a normal parent', () => {
+    expect(linkedCopyParentIssue(baseParent)).toBeNull();
+  });
+
+  test('blocks a parent that is itself a copy', () => {
+    const issue = linkedCopyParentIssue({
+      ...baseParent,
+      copyOfConfigId: 'grandparent',
+    });
+    expect(issue?.message).toBe(LINKED_COPY_NO_CHAIN_MESSAGE);
+    expect(linkedCopyParentIssueTitle(issue)).toBe('That backup is already a copy');
+  });
+
+  test('blocks a Bro Space parent with a short reason for the UI', () => {
+    const issue = linkedCopyParentIssue({
+      ...baseParent,
+      destinationKind: 'peer',
+      destinationPeerId: 'peer-1',
+      destinationPath: 'folders/web',
+    });
+    expect(issue?.message).toBe(LINKED_COPY_PEER_PARENT_MESSAGE);
+    expect(linkedCopyParentIssueTitle(issue)).toBe(
+      "Copies of Bro Space backups aren't supported yet"
+    );
+  });
+
+  test('blocks an instance parent on create but keeps existing copies editable', () => {
+    const parent = { ...baseParent, sourceType: 'lazybackup_instance' };
+    expect(linkedCopyParentIssue(parent)?.message).toBe(
+      LINKED_COPY_INSTANCE_PARENT_MESSAGE
+    );
+    expect(linkedCopyParentIssue(parent, { creating: false })).toBeNull();
+  });
+
+  test('blocks a password-auth parent destination server', () => {
+    const issue = linkedCopyParentIssue({
+      ...baseParent,
+      destinationKind: 'server',
+      destinationServerId: 'srv-1',
+      destinationServerAuthType: 'password',
+    });
+    expect(issue?.message).toContain('SSH key');
+    expect(linkedCopyParentIssueTitle(issue)).toBe(
+      'Parent destination needs an SSH key'
+    );
   });
 });
 

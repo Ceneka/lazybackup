@@ -55,6 +55,7 @@ import { usePeers } from "@/lib/hooks/usePeers"
 import {
   friendAppKind,
   friendAppLabel,
+  historyDeleteCopy,
   peerObjectKeyFromArtifactPath,
   resolveFriendName,
   resolvePeer,
@@ -235,6 +236,11 @@ export default function HistoryDetailPage() {
       })
     : null
   const friendName = resolveFriendName(peers, peerId)
+  const deleteCopy = historyDeleteCopy({
+    artifactPath: entry?.artifactPath,
+    artifactRemoved: entry?.artifactRemoved,
+    friendName,
+  })
   const friendPeer = resolvePeer(peers, peerId)
   const friendApp = friendAppLabel(friendPeer ? friendAppKind(friendPeer) : null)
   const deliveryState = entry
@@ -671,8 +677,8 @@ export default function HistoryDetailPage() {
                       <DetailActionsDivider />
 
                       <DeleteConfirmationDialog
-                        title="Delete this history entry?"
-                        description="This deletes the history row only. Backup files on disk (if any) are left in place."
+                        title={deleteCopy.title}
+                        description={deleteCopy.description}
                         onDelete={handleDelete}
                         isDeleting={isDeleting}
                         buttonText="Delete"

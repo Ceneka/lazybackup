@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DeleteConfirmationDialog } from "@/components/ui/delete-confirmation-dialog"
 import {
+  DetailActionButton,
   DetailActionLink,
   DetailActions,
   DetailActionsDivider,
@@ -42,11 +43,19 @@ import {
   describeVersionRetention,
   versionRetentionPolicyFromConfig,
 } from "@/lib/backup/gfs-retention"
+import {
+  linkedCopyParentIssue,
+  linkedCopyParentIssueTitle,
+} from "@/lib/backup/linked-copy"
 import { formatCronExpression, formatInTimezone } from "@/lib/cron/format"
 import { formatDuration } from "@/lib/format/duration"
 import { useHistoryList } from "@/lib/hooks/useHistory"
 import { usePeers } from "@/lib/hooks/usePeers"
-import { resolveFriendName } from "@/lib/peer/friend-copy"
+import {
+  backupDeleteDescription,
+  friendNamesForPeerDestinations,
+  resolveFriendName,
+} from "@/lib/peer/friend-copy"
 import {
   BackupNotFoundError,
   backupKeys,
@@ -331,6 +340,25 @@ export default function BackupDetailPage() {
   const isInstanceBackup = backup?.sourceType === "lazybackup_instance"
   const linkedCopyParentName = backup?.parent?.name || backup?.parentName || "parent backup"
   const linkedCopies = backup?.copies ?? []
+  // Same parent rules as the API: Bro Space destinations and password-only
+  // destination servers cannot be copy parents today.
+  const addCopyIssue = backup
+    ? linkedCopyParentIssue({
+        id: backup.id,
+        name: backup.name,
+        copyOfConfigId: backup.copyOfConfigId ?? null,
+        sourceType: backup.sourceType ?? null,
+        destinationKind: backup.destinationKind ?? null,
+        destinationServerId: backup.destinationServerId ?? null,
+        destinationS3ProfileId: backup.destinationS3ProfileId ?? null,
+        destinationPeerId: backup.destinationPeerId ?? null,
+        destinationPath: backup.destinationPath,
+        destinationServerAuthType: backup.destinationServer?.authType ?? null,
+      })
+    : null
+  const deleteFriendNames = backup
+    ? friendNamesForPeerDestinations(peers, [backup, ...linkedCopies])
+    : []
 
   const runningRows = (runningQuery.data?.history ?? []) as RunningHistoryRow[]
   const runningRun = pickActiveRunningRun(runningRows)
@@ -739,7 +767,17 @@ export default function BackupDetailPage() {
 
                   {isLinkedCopy ? null : (
                     <>
-                      {isInstanceBackup ? null : (
+                      {isInstanceBackup ? null : addCopyIssue ? (
+                        <DetailActionButton
+                          type="button"
+                          disabled
+                          title={`${linkedCopyParentIssueTitle(addCopyIssue)}: ${addCopyIssue.message}`}
+                          className="cursor-not-allowed opacity-60"
+                        >
+                          <CopyIcon />
+                          Add copy
+                        </DetailActionButton>
+                      ) : (
                         <DetailActionLink href={`/backups/new?copyOf=${backup.id}`}>
                           <CopyIcon />
                           Add copy
@@ -794,13 +832,10 @@ export default function BackupDetailPage() {
 
                   <DeleteConfirmationDialog
                     title="Delete this backup?"
-                    description={
-                      linkedCopies.length > 0
-                        ? `This deletes the backup configuration, its history, its restore entries, and its ${linkedCopies.length} linked cop${
-                            linkedCopies.length === 1 ? "y" : "ies"
-                          } (${linkedCopies.map((c) => c.name).join(", ")}). Files stay at the destinations, but they can no longer be restored through LazyBackup.`
-                        : "This deletes the backup configuration, its history, and its restore entries. Files stay at the destination, but they can no longer be restored through LazyBackup."
-                    }
+                    description={backupDeleteDescription({
+                      linkedCopyNames: linkedCopies.map((copy) => copy.name),
+                      friendNames: deleteFriendNames,
+                    })}
                     onConfirm={async () => {
                       await deleteBackup.mutateAsync(backup.id)
                       router.push("/backups")
@@ -915,18 +950,36 @@ export default function BackupDetailPage() {
                         affects this backup.
                       </p>
                     </div>
-                    <Link
-                      href={`/backups/new?copyOf=${backup.id}`}
-                      className="inline-flex h-9 items-center justify-center rounded-md border px-3 text-sm font-medium transition-colors hover:bg-accent"
-                    >
-                      <PlusIcon className="mr-1.5 h-4 w-4" />
-                      Add copy
-                    </Link>
+                    {addCopyIssue ? (
+                      <button
+                        type="button"
+                        disabled
+                        title={`${linkedCopyParentIssueTitle(addCopyIssue)}: ${addCopyIssue.message}`}
+                        className="inline-flex h-9 cursor-not-allowed items-center justify-center rounded-md border px-3 text-sm font-medium text-muted-foreground opacity-60"
+                      >
+                        <PlusIcon className="mr-1.5 h-4 w-4" />
+                        Add copy
+                      </button>
+                    ) : (
+                      <Link
+                        href={`/backups/new?copyOf=${backup.id}`}
+                        className="inline-flex h-9 items-center justify-center rounded-md border px-3 text-sm font-medium transition-colors hover:bg-accent"
+                      >
+                        <PlusIcon className="mr-1.5 h-4 w-4" />
+                        Add copy
+                      </Link>
+                    )}
                   </div>
+                  {addCopyIssue && (
+                    <p className="mb-3 text-xs text-muted-foreground">
+                      {linkedCopyParentIssueTitle(addCopyIssue)}. {addCopyIssue.message}
+                    </p>
+                  )}
                   {linkedCopies.length === 0 ? (
                     <p className="text-sm text-muted-foreground">
-                      No copies yet. Add one to keep a second copy on another disk,
-                      server, S3 or a friend&apos;s computer.
+                      {addCopyIssue
+                        ? "No copies yet."
+                        : "No copies yet. Add one to keep a second copy on another disk, server, S3 or a friend's computer."}
                     </p>
                   ) : (
                     <ul className="divide-y rounded-md border">

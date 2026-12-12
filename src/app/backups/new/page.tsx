@@ -12,6 +12,10 @@ import {
   recipeFormData,
 } from "@/components/backup-config-form"
 import { formDataToPayload, type BackupFormData } from "@/lib/backup/form-payload"
+import {
+  linkedCopyParentIssue,
+  linkedCopyParentIssueTitle,
+} from "@/lib/backup/linked-copy"
 import { QueryState } from "@/components/ui/query-state"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { ResourceEditLayout } from "@/components/resource-detail-layout"
@@ -128,16 +132,28 @@ function NewBackupForm() {
                 }
               : defaultCreateFormData(prefillServerId)
 
-  const copyParentIsCopy = Boolean(addingCopy && copyParentQuery.data?.copyOfConfigId)
-  const copyParentIsInstance =
-    addingCopy && copyParentQuery.data?.sourceType === "lazybackup_instance"
+  const copyParent = addingCopy ? copyParentQuery.data : null
+  const copyParentIssue = copyParent
+    ? linkedCopyParentIssue({
+        id: copyParent.id,
+        name: copyParent.name,
+        copyOfConfigId: copyParent.copyOfConfigId ?? null,
+        sourceType: copyParent.sourceType ?? null,
+        destinationKind: copyParent.destinationKind ?? null,
+        destinationServerId: copyParent.destinationServerId ?? null,
+        destinationS3ProfileId: copyParent.destinationS3ProfileId ?? null,
+        destinationPeerId: copyParent.destinationPeerId ?? null,
+        destinationPath: copyParent.destinationPath,
+        destinationServerAuthType: copyParent.destinationServer?.authType ?? null,
+      })
+    : null
   const formReady =
     !serversQuery.isLoading &&
     cloneReady &&
     copyParentReady &&
     !(cloning && cloneQuery.isError) &&
     !(addingCopy && copyParentQuery.isError) &&
-    !copyParentIsInstance &&
+    !copyParentIssue &&
     (!peerFlow || !peersQuery.isLoading)
 
   const title = addingCopy
@@ -236,27 +252,14 @@ function NewBackupForm() {
                   </AlertDescription>
                 </Alert>
               )}
-            {copyParentIsCopy && (
+            {copyParentIssue && (
               <Alert variant="destructive">
                 <AlertTriangleIcon className="h-4 w-4" />
-                <AlertTitle>That backup is already a copy</AlertTitle>
-                <AlertDescription>
-                  Linked copies cannot chain. Pick the original backup as the parent.
-                </AlertDescription>
+                <AlertTitle>{linkedCopyParentIssueTitle(copyParentIssue)}</AlertTitle>
+                <AlertDescription>{copyParentIssue.message}</AlertDescription>
               </Alert>
             )}
-            {copyParentIsInstance && (
-              <Alert variant="destructive">
-                <AlertTriangleIcon className="h-4 w-4" />
-                <AlertTitle>Instance backups cannot be copied yet</AlertTitle>
-                <AlertDescription>
-                  A LazyBackup instance archive is passphrase-wrapped, not
-                  age-vault encrypted, so it cannot be re-landed as a linked copy.
-                  Create a separate instance backup job for the second destination.
-                </AlertDescription>
-              </Alert>
-            )}
-            {copyParentIsInstance ? null : formReady ? (
+            {copyParentIssue ? null : formReady ? (
               <BackupConfigForm
                 mode="create"
                 servers={servers}

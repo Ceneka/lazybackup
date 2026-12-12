@@ -80,6 +80,7 @@ export interface Backup {
     id?: string
     name: string
     host?: string
+    authType?: 'password' | 'key' | null
   } | null
   sourceS3Profile?: {
     id?: string
