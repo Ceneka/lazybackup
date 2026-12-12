@@ -1166,6 +1166,8 @@ export async function packDatabaseDumpRemote(options: {
   target: SshCommandTarget;
   signal?: AbortSignal;
   spawnImpl?: StreamSpawn;
+  /** Cap the receive rate in KiB/s. Omitted/null = unlimited. */
+  bandwidthLimitKbps?: number | null;
 }): Promise<StreamedDatabaseArchive> {
   const { ssh, conn, outputPath, target } = options;
   try {
@@ -1177,6 +1179,7 @@ export async function packDatabaseDumpRemote(options: {
             outputPath,
             signal: options.signal,
             spawnImpl: options.spawnImpl,
+            bandwidthLimitKbps: options.bandwidthLimitKbps,
           })
         : await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
             const remoteCommand = buildPackDatabaseStreamCommand(conn, {
@@ -1188,6 +1191,7 @@ export async function packDatabaseDumpRemote(options: {
               outputPath,
               signal: options.signal,
               spawnImpl: options.spawnImpl,
+              bandwidthLimitKbps: options.bandwidthLimitKbps,
             });
           });
     // The stream is created with the process umask; the archive holds full DB

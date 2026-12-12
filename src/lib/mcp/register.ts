@@ -8,6 +8,7 @@ const BACKUP_GUIDE = `LazyBackup From→To: sourceKind/destinationKind are local
 sourceType: path | docker_volume (server or this host’s Docker) | database (postgres/mysql/mariadb/sqlite; local or server) | lazybackup_instance (local only; packs SQLite + keys).
 S3 sources only support sourceType=path. Destinations are paths or S3 prefixes.
 lazybackup_instance may use Bro destinations; instanceBackupPassphrase wraps the archive (required for Bro and other non-local destinations, never age-vault encrypted).
+Versioned destinations: versionRetentionMode=count keeps the newest versionsToKeep; versionRetentionMode=gfs keeps the newest copy per day/week/month (gfsKeepDaily/gfsKeepWeekly/gfsKeepMonthly, at least one > 0).
 SSH key required on every server endpoint used in a transfer.`
 
 const DISCOVER_FIRST = `Never invent server names, volume names, container names, or IDs.
@@ -251,6 +252,7 @@ export function registerLazyBackupTools(
 ${DISCOVER_FIRST}
 Required: name, sourceKind, destinationKind, sourceType, sourcePath, destinationPath, schedule (5-field cron).
 When sourceKind=server set serverId from find_server; for docker_volume use list_docker_volumes; for database use get_container_db_hints + test_database.
+Linked copy ("also copy to…"): pass copyOfConfigId (parent backup id) plus name, destination fields, destinationPath, enableEncryption and retention; source fields and schedule are ignored. The parent must not be a copy or a Bro Space peer; its destination must differ from the copy's.
 Setting or changing preBackupCommands requires remote_exec (prefer exec_command for one-off shell).`,
         inputSchema: z.object({
           config: z
@@ -266,7 +268,7 @@ Setting or changing preBackupCommands requires remote_exec (prefer exec_command 
       {
         title: 'Update backup',
         description: `Replace a backup configuration by id with a full config object. ${BACKUP_GUIDE} ${DISCOVER_FIRST}
-Setting or changing preBackupCommands requires remote_exec.`,
+copyOfConfigId cannot be changed after creation (a copy's source comes from its parent). Setting or changing preBackupCommands requires remote_exec.`,
         inputSchema: z.object({
           id: z.string(),
           config: z.record(z.string(), z.unknown()),

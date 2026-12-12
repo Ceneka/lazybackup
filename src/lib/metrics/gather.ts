@@ -1,0 +1,151 @@
+import { APP_VERSION } from '@/lib/app-version'
+import { peekBackupStorageStats } from '@/lib/backup/storage-stats'
+import { isBackupOverdue } from '@/lib/cron/overdue'
+import { db } from '@/lib/db'
+import { backupConfigs, backupHistory } from '@/lib/db/schema'
+import { getAppTimezone } from '@/lib/settings/timezone'
+import { asc, count, eq, inArray, sql } from 'drizzle-orm'
+import type { BackupMetricsInput, MetricsSnapshot } from './prometheus'
+
+type HistoryRow = {
+  configId: string
+  status: 'running' | 'success' | 'failed'
+  startTime: Date
+  endTime: Date | null
+  totalSize: number | null
+}
+
+function latestByStart(rows: readonly HistoryRow[]): HistoryRow | null {
+  let latest: HistoryRow | null = null
+  for (const row of rows) {
+    if (!latest || row.startTime.getTime() > latest.startTime.getTime()) {
+      latest = row
+    }
+  }
+  return latest
+}
+
+function secondsBetween(start: Date, end: Date | null): number | null {
+  if (!end) return null
+  const ms = end.getTime() - start.getTime()
+  if (!Number.isFinite(ms) || ms < 0) return null
+  return Number((ms / 1000).toFixed(3))
+}
+
+/**
+ * Gather the plain snapshot rendered by `renderPrometheusMetrics`.
+ *
+ * Deliberately cheap: three SQLite reads for all backups (configs, latest
+ * per-status history row, grouped run counts) and a cached-only storage read.
+ * Nothing here triggers a disk walk, SSH probe or GitHub update check, so a
+ * 15 s scrape interval stays harmless.
+ */
+export async function gatherMetrics(): Promise<MetricsSnapshot> {
+  const [configs, rankedRows, runCounts, timeZone] = await Promise.all([
+    db
+      .select({
+        id: backupConfigs.id,
+        name: backupConfigs.name,
+        enabled: backupConfigs.enabled,
+        schedule: backupConfigs.schedule,
+        createdAt: backupConfigs.createdAt,
+        copyOfConfigId: backupConfigs.copyOfConfigId,
+      })
+      .from(backupConfigs)
+      .orderBy(asc(backupConfigs.name), asc(backupConfigs.id)),
+    // Latest row per config+status: at most three rows per backup.
+    (async () => {
+      const ranked = db.$with('metrics_history').as(
+        db
+          .select({
+            configId: backupHistory.configId,
+            status: backupHistory.status,
+            startTime: backupHistory.startTime,
+            endTime: backupHistory.endTime,
+            totalSize: backupHistory.totalSize,
+            rank: sql<number>`row_number() over (
+              partition by ${backupHistory.configId}, ${backupHistory.status}
+              order by ${backupHistory.startTime} desc
+            )`.as('rank'),
+          })
+          .from(backupHistory)
+      )
+      return db
+        .with(ranked)
+        .select({
+          configId: ranked.configId,
+          status: ranked.status,
+          startTime: ranked.startTime,
+          endTime: ranked.endTime,
+          totalSize: ranked.totalSize,
+        })
+        .from(ranked)
+        .where(eq(ranked.rank, 1))
+    })(),
+    db
+      .select({
+        configId: backupHistory.configId,
+        status: backupHistory.status,
+        total: count(),
+      })
+      .from(backupHistory)
+      .where(inArray(backupHistory.status, ['success', 'failed']))
+      .groupBy(backupHistory.configId, backupHistory.status),
+    getAppTimezone(),
+  ])
+
+  const rowsByConfig = new Map<string, HistoryRow[]>()
+  for (const row of rankedRows) {
+    const list = rowsByConfig.get(row.configId)
+    if (list) list.push(row)
+    else rowsByConfig.set(row.configId, [row])
+  }
+
+  const countsByConfig = new Map<string, { success: number; failed: number }>()
+  for (const row of runCounts) {
+    const entry = countsByConfig.get(row.configId) ?? { success: 0, failed: 0 }
+    entry[row.status as 'success' | 'failed'] = Number(row.total)
+    countsByConfig.set(row.configId, entry)
+  }
+
+  const now = new Date()
+  const backups: BackupMetricsInput[] = configs.map((config) => {
+    const rows = rowsByConfig.get(config.id) ?? []
+    const latest = latestByStart(rows)
+    const latestFinished = latestByStart(
+      rows.filter((row) => row.status !== 'running')
+    )
+    const latestSuccess = rows.find((row) => row.status === 'success') ?? null
+    const counts = countsByConfig.get(config.id) ?? { success: 0, failed: 0 }
+
+    return {
+      id: config.id,
+      name: config.name,
+      enabled: config.enabled,
+      overdue: isBackupOverdue(config, latest, now, timeZone),
+      running: latest?.status === 'running',
+      lastRunAtMs: latest ? latest.startTime.getTime() : null,
+      lastRunSuccess:
+        latest && latest.status !== 'running'
+          ? latest.status === 'success'
+          : null,
+      lastSuccessAtMs: latestSuccess
+        ? latestSuccess.startTime.getTime()
+        : null,
+      lastDurationSeconds: latestFinished
+        ? secondsBetween(latestFinished.startTime, latestFinished.endTime)
+        : null,
+      lastSizeBytes: latestFinished?.totalSize ?? null,
+      runsSuccess: counts.success,
+      runsFailed: counts.failed,
+    }
+  })
+
+  const storage = peekBackupStorageStats()
+
+  return {
+    version: APP_VERSION,
+    backups,
+    storageBytes: storage ? storage.totalBytes : null,
+  }
+}

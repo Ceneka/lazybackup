@@ -7,7 +7,7 @@ import {
 } from '@/lib/backup/mailbox-reconcile';
 import { eq } from 'drizzle-orm';
 import { parsePeerArtifactPath } from '@/lib/peer/delivery-state';
-import { buildRestoreSnapshot } from './restore-snapshot';
+import { buildRestoreSnapshot, type RestoreConfigSnapshot } from './restore-snapshot';
 
 /** Stored log cap: keeps SQLite rows small; the tail has the failure text. */
 export const LOG_OUTPUT_MAX_CHARS = 512 * 1024;
@@ -76,7 +76,7 @@ function emitFinished(options: {
  */
 export async function createBackupHistoryEntry(
   configId: string,
-  options?: { backupName?: string }
+  options?: { backupName?: string; configSnapshot?: RestoreConfigSnapshot | string }
 ) {
   const id = crypto.randomUUID();
   const config = await db.query.backupConfigs.findFirst({
@@ -88,7 +88,12 @@ export async function createBackupHistoryEntry(
   const backupName = options?.backupName ?? config.name ?? 'Backup';
   // Freeze the restore-relevant config now: later edits must not redirect
   // restores of this run. Legacy rows keep configSnapshot null (live config).
-  const configSnapshot = JSON.stringify(buildRestoreSnapshot(config));
+  // Linked copies pass their own merged snapshot (parent source + copy dest).
+  const configSnapshot = options?.configSnapshot
+    ? typeof options.configSnapshot === 'string'
+      ? options.configSnapshot
+      : JSON.stringify(options.configSnapshot)
+    : JSON.stringify(buildRestoreSnapshot(config));
 
   const newEntry = await db
     .insert(backupHistory)

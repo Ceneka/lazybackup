@@ -1,6 +1,7 @@
 import type { peers, servers } from '@/lib/db/schema';
 import { sha256File } from '@/lib/peer/digest';
 import { uploadPeerObject } from '@/lib/peer/client';
+import { verifyRemoteSha256 } from '@/lib/backup/verify-artifact';
 import {
   formatS3ArtifactPath,
   joinS3Key,
@@ -113,6 +114,8 @@ export async function landLocalFileArtifact(options: {
   s3DestinationPrefix?: string | null;
   destinationPeer?: PeerRow | null;
   peerPrefix?: string;
+  /** Cap uploads at this rate in KiB/s. Omitted/null = unlimited. */
+  bandwidthLimitKbps?: number | null;
   /**
    * A non-versioned peer destination reuses one object key. Clear any
    * retention delete still queued for that key *before* the new object becomes
@@ -216,6 +219,15 @@ export async function landLocalFileArtifact(options: {
       identityKeyPath: destKeyPath,
       rsyncAvailable,
       scpAvailable,
+      bandwidthLimitKbps: options.bandwidthLimitKbps,
+    });
+    // Re-read the landed bytes: rsync/scp report success even if the remote
+    // disk silently truncated or the file was replaced. Password servers can
+    // run this through the same control session.
+    const remoteCheck = await verifyRemoteSha256({
+      run: (command) => destSsh!.execCommand(command),
+      remotePath: remoteArchivePath,
+      expectedSha256Hex: artifactSha256,
     });
     return {
       artifactPath: remoteArchivePath,
@@ -224,6 +236,9 @@ export async function landLocalFileArtifact(options: {
         `Archive: ${archiveName}`,
         `Remote path: ${remoteArchivePath}`,
         push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
+        remoteCheck.verified
+          ? 'Verified: remote SHA-256 matches'
+          : `Remote checksum not verified (${remoteCheck.reason})`,
       ]
         .filter(Boolean)
         .join('\n'),
@@ -241,11 +256,25 @@ export async function landLocalFileArtifact(options: {
     const artifactPath = formatS3ArtifactPath(options.s3DestProfile.bucket, key);
     const reused = await reusable(artifactPath);
     if (reused) return skippedResult(reused, 'file-s3-unchanged');
-    const uploaded = await uploadFile(options.s3DestProfile, localFilePath, key);
+    const uploaded = await uploadFile(options.s3DestProfile, localFilePath, key, {
+      sha256Hex: artifactSha256,
+      bandwidthLimitKbps: options.bandwidthLimitKbps,
+    });
+    const verificationLine =
+      uploaded.verification === 'checksum'
+        ? `Verified: S3 SHA-256 checksum ok (size ${uploaded.size} bytes)`
+        : uploaded.verification === 'size'
+          ? `S3 provider does not support checksums; verified by size only (${uploaded.size} bytes)`
+          : `Landed S3 object size could not be read back (no read permission or no size reported); upload not re-checked (${uploaded.size} bytes)`;
     return {
       artifactPath,
       usedMethod: 'file-s3',
-      stdout: `Archive: ${archiveName}\nS3: ${artifactPath}\nSize: ${uploaded.size} bytes`,
+      stdout: [
+        `Archive: ${archiveName}`,
+        `S3: ${artifactPath}`,
+        `Size: ${uploaded.size} bytes`,
+        verificationLine,
+      ].join('\n'),
       destSsh: options.destSsh ?? null,
       artifactSha256,
       ...provenance,
@@ -274,11 +303,22 @@ export async function landLocalFileArtifact(options: {
     if (reused) return skippedResult(reused, 'file-peer-unchanged');
 
     if (transport === 'direct') {
-      const uploaded = await uploadPeerObject(peer, objectKey, localFilePath);
+      const uploaded = await uploadPeerObject(peer, objectKey, localFilePath, {
+        sha256Hex: artifactSha256,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
+      });
       return {
         artifactPath: `peer://${peer.id}/${objectKey}`,
         usedMethod: 'file-peer',
-        stdout: `Archive: ${archiveName}\nPeer: ${peer.name}\nObject: ${objectKey}\nSize: ${uploaded.size} bytes`,
+        stdout: [
+          `Archive: ${archiveName}`,
+          `Peer: ${peer.name}`,
+          `Object: ${objectKey}`,
+          `Size: ${uploaded.size} bytes`,
+          uploaded.checksumVerified
+            ? 'Verified: peer accepted the SHA-256 digest'
+            : 'Peer does not support upload checksums; verified by size only',
+        ].join('\n'),
         destSsh: options.destSsh ?? null,
         artifactSha256,
         ...provenance,

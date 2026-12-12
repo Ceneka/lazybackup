@@ -62,6 +62,60 @@ export function normalizeS3Prefix(prefix: string): string {
 }
 
 /**
+ * Collapse empty, `.` and `..` segments of a path/prefix without touching the
+ * stored string. Linked-copy validation uses this so `/a/./b`, `/a//b` and
+ * `/a/x/../b` cannot spell the same destination in two different ways.
+ */
+export function collapsePathForCompare(value: string): string {
+  const normalized = value.trim().replace(/\\/g, '/');
+  const absolute = normalized.startsWith('/');
+  const segments: string[] = [];
+  for (const segment of normalized.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      if (segments.length > 0 && segments[segments.length - 1] !== '..') {
+        segments.pop();
+      } else if (!absolute) {
+        segments.push('..');
+      }
+      continue;
+    }
+    segments.push(segment);
+  }
+  const joined = segments.join('/');
+  return absolute ? `/${joined}`.replace(/\/+$/, '') || '/' : joined;
+}
+
+/** Endpoint identity without the path (server/s3 profile/peer/host-local). */
+export function destinationEndpointIdentity(options: {
+  destinationKind?: string | null;
+  destinationServerId?: string | null;
+  destinationS3ProfileId?: string | null;
+  destinationPeerId?: string | null;
+}): string {
+  const kind = options.destinationKind || 'local';
+  if (kind === 'server') return `server:${options.destinationServerId || ''}`;
+  if (kind === 's3') return `s3:${options.destinationS3ProfileId || ''}`;
+  if (kind === 'peer') return `peer:${options.destinationPeerId || ''}`;
+  return 'local';
+}
+
+/** Destination path for comparison, with dot segments and duplicate slashes collapsed. */
+export function normalizeDestinationPathForCompare(options: {
+  destinationKind?: string | null;
+  destinationPath: string;
+}): string {
+  const kind = options.destinationKind || 'local';
+  const base =
+    kind === 'local'
+      ? resolveLocalBackupPath(options.destinationPath)
+      : kind === 'server'
+        ? normalizeRemotePath(options.destinationPath)
+        : normalizeS3Prefix(options.destinationPath);
+  return collapsePathForCompare(base);
+}
+
+/**
  * Slug for path segments: lowercase, non-alnum → `-`, collapse/trim dashes.
  */
 export function slugifyName(name: string): string {

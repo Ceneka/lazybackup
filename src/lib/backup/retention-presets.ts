@@ -1,9 +1,16 @@
 // Deep import: the package root pulls in CronJob → child_process, which breaks
 // the client bundle (this helper runs in the backup form).
 import { CronTime } from 'cron/dist/time';
+import { DEFAULT_GFS_RETENTION } from './gfs-retention';
 
 /** Hard cap the schema enforces for versionsToKeep. */
 export const MAX_VERSIONS_TO_KEEP = 100;
+
+/** Suggested smart-retention policy (newest per day / week / month). */
+export const GFS_RETENTION_PRESET = {
+  label: 'Smart: daily / weekly / monthly',
+  ...DEFAULT_GFS_RETENTION,
+} as const;
 
 /** Upper bound on cron occurrences we enumerate (one past the clamp, to detect overflow). */
 const MAX_OCCURRENCES_SCANNED = MAX_VERSIONS_TO_KEEP + 1;

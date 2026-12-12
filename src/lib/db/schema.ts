@@ -1,5 +1,11 @@
 import { relations, sql } from 'drizzle-orm';
-import { integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import {
+  integer,
+  sqliteTable,
+  text,
+  uniqueIndex,
+  type AnySQLiteColumn,
+} from 'drizzle-orm/sqlite-core';
 
 // Application settings
 export const settings = sqliteTable('settings', {
@@ -93,6 +99,15 @@ export const backupConfigs = sqliteTable('backup_configs', {
   }),
   /** Destination bro peer when destinationKind === 'peer' */
   destinationPeerId: text('destination_peer_id'),
+  /**
+   * Linked copy (3-2-1): this config copies the output of the referenced
+   * parent backup instead of reading a source of its own. Parent dest kind
+   * cannot be `peer`; chains are rejected. Deleting the parent deletes copies.
+   */
+  copyOfConfigId: text('copy_of_config_id').references(
+    (): AnySQLiteColumn => backupConfigs.id,
+    { onDelete: 'cascade' }
+  ),
   name: text('name').notNull(),
   /**
    * 'path' | 'docker_volume' (server or local Docker) | 'database' (local or server; sourcePath = DB name)
@@ -127,8 +142,21 @@ export const backupConfigs = sqliteTable('backup_configs', {
   enableEncryption: integer('enable_encryption', { mode: 'boolean' }).notNull().default(false),
   /** rsync --delete: remove dest files that no longer exist at source (path transfers only) */
   deleteExtraneous: integer('delete_extraneous', { mode: 'boolean' }).notNull().default(false),
+  /** Optional per-backup transfer cap in KiB/s (rsync --bwlimit unit); NULL = unlimited */
+  bandwidthLimitKbps: integer('bandwidth_limit_kbps'),
   enableVersioning: integer('enable_versioning', { mode: 'boolean' }).notNull().default(false),
   versionsToKeep: integer('versions_to_keep').default(5),
+  /**
+   * How versioned destinations prune: 'count' keeps the newest
+   * `versionsToKeep`; 'gfs' keeps the newest copy per calendar day / ISO week /
+   * month (grandfather-father-son). GFS numbers stay stored when switching back.
+   */
+  versionRetentionMode: text('version_retention_mode', { enum: ['count', 'gfs'] })
+    .notNull()
+    .default('count'),
+  gfsKeepDaily: integer('gfs_keep_daily'),
+  gfsKeepWeekly: integer('gfs_keep_weekly'),
+  gfsKeepMonthly: integer('gfs_keep_monthly'),
   enableFileRetention: integer('enable_file_retention', { mode: 'boolean' }).notNull().default(false),
   retentionMaxAge: integer('retention_max_age').default(30),
   retentionMaxAgeUnit: text('retention_max_age_unit', { enum: ['days', 'months'] }).default('days'),

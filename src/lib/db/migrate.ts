@@ -634,6 +634,26 @@ export async function runMigration() {
       await db.run(sql`ALTER TABLE backup_history ADD COLUMN transfer_mode_reason TEXT`);
     }
 
+    // --- gfs-retention: smart daily/weekly/monthly version retention ---
+    // New independent block (own PR): existing rows stay on count mode, so
+    // behavior is unchanged until someone opts into smart retention.
+    const backupConfigsGfs = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const backupColsGfs = backupConfigsGfs.rows.map((row: any) => row.name as string);
+    if (!backupColsGfs.includes('version_retention_mode')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN version_retention_mode TEXT NOT NULL DEFAULT 'count'`
+      );
+    }
+    if (!backupColsGfs.includes('gfs_keep_daily')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN gfs_keep_daily INTEGER`);
+    }
+    if (!backupColsGfs.includes('gfs_keep_weekly')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN gfs_keep_weekly INTEGER`);
+    }
+    if (!backupColsGfs.includes('gfs_keep_monthly')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN gfs_keep_monthly INTEGER`);
+    }
+
     // --- fix-db: hot-path indexes for history / dashboard / peers ---
     // /api/history (config + start_time), dashboard/status (start_time/status),
     // and GET /api/peers (mailbox_pending) previously full-scanned the table,
@@ -654,6 +674,27 @@ export async function runMigration() {
       CREATE INDEX IF NOT EXISTS idx_backup_history_status_start
         ON backup_history(status, start_time)
     `);
+
+    // --- bandwidth-limit: optional per-backup transfer cap (KiB/s, NULL = unlimited) ---
+    // Kept at the end of the column migrations so parallel branches can add
+    // their own blocks above without conflicting with this one.
+    const backupBandwidthInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const backupBandwidthColumns = backupBandwidthInfo.rows.map((row: any) => row.name);
+    if (!backupBandwidthColumns.includes('bandwidth_limit_kbps')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN bandwidth_limit_kbps INTEGER`);
+    }
+
+    // --- linked-copies: "Also copy to…" backups reference their parent ---
+    // A copy reads the parent's output instead of a source of its own. The
+    // self-reference cascades so deleting a parent removes its copies (the
+    // DELETE route also removes them explicitly for FK-off connections).
+    const linkedCopyInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const linkedCopyColumns = linkedCopyInfo.rows.map((row: any) => row.name);
+    if (!linkedCopyColumns.includes('copy_of_config_id')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN copy_of_config_id TEXT REFERENCES backup_configs(id) ON DELETE CASCADE`
+      );
+    }
 
     // DB holds SSH/S3/DB credentials and tokens; keep it owner-only.
     await restrictSqliteFilePermissions();

@@ -13,6 +13,7 @@ import {
   type EndpointKind,
 } from "@/lib/backup/destination"
 import { ApiError } from "@/lib/api/client-error"
+import { formatBandwidthLimitInput } from "@/lib/backup/bandwidth"
 import { useBackups, type Backup } from "@/lib/hooks/useBackups"
 import { useGitRepos } from "@/lib/hooks/useGitRepos"
 import {
@@ -34,6 +35,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CloudIcon,
+  CopyIcon,
   GitBranchIcon,
   HardDriveIcon,
   Loader2Icon,
@@ -57,15 +59,31 @@ import { useSettings } from "@/lib/hooks/useSettings"
 import { jobTransfersThroughServer } from "@/lib/backup/transfer-keys"
 import {
   RETENTION_WINDOW_PRESETS,
+  GFS_RETENTION_PRESET,
   versionsForRetentionWindow,
 } from "@/lib/backup/retention-presets"
+import {
+  DEFAULT_GFS_RETENTION,
+  describeGfsRetention,
+  estimateGfsKeep,
+  type GfsRetentionPolicy,
+} from "@/lib/backup/gfs-retention"
 import type { BackupFormData, SourceKind } from "@/lib/backup/form-payload"
+import { LINKED_COPY_SCHEDULE } from "@/lib/backup/linked-copy"
 import { useQuery } from "@tanstack/react-query"
 
 export type { SourceKind }
 
 const inputClass =
   "w-full p-2 border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-primary"
+
+type NumberField =
+  | "versionsToKeep"
+  | "retentionMaxAge"
+  | "retentionMinKeep"
+  | "gfsKeepDaily"
+  | "gfsKeepWeekly"
+  | "gfsKeepMonthly"
 
 type ListQueryState = {
   isLoading: boolean
@@ -653,9 +671,14 @@ export function backupToFormData(backup: Backup): BackupFormData {
         ? false
         : Boolean(backup.enableEncryption) || backup.destinationKind === "peer",
     deleteExtraneous: Boolean(backup.deleteExtraneous),
+    bandwidthLimitMbps: formatBandwidthLimitInput(backup.bandwidthLimitKbps),
     // Peer destinations must keep old runs restorable: versioning is forced on.
     enableVersioning: Boolean(backup.enableVersioning) || backup.destinationKind === "peer",
     versionsToKeep: backup.versionsToKeep ?? 5,
+    versionRetentionMode: backup.versionRetentionMode === "gfs" ? "gfs" : "count",
+    gfsKeepDaily: backup.gfsKeepDaily ?? DEFAULT_GFS_RETENTION.keepDaily,
+    gfsKeepWeekly: backup.gfsKeepWeekly ?? DEFAULT_GFS_RETENTION.keepWeekly,
+    gfsKeepMonthly: backup.gfsKeepMonthly ?? DEFAULT_GFS_RETENTION.keepMonthly,
     enableFileRetention:
       backup.destinationKind === "peer" ? false : Boolean(backup.enableFileRetention),
     retentionMaxAge: backup.retentionMaxAge ?? 30,
@@ -731,6 +754,11 @@ type BackupConfigFormProps = {
   excludeBackupId?: string
   /** When true (create), auto-suggest local destination until user edits it */
   autoSuggestDestination?: boolean
+  /**
+   * Linked-copy mode: the config re-lands `copyOf`'s output. Hides the source,
+   * schedule, excludes and pre-backup commands; keeps destination/retention.
+   */
+  copyOf?: { id: string; name: string } | null
 }
 
 export function BackupConfigForm({
@@ -741,7 +769,9 @@ export function BackupConfigForm({
   onSubmit,
   excludeBackupId,
   autoSuggestDestination = false,
+  copyOf = null,
 }: BackupConfigFormProps) {
+  const isCopyMode = Boolean(copyOf)
   const [formData, setFormData] = useState<BackupFormData>(initialData)
   const [destinationTouched, setDestinationTouched] = useState(
     !autoSuggestDestination || Boolean(initialData.destinationPath.trim())
@@ -753,10 +783,13 @@ export function BackupConfigForm({
   const [passphraseConfirm, setPassphraseConfirm] = useState("")
   const [showPassphrase, setShowPassphrase] = useState(false)
   const [showDbPassword, setShowDbPassword] = useState(false)
-  const [numberInputs, setNumberInputs] = useState({
+  const [numberInputs, setNumberInputs] = useState<Record<NumberField, string>>({
     versionsToKeep: String(initialData.versionsToKeep),
     retentionMaxAge: String(initialData.retentionMaxAge),
     retentionMinKeep: String(initialData.retentionMinKeep),
+    gfsKeepDaily: String(initialData.gfsKeepDaily),
+    gfsKeepWeekly: String(initialData.gfsKeepWeekly),
+    gfsKeepMonthly: String(initialData.gfsKeepMonthly),
   })
   const sourcePathMemory = useRef<Partial<Record<BackupFormData["sourceType"], string>>>({})
   const prePeerEncryption = useRef(false)
@@ -817,6 +850,13 @@ export function BackupConfigForm({
   )
   const matchedRetentionPreset =
     retentionPresetOptions.find((preset) => preset.versions === formData.versionsToKeep) ?? null
+  // Peer destinations force versioning on; the checkbox is disabled but stays checked.
+  const versioningOn = formData.enableVersioning || formData.destinationKind === "peer"
+  const gfsPolicy: GfsRetentionPolicy = {
+    keepDaily: formData.gfsKeepDaily,
+    keepWeekly: formData.gfsKeepWeekly,
+    keepMonthly: formData.gfsKeepMonthly,
+  }
   const nextCronDate = useMemo(
     () => getNextCronDate(formData.schedule, scheduleTimeZone),
     [formData.schedule, scheduleTimeZone]
@@ -1149,10 +1189,20 @@ export function BackupConfigForm({
         return "enableFileRetention"
       case "versionsToKeep":
         return "versionsToKeep"
+      case "versionRetentionMode":
+        return "versionRetentionMode-count"
+      case "gfsKeepDaily":
+        return "gfsKeepDaily"
+      case "gfsKeepWeekly":
+        return "gfsKeepWeekly"
+      case "gfsKeepMonthly":
+        return "gfsKeepMonthly"
       case "retentionMaxAge":
         return "retentionMaxAge"
       case "retentionMinKeep":
         return "retentionMinKeep"
+      case "bandwidthLimitKbps":
+        return "bandwidthLimit"
       default:
         return null
     }
@@ -1192,6 +1242,11 @@ export function BackupConfigForm({
       retentionMaxAge: "Retention max age",
       retentionMinKeep: "Retention min keep",
       versionsToKeep: "Versions to keep",
+      bandwidthLimitKbps: "Bandwidth limit",
+      versionRetentionMode: "Version retention",
+      gfsKeepDaily: "Daily versions",
+      gfsKeepWeekly: "Weekly versions",
+      gfsKeepMonthly: "Monthly versions",
     }
     return labels[field] || field
   }
@@ -1419,17 +1474,17 @@ export function BackupConfigForm({
       toast.error(`Destination is already used by "${destinationConflict.name}"`)
       return
     }
-    if (cronInvalid) {
+    if (!isCopyMode && cronInvalid) {
       toast.error("Fix the schedule: enter a valid 5-field cron expression")
       document.getElementById("schedule")?.focus()
       return
     }
-    if (formData.sourceKind === "server" && !formData.serverId) {
+    if (!isCopyMode && formData.sourceKind === "server" && !formData.serverId) {
       toast.error("Select a source server")
       document.getElementById("from-server-select")?.focus()
       return
     }
-    if (formData.sourceKind === "git" && !formData.sourceGitRepoId) {
+    if (!isCopyMode && formData.sourceKind === "git" && !formData.sourceGitRepoId) {
       toast.error("Select a Git repository")
       document.getElementById("from-git-select")?.focus()
       return
@@ -1461,6 +1516,15 @@ export function BackupConfigForm({
     if (passphraseMismatch) {
       toast.error("Passphrase confirmation does not match")
       document.getElementById("instanceBackupPassphraseConfirm")?.focus()
+      return
+    }
+    if (
+      (formData.enableVersioning || formData.destinationKind === "peer") &&
+      formData.versionRetentionMode === "gfs" &&
+      formData.gfsKeepDaily + formData.gfsKeepWeekly + formData.gfsKeepMonthly <= 0
+    ) {
+      toast.error("Keep at least one daily, weekly or monthly version")
+      document.getElementById("gfsKeepDaily")?.focus()
       return
     }
     try {
@@ -1603,22 +1667,16 @@ export function BackupConfigForm({
     }
   }
 
-  function handleNumberInput(
-    key: "versionsToKeep" | "retentionMaxAge" | "retentionMinKeep",
-    raw: string
-  ) {
+  function handleNumberInput(key: NumberField, raw: string) {
     setNumberInputs((prev) => ({ ...prev, [key]: raw }))
     const parsed = Number(raw)
-    if (raw.trim() !== "" && Number.isFinite(parsed) && parsed >= 1) {
+    const min = key.startsWith("gfs") ? 0 : 1
+    if (raw.trim() !== "" && Number.isFinite(parsed) && parsed >= min) {
       updateField(key, Math.trunc(parsed))
     }
   }
 
-  function commitNumberInput(
-    key: "versionsToKeep" | "retentionMaxAge" | "retentionMinKeep",
-    min: number,
-    max: number
-  ) {
+  function commitNumberInput(key: NumberField, min: number, max: number) {
     const raw = numberInputs[key]
     const parsed = Number(raw)
     const fallback = formData[key]
@@ -1681,57 +1739,73 @@ export function BackupConfigForm({
 
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-medium">Transfer</h3>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={handleSwap}
-            disabled={!canSwap}
-            title={swapUnavailableReason || "Swap source and destination"}
-          >
-            <ArrowLeftRightIcon className="h-4 w-4 mr-1" />
-            Swap
-          </Button>
+          <h3 className="text-sm font-medium">{isCopyMode ? "Copy destination" : "Transfer"}</h3>
+          {!isCopyMode && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleSwap}
+              disabled={!canSwap}
+              title={swapUnavailableReason || "Swap source and destination"}
+            >
+              <ArrowLeftRightIcon className="h-4 w-4 mr-1" />
+              Swap
+            </Button>
+          )}
         </div>
-        {swapUnavailableReason && (
+        {!isCopyMode && swapUnavailableReason && (
           <p className="text-xs text-muted-foreground">
             Swap unavailable: {swapUnavailableReason}
           </p>
         )}
 
         <div className="flex flex-col lg:flex-row items-stretch gap-3">
-          <EndpointPanel
-            title="From"
-            kind={formData.sourceKind}
-            onKindChange={(k) => updateField("sourceKind", k)}
-            isSource
-            allowPeer={false}
-            serverId={formData.serverId}
-            onServerChange={(id) => updateField("serverId", id)}
-            servers={servers}
-            s3ProfileId={formData.sourceS3ProfileId}
-            onS3ProfileChange={(id) => updateField("sourceS3ProfileId", id)}
-            s3Profiles={s3Profiles}
-            s3ProfilesQuery={s3ProfilesQuery}
-            gitRepoId={formData.sourceGitRepoId}
-            onGitRepoChange={(id) => updateField("sourceGitRepoId", id)}
-            gitRepos={gitRepos}
-            gitReposQuery={gitReposQuery}
-            peerId=""
-            onPeerChange={() => {}}
-            activePeers={[]}
-            selectedPeer={null}
-            configName={formData.name}
-            peersQuery={peersQuery}
-            sourceType={formData.sourceType}
-            onSourceTypeChange={(type) => updateField("sourceType", type)}
-            path={formData.sourcePath}
-            onPathChange={(p) => updateField("sourcePath", p)}
-            volumesQuery={activeVolumesQuery}
-            fieldErrors={apiFieldErrors}
-            idPrefix="from"
-          />
+          {isCopyMode ? (
+            <div className="flex min-w-0 flex-1 flex-col justify-center rounded-md border border-dashed bg-muted/30 p-4">
+              <p className="flex items-center gap-2 text-sm font-medium">
+                <CopyIcon className="h-4 w-4 shrink-0" />
+                Copy of {copyOf?.name}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Reads the parent&apos;s latest successful backup and writes it to the
+                destination below after every parent run. The parent&apos;s source,
+                schedule and pre-backup commands are not duplicated.
+              </p>
+            </div>
+          ) : (
+            <EndpointPanel
+              title="From"
+              kind={formData.sourceKind}
+              onKindChange={(k) => updateField("sourceKind", k)}
+              isSource
+              allowPeer={false}
+              serverId={formData.serverId}
+              onServerChange={(id) => updateField("serverId", id)}
+              servers={servers}
+              s3ProfileId={formData.sourceS3ProfileId}
+              onS3ProfileChange={(id) => updateField("sourceS3ProfileId", id)}
+              s3Profiles={s3Profiles}
+              s3ProfilesQuery={s3ProfilesQuery}
+              gitRepoId={formData.sourceGitRepoId}
+              onGitRepoChange={(id) => updateField("sourceGitRepoId", id)}
+              gitRepos={gitRepos}
+              gitReposQuery={gitReposQuery}
+              peerId=""
+              onPeerChange={() => {}}
+              activePeers={[]}
+              selectedPeer={null}
+              configName={formData.name}
+              peersQuery={peersQuery}
+              sourceType={formData.sourceType}
+              onSourceTypeChange={(type) => updateField("sourceType", type)}
+              path={formData.sourcePath}
+              onPathChange={(p) => updateField("sourcePath", p)}
+              volumesQuery={activeVolumesQuery}
+              fieldErrors={apiFieldErrors}
+              idPrefix="from"
+            />
+          )}
 
           <div className="flex lg:flex-col items-center justify-center shrink-0 py-1">
             <ArrowRightIcon className="h-5 w-5 text-muted-foreground rotate-90 lg:rotate-0" />
@@ -1776,7 +1850,11 @@ export function BackupConfigForm({
           />
         </div>
 
-        <p className="text-xs text-muted-foreground font-mono break-all">{summary}</p>
+        <p className="text-xs text-muted-foreground font-mono break-all">
+          {isCopyMode
+            ? `Copy of "${copyOf?.name}" → ${formData.destinationPath || "choose a destination"}`
+            : summary}
+        </p>
 
         {formData.sourceType === "database" && (
           <div className="space-y-3 rounded-md border p-4">
@@ -2236,6 +2314,15 @@ export function BackupConfigForm({
           </Alert>
         )}
 
+        {isCopyMode ? (
+          <div className="rounded-md border border-dashed bg-muted/30 p-3 text-sm">
+            <p className="font-medium">Runs after every successful run of {copyOf?.name}</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              A copy has no cron of its own. Pause it here or resume it later; the
+              parent keeps its schedule.
+            </p>
+          </div>
+        ) : (
         <div className="space-y-2">
           <label htmlFor="schedule" className="block text-sm font-medium">
             Schedule (cron)
@@ -2304,8 +2391,10 @@ export function BackupConfigForm({
             Example: 0 2 * * * (daily at 02:00). Pick a chip or type a 5-field cron.
           </p>
         </div>
+        )}
 
-        {formData.sourceType !== "database" &&
+        {!isCopyMode &&
+          formData.sourceType !== "database" &&
           formData.sourceType !== "lazybackup_instance" &&
           formData.sourceType !== "git_repo" && (
           <div className="space-y-2">
@@ -2326,7 +2415,8 @@ export function BackupConfigForm({
           </div>
         )}
 
-        {formData.sourceKind !== "s3" &&
+        {!isCopyMode &&
+          formData.sourceKind !== "s3" &&
           formData.sourceKind !== "git" &&
           formData.sourceType !== "lazybackup_instance" && (
           <div className="space-y-2">
@@ -2540,60 +2630,157 @@ export function BackupConfigForm({
           </label>
         </div>
 
-        {formData.enableVersioning && (
-          <div className="space-y-2 pl-6">
-            <label htmlFor="versionsToKeep" className="block text-sm font-medium">
-              Versions to keep
-            </label>
-            <input
-              id="versionsToKeep"
-              type="number"
-              min={1}
-              max={100}
-              className={`${inputClass} sm:w-32`}
-              value={numberInputs.versionsToKeep}
-              onChange={(e) => handleNumberInput("versionsToKeep", e.target.value)}
-              onBlur={() => commitNumberInput("versionsToKeep", 1, 100)}
-              aria-invalid={Boolean(fieldError("versionsToKeep"))}
-            />
-            <FieldError message={fieldError("versionsToKeep")} />
-            <p className="text-xs text-muted-foreground">
-              Keeps the newest N timestamped copies; older versions are deleted after a
-              successful run.
-            </p>
-            {formData.destinationKind === "peer" && (
-              <div className="space-y-2 pt-1">
-                <p className="text-xs font-medium">Keep restore points for</p>
-                <div className="flex flex-wrap gap-2">
-                  {retentionPresetOptions.map((preset) => (
-                    <Button
-                      key={preset.label}
-                      type="button"
-                      size="sm"
-                      variant={
-                        matchedRetentionPreset?.label === preset.label ? "default" : "outline"
-                      }
-                      aria-pressed={matchedRetentionPreset?.label === preset.label}
-                      disabled={preset.versions === null}
-                      onClick={() => {
-                        if (preset.versions === null) return
-                        setNumberInputs((prev) => ({
-                          ...prev,
-                          versionsToKeep: String(preset.versions),
-                        }))
-                        updateField("versionsToKeep", preset.versions)
-                      }}
-                    >
-                      {preset.label}
-                    </Button>
-                  ))}
+        {versioningOn && (
+          <div className="space-y-3 pl-6">
+            <div className="space-y-2">
+              <p className="text-sm font-medium">Version retention</p>
+              <label
+                htmlFor="versionRetentionMode-count"
+                className="flex items-start gap-2 text-sm"
+              >
+                <input
+                  id="versionRetentionMode-count"
+                  type="radio"
+                  name="versionRetentionMode"
+                  className="mt-0.5 h-4 w-4"
+                  checked={formData.versionRetentionMode === "count"}
+                  onChange={() => updateField("versionRetentionMode", "count")}
+                />
+                Keep last N versions
+              </label>
+              <label
+                htmlFor="versionRetentionMode-gfs"
+                className="flex items-start gap-2 text-sm"
+              >
+                <input
+                  id="versionRetentionMode-gfs"
+                  type="radio"
+                  name="versionRetentionMode"
+                  className="mt-0.5 h-4 w-4"
+                  checked={formData.versionRetentionMode === "gfs"}
+                  onChange={() => updateField("versionRetentionMode", "gfs")}
+                />
+                {GFS_RETENTION_PRESET.label}
+              </label>
+            </div>
+
+            {formData.versionRetentionMode === "count" ? (
+              <div className="space-y-2">
+                <label htmlFor="versionsToKeep" className="block text-sm font-medium">
+                  Versions to keep
+                </label>
+                <input
+                  id="versionsToKeep"
+                  type="number"
+                  min={1}
+                  max={100}
+                  className={`${inputClass} sm:w-32`}
+                  value={numberInputs.versionsToKeep}
+                  onChange={(e) => handleNumberInput("versionsToKeep", e.target.value)}
+                  onBlur={() => commitNumberInput("versionsToKeep", 1, 100)}
+                  aria-invalid={Boolean(fieldError("versionsToKeep"))}
+                />
+                <FieldError message={fieldError("versionsToKeep")} />
+                <p className="text-xs text-muted-foreground">
+                  Keeps the newest N timestamped copies; older versions are deleted after a
+                  successful run.
+                </p>
+                {formData.destinationKind === "peer" && (
+                  <div className="space-y-2 pt-1">
+                    <p className="text-xs font-medium">Keep restore points for</p>
+                    <div className="flex flex-wrap gap-2">
+                      {retentionPresetOptions.map((preset) => (
+                        <Button
+                          key={preset.label}
+                          type="button"
+                          size="sm"
+                          variant={
+                            matchedRetentionPreset?.label === preset.label ? "default" : "outline"
+                          }
+                          aria-pressed={matchedRetentionPreset?.label === preset.label}
+                          disabled={preset.versions === null}
+                          onClick={() => {
+                            if (preset.versions === null) return
+                            setNumberInputs((prev) => ({
+                              ...prev,
+                              versionsToKeep: String(preset.versions),
+                            }))
+                            updateField("versionsToKeep", preset.versions)
+                          }}
+                        >
+                          {preset.label}
+                        </Button>
+                      ))}
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      {retentionPresetOptions[0]?.versions === null
+                        ? "Enter a valid schedule to size restore points."
+                        : `Keeps about ${formData.versionsToKeep} restore points (≈ ${
+                            matchedRetentionPreset?.label ?? "a custom window"
+                          })`}
+                    </p>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div>
+                    <label htmlFor="gfsKeepDaily" className="block text-sm font-medium">
+                      Daily
+                    </label>
+                    <input
+                      id="gfsKeepDaily"
+                      type="number"
+                      min={0}
+                      max={1000}
+                      className={`${inputClass} sm:w-24`}
+                      value={numberInputs.gfsKeepDaily}
+                      onChange={(e) => handleNumberInput("gfsKeepDaily", e.target.value)}
+                      onBlur={() => commitNumberInput("gfsKeepDaily", 0, 1000)}
+                      aria-invalid={Boolean(fieldError("gfsKeepDaily"))}
+                    />
+                    <FieldError message={fieldError("gfsKeepDaily")} />
+                  </div>
+                  <div>
+                    <label htmlFor="gfsKeepWeekly" className="block text-sm font-medium">
+                      Weekly
+                    </label>
+                    <input
+                      id="gfsKeepWeekly"
+                      type="number"
+                      min={0}
+                      max={1000}
+                      className={`${inputClass} sm:w-24`}
+                      value={numberInputs.gfsKeepWeekly}
+                      onChange={(e) => handleNumberInput("gfsKeepWeekly", e.target.value)}
+                      onBlur={() => commitNumberInput("gfsKeepWeekly", 0, 1000)}
+                      aria-invalid={Boolean(fieldError("gfsKeepWeekly"))}
+                    />
+                    <FieldError message={fieldError("gfsKeepWeekly")} />
+                  </div>
+                  <div>
+                    <label htmlFor="gfsKeepMonthly" className="block text-sm font-medium">
+                      Monthly
+                    </label>
+                    <input
+                      id="gfsKeepMonthly"
+                      type="number"
+                      min={0}
+                      max={1000}
+                      className={`${inputClass} sm:w-24`}
+                      value={numberInputs.gfsKeepMonthly}
+                      onChange={(e) => handleNumberInput("gfsKeepMonthly", e.target.value)}
+                      onBlur={() => commitNumberInput("gfsKeepMonthly", 0, 1000)}
+                      aria-invalid={Boolean(fieldError("gfsKeepMonthly"))}
+                    />
+                    <FieldError message={fieldError("gfsKeepMonthly")} />
+                  </div>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  {retentionPresetOptions[0]?.versions === null
-                    ? "Enter a valid schedule to size restore points."
-                    : `Keeps about ${formData.versionsToKeep} restore points (≈ ${
-                        matchedRetentionPreset?.label ?? "a custom window"
-                      })`}
+                  Keeps up to ~{estimateGfsKeep(gfsPolicy)} restore points: the newest copy in
+                  each daily, weekly and monthly slot ({describeGfsRetention(gfsPolicy)}). A
+                  period without a run does not use a slot; set 0 to skip a tier.
                 </p>
               </div>
             )}
@@ -2694,6 +2881,39 @@ export function BackupConfigForm({
             </div>
           </div>
         )}
+
+        <div className="space-y-1">
+          <label htmlFor="bandwidthLimit" className="block text-sm font-medium">
+            Bandwidth limit
+          </label>
+          <div className="flex items-center gap-2">
+            <input
+              id="bandwidthLimit"
+              type="number"
+              min={0}
+              max={9765}
+              step="0.1"
+              className={`${inputClass} sm:w-32`}
+              placeholder="Unlimited"
+              value={formData.bandwidthLimitMbps}
+              onChange={(e) => updateField("bandwidthLimitMbps", e.target.value)}
+              onBlur={() => {
+                const raw = formDataRef.current.bandwidthLimitMbps
+                if (raw.trim() && Number(raw) <= 0) {
+                  updateField("bandwidthLimitMbps", "")
+                }
+              }}
+              aria-invalid={Boolean(fieldError("bandwidthLimitKbps"))}
+            />
+            <span className="text-sm text-muted-foreground">MB/s</span>
+          </div>
+          <FieldError message={fieldError("bandwidthLimitKbps")} />
+          <p className="text-xs text-muted-foreground">
+            Optional. Caps this backup&apos;s transfers (rsync, S3 and Bro uploads) so it
+            does not saturate your connection. Decimals are fine (e.g. 2.5). Leave empty
+            for unlimited.
+          </p>
+        </div>
       </div>
 
       <div className="flex justify-end gap-2 pt-2">
@@ -2712,6 +2932,41 @@ export function BackupConfigForm({
       </div>
     </form>
   )
+}
+
+/**
+ * Prefill "Add copy": no source/schedule, destination picked by the user.
+ * The parent name defaults the copy name; retention/encryption are inherited.
+ */
+export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
+  return {
+    ...defaultCreateFormData(),
+    name: `${parent.name} copy`,
+    sourceKind: "local",
+    serverId: "",
+    sourceType: "path",
+    sourcePath: "",
+    destinationKind: "local",
+    destinationServerId: "",
+    destinationS3ProfileId: "",
+    destinationPeerId: "",
+    destinationPath: "",
+    schedule: LINKED_COPY_SCHEDULE,
+    enabled: true,
+    enableEncryption: Boolean(parent.enableEncryption),
+    deleteExtraneous: false,
+    bandwidthLimitMbps: formatBandwidthLimitInput(parent.bandwidthLimitKbps),
+    enableVersioning: Boolean(parent.enableVersioning),
+    versionsToKeep: parent.versionsToKeep ?? 5,
+    versionRetentionMode: parent.versionRetentionMode === "gfs" ? "gfs" : "count",
+    gfsKeepDaily: parent.gfsKeepDaily ?? DEFAULT_GFS_RETENTION.keepDaily,
+    gfsKeepWeekly: parent.gfsKeepWeekly ?? DEFAULT_GFS_RETENTION.keepWeekly,
+    gfsKeepMonthly: parent.gfsKeepMonthly ?? DEFAULT_GFS_RETENTION.keepMonthly,
+    enableFileRetention: Boolean(parent.enableFileRetention),
+    retentionMaxAge: parent.retentionMaxAge ?? 30,
+    retentionMaxAgeUnit: parent.retentionMaxAgeUnit || "days",
+    retentionMinKeep: parent.retentionMinKeep ?? 5,
+  }
 }
 
 export function defaultCreateFormData(prefillServerId?: string): BackupFormData {
@@ -2742,8 +2997,13 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     enabled: true,
     enableEncryption: false,
     deleteExtraneous: false,
+    bandwidthLimitMbps: "",
     enableVersioning: false,
     versionsToKeep: 5,
+    versionRetentionMode: "count",
+    gfsKeepDaily: DEFAULT_GFS_RETENTION.keepDaily,
+    gfsKeepWeekly: DEFAULT_GFS_RETENTION.keepWeekly,
+    gfsKeepMonthly: DEFAULT_GFS_RETENTION.keepMonthly,
     enableFileRetention: false,
     retentionMaxAge: 30,
     retentionMaxAgeUnit: "days",

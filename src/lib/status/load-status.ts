@@ -105,6 +105,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
         instanceBackupPassphrase: true,
         schedule: true,
         createdAt: true,
+        copyOfConfigId: true,
       },
     }),
     db.query.servers.findMany({
@@ -184,7 +185,9 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     (c) => c.enableEncryption || c.destinationKind === 'peer'
   ).length
 
-  const enabledConfigs = allConfigs.filter((c) => c.enabled)
+  // Copies have no schedule of their own (they follow the parent): an overdue
+  // cron check on the placeholder would be a false alarm.
+  const enabledConfigs = allConfigs.filter((c) => c.enabled && !c.copyOfConfigId)
   const enabledIds = enabledConfigs.map((c) => c.id)
   const lastEndedByConfig = new Map<string, Date>()
   if (enabledIds.length > 0) {

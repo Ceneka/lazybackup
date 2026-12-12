@@ -28,6 +28,39 @@ export function estimateCronIntervalMs(
   }
 }
 
+export type OverdueLatestRun = {
+  status: string
+  endTime: Date | string | null
+} | null
+
+/**
+ * Overdue badge / metrics rule shared by `GET /api/backups` and
+ * `GET /api/metrics`: only enabled backups count, and a run in progress is not
+ * overdue.
+ */
+export function isBackupOverdue(
+  config: {
+    enabled: boolean
+    schedule: string
+    createdAt?: Date | null
+    /** Linked copies run after their parent and have no schedule of their own. */
+    copyOfConfigId?: string | null
+  },
+  latestRun: OverdueLatestRun,
+  now: Date,
+  timeZone: string = DEFAULT_TIMEZONE
+): boolean {
+  if (!config.enabled || config.copyOfConfigId) return false
+  if (latestRun?.status === 'running') return false
+  return isScheduleOverdue(
+    config.schedule,
+    latestRun?.endTime ? new Date(latestRun.endTime) : null,
+    now,
+    timeZone,
+    config.createdAt
+  )
+}
+
 /**
  * True when the last completed run (or createdAt if never run) is older than
  * one cron interval plus a 2h grace. Invalid schedules never count as overdue.

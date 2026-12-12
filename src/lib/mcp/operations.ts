@@ -1,7 +1,9 @@
 import { findExactDestinationConflict } from '@/lib/backup/destination-guard'
+import { copyOfConfigIdChangeIssue } from '@/lib/backup/linked-copy'
+import { assertLinkedCopyRules, assertParentCanKeepCopies } from '@/lib/backup/linked-copy-rules'
 import { backupConfigSchema } from '@/lib/backup/schema'
 import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys'
-import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup, executeBackup } from '@/lib/backup'
+import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup'
 import {
   READ_ONLY_DENIED,
   REMOTE_EXEC_DENIED,
@@ -175,6 +177,7 @@ export async function createBackupOp(ctx: McpOpsContext, input: unknown) {
   if (denied) return denied
   return audited(ctx.actor, 'create_backup', undefined, async () => {
     const validatedData = backupConfigSchema.parse(input)
+    await assertLinkedCopyRules(validatedData)
     assertMcpCanSetPreBackup(ctx, validatedData.preBackupCommands)
     await assertTransferServersHaveKeys(validatedData)
     const conflictingBackup = await findExactDestinationConflict(
@@ -220,11 +223,38 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'update_backup', id, async () => {
-    const validatedData = backupConfigSchema.parse(input)
     const existing = await db.query.backupConfigs.findFirst({
       where: eq(backupConfigs.id, id),
     })
     if (!existing) throw new Error(`Backup not found: ${id}`)
+    // A copy is never re-parented; keep the stored parent when the caller omits it.
+    const rawInput =
+      input && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, unknown>)
+        : null
+    const rawCopyOf = rawInput?.copyOfConfigId
+    const copyChange = copyOfConfigIdChangeIssue(
+      existing.copyOfConfigId,
+      rawCopyOf as string | null | undefined
+    )
+    if (copyChange) throw new Error(copyChange.message)
+    // The create schema requires a schedule unless `copyOfConfigId` is present,
+    // and a partial update of a copy may not send it: inject the stored parent
+    // before parsing (a different value is still rejected above).
+    const inputToParse =
+      rawInput && existing.copyOfConfigId && rawCopyOf === undefined
+        ? { ...rawInput, copyOfConfigId: existing.copyOfConfigId }
+        : input
+    const validatedData = backupConfigSchema.parse(inputToParse)
+    await assertLinkedCopyRules({
+      ...validatedData,
+      copyOfConfigId: existing.copyOfConfigId,
+      copyId: id,
+    })
+    await assertParentCanKeepCopies({
+      id,
+      destinationKind: validatedData.destinationKind,
+    })
     assertMcpCanSetPreBackup(ctx, validatedData.preBackupCommands, existing.preBackupCommands)
     const sourceEndpointChanged =
       (validatedData.sourceKind ?? 'server') !== (existing.sourceKind ?? 'server') ||
@@ -274,6 +304,7 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
       .update(backupConfigs)
       .set({
         ...validatedData,
+        copyOfConfigId: existing.copyOfConfigId ?? null,
         dbPassword,
         instanceBackupPassphrase,
         lastValidatedAt: null,
@@ -287,7 +318,7 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
       where: eq(backupConfigs.id, id),
       with: backupWithEndpoints,
     })
-    if (updated?.enabled) {
+    if (updated?.enabled && !updated.copyOfConfigId) {
       await scheduleBackup(updated)
     }
     return jsonResult({
@@ -314,8 +345,32 @@ export async function deleteBackupOp(
     })
     if (!existing) throw new Error(`Backup not found: ${id}`)
     stopBackup(id)
+    // Copies belong to the parent: delete them (and queue their peer deletes)
+    // before the parent row goes away.
+    const copies = await db.query.backupConfigs.findMany({
+      where: eq(backupConfigs.copyOfConfigId, id),
+      columns: { id: true },
+    })
+    for (const copy of copies) {
+      stopBackup(copy.id)
+      try {
+        const { enqueuePeerDeletesForConfig } = await import('@/lib/peer/retention')
+        await enqueuePeerDeletesForConfig(copy.id)
+      } catch (peerError) {
+        console.warn('Failed to queue peer deletes for linked copy:', peerError)
+      }
+    }
+    if (copies.length > 0) {
+      await db.delete(backupConfigs).where(eq(backupConfigs.copyOfConfigId, id))
+    }
+    try {
+      const { enqueuePeerDeletesForConfig } = await import('@/lib/peer/retention')
+      await enqueuePeerDeletesForConfig(id)
+    } catch (peerError) {
+      console.warn('Failed to queue peer deletes for backup config:', peerError)
+    }
     await db.delete(backupConfigs).where(eq(backupConfigs.id, id))
-    return jsonResult({ deleted: true, id, name: existing.name })
+    return jsonResult({ deleted: true, id, name: existing.name, copiesDeleted: copies.length })
   }).catch((error) =>
     errorResult(error instanceof Error ? error.message : 'Failed to delete backup')
   )
@@ -327,27 +382,18 @@ export async function runBackupOp(ctx: McpOpsContext, id: string) {
   return audited(ctx.actor, 'run_backup', id, async () => {
     const config = await db.query.backupConfigs.findFirst({
       where: eq(backupConfigs.id, id),
-      with: backupWithEndpoints,
     })
     if (!config) throw new Error(`Backup not found: ${id}`)
 
-    const { assertCanStartBackup, withBackupStartLock } = await import(
-      '@/lib/backup/concurrent-run'
-    )
-    const { createBackupHistoryEntry } = await import('@/lib/backup/history')
-    const historyEntry = await withBackupStartLock(config.id, async () => {
-      await assertCanStartBackup(config.id)
-      return createBackupHistoryEntry(config.id, {
-        backupName: config.name,
-      })
-    })
-    executeBackup(config, historyEntry.id).catch((error) => {
-      console.error(`Backup execution failed for ${config.name}:`, error)
-    })
+    // Normal runs and linked copies share the start locks; a copy picks the
+    // parent's latest successful artifact and fails with a clear message when
+    // there is none.
+    const { startBackup } = await import('@/lib/backup')
+    const historyId = await startBackup(config.id)
     return jsonResult({
       success: true,
       message: 'Backup started',
-      historyId: historyEntry.id,
+      historyId,
       backupName: config.name,
     })
   }).catch((error) =>

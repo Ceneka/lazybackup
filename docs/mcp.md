@@ -29,3 +29,48 @@ An **authorize_keys** token may add/remove its own OpenSSH public key in a serve
 Each call is audited with the key fingerprint.
 
 A **read_only** token can list/inspect, run `validate_backup`, and test endpoints that are already stored (by id). It cannot create/run/delete backups, cannot call ad-hoc probe endpoints that accept a caller-supplied host or URL (`POST /api/servers/test`, `/api/s3-profiles/test`, `/api/git-repos/test`, `/api/backups/database/test`, MCP `test_database`) — those would otherwise be usable for SSRF / port scanning. Registering a new passkey also requires a fresh password/passkey check.
+
+## Prometheus metrics
+
+`GET /api/metrics` exposes backup health in Prometheus text exposition format
+(`text/plain; version=0.0.4`). Create an API token with the **read_only**
+permission (Settings → API): metrics are a `GET`, so the token can scrape them
+without any write access.
+
+```yaml
+scrape_configs:
+  - job_name: lazybackup
+    metrics_path: /api/metrics
+    authorization:
+      type: Bearer
+      credentials: lb_…
+    static_configs:
+      - targets: ["lazybackup.example.com:3000"]
+```
+
+Every per-backup series carries `backup_id` and `backup_name`: enabled,
+overdue, running, last run/success timestamps, last run outcome, duration,
+size, and `lazybackup_backup_runs_total{status="success|failed"}` counters.
+`lazybackup_backup_last_run_success` is omitted while a run is in progress,
+and `lazybackup_storage_bytes` only appears after LazyBackup has warmed its
+local storage cache — the endpoint never walks the disk.
+
+Example alert rules:
+
+```yaml
+groups:
+  - name: lazybackup
+    rules:
+      - alert: LazyBackupLastRunFailed
+        expr: lazybackup_backup_enabled == 1 and lazybackup_backup_last_run_success == 0
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "Backup {{ $labels.backup_name }} failed"
+      - alert: LazyBackupOverdue
+        expr: lazybackup_backup_overdue == 1
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "Backup {{ $labels.backup_name }} is overdue"
+```

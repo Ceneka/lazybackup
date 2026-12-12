@@ -152,6 +152,22 @@ describe('planMissedRuns', () => {
     expect(plan[0]?.missedFireTime.toISOString()).toBe('2026-12-09T03:00:00.000Z')
   })
 
+  test('skips linked copies (they run from their parent, not a cron)', () => {
+    const plan = planMissedRuns(
+      [
+        config('parent', '0 3 * * *', new Date('2026-12-01T00:00:00.000Z')),
+        config('copy', '0 0 1 1 *', new Date('2026-12-01T00:00:00.000Z'), {
+          copyOfConfigId: 'parent',
+        }),
+      ],
+      {},
+      now,
+      'UTC'
+    )
+
+    expect(plan.map((item) => item.id)).toEqual(['parent'])
+  })
+
   test('uses the app timezone when planning', () => {
     const ref = new Date('2026-12-10T04:00:00.000Z')
     const at = new Date('2026-12-10T06:30:00.000Z')

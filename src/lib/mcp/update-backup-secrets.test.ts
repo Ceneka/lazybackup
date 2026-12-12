@@ -3,13 +3,21 @@ import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 type Row = Record<string, unknown> | null
 
 let configFixture: Row = null
+let extraFindFirstResults: Row[] = []
+let findFirstCalls = 0
 const updates: Array<Record<string, unknown>> = []
 
 mock.module('@/lib/db', () => ({
   db: {
     query: {
       backupConfigs: {
-        findFirst: async () => configFixture,
+        findFirst: async () => {
+          findFirstCalls += 1
+          // The first lookup is the config being updated; later ones are
+          // linked-copy parent lookups.
+          if (findFirstCalls === 1) return configFixture
+          return extraFindFirstResults.shift() ?? configFixture
+        },
       },
     },
     update: () => ({
@@ -130,6 +138,8 @@ function lastUpdate() {
 
 beforeEach(() => {
   configFixture = null
+  extraFindFirstResults = []
+  findFirstCalls = 0
   updates.length = 0
 })
 
@@ -164,6 +174,7 @@ describe('updateBackupOp secret preservation', () => {
     const result = await updateBackupOp(ctx, 'cfg-1', databaseConfig({ dbPassword: '' }))
 
     expect('isError' in result).toBe(false)
+    if ('isError' in result) console.log(JSON.stringify(result))
     expect(updates).toHaveLength(1)
     expect(lastUpdate().dbPassword).toBe('secret123')
     expect(lastUpdate().instanceBackupPassphrase).toBeNull()
@@ -292,5 +303,77 @@ describe('updateBackupOp secret preservation', () => {
     await updateBackupOp(ctx, 'cfg-1', pathConfig())
 
     expect(lastUpdate().instanceBackupPassphrase).toBeNull()
+  })
+})
+
+describe('updateBackupOp linked copies', () => {
+  test('a partial update keeps the stored parent instead of failing on the schedule', async () => {
+    configFixture = {
+      id: 'copy-1',
+      name: 'Offsite copy',
+      copyOfConfigId: 'parent-1',
+      sourceKind: 'local',
+      sourceType: 'path',
+      sourcePath: 'linked-copy',
+      destinationKind: 'local',
+      destinationPath: '/backups/copy',
+      schedule: '0 0 1 1 *',
+      enabled: true,
+      enableEncryption: false,
+      deleteExtraneous: false,
+      enableVersioning: false,
+      enableFileRetention: false,
+      dbPassword: null,
+      instanceBackupPassphrase: null,
+      preBackupCommands: null,
+    }
+    // defaultParentLookup() reads the parent row through the same findFirst().
+    extraFindFirstResults = [
+      {
+        id: 'parent-1',
+        name: 'Daily web',
+        copyOfConfigId: null,
+        sourceType: 'path',
+        destinationKind: 'local',
+        destinationServerId: null,
+        destinationS3ProfileId: null,
+        destinationPeerId: null,
+        destinationPath: '/backups/web',
+      },
+    ]
+
+    const result = await updateBackupOp(ctx, 'copy-1', {
+      name: 'Renamed copy',
+      destinationPath: '/backups/copy-2',
+    })
+
+    expect('isError' in result).toBe(false)
+    expect(updates).toHaveLength(1)
+    expect(lastUpdate()).toMatchObject({
+      name: 'Renamed copy',
+      destinationPath: '/backups/copy-2',
+      copyOfConfigId: 'parent-1',
+    })
+  })
+
+  test('a different copyOfConfigId is still rejected', async () => {
+    configFixture = {
+      id: 'copy-1',
+      copyOfConfigId: 'parent-1',
+      sourceType: 'path',
+      dbPassword: null,
+      instanceBackupPassphrase: null,
+      preBackupCommands: null,
+      enabled: false,
+    }
+
+    const result = await updateBackupOp(ctx, 'copy-1', {
+      name: 'Renamed copy',
+      destinationPath: '/backups/copy-2',
+      copyOfConfigId: 'parent-2',
+    })
+
+    expect('isError' in result).toBe(true)
+    expect(updates).toHaveLength(0)
   })
 })

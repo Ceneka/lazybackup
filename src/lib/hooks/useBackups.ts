@@ -18,6 +18,13 @@ export type LastValidation = {
 // Type definitions
 export interface Backup {
   id: string
+  /** Linked copy: parent config id (absent on normal backups). */
+  copyOfConfigId?: string | null
+  /** List/detail summary of a copy's parent. */
+  parentName?: string | null
+  parent?: { id: string; name: string } | null
+  /** Parent configs: linked copies that run after this one. */
+  copies?: BackupCopySummary[]
   sourceKind?: 'local' | 'server' | 's3' | 'git'
   serverId?: string | null
   sourceS3ProfileId?: string | null
@@ -52,8 +59,14 @@ export interface Backup {
   enabled: boolean
   enableEncryption?: boolean
   deleteExtraneous?: boolean
+  /** Optional transfer cap in KiB/s; null/undefined = unlimited. */
+  bandwidthLimitKbps?: number | null
   enableVersioning?: boolean
   versionsToKeep?: number
+  versionRetentionMode?: 'count' | 'gfs' | null
+  gfsKeepDaily?: number | null
+  gfsKeepWeekly?: number | null
+  gfsKeepMonthly?: number | null
   enableFileRetention?: boolean
   retentionMaxAge?: number
   retentionMaxAgeUnit?: 'days' | 'months'
@@ -95,6 +108,18 @@ export interface Backup {
   updatedAt: string
   lastValidation?: LastValidation | null
   /** Newest history row (status, timing, short error) for list/detail health. */
+  latestRun?: LatestRunSummary | null
+}
+
+export interface BackupCopySummary {
+  id: string
+  name: string
+  enabled: boolean
+  destinationKind?: 'local' | 'server' | 's3' | 'peer' | null
+  destinationServerId?: string | null
+  destinationS3ProfileId?: string | null
+  destinationPeerId?: string | null
+  destinationPath: string
   latestRun?: LatestRunSummary | null
 }
 

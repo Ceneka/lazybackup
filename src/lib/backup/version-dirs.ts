@@ -1,50 +1,68 @@
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import {
+  normalizeVersionRetention,
+  selectVersionsToKeep,
+  type VersionCandidate,
+  type VersionRetentionInput,
+} from './gfs-retention';
+import {
+  compareVersionDirNames,
+  formatVersionDirName,
+  parseVersionDirName,
+} from './version-names';
 
-/**
- * Version folder names: `YYYY-MM-DD_HH-mm-ss` plus an optional collision
- * suffix (`-2`, `-3`, …) when the same second is reused (parallel runs,
- * DST fall-back).
- */
-export const VERSION_DIR_PATTERN =
-  /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d+)?$/;
+export {
+  VERSION_DIR_BASE_PATTERN,
+  VERSION_DIR_PATTERN,
+  compareVersionDirNames,
+  formatVersionDirName,
+  parseVersionDirName,
+  type ParsedVersionDirName,
+} from './version-names';
 
-export const VERSION_DIR_BASE_PATTERN =
-  /^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})(?:-(\d+))?$/;
-
-export type ParsedVersionDirName = {
-  /** YYYY-MM-DD_HH-mm-ss */
-  base: string;
-  /** 1 for the unsuffixed folder, 2+ for `-2`, `-3`, … */
-  ordinal: number;
+export type VersionDirRetentionOptions = {
+  /** The folder this run just wrote (or reused): never delete it. */
+  protectedNames?: Iterable<string>;
+  /** App timezone for GFS calendar boundaries. */
+  timeZone?: string;
 };
 
-export function parseVersionDirName(name: string): ParsedVersionDirName | null {
-  const match = VERSION_DIR_BASE_PATTERN.exec(name);
-  if (!match?.[1]) return null;
-  const parsedOrdinal = match[2] ? Number(match[2]) : 1;
-  return {
-    base: match[1],
-    ordinal: Number.isSafeInteger(parsedOrdinal) && parsedOrdinal > 0 ? parsedOrdinal : 1,
-  };
-}
+export type VersionDirCandidate = string | VersionCandidate;
 
-/** Name for the `ordinal`-th version folder created in the same second. */
-export function formatVersionDirName(timestamp: string, ordinal = 1): string {
-  return ordinal > 1 ? `${timestamp}-${ordinal}` : timestamp;
+function asVersionCandidate(value: VersionDirCandidate): VersionCandidate {
+  return typeof value === 'string' ? { name: value } : value;
 }
 
 /**
- * Ascending chronological order. Falls back to a plain string compare for
- * names that do not look like version folders.
+ * Names to delete for either retention mode, so count and smart (GFS)
+ * pruning share one implementation. Count mode delegates to the historical
+ * newest-N selection; GFS keeps the union of daily/weekly/monthly picks.
  */
-export function compareVersionDirNames(a: string, b: string): number {
-  const parsedA = parseVersionDirName(a);
-  const parsedB = parseVersionDirName(b);
-  if (!parsedA || !parsedB) return a.localeCompare(b);
-  if (parsedA.base !== parsedB.base) return parsedA.base < parsedB.base ? -1 : 1;
-  return parsedA.ordinal - parsedB.ordinal;
+export function selectVersionDirNamesToDeleteByPolicy(
+  versions: readonly VersionDirCandidate[],
+  retention: VersionRetentionInput,
+  options: VersionDirRetentionOptions = {}
+): string[] {
+  const policy = normalizeVersionRetention(retention);
+  const versionCandidates = versions
+    .map(asVersionCandidate)
+    .filter((version) => parseVersionDirName(version.name) !== null);
+  const names = versionCandidates.map((version) => version.name);
+
+  if (policy.mode === 'count') {
+    return selectVersionDirNamesToDelete(names, policy.versionsToKeep, options.protectedNames);
+  }
+
+  const keep = new Set(
+    selectVersionsToKeep(versionCandidates, policy, options.timeZone)
+  );
+  const available = new Set(names);
+  for (const name of options.protectedNames ?? []) {
+    if (available.has(name)) keep.add(name);
+  }
+  return names.sort(compareVersionDirNames).reverse().filter((name) => !keep.has(name));
 }
 
 /**
@@ -135,13 +153,14 @@ export async function createUniqueLocalVersionDir(
 }
 
 /**
- * Delete local version folders beyond `versionsToKeep`. Returns the deleted
- * absolute paths so callers can flag their history rows as removed.
+ * Delete local version folders outside the retention policy (newest N, or the
+ * smart daily/weekly/monthly union). Returns the deleted absolute paths so
+ * callers can flag their history rows as removed.
  */
 export async function cleanupLocalVersionDirs(
   baseDir: string,
-  versionsToKeep: number,
-  options: { protectedNames?: Iterable<string> } = {}
+  retention: VersionRetentionInput,
+  options: VersionDirRetentionOptions = {}
 ): Promise<string[]> {
   try {
     const expandedBaseDir = path.resolve(expandHome(baseDir));
@@ -159,10 +178,10 @@ export async function cleanupLocalVersionDirs(
       .filter((entry) => entry.isDirectory() && parseVersionDirName(entry.name) !== null)
       .map((entry) => entry.name);
 
-    const toDelete = selectVersionDirNamesToDelete(
+    const toDelete = selectVersionDirNamesToDeleteByPolicy(
       versionDirs,
-      versionsToKeep,
-      options.protectedNames
+      retention,
+      options
     );
     const deleted: string[] = [];
 

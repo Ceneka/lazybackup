@@ -1,0 +1,196 @@
+import { describe, expect, test } from 'bun:test'
+import {
+  escapeLabelValue,
+  formatPrometheusValue,
+  renderPrometheusMetrics,
+  type BackupMetricsInput,
+  type MetricsSnapshot,
+} from './prometheus'
+
+function backup(over: Partial<BackupMetricsInput> = {}): BackupMetricsInput {
+  return {
+    id: 'cfg-1',
+    name: 'Nightly',
+    enabled: true,
+    overdue: false,
+    running: false,
+    lastRunAtMs: Date.UTC(2026, 0, 2, 3, 4, 5),
+    lastRunSuccess: true,
+    lastSuccessAtMs: Date.UTC(2026, 0, 2, 2, 0, 0),
+    lastDurationSeconds: 61.5,
+    lastSizeBytes: 1024,
+    runsSuccess: 4,
+    runsFailed: 1,
+    ...over,
+  }
+}
+
+function render(over: Partial<MetricsSnapshot> = {}): string {
+  return renderPrometheusMetrics({
+    version: '0.7.0',
+    backups: [backup()],
+    storageBytes: null,
+    ...over,
+  })
+}
+
+describe('escapeLabelValue', () => {
+  test('escapes backslash, double quote and newline', () => {
+    expect(escapeLabelValue('a\\b"c\nd')).toBe('a\\\\b\\"c\\nd')
+  })
+
+  test('leaves ordinary labels untouched', () => {
+    expect(escapeLabelValue('prod-nightly (eu)')).toBe('prod-nightly (eu)')
+  })
+})
+
+describe('formatPrometheusValue', () => {
+  test('formats integers and fractional seconds', () => {
+    expect(formatPrometheusValue(1)).toBe('1')
+    expect(formatPrometheusValue(61.5)).toBe('61.5')
+  })
+
+  test('formats special floats the exposition format understands', () => {
+    expect(formatPrometheusValue(Number.NaN)).toBe('NaN')
+    expect(formatPrometheusValue(Infinity)).toBe('+Inf')
+    expect(formatPrometheusValue(-Infinity)).toBe('-Inf')
+  })
+})
+
+describe('renderPrometheusMetrics', () => {
+  test('starts with HELP/TYPE metadata and a versioned info gauge', () => {
+    const body = render()
+    expect(body).toStartWith('# HELP lazybackup_info ')
+    expect(body).toContain('# TYPE lazybackup_info gauge')
+    expect(body).toContain('lazybackup_info{version="0.7.0"} 1')
+    expect(body.endsWith('\n')).toBe(true)
+  })
+
+  test('renders per-backup gauges, timestamps and counters', () => {
+    const b = backup()
+    const body = render()
+    const run = Math.floor((b.lastRunAtMs as number) / 1000)
+    const success = Math.floor((b.lastSuccessAtMs as number) / 1000)
+
+    expect(body).toContain(
+      'lazybackup_backup_enabled{backup_id="cfg-1",backup_name="Nightly"} 1'
+    )
+    expect(body).toContain(
+      'lazybackup_backup_overdue{backup_id="cfg-1",backup_name="Nightly"} 0'
+    )
+    expect(body).toContain(
+      'lazybackup_backup_running{backup_id="cfg-1",backup_name="Nightly"} 0'
+    )
+    expect(body).toContain(
+      `lazybackup_backup_last_run_timestamp_seconds{backup_id="cfg-1",backup_name="Nightly"} ${run}`
+    )
+    expect(body).toContain(
+      `lazybackup_backup_last_success_timestamp_seconds{backup_id="cfg-1",backup_name="Nightly"} ${success}`
+    )
+    expect(body).toContain(
+      'lazybackup_backup_last_run_success{backup_id="cfg-1",backup_name="Nightly"} 1'
+    )
+    expect(body).toContain(
+      'lazybackup_backup_last_duration_seconds{backup_id="cfg-1",backup_name="Nightly"} 61.5'
+    )
+    expect(body).toContain(
+      'lazybackup_backup_last_size_bytes{backup_id="cfg-1",backup_name="Nightly"} 1024'
+    )
+
+    expect(body).toContain('# TYPE lazybackup_backup_runs_total counter')
+    expect(body).toContain(
+      'lazybackup_backup_runs_total{backup_id="cfg-1",backup_name="Nightly",status="success"} 4'
+    )
+    expect(body).toContain(
+      'lazybackup_backup_runs_total{backup_id="cfg-1",backup_name="Nightly",status="failed"} 1'
+    )
+  })
+
+  test('escapes label values in every family', () => {
+    const body = render({
+      backups: [backup({ name: 'prod "db"\\nightly\ncopy' })],
+    })
+    expect(body).toContain('backup_name="prod \\"db\\"\\\\nightly\\ncopy"')
+  })
+
+  test('omits last-run series that were never recorded', () => {
+    const body = render({
+      backups: [
+        backup({
+          lastRunAtMs: null,
+          lastRunSuccess: null,
+          lastSuccessAtMs: null,
+          lastDurationSeconds: null,
+          lastSizeBytes: null,
+          runsSuccess: 0,
+          runsFailed: 0,
+        }),
+      ],
+    })
+
+    expect(body).toContain('# HELP lazybackup_backup_last_run_timestamp_seconds ')
+    expect(body).not.toContain('lazybackup_backup_last_run_timestamp_seconds{')
+    expect(body).not.toContain('lazybackup_backup_last_success_timestamp_seconds{')
+    expect(body).not.toContain('lazybackup_backup_last_run_success{')
+    expect(body).not.toContain('lazybackup_backup_last_duration_seconds{')
+    expect(body).not.toContain('lazybackup_backup_last_size_bytes{')
+
+    // Zero-valued counters are still published so alerts can use increase().
+    expect(body).toContain('status="success"} 0')
+    expect(body).toContain('status="failed"} 0')
+  })
+
+  test('omits last-run success while the latest run is still running', () => {
+    const body = render({
+      backups: [backup({ running: true, lastRunSuccess: null })],
+    })
+    expect(body).toContain(
+      'lazybackup_backup_running{backup_id="cfg-1",backup_name="Nightly"} 1'
+    )
+    expect(body).not.toContain('lazybackup_backup_last_run_success{')
+    // The previous finished run still reports duration and size.
+    expect(body).toContain('lazybackup_backup_last_duration_seconds{')
+  })
+
+  test('reports a failed last run as 0 and an overdue backup as 1', () => {
+    const body = render({
+      backups: [
+        backup({ overdue: true, lastRunSuccess: false, enabled: true }),
+      ],
+    })
+    expect(body).toContain(
+      'lazybackup_backup_overdue{backup_id="cfg-1",backup_name="Nightly"} 1'
+    )
+    expect(body).toContain(
+      'lazybackup_backup_last_run_success{backup_id="cfg-1",backup_name="Nightly"} 0'
+    )
+  })
+
+  test('includes storage bytes only when the cache holds a value', () => {
+    expect(render()).not.toContain('lazybackup_storage_bytes')
+    const withStorage = render({ storageBytes: 987654 })
+    expect(withStorage).toContain('# TYPE lazybackup_storage_bytes gauge')
+    expect(withStorage).toContain('lazybackup_storage_bytes 987654')
+  })
+
+  test('emits HELP and TYPE for every family', () => {
+    const body = render({ storageBytes: 1 })
+    const names = [
+      'lazybackup_info',
+      'lazybackup_backup_enabled',
+      'lazybackup_backup_overdue',
+      'lazybackup_backup_running',
+      'lazybackup_backup_last_run_timestamp_seconds',
+      'lazybackup_backup_last_success_timestamp_seconds',
+      'lazybackup_backup_last_run_success',
+      'lazybackup_backup_last_duration_seconds',
+      'lazybackup_backup_last_size_bytes',
+      'lazybackup_backup_runs_total',
+      'lazybackup_storage_bytes',
+    ]
+    for (const name of names) {
+      expect(body).toContain(`# HELP ${name} `)
+      expect(body).toContain(`# TYPE ${name} `)
+    }
+  })
+})

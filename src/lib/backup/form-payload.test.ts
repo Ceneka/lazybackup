@@ -29,8 +29,13 @@ function makeFormData(overrides: Partial<BackupFormData> = {}): BackupFormData {
     enabled: true,
     enableEncryption: false,
     deleteExtraneous: false,
+    bandwidthLimitMbps: '',
     enableVersioning: false,
     versionsToKeep: 5,
+    versionRetentionMode: 'count',
+    gfsKeepDaily: 7,
+    gfsKeepWeekly: 4,
+    gfsKeepMonthly: 12,
     enableFileRetention: false,
     retentionMaxAge: 30,
     retentionMaxAgeUnit: 'days',
@@ -74,6 +79,47 @@ describe('formDataToPayload preBackupCommands', () => {
         makeFormData({ sourceType: 'lazybackup_instance', preBackupCommands: value })
       ).preBackupCommands
     ).toBeNull();
+  });
+});
+
+describe('formDataToPayload bandwidth limit', () => {
+  test('converts MB/s to KiB/s and empty means unlimited', () => {
+    expect(formDataToPayload(makeFormData({ bandwidthLimitMbps: '2.5' })).bandwidthLimitKbps).toBe(
+      2560
+    );
+    expect(formDataToPayload(makeFormData({ bandwidthLimitMbps: '' })).bandwidthLimitKbps).toBeNull();
+    expect(formDataToPayload(makeFormData({ bandwidthLimitMbps: '0' })).bandwidthLimitKbps).toBeNull();
+  });
+});
+
+describe('formDataToPayload linked copies', () => {
+  test('forwards bandwidth and smart-retention fields with the parent id', () => {
+    const payload = formDataToPayload(
+      makeFormData({
+        name: 'Offsite copy',
+        destinationPath: '/backups/copy',
+        bandwidthLimitMbps: '1.5',
+        enableVersioning: true,
+        versionRetentionMode: 'gfs',
+        gfsKeepDaily: 3,
+        gfsKeepWeekly: 2,
+        gfsKeepMonthly: 1,
+      }),
+      'parent-1'
+    );
+
+    expect(payload).toMatchObject({
+      copyOfConfigId: 'parent-1',
+      name: 'Offsite copy',
+      destinationPath: '/backups/copy',
+      sourcePath: 'linked-copy',
+      bandwidthLimitKbps: 1536,
+      enableVersioning: true,
+      versionRetentionMode: 'gfs',
+      gfsKeepDaily: 3,
+      gfsKeepWeekly: 2,
+      gfsKeepMonthly: 1,
+    });
   });
 });
 

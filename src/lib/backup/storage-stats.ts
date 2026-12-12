@@ -280,6 +280,14 @@ export function markBackupStorageStatsDirty(): void {
   storageStatsCache().dirty = true
 }
 
+/**
+ * Cached totals without ever starting a walk (metrics, cheap reads).
+ * Null until a walk has finished in this process.
+ */
+export function peekBackupStorageStats(): BackupStorageStats | null {
+  return storageStatsCache().value
+}
+
 /** Startup: walk once in the background and mark stale whenever a backup finishes. */
 export function watchBackupStorageStats(): void {
   const cache = storageStatsCache()

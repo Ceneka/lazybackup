@@ -1,5 +1,5 @@
 import { CronJob } from 'cron';
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { db } from '../db';
 import { backupConfigs } from '../db/schema';
 import { getAppTimezone } from '../settings/timezone';
@@ -11,9 +11,13 @@ const activeJobs = new Map<string, CronJob>();
 export async function initializeScheduler() {
   console.log('Initializing backup scheduler...');
   
-  // Get all enabled backup configurations
+  // Get all enabled backup configurations (linked copies run from their parent,
+  // never on their own cron).
   const configs = await db.query.backupConfigs.findMany({
-    where: eq(backupConfigs.enabled, true),
+    where: and(
+      eq(backupConfigs.enabled, true),
+      isNull(backupConfigs.copyOfConfigId)
+    ),
     with: {
       server: true,
       destinationServer: true,
@@ -82,6 +86,12 @@ export async function scheduleBackup(config: any, timeZone?: string) {
   // Cancel existing job if it exists
   stopBackup(config.id);
 
+  // Linked copies are triggered by their parent run; never register a cron job
+  // (even a valid placeholder schedule would otherwise fire once a year).
+  if (config.copyOfConfigId) {
+    return;
+  }
+
   const tz = timeZone ?? (await getAppTimezone());
   
   // Create a new cron job in the configured app timezone
@@ -114,10 +124,13 @@ export async function runBackup(config: any) {
   let historyEntry;
   try {
     // Create a backup history record under the same lock as manual runs so two
-    // starts cannot both pass the running check.
+    // starts cannot both pass the running check. A parent also waits while a
+    // linked copy is still reading its output.
     const { createBackupHistoryEntry } = await import('../backup/history');
+    const { assertLinkedCopiesIdle } = await import('../backup/linked-copy-runner');
     historyEntry = await withBackupStartLock(config.id, async () => {
       await assertCanStartBackup(config.id);
+      await assertLinkedCopiesIdle(config.id);
       return createBackupHistoryEntry(config.id, { backupName: config.name });
     });
   } catch (error) {

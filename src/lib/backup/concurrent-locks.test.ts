@@ -118,6 +118,42 @@ describe('restore locks', () => {
     await assertCanStartBackup('cfg-1');
   });
 
+  test('a copy restore reserves the parent config (and vice versa)', async () => {
+    const release = await beginRestore({
+      historyId: 'h-copy',
+      configId: 'copy-1',
+      relatedConfigIds: ['parent-1'],
+    });
+    try {
+      // The copy run writes the parent's source: starting the parent is refused.
+      await expect(assertCanStartBackup('parent-1')).rejects.toBeInstanceOf(
+        RestoreRunningForBackupError
+      );
+      // Another restore of the same parent target is refused too.
+      await expect(
+        beginRestore({ historyId: 'h-parent-restore', configId: 'parent-1' })
+      ).rejects.toBeInstanceOf(RestoreAlreadyRunningError);
+    } finally {
+      release();
+    }
+
+    await assertCanStartBackup('parent-1');
+  });
+
+  test('restoring a copy is refused while the parent backup runs', async () => {
+    runningRows = [
+      { id: 'hist-parent-run', status: 'running', startTime: new Date(Date.now() - 1000) },
+    ];
+
+    await expect(
+      beginRestore({
+        historyId: 'h-copy-restore',
+        configId: 'copy-1',
+        relatedConfigIds: ['parent-1'],
+      })
+    ).rejects.toBeInstanceOf(BackupRunningForRestoreError);
+  });
+
   test('conflict helper recognises both backup-start conflicts', () => {
     expect(isBackupStartConflictError(new RestoreRunningForBackupError('h'))).toBe(true);
   });

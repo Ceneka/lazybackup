@@ -2,19 +2,22 @@ import {
   DeleteObjectsCommand,
   GetObjectCommand,
   HeadBucketCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
-import { createReadStream, createWriteStream } from 'fs';
+import { createWriteStream } from 'fs';
 import fs from 'fs/promises';
 import http from 'http';
 import https from 'https';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
+import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
+import { createThrottledReadStream } from '@/lib/net/throttle';
 import {
   selectFilesToDelete,
   isBackupArtifactFileName,
@@ -226,40 +229,181 @@ export async function deletePrefix(
   );
 }
 
+/** Base64 form of a SHA-256 hex digest, as S3's `ChecksumSHA256` expects. */
+export function sha256HexToBase64(hex: string): string {
+  const normalized = hex.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normalized)) {
+    throw new Error('Invalid SHA-256 hex digest');
+  }
+  return Buffer.from(normalized, 'hex').toString('base64');
+}
+
+/**
+ * True when an upload error means the S3-compatible provider does not accept
+ * (or implement) the checksum headers we sent, not that the bytes were bad.
+ * Digest mismatches must keep failing the run.
+ */
+export function isChecksumUnsupportedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const value = error as {
+    name?: unknown;
+    Code?: unknown;
+    message?: unknown;
+    $metadata?: { httpStatusCode?: unknown };
+  };
+  const name =
+    typeof value.name === 'string'
+      ? value.name
+      : typeof value.Code === 'string'
+        ? value.Code
+        : '';
+  const message = typeof value.message === 'string' ? value.message : '';
+  const text = `${name} ${message}`.trim();
+  if (!text) return false;
+
+  // A checksum that was accepted but does not match the body is corruption
+  // (or a broken provider): retrying without integrity would hide it.
+  if (/mismatch|does not match|did not match|bad ?digest|invalid ?digest/i.test(text)) {
+    return false;
+  }
+
+  const mentionsChecksum = /checksum|x-amz-checksum|x-amz-sdk-checksum/i.test(text);
+  const mentionsHeader = /\bheader\b/i.test(text);
+  if (value.$metadata?.httpStatusCode === 501) {
+    return mentionsChecksum || mentionsHeader;
+  }
+  if (!mentionsChecksum && !mentionsHeader) return false;
+  return /not\s+implement|unsupported|not\s+supported|invalid|unexpected|unknown|not\s+allowed|unrecognized|malformed|doesn'?t support|does not support/i.test(
+    text
+  );
+}
+
+export type S3UploadVerification =
+  /** Object checksum (and size) matched. */
+  | 'checksum'
+  /** Provider ignored/rejected checksums; only the landed size was verified. */
+  | 'size'
+  /** Provider did not report a size on HEAD either. */
+  | 'none';
+
 export async function uploadFile(
   profile: S3ProfileConfig,
   localFilePath: string,
-  key: string
-): Promise<{ key: string; size: number }> {
+  key: string,
+  options?: {
+    /** Expected SHA-256 (hex) of the bytes being uploaded. */
+    sha256Hex?: string | null;
+    /** HEAD the object after upload (default true). */
+    verifyLanded?: boolean;
+    bandwidthLimitKbps?: number | null;
+  }
+): Promise<{ key: string; size: number; verification: S3UploadVerification }> {
   profile = normalizeS3ProfileFields(profile);
   const client = await createS3Client(profile);
   const stat = await fs.stat(localFilePath);
-  const body = createReadStream(localFilePath);
-  try {
-    if (stat.size > 5 * 1024 * 1024) {
-      const upload = new Upload({
-        client,
-        params: {
-          Bucket: profile.bucket,
-          Key: key,
-          Body: body,
-        },
-      });
-      await upload.done();
-    } else {
-      await client.send(
-        new PutObjectCommand({
-          Bucket: profile.bucket,
-          Key: key,
-          Body: body,
-          ContentLength: stat.size,
-        })
-      );
+  const expectedSha256 = options?.sha256Hex?.trim().toLowerCase() || null;
+  const multipart = stat.size > 5 * 1024 * 1024;
+  let checksumsRejected = false;
+
+  const push = async (withChecksum: boolean) => {
+    const body = createThrottledReadStream(
+      localFilePath,
+      options?.bandwidthLimitKbps != null
+        ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)
+        : null
+    );
+    try {
+      if (multipart) {
+        const upload = new Upload({
+          client,
+          params: {
+            Bucket: profile.bucket,
+            Key: key,
+            Body: body,
+            ...(withChecksum ? { ChecksumAlgorithm: 'SHA256' as const } : {}),
+          },
+        });
+        await upload.done();
+      } else {
+        await client.send(
+          new PutObjectCommand({
+            Bucket: profile.bucket,
+            Key: key,
+            Body: body,
+            ContentLength: stat.size,
+            ...(withChecksum && expectedSha256
+              ? { ChecksumSHA256: sha256HexToBase64(expectedSha256) }
+              : {}),
+          })
+        );
+      }
+    } catch (error) {
+      body.destroy();
+      throw error;
     }
+  };
+
+  try {
+    const wantChecksum = Boolean(expectedSha256);
+    if (wantChecksum) {
+      try {
+        await push(true);
+      } catch (error) {
+        if (!isChecksumUnsupportedError(error)) throw error;
+        // Older MinIO / B2 / Garage reject x-amz-checksum-*; the object was not
+        // stored, so retry once without integrity headers.
+        checksumsRejected = true;
+        await push(false);
+      }
+    } else {
+      await push(false);
+    }
+
+    let verification: S3UploadVerification = wantChecksum && !checksumsRejected ? 'checksum' : 'size';
+    if (options?.verifyLanded !== false) {
+      let head: { ContentLength?: number; ChecksumSHA256?: string } = {};
+      try {
+        head = await client.send(
+          new HeadObjectCommand({ Bucket: profile.bucket, Key: key })
+        );
+      } catch (error) {
+        // Write-only credentials (e.g. a B2/R2 key without read) cannot HEAD
+        // what they just wrote. The upload itself succeeded, so keep the run
+        // and report what was actually verified instead of failing it.
+        const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata
+          ?.httpStatusCode;
+        if (status !== 403) throw error;
+      }
+      if (typeof head.ContentLength === 'number') {
+        if (head.ContentLength !== stat.size) {
+          throw new Error(
+            `S3 upload verification failed for s3://${profile.bucket}/${key}: ` +
+              `expected ${stat.size} bytes, the object has ${head.ContentLength}`
+          );
+        }
+      } else if (verification !== 'checksum') {
+        verification = 'none';
+      }
+      // A single PutObject can echo the full-object digest; multipart HEAD
+      // returns a composite digest, so only compare the simple upload.
+      if (
+        verification === 'checksum' &&
+        !multipart &&
+        expectedSha256 &&
+        typeof head.ChecksumSHA256 === 'string'
+      ) {
+        if (head.ChecksumSHA256 !== sha256HexToBase64(expectedSha256)) {
+          throw new Error(
+            `S3 upload verification failed for s3://${profile.bucket}/${key}: ` +
+              'stored SHA-256 checksum does not match the archive'
+          );
+        }
+      }
+    }
+    return { key, size: stat.size, verification };
   } finally {
     client.destroy();
   }
-  return { key, size: stat.size };
 }
 
 export type S3UploadDirectoryResult = {
@@ -303,7 +447,8 @@ export async function listLocalFilesForS3Upload(rootDir: string): Promise<{
 export async function uploadDirectory(
   profile: S3ProfileConfig,
   localDir: string,
-  prefix: string
+  prefix: string,
+  options?: { bandwidthLimitKbps?: number | null }
 ): Promise<S3UploadDirectoryResult> {
   const { files, skippedSymlinks } = await listLocalFilesForS3Upload(localDir);
   const basePrefix = normalizeS3Prefix(prefix);
@@ -311,7 +456,9 @@ export async function uploadDirectory(
   for (const file of files) {
     const rel = path.relative(localDir, file).split(path.sep).join('/');
     const key = joinS3Key(basePrefix, rel);
-    const result = await uploadFile(profile, file, key);
+    // Plain path trees are not archive landings: skipping the per-file HEAD
+    // keeps a 10 000-file upload from issuing 10 000 extra requests.
+    const result = await uploadFile(profile, file, key, { ...options, verifyLanded: false });
     totalSize += result.size;
   }
   return { fileCount: files.length, totalSize, skippedSymlinks };

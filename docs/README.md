@@ -9,7 +9,7 @@
 | [Security](../SECURITY.md) | Hardening checklist, operator notes, reporting vulnerabilities |
 | [Docker volumes](./docker-volumes.md) | Backing up volumes, same-host setups, restore behaviour |
 | [Bro Space](./bro-space.md) | Peer storage with a friend, LazyBro, Tailscale behind CGNAT |
-| [MCP and API tokens](./mcp.md) | Connecting agents, token permissions |
+| [MCP and API tokens](./mcp.md) | Connecting agents, token permissions, Prometheus metrics |
 | [Notifications](./notifications.md) | Failure webhooks and success pings |
 | [HTTP API notes](./api.md) | Secret redaction, conventions, CSRF rules |
 

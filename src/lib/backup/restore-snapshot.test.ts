@@ -3,6 +3,7 @@ import {
   buildRestoreSnapshot,
   effectiveRestoreConfig,
   parseRestoreSnapshot,
+  resolveDbRestoreConnection,
   restoreDefaultsFromSnapshot,
   snapshotDiffersFromConfig,
 } from './restore-snapshot';
@@ -208,5 +209,89 @@ describe('database connection in the restore snapshot', () => {
     const effective = effectiveRestoreConfig(parsed, { ...runConfig, dbHost: 'db-new.internal' });
     expect(effective.dbHost).toBe('db-new.internal');
     expect(snapshotDiffersFromConfig(parsed!, { ...runConfig, dbHost: 'db-new.internal' })).toBe(false);
+  });
+});
+
+describe('resolveDbRestoreConnection for linked copies', () => {
+  const copyRow = {
+    dbEngine: null,
+    dbClient: null,
+    dbContainer: null,
+    dbHost: null,
+    dbPort: null,
+    dbUser: null,
+    dbPassword: null,
+  };
+  const parentRow = {
+    dbEngine: 'postgres',
+    dbClient: 'docker',
+    dbContainer: 'pg-parent',
+    dbHost: 'db-parent.internal',
+    dbPort: 5433,
+    dbUser: 'app',
+    dbPassword: 'parent-secret',
+  };
+
+  test('uses the parent password (never snapshotted) and fills legacy db fields', () => {
+    // A legacy parent snapshot without connection fields: effective falls back
+    // to the copy row (all null), so the parent row must supply the values.
+    const snapshot = {
+      ...buildRestoreSnapshot({
+        sourceKind: 'server',
+        sourceType: 'database',
+        serverId: 's1',
+        sourcePath: 'appdb',
+        dbEngine: 'postgres',
+        destinationKind: 'local',
+        destinationPath: '/backups/app',
+      }),
+    } as Record<string, unknown>;
+    delete snapshot.dbHost;
+    delete snapshot.dbPort;
+    delete snapshot.dbUser;
+    delete snapshot.dbClient;
+    delete snapshot.dbContainer;
+    const parsed = parseRestoreSnapshot(snapshot)!;
+    const effective = effectiveRestoreConfig(parsed, copyRow as never);
+    expect(
+      resolveDbRestoreConnection({ effective, config: copyRow, parent: parentRow })
+    ).toEqual(parentRow);
+  });
+
+  test('snapshot values win over both configs; the parent only adds the password', () => {
+    const live = { ...parentRow, dbHost: 'live.internal', dbPassword: 'live-secret' };
+    const effective = effectiveRestoreConfig(
+      buildRestoreSnapshot({
+        sourceKind: 'server',
+        sourceType: 'database',
+        serverId: 's1',
+        sourcePath: 'appdb',
+        dbEngine: 'postgres',
+        dbHost: 'db-run.internal',
+        dbPort: 5432,
+        dbUser: 'run-user',
+        dbClient: 'native',
+        dbContainer: null,
+        destinationKind: 'local',
+        destinationPath: '/backups/app',
+      }),
+      live as never
+    );
+    const resolved = resolveDbRestoreConnection({
+      effective,
+      config: live,
+      parent: parentRow,
+    });
+    expect(resolved.dbHost).toBe('db-run.internal');
+    expect(resolved.dbUser).toBe('run-user');
+    expect(resolved.dbPassword).toBe('parent-secret');
+  });
+
+  test('a normal run keeps its live password', () => {
+    const live = { ...parentRow, dbPassword: 'live-secret' };
+    const effective = effectiveRestoreConfig(null, live as never);
+    expect(
+      resolveDbRestoreConnection({ effective, config: live }).dbPassword
+    ).toBe('live-secret');
   });
 });

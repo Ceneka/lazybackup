@@ -10,8 +10,10 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Database dumps** — Postgres / MySQL / MariaDB → `.sql.gz` (native client or `docker exec`); SQLite → `.sqlite.gz` (Bun `VACUUM INTO`, `sqlite3 .backup`, or a clearly-warned `cp` fallback); restore from History. A server source compresses on the server and **streams the dump straight to LazyBackup over SSH** — no dump file is written in the source's `/tmp`, only a one-byte pipeline status file and a `0600` password file (SQLite still needs a short-lived snapshot there because `.backup`/`VACUUM INTO` write a file; it is deleted afterwards). Dumps land `0600`; an unencrypted local destination is written directly (no second temp copy), other destinations stage in the host's temp directory. Remote restores stream the stored archive into the database client over SSH.
 - **S3 profiles** — Source prefixes and destination prefixes for path trees and archives; bucket names and endpoints validated on save
 - **Git repositories** — Connections → Git; clone `--mirror` with a vault SSH key (or public HTTPS) and land `.tar.gz` anywhere; unreachable hosts fail in ~20 s
-- **Versioned backups** — Optional timestamped snapshots with automatic count-based retention
+- **Versioned backups** — Optional timestamped snapshots with **count** retention (keep the newest N copies) or **smart** retention (keep the newest copy of each of the last N days, ISO weeks and months; restic-style, prunes after a successful run)
 - **File retention** — Optional age-based cleanup for dump-style destinations (keep a minimum number of files); mutually exclusive with versioning
+- **Bandwidth limit** — Optional per-backup cap in MB/s so a run does not saturate your uplink. It throttles rsync/scp path copies, archive uploads to S3, Bro Space and SSH destinations, and streamed Docker-volume/database archives; restores always run unlimited
+- **Linked copies (3-2-1)** — "Also copy to…" re-lands a backup's latest successful output to a second destination after every run, with its own encryption, retention, history and restore. A failing copy never affects the parent
 - **Automated scheduling** — In-process cron scheduler; set an app timezone so schedules run when you expect. Optional *Run missed backups after startup* replays runs skipped while the host was down, one at a time
 - **History & dashboard** — Track runs, view logs, next run times, storage usage, and success rates; run logs keep the last 512 KiB (tail + truncation marker)
 - **Restore** — One-click restore of paths, volumes, databases and Git mirrors from History, back to the source or onto another host; artifacts on S3, Bro or an SSH destination are pulled first, and SSH-destination pulls need key auth
@@ -25,3 +27,56 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Passkeys** — WebAuthn login alongside or instead of the app password (Settings → General)
 - **Bro Space** — Share encrypted backup space with a friend (Settings → Bro). Invite them to install **LazyBro**, or pair with another LazyBackup.
 - **Update check** — Settings shows the running version and whether a newer GitHub release exists
+
+## Integrity checks
+
+Archive backups are verified during the run, not only on restore day:
+
+- **Before landing** — the freshly packed plaintext archive is streamed through gzip, and `.tar.gz` archives also have every tar header walked. A truncated or corrupt archive fails the run with `Archive self-test failed: …`; nothing broken is encrypted, uploaded, or renamed into place. Instance backups are tested before the passphrase wrap.
+- **S3** — uploads send a SHA-256 checksum, then `HEAD` the object and compare its size (and the stored checksum for a single-part upload). Providers that reject checksum headers (older MinIO, B2, Garage, …) are retried once without them and verified by size; the run log says so.
+- **SSH destinations** — the pushed file is re-read with `sha256sum` (fallback `shasum -a 256`) through the existing SSH control session. A mismatch fails the run; a destination with neither tool logs `Remote checksum not verified (no sha256sum/shasum)` and continues.
+- **Bro Space** — direct uploads send the digest in `X-Lazybro-Sha256`; mailbox deliveries are already confirmed end to end by the ACK checksum.
+
+Each check leaves one compact `Verified: …` line in the run log. Plain path trees (rsync and per-file S3 uploads) are not included.
+
+## Linked copies (3-2-1)
+
+A linked copy is a backup whose source is another backup's output. Open a
+backup → **Add copy** (or `/backups/new?copyOf=<id>`) and pick a second
+destination: local path, SSH server, S3 prefix, or Bro Space friend. The copy
+has its own name, encryption, versioning/file retention, history, restore and
+pause switch, but **no source and no cron of its own**.
+
+- After every **successful** run of the parent, each enabled copy runs, one at
+  a time, with the parent's run artifact. A copy failing (bad destination,
+  missing key, full disk…) records a failed run on the copy and never changes
+  the parent's result.
+- **Path** parents copy the destination tree from the parent run (local path,
+  SSH path or S3 prefix) and still use the normal rsync / push / server→server
+  direct-or-relay transfers. A path parent that packed its tree into an
+  encrypted `.tar.gz` is copied as that archive.
+- **Archive** parents (Docker volume, database dump, Git mirror) pull the
+  parent artifact to this host, verify its checksum, decrypt it with the age
+  vault when the parent encrypted it, and land it with the copy's settings.
+  Unchanged-upload skipping works as usual for Bro/S3 copies.
+- **LazyBackup instance** parents are not supported yet: their archive is
+  passphrase-wrapped, not age-vault encrypted, so it cannot be re-landed safely.
+  Use a separate instance backup for the second destination.
+- **Restore** uses the parent's original source (paths, database connection,
+  volume name, Git repo) merged with the copy's destination, so restoring a
+  copy run restores to the original place exactly like restoring the parent
+  run; History can still retarget onto another host. The copy run's restore is
+  serialized with the parent, and a database copy restores with the parent's
+  database credentials.
+- **Manual Run now** on a copy re-copies the parent's latest successful run
+  whose artifact still exists. If none exists, it fails with a clear message.
+  A parent does not start while one of its copies is running, and a copy does
+  not start while the parent is running.
+- **Rules**: the parent must exist and must not itself be a copy (no chains),
+  the parent must not be a LazyBackup instance backup, the parent's destination
+  cannot be Bro Space yet, the copy must land on a different destination (and
+  not inside/around the parent's destination), and the parent link cannot be
+  changed after creation. Deleting a parent deletes its copies (the delete
+  dialog warns).
+- Copies are skipped by the cron scheduler, the startup catch-up planner and
+  the overdue badge: their work follows the parent's schedule.

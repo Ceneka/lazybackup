@@ -34,8 +34,13 @@ function makeExisting(overrides: Partial<BackupConfigRow> = {}): BackupConfigRow
     enabled: true,
     enableEncryption: false,
     deleteExtraneous: false,
+    bandwidthLimitKbps: null,
     enableVersioning: false,
     versionsToKeep: 5,
+    versionRetentionMode: 'count',
+    gfsKeepDaily: 7,
+    gfsKeepWeekly: 4,
+    gfsKeepMonthly: 12,
     enableFileRetention: false,
     retentionMaxAge: 30,
     retentionMaxAgeUnit: 'days',
@@ -90,6 +95,7 @@ describe('buildBackupConfigUpdate omitted fields', () => {
     const { update: patch } = update(existing, { enabled: false });
     expect(patch).not.toHaveProperty('excludePatterns');
     expect(patch).not.toHaveProperty('preBackupCommands');
+    expect(patch).not.toHaveProperty('bandwidthLimitKbps');
   });
 });
 
@@ -119,6 +125,15 @@ describe('buildBackupConfigUpdate explicit fields', () => {
     expect(patch.retentionMaxAge).toBeNull();
     expect(patch.retentionMaxAgeUnit).toBeNull();
     expect(patch.retentionMinKeep).toBeNull();
+  });
+
+  test('bandwidth limit merges like other nullable numbers', () => {
+    const existing = makeExisting({ bandwidthLimitKbps: 2048 });
+
+    expect(update(existing, { name: 'Renamed' }).update.bandwidthLimitKbps).toBeUndefined();
+    expect(update(existing, { bandwidthLimitKbps: 2560 }).update.bandwidthLimitKbps).toBe(2560);
+    expect(update(existing, { bandwidthLimitKbps: null }).update.bandwidthLimitKbps).toBeNull();
+    expect(update(existing, { bandwidthLimitKbps: '' }).update.bandwidthLimitKbps).toBeNull();
   });
 
   test('null resets NOT NULL booleans to their documented defaults', () => {
@@ -254,5 +269,62 @@ describe('buildBackupConfigUpdate type changes', () => {
     expect(patch.serverId).toBeNull();
     expect(patch.sourceS3ProfileId).toBeNull();
     expect(patch.sourceGitRepoId).toBeNull();
+  });
+});
+
+describe('buildBackupConfigUpdate smart retention', () => {
+  test('omitted retention fields keep the stored mode and slots', () => {
+    const existing = makeExisting({
+      enableVersioning: true,
+      versionRetentionMode: 'gfs',
+      gfsKeepDaily: 14,
+      gfsKeepWeekly: 8,
+      gfsKeepMonthly: 24,
+    });
+
+    const { update: patch, candidate } = update(existing, { name: 'Renamed' });
+    expect(patch).not.toHaveProperty('versionRetentionMode');
+    expect(patch).not.toHaveProperty('gfsKeepDaily');
+    expect(candidate.versionRetentionMode).toBe('gfs');
+    expect(candidate.gfsKeepDaily).toBe(14);
+  });
+
+  test('switching back to count keeps the stored smart slots unused', () => {
+    const existing = makeExisting({
+      enableVersioning: true,
+      versionRetentionMode: 'gfs',
+      gfsKeepDaily: 14,
+      gfsKeepWeekly: 8,
+      gfsKeepMonthly: 24,
+    });
+
+    const { update: patch, candidate } = update(existing, {
+      versionRetentionMode: 'count',
+      versionsToKeep: 5,
+    });
+    expect(patch.versionRetentionMode).toBe('count');
+    expect(candidate.versionRetentionMode).toBe('count');
+    // The GFS numbers survive a mode switch, so toggling back is lossless.
+    expect(candidate.gfsKeepDaily).toBe(14);
+    expect(candidate.gfsKeepWeekly).toBe(8);
+    expect(candidate.gfsKeepMonthly).toBe(24);
+  });
+
+  test('a legacy row without stored slots must set them when switching to gfs', () => {
+    const existing = makeExisting({
+      gfsKeepDaily: null,
+      gfsKeepWeekly: null,
+      gfsKeepMonthly: null,
+    });
+    expect(() => update(existing, { versionRetentionMode: 'gfs' })).toThrow();
+
+    const { candidate } = update(existing, {
+      versionRetentionMode: 'gfs',
+      gfsKeepDaily: 7,
+      gfsKeepWeekly: 4,
+      gfsKeepMonthly: 12,
+    });
+    expect(candidate.versionRetentionMode).toBe('gfs');
+    expect(candidate.gfsKeepDaily).toBe(7);
   });
 });

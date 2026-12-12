@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { estimateCronIntervalMs, isScheduleOverdue } from './overdue'
+import {
+  estimateCronIntervalMs,
+  isBackupOverdue,
+  isScheduleOverdue,
+} from './overdue'
 
 describe('estimateCronIntervalMs', () => {
   test('daily is about 24h', () => {
@@ -43,6 +47,68 @@ describe('isScheduleOverdue', () => {
   test('invalid schedule is never overdue', () => {
     expect(
       isScheduleOverdue('bad', new Date('2000-01-01'), now, 'UTC')
+    ).toBe(false)
+  })
+})
+
+describe('isBackupOverdue', () => {
+  const now = new Date('2026-08-13T12:00:00.000Z')
+  const config = {
+    enabled: true,
+    schedule: '0 * * * *',
+    createdAt: new Date('2026-08-01T00:00:00.000Z'),
+  }
+
+  test('uses the latest run end time', () => {
+    expect(
+      isBackupOverdue(
+        config,
+        { status: 'success', endTime: new Date('2026-08-13T11:00:00.000Z') },
+        now,
+        'UTC'
+      )
+    ).toBe(false)
+    expect(
+      isBackupOverdue(
+        config,
+        { status: 'failed', endTime: new Date('2026-08-13T08:00:00.000Z') },
+        now,
+        'UTC'
+      )
+    ).toBe(true)
+  })
+
+  test('a running backup is never overdue', () => {
+    expect(
+      isBackupOverdue(
+        config,
+        { status: 'running', endTime: null },
+        now,
+        'UTC'
+      )
+    ).toBe(false)
+  })
+
+  test('disabled backups are never overdue', () => {
+    expect(
+      isBackupOverdue(
+        { ...config, enabled: false },
+        { status: 'success', endTime: new Date('2026-08-01T00:00:00.000Z') },
+        now,
+        'UTC'
+      )
+    ).toBe(false)
+  })
+
+  test('never-run backups fall back to createdAt', () => {
+    expect(isBackupOverdue(config, null, now, 'UTC')).toBe(true)
+    expect(
+      isBackupOverdue(
+        { ...config, createdAt: new Date('2026-08-13T11:00:00.000Z') },
+        null,
+        now,
+        'UTC'
+      )
     ).toBe(false)
   })
 })

@@ -1,11 +1,12 @@
 import { ensureRemoteDirectory } from '@/lib/ssh/ephemeral';
 import { remotePathShellWord } from '@/lib/ssh/rsync';
 import type { SshSession } from '@/lib/ssh/session';
+import type { VersionRetentionInput } from './gfs-retention';
 import {
   formatVersionDirName,
   parseVersionDirName,
   pickPreviousVersionName,
-  selectVersionDirNamesToDelete,
+  selectVersionDirNamesToDeleteByPolicy,
 } from './version-dirs';
 
 const REMOTE_STANDARD_PATH =
@@ -51,12 +52,16 @@ export async function createUniqueRemoteVersionDir(
   throw new Error(`Could not allocate a unique remote version directory for ${timestamp}`);
 }
 
-/** Delete remote version dirs beyond `keep`; returns deleted absolute paths. */
+/**
+ * Delete remote version dirs outside the retention policy; returns deleted
+ * absolute paths.
+ */
 export async function cleanupRemoteVersionDirs(
   ssh: RemoteShell,
   baseDir: string,
-  versionsToKeep: number,
-  protectedNames: Iterable<string> = []
+  retention: VersionRetentionInput,
+  protectedNames: Iterable<string> = [],
+  timeZone?: string
 ): Promise<string[]> {
   const list = await ssh.execCommand(
     `${REMOTE_STANDARD_PATH} ls -1 -- ${remotePathShellWord(baseDir)} 2>/dev/null || true`
@@ -65,11 +70,10 @@ export async function cleanupRemoteVersionDirs(
     .split('\n')
     .map((name) => name.trim())
     .filter((name) => parseVersionDirName(name) !== null);
-  const toDelete = selectVersionDirNamesToDelete(
-    names,
-    versionsToKeep,
-    protectedNames
-  );
+  const toDelete = selectVersionDirNamesToDeleteByPolicy(names, retention, {
+    protectedNames,
+    timeZone,
+  });
 
   const deleted: string[] = [];
   for (const name of toDelete) {

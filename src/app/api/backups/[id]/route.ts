@@ -11,11 +11,16 @@ import {
   buildBackupConfigUpdate,
 } from '@/lib/backup/config-update';
 import { findExactDestinationConflict } from '@/lib/backup/destination-guard';
+import {
+  LinkedCopyValidationError,
+  copyOfConfigIdChangeIssue,
+} from '@/lib/backup/linked-copy';
+import { assertLinkedCopyRules, assertParentCanKeepCopies } from '@/lib/backup/linked-copy-rules';
 import { backupConfigUpdateSchema } from '@/lib/backup/schema';
 import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys';
 import { TransferKeyRequiredError } from '@/lib/backup/transfer-keys';
 import { attachLastValidation } from '@/lib/backup/validate';
-import { getLatestRun } from '@/lib/backup/latest-run';
+import { getLatestRun, listLatestRunsByConfig } from '@/lib/backup/latest-run';
 import { formatCronExpression } from '@/lib/cron/format';
 import { buildUpcomingEntry } from '@/lib/cron/next';
 import { db } from '@/lib/db';
@@ -57,7 +62,9 @@ export async function GET(
     }
 
     const timeZone = await getAppTimezone();
-    const upcoming = config.enabled
+    const isCopy = Boolean(config.copyOfConfigId);
+    // Copies are triggered by their parent: no next run of their own.
+    const upcoming = config.enabled && !isCopy
       ? buildUpcomingEntry(config, timeZone)
       : {
           ...buildUpcomingEntry(config, timeZone),
@@ -70,6 +77,21 @@ export async function GET(
     );
     const latestRun = await getLatestRun(id);
 
+    // Cheap parent + copies summaries so the detail page needs no extra calls.
+    const parent = config.copyOfConfigId
+      ? await db.query.backupConfigs.findFirst({
+          where: eq(backupConfigs.id, config.copyOfConfigId),
+          columns: { id: true, name: true },
+        })
+      : null;
+    const copies = isCopy
+      ? []
+      : await db.query.backupConfigs.findMany({
+          where: eq(backupConfigs.copyOfConfigId, id),
+          with: backupWithEndpoints,
+        });
+    const copiesLatest = await listLatestRunsByConfig(copies.map((c) => c.id));
+
     return NextResponse.json({
       ...redacted,
       scheduleLabel: formatCronExpression(config.schedule),
@@ -77,6 +99,14 @@ export async function GET(
       nextRun: upcoming.nextRun,
       nextRunFormatted: upcoming.nextRunFormatted,
       latestRun,
+      parent: parent ? { id: parent.id, name: parent.name } : null,
+      copies: copies.map((copy) => ({
+        ...(redactBackup(copy as unknown as Record<string, unknown>) as Record<
+          string,
+          unknown
+        >),
+        latestRun: copiesLatest.get(copy.id) ?? null,
+      })),
     });
   } catch (error) {
     console.error('Failed to fetch backup configuration:', error);
@@ -119,7 +149,22 @@ export async function PUT(
       );
     }
 
+    // copyOfConfigId is set on create only: a copy cannot be re-parented.
+    const copyChange = copyOfConfigIdChangeIssue(
+      existing.copyOfConfigId,
+      input.copyOfConfigId
+    );
+    if (copyChange) {
+      return NextResponse.json(
+        { error: 'Validation error', details: [copyChange] },
+        { status: 400 }
+      );
+    }
+
     const { candidate, update } = buildBackupConfigUpdate(existing, input);
+
+    await assertLinkedCopyRules({ ...candidate, copyId: id });
+    await assertParentCanKeepCopies({ id, destinationKind: candidate.destinationKind });
 
     assertCanSetPreBackupCommands(
       auth,
@@ -185,8 +230,8 @@ export async function PUT(
       );
     }
 
-    // Reschedule the backup if enabled
-    if (updatedConfig.enabled) {
+    // Reschedule the backup if enabled (copies are triggered by their parent).
+    if (updatedConfig.enabled && !updatedConfig.copyOfConfigId) {
       await scheduleBackup(updatedConfig);
     }
 
@@ -202,6 +247,13 @@ export async function PUT(
     console.error('Failed to update backup configuration:', error);
 
     if (error instanceof BackupConfigReferenceError) {
+      return NextResponse.json(
+        { error: 'Validation error', details: error.issues },
+        { status: 400 }
+      );
+    }
+
+    if (error instanceof LinkedCopyValidationError) {
       return NextResponse.json(
         { error: 'Validation error', details: error.issues },
         { status: 400 }
@@ -240,6 +292,28 @@ export async function DELETE(
   try {
     // First stop any existing cron job
     stopBackup(id);
+
+    // Copies are re-parented to this config (FK cascade). Delete them first so
+    // their peer artifacts are queued for deletion too. The explicit delete also
+    // covers connections where SQLite FK enforcement is off.
+    const copies = await db.query.backupConfigs.findMany({
+      where: eq(backupConfigs.copyOfConfigId, id),
+      columns: { id: true },
+    });
+    for (const copy of copies) {
+      stopBackup(copy.id);
+      try {
+        const { enqueuePeerDeletesForConfig } = await import('@/lib/peer/retention');
+        await enqueuePeerDeletesForConfig(copy.id);
+      } catch (peerError) {
+        console.warn('Failed to queue peer deletes for linked copy:', peerError);
+      }
+    }
+    if (copies.length > 0) {
+      await db
+        .delete(backupConfigs)
+        .where(eq(backupConfigs.copyOfConfigId, id));
+    }
 
     // Peer artifacts live on the friend's disk: queue deletes for every object
     // this config left there before its history rows cascade away.

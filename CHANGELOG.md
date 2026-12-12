@@ -11,6 +11,45 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Prometheus metrics** — `GET /api/metrics` exposes backup health in
+  Prometheus text format: enabled/overdue/running, last run and last success
+  timestamps and outcome, duration, size, per-backup run counters, and cached
+  storage bytes. Scrape it with a `read_only` API token; the docs include
+  alert examples for failed and overdue backups.
+- **Backups verify their own archives** — every Docker volume, database, Git,
+  instance and encrypted-path archive is stream-tested before it is encrypted
+  or lands, so a truncated archive fails the run instead of being discovered on
+  restore day. S3 uploads now send a SHA-256 checksum and `HEAD` the object to
+  confirm its size (providers without checksum support fall back to size-only,
+  as noted in the log). Files pushed to an SSH destination are re-hashed there;
+  a mismatch fails the run, and a host without `sha256sum`/`shasum` logs that
+  the remote checksum was skipped. Direct Bro uploads send their SHA-256 too.
+  Every check leaves a short `Verified: …` line in the run log.
+- **Bandwidth limit per backup** — an optional cap (Backups → Bandwidth limit,
+  in MB/s) so a run does not saturate your upload link. It applies to rsync/scp
+  path copies, archive uploads to S3, Bro Space and SSH destinations, and
+  streamed Docker-volume/database archives; restores always run unlimited.
+  Leave it empty for no limit.
+- **Smart version retention (daily / weekly / monthly)** — versioned backups can
+  now keep the newest copy of each of the last N days, weeks and months
+  (grandfather-father-son), instead of only the newest N copies. Set it per
+  backup under the versioning options; existing "keep last N" backups are
+  unchanged.
+- **Linked copies (3-2-1)** — back up a *backup*: after every successful run,
+  LazyBackup can copy that run's output to a second destination (local path,
+  SSH server, S3 bucket, or a Bro Space friend) with its own encryption,
+  versioning/file retention, history and restore. Add one from a backup's
+  detail page with **Add copy**; a failing copy never affects the parent, and
+  restoring a copy run restores to the parent's original source. Copies have no
+  schedule of their own and are skipped by the scheduler, startup catch-up and
+  the overdue badge. Manual **Run now** on a copy re-copies the parent's latest
+  successful run when its artifact still exists. LazyBackup instance backups
+  cannot be used as copy parents yet (their archive is passphrase-wrapped, not
+  age-vault encrypted) — use a separate instance backup for the second
+  destination.
+
 ## [0.7.0] - 2026-12-11
 
 ### Added

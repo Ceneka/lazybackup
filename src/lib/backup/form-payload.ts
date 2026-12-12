@@ -1,4 +1,6 @@
 import type { EndpointKind } from "@/lib/backup/destination"
+import { parseBandwidthLimitMbps } from "@/lib/backup/bandwidth"
+import { LINKED_COPY_SCHEDULE, LINKED_COPY_SOURCE_PATH } from "@/lib/backup/linked-copy"
 
 export type SourceKind = EndpointKind | "git"
 
@@ -32,17 +34,75 @@ export type BackupFormData = {
   enabled: boolean
   enableEncryption: boolean
   deleteExtraneous: boolean
+  /** Optional cap in MB/s (decimal); empty = unlimited. Stored as KiB/s. */
+  bandwidthLimitMbps: string
   enableVersioning: boolean
   versionsToKeep: number
+  versionRetentionMode: "count" | "gfs"
+  gfsKeepDaily: number
+  gfsKeepWeekly: number
+  gfsKeepMonthly: number
   enableFileRetention: boolean
   retentionMaxAge: number
   retentionMaxAgeUnit: "days" | "months"
   retentionMinKeep: number
 }
 
-export function formDataToPayload(data: BackupFormData) {
+export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string | null) {
   const excludePatterns = data.excludePatterns.trim()
   const preBackupCommands = data.preBackupCommands.trim()
+
+  if (copyOfConfigId) {
+    // Copies store only destination/retention settings: the source fields are
+    // placeholders and the schedule only satisfies the column (the parent
+    // triggers the copy). The API ignores source fields for copies too.
+    return {
+      copyOfConfigId,
+      name: data.name,
+      sourceKind: "local" as const,
+      serverId: null,
+      sourceS3ProfileId: null,
+      sourceGitRepoId: null,
+      destinationKind: data.destinationKind,
+      destinationServerId:
+        data.destinationKind === "server" ? data.destinationServerId : null,
+      destinationS3ProfileId:
+        data.destinationKind === "s3" ? data.destinationS3ProfileId : null,
+      destinationPeerId:
+        data.destinationKind === "peer" ? data.destinationPeerId : null,
+      sourceType: "path" as const,
+      sourcePath: LINKED_COPY_SOURCE_PATH,
+      destinationPath: data.destinationPath,
+      schedule: LINKED_COPY_SCHEDULE,
+      excludePatterns: null,
+      preBackupCommands: null,
+      dbEngine: null,
+      dbClient: null,
+      dbContainer: null,
+      dbHost: null,
+      dbPort: null,
+      dbUser: null,
+      dbPassword: null,
+      instanceBackupPassphrase: null,
+      enabled: data.enabled,
+      enableEncryption:
+        data.destinationKind === "peer" ? true : data.enableEncryption,
+      deleteExtraneous: false,
+      bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
+      enableVersioning:
+        data.destinationKind === "peer" ? true : data.enableVersioning,
+      versionsToKeep: data.versionsToKeep,
+      versionRetentionMode: data.versionRetentionMode,
+      gfsKeepDaily: data.gfsKeepDaily,
+      gfsKeepWeekly: data.gfsKeepWeekly,
+      gfsKeepMonthly: data.gfsKeepMonthly,
+      enableFileRetention:
+        data.destinationKind === "peer" ? false : data.enableFileRetention,
+      retentionMaxAge: data.retentionMaxAge,
+      retentionMaxAgeUnit: data.retentionMaxAgeUnit,
+      retentionMinKeep: data.retentionMinKeep,
+    }
+  }
 
   return {
     name: data.name,
@@ -112,8 +172,13 @@ export function formDataToPayload(data: BackupFormData) {
       data.destinationKind !== "peer" &&
       !data.enableEncryption &&
       data.deleteExtraneous,
+    bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
     enableVersioning: data.destinationKind === "peer" ? true : data.enableVersioning,
     versionsToKeep: data.versionsToKeep,
+    versionRetentionMode: data.versionRetentionMode,
+    gfsKeepDaily: data.gfsKeepDaily,
+    gfsKeepWeekly: data.gfsKeepWeekly,
+    gfsKeepMonthly: data.gfsKeepMonthly,
     enableFileRetention: data.destinationKind === "peer" ? false : data.enableFileRetention,
     retentionMaxAge: data.retentionMaxAge,
     retentionMaxAgeUnit: data.retentionMaxAgeUnit,

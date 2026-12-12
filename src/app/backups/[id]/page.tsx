@@ -24,6 +24,7 @@ import {
   deliveryErrorFor,
   deriveDeliveryState,
 } from "@/lib/backup/delivery-state"
+import { formatBandwidthLimit } from "@/lib/backup/bandwidth"
 import {
   destinationEndpointName,
   destinationKindOf,
@@ -37,6 +38,10 @@ import {
   pickActiveRunningRun,
   type BackupRunStatus,
 } from "@/lib/backup/run-status"
+import {
+  describeVersionRetention,
+  versionRetentionPolicyFromConfig,
+} from "@/lib/backup/gfs-retention"
 import { formatCronExpression, formatInTimezone } from "@/lib/cron/format"
 import { formatDuration } from "@/lib/format/duration"
 import { useHistoryList } from "@/lib/hooks/useHistory"
@@ -51,6 +56,7 @@ import {
   useDeleteBackup,
   useToggleBackup,
   validateBackup,
+  type BackupCopySummary,
   type BackupDestinationEntry,
   type ValidateBackupResult,
 } from "@/lib/hooks/useBackups"
@@ -74,6 +80,7 @@ import {
   PauseIcon,
   PencilIcon,
   PlayIcon,
+  PlusIcon,
   RefreshCwIcon,
   ServerIcon,
   ShieldCheckIcon,
@@ -100,8 +107,26 @@ function formatMtime(value: string | null | undefined, timeZone: string) {
   return formatInTimezone(new Date(value), timeZone)
 }
 
-function validationSummary(checks: { status: string }[]) {
-  const pass = checks.filter((c) => c.status === "pass").length
+function copyDestinationLabel(copy: BackupCopySummary): string {
+  const kind = copy.destinationKind || "local"
+  if (kind === "server") {
+    const server = (copy as { destinationServer?: { name?: string } | null })
+      .destinationServer
+    return `${server?.name || "server"}:${copy.destinationPath}`
+  }
+  if (kind === "s3") {
+    const profile = (copy as { destinationS3Profile?: { name?: string } | null })
+      .destinationS3Profile
+    return `${profile?.name || "S3"}:${copy.destinationPath}`
+  }
+  if (kind === "peer") {
+    const peer = (copy as { destinationPeer?: { name?: string } | null }).destinationPeer
+    return `${peer?.name || "friend"}:${copy.destinationPath}`
+  }
+  return `this host:${copy.destinationPath}`
+}
+
+function validationSummary(checks: { status: string }[]) {  const pass = checks.filter((c) => c.status === "pass").length
   const warn = checks.filter((c) => c.status === "warn").length
   const fail = checks.filter((c) => c.status === "fail").length
   const parts: string[] = []
@@ -302,6 +327,10 @@ export default function BackupDetailPage() {
 
   const backup = query.data
   const timezone = backup?.timezone || "UTC"
+  const isLinkedCopy = Boolean(backup?.copyOfConfigId)
+  const isInstanceBackup = backup?.sourceType === "lazybackup_instance"
+  const linkedCopyParentName = backup?.parent?.name || backup?.parentName || "parent backup"
+  const linkedCopies = backup?.copies ?? []
 
   const runningRows = (runningQuery.data?.history ?? []) as RunningHistoryRow[]
   const runningRun = pickActiveRunningRun(runningRows)
@@ -458,11 +487,33 @@ export default function BackupDetailPage() {
                   <DetailFields>
                     <DetailField label="From" className="text-base">
                       <div className="flex items-start gap-2">
-                        <EndpointGlyph kind={sourceKindOf(backup)} />
+                        {isLinkedCopy ? (
+                          <CopyIcon className="mt-0.5 h-4 w-4 shrink-0" />
+                        ) : (
+                          <EndpointGlyph kind={sourceKindOf(backup)} />
+                        )}
                         <span className="min-w-0 break-all">
-                          {sourceEndpointName(backup)}
-                          <span className="text-muted-foreground"> · </span>
-                          {sourcePathLabel(backup)}
+                          {isLinkedCopy ? (
+                            <>
+                              Copy of{" "}
+                              <Link
+                                href={`/backups/${backup.copyOfConfigId}`}
+                                className="underline underline-offset-2 hover:no-underline"
+                              >
+                                {linkedCopyParentName}
+                              </Link>
+                              <span className="text-muted-foreground">
+                                {" "}
+                                · the parent&apos;s output
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              {sourceEndpointName(backup)}
+                              <span className="text-muted-foreground"> · </span>
+                              {sourcePathLabel(backup)}
+                            </>
+                          )}
                         </span>
                       </div>
                     </DetailField>
@@ -477,18 +528,33 @@ export default function BackupDetailPage() {
                       </div>
                     </DetailField>
                     <DetailField label="Source Type">
-                      {sourceTypeLabel(backup)}
+                      {isLinkedCopy ? "Linked copy" : sourceTypeLabel(backup)}
                     </DetailField>
                     <DetailField label="Schedule">
-                      <span className="flex items-center gap-2">
-                        <CalendarIcon className="h-4 w-4 shrink-0" />
-                        <span className="min-w-0 break-words">
-                          {scheduleLabel} ({backup.schedule})
+                      {isLinkedCopy ? (
+                        <span className="flex items-center gap-2">
+                          <CalendarIcon className="h-4 w-4 shrink-0" />
+                          <span className="min-w-0 break-words">
+                            Runs after {linkedCopyParentName}
+                          </span>
                         </span>
-                      </span>
+                      ) : (
+                        <span className="flex items-center gap-2">
+                          <CalendarIcon className="h-4 w-4 shrink-0" />
+                          <span className="min-w-0 break-words">
+                            {scheduleLabel} ({backup.schedule})
+                          </span>
+                        </span>
+                      )}
                     </DetailField>
                     <DetailField label="Next run">
-                      {backup.enabled ? (
+                      {isLinkedCopy ? (
+                        <span className="text-muted-foreground">
+                          {backup.enabled
+                            ? `After each successful run of ${linkedCopyParentName}`
+                            : "Paused"}
+                        </span>
+                      ) : backup.enabled ? (
                         <span className="flex flex-wrap items-center gap-2">
                           <ClockIcon className="h-4 w-4 shrink-0" />
                           <span>
@@ -571,8 +637,13 @@ export default function BackupDetailPage() {
                     </DetailField>
                     <DetailField label="Versioning">
                       {backup.enableVersioning
-                        ? `Enabled (keep ${backup.versionsToKeep ?? 5})`
+                        ? `Enabled (${describeVersionRetention(
+                            versionRetentionPolicyFromConfig(backup)
+                          )})`
                         : "Disabled"}
+                    </DetailField>
+                    <DetailField label="Bandwidth limit">
+                      {formatBandwidthLimit(backup.bandwidthLimitKbps)}
                     </DetailField>
                     {backup && destinationKindOf(backup) === "peer" ? (
                       <DetailField label="Last delivery">
@@ -666,10 +737,20 @@ export default function BackupDetailPage() {
                     Edit
                   </DetailActionLink>
 
-                  <DetailActionLink href={`/backups/new?cloneFrom=${backup.id}`}>
-                    <CopyIcon />
-                    Clone
-                  </DetailActionLink>
+                  {isLinkedCopy ? null : (
+                    <>
+                      {isInstanceBackup ? null : (
+                        <DetailActionLink href={`/backups/new?copyOf=${backup.id}`}>
+                          <CopyIcon />
+                          Add copy
+                        </DetailActionLink>
+                      )}
+                      <DetailActionLink href={`/backups/new?cloneFrom=${backup.id}`}>
+                        <CopyIcon />
+                        Clone
+                      </DetailActionLink>
+                    </>
+                  )}
 
                   <DetailActionLink href={`/history?configId=${backup.id}`}>
                     <HistoryIcon />
@@ -713,7 +794,13 @@ export default function BackupDetailPage() {
 
                   <DeleteConfirmationDialog
                     title="Delete this backup?"
-                    description="This deletes the backup configuration, its history, and its restore entries. Files stay at the destination, but they can no longer be restored through LazyBackup."
+                    description={
+                      linkedCopies.length > 0
+                        ? `This deletes the backup configuration, its history, its restore entries, and its ${linkedCopies.length} linked cop${
+                            linkedCopies.length === 1 ? "y" : "ies"
+                          } (${linkedCopies.map((c) => c.name).join(", ")}). Files stay at the destinations, but they can no longer be restored through LazyBackup.`
+                        : "This deletes the backup configuration, its history, and its restore entries. Files stay at the destination, but they can no longer be restored through LazyBackup."
+                    }
                     onConfirm={async () => {
                       await deleteBackup.mutateAsync(backup.id)
                       router.push("/backups")
@@ -814,6 +901,74 @@ export default function BackupDetailPage() {
                 )
               }
             >
+              {!isLinkedCopy && !isInstanceBackup && (
+                <div className="rounded-lg border bg-card p-6 text-card-foreground shadow">
+                  <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h2 className="flex items-center gap-2 text-xl font-semibold">
+                        <CopyIcon className="h-5 w-5" />
+                        Linked copies
+                      </h2>
+                      <p className="mt-1 text-sm text-muted-foreground">
+                        A copy re-lands this backup&apos;s latest successful output to a
+                        second destination after every run (3-2-1). A failing copy never
+                        affects this backup.
+                      </p>
+                    </div>
+                    <Link
+                      href={`/backups/new?copyOf=${backup.id}`}
+                      className="inline-flex h-9 items-center justify-center rounded-md border px-3 text-sm font-medium transition-colors hover:bg-accent"
+                    >
+                      <PlusIcon className="mr-1.5 h-4 w-4" />
+                      Add copy
+                    </Link>
+                  </div>
+                  {linkedCopies.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">
+                      No copies yet. Add one to keep a second copy on another disk,
+                      server, S3 or a friend&apos;s computer.
+                    </p>
+                  ) : (
+                    <ul className="divide-y rounded-md border">
+                      {linkedCopies.map((copy) => (
+                        <li
+                          key={copy.id}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2 font-medium">
+                              <Link
+                                href={`/backups/${copy.id}`}
+                                className="underline underline-offset-2 hover:no-underline"
+                              >
+                                {copy.name}
+                              </Link>
+                              <Badge variant={copy.enabled ? "success" : "muted"}>
+                                {copy.enabled ? "Active" : "Paused"}
+                              </Badge>
+                            </div>
+                            <p className="mt-0.5 break-all text-xs text-muted-foreground">
+                              {copyDestinationLabel(copy)}
+                            </p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {copy.latestRun ? (
+                              <>
+                                <RunStatusBadge status={copy.latestRun.status} />
+                                <span className="text-xs text-muted-foreground">
+                                  {formatRelativeTime(copy.latestRun.startTime)}
+                                </span>
+                              </>
+                            ) : (
+                              <Badge variant="muted">Never run</Badge>
+                            )}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
               <div className="rounded-lg border bg-card p-6 text-card-foreground shadow">
                 <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
@@ -920,9 +1075,11 @@ export default function BackupDetailPage() {
                                 </dt>
                                 <dd className="text-lg font-semibold">
                                   {storage.versioning.enabled
-                                    ? `${storage.versioning.versionCount}/${
-                                        storage.versioning.versionsToKeep ?? "—"
-                                      }`
+                                    ? backup.versionRetentionMode === "gfs"
+                                      ? `${storage.versioning.versionCount} (smart)`
+                                      : `${storage.versioning.versionCount}/${
+                                          storage.versioning.versionsToKeep ?? "—"
+                                        }`
                                     : "Off"}
                                 </dd>
                               </div>

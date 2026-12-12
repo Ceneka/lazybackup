@@ -9,13 +9,15 @@ import {
   assertBackupConfigReferences,
 } from '@/lib/backup/config-update';
 import { findExactDestinationConflict } from '@/lib/backup/destination-guard';
+import { LinkedCopyValidationError } from '@/lib/backup/linked-copy';
+import { assertLinkedCopyRules } from '@/lib/backup/linked-copy-rules';
 import { backupConfigSchema } from '@/lib/backup/schema';
 import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys';
 import { TransferKeyRequiredError } from '@/lib/backup/transfer-keys';
 import { attachLastValidation } from '@/lib/backup/validate';
 import { listLatestRunsByConfig } from '@/lib/backup/latest-run';
 import { buildUpcomingEntry } from '@/lib/cron/next';
-import { isScheduleOverdue } from '@/lib/cron/overdue';
+import { isBackupOverdue } from '@/lib/cron/overdue';
 import { db } from '@/lib/db';
 import { backupConfigs } from '@/lib/db/schema';
 import { getAppTimezone } from '@/lib/settings/timezone';
@@ -45,31 +47,51 @@ export async function GET() {
     const latestRuns = await listLatestRunsByConfig(configs.map((c) => c.id));
     const now = new Date();
 
+    const nameById = new Map(configs.map((c) => [c.id, c.name]));
+    const copiesByParent = new Map<string, typeof configs>();
+    for (const config of configs) {
+      if (!config.copyOfConfigId) continue;
+      const list = copiesByParent.get(config.copyOfConfigId) ?? [];
+      list.push(config);
+      copiesByParent.set(config.copyOfConfigId, list);
+    }
+
     return NextResponse.json(
       configs.map((c) => {
         const upcoming = buildUpcomingEntry(c, timeZone);
         const latestRun = latestRuns.get(c.id) ?? null;
-        // Same rule as the Status page; a run in progress is not overdue.
-        const overdue =
-          c.enabled &&
-          latestRun?.status !== 'running' &&
-          isScheduleOverdue(
-            c.schedule,
-            latestRun?.endTime ? new Date(latestRun.endTime) : null,
-            now,
-            timeZone,
-            c.createdAt
-          );
+        const isCopy = Boolean(c.copyOfConfigId);
+        // Same rule as the Status page; a run in progress is not overdue, and
+        // copies (triggered by their parent, no schedule of their own) never are.
+        const overdue = isBackupOverdue(c, latestRun, now, timeZone);
+        const childCopies = copiesByParent.get(c.id) ?? [];
         return {
           ...attachLastValidation(
             redactBackup(c as unknown as Record<string, unknown>) as Record<string, unknown>
           ),
           scheduleLabel: upcoming.scheduleLabel,
           timezone: timeZone,
-          nextRun: c.enabled ? upcoming.nextRun : null,
-          nextRunFormatted: c.enabled ? upcoming.nextRunFormatted : null,
+          nextRun: c.enabled && !isCopy ? upcoming.nextRun : null,
+          nextRunFormatted: c.enabled && !isCopy ? upcoming.nextRunFormatted : null,
           latestRun,
           overdue,
+          parentName: c.copyOfConfigId
+            ? nameById.get(c.copyOfConfigId) ?? null
+            : null,
+          copies:
+            childCopies.length > 0
+              ? childCopies.map((child) => ({
+                  id: child.id,
+                  name: child.name,
+                  enabled: child.enabled,
+                  destinationKind: child.destinationKind,
+                  destinationServerId: child.destinationServerId,
+                  destinationS3ProfileId: child.destinationS3ProfileId,
+                  destinationPeerId: child.destinationPeerId,
+                  destinationPath: child.destinationPath,
+                  latestRun: latestRuns.get(child.id) ?? null,
+                }))
+              : [],
         };
       })
     );
@@ -95,8 +117,10 @@ export async function POST(request: NextRequest) {
 
     const body = await request.json();
 
-    // Validate the request body
+    // Validate the request body. Linked copies omit the schedule (the parent
+    // triggers them); the schema stores a placeholder for that case.
     const validatedData = backupConfigSchema.parse(body);
+    await assertLinkedCopyRules(validatedData);
     await assertBackupConfigReferences(validatedData);
     assertCanSetPreBackupCommands(auth, validatedData.preBackupCommands);
     await assertTransferServersHaveKeys(validatedData);
@@ -167,6 +191,13 @@ export async function POST(request: NextRequest) {
     console.error('Failed to create backup configuration:', error);
 
     if (error instanceof BackupConfigReferenceError) {
+      return NextResponse.json(
+        { error: 'Validation error', details: error.issues },
+        { status: 400 }
+      );
+    }
+
+    if (error instanceof LinkedCopyValidationError) {
       return NextResponse.json(
         { error: 'Validation error', details: error.issues },
         { status: 400 }

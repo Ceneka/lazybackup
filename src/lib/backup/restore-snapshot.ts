@@ -46,6 +46,14 @@ export type RestoreConfigSnapshot = {
   destinationPath: string;
   enableEncryption: boolean;
   enableVersioning: boolean;
+  /** Recorded for the history view only; restores are never bandwidth-limited. */
+  bandwidthLimitKbps?: number | null;
+  /**
+   * Linked copy runs only: the copy config this run belongs to and the parent
+   * history it copied. Restores still use the parent source fields above.
+   */
+  copyOfConfigId?: string | null;
+  parentHistoryId?: string | null;
 };
 
 export type RestoreSnapshotConfigLike = {
@@ -68,6 +76,7 @@ export type RestoreSnapshotConfigLike = {
   destinationPath: string;
   enableEncryption?: boolean | null;
   enableVersioning?: boolean | null;
+  bandwidthLimitKbps?: number | null;
 };
 
 function normalizeSourceKind(value: string | null | undefined): RestoreSnapshotSourceKind {
@@ -124,6 +133,7 @@ export function buildRestoreSnapshot(
     destinationPath: config.destinationPath ?? '',
     enableEncryption: Boolean(config.enableEncryption),
     enableVersioning: Boolean(config.enableVersioning),
+    bandwidthLimitKbps: config.bandwidthLimitKbps ?? null,
   };
 }
 
@@ -178,6 +188,14 @@ export function parseRestoreSnapshot(value: unknown): RestoreConfigSnapshot | nu
     destinationPath: obj.destinationPath,
     enableEncryption: obj.enableEncryption === true,
     enableVersioning: obj.enableVersioning === true,
+    bandwidthLimitKbps:
+      typeof obj.bandwidthLimitKbps === 'number' ? obj.bandwidthLimitKbps : null,
+    ...(asStringOrNull(obj.copyOfConfigId)
+      ? {
+          copyOfConfigId: asStringOrNull(obj.copyOfConfigId),
+          parentHistoryId: asStringOrNull(obj.parentHistoryId),
+        }
+      : {}),
   };
 }
 
@@ -244,13 +262,69 @@ export function effectiveRestoreConfig(
   };
 }
 
+export type DbRestoreConnectionConfig = {
+  dbEngine: string | null;
+  dbClient: string | null;
+  dbContainer: string | null;
+  dbHost: string | null;
+  dbPort: number | null;
+  dbUser: string | null;
+  dbPassword: string | null;
+};
+
+/**
+ * Database connection values for a restore. Snapshot fields win (they record
+ * where the dump came from), then the parent config when the run belongs to a
+ * linked copy (copy rows store no source credentials and never carry the
+ * password in the snapshot), then the live config.
+ */
+export function resolveDbRestoreConnection(options: {
+  /** Snapshot-backed restore values (see {@link effectiveRestoreConfig}). */
+  effective: Pick<
+    EffectiveRestoreConfig,
+    'dbEngine' | 'dbClient' | 'dbContainer' | 'dbHost' | 'dbPort' | 'dbUser'
+  >;
+  /** The run's own config row (the copy row for a copy run). */
+  config: DbRestoreConnectionConfig;
+  /** Parent config of a linked copy run, when available. */
+  parent?: DbRestoreConnectionConfig | null;
+}): DbRestoreConnectionConfig {
+  const { effective, config, parent } = options;
+  return {
+    dbEngine: effective.dbEngine ?? parent?.dbEngine ?? config.dbEngine ?? null,
+    dbClient: effective.dbClient ?? parent?.dbClient ?? config.dbClient ?? null,
+    dbContainer: effective.dbContainer ?? parent?.dbContainer ?? config.dbContainer ?? null,
+    dbHost: effective.dbHost ?? parent?.dbHost ?? config.dbHost ?? null,
+    dbPort: effective.dbPort ?? parent?.dbPort ?? config.dbPort ?? null,
+    dbUser: effective.dbUser ?? parent?.dbUser ?? config.dbUser ?? null,
+    // The password is never part of a snapshot: a copy must read the parent's.
+    dbPassword: parent?.dbPassword ?? config.dbPassword ?? null,
+  };
+}
+
 /** Whether restore-relevant config fields were edited after this run. */
 export function snapshotDiffersFromConfig(
   snapshot: RestoreConfigSnapshot,
   config: RestoreSnapshotConfigLike
 ): boolean {
   const live = buildRestoreSnapshot(config);
+  // A copy's snapshot deliberately carries the parent's source: comparing it to
+  // the copy row (placeholder source) would always report a change. Only the
+  // destination is user-editable on a copy.
+  if (snapshot.copyOfConfigId) {
+    return (
+      snapshot.destinationKind !== live.destinationKind ||
+      snapshot.destinationServerId !== live.destinationServerId ||
+      snapshot.destinationS3ProfileId !== live.destinationS3ProfileId ||
+      snapshot.destinationPeerId !== live.destinationPeerId ||
+      snapshot.destinationPath !== live.destinationPath ||
+      snapshot.enableEncryption !== live.enableEncryption ||
+      snapshot.enableVersioning !== live.enableVersioning
+    );
+  }
   return (
+    // bandwidthLimitKbps is intentionally ignored: it only affects run speed,
+    // never what a restore does.
     snapshot.sourceKind !== live.sourceKind ||
     snapshot.sourceType !== live.sourceType ||
     snapshot.serverId !== live.serverId ||

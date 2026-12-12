@@ -1,10 +1,11 @@
 import fs from 'fs/promises';
-import { createReadStream } from 'fs';
 import {
   PEER_CONTROL_JSON_LIMIT,
   readCappedResponseJson,
 } from '@/lib/net/capped-json';
 import { pinnedFetch, type PinnedRequestInit } from '@/lib/net/pinned-fetch';
+import { createThrottledReadStream } from '@/lib/net/throttle';
+import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
 import { peerUrlPolicy } from '@/lib/net/url-guard';
 import { writeCappedResponseToFile } from './capped-body';
 import { PEER_UPLOAD_HARD_CAP_BYTES } from './upload-limit';
@@ -52,19 +53,31 @@ function storeUrl(objectKey: string): string {
 export async function uploadPeerObject(
   peer: PeerRow,
   objectKey: string,
-  localFilePath: string
-): Promise<{ size: number }> {
+  localFilePath: string,
+  options?: {
+    /** Expected SHA-256 (hex); sent as X-Lazybro-Sha256 for the peer to verify. */
+    sha256Hex?: string | null;
+    bandwidthLimitKbps?: number | null;
+  }
+): Promise<{ size: number; sha256?: string; checksumVerified: boolean }> {
   const stat = await fs.stat(localFilePath);
   const maxBytes = Math.min(PEER_UPLOAD_HARD_CAP_BYTES, peer.quotaBytes);
   if (stat.size > maxBytes) {
     throw new Error(`Peer upload exceeds maximum of ${maxBytes} bytes`);
   }
-  const body = createReadStream(localFilePath);
+  const expected = options?.sha256Hex?.trim().toLowerCase() || null;
+  const body = createThrottledReadStream(
+    localFilePath,
+    options?.bandwidthLimitKbps != null
+      ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)
+      : null
+  );
   const res = await peerFetch(peer, storeUrl(objectKey), {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/octet-stream',
       'Content-Length': String(stat.size),
+      ...(expected ? { 'X-Lazybro-Sha256': expected } : {}),
     },
     body,
   });
@@ -76,8 +89,20 @@ export async function uploadPeerObject(
   }
   const json = (await readCappedResponseJson(res, PEER_ERROR_JSON_LIMIT).catch(
     () => ({})
-  )) as { size?: unknown };
-  return { size: typeof json.size === 'number' ? json.size : stat.size };
+  )) as { size?: unknown; sha256?: unknown };
+  const size = typeof json.size === 'number' ? json.size : stat.size;
+  if (size !== stat.size) {
+    throw new Error(
+      `Peer upload verification failed for ${peer.name}: expected ${stat.size} bytes, the peer stored ${size}`
+    );
+  }
+  const sha256 = typeof json.sha256 === 'string' ? json.sha256.toLowerCase() : undefined;
+  if (expected && sha256 && sha256 !== expected) {
+    throw new Error(
+      `Peer upload verification failed for ${peer.name}: SHA-256 mismatch`
+    );
+  }
+  return { size, sha256, checksumVerified: Boolean(expected && sha256 === expected) };
 }
 
 export async function deletePeerObject(
