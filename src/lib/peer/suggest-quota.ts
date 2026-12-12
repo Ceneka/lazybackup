@@ -4,6 +4,11 @@
  * to grow. Pure so the invite wizard and the API agree.
  */
 
+import {
+  estimateGfsKeep,
+  versionRetentionPolicyFromConfig,
+} from '@/lib/backup/gfs-retention';
+
 export const SUGGEST_HEADROOM = 1.25;
 export const SUGGEST_MIN_GB = 10;
 export const SUGGEST_MAX_GB = 100_000;
@@ -28,10 +33,18 @@ export type SuggestedQuota = {
 export function versionsKeptFor(config: {
   enableVersioning: boolean;
   versionsToKeep: number | null;
+  versionRetentionMode?: string | null;
+  gfsKeepDaily?: number | null;
+  gfsKeepWeekly?: number | null;
+  gfsKeepMonthly?: number | null;
 }): number {
   if (!config.enableVersioning) return 1;
-  const kept = config.versionsToKeep ?? 1;
-  return Math.max(1, Math.floor(kept));
+  const policy = versionRetentionPolicyFromConfig(config);
+  if (policy.mode === 'gfs') {
+    // Upper bound: tiers overlap, so the real number is usually smaller.
+    return Math.max(1, estimateGfsKeep(policy));
+  }
+  return Math.max(1, Math.floor(policy.versionsToKeep));
 }
 
 export function suggestQuota(configs: QuotaBasisConfig[]): SuggestedQuota {

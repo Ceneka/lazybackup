@@ -1,0 +1,300 @@
+import { DEFAULT_TIMEZONE } from '@/lib/cron/format';
+import { dateKeyInTimeZone } from './local-date';
+import { compareVersionDirNames, parseVersionDirName } from './version-names';
+
+/** Hard cap the API enforces per GFS tier. */
+export const MAX_GFS_KEEP = 1000;
+
+/** Suggested daily/weekly/monthly slots for a new smart-retention backup. */
+export const DEFAULT_GFS_RETENTION = {
+  keepDaily: 7,
+  keepWeekly: 4,
+  keepMonthly: 12,
+} as const;
+
+export type VersionRetentionMode = 'count' | 'gfs';
+
+export type CountVersionRetention = {
+  mode: 'count';
+  /** Newest timestamped folders to keep. */
+  versionsToKeep: number;
+};
+
+/** Grandfather-father-son: newest copy per calendar day / ISO week / month. */
+export type GfsVersionRetention = GfsRetentionPolicy & { mode: 'gfs' };
+
+export type GfsRetentionPolicy = {
+  keepDaily: number;
+  keepWeekly: number;
+  keepMonthly: number;
+};
+
+export type VersionRetentionPolicy = CountVersionRetention | GfsVersionRetention;
+
+/**
+ * Legacy callers passed a plain keep-N number. Retention helpers accept both
+ * so count-mode call sites keep one code path with smart retention.
+ */
+export type VersionRetentionInput = number | VersionRetentionPolicy;
+
+/** Config-shaped subset needed to resolve a retention policy. */
+export type VersionRetentionConfig = {
+  enableVersioning?: boolean | null;
+  versionsToKeep?: number | null;
+  versionRetentionMode?: string | null;
+  gfsKeepDaily?: number | null;
+  gfsKeepWeekly?: number | null;
+  gfsKeepMonthly?: number | null;
+};
+
+export type VersionCandidate = {
+  name: string;
+  /** Only used when `name` is not a version folder (history/mtime fallback). */
+  time?: Date | number | string | null;
+};
+
+export type VersionCalendar = {
+  /** YYYY-MM-DD */
+  day: string;
+  /** ISO-8601 week, e.g. 2026-W32 */
+  week: string;
+  /** YYYY-MM */
+  month: string;
+};
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function clampKeep(value: number | null | undefined): number {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return 0;
+  return Math.min(MAX_GFS_KEEP, Math.max(0, Math.trunc(numeric)));
+}
+
+export function normalizeVersionRetention(
+  input: VersionRetentionInput
+): VersionRetentionPolicy {
+  if (typeof input === 'number') {
+    return { mode: 'count', versionsToKeep: clampKeep(input) };
+  }
+  if (input.mode === 'gfs') {
+    return {
+      mode: 'gfs',
+      keepDaily: clampKeep(input.keepDaily),
+      keepWeekly: clampKeep(input.keepWeekly),
+      keepMonthly: clampKeep(input.keepMonthly),
+    };
+  }
+  return { mode: 'count', versionsToKeep: clampKeep(input.versionsToKeep) };
+}
+
+/**
+ * Stored config → policy. Count mode with no stored count means "don't prune"
+ * (the historical `config.versionsToKeep` truthiness check), never a silent 5.
+ */
+export function versionRetentionPolicyFromConfig(
+  config: VersionRetentionConfig
+): VersionRetentionPolicy {
+  if (config.versionRetentionMode === 'gfs') {
+    return {
+      mode: 'gfs',
+      keepDaily: clampKeep(config.gfsKeepDaily ?? DEFAULT_GFS_RETENTION.keepDaily),
+      keepWeekly: clampKeep(config.gfsKeepWeekly ?? DEFAULT_GFS_RETENTION.keepWeekly),
+      keepMonthly: clampKeep(config.gfsKeepMonthly ?? DEFAULT_GFS_RETENTION.keepMonthly),
+    };
+  }
+  return {
+    mode: 'count',
+    versionsToKeep: clampKeep(config.versionsToKeep),
+  };
+}
+
+/**
+ * Whether a finished run should prune old versions at all. GFS always keeps
+ * the newest copy (even with all tiers zero), count mode keeps the historical
+ * "a positive versionsToKeep must be stored" behavior.
+ */
+export function shouldPruneVersions(config: VersionRetentionConfig): boolean {
+  if (!config.enableVersioning) return false;
+  const policy = versionRetentionPolicyFromConfig(config);
+  return policy.mode === 'gfs' || policy.versionsToKeep > 0;
+}
+
+/** "7 daily, 4 weekly, 12 monthly" (zero tiers omitted). */
+export function describeGfsRetention(policy: GfsRetentionPolicy): string {
+  const parts: string[] = [];
+  if (policy.keepDaily > 0) parts.push(`${policy.keepDaily} daily`);
+  if (policy.keepWeekly > 0) parts.push(`${policy.keepWeekly} weekly`);
+  if (policy.keepMonthly > 0) parts.push(`${policy.keepMonthly} monthly`);
+  return parts.length > 0 ? parts.join(', ') : 'newest only';
+}
+
+/** Human summary used by the backup detail page. */
+export function describeVersionRetention(policy: VersionRetentionPolicy): string {
+  return policy.mode === 'gfs'
+    ? `smart: ${describeGfsRetention(policy)}`
+    : `keep ${policy.versionsToKeep}`;
+}
+
+/** Rough upper bound: tiers overlap, so the real number is usually smaller. */
+export function estimateGfsKeep(policy: GfsRetentionPolicy): number {
+  return clampKeep(policy.keepDaily) + clampKeep(policy.keepWeekly) + clampKeep(policy.keepMonthly);
+}
+
+function pad(value: number, length: number): string {
+  return String(value).padStart(length, '0');
+}
+
+/** ISO-8601 week key (Monday start, week 1 contains Jan 4). */
+function isoWeekKey(date: Date): string {
+  const thursday = new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate())
+  );
+  const dayOfWeek = thursday.getUTCDay() || 7; // Mon = 1 … Sun = 7
+  thursday.setUTCDate(thursday.getUTCDate() + 4 - dayOfWeek);
+  const isoYear = thursday.getUTCFullYear();
+  const yearStart = Date.UTC(isoYear, 0, 1);
+  const week = Math.ceil(((thursday.getTime() - yearStart) / DAY_MS + 1) / 7);
+  return `${isoYear}-W${pad(week, 2)}`;
+}
+
+function calendarFromParts(
+  year: number,
+  month: number,
+  day: number
+): VersionCalendar | null {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return null;
+  }
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  if (
+    utc.getUTCFullYear() !== year ||
+    utc.getUTCMonth() !== month - 1 ||
+    utc.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return {
+    day: `${pad(year, 4)}-${pad(month, 2)}-${pad(day, 2)}`,
+    week: isoWeekKey(utc),
+    month: `${pad(year, 4)}-${pad(month, 2)}`,
+  };
+}
+
+function toValidDate(value: VersionCandidate['time']): Date | null {
+  if (value == null) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/**
+ * Calendar bucket for a version.
+ *
+ * Version folder names are wall-clock stamps written where the backup ran, so
+ * the name itself *is* the app-timezone calendar identity: a run at 00:10 on
+ * Jan 2 belongs to Jan 2 even though it is still Jan 1 in UTC. The app timezone
+ * is only needed for the fallback path (a candidate with a real `time` but no
+ * parseable folder name).
+ */
+export function versionCalendar(
+  version: VersionCandidate,
+  timeZone: string = DEFAULT_TIMEZONE
+): VersionCalendar | null {
+  const parsed = parseVersionDirName(version.name);
+  if (parsed) {
+    const base = parsed.base; // YYYY-MM-DD_HH-mm-ss
+    const calendar = calendarFromParts(
+      Number(base.slice(0, 4)),
+      Number(base.slice(5, 7)),
+      Number(base.slice(8, 10))
+    );
+    if (calendar) return calendar;
+  }
+
+  const time = toValidDate(version.time);
+  if (!time) return null;
+  const dayKey = dateKeyInTimeZone(time, timeZone);
+  const [year, month, day] = dayKey.split('-').map(Number);
+  return calendarFromParts(year ?? NaN, month ?? NaN, day ?? NaN);
+}
+
+function timeMs(version: VersionCandidate): number {
+  return toValidDate(version.time)?.getTime() ?? 0;
+}
+
+function compareNewestFirst(a: VersionCandidate, b: VersionCandidate): number {
+  const parsedA = parseVersionDirName(a.name);
+  const parsedB = parseVersionDirName(b.name);
+  if (parsedA && parsedB) {
+    const byName = compareVersionDirNames(b.name, a.name);
+    return byName !== 0 ? byName : timeMs(b) - timeMs(a);
+  }
+  // Real version folders beat unknown names: never let a stray name outrank
+  // (and thereby protect) the newest timestamped copy.
+  if (parsedA) return -1;
+  if (parsedB) return 1;
+  const byTime = timeMs(b) - timeMs(a);
+  return byTime !== 0 ? byTime : b.name.localeCompare(a.name);
+}
+
+/**
+ * Restic-like GFS selection: the newest version always survives, then keep the
+ * newest version of each of the last `keepDaily` distinct days that have
+ * versions, the last `keepWeekly` ISO weeks (Mon start) and the last
+ * `keepMonthly` months. Returns the kept names, newest first.
+ *
+ * "Last N" means the N most recent buckets that actually contain a version —
+ * months without a run do not consume a slot.
+ */
+export function selectVersionsToKeep(
+  versions: ReadonlyArray<VersionCandidate>,
+  policy: GfsRetentionPolicy,
+  timeZone: string = DEFAULT_TIMEZONE
+): string[] {
+  const sorted = [...versions].sort(compareNewestFirst);
+  if (sorted.length === 0) return [];
+
+  const seen = new Set<string>();
+  const unique = sorted.filter((version) => {
+    if (seen.has(version.name)) return false;
+    seen.add(version.name);
+    return true;
+  });
+
+  const calendars = new Map<string, VersionCalendar>();
+  for (const version of unique) {
+    const calendar = versionCalendar(version, timeZone);
+    if (calendar) calendars.set(version.name, calendar);
+  }
+
+  const keep = new Set<string>([unique[0]!.name]);
+  const tiers: Array<{ limit: number; bucket: (calendar: VersionCalendar) => string }> = [
+    { limit: policy.keepDaily, bucket: (calendar) => calendar.day },
+    { limit: policy.keepWeekly, bucket: (calendar) => calendar.week },
+    { limit: policy.keepMonthly, bucket: (calendar) => calendar.month },
+  ];
+
+  for (const tier of tiers) {
+    const limit = clampKeep(tier.limit);
+    if (limit === 0) continue;
+    const buckets = new Set<string>();
+    for (const version of unique) {
+      const calendar = calendars.get(version.name);
+      if (!calendar) continue;
+      const key = tier.bucket(calendar);
+      if (buckets.has(key)) continue;
+      buckets.add(key);
+      keep.add(version.name);
+      if (buckets.size >= limit) break;
+    }
+  }
+
+  return unique.filter((version) => keep.has(version.name)).map((version) => version.name);
+}

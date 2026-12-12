@@ -1,4 +1,8 @@
-import { VERSION_DIR_PATTERN, compareVersionDirNames } from './version-dirs';
+import { type VersionRetentionInput } from './gfs-retention';
+import {
+  VERSION_DIR_PATTERN,
+  selectVersionDirNamesToDeleteByPolicy,
+} from './version-dirs';
 
 export type RetentionAgeUnit = 'days' | 'months';
 
@@ -101,13 +105,15 @@ export function selectPeerKeysForFileRetention(
 }
 
 /**
- * Keep newest N timestamp prefixes under `prefix`; return object keys in older versions
- * (same semantics as S3 version-prefix cleanup).
+ * Keep timestamp prefixes selected by the retention policy (newest N, or the
+ * smart daily/weekly/monthly union); return object keys in older versions
+ * (same semantics as local/remote/S3 version cleanup).
  */
 export function selectPeerKeysForVersionRetention(
   objects: PeerObjectCandidate[],
   prefix: string,
-  versionsToKeep: number
+  retention: VersionRetentionInput,
+  options: { timeZone?: string; protectedVersions?: Iterable<string> } = {}
 ): string[] {
   const byVersion = new Map<string, { keys: string[]; lastModifiedMs: number }>();
   for (const obj of objects) {
@@ -126,13 +132,19 @@ export function selectPeerKeysForVersionRetention(
     keys: group.keys,
     lastModifiedMs: group.lastModifiedMs,
   }));
-  if (versions.length <= versionsToKeep) return [];
+  if (versions.length === 0) return [];
 
-  versions.sort((a, b) => {
-    const byName = compareVersionDirNames(a.name, b.name);
-    if (byName !== 0) return byName;
-    return a.lastModifiedMs - b.lastModifiedMs;
-  });
-  const toRemove = versions.slice(0, Math.max(0, versions.length - versionsToKeep));
-  return toRemove.flatMap((version) => version.keys);
+  const toDelete = new Set(
+    selectVersionDirNamesToDeleteByPolicy(
+      versions.map((version) => ({
+        name: version.name,
+        time: new Date(version.lastModifiedMs),
+      })),
+      retention,
+      { timeZone: options.timeZone, protectedNames: options.protectedVersions }
+    )
+  );
+  return versions
+    .filter((version) => toDelete.has(version.name))
+    .flatMap((version) => version.keys);
 }

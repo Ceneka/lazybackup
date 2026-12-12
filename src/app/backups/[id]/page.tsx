@@ -37,6 +37,10 @@ import {
   pickActiveRunningRun,
   type BackupRunStatus,
 } from "@/lib/backup/run-status"
+import {
+  describeVersionRetention,
+  versionRetentionPolicyFromConfig,
+} from "@/lib/backup/gfs-retention"
 import { formatCronExpression, formatInTimezone } from "@/lib/cron/format"
 import { formatDuration } from "@/lib/format/duration"
 import { useHistoryList } from "@/lib/hooks/useHistory"
@@ -571,7 +575,9 @@ export default function BackupDetailPage() {
                     </DetailField>
                     <DetailField label="Versioning">
                       {backup.enableVersioning
-                        ? `Enabled (keep ${backup.versionsToKeep ?? 5})`
+                        ? `Enabled (${describeVersionRetention(
+                            versionRetentionPolicyFromConfig(backup)
+                          )})`
                         : "Disabled"}
                     </DetailField>
                     {backup && destinationKindOf(backup) === "peer" ? (
@@ -920,9 +926,11 @@ export default function BackupDetailPage() {
                                 </dt>
                                 <dd className="text-lg font-semibold">
                                   {storage.versioning.enabled
-                                    ? `${storage.versioning.versionCount}/${
-                                        storage.versioning.versionsToKeep ?? "—"
-                                      }`
+                                    ? backup.versionRetentionMode === "gfs"
+                                      ? `${storage.versioning.versionCount} (smart)`
+                                      : `${storage.versioning.versionCount}/${
+                                          storage.versioning.versionsToKeep ?? "—"
+                                        }`
                                     : "Off"}
                                 </dd>
                               </div>

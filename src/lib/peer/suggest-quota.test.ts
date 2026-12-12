@@ -80,4 +80,27 @@ describe('versionsKeptFor', () => {
     expect(versionsKeptFor({ enableVersioning: true, versionsToKeep: null })).toBe(1);
     expect(versionsKeptFor({ enableVersioning: true, versionsToKeep: 0 })).toBe(1);
   });
+
+  test('smart retention estimates the daily + weekly + monthly slots', () => {
+    expect(
+      versionsKeptFor({
+        enableVersioning: true,
+        versionsToKeep: 5,
+        versionRetentionMode: 'gfs',
+        gfsKeepDaily: 7,
+        gfsKeepWeekly: 4,
+        gfsKeepMonthly: 12,
+      })
+    ).toBe(23);
+    expect(
+      versionsKeptFor({
+        enableVersioning: true,
+        versionsToKeep: 5,
+        versionRetentionMode: 'gfs',
+        gfsKeepDaily: null,
+        gfsKeepWeekly: null,
+        gfsKeepMonthly: null,
+      })
+    ).toBe(23);
+  });
 });

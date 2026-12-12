@@ -21,6 +21,10 @@ export async function GET(request: NextRequest) {
         enabled: backupConfigs.enabled,
         enableVersioning: backupConfigs.enableVersioning,
         versionsToKeep: backupConfigs.versionsToKeep,
+        versionRetentionMode: backupConfigs.versionRetentionMode,
+        gfsKeepDaily: backupConfigs.gfsKeepDaily,
+        gfsKeepWeekly: backupConfigs.gfsKeepWeekly,
+        gfsKeepMonthly: backupConfigs.gfsKeepMonthly,
       })
       .from(backupConfigs)
       .where(eq(backupConfigs.enabled, true));

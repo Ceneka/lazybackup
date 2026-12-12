@@ -81,7 +81,7 @@ import {
   cleanupLocalVersionDirs,
   findLocalLinkDest,
   formatVersionDirName,
-  selectVersionDirNamesToDelete,
+  selectVersionDirNamesToDeleteByPolicy,
 } from '@/lib/backup/version-dirs';
 import {
   cleanupRemoteVersionDirs,
@@ -97,6 +97,12 @@ import {
   isUnderBackupStoragePath,
 } from '@/lib/backup/local-paths';
 import { isBackupArtifactFileName, selectFilesToDelete, type RetentionAgeUnit } from './file-retention';
+import {
+  shouldPruneVersions,
+  versionRetentionPolicyFromConfig,
+  type VersionRetentionInput,
+} from './gfs-retention';
+import { getAppTimezone } from '@/lib/settings/timezone';
 import { assertCanStartBackup, beginRestore, withBackupStartLock } from './concurrent-run';
 import { assertTransferServersHaveKeys } from './assert-transfer-keys';
 import { resolveRestoreHost, type ResolvedRestoreHost } from './restore-target';
@@ -114,6 +120,7 @@ import {
 } from './restore-errors';
 import {
   ARTIFACT_REMOVED_BY_FILE_RETENTION,
+  ARTIFACT_REMOVED_BY_SMART_RETENTION,
   ARTIFACT_REMOVED_BY_VERSION_RETENTION,
   markArtifactsRemoved,
 } from './artifact-retention';
@@ -184,6 +191,10 @@ export type BackupConfigWithEndpoints = {
   deleteExtraneous?: boolean | null;
   enableVersioning: boolean;
   versionsToKeep?: number | null;
+  versionRetentionMode?: 'count' | 'gfs' | null;
+  gfsKeepDaily?: number | null;
+  gfsKeepWeekly?: number | null;
+  gfsKeepMonthly?: number | null;
   enableFileRetention?: boolean | null;
   retentionMaxAge?: number | null;
   retentionMaxAgeUnit?: RetentionAgeUnit | null;
@@ -303,12 +314,13 @@ async function createUniquePeerVersionPrefix(
   throw new Error(`Could not allocate a unique peer version prefix for ${timestamp}`);
 }
 
-/** Delete S3 version prefixes beyond `keep`; returns deleted s3:// artifact paths. */
+/** Delete S3 version prefixes outside the retention policy; returns deleted s3:// artifact paths. */
 async function cleanupS3VersionPrefixes(
   profile: S3ProfileConfig,
   basePrefix: string,
-  versionsToKeep: number,
-  protectedPrefix?: string | null
+  retention: VersionRetentionInput,
+  protectedPrefix?: string | null,
+  timeZone?: string
 ): Promise<string[]> {
   const versions = await listVersionPrefixes(profile, basePrefix);
   const byName = new Map(versions.map((version) => [version.name, version]));
@@ -320,11 +332,13 @@ async function cleanupS3VersionPrefixes(
         .filter((version) => normalizeS3Prefix(version.prefix) === normalizedProtected)
         .map((version) => version.name)
     : [];
-  const toDelete = selectVersionDirNamesToDelete(
-    versions.map((version) => version.name),
-    versionsToKeep,
-    protectedNames
-  ).map((name) => byName.get(name)).filter((version): version is NonNullable<typeof version> => Boolean(version));
+  const toDelete = selectVersionDirNamesToDeleteByPolicy(
+    versions.map((version) => ({ name: version.name, time: version.lastModifiedMs })),
+    retention,
+    { protectedNames, timeZone }
+  )
+    .map((name) => byName.get(name))
+    .filter((version): version is NonNullable<typeof version> => Boolean(version));
 
   const deleted: string[] = [];
   for (const version of toDelete) {
@@ -2076,18 +2090,29 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
     // Version / file retention
     let fileRetentionLog = '';
+    // Count ("keep last N") and smart (daily/weekly/monthly) share one policy
+    // object and one deletion path; the mode only changes which versions survive.
+    const versionRetention = versionRetentionPolicyFromConfig(config);
+    const pruneVersions = shouldPruneVersions(config);
+    const versionRemovalReason =
+      versionRetention.mode === 'gfs'
+        ? ARTIFACT_REMOVED_BY_SMART_RETENTION
+        : ARTIFACT_REMOVED_BY_VERSION_RETENTION;
+    // GFS calendar boundaries follow the app timezone (version folder names are
+    // wall-clock stamps); count mode does not need it.
+    const retentionTimeZone =
+      pruneVersions && versionRetention.mode === 'gfs'
+        ? await getAppTimezone()
+        : undefined;
     if (destinationKind === 'local' && localDestination) {
-      if (config.enableVersioning && config.versionsToKeep) {
+      if (pruneVersions) {
         const baseDir = path.dirname(localDestination);
-        const deleted = await cleanupLocalVersionDirs(baseDir, config.versionsToKeep, {
+        const deleted = await cleanupLocalVersionDirs(baseDir, versionRetention, {
           protectedNames: [path.basename(localDestination)],
+          timeZone: retentionTimeZone,
         });
         if (deleted.length > 0) {
-          await markArtifactsRemoved(
-            config.id,
-            deleted,
-            ARTIFACT_REMOVED_BY_VERSION_RETENTION
-          );
+          await markArtifactsRemoved(config.id, deleted, versionRemovalReason);
         }
       }
       if (
@@ -2116,20 +2141,17 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       if (!destSsh) {
         destSsh = await connectToServer(normalizeServer(config.destinationServer));
       }
-      if (config.enableVersioning && config.versionsToKeep) {
+      if (pruneVersions) {
         const baseDir = path.posix.dirname(remoteDestination);
         const deleted = await cleanupRemoteVersionDirs(
           destSsh,
           baseDir,
-          config.versionsToKeep,
-          [path.posix.basename(remoteDestination)]
+          versionRetention,
+          [path.posix.basename(remoteDestination)],
+          retentionTimeZone
         );
         if (deleted.length > 0) {
-          await markArtifactsRemoved(
-            config.id,
-            deleted,
-            ARTIFACT_REMOVED_BY_VERSION_RETENTION
-          );
+          await markArtifactsRemoved(config.id, deleted, versionRemovalReason);
         }
       }
       if (
@@ -2157,7 +2179,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       }
     } else if (destinationKind === 's3' && s3DestProfile) {
       const basePrefix = normalizeS3Prefix(config.destinationPath);
-      if (config.enableVersioning && config.versionsToKeep) {
+      if (pruneVersions) {
         // A skipped upload points at an earlier version: protect that one.
         const bucketRoot = `s3://${s3DestProfile.bucket}/`;
         const protectedS3Prefix =
@@ -2167,15 +2189,12 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         const deleted = await cleanupS3VersionPrefixes(
           s3DestProfile,
           basePrefix,
-          config.versionsToKeep,
-          protectedS3Prefix
+          versionRetention,
+          protectedS3Prefix,
+          retentionTimeZone
         );
         if (deleted.length > 0) {
-          await markArtifactsRemoved(
-            config.id,
-            deleted,
-            ARTIFACT_REMOVED_BY_VERSION_RETENTION
-          );
+          await markArtifactsRemoved(config.id, deleted, versionRemovalReason);
           fileRetentionLog = buildFileRetentionLog(
             deleted.map((artifact) => path.posix.basename(artifact))
           );
@@ -2216,6 +2235,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           peer: config.destinationPeer,
           destinationPath: config.destinationPath,
           enableVersioning: Boolean(config.enableVersioning),
+          versionRetention: pruneVersions ? versionRetention : undefined,
+          timeZone: retentionTimeZone,
           versionsToKeep: config.versionsToKeep,
           enableFileRetention: config.enableFileRetention,
           retentionMaxAge: config.retentionMaxAge,

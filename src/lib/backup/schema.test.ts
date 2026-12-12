@@ -285,6 +285,61 @@ describe('backupConfigSchema', () => {
     expect(result.success).toBe(false);
   });
 
+  test('defaults to count retention with smart slots prefilled', () => {
+    const parsed = backupConfigSchema.parse({ ...base, sourcePath: '/data' });
+    expect(parsed.versionRetentionMode).toBe('count');
+    expect(parsed.versionsToKeep).toBe(5);
+    expect(parsed.gfsKeepDaily).toBe(7);
+    expect(parsed.gfsKeepWeekly).toBe(4);
+    expect(parsed.gfsKeepMonthly).toBe(12);
+  });
+
+  test('accepts smart retention with at least one tier', () => {
+    const parsed = backupConfigSchema.parse({
+      ...base,
+      sourcePath: '/data',
+      enableVersioning: true,
+      versionRetentionMode: 'gfs',
+      gfsKeepDaily: 0,
+      gfsKeepWeekly: 4,
+      gfsKeepMonthly: 0,
+    });
+    expect(parsed.versionRetentionMode).toBe('gfs');
+    expect(parsed.gfsKeepDaily).toBe(0);
+    expect(parsed.gfsKeepWeekly).toBe(4);
+  });
+
+  test('rejects smart retention with every tier at zero', () => {
+    const result = backupConfigSchema.safeParse({
+      ...base,
+      sourcePath: '/data',
+      enableVersioning: true,
+      versionRetentionMode: 'gfs',
+      gfsKeepDaily: 0,
+      gfsKeepWeekly: 0,
+      gfsKeepMonthly: 0,
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(
+        result.error.issues.some((issue) => issue.path.join('.') === 'gfsKeepDaily')
+      ).toBe(true);
+    }
+  });
+
+  test('rejects out-of-range smart slots', () => {
+    for (const value of [-1, 1001, 1.5]) {
+      const result = backupConfigSchema.safeParse({
+        ...base,
+        sourcePath: '/data',
+        enableVersioning: true,
+        versionRetentionMode: 'gfs',
+        gfsKeepDaily: value,
+      });
+      expect(result.success).toBe(false);
+    }
+  });
+
   test('accepts S3 destination with profile id', () => {
     const parsed = backupConfigSchema.parse({
       ...base,

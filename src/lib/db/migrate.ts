@@ -634,6 +634,26 @@ export async function runMigration() {
       await db.run(sql`ALTER TABLE backup_history ADD COLUMN transfer_mode_reason TEXT`);
     }
 
+    // --- gfs-retention: smart daily/weekly/monthly version retention ---
+    // New independent block (own PR): existing rows stay on count mode, so
+    // behavior is unchanged until someone opts into smart retention.
+    const backupConfigsGfs = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const backupColsGfs = backupConfigsGfs.rows.map((row: any) => row.name as string);
+    if (!backupColsGfs.includes('version_retention_mode')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN version_retention_mode TEXT NOT NULL DEFAULT 'count'`
+      );
+    }
+    if (!backupColsGfs.includes('gfs_keep_daily')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN gfs_keep_daily INTEGER`);
+    }
+    if (!backupColsGfs.includes('gfs_keep_weekly')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN gfs_keep_weekly INTEGER`);
+    }
+    if (!backupColsGfs.includes('gfs_keep_monthly')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN gfs_keep_monthly INTEGER`);
+    }
+
     // --- fix-db: hot-path indexes for history / dashboard / peers ---
     // /api/history (config + start_time), dashboard/status (start_time/status),
     // and GET /api/peers (mailbox_pending) previously full-scanned the table,

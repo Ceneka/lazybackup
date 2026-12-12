@@ -39,13 +39,13 @@ export type BackupConfigUpdatePatch = Partial<
 >;
 
 /** Columns that are NOT NULL: null resets them to their documented default. */
-const BOOLEAN_DEFAULTS = {
+const NOT_NULL_DEFAULTS = {
   enabled: true,
   enableEncryption: false,
   deleteExtraneous: false,
   enableVersioning: false,
   enableFileRetention: false,
-} as const satisfies Partial<Record<keyof BackupConfigRow, boolean>>;
+} as const satisfies Partial<Record<keyof BackupConfigRow, boolean | string>>;
 
 /** Normalized when the source endpoint/type changes so no old id or db field leaks. */
 const SOURCE_CLEANUP_KEYS = [
@@ -105,8 +105,8 @@ export function buildBackupConfigUpdate(
   for (const [key, value] of Object.entries(input)) {
     if (value === undefined) continue;
     overrides[key] =
-      value === null && key in BOOLEAN_DEFAULTS
-        ? BOOLEAN_DEFAULTS[key as keyof typeof BOOLEAN_DEFAULTS]
+      value === null && key in NOT_NULL_DEFAULTS
+        ? NOT_NULL_DEFAULTS[key as keyof typeof NOT_NULL_DEFAULTS]
         : value;
   }
 

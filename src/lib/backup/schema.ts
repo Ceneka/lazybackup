@@ -74,6 +74,11 @@ const backupConfigFields = {
   deleteExtraneous: z.boolean(),
   enableVersioning: z.boolean(),
   versionsToKeep: z.coerce.number().min(1).max(100).nullable().optional(),
+  /** 'count' keeps the newest N; 'gfs' keeps newest per day/week/month. */
+  versionRetentionMode: z.enum(['count', 'gfs']).optional(),
+  gfsKeepDaily: z.coerce.number().int().min(0).max(1000).nullable().optional(),
+  gfsKeepWeekly: z.coerce.number().int().min(0).max(1000).nullable().optional(),
+  gfsKeepMonthly: z.coerce.number().int().min(0).max(1000).nullable().optional(),
   enableFileRetention: z.boolean(),
   retentionMaxAge: z.coerce.number().min(1).max(3650).nullable().optional(),
   retentionMaxAgeUnit: z.enum(['days', 'months']).nullable().optional(),
@@ -91,6 +96,10 @@ const backupConfigObjectSchema = z.object({
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
   enableVersioning: backupConfigFields.enableVersioning.default(false),
   versionsToKeep: backupConfigFields.versionsToKeep.default(5),
+  versionRetentionMode: backupConfigFields.versionRetentionMode.default('count'),
+  gfsKeepDaily: backupConfigFields.gfsKeepDaily.default(7),
+  gfsKeepWeekly: backupConfigFields.gfsKeepWeekly.default(4),
+  gfsKeepMonthly: backupConfigFields.gfsKeepMonthly.default(12),
   enableFileRetention: backupConfigFields.enableFileRetention.default(false),
   retentionMaxAge: backupConfigFields.retentionMaxAge.default(30),
   retentionMaxAgeUnit: backupConfigFields.retentionMaxAgeUnit.default('days'),
@@ -312,6 +321,20 @@ export const backupConfigSchema = backupConfigObjectSchema
         message: 'File retention cannot be enabled together with versioning',
         path: ['enableFileRetention'],
       });
+    }
+
+    if (data.versionRetentionMode === 'gfs') {
+      const daily = data.gfsKeepDaily ?? 0;
+      const weekly = data.gfsKeepWeekly ?? 0;
+      const monthly = data.gfsKeepMonthly ?? 0;
+      if (daily + weekly + monthly <= 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Smart retention needs at least one daily, weekly or monthly version',
+          path: ['gfsKeepDaily'],
+        });
+      }
     }
 
     if (data.sourceType === 'path' || data.sourceType === 'docker_volume') {

@@ -9,6 +9,7 @@ import {
   type PeerObjectCandidate,
   type RetentionAgeUnit,
 } from '@/lib/backup/file-retention';
+import type { VersionRetentionInput } from '@/lib/backup/gfs-retention';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
 import { deletePeerObject } from './client';
 import { withPeerLock } from './peer-lock';
@@ -291,6 +292,10 @@ export async function applyPeerDestinationRetention(options: {
   destinationPath: string;
   enableVersioning: boolean;
   versionsToKeep?: number | null;
+  /** Full count/GFS policy; preferred over `versionsToKeep`. */
+  versionRetention?: VersionRetentionInput | null;
+  /** App timezone for GFS calendar boundaries. */
+  timeZone?: string;
   enableFileRetention?: boolean | null;
   retentionMaxAge?: number | null;
   retentionMaxAgeUnit?: RetentionAgeUnit | null;
@@ -304,8 +309,10 @@ export async function applyPeerDestinationRetention(options: {
   );
 
   let selected: string[] = [];
-  if (options.enableVersioning && options.versionsToKeep) {
-    selected = selectPeerKeysForVersionRetention(objects, prefix, options.versionsToKeep);
+  if (
+    options.enableVersioning &&
+    (options.versionRetention != null || options.versionsToKeep != null)
+  ) {
     // Never delete the version this run just landed, even if its name sorts
     // older than pre-existing folders (clock jump / future-dated copies).
     const currentKey = options.extraObjects?.[0]?.key;
@@ -316,12 +323,15 @@ export async function applyPeerDestinationRetention(options: {
       currentRel && currentRel.includes('/')
         ? currentRel.slice(0, currentRel.indexOf('/'))
         : null;
-    if (currentVersion) {
-      selected = selected.filter((key) => {
-        const rel = relativeKeyUnderPrefix(key, prefix);
-        return !rel || !rel.startsWith(`${currentVersion}/`);
-      });
-    }
+    selected = selectPeerKeysForVersionRetention(
+      objects,
+      prefix,
+      options.versionRetention ?? options.versionsToKeep ?? 0,
+      {
+        timeZone: options.timeZone,
+        protectedVersions: currentVersion ? [currentVersion] : [],
+      }
+    );
   } else if (
     !options.enableVersioning &&
     options.enableFileRetention &&
