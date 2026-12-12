@@ -13,6 +13,7 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Versioned backups** — Optional timestamped snapshots with **count** retention (keep the newest N copies) or **smart** retention (keep the newest copy of each of the last N days, ISO weeks and months; restic-style, prunes after a successful run)
 - **File retention** — Optional age-based cleanup for dump-style destinations (keep a minimum number of files); mutually exclusive with versioning
 - **Bandwidth limit** — Optional per-backup cap in MB/s so a run does not saturate your uplink. It throttles rsync/scp path copies, archive uploads to S3, Bro Space and SSH destinations, and streamed Docker-volume/database archives; restores always run unlimited
+- **Linked copies (3-2-1)** — "Also copy to…" re-lands a backup's latest successful output to a second destination after every run, with its own encryption, retention, history and restore. A failing copy never affects the parent
 - **Automated scheduling** — In-process cron scheduler; set an app timezone so schedules run when you expect. Optional *Run missed backups after startup* replays runs skipped while the host was down, one at a time
 - **History & dashboard** — Track runs, view logs, next run times, storage usage, and success rates; run logs keep the last 512 KiB (tail + truncation marker)
 - **Restore** — One-click restore of paths, volumes, databases and Git mirrors from History, back to the source or onto another host; artifacts on S3, Bro or an SSH destination are pulled first, and SSH-destination pulls need key auth
@@ -37,3 +38,37 @@ Archive backups are verified during the run, not only on restore day:
 - **Bro Space** — direct uploads send the digest in `X-Lazybro-Sha256`; mailbox deliveries are already confirmed end to end by the ACK checksum.
 
 Each check leaves one compact `Verified: …` line in the run log. Plain path trees (rsync and per-file S3 uploads) are not included.
+
+## Linked copies (3-2-1)
+
+A linked copy is a backup whose source is another backup's output. Open a
+backup → **Add copy** (or `/backups/new?copyOf=<id>`) and pick a second
+destination: local path, SSH server, S3 prefix, or Bro Space friend. The copy
+has its own name, encryption, versioning/file retention, history, restore and
+pause switch, but **no source and no cron of its own**.
+
+- After every **successful** run of the parent, each enabled copy runs, one at
+  a time, with the parent's run artifact. A copy failing (bad destination,
+  missing key, full disk…) records a failed run on the copy and never changes
+  the parent's result.
+- **Path** parents copy the destination tree from the parent run (local path,
+  SSH path or S3 prefix) and still use the normal rsync / push / server→server
+  direct-or-relay transfers.
+- **Archive** parents (Docker volume, database dump, Git mirror, LazyBackup
+  instance) pull the parent artifact to this host, verify its checksum, decrypt
+  it with the age vault when the parent encrypted it, and land it with the
+  copy's settings. Unchanged-upload skipping works as usual for Bro/S3 copies.
+- **Restore** uses the parent's original source (paths, database connection,
+  volume name, Git repo) merged with the copy's destination, so restoring a
+  copy run restores to the original place exactly like restoring the parent
+  run; History can still retarget onto another host.
+- **Manual Run now** on a copy re-copies the parent's latest successful run
+  whose artifact still exists. If none exists, it fails with a clear message.
+  A parent does not start while one of its copies is running, and a copy does
+  not start while the parent is running.
+- **Rules**: the parent must exist and must not itself be a copy (no chains),
+  the parent's destination cannot be Bro Space yet, the copy must land on a
+  different destination, and the parent link cannot be changed after creation.
+  Deleting a parent deletes its copies (the delete dialog warns).
+- Copies are skipped by the cron scheduler, the startup catch-up planner and
+  the overdue badge: their work follows the parent's schedule.

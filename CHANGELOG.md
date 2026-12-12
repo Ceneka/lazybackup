@@ -37,6 +37,15 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   (grandfather-father-son), instead of only the newest N copies. Set it per
   backup under the versioning options; existing "keep last N" backups are
   unchanged.
+- **Linked copies (3-2-1)** — back up a *backup*: after every successful run,
+  LazyBackup can copy that run's output to a second destination (local path,
+  SSH server, S3 bucket, or a Bro Space friend) with its own encryption,
+  versioning/file retention, history and restore. Add one from a backup's
+  detail page with **Add copy**; a failing copy never affects the parent, and
+  restoring a copy run restores to the parent's original source. Copies have no
+  schedule of their own and are skipped by the scheduler, startup catch-up and
+  the overdue badge. Manual **Run now** on a copy re-copies the parent's latest
+  successful run when its artifact still exists.
 
 ## [0.7.0] - 2026-12-11
 

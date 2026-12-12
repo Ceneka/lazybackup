@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { db } from '../db'
 import { backupConfigs, backupHistory, settings } from '../db/schema'
 import { getAppTimezone } from '../settings/timezone'
@@ -89,7 +89,10 @@ export async function runMissedBackups(
   try {
     const timeZone = await getAppTimezone()
     const configs = await db.query.backupConfigs.findMany({
-      where: eq(backupConfigs.enabled, true),
+      where: and(
+        eq(backupConfigs.enabled, true),
+        isNull(backupConfigs.copyOfConfigId)
+      ),
       with: configRelations,
     })
     if (configs.length === 0) return
@@ -111,7 +114,8 @@ export async function runMissedBackups(
       const current = await db.query.backupConfigs.findFirst({
         where: and(
           eq(backupConfigs.id, item.id),
-          eq(backupConfigs.enabled, true)
+          eq(backupConfigs.enabled, true),
+          isNull(backupConfigs.copyOfConfigId)
         ),
         with: configRelations,
       })

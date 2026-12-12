@@ -1,5 +1,9 @@
 import { startBackup } from '@/lib/backup';
-import { isBackupStartConflictError } from '@/lib/backup/concurrent-run';
+import {
+  LinkedCopyRunningError,
+  isBackupStartConflictError,
+} from '@/lib/backup/concurrent-run';
+import { LinkedCopyStartError } from '@/lib/backup/linked-copy-runner';
 import { db } from '@/lib/db';
 import { backupConfigs } from '@/lib/db/schema';
 import { eq } from 'drizzle-orm';
@@ -45,10 +49,19 @@ export async function POST(request: NextRequest) {
       historyId,
     }, { status: 201 });
   } catch (error) {
+    if (error instanceof LinkedCopyRunningError) {
+      return NextResponse.json({ error: error.message }, { status: 409 });
+    }
     if (isBackupStartConflictError(error)) {
       return NextResponse.json(
         { error: error.message, historyId: error.historyId },
         { status: 409 }
+      );
+    }
+    if (error instanceof LinkedCopyStartError) {
+      return NextResponse.json(
+        { error: error.message },
+        { status: error.status }
       );
     }
     console.error('Error starting backup:', error);

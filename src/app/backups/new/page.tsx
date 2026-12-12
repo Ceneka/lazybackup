@@ -6,6 +6,7 @@ import {
   defaultCreateFormData,
   defaultGitBackupFormData,
   defaultInstanceBackupFormData,
+  defaultLinkedCopyFormData,
   defaultPeerBackupFormData,
   isBackupRecipeId,
   recipeFormData,
@@ -34,6 +35,7 @@ function NewBackupForm() {
   const prefillGitRepoId = searchParams.get("gitRepoId") || undefined
   const prefillS3ProfileId = searchParams.get("s3ProfileId") || undefined
   const cloneFromId = searchParams.get("cloneFrom") || ""
+  const copyOfId = searchParams.get("copyOf") || ""
   const recipeParam = searchParams.get("recipe")
   const recipe = isBackupRecipeId(recipeParam) ? recipeParam : null
   const prefillInstance =
@@ -42,6 +44,7 @@ function NewBackupForm() {
   const peerFlow = Boolean(peerIdParam) || recipe === "bro-peer"
 
   const cloneQuery = useBackup(cloneFromId)
+  const copyParentQuery = useBackup(copyOfId)
   const peersQuery = usePeers()
   const peerTarget = peerIdParam
     ? peersQuery.data?.peers.find(
@@ -72,7 +75,7 @@ function NewBackupForm() {
       const response = await fetch("/api/backups", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(formDataToPayload(data)),
+        body: JSON.stringify(formDataToPayload(data, copyOfId || null)),
       })
       if (!response.ok) {
         const { message, fieldErrors } = await readApiError(response)
@@ -80,7 +83,9 @@ function NewBackupForm() {
       }
       const body = await response.json()
       await queryClient.invalidateQueries({ queryKey: ["backups"] })
-      toast.success(cloneFromId ? "Backup cloned" : "Backup created")
+      toast.success(
+        copyOfId ? "Linked copy added" : cloneFromId ? "Backup cloned" : "Backup created"
+      )
       router.push(`/backups/${body.id}`)
     } finally {
       setSaving(false)
@@ -88,10 +93,15 @@ function NewBackupForm() {
   }
 
   const servers = serversQuery.data || []
-  const cloning = Boolean(cloneFromId)
+  const addingCopy = Boolean(copyOfId)
+  const cloning = Boolean(cloneFromId) && !addingCopy
   const cloneReady = !cloning || Boolean(cloneQuery.data)
+  const copyParentReady =
+    !addingCopy || Boolean(copyParentQuery.data) || copyParentQuery.isError
   const initialData =
-    cloning && cloneQuery.data
+    addingCopy && copyParentQuery.data
+      ? defaultLinkedCopyFormData(copyParentQuery.data)
+      : cloning && cloneQuery.data
       ? cloneToFormData(cloneQuery.data)
       : peerFlow
         ? defaultPeerBackupFormData(peerTarget?.id || "", peerTarget?.name)
@@ -114,31 +124,52 @@ function NewBackupForm() {
   const formReady =
     !serversQuery.isLoading &&
     cloneReady &&
+    copyParentReady &&
     !(cloning && cloneQuery.isError) &&
+    !(addingCopy && copyParentQuery.isError) &&
     (!peerFlow || !peersQuery.isLoading)
 
-  const title = cloning
-    ? "Clone backup"
-    : peerFlow
-      ? "Back up to a friend"
-      : "New backup"
-  const description = cloning
-    ? "Review the copy, adjust the destination if needed, then save."
-    : peerFlow
-      ? "Schedule what to back up; files are encrypted here and stored on your friend's computer when their app checks in."
-      : recipe
-        ? "Starter recipe applied — adjust paths, credentials, and schedule, then save."
-        : "Choose where data comes from and where it goes — this host, a server, an S3 bucket, a Bro peer, or a Git repository."
-  const backHref = cloning && cloneFromId ? `/backups/${cloneFromId}` : "/backups"
+  const copyParentIsCopy = Boolean(addingCopy && copyParentQuery.data?.copyOfConfigId)
+
+  const title = addingCopy
+    ? "Add linked copy"
+    : cloning
+      ? "Clone backup"
+      : peerFlow
+        ? "Back up to a friend"
+        : "New backup"
+  const description = addingCopy
+    ? "Copy the parent's output to a second destination after every successful run (3-2-1)."
+    : cloning
+      ? "Review the copy, adjust the destination if needed, then save."
+      : peerFlow
+        ? "Schedule what to back up; files are encrypted here and stored on your friend's computer when their app checks in."
+        : recipe
+          ? "Starter recipe applied — adjust paths, credentials, and schedule, then save."
+          : "Choose where data comes from and where it goes — this host, a server, an S3 bucket, a Bro peer, or a Git repository."
+  const backHref = addingCopy
+    ? `/backups/${copyOfId}`
+    : cloning && cloneFromId
+      ? `/backups/${cloneFromId}`
+      : "/backups"
 
   return (
     <ResourceEditLayout
       backHref={backHref}
-      backLabel={cloning ? "Back to backup" : "Back to backups"}
+      backLabel={
+        addingCopy ? "Back to backup" : cloning ? "Back to backup" : "Back to backups"
+      }
       title={title}
       description={description}
     >
-      {cloning && cloneQuery.isError ? (
+      {addingCopy && copyParentQuery.isError ? (
+        <p className="text-sm text-destructive">
+          Could not load the parent backup.{" "}
+          <Link href="/backups" className="underline underline-offset-2">
+            Back to backups
+          </Link>
+        </p>
+      ) : cloning && cloneQuery.isError ? (
         <p className="text-sm text-destructive">
           Could not load the backup to clone.{" "}
           <Link href="/backups" className="underline underline-offset-2">
@@ -196,12 +227,21 @@ function NewBackupForm() {
                   </AlertDescription>
                 </Alert>
               )}
+            {copyParentIsCopy && (
+              <Alert variant="destructive">
+                <AlertTriangleIcon className="h-4 w-4" />
+                <AlertTitle>That backup is already a copy</AlertTitle>
+                <AlertDescription>
+                  Linked copies cannot chain. Pick the original backup as the parent.
+                </AlertDescription>
+              </Alert>
+            )}
             {formReady ? (
               <BackupConfigForm
                 mode="create"
                 servers={servers}
                 initialData={
-                  servers.length === 0 && !cloning
+                  servers.length === 0 && !cloning && !addingCopy
                     ? {
                         ...initialData,
                         sourceKind:
@@ -216,6 +256,11 @@ function NewBackupForm() {
                 onSubmit={handleSubmit}
                 autoSuggestDestination={
                   !cloning || initialData.destinationKind === "local"
+                }
+                copyOf={
+                  addingCopy && copyParentQuery.data
+                    ? { id: copyParentQuery.data.id, name: copyParentQuery.data.name }
+                    : null
                 }
               />
             ) : (

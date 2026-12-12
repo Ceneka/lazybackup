@@ -49,6 +49,7 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
         enabled: backupConfigs.enabled,
         schedule: backupConfigs.schedule,
         createdAt: backupConfigs.createdAt,
+        copyOfConfigId: backupConfigs.copyOfConfigId,
       })
       .from(backupConfigs)
       .orderBy(asc(backupConfigs.name), asc(backupConfigs.id)),

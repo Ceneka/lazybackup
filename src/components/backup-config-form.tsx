@@ -35,6 +35,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CloudIcon,
+  CopyIcon,
   GitBranchIcon,
   HardDriveIcon,
   Loader2Icon,
@@ -68,6 +69,7 @@ import {
   type GfsRetentionPolicy,
 } from "@/lib/backup/gfs-retention"
 import type { BackupFormData, SourceKind } from "@/lib/backup/form-payload"
+import { LINKED_COPY_SCHEDULE } from "@/lib/backup/linked-copy"
 import { useQuery } from "@tanstack/react-query"
 
 export type { SourceKind }
@@ -752,6 +754,11 @@ type BackupConfigFormProps = {
   excludeBackupId?: string
   /** When true (create), auto-suggest local destination until user edits it */
   autoSuggestDestination?: boolean
+  /**
+   * Linked-copy mode: the config re-lands `copyOf`'s output. Hides the source,
+   * schedule, excludes and pre-backup commands; keeps destination/retention.
+   */
+  copyOf?: { id: string; name: string } | null
 }
 
 export function BackupConfigForm({
@@ -762,7 +769,9 @@ export function BackupConfigForm({
   onSubmit,
   excludeBackupId,
   autoSuggestDestination = false,
+  copyOf = null,
 }: BackupConfigFormProps) {
+  const isCopyMode = Boolean(copyOf)
   const [formData, setFormData] = useState<BackupFormData>(initialData)
   const [destinationTouched, setDestinationTouched] = useState(
     !autoSuggestDestination || Boolean(initialData.destinationPath.trim())
@@ -1465,17 +1474,17 @@ export function BackupConfigForm({
       toast.error(`Destination is already used by "${destinationConflict.name}"`)
       return
     }
-    if (cronInvalid) {
+    if (!isCopyMode && cronInvalid) {
       toast.error("Fix the schedule: enter a valid 5-field cron expression")
       document.getElementById("schedule")?.focus()
       return
     }
-    if (formData.sourceKind === "server" && !formData.serverId) {
+    if (!isCopyMode && formData.sourceKind === "server" && !formData.serverId) {
       toast.error("Select a source server")
       document.getElementById("from-server-select")?.focus()
       return
     }
-    if (formData.sourceKind === "git" && !formData.sourceGitRepoId) {
+    if (!isCopyMode && formData.sourceKind === "git" && !formData.sourceGitRepoId) {
       toast.error("Select a Git repository")
       document.getElementById("from-git-select")?.focus()
       return
@@ -1730,57 +1739,73 @@ export function BackupConfigForm({
 
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-medium">Transfer</h3>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={handleSwap}
-            disabled={!canSwap}
-            title={swapUnavailableReason || "Swap source and destination"}
-          >
-            <ArrowLeftRightIcon className="h-4 w-4 mr-1" />
-            Swap
-          </Button>
+          <h3 className="text-sm font-medium">{isCopyMode ? "Copy destination" : "Transfer"}</h3>
+          {!isCopyMode && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleSwap}
+              disabled={!canSwap}
+              title={swapUnavailableReason || "Swap source and destination"}
+            >
+              <ArrowLeftRightIcon className="h-4 w-4 mr-1" />
+              Swap
+            </Button>
+          )}
         </div>
-        {swapUnavailableReason && (
+        {!isCopyMode && swapUnavailableReason && (
           <p className="text-xs text-muted-foreground">
             Swap unavailable: {swapUnavailableReason}
           </p>
         )}
 
         <div className="flex flex-col lg:flex-row items-stretch gap-3">
-          <EndpointPanel
-            title="From"
-            kind={formData.sourceKind}
-            onKindChange={(k) => updateField("sourceKind", k)}
-            isSource
-            allowPeer={false}
-            serverId={formData.serverId}
-            onServerChange={(id) => updateField("serverId", id)}
-            servers={servers}
-            s3ProfileId={formData.sourceS3ProfileId}
-            onS3ProfileChange={(id) => updateField("sourceS3ProfileId", id)}
-            s3Profiles={s3Profiles}
-            s3ProfilesQuery={s3ProfilesQuery}
-            gitRepoId={formData.sourceGitRepoId}
-            onGitRepoChange={(id) => updateField("sourceGitRepoId", id)}
-            gitRepos={gitRepos}
-            gitReposQuery={gitReposQuery}
-            peerId=""
-            onPeerChange={() => {}}
-            activePeers={[]}
-            selectedPeer={null}
-            configName={formData.name}
-            peersQuery={peersQuery}
-            sourceType={formData.sourceType}
-            onSourceTypeChange={(type) => updateField("sourceType", type)}
-            path={formData.sourcePath}
-            onPathChange={(p) => updateField("sourcePath", p)}
-            volumesQuery={activeVolumesQuery}
-            fieldErrors={apiFieldErrors}
-            idPrefix="from"
-          />
+          {isCopyMode ? (
+            <div className="flex min-w-0 flex-1 flex-col justify-center rounded-md border border-dashed bg-muted/30 p-4">
+              <p className="flex items-center gap-2 text-sm font-medium">
+                <CopyIcon className="h-4 w-4 shrink-0" />
+                Copy of {copyOf?.name}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Reads the parent&apos;s latest successful backup and writes it to the
+                destination below after every parent run. The parent&apos;s source,
+                schedule and pre-backup commands are not duplicated.
+              </p>
+            </div>
+          ) : (
+            <EndpointPanel
+              title="From"
+              kind={formData.sourceKind}
+              onKindChange={(k) => updateField("sourceKind", k)}
+              isSource
+              allowPeer={false}
+              serverId={formData.serverId}
+              onServerChange={(id) => updateField("serverId", id)}
+              servers={servers}
+              s3ProfileId={formData.sourceS3ProfileId}
+              onS3ProfileChange={(id) => updateField("sourceS3ProfileId", id)}
+              s3Profiles={s3Profiles}
+              s3ProfilesQuery={s3ProfilesQuery}
+              gitRepoId={formData.sourceGitRepoId}
+              onGitRepoChange={(id) => updateField("sourceGitRepoId", id)}
+              gitRepos={gitRepos}
+              gitReposQuery={gitReposQuery}
+              peerId=""
+              onPeerChange={() => {}}
+              activePeers={[]}
+              selectedPeer={null}
+              configName={formData.name}
+              peersQuery={peersQuery}
+              sourceType={formData.sourceType}
+              onSourceTypeChange={(type) => updateField("sourceType", type)}
+              path={formData.sourcePath}
+              onPathChange={(p) => updateField("sourcePath", p)}
+              volumesQuery={activeVolumesQuery}
+              fieldErrors={apiFieldErrors}
+              idPrefix="from"
+            />
+          )}
 
           <div className="flex lg:flex-col items-center justify-center shrink-0 py-1">
             <ArrowRightIcon className="h-5 w-5 text-muted-foreground rotate-90 lg:rotate-0" />
@@ -1825,7 +1850,11 @@ export function BackupConfigForm({
           />
         </div>
 
-        <p className="text-xs text-muted-foreground font-mono break-all">{summary}</p>
+        <p className="text-xs text-muted-foreground font-mono break-all">
+          {isCopyMode
+            ? `Copy of "${copyOf?.name}" → ${formData.destinationPath || "choose a destination"}`
+            : summary}
+        </p>
 
         {formData.sourceType === "database" && (
           <div className="space-y-3 rounded-md border p-4">
@@ -2285,6 +2314,15 @@ export function BackupConfigForm({
           </Alert>
         )}
 
+        {isCopyMode ? (
+          <div className="rounded-md border border-dashed bg-muted/30 p-3 text-sm">
+            <p className="font-medium">Runs after every successful run of {copyOf?.name}</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              A copy has no cron of its own. Pause it here or resume it later; the
+              parent keeps its schedule.
+            </p>
+          </div>
+        ) : (
         <div className="space-y-2">
           <label htmlFor="schedule" className="block text-sm font-medium">
             Schedule (cron)
@@ -2353,8 +2391,10 @@ export function BackupConfigForm({
             Example: 0 2 * * * (daily at 02:00). Pick a chip or type a 5-field cron.
           </p>
         </div>
+        )}
 
-        {formData.sourceType !== "database" &&
+        {!isCopyMode &&
+          formData.sourceType !== "database" &&
           formData.sourceType !== "lazybackup_instance" &&
           formData.sourceType !== "git_repo" && (
           <div className="space-y-2">
@@ -2375,7 +2415,8 @@ export function BackupConfigForm({
           </div>
         )}
 
-        {formData.sourceKind !== "s3" &&
+        {!isCopyMode &&
+          formData.sourceKind !== "s3" &&
           formData.sourceKind !== "git" &&
           formData.sourceType !== "lazybackup_instance" && (
           <div className="space-y-2">
@@ -2891,6 +2932,35 @@ export function BackupConfigForm({
       </div>
     </form>
   )
+}
+
+/**
+ * Prefill "Add copy": no source/schedule, destination picked by the user.
+ * The parent name defaults the copy name; retention/encryption are inherited.
+ */
+export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
+  return {
+    ...defaultCreateFormData(),
+    name: `${parent.name} copy`,
+    sourceKind: "local",
+    serverId: "",
+    sourceType: "path",
+    sourcePath: "",
+    destinationKind: "local",
+    destinationServerId: "",
+    destinationS3ProfileId: "",
+    destinationPeerId: "",
+    destinationPath: "",
+    schedule: LINKED_COPY_SCHEDULE,
+    enabled: true,
+    enableEncryption: Boolean(parent.enableEncryption),
+    enableVersioning: Boolean(parent.enableVersioning),
+    versionsToKeep: parent.versionsToKeep ?? 5,
+    enableFileRetention: Boolean(parent.enableFileRetention),
+    retentionMaxAge: parent.retentionMaxAge ?? 30,
+    retentionMaxAgeUnit: parent.retentionMaxAgeUnit || "days",
+    retentionMinKeep: parent.retentionMinKeep ?? 5,
+  }
 }
 
 export function defaultCreateFormData(prefillServerId?: string): BackupFormData {

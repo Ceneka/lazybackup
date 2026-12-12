@@ -252,6 +252,7 @@ export function registerLazyBackupTools(
 ${DISCOVER_FIRST}
 Required: name, sourceKind, destinationKind, sourceType, sourcePath, destinationPath, schedule (5-field cron).
 When sourceKind=server set serverId from find_server; for docker_volume use list_docker_volumes; for database use get_container_db_hints + test_database.
+Linked copy ("also copy to…"): pass copyOfConfigId (parent backup id) plus name, destination fields, destinationPath, enableEncryption and retention; source fields and schedule are ignored. The parent must not be a copy or a Bro Space peer; its destination must differ from the copy's.
 Setting or changing preBackupCommands requires remote_exec (prefer exec_command for one-off shell).`,
         inputSchema: z.object({
           config: z
@@ -267,7 +268,7 @@ Setting or changing preBackupCommands requires remote_exec (prefer exec_command 
       {
         title: 'Update backup',
         description: `Replace a backup configuration by id with a full config object. ${BACKUP_GUIDE} ${DISCOVER_FIRST}
-Setting or changing preBackupCommands requires remote_exec.`,
+copyOfConfigId cannot be changed after creation (a copy's source comes from its parent). Setting or changing preBackupCommands requires remote_exec.`,
         inputSchema: z.object({
           id: z.string(),
           config: z.record(z.string(), z.unknown()),

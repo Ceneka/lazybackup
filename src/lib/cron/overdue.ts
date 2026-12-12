@@ -39,12 +39,18 @@ export type OverdueLatestRun = {
  * overdue.
  */
 export function isBackupOverdue(
-  config: { enabled: boolean; schedule: string; createdAt?: Date | null },
+  config: {
+    enabled: boolean
+    schedule: string
+    createdAt?: Date | null
+    /** Linked copies run after their parent and have no schedule of their own. */
+    copyOfConfigId?: string | null
+  },
   latestRun: OverdueLatestRun,
   now: Date,
   timeZone: string = DEFAULT_TIMEZONE
 ): boolean {
-  if (!config.enabled) return false
+  if (!config.enabled || config.copyOfConfigId) return false
   if (latestRun?.status === 'running') return false
   return isScheduleOverdue(
     config.schedule,
