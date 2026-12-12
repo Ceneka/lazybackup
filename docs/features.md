@@ -12,6 +12,7 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Git repositories** — Connections → Git; clone `--mirror` with a vault SSH key (or public HTTPS) and land `.tar.gz` anywhere; unreachable hosts fail in ~20 s
 - **Versioned backups** — Optional timestamped snapshots with automatic count-based retention
 - **File retention** — Optional age-based cleanup for dump-style destinations (keep a minimum number of files); mutually exclusive with versioning
+- **Linked copies (3-2-1)** — "Also copy to…" re-lands a backup's latest successful output to a second destination after every run, with its own encryption, retention, history and restore. A failing copy never affects the parent
 - **Automated scheduling** — In-process cron scheduler; set an app timezone so schedules run when you expect. Optional *Run missed backups after startup* replays runs skipped while the host was down, one at a time
 - **History & dashboard** — Track runs, view logs, next run times, storage usage, and success rates; run logs keep the last 512 KiB (tail + truncation marker)
 - **Restore** — One-click restore of paths, volumes, databases and Git mirrors from History, back to the source or onto another host; artifacts on S3, Bro or an SSH destination are pulled first, and SSH-destination pulls need key auth
@@ -25,3 +26,35 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Passkeys** — WebAuthn login alongside or instead of the app password (Settings → General)
 - **Bro Space** — Share encrypted backup space with a friend (Settings → Bro). Invite them to install **LazyBro**, or pair with another LazyBackup.
 - **Update check** — Settings shows the running version and whether a newer GitHub release exists
+
+## Linked copies (3-2-1)
+
+A linked copy is a backup whose source is another backup's output. Open a
+backup → **Add copy** (or `/backups/new?copyOf=<id>`) and pick a second
+destination: local path, SSH server, S3 prefix, or Bro Space friend. The copy
+has its own name, encryption, versioning/file retention, history, restore and
+pause switch, but **no source and no cron of its own**.
+
+- After every **successful** run of the parent, each enabled copy runs, one at
+  a time, with the parent's run artifact. A copy failing (bad destination,
+  missing key, full disk…) records a failed run on the copy and never changes
+  the parent's result.
+- **Path** parents copy the destination tree from the parent run (local path,
+  SSH path or S3 prefix) and still use the normal rsync / push / server→server
+  direct-or-relay transfers.
+- **Archive** parents (Docker volume, database dump, Git mirror, LazyBackup
+  instance) pull the parent artifact to this host, verify its checksum, decrypt
+  it with the age vault when the parent encrypted it, and land it with the
+  copy's settings. Unchanged-upload skipping works as usual for Bro/S3 copies.
+- **Restore** uses the parent's original source (paths, database connection,
+  volume name, Git repo) merged with the copy's destination, so restoring a
+  copy run restores to the original place exactly like restoring the parent
+  run; History can still retarget onto another host.
+- **Manual Run now** on a copy re-copies the parent's latest successful run
+  whose artifact still exists. If none exists, it fails with a clear message.
+- **Rules**: the parent must exist and must not itself be a copy (no chains),
+  the parent's destination cannot be Bro Space yet, the copy must land on a
+  different destination, and the parent link cannot be changed after creation.
+  Deleting a parent deletes its copies (the delete dialog warns).
+- Copies are skipped by the cron scheduler, the startup catch-up planner and
+  the overdue badge: their work follows the parent's schedule.
