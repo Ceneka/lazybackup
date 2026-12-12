@@ -1,5 +1,8 @@
 import { startBackup } from '@/lib/backup';
-import { isBackupStartConflictError } from '@/lib/backup/concurrent-run';
+import {
+  LinkedCopyRunningError,
+  isBackupStartConflictError,
+} from '@/lib/backup/concurrent-run';
 import { LinkedCopyStartError } from '@/lib/backup/linked-copy-runner';
 import { NextRequest, NextResponse } from 'next/server';
 
@@ -21,6 +24,10 @@ export async function POST(
       historyId,
     });
   } catch (error) {
+    // The parent is waiting on a running copy: no history to "attach" to.
+    if (error instanceof LinkedCopyRunningError) {
+      return NextResponse.json({ error: error.message }, { status: 409 });
+    }
     if (isBackupStartConflictError(error)) {
       return NextResponse.json(
         { error: error.message, historyId: error.historyId },
