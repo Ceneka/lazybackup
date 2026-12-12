@@ -68,6 +68,7 @@ function fakeExport() {
         destinationPath: '/backups/box/db',
         schedule: '0 2 * * *',
         excludePatterns: '["tmp"]',
+        bandwidthLimitKbps: 2048,
         enableEncryption: true,
         deleteExtraneous: false,
         enableVersioning: true,
@@ -151,6 +152,51 @@ describe('buildConfigExport', () => {
       dbUser: 'postgres',
       hasDbPassword: true,
       hasInstanceBackupPassphrase: true,
+      bandwidthLimitKbps: 2048,
+      copyOfConfigId: null,
+    })
+  })
+
+  test('exports bandwidth limits and the linked-copy parent id', () => {
+    const snapshot = buildConfigExport({
+      servers: [],
+      sshKeys: [],
+      s3Profiles: [],
+      backupConfigs: [
+        {
+          id: 'copy-1',
+          name: 'Offsite copy',
+          enabled: true,
+          sourceKind: 'local',
+          destinationKind: 's3',
+          destinationS3ProfileId: 'p1',
+          sourceType: 'path',
+          sourcePath: 'linked-copy',
+          destinationPath: 'copies/web',
+          schedule: '0 0 1 1 *',
+          bandwidthLimitKbps: 512,
+          copyOfConfigId: 'parent-1',
+          enableEncryption: false,
+          deleteExtraneous: false,
+          enableVersioning: true,
+          versionRetentionMode: 'gfs',
+          gfsKeepDaily: 3,
+          gfsKeepWeekly: 2,
+          gfsKeepMonthly: 1,
+          enableFileRetention: false,
+        },
+      ],
+      settings: [],
+    })
+
+    expect(snapshot.backupConfigs[0]).toMatchObject({
+      id: 'copy-1',
+      bandwidthLimitKbps: 512,
+      copyOfConfigId: 'parent-1',
+      versionRetentionMode: 'gfs',
+      gfsKeepDaily: 3,
+      gfsKeepWeekly: 2,
+      gfsKeepMonthly: 1,
     })
   })
 

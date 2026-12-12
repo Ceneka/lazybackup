@@ -85,6 +85,10 @@ export type ExportBackupRow = {
   destinationPath: string
   schedule: string
   excludePatterns?: string | null
+  /** Optional transfer cap in KiB/s (NULL = unlimited). */
+  bandwidthLimitKbps?: number | null
+  /** Linked copy: parent backup id (the copy has no source of its own). */
+  copyOfConfigId?: string | null
   enableEncryption: boolean
   deleteExtraneous: boolean
   enableVersioning: boolean
@@ -177,6 +181,8 @@ export type ConfigExportSnapshot = {
     destinationPath: string
     schedule: string
     excludePatterns: string | null
+    bandwidthLimitKbps: number | null
+    copyOfConfigId: string | null
     enableEncryption: boolean
     deleteExtraneous: boolean
     enableVersioning: boolean
@@ -343,6 +349,8 @@ function exportBackup(row: ExportBackupRow) {
     destinationPath: row.destinationPath,
     schedule: row.schedule,
     excludePatterns: row.excludePatterns ?? null,
+    bandwidthLimitKbps: row.bandwidthLimitKbps ?? null,
+    copyOfConfigId: row.copyOfConfigId ?? null,
     enableEncryption: Boolean(row.enableEncryption),
     deleteExtraneous: Boolean(row.deleteExtraneous),
     enableVersioning: Boolean(row.enableVersioning),

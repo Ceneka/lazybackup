@@ -10,8 +10,8 @@ import {
 import { connectToServer } from '@/lib/ssh';
 import { cleanupRemoteOldFiles } from '@/lib/ssh/ephemeral';
 import type { SshSession } from '@/lib/ssh/session';
+import { expandLocalPath } from './local-paths';
 import * as fs from 'fs/promises';
-import * as os from 'os';
 import * as path from 'path';
 import {
   ARTIFACT_REMOVED_BY_FILE_RETENTION,
@@ -41,12 +41,6 @@ import {
 
 type PeerRow = typeof peers.$inferSelect;
 type ServerRow = typeof servers.$inferSelect;
-
-/** `~` → HOME for comparing/cleaning local destination paths. */
-function expandHome(value: string): string {
-  if (!value.startsWith('~')) return value;
-  return value.replace('~', process.env.HOME || os.homedir());
-}
 
 export type RetentionConfig = VersionRetentionConfig & {
   id: string;
@@ -109,7 +103,7 @@ async function cleanupOldFiles(
   minKeep: number
 ): Promise<string[]> {
   try {
-    const expandedDir = path.resolve(expandHome(destinationPath));
+    const expandedDir = expandLocalPath(destinationPath);
 
     if (!(await fs.access(expandedDir).then(() => true).catch(() => false))) {
       console.log(`Directory does not exist, skipping file retention: ${expandedDir}`);
@@ -200,7 +194,7 @@ export async function applyDestinationRetention(options: {
         config.retentionMinKeep
       );
       if (deletedFiles.length > 0) {
-        const destinationDir = path.resolve(expandHome(config.destinationPath));
+        const destinationDir = expandLocalPath(config.destinationPath);
         await markArtifactsRemoved(
           config.id,
           deletedFiles.map((name) => path.join(destinationDir, name)),
