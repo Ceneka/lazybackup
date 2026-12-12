@@ -1,5 +1,11 @@
 import { db } from '@/lib/db';
+import { applySqliteRuntimePragmas, type SqlRunner } from '@/lib/db/pragmas';
+import {
+  maybeSnapshotBeforeMigration,
+  recordSchemaAppVersion,
+} from '@/lib/db/pre-migration-snapshot';
 import { restrictSqliteFilePermissions } from '@/lib/db/sqlite-path';
+import { APP_VERSION } from '@/lib/app-version';
 import { sql } from 'drizzle-orm';
 import { createHash } from 'crypto';
 
@@ -7,7 +13,18 @@ import { createHash } from 'crypto';
 export async function runMigration() {
   console.log('Running database migrations...');
 
+  const run: SqlRunner = (query) => db.run(query);
+
   try {
+    // WAL lets reads continue while a writer (e.g. the instance-export
+    // subprocess) holds the database; the busy timeout turns a concurrent
+    // writer into a short wait instead of an immediate SQLITE_BUSY throw.
+    await applySqliteRuntimePragmas(run);
+
+    // Migrations are sequential DDL with a table rebuild, so a crash halfway
+    // can lose configs. Keep a copy of the last version's database first.
+    await maybeSnapshotBeforeMigration({ run });
+
     await db.run(sql`
       CREATE TABLE IF NOT EXISTS backup_configs (
         id text PRIMARY KEY NOT NULL,
@@ -695,6 +712,11 @@ export async function runMigration() {
         sql`ALTER TABLE backup_configs ADD COLUMN copy_of_config_id TEXT REFERENCES backup_configs(id) ON DELETE CASCADE`
       );
     }
+
+    // Record the version that completed this migration pass. A failed or
+    // interrupted migration keeps the old marker, so the next boot snapshots
+    // again before retrying.
+    await recordSchemaAppVersion(run, APP_VERSION);
 
     // DB holds SSH/S3/DB credentials and tokens; keep it owner-only.
     await restrictSqliteFilePermissions();

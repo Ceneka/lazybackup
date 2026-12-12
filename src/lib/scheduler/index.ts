@@ -3,9 +3,35 @@ import { and, eq, isNull } from 'drizzle-orm';
 import { db } from '../db';
 import { backupConfigs } from '../db/schema';
 import { getAppTimezone } from '../settings/timezone';
+import { runBackupWithFreshConfig } from './fresh-config';
 
 // Map to store active cron jobs
 const activeJobs = new Map<string, CronJob>();
+
+/** Relations a backup run needs from its config (see executeBackup). */
+const backupWithEndpoints = {
+  server: true,
+  destinationServer: true,
+  sourceS3Profile: true,
+  destinationS3Profile: true,
+  destinationPeer: true,
+  sourceGitRepo: true,
+} as const;
+
+/**
+ * Reload one runnable config with all endpoint relations. Used by the cron
+ * tick so a run sees server/S3/Git edits made after it was scheduled.
+ */
+export async function loadRunnableBackupConfig(id: string) {
+  return db.query.backupConfigs.findFirst({
+    where: and(
+      eq(backupConfigs.id, id),
+      eq(backupConfigs.enabled, true),
+      isNull(backupConfigs.copyOfConfigId)
+    ),
+    with: backupWithEndpoints,
+  });
+}
 
 // Initialize the scheduler
 export async function initializeScheduler() {
@@ -18,14 +44,7 @@ export async function initializeScheduler() {
       eq(backupConfigs.enabled, true),
       isNull(backupConfigs.copyOfConfigId)
     ),
-    with: {
-      server: true,
-      destinationServer: true,
-      sourceS3Profile: true,
-      destinationS3Profile: true,
-      destinationPeer: true,
-      sourceGitRepo: true,
-    },
+    with: backupWithEndpoints,
   });
 
   const timeZone = await getAppTimezone();
@@ -114,10 +133,15 @@ export async function scheduleBackup(config: any, timeZone?: string) {
   }
 }
 
-// Run a backup
+// Run a backup: reload the config (endpoints included) then execute it.
 export async function runBackup(config: any) {
-  console.log(`Running backup for ${config.name}...`);
+  await runBackupWithFreshConfig(config, {
+    loadConfig: loadRunnableBackupConfig,
+    startRun: startScheduledBackupRun,
+  });
+}
 
+async function startScheduledBackupRun(config: any) {
   const { assertCanStartBackup, isBackupStartConflictError, withBackupStartLock } =
     await import('../backup/concurrent-run');
 

@@ -72,11 +72,12 @@ bun run dev        # development
 # bun run build && bun run start   # production
 ```
 
-Set `DATABASE_URL` if you want a custom SQLite path (default: `file:./data.db`).
+Set `DATABASE_URL` if you want a custom SQLite path (default: `file:./data.db`). The database runs in WAL mode, so keep `data.db` together with any `-wal`/`-shm` files if you copy it yourself.
 
 ## Upgrade
 
-Back up the SQLite file first (`data.db` plus any `-wal`/`-shm`), then pull the new image:
+LazyBackup snapshots the database itself before migrations when the app version changed:
+`data.db.pre-<version>-<YYYYMMDD-HHmmss>.db` next to the database, owner-only, newest 3 kept. If you also copy it manually, include `data.db` plus any `-wal`/`-shm`. Then pull the new image:
 
 ```bash
 docker compose pull && docker compose up -d      # or: docker pull ghcr.io/ceneka/lazybackup:vX.Y.Z
