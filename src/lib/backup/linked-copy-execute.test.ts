@@ -35,8 +35,11 @@ mock.module('./history', () => ({
   updateBackupHistoryFailure: updateFailure,
 }));
 
-const { executeLinkedCopy } = await import(`./index.ts?real=${Date.now()}`);
+const { executeLinkedCopy, linkedCopyParentDestination } = await import(
+  `./index.ts?real=${Date.now()}`
+);
 import type { BackupConfigWithEndpoints } from './index';
+import { buildRestoreSnapshot } from './restore-snapshot';
 
 function copyConfig(
   overrides: Partial<BackupConfigWithEndpoints> & { destinationPath: string }
@@ -219,5 +222,103 @@ describe('executeLinkedCopy', () => {
     expect(options?.configId).toBe('copy-1');
     expect(options?.backupName).toBe('Daily web copy');
     expect(options?.logOutput).toContain('Linked copy of "Daily web"');
+  });
+
+  test('parent destination ids come from the run snapshot, not the edited live config', () => {
+    const parent = parentConfig('/backups/web-new', {
+      destinationKind: 'local',
+      destinationServerId: null,
+      destinationS3ProfileId: null,
+    });
+    const snapshot = {
+      ...buildRestoreSnapshot(parent),
+      destinationKind: 's3' as const,
+      destinationS3ProfileId: 's3-old',
+      destinationPath: 'web/2026-12-01_02-00-00',
+    };
+
+    expect(
+      linkedCopyParentDestination({
+        parentConfig: parent,
+        parentSnapshot: snapshot,
+        parentRun: { id: 'h', artifactPath: 's3://bucket/web/2026-12-01_02-00-00' },
+      })
+    ).toMatchObject({
+      destinationKind: 's3',
+      destinationS3ProfileId: 's3-old',
+    });
+  });
+
+  test('path parent packed as an archive is re-landed as an archive, not rsynced', async () => {
+    const artifact = path.join(tmpRoot, 'web.tar.gz');
+    const copyDest = path.join(tmpRoot, 'copy-archive');
+    await fs.writeFile(artifact, 'fake-path-archive-bytes');
+
+    const parent = parentConfig(tmpRoot);
+    const copy = copyConfig({ destinationPath: copyDest });
+    await executeLinkedCopy(copy, 'hist-copy-archive', {
+      parentConfig: parent,
+      parentSnapshot: {
+        ...buildRestoreSnapshot(parent),
+        sourceType: 'path',
+        enableEncryption: true,
+      },
+      parentRun: {
+        id: 'hist-parent-archive',
+        artifactPath: artifact,
+        artifactSha256: null,
+      },
+    });
+
+    expect(await fs.readFile(path.join(copyDest, 'web.tar.gz'), 'utf8')).toBe(
+      'fake-path-archive-bytes'
+    );
+    expect(updateFailure).not.toHaveBeenCalled();
+    const stats = updateSuccess.mock.calls[0]![1] as { logOutput?: string };
+    expect(stats.logOutput).toContain('Archive: web.tar.gz');
+  });
+
+  test('archive copies apply the copy bandwidth limit and log it', async () => {
+    const artifact = path.join(tmpRoot, 'app.sql.gz');
+    const copyDest = path.join(tmpRoot, 'copy-bw');
+    await fs.writeFile(artifact, Buffer.from('compressed-dump-bytes'));
+
+    const copy = copyConfig({ destinationPath: copyDest, bandwidthLimitKbps: 512 });
+    await executeLinkedCopy(copy, 'hist-copy-bw', {
+      parentConfig: parentConfig(tmpRoot, { sourceType: 'database' }),
+      parentSnapshot: null,
+      parentRun: {
+        id: 'hist-parent-bw',
+        artifactPath: artifact,
+        artifactSha256: null,
+      },
+    });
+
+    const stats = updateSuccess.mock.calls[0]![1] as { logOutput?: string };
+    expect(stats.logOutput).toContain('Bandwidth limit: 0.5 MB/s');
+  });
+
+  test('an instance parent is skipped with a failed run, never vault-encrypted', async () => {
+    const parent = parentConfig(tmpRoot, {
+      sourceType: 'lazybackup_instance',
+      instanceBackupPassphrase: 'passphrase-1234',
+    });
+    const copy = copyConfig({ destinationPath: path.join(tmpRoot, 'copy-instance') });
+
+    await executeLinkedCopy(copy, 'hist-copy-instance', {
+      parentConfig: parent,
+      parentSnapshot: null,
+      parentRun: {
+        id: 'hist-parent-instance',
+        artifactPath: path.join(tmpRoot, 'lazybackup-instance.tar.gz'),
+        artifactSha256: null,
+      },
+    });
+
+    expect(updateSuccess).not.toHaveBeenCalled();
+    expect(updateFailure).toHaveBeenCalledTimes(1);
+    const [, message, options] = updateFailure.mock.calls[0]!;
+    expect(String(message)).toContain('instance');
+    expect(options?.logOutput).toContain('instance');
   });
 });

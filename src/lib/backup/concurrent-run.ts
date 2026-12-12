@@ -1,6 +1,6 @@
 import { db } from '@/lib/db';
 import { backupHistory } from '@/lib/db/schema';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import {
   DEFAULT_STALE_RUNNING_MS,
   type RunningHistoryLike,
@@ -133,18 +133,28 @@ const startQueues = new Map<string, Promise<void>>();
 export type ActiveRestore = {
   historyId: string;
   configId: string;
+  /**
+   * Every config whose target this restore writes. A linked copy restores the
+   * parent's source, so both ids are reserved.
+   */
+  configIds: string[];
   startedAt: number;
   token: symbol;
 };
 
 const activeRestores = new Map<string, ActiveRestore>();
 
-/** Pure helper: an in-flight restore for `configId`, if any. */
-export function findActiveRestoreEntry<T extends { configId: string }>(
+/** Pure helper: an in-flight restore that writes `configId`'s target, if any. */
+export function findActiveRestoreEntry<T extends { configId: string; configIds?: string[] }>(
   entries: readonly T[],
   configId: string
 ): T | null {
-  return entries.find((entry) => entry.configId === configId) ?? null;
+  return (
+    entries.find(
+      (entry) =>
+        entry.configId === configId || Boolean(entry.configIds?.includes(configId))
+    ) ?? null
+  );
 }
 
 export class RestoreAlreadyRunningError extends RestoreConflictError {
@@ -198,8 +208,20 @@ export function isBackupStartConflictError(
 export async function beginRestore(options: {
   historyId: string;
   configId: string;
+  /**
+   * Additional configs sharing the same restore target (a linked copy writes
+   * its parent's source). Starting either backup is refused while this runs.
+   */
+  relatedConfigIds?: string[];
 }): Promise<() => void> {
   const { historyId, configId } = options;
+  const configIds = [
+    ...new Set(
+      [configId, ...(options.relatedConfigIds ?? [])].filter(
+        (id): id is string => Boolean(id)
+      )
+    ),
+  ];
 
   if (activeRestores.has(historyId)) {
     throw new RestoreAlreadyRunningError(historyId);
@@ -208,7 +230,9 @@ export async function beginRestore(options: {
   // Different runs of one config restore onto the same target (source path,
   // database, or volume). Letting two run at once interleaves writes to that
   // target, so serialize per config as well as per history row.
-  const sameConfig = findActiveRestoreEntry([...activeRestores.values()], configId);
+  const sameConfig = [...activeRestores.values()].find((entry) =>
+    entry.configIds.some((id) => configIds.includes(id))
+  );
   if (sameConfig) {
     throw new RestoreAlreadyRunningError(sameConfig.historyId);
   }
@@ -217,6 +241,7 @@ export async function beginRestore(options: {
   activeRestores.set(historyId, {
     historyId,
     configId,
+    configIds,
     startedAt: Date.now(),
     token,
   });
@@ -224,7 +249,7 @@ export async function beginRestore(options: {
   try {
     const running = await db.query.backupHistory.findMany({
       where: and(
-        eq(backupHistory.configId, configId),
+        inArray(backupHistory.configId, configIds),
         eq(backupHistory.status, 'running')
       ),
       columns: {

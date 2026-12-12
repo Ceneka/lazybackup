@@ -262,6 +262,46 @@ export function effectiveRestoreConfig(
   };
 }
 
+export type DbRestoreConnectionConfig = {
+  dbEngine: string | null;
+  dbClient: string | null;
+  dbContainer: string | null;
+  dbHost: string | null;
+  dbPort: number | null;
+  dbUser: string | null;
+  dbPassword: string | null;
+};
+
+/**
+ * Database connection values for a restore. Snapshot fields win (they record
+ * where the dump came from), then the parent config when the run belongs to a
+ * linked copy (copy rows store no source credentials and never carry the
+ * password in the snapshot), then the live config.
+ */
+export function resolveDbRestoreConnection(options: {
+  /** Snapshot-backed restore values (see {@link effectiveRestoreConfig}). */
+  effective: Pick<
+    EffectiveRestoreConfig,
+    'dbEngine' | 'dbClient' | 'dbContainer' | 'dbHost' | 'dbPort' | 'dbUser'
+  >;
+  /** The run's own config row (the copy row for a copy run). */
+  config: DbRestoreConnectionConfig;
+  /** Parent config of a linked copy run, when available. */
+  parent?: DbRestoreConnectionConfig | null;
+}): DbRestoreConnectionConfig {
+  const { effective, config, parent } = options;
+  return {
+    dbEngine: effective.dbEngine ?? parent?.dbEngine ?? config.dbEngine ?? null,
+    dbClient: effective.dbClient ?? parent?.dbClient ?? config.dbClient ?? null,
+    dbContainer: effective.dbContainer ?? parent?.dbContainer ?? config.dbContainer ?? null,
+    dbHost: effective.dbHost ?? parent?.dbHost ?? config.dbHost ?? null,
+    dbPort: effective.dbPort ?? parent?.dbPort ?? config.dbPort ?? null,
+    dbUser: effective.dbUser ?? parent?.dbUser ?? config.dbUser ?? null,
+    // The password is never part of a snapshot: a copy must read the parent's.
+    dbPassword: parent?.dbPassword ?? config.dbPassword ?? null,
+  };
+}
+
 /** Whether restore-relevant config fields were edited after this run. */
 export function snapshotDiffersFromConfig(
   snapshot: RestoreConfigSnapshot,

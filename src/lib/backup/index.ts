@@ -78,6 +78,7 @@ import { applyDestinationRetention } from '@/lib/backup/retention-apply';
 import {
   buildLinkedCopyLogHeader,
   deriveLinkedCopySource,
+  LINKED_COPY_INSTANCE_PARENT_MESSAGE,
   type LinkedCopyLogInfo,
 } from '@/lib/backup/linked-copy';
 import {
@@ -98,6 +99,8 @@ import { resolveRestoreHost, type ResolvedRestoreHost } from './restore-target';
 import {
   effectiveRestoreConfig,
   parseRestoreSnapshot,
+  resolveDbRestoreConnection,
+  type DbRestoreConnectionConfig,
   type EffectiveRestoreConfig,
   type RestoreConfigSnapshot,
 } from './restore-snapshot';
@@ -343,6 +346,37 @@ export async function loadRestoreEndpointRows(
   };
 }
 
+/**
+ * Database connection fields of a copy's parent. The copy row intentionally
+ * stores no source credentials, so restores of a copy run read these instead.
+ */
+async function loadParentRestoreDbConfig(
+  parentConfigId: string
+): Promise<DbRestoreConnectionConfig | null> {
+  const parent = await db.query.backupConfigs.findFirst({
+    where: eq(backupConfigs.id, parentConfigId),
+    columns: {
+      dbEngine: true,
+      dbClient: true,
+      dbContainer: true,
+      dbHost: true,
+      dbPort: true,
+      dbUser: true,
+      dbPassword: true,
+    },
+  });
+  if (!parent) return null;
+  return {
+    dbEngine: parent.dbEngine ?? null,
+    dbClient: parent.dbClient ?? null,
+    dbContainer: parent.dbContainer ?? null,
+    dbHost: parent.dbHost ?? null,
+    dbPort: parent.dbPort ?? null,
+    dbUser: parent.dbUser ?? null,
+    dbPassword: parent.dbPassword ?? null,
+  };
+}
+
 /** Lock a restore of one history row; 409 while it/its config is busy. */
 async function withHistoryRestoreLock<T>(
   historyId: string,
@@ -350,12 +384,19 @@ async function withHistoryRestoreLock<T>(
 ): Promise<T> {
   const entry = await db.query.backupHistory.findFirst({
     where: eq(backupHistory.id, historyId),
-    columns: { id: true, status: true, configId: true },
+    columns: { id: true, status: true, configId: true, configSnapshot: true },
   });
   if (!entry) {
     throw restoreRequestError('Backup history entry not found', 'not-found', 404);
   }
-  const release = await beginRestore({ historyId: entry.id, configId: entry.configId });
+  // A copy run restores the *parent's* source: reserve the parent so neither a
+  // parent run nor another restore can write the same target concurrently.
+  const snapshot = parseHistoryRestoreSnapshot(entry.configSnapshot);
+  const release = await beginRestore({
+    historyId: entry.id,
+    configId: entry.configId,
+    relatedConfigIds: snapshot?.copyOfConfigId ? [snapshot.copyOfConfigId] : [],
+  });
   try {
     return await fn();
   } finally {
@@ -2166,13 +2207,88 @@ export type LinkedCopyParentRun = {
 };
 
 /**
+ * Where the parent run landed its artifact. Run-scoped: the artifact path is
+ * from that run, so the snapshot (captured at run start) wins over a parent
+ * config that may have been edited since; the live config is the fallback for
+ * legacy runs without a snapshot.
+ */
+export type LinkedCopyParentDestination = {
+  destinationKind: 'local' | 'server' | 's3' | 'peer';
+  destinationServerId: string | null;
+  destinationS3ProfileId: string | null;
+  destinationPeerId: string | null;
+};
+
+type LinkedCopyParentEndpoints = {
+  destinationServer: ServerRow | null;
+  destinationS3Profile: S3ProfileRow | null;
+  destinationPeer: PeerRow | null;
+};
+
+export function linkedCopyParentDestination(
+  parent: LinkedCopyParentRun
+): LinkedCopyParentDestination {
+  const snapshot = parent.parentSnapshot;
+  return {
+    destinationKind: (snapshot?.destinationKind ??
+      parent.parentConfig.destinationKind ??
+      'local') as LinkedCopyParentDestination['destinationKind'],
+    destinationServerId: snapshot
+      ? snapshot.destinationServerId
+      : parent.parentConfig.destinationServerId ?? null,
+    destinationS3ProfileId: snapshot
+      ? snapshot.destinationS3ProfileId
+      : parent.parentConfig.destinationS3ProfileId ?? null,
+    destinationPeerId: snapshot
+      ? snapshot.destinationPeerId
+      : parent.parentConfig.destinationPeerId ?? null,
+  };
+}
+
+async function loadLinkedCopyParentEndpoints(
+  parent: BackupConfigWithEndpoints,
+  destination: LinkedCopyParentDestination
+): Promise<LinkedCopyParentEndpoints> {
+  const sameId = (a: string | null | undefined, b: string | null | undefined) =>
+    (a ?? null) === (b ?? null);
+  const destinationServer =
+    destination.destinationKind !== 'server' || !destination.destinationServerId
+      ? null
+      : sameId(destination.destinationServerId, parent.destinationServerId)
+        ? parent.destinationServer ?? null
+        : (await db.query.servers.findFirst({
+            where: eq(servers.id, destination.destinationServerId),
+          })) ?? null;
+  const destinationS3Profile =
+    destination.destinationKind !== 's3' || !destination.destinationS3ProfileId
+      ? null
+      : sameId(destination.destinationS3ProfileId, parent.destinationS3ProfileId)
+        ? parent.destinationS3Profile ?? null
+        : (await db.query.s3Profiles.findFirst({
+            where: eq(s3Profiles.id, destination.destinationS3ProfileId),
+          })) ?? null;
+  const destinationPeer =
+    destination.destinationKind !== 'peer' || !destination.destinationPeerId
+      ? null
+      : sameId(destination.destinationPeerId, parent.destinationPeerId)
+        ? parent.destinationPeer ?? null
+        : (await db.query.peers.findFirst({
+            where: eq(peers.id, destination.destinationPeerId),
+          })) ?? null;
+  return { destinationServer, destinationS3Profile, destinationPeer };
+}
+
+/**
  * Execute a linked copy run: land the parent run's output at the copy's
  * destination with the copy's encryption/versioning/retention.
  *
  * Path parents become a normal path transfer whose source is the parent's
  * destination tree (so rsync/push/pull and server↔server direct/relay keep
- * working). Archive parents (volume, database, Git mirror, instance) are pulled
- * to this host, verified/decrypted with the restore helpers, then re-landed.
+ * working), unless the parent packed the tree into a single encrypted archive —
+ * that lands like any other archive. Archive parents (volume, database, Git
+ * mirror) are pulled to this host, verified/decrypted with the restore helpers,
+ * then re-landed. Instance parents are rejected (their passphrase-wrapped
+ * archives are not age-vault encrypted).
  *
  * The history row was created by the runner with the merged restore snapshot.
  */
@@ -2181,7 +2297,7 @@ export async function executeLinkedCopy(
   historyId: string,
   parent: LinkedCopyParentRun
 ): Promise<void> {
-  const parentDestKind = parent.parentConfig.destinationKind || 'local';
+  const parentDestination = linkedCopyParentDestination(parent);
   const parentSourceType =
     parent.parentSnapshot?.sourceType ?? parent.parentConfig.sourceType ?? 'path';
   const linkInfo: LinkedCopyLogInfo = {
@@ -2191,10 +2307,43 @@ export async function executeLinkedCopy(
     parentArtifactPath: parent.parentRun.artifactPath,
   };
 
-  if (parentSourceType === 'path' && parentDestKind !== 'peer') {
+  // Instance archives are passphrase-wrapped, not age-vault encrypted: the copy
+  // pipeline cannot decrypt them, and landing one on Bro/encrypted destinations
+  // would vault-encrypt it (forbidden by the instance-backup invariant).
+  // Copies created before this rule are skipped with a visible failed run.
+  if (parentSourceType === 'lazybackup_instance') {
+    await updateBackupHistoryFailure(historyId, LINKED_COPY_INSTANCE_PARENT_MESSAGE, {
+      logOutput: [buildLinkedCopyLogHeader(linkInfo), LINKED_COPY_INSTANCE_PARENT_MESSAGE]
+        .filter(Boolean)
+        .join('\n\n'),
+      configId: copyConfig.id,
+      backupName: copyConfig.name,
+    });
+    return;
+  }
+
+  const parentArtifactPath = parent.parentRun.artifactPath;
+  const parentArtifactIsArchive =
+    parentSourceType === 'path' &&
+    (Boolean(parent.parentSnapshot?.enableEncryption) ||
+      looksLikePathArchiveName(parentArtifactPath));
+
+  if (
+    parentSourceType === 'path' &&
+    parentDestination.destinationKind !== 'peer' &&
+    !parentArtifactIsArchive
+  ) {
     const source = deriveLinkedCopySource(
+      {
+        destinationKind: parentDestination.destinationKind,
+        destinationServerId: parentDestination.destinationServerId,
+        destinationS3ProfileId: parentDestination.destinationS3ProfileId,
+      },
+      parentArtifactPath
+    );
+    const endpoints = await loadLinkedCopyParentEndpoints(
       parent.parentConfig,
-      parent.parentRun.artifactPath
+      parentDestination
     );
     // The copy row's source fields are placeholders; the transfer config swaps
     // in the parent's destination tree as the From endpoint.
@@ -2202,16 +2351,11 @@ export async function executeLinkedCopy(
       ...copyConfig,
       sourceKind: source.sourceKind,
       serverId: source.sourceKind === 'server' ? source.serverId : null,
-      server:
-        source.sourceKind === 'server'
-          ? parent.parentConfig.destinationServer ?? null
-          : null,
+      server: source.sourceKind === 'server' ? endpoints.destinationServer : null,
       sourceS3ProfileId:
         source.sourceKind === 's3' ? source.sourceS3ProfileId : null,
       sourceS3Profile:
-        source.sourceKind === 's3'
-          ? parent.parentConfig.destinationS3Profile ?? null
-          : null,
+        source.sourceKind === 's3' ? endpoints.destinationS3Profile : null,
       sourceGitRepoId: null,
       sourceGitRepo: null,
       sourceType: 'path',
@@ -2225,7 +2369,19 @@ export async function executeLinkedCopy(
     return;
   }
 
-  await executeLinkedCopyArchive(copyConfig, historyId, parent, parentSourceType, linkInfo);
+  const parentEndpoints = await loadLinkedCopyParentEndpoints(
+    parent.parentConfig,
+    parentDestination
+  );
+  await executeLinkedCopyArchive(
+    copyConfig,
+    historyId,
+    parent,
+    parentSourceType,
+    linkInfo,
+    parentDestination,
+    parentEndpoints
+  );
 }
 
 async function executeLinkedCopyArchive(
@@ -2233,7 +2389,9 @@ async function executeLinkedCopyArchive(
   historyId: string,
   parent: LinkedCopyParentRun,
   parentSourceType: string,
-  linkInfo: LinkedCopyLogInfo
+  linkInfo: LinkedCopyLogInfo,
+  parentDestination: LinkedCopyParentDestination,
+  parentEndpoints: LinkedCopyParentEndpoints
 ): Promise<void> {
   if (process.env.NEXT_RUNTIME !== 'nodejs') {
     throw new Error('Not in Node.js environment');
@@ -2246,6 +2404,11 @@ async function executeLinkedCopyArchive(
     | 'peer';
   const isPeer = destinationKind === 'peer';
   const enableEncryption = isPeer ? true : Boolean(copyConfig.enableEncryption);
+  const bandwidthLimitKbps = copyConfig.bandwidthLimitKbps ?? null;
+  const bandwidthLog =
+    bandwidthLimitKbps != null
+      ? `Bandwidth limit: ${formatBandwidthLimit(bandwidthLimitKbps)}`
+      : '';
 
   let resolvedTempDir: string | null = null;
   const tempPaths: string[] = [];
@@ -2265,11 +2428,14 @@ async function executeLinkedCopyArchive(
 
     // Reuse the restore pipeline: local path as-is, S3 download, SSH pull; verifies
     // artifactSha256 and decrypts `.age` with the vault when the parent encrypted.
+    // The endpoint comes from the parent run's snapshot: `artifactPath` is
+    // run-scoped, so a parent edited after that run must not redirect the pull.
     const resolved = await resolveLocalRestoreArtifact({
       artifactPath: parent.parentRun.artifactPath,
-      destinationKind: parent.parentConfig.destinationKind,
-      destinationS3Profile: parent.parentConfig.destinationS3Profile,
-      destinationServer: parent.parentConfig.destinationServer,
+      destinationKind: parentDestination.destinationKind,
+      destinationS3Profile: parentEndpoints.destinationS3Profile,
+      destinationPeer: parentEndpoints.destinationPeer,
+      destinationServer: parentEndpoints.destinationServer,
       expectedSha256: parent.parentRun.artifactSha256,
       historyId: parent.parentRun.id,
     });
@@ -2308,6 +2474,7 @@ async function executeLinkedCopyArchive(
       destinationPeer: copyConfig.destinationPeer,
       peerPrefix: prepared.peerPrefix || '',
       clearStalePeerDeletes: true,
+      bandwidthLimitKbps,
       unchangedSkip: unchangedSkipEnabled
         ? {
             configId: copyConfig.id,
@@ -2369,6 +2536,7 @@ async function executeLinkedCopyArchive(
         [
           `Archive: ${materialized.archiveName}`,
           materialized.encrypted ? 'Encryption: age' : '',
+          bandwidthLog,
           landedArtifact.stdout,
         ]
           .filter(Boolean)
@@ -2392,7 +2560,9 @@ async function executeLinkedCopyArchive(
       historyId,
       error instanceof Error ? error.message : 'Unknown error',
       {
-        logOutput: buildLinkedCopyLogHeader(linkInfo),
+        logOutput: [buildLinkedCopyLogHeader(linkInfo), bandwidthLog]
+          .filter(Boolean)
+          .join('\n\n'),
         configId: copyConfig.id,
         backupName: copyConfig.name,
       }
@@ -3040,6 +3210,14 @@ async function restoreDatabaseBackupUnlocked(
   const snapshot = parseHistoryRestoreSnapshot(historyEntry.configSnapshot);
   const effective = effectiveRestoreConfig(snapshot, config);
 
+  // A copy row stores placeholders for every source field, including the
+  // database password (never written into a snapshot). Restore from a copy run
+  // therefore reads the parent's stored credentials.
+  let parentConfig: Awaited<ReturnType<typeof loadParentRestoreDbConfig>> = null;
+  if (snapshot?.copyOfConfigId) {
+    parentConfig = await loadParentRestoreDbConfig(snapshot.copyOfConfigId);
+  }
+
   if (effective.sourceType !== 'database') {
     throw restoreRequestError(
       'Restore is only supported for database backups',
@@ -3107,16 +3285,22 @@ async function restoreDatabaseBackupUnlocked(
     const artifactPath = resolvedArtifact.localPath;
     downloadTempDir = resolvedArtifact.tempDir;
 
+    const connection = resolveDbRestoreConnection({
+      effective,
+      config,
+      parent: parentConfig,
+    });
     const dbConn = connectionFromConfig({
       ...config,
-      dbEngine: (effective.dbEngine ?? config.dbEngine) as typeof config.dbEngine,
+      dbEngine: connection.dbEngine as typeof config.dbEngine,
       // Restore into the database the dump came from, not wherever the live
-      // config points now (the password stays live).
-      dbHost: effective.dbHost as typeof config.dbHost,
-      dbPort: effective.dbPort as typeof config.dbPort,
-      dbUser: effective.dbUser as typeof config.dbUser,
-      dbClient: effective.dbClient as typeof config.dbClient,
-      dbContainer: effective.dbContainer as typeof config.dbContainer,
+      // config points now.
+      dbHost: connection.dbHost as typeof config.dbHost,
+      dbPort: connection.dbPort as typeof config.dbPort,
+      dbUser: connection.dbUser as typeof config.dbUser,
+      dbClient: connection.dbClient as typeof config.dbClient,
+      dbContainer: connection.dbContainer as typeof config.dbContainer,
+      dbPassword: connection.dbPassword,
       // SQLite "databases" are filesystem paths: a restore writes over a file.
       // Apply the same target guard as path restores on this host.
       sourcePath:
