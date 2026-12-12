@@ -353,9 +353,19 @@ export async function uploadFile(
 
     let verification: S3UploadVerification = wantChecksum && !checksumsRejected ? 'checksum' : 'size';
     if (options?.verifyLanded !== false) {
-      const head = await client.send(
-        new HeadObjectCommand({ Bucket: profile.bucket, Key: key })
-      );
+      let head: { ContentLength?: number; ChecksumSHA256?: string } = {};
+      try {
+        head = await client.send(
+          new HeadObjectCommand({ Bucket: profile.bucket, Key: key })
+        );
+      } catch (error) {
+        // Write-only credentials (e.g. a B2/R2 key without read) cannot HEAD
+        // what they just wrote. The upload itself succeeded, so keep the run
+        // and report what was actually verified instead of failing it.
+        const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata
+          ?.httpStatusCode;
+        if (status !== 403) throw error;
+      }
       if (typeof head.ContentLength === 'number') {
         if (head.ContentLength !== stat.size) {
           throw new Error(
