@@ -11,6 +11,7 @@ import {
   getBackupStorageStats,
   getCachedBackupStorageStats,
   markBackupStorageStatsDirty,
+  peekBackupStorageStats,
   resolveLocalBackupPath,
 } from "./storage-stats"
 
@@ -87,6 +88,15 @@ describe("getCachedBackupStorageStats", () => {
       getCachedBackupStorageStats(),
     ])
     expect(a).toBe(b)
+  })
+
+  test("peek never walks and only returns a finished walk", async () => {
+    expect(peekBackupStorageStats()).toBeNull()
+    const walk = await getCachedBackupStorageStats()
+    expect(peekBackupStorageStats()).toBe(walk)
+    markBackupStorageStatsDirty()
+    // Dirty still serves the last value to cheap readers; only a real caller waits.
+    expect(peekBackupStorageStats()).toBe(walk)
   })
 })
 

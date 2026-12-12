@@ -103,7 +103,7 @@ Pattern: Zod → Drizzle → `NextResponse.json`; errors `{ error, details? }`. 
 | SSH keys | `/api/ssh-keys`, `/api/ssh-keys/[id]`, `POST /api/ssh-keys/generate`, `GET /api/ssh-keys/[id]/install-command` (400 for an unparseable saved key) |
 | Settings | `POST /api/settings` (writes; `GET` lists, `DELETE` removes a key), `GET /api/settings/export`, `POST /api/settings/webhook-test`, `POST /api/settings/success-ping-test` |
 | Local Docker | `GET /api/docker/volumes`, `GET /api/docker/containers`, `GET /api/docker/containers/[name]/db-hints` |
-| Other | `GET /api/version` (session-only, GitHub latest cache), `/api/scheduler/restart`, `/api/dashboard`, `GET /api/dashboard/storage` (cached walk; warmed at startup, dirtied on `backup.finished`), `/api/status`, `/api/seed` (dev only) |
+| Other | `GET /api/version` (session-only, GitHub latest cache), `/api/scheduler/restart`, `/api/dashboard`, `GET /api/dashboard/storage` (cached walk; warmed at startup, dirtied on `backup.finished`), `/api/status`, `GET /api/metrics` (Prometheus text; DB-only scrape, storage total only from the warm cache), `/api/seed` (dev only) |
 
 ## Backup workflow (`lib/backup/index.ts`)
 

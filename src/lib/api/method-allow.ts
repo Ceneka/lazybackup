@@ -53,6 +53,7 @@ export const API_METHOD_ALLOW: Record<string, readonly string[]> = {
   '/api/health': ['GET', 'HEAD'],
   '/api/history': ['GET', 'HEAD'],
   '/api/history/stats': ['GET', 'HEAD'],
+  '/api/metrics': ['GET', 'HEAD'],
   '/api/peers': ['GET', 'HEAD', 'POST'],
   '/api/peers/addresses': ['GET', 'HEAD'],
   '/api/peers/agent/ack': ['POST'],

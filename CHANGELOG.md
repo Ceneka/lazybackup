@@ -11,6 +11,14 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Prometheus metrics** — `GET /api/metrics` exposes backup health in
+  Prometheus text format: enabled/overdue/running, last run and last success
+  timestamps and outcome, duration, size, per-backup run counters, and cached
+  storage bytes. Scrape it with a `read_only` API token; the docs include
+  alert examples for failed and overdue backups.
+
 ## [0.7.0] - 2026-12-11
 
 ### Added
