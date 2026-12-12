@@ -3,9 +3,10 @@ import { sessionCookieSecure } from '@/lib/auth/session'
 import { getPasswordHash } from '@/lib/auth/settings'
 import { countPasskeys } from '@/lib/auth/webauthn'
 import { getEncryptionKeyStatus } from '@/lib/crypto/keys'
+import { parseRestoreTargetSummary, type RestoreTargetSummary } from '@/lib/backup/restore-target-summary'
 import { isScheduleOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
-import { backupHistory, settings } from '@/lib/db/schema'
+import { backupHistory, restoreRuns, settings } from '@/lib/db/schema'
 import { FAILURE_WEBHOOK_URL_KEY } from '@/lib/notify/failure-webhook'
 import { getAppTimezone } from '@/lib/settings/timezone'
 import { getAppUpdateInfo } from '@/lib/version/check-update'
@@ -70,6 +71,16 @@ export type OperatorStatusPayload = {
     failedLast24h: number
     overdueSchedules: { id: string; name: string }[]
   }
+  restores: {
+    lastSuccess: {
+      id: string
+      historyId: string | null
+      configId: string
+      startTime: string
+      ageDays: number
+      target: RestoreTargetSummary | null
+    } | null
+  }
   servers: {
     total: number
     passwordOnlyCount: number
@@ -89,6 +100,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     tokens,
     webhookRow,
     failedRecent,
+    lastRestoreRow,
     timeZone,
   ] = await Promise.all([
     getPasswordHash(),
@@ -127,6 +139,17 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
         gte(backupHistory.startTime, new Date(Date.now() - 24 * 60 * 60 * 1000))
       ),
       columns: { id: true },
+    }),
+    db.query.restoreRuns.findFirst({
+      where: eq(restoreRuns.status, 'success'),
+      orderBy: [desc(restoreRuns.startTime)],
+      columns: {
+        id: true,
+        historyId: true,
+        configId: true,
+        startTime: true,
+        targetSummary: true,
+      },
     }),
     getAppTimezone(),
   ])
@@ -219,6 +242,9 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
   const compromisedKeyCount = encryption.keys.filter(
     (k) => k.status === 'compromised'
   ).length
+  const lastRestoreAgeDays = lastRestoreRow
+    ? daysSince(lastRestoreRow.startTime)
+    : null
 
   const snapshot: StatusSnapshot = {
     auth: {
@@ -257,6 +283,9 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       encryptedOrPeerCount,
       failedLast24h: failedRecent.length,
       overdueSchedules,
+    },
+    restores: {
+      lastSuccessAgeDays: lastRestoreAgeDays,
     },
     servers: {
       total: allServers.length,
@@ -322,6 +351,18 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       encryptedOrPeerCount,
       failedLast24h: failedRecent.length,
       overdueSchedules,
+    },
+    restores: {
+      lastSuccess: lastRestoreRow
+        ? {
+            id: lastRestoreRow.id,
+            historyId: lastRestoreRow.historyId,
+            configId: lastRestoreRow.configId,
+            startTime: new Date(lastRestoreRow.startTime).toISOString(),
+            ageDays: lastRestoreAgeDays ?? 0,
+            target: parseRestoreTargetSummary(lastRestoreRow.targetSummary),
+          }
+        : null,
     },
     servers: {
       total: allServers.length,

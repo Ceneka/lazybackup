@@ -8,29 +8,10 @@ import {
 import { eq } from 'drizzle-orm';
 import { parsePeerArtifactPath } from '@/lib/peer/delivery-state';
 import { buildRestoreSnapshot, type RestoreConfigSnapshot } from './restore-snapshot';
+import { capLogOutput } from './log-cap';
 
-/** Stored log cap: keeps SQLite rows small; the tail has the failure text. */
-export const LOG_OUTPUT_MAX_CHARS = 512 * 1024;
-
-/**
- * Cap a log before it is written to `backup_history.log_output`.
- *
- * Keeps the LAST 512K characters (errors are at the end) and prefixes a
- * marker with how many characters were dropped. Smaller logs are untouched.
- */
-export function capLogOutput(logOutput?: string | null): string | null | undefined {
-  if (logOutput == null || logOutput.length <= LOG_OUTPUT_MAX_CHARS) {
-    return logOutput;
-  }
-  const truncated = logOutput.length - LOG_OUTPUT_MAX_CHARS;
-  let tail = logOutput.slice(-LOG_OUTPUT_MAX_CHARS);
-  // Do not start the stored tail in the middle of a surrogate pair.
-  const first = tail.charCodeAt(0);
-  if (first >= 0xdc00 && first <= 0xdfff) {
-    tail = tail.slice(1);
-  }
-  return `…[truncated ${truncated} characters]\n${tail}`;
-}
+// Re-exported for existing callers/tests (`./history` used to own the cap).
+export { LOG_OUTPUT_MAX_CHARS, capLogOutput } from './log-cap';
 
 async function backupNameForConfig(configId: string): Promise<string> {
   const row = await db.query.backupConfigs.findFirst({

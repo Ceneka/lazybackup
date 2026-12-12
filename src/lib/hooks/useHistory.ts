@@ -210,6 +210,8 @@ export function useDeleteHistory() {
 
 /** Restore a successful path, Docker volume, or database dump backup */
 export function useRestoreBackupHistory() {
+  const queryClient = useQueryClient()
+
   return useMutation({
     mutationFn: async ({
       id,
@@ -264,11 +266,14 @@ export function useRestoreBackupHistory() {
         volumeName: data.volumeName as string | undefined,
         database: data.database as string | undefined,
         targetPath: data.targetPath as string | undefined,
+        restoreId: typeof data.restoreId === "string" ? data.restoreId : undefined,
         log: data.log as string,
       }
     },
     onSuccess: (data) => {
       if (data.status === "waiting") return
+      // A restore leaves a restore_runs row: refresh the run/backup timelines.
+      void queryClient.invalidateQueries({ queryKey: ["restores"] })
       if (data.database) {
         toast.success(`Restored database "${data.database}" successfully`)
       } else if (data.targetPath) {
@@ -278,6 +283,8 @@ export function useRestoreBackupHistory() {
       }
     },
     onError: (error) => {
+      // A failed attempt still wrote a `restore_runs` row.
+      void queryClient.invalidateQueries({ queryKey: ["restores"] })
       toast.error(error instanceof Error ? error.message : "Failed to restore backup")
       console.error(error)
     },

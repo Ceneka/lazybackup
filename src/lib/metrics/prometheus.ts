@@ -32,6 +32,8 @@ export type MetricsSnapshot = {
   backups: BackupMetricsInput[]
   /** Cached local storage total; null when no walk has finished yet. */
   storageBytes: number | null
+  /** Start of the most recent successful restore; null when never restored. */
+  lastRestoreSuccessAtMs: number | null
 }
 
 type Sample = {
@@ -206,6 +208,17 @@ export function renderPrometheusMetrics(snapshot: MetricsSnapshot): string {
       ])
     ),
   ]
+
+  if (snapshot.lastRestoreSuccessAtMs !== null) {
+    families.push(
+      family(
+        'lazybackup_last_restore_success_timestamp_seconds',
+        'Unix timestamp of the most recent successful restore. Missing when never restored.',
+        'gauge',
+        [{ labels: {}, value: seconds(snapshot.lastRestoreSuccessAtMs) }]
+      )
+    )
+  }
 
   if (snapshot.storageBytes !== null) {
     families.push(

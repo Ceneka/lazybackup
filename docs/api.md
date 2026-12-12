@@ -17,6 +17,10 @@ Unknown `/api/*` paths return JSON `404 { error }`. Unsupported methods on **sta
 `405 { error }` with an `Allow` header, and `OPTIONS` returns `204` + `Allow`; routes with dynamic
 segments keep Next.js's default empty `405`.
 
+Restore attempts are recorded. `POST /api/history/:id/restore` (and MCP `restore_history`) returns a
+`restoreId`; `GET /api/restores?configId=&historyId=&limit=` lists attempts newest first without the
+log, and `GET /api/restores/:id` returns one attempt including its capped `logOutput`.
+
 ## CSRF and request rules
 
 Cookie-authenticated mutations are same-origin only. The server rejects `POST`/`PUT`/`PATCH`/`DELETE` when the browser says `Sec-Fetch-Site` is cross-site/same-site, or (without that header) when an `Origin` host does not match the host the instance is served on (`AUTH_PUBLIC_URL`, then `X-Forwarded-Host` when `AUTH_TRUST_PROXY=true`, then `Host`). Bearer API tokens are exempt because they are not ambient credentials. API mutations that carry a body must use `Content-Type: application/json` (bodyless calls such as `POST /api/backups/:id/run` are unaffected).

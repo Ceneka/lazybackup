@@ -713,6 +713,39 @@ export async function runMigration() {
       );
     }
 
+    // --- restore-records: every restore attempt leaves an auditable row ---
+    // Written `running` at start and finished in `finally` (route/MCP), so a
+    // crash leaves rows for the startup sweep to fail. history_id is nullable
+    // (the run can be deleted while the restore record stays); config_id
+    // cascades with the backup config.
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS restore_runs (
+        id text PRIMARY KEY NOT NULL,
+        history_id text REFERENCES backup_history(id) ON DELETE SET NULL,
+        config_id text NOT NULL REFERENCES backup_configs(id) ON DELETE CASCADE,
+        source_type text NOT NULL,
+        target_summary text,
+        start_time integer NOT NULL,
+        end_time integer,
+        status text NOT NULL,
+        error_message text,
+        log_output text,
+        triggered_by text
+      )
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_restore_runs_config_start
+        ON restore_runs(config_id, start_time)
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_restore_runs_history_start
+        ON restore_runs(history_id, start_time)
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_restore_runs_status_start
+        ON restore_runs(status, start_time)
+    `);
+
     // Record the version that completed this migration pass. A failed or
     // interrupted migration keeps the old marker, so the next boot snapshots
     // again before retrying.

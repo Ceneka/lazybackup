@@ -1,0 +1,154 @@
+/**
+ * Compact, JSON-serialisable description of where a restore landed, stored on
+ * `restore_runs.target_summary`. No secrets: only endpoint kinds/ids and the
+ * concrete path/database/volume.
+ */
+
+export type RestoreTargetHostKind = 'local' | 'server' | 's3';
+
+export type RestoreTargetSummary = {
+  /** Where the data landed: this host, a configured server, or an S3 prefix. */
+  hostKind: RestoreTargetHostKind;
+  /** Destination server when `hostKind === 'server'` (retarget or original). */
+  serverId: string | null;
+  /** Filesystem target of a path/Git restore. */
+  path: string | null;
+  /** Target database name of a database restore. */
+  database: string | null;
+  /** Target volume name of a Docker volume restore. */
+  volume: string | null;
+  /** The request left the run's original target (or asked `allowRetarget`). */
+  retargeted: boolean;
+};
+
+export type RestoreTargetRequestFields = {
+  targetPath?: string | null;
+  databaseName?: string | null;
+  volumeName?: string | null;
+  targetServerId?: string | null;
+};
+
+function trimmed(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+}
+
+function resolveHostKind(input: {
+  sourceKind?: string | null;
+  serverId?: string | null;
+  targetServerId?: string | null;
+}): { hostKind: RestoreTargetHostKind; serverId: string | null } {
+  if (input.sourceKind === 's3') return { hostKind: 's3', serverId: null };
+  const requested = trimmed(input.targetServerId);
+  if (requested) return { hostKind: 'server', serverId: requested };
+  if (input.sourceKind === 'server') {
+    return { hostKind: 'server', serverId: trimmed(input.serverId) };
+  }
+  return { hostKind: 'local', serverId: null };
+}
+
+/**
+ * Describe the intended restore target. Mirrors `resolveRestoreTarget`'s
+ * "requested value wins, otherwise the run's original" rule.
+ */
+export function buildRestoreTargetSummary(input: {
+  sourceKind?: string | null;
+  sourceType: string;
+  /** Snapshot source server id (the original host for server sources). */
+  serverId?: string | null;
+  sourcePath?: string | null;
+  dbName?: string | null;
+  volumeName?: string | null;
+  request: RestoreTargetRequestFields;
+  retargeted: boolean;
+}): RestoreTargetSummary {
+  const host = resolveHostKind({
+    sourceKind: input.sourceKind,
+    serverId: input.serverId,
+    targetServerId: input.request.targetServerId,
+  });
+
+  const sourceType = input.sourceType;
+  const database =
+    sourceType === 'database'
+      ? trimmed(input.request.databaseName) ??
+        trimmed(input.dbName) ??
+        trimmed(input.sourcePath)
+      : null;
+  const volume =
+    sourceType === 'docker_volume'
+      ? trimmed(input.request.volumeName) ??
+        trimmed(input.volumeName) ??
+        trimmed(input.sourcePath)
+      : null;
+  const path =
+    sourceType === 'path'
+      ? trimmed(input.request.targetPath) ?? trimmed(input.sourcePath)
+      : sourceType === 'git_repo'
+        ? trimmed(input.request.targetPath)
+        : null;
+
+  return {
+    hostKind: host.hostKind,
+    serverId: host.serverId,
+    path,
+    database,
+    volume,
+    retargeted: input.retargeted,
+  };
+}
+
+/** Human label for the concrete target, without the host qualifier. */
+export function restoreTargetLabel(
+  target: Pick<RestoreTargetSummary, 'path' | 'database' | 'volume' | 'hostKind'>
+): string {
+  if (target.database) return `database ${target.database}`;
+  if (target.volume) return `volume ${target.volume}`;
+  if (target.path) return target.path;
+  return target.hostKind === 's3' ? 'S3 prefix' : 'the original target';
+}
+
+/**
+ * One-line target for lists: `/srv/app on srv-1`, `database app`, `S3 prefix`.
+ * `serverName` lets the UI show a friendly name instead of the stored id.
+ */
+export function formatRestoreTarget(
+  target: RestoreTargetSummary,
+  serverName?: string | null
+): string {
+  const label = restoreTargetLabel(target);
+  if (target.hostKind === 's3') return `S3 · ${label}`;
+  if (target.hostKind === 'server') {
+    return `${serverName || target.serverId || 'server'} · ${label}`;
+  }
+  return label;
+}
+
+/** Parse a stored summary; malformed/legacy values render as null. */
+export function parseRestoreTargetSummary(
+  raw: unknown
+): RestoreTargetSummary | null {
+  let value: unknown = raw;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return null;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!value || typeof value !== 'object') return null;
+  const obj = value as Record<string, unknown>;
+  const hostKind =
+    obj.hostKind === 'server' || obj.hostKind === 's3' ? obj.hostKind : 'local';
+  const stringOrNull = (candidate: unknown): string | null =>
+    typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
+  return {
+    hostKind,
+    serverId: stringOrNull(obj.serverId),
+    path: stringOrNull(obj.path),
+    database: stringOrNull(obj.database),
+    volume: stringOrNull(obj.volume),
+    retargeted: obj.retargeted === true,
+  };
+}

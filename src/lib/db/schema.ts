@@ -232,6 +232,34 @@ export const backupHistory = sqliteTable('backup_history', {
   transferModeReason: text('transfer_mode_reason'),
 });
 
+/**
+ * Restore attempts, one row per `POST /api/history/[id]/restore` (and MCP
+ * `restore_history`). Written `running` at start and finished in `finally` so
+ * Status/metrics can tell whether restores actually work.
+ */
+export const restoreRuns = sqliteTable('restore_runs', {
+  id: text('id').primaryKey().notNull(),
+  /** Run that was restored; null after its history row is deleted. */
+  historyId: text('history_id').references(() => backupHistory.id, {
+    onDelete: 'set null',
+  }),
+  configId: text('config_id')
+    .notNull()
+    .references(() => backupConfigs.id, { onDelete: 'cascade' }),
+  /** Snapshot source type: path | docker_volume | database | git_repo. */
+  sourceType: text('source_type').notNull(),
+  /** JSON RestoreTargetSummary: host kind/server id/path/database/volume/retargeted. */
+  targetSummary: text('target_summary'),
+  startTime: integer('start_time', { mode: 'timestamp' }).notNull(),
+  endTime: integer('end_time', { mode: 'timestamp' }),
+  status: text('status', { enum: ['running', 'success', 'failed'] }).notNull(),
+  errorMessage: text('error_message'),
+  /** Same 512 KiB cap as backup history (tail kept). */
+  logOutput: text('log_output'),
+  /** `session`, `mcp`, or the API token name. */
+  triggeredBy: text('triggered_by'),
+});
+
 /** Machine API tokens for MCP / Bearer auth (hash only; plaintext shown once) */
 export const apiTokens = sqliteTable('api_tokens', {
   id: text('id').primaryKey().notNull(),
@@ -525,6 +553,7 @@ export const backupConfigsRelations = relations(backupConfigs, ({ one, many }) =
     relationName: 'backupDestinationPeer',
   }),
   backupHistory: many(backupHistory),
+  restoreRuns: many(restoreRuns),
 }));
 
 export const peersRelations = relations(peers, ({ many }) => ({
@@ -547,9 +576,21 @@ export const peerRecallsRelations = relations(peerRecalls, ({ one }) => ({
   }),
 }));
 
-export const backupHistoryRelations = relations(backupHistory, ({ one }) => ({
+export const backupHistoryRelations = relations(backupHistory, ({ one, many }) => ({
   backupConfig: one(backupConfigs, {
     fields: [backupHistory.configId],
     references: [backupConfigs.id],
+  }),
+  restoreRuns: many(restoreRuns),
+}));
+
+export const restoreRunsRelations = relations(restoreRuns, ({ one }) => ({
+  backupConfig: one(backupConfigs, {
+    fields: [restoreRuns.configId],
+    references: [backupConfigs.id],
+  }),
+  backupHistory: one(backupHistory, {
+    fields: [restoreRuns.historyId],
+    references: [backupHistory.id],
   }),
 }));

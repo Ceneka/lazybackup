@@ -26,7 +26,7 @@ const { clearBackupStorageStatsCache } = await import(
   '@/lib/backup/storage-stats'
 )
 const { APP_VERSION } = await import('@/lib/app-version')
-const { backupConfigs, backupHistory } = schema
+const { backupConfigs, backupHistory, restoreRuns } = schema
 
 const DAY = 24 * 60 * 60 * 1000
 const now = Date.now()
@@ -110,6 +110,18 @@ beforeAll(async () => {
       totalSize: 512,
     },
   ])
+
+  await testDb.insert(restoreRuns).values({
+    id: 'restore-ok',
+    historyId: 'h-ok-success',
+    configId: 'cfg-ok',
+    sourceType: 'path',
+    targetSummary: JSON.stringify({ hostKind: 'local' }),
+    startTime: new Date(now - 3 * DAY),
+    endTime: new Date(now - 3 * DAY + 1000),
+    status: 'success',
+    triggeredBy: 'session',
+  })
 })
 
 afterAll(async () => {
@@ -173,5 +185,12 @@ describe('GET /api/metrics', () => {
 
     // Storage is only exposed once the cache has warmed; this test never walks.
     expect(body).not.toContain('lazybackup_storage_bytes')
+
+    // Restore confidence is a global gauge from the restore_runs history.
+    expect(body).toContain(
+      `lazybackup_last_restore_success_timestamp_seconds ${Math.floor(
+        (now - 3 * DAY) / 1000
+      )}`
+    )
   })
 })

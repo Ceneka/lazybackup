@@ -2,9 +2,9 @@ import { APP_VERSION } from '@/lib/app-version'
 import { peekBackupStorageStats } from '@/lib/backup/storage-stats'
 import { isBackupOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
-import { backupConfigs, backupHistory } from '@/lib/db/schema'
+import { backupConfigs, backupHistory, restoreRuns } from '@/lib/db/schema'
 import { getAppTimezone } from '@/lib/settings/timezone'
-import { asc, count, eq, inArray, sql } from 'drizzle-orm'
+import { asc, count, desc, eq, inArray, sql } from 'drizzle-orm'
 import type { BackupMetricsInput, MetricsSnapshot } from './prometheus'
 
 type HistoryRow = {
@@ -41,7 +41,7 @@ function secondsBetween(start: Date, end: Date | null): number | null {
  * 15 s scrape interval stays harmless.
  */
 export async function gatherMetrics(): Promise<MetricsSnapshot> {
-  const [configs, rankedRows, runCounts, timeZone] = await Promise.all([
+  const [configs, rankedRows, runCounts, lastRestoreRows, timeZone] = await Promise.all([
     db
       .select({
         id: backupConfigs.id,
@@ -91,6 +91,13 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
       .from(backupHistory)
       .where(inArray(backupHistory.status, ['success', 'failed']))
       .groupBy(backupHistory.configId, backupHistory.status),
+    // Global "restores actually work" timestamp for alerting on untested backups.
+    db
+      .select({ startTime: restoreRuns.startTime })
+      .from(restoreRuns)
+      .where(eq(restoreRuns.status, 'success'))
+      .orderBy(desc(restoreRuns.startTime))
+      .limit(1),
     getAppTimezone(),
   ])
 
@@ -147,5 +154,8 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
     version: APP_VERSION,
     backups,
     storageBytes: storage ? storage.totalBytes : null,
+    lastRestoreSuccessAtMs: lastRestoreRows[0]
+      ? lastRestoreRows[0].startTime.getTime()
+      : null,
   }
 }

@@ -74,6 +74,37 @@ describe('backup_history indexes', () => {
     }
   });
 
+  test('migrate creates the restore_runs table and indexes', async () => {
+    const table = await client.execute('PRAGMA table_info(restore_runs)');
+    const columns = table.rows.map((row) => String(row.name));
+    for (const name of [
+      'history_id',
+      'config_id',
+      'source_type',
+      'target_summary',
+      'start_time',
+      'end_time',
+      'status',
+      'error_message',
+      'log_output',
+      'triggered_by',
+    ]) {
+      expect(columns).toContain(name);
+    }
+    expect(await indexColumns('idx_restore_runs_config_start')).toEqual([
+      'config_id',
+      'start_time',
+    ]);
+    expect(await indexColumns('idx_restore_runs_history_start')).toEqual([
+      'history_id',
+      'start_time',
+    ]);
+    expect(await indexColumns('idx_restore_runs_status_start')).toEqual([
+      'status',
+      'start_time',
+    ]);
+  });
+
   test('the peers pending query is covered by an index', async () => {
     // STRICT: the query planner must be able to use the mailbox_pending index.
     const plan = await testDb.run(

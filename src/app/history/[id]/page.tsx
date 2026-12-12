@@ -5,6 +5,11 @@ import {
   HistoryRestoreButton,
   type HistoryRestoreResult,
 } from "@/components/history-restore-button"
+import { RestoreLogDialog } from "@/components/restore-log-dialog"
+import {
+  RestoreStatusBadge,
+  RestoreTargetText,
+} from "@/components/restore-run-display"
 import {
   Accordion,
   AccordionContent,
@@ -52,6 +57,7 @@ import { copyToClipboard } from "@/lib/clipboard"
 import { formatCount, formatDuration } from "@/lib/format/duration"
 import { useDeleteHistory, useHistoryDetail } from "@/lib/hooks/useHistory"
 import { usePeers } from "@/lib/hooks/usePeers"
+import { useRestoreRuns } from "@/lib/hooks/useRestores"
 import {
   friendAppKind,
   friendAppLabel,
@@ -141,11 +147,13 @@ export default function HistoryDetailPage() {
 
   const query = useHistoryDetail(id)
   const { mutate: deleteHistory, isPending: isDeleting } = useDeleteHistory()
+  const restoresQuery = useRestoreRuns({ historyId: id, limit: 20 })
 
   const [backHref, setBackHref] = useState("/history")
   const [restoreResult, setRestoreResult] = useState<
     (HistoryRestoreResult & { at: string }) | null
   >(null)
+  const [restoreLogId, setRestoreLogId] = useState<string | null>(null)
   const restoreResultRef = useRef<HTMLDivElement | null>(null)
   const [now, setNow] = useState(() => Date.now())
 
@@ -627,6 +635,54 @@ export default function HistoryDetailPage() {
                     </CardContent>
                   </Card>
                 )}
+
+                {restoresQuery.data?.restores?.length ? (
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Restores from this run</CardTitle>
+                      <CardDescription>
+                        Every attempt is recorded so you can verify what was
+                        written and where.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-3">
+                      {restoresQuery.data.restores.map((run) => (
+                        <div
+                          key={run.id}
+                          className="flex flex-wrap items-start justify-between gap-2 border-b pb-3 last:border-0 last:pb-0"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <RestoreStatusBadge status={run.status} />
+                              <span className="text-sm text-muted-foreground">
+                                {format(new Date(run.startTime), "PPp")}
+                              </span>
+                              <span className="text-xs text-muted-foreground">
+                                by {run.triggeredBy || "unknown"}
+                              </span>
+                            </div>
+                            <p className="text-sm">
+                              <RestoreTargetText target={run.target} />
+                            </p>
+                            {run.errorMessage ? (
+                              <p className="break-words text-xs text-destructive">
+                                {run.errorMessage}
+                              </p>
+                            ) : null}
+                          </div>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setRestoreLogId(run.id)}
+                          >
+                            View log
+                          </Button>
+                        </div>
+                      ))}
+                    </CardContent>
+                  </Card>
+                ) : null}
               </div>
 
               <div className="w-full self-start">
@@ -692,6 +748,13 @@ export default function HistoryDetailPage() {
           </div>
         )}
       </QueryState>
+
+      <RestoreLogDialog
+        restoreId={restoreLogId}
+        onOpenChange={(open) => {
+          if (!open) setRestoreLogId(null)
+        }}
+      />
     </div>
   )
 }

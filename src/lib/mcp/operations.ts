@@ -8,6 +8,11 @@ import {
 } from '@/lib/backup/local-paths'
 import { restoreRequestIsRetarget } from '@/lib/backup/restore-target'
 import { effectiveRestoreConfig, parseRestoreSnapshot } from '@/lib/backup/restore-snapshot'
+import { buildRestoreTargetSummary } from '@/lib/backup/restore-target-summary'
+import {
+  RESTORE_TRIGGER_MCP,
+  withRestoreRun,
+} from '@/lib/backup/restore-runs'
 import { backupConfigSchema } from '@/lib/backup/schema'
 import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys'
 import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup'
@@ -565,68 +570,94 @@ export async function restoreHistoryOp(
     const allowRetarget = Boolean(
       opts.databaseName || opts.volumeName || opts.targetPath || opts.targetServerId
     )
-    // Bearer tokens without remote_exec may only replay the original target.
-    assertMcpCanRetargetRestore(
-      ctx,
-      restoreRequestIsRetarget(
-        {
-          targetPath: opts.targetPath,
-          targetServerId: opts.targetServerId,
-          databaseName: opts.databaseName,
-          volumeName: opts.volumeName,
-        },
-        effective
-      )
-    )
-    if (sourceType === 'database') {
-      const result = await restoreDatabaseBackup(id, {
+    const retargeted = restoreRequestIsRetarget(
+      {
+        targetPath: opts.targetPath,
+        targetServerId: opts.targetServerId,
         databaseName: opts.databaseName,
-        confirm: true,
-        allowRetarget,
-        targetServerId: opts.targetServerId,
-      })
-      return jsonResult({ success: true, database: result.database, log: truncateLog(result.log) })
-    }
-    if (sourceType === 'docker_volume') {
-      const result = await restoreDockerVolumeBackup(id, {
         volumeName: opts.volumeName,
-        confirm: true,
-        allowRetarget,
-        targetServerId: opts.targetServerId,
-      })
-      return jsonResult({
-        success: true,
-        volume: result.volumeName,
-        log: truncateLog(result.log),
-      })
+      },
+      effective
+    )
+    // Bearer tokens without remote_exec may only replay the original target.
+    assertMcpCanRetargetRestore(ctx, retargeted)
+    if (
+      sourceType !== 'database' &&
+      sourceType !== 'docker_volume' &&
+      sourceType !== 'path' &&
+      sourceType !== 'git_repo'
+    ) {
+      throw new Error('Only path, database, docker_volume, and git_repo backups can be restored via MCP')
     }
-    if (sourceType === 'path') {
-      const result = await restorePathBackup(id, {
+
+    const target = buildRestoreTargetSummary({
+      sourceKind: effective.sourceKind,
+      sourceType,
+      serverId: effective.serverId,
+      sourcePath: effective.sourcePath,
+      dbName: effective.dbName,
+      volumeName: effective.volumeName,
+      request: {
         targetPath: opts.targetPath,
-        confirm: true,
-        allowRetarget,
         targetServerId: opts.targetServerId,
-      })
-      return jsonResult({
-        success: true,
-        targetPath: result.targetPath,
-        log: truncateLog(result.log),
-      })
-    }
-    if (sourceType === 'git_repo') {
-      const result = await restoreGitRepoBackup(id, {
-        targetPath: opts.targetPath,
-        confirm: true,
-        allowRetarget,
-        targetServerId: opts.targetServerId,
-      })
-      return jsonResult({
-        success: true,
-        targetPath: result.targetPath,
-        log: truncateLog(result.log),
-      })
-    }
-    throw new Error('Only path, database, docker_volume, and git_repo backups can be restored via MCP')
+        databaseName: opts.databaseName,
+        volumeName: opts.volumeName,
+      },
+      retargeted,
+    })
+
+    const { restoreId, result } = await withRestoreRun(
+      {
+        historyId: id,
+        configId: historyEntry.configId,
+        sourceType,
+        target,
+        triggeredBy: RESTORE_TRIGGER_MCP,
+      },
+      async (): Promise<{ body: Record<string, unknown>; log: string }> => {
+        if (sourceType === 'database') {
+          const restored = await restoreDatabaseBackup(id, {
+            databaseName: opts.databaseName,
+            confirm: true,
+            allowRetarget,
+            targetServerId: opts.targetServerId,
+          })
+          return { body: { database: restored.database }, log: restored.log }
+        }
+        if (sourceType === 'docker_volume') {
+          const restored = await restoreDockerVolumeBackup(id, {
+            volumeName: opts.volumeName,
+            confirm: true,
+            allowRetarget,
+            targetServerId: opts.targetServerId,
+          })
+          return { body: { volume: restored.volumeName }, log: restored.log }
+        }
+        if (sourceType === 'path') {
+          const restored = await restorePathBackup(id, {
+            targetPath: opts.targetPath,
+            confirm: true,
+            allowRetarget,
+            targetServerId: opts.targetServerId,
+          })
+          return { body: { targetPath: restored.targetPath }, log: restored.log }
+        }
+        const restored = await restoreGitRepoBackup(id, {
+          targetPath: opts.targetPath,
+          confirm: true,
+          allowRetarget,
+          targetServerId: opts.targetServerId,
+        })
+        return { body: { targetPath: restored.targetPath }, log: restored.log }
+      }
+    )
+
+    return jsonResult({
+      success: true,
+      ...result.body,
+      restoreId,
+      log: truncateLog(result.log),
+    })
   }).catch((error) => {
     if (error instanceof PeerRecallPendingError) {
       return jsonResult(peerRecallWaitingResponse(error.recallId))
