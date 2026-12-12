@@ -23,6 +23,8 @@ import fs from 'fs/promises';
 import path from 'path';
 import type { Readable, Writable } from 'stream';
 import { pipeline } from 'stream/promises';
+import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
+import { createThrottleTransform } from '@/lib/net/throttle';
 import { sshCliArgv, sshUserHost } from './rsync';
 
 /** Cap on remote stderr kept for error messages (logs are already size-capped). */
@@ -107,6 +109,8 @@ type StreamingRunOptions = {
   inputPath?: string;
   signal?: AbortSignal;
   spawnImpl?: StreamSpawn;
+  /** Pace bytes received on stdout at this rate (bytes per second). */
+  bandwidthBytesPerSecond?: number;
   /** Short operation label used in error messages. */
   label: string;
 };
@@ -260,7 +264,19 @@ async function runStreaming(
   }
   if (output) {
     if (child.stdout) {
-      streamTasks.push({ kind: 'stdout', done: pipeline(child.stdout, output) });
+      // A throttle transform on the receive side makes backpressure reach the
+      // remote command (tar/gzip/dump), so a bandwidth limit really slows the
+      // producer instead of buffering unbounded data in memory.
+      const throttle =
+        options.bandwidthBytesPerSecond && options.bandwidthBytesPerSecond > 0
+          ? createThrottleTransform(options.bandwidthBytesPerSecond)
+          : null;
+      streamTasks.push({
+        kind: 'stdout',
+        done: throttle
+          ? pipeline(child.stdout, throttle, output)
+          : pipeline(child.stdout, output),
+      });
     } else {
       output.destroy();
     }
@@ -418,6 +434,8 @@ export async function streamRemoteCommandToFile(
     outputPath: string;
     signal?: AbortSignal;
     spawnImpl?: StreamSpawn;
+    /** Cap the receive rate in KiB/s (rsync --bwlimit unit). Omitted/null = unlimited. */
+    bandwidthLimitKbps?: number | null;
   }
 ): Promise<{ bytes: number; stderr: string }> {
   const argv = await buildSshCommandArgv(options, options.remoteCommand);
@@ -426,6 +444,10 @@ export async function streamRemoteCommandToFile(
     outputPath: options.outputPath,
     signal: options.signal,
     spawnImpl: options.spawnImpl,
+    bandwidthBytesPerSecond:
+      options.bandwidthLimitKbps != null
+        ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)
+        : undefined,
     label: 'SSH command',
   });
 }

@@ -113,6 +113,8 @@ export async function landLocalFileArtifact(options: {
   s3DestinationPrefix?: string | null;
   destinationPeer?: PeerRow | null;
   peerPrefix?: string;
+  /** Cap uploads at this rate in KiB/s. Omitted/null = unlimited. */
+  bandwidthLimitKbps?: number | null;
   /**
    * A non-versioned peer destination reuses one object key. Clear any
    * retention delete still queued for that key *before* the new object becomes
@@ -216,6 +218,7 @@ export async function landLocalFileArtifact(options: {
       identityKeyPath: destKeyPath,
       rsyncAvailable,
       scpAvailable,
+      bandwidthLimitKbps: options.bandwidthLimitKbps,
     });
     return {
       artifactPath: remoteArchivePath,
@@ -241,7 +244,9 @@ export async function landLocalFileArtifact(options: {
     const artifactPath = formatS3ArtifactPath(options.s3DestProfile.bucket, key);
     const reused = await reusable(artifactPath);
     if (reused) return skippedResult(reused, 'file-s3-unchanged');
-    const uploaded = await uploadFile(options.s3DestProfile, localFilePath, key);
+    const uploaded = await uploadFile(options.s3DestProfile, localFilePath, key, {
+      bandwidthLimitKbps: options.bandwidthLimitKbps,
+    });
     return {
       artifactPath,
       usedMethod: 'file-s3',
@@ -274,7 +279,9 @@ export async function landLocalFileArtifact(options: {
     if (reused) return skippedResult(reused, 'file-peer-unchanged');
 
     if (transport === 'direct') {
-      const uploaded = await uploadPeerObject(peer, objectKey, localFilePath);
+      const uploaded = await uploadPeerObject(peer, objectKey, localFilePath, {
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
+      });
       return {
         artifactPath: `peer://${peer.id}/${objectKey}`,
         usedMethod: 'file-peer',

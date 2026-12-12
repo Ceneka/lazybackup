@@ -199,6 +199,8 @@ export async function packDockerVolume(options: {
   hostLabel?: string;
   signal?: AbortSignal;
   spawnImpl?: StreamSpawn;
+  /** Cap the receive rate in KiB/s. Omitted/null = unlimited. */
+  bandwidthLimitKbps?: number | null;
 }): Promise<PackDockerVolumeResult> {
   const { ssh, volumeName, outputPath, target } = options;
   assertValidDockerVolumeName(volumeName);
@@ -219,6 +221,7 @@ export async function packDockerVolume(options: {
       outputPath,
       signal: options.signal,
       spawnImpl: options.spawnImpl,
+      bandwidthLimitKbps: options.bandwidthLimitKbps,
     });
     return {
       localArchivePath: outputPath,

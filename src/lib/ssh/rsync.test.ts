@@ -4,6 +4,7 @@ import {
   assertLinkDest,
   buildRsyncArgv,
   buildRsyncCommand,
+  buildScpArgv,
   remotePathShellWord,
   shellSingleQuote,
   sshUserHost,
@@ -85,6 +86,47 @@ describe('buildRsyncArgv', () => {
         destinationPath: '-e/tmp/pwned',
       })
     ).toThrow(/must not start with "-"/);
+  });
+
+  test('adds --bwlimit only when a bandwidth limit is set', () => {
+    const limited = buildRsyncArgv({
+      sourcePath: '/src/',
+      destinationPath: '/dest',
+      bandwidthLimitKbps: 2560,
+    });
+    expect(limited).toContain('--bwlimit=2560');
+
+    const unlimited = buildRsyncArgv({
+      sourcePath: '/src/',
+      destinationPath: '/dest',
+    });
+    expect(unlimited.some((arg) => arg.startsWith('--bwlimit'))).toBe(false);
+
+    expect(() =>
+      buildRsyncArgv({
+        sourcePath: '/src/',
+        destinationPath: '/dest',
+        bandwidthLimitKbps: 0,
+      })
+    ).toThrow(/Invalid bandwidth limit/);
+  });
+});
+
+describe('buildScpArgv', () => {
+  const base = {
+    port: 22,
+    keyPath: '/tmp/key',
+    knownHostsPath: '/tmp/known_hosts',
+  };
+
+  test('converts KiB/s to scp Kbit/s with -l', () => {
+    const argv = buildScpArgv({ ...base, bandwidthLimitKbps: 2560 });
+    expect(argv).toContain('-l');
+    expect(argv[argv.indexOf('-l') + 1]).toBe('20480');
+  });
+
+  test('omits -l without a limit', () => {
+    expect(buildScpArgv(base)).not.toContain('-l');
   });
 });
 

@@ -1,10 +1,11 @@
 import fs from 'fs/promises';
-import { createReadStream } from 'fs';
 import {
   PEER_CONTROL_JSON_LIMIT,
   readCappedResponseJson,
 } from '@/lib/net/capped-json';
 import { pinnedFetch, type PinnedRequestInit } from '@/lib/net/pinned-fetch';
+import { createThrottledReadStream } from '@/lib/net/throttle';
+import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
 import { peerUrlPolicy } from '@/lib/net/url-guard';
 import { writeCappedResponseToFile } from './capped-body';
 import { PEER_UPLOAD_HARD_CAP_BYTES } from './upload-limit';
@@ -52,14 +53,20 @@ function storeUrl(objectKey: string): string {
 export async function uploadPeerObject(
   peer: PeerRow,
   objectKey: string,
-  localFilePath: string
+  localFilePath: string,
+  options?: { bandwidthLimitKbps?: number | null }
 ): Promise<{ size: number }> {
   const stat = await fs.stat(localFilePath);
   const maxBytes = Math.min(PEER_UPLOAD_HARD_CAP_BYTES, peer.quotaBytes);
   if (stat.size > maxBytes) {
     throw new Error(`Peer upload exceeds maximum of ${maxBytes} bytes`);
   }
-  const body = createReadStream(localFilePath);
+  const body = createThrottledReadStream(
+    localFilePath,
+    options?.bandwidthLimitKbps != null
+      ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)
+      : null
+  );
   const res = await peerFetch(peer, storeUrl(objectKey), {
     method: 'PUT',
     headers: {

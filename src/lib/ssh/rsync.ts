@@ -4,6 +4,7 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { assertSafePathString } from '@/lib/backup/local-paths';
+import { assertBandwidthLimitKbps } from '@/lib/backup/bandwidth';
 import { ensureKnownHostsFile, sshStrictHostKeyCliOptions } from './known-hosts';
 
 const execFileAsync = promisify(execFile);
@@ -116,10 +117,15 @@ export function buildRsyncArgv(options: {
    * unchanged files are hard-linked from it instead of copied again.
    */
   linkDest?: string | null;
+  /** Cap the transfer in KiB/s (rsync --bwlimit). Omitted/null = unlimited. */
+  bandwidthLimitKbps?: number | null;
 }): string[] {
   const sourcePath = assertSafePositionalPath(options.sourcePath, 'Source path');
   const destinationPath = assertSafePositionalPath(options.destinationPath, 'Destination path');
   const args = ['-avz', '--stats', '--safe-links'];
+  if (options.bandwidthLimitKbps != null) {
+    args.push(`--bwlimit=${assertBandwidthLimitKbps(options.bandwidthLimitKbps)}`);
+  }
   if (options.deleteExtraneous) {
     args.push('--delete');
   }
@@ -152,7 +158,8 @@ export function buildRsyncCommand(
   destinationPath: string,
   excludePatterns: string[] = [],
   additionalOptions: string[] = [],
-  rshShell?: string
+  rshShell?: string,
+  bandwidthLimitKbps?: number | null
 ): string {
   const argv = buildRsyncArgv({
     sourcePath,
@@ -160,6 +167,7 @@ export function buildRsyncCommand(
     excludePatterns,
     additionalOptions,
     rsh: rshShell,
+    bandwidthLimitKbps,
   });
   return ['rsync', ...argv.map(shellSingleQuote)].join(' ');
 }
@@ -179,6 +187,8 @@ export function buildScpArgv(options: {
   keyPath: string;
   knownHostsPath: string;
   recursive?: boolean;
+  /** Cap the transfer in KiB/s (converted to scp's Kbit/s). Omitted/null = unlimited. */
+  bandwidthLimitKbps?: number | null;
 }): string[] {
   const port = assertSshPort(options.port);
   assertSafeCliToken(options.keyPath, 'SSH identity path');
@@ -191,6 +201,10 @@ export function buildScpArgv(options: {
     options.keyPath,
     ...sshStrictHostKeyCliOptions(options.knownHostsPath),
   ];
+  if (options.bandwidthLimitKbps != null) {
+    // scp -l is Kbit/s; the limit is stored in KiB/s.
+    args.push('-l', String(assertBandwidthLimitKbps(options.bandwidthLimitKbps) * 8));
+  }
   if (options.recursive) {
     args.push('-r');
   }

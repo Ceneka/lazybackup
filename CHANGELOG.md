@@ -11,6 +11,14 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Bandwidth limit per backup** — an optional cap (Backups → Bandwidth limit,
+  in MB/s) so a run does not saturate your upload link. It applies to rsync/scp
+  path copies, archive uploads to S3, Bro Space and SSH destinations, and
+  streamed Docker-volume/database archives; restores always run unlimited.
+  Leave it empty for no limit.
+
 ## [0.7.0] - 2026-12-11
 
 ### Added

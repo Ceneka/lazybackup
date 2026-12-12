@@ -10,6 +10,7 @@ import {
   type FileCandidate,
 } from '@/lib/backup/file-retention';
 import { assertSafePathString } from '@/lib/backup/local-paths';
+import { assertBandwidthLimitKbps } from '@/lib/backup/bandwidth';
 import { ensureKnownHostsFile, sshStrictHostKeyPinnedCliOptions } from './known-hosts';
 import {
   assertLinkDest,
@@ -288,6 +289,8 @@ export async function runEphemeralDirectRsync(options: {
   deleteExtraneous?: boolean;
   /** Previous version (`../<version>`) on the destination to hard-link from. */
   linkDest?: string | null;
+  /** Cap the transfer in KiB/s (rsync --bwlimit). Omitted/null = unlimited. */
+  bandwidthLimitKbps?: number | null;
   /**
    * Key/known_hosts already copied to the source by the caller (handshake
    * step). When set, this function neither uploads nor removes them.
@@ -329,7 +332,11 @@ export async function runEphemeralDirectRsync(options: {
     const linkDestArg = options.linkDest
       ? `${shellSingleQuote(`--link-dest=${assertLinkDest(options.linkDest)}`)} `
       : '';
-    const rsyncCmd = `${REMOTE_STANDARD_PATH} rsync -avz --stats --safe-links ${deleteArg}${linkDestArg}${excludeArgs} -e ${shellSingleQuote(`ssh ${sshOptsQuoted}`)} ${shellSingleQuote(sourceArg)} ${shellSingleQuote(destArg)}`;
+    const bandwidthArg =
+      options.bandwidthLimitKbps != null
+        ? `--bwlimit=${assertBandwidthLimitKbps(options.bandwidthLimitKbps)} `
+        : '';
+    const rsyncCmd = `${REMOTE_STANDARD_PATH} rsync -avz --stats --safe-links ${bandwidthArg}${deleteArg}${linkDestArg}${excludeArgs} -e ${shellSingleQuote(`ssh ${sshOptsQuoted}`)} ${shellSingleQuote(sourceArg)} ${shellSingleQuote(destArg)}`;
 
     const result = await options.sourceSsh.execCommand(rsyncCmd);
     if (result.code !== 0 && result.code !== null && result.code !== undefined) {

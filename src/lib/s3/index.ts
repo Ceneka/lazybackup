@@ -8,13 +8,15 @@ import {
 } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
-import { createReadStream, createWriteStream } from 'fs';
+import { createWriteStream } from 'fs';
 import fs from 'fs/promises';
 import http from 'http';
 import https from 'https';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
+import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
+import { createThrottledReadStream } from '@/lib/net/throttle';
 import {
   selectFilesToDelete,
   isBackupArtifactFileName,
@@ -229,12 +231,18 @@ export async function deletePrefix(
 export async function uploadFile(
   profile: S3ProfileConfig,
   localFilePath: string,
-  key: string
+  key: string,
+  options?: { bandwidthLimitKbps?: number | null }
 ): Promise<{ key: string; size: number }> {
   profile = normalizeS3ProfileFields(profile);
   const client = await createS3Client(profile);
   const stat = await fs.stat(localFilePath);
-  const body = createReadStream(localFilePath);
+  const body = createThrottledReadStream(
+    localFilePath,
+    options?.bandwidthLimitKbps != null
+      ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)
+      : null
+  );
   try {
     if (stat.size > 5 * 1024 * 1024) {
       const upload = new Upload({
@@ -303,7 +311,8 @@ export async function listLocalFilesForS3Upload(rootDir: string): Promise<{
 export async function uploadDirectory(
   profile: S3ProfileConfig,
   localDir: string,
-  prefix: string
+  prefix: string,
+  options?: { bandwidthLimitKbps?: number | null }
 ): Promise<S3UploadDirectoryResult> {
   const { files, skippedSymlinks } = await listLocalFilesForS3Upload(localDir);
   const basePrefix = normalizeS3Prefix(prefix);
@@ -311,7 +320,7 @@ export async function uploadDirectory(
   for (const file of files) {
     const rel = path.relative(localDir, file).split(path.sep).join('/');
     const key = joinS3Key(basePrefix, rel);
-    const result = await uploadFile(profile, file, key);
+    const result = await uploadFile(profile, file, key, options);
     totalSize += result.size;
   }
   return { fileCount: files.length, totalSize, skippedSymlinks };

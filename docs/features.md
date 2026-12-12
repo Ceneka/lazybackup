@@ -12,6 +12,7 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Git repositories** — Connections → Git; clone `--mirror` with a vault SSH key (or public HTTPS) and land `.tar.gz` anywhere; unreachable hosts fail in ~20 s
 - **Versioned backups** — Optional timestamped snapshots with automatic count-based retention
 - **File retention** — Optional age-based cleanup for dump-style destinations (keep a minimum number of files); mutually exclusive with versioning
+- **Bandwidth limit** — Optional per-backup cap in MB/s so a run does not saturate your uplink. It throttles rsync/scp path copies, archive uploads to S3, Bro Space and SSH destinations, and streamed Docker-volume/database archives; restores always run unlimited
 - **Automated scheduling** — In-process cron scheduler; set an app timezone so schedules run when you expect. Optional *Run missed backups after startup* replays runs skipped while the host was down, one at a time
 - **History & dashboard** — Track runs, view logs, next run times, storage usage, and success rates; run logs keep the last 512 KiB (tail + truncation marker)
 - **Restore** — One-click restore of paths, volumes, databases and Git mirrors from History, back to the source or onto another host; artifacts on S3, Bro or an SSH destination are pulled first, and SSH-destination pulls need key auth

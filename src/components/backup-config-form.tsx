@@ -13,6 +13,7 @@ import {
   type EndpointKind,
 } from "@/lib/backup/destination"
 import { ApiError } from "@/lib/api/client-error"
+import { formatBandwidthLimitInput } from "@/lib/backup/bandwidth"
 import { useBackups, type Backup } from "@/lib/hooks/useBackups"
 import { useGitRepos } from "@/lib/hooks/useGitRepos"
 import {
@@ -653,6 +654,7 @@ export function backupToFormData(backup: Backup): BackupFormData {
         ? false
         : Boolean(backup.enableEncryption) || backup.destinationKind === "peer",
     deleteExtraneous: Boolean(backup.deleteExtraneous),
+    bandwidthLimitMbps: formatBandwidthLimitInput(backup.bandwidthLimitKbps),
     // Peer destinations must keep old runs restorable: versioning is forced on.
     enableVersioning: Boolean(backup.enableVersioning) || backup.destinationKind === "peer",
     versionsToKeep: backup.versionsToKeep ?? 5,
@@ -1153,6 +1155,8 @@ export function BackupConfigForm({
         return "retentionMaxAge"
       case "retentionMinKeep":
         return "retentionMinKeep"
+      case "bandwidthLimitKbps":
+        return "bandwidthLimit"
       default:
         return null
     }
@@ -1192,6 +1196,7 @@ export function BackupConfigForm({
       retentionMaxAge: "Retention max age",
       retentionMinKeep: "Retention min keep",
       versionsToKeep: "Versions to keep",
+      bandwidthLimitKbps: "Bandwidth limit",
     }
     return labels[field] || field
   }
@@ -2694,6 +2699,39 @@ export function BackupConfigForm({
             </div>
           </div>
         )}
+
+        <div className="space-y-1">
+          <label htmlFor="bandwidthLimit" className="block text-sm font-medium">
+            Bandwidth limit
+          </label>
+          <div className="flex items-center gap-2">
+            <input
+              id="bandwidthLimit"
+              type="number"
+              min={0}
+              max={9765}
+              step="0.1"
+              className={`${inputClass} sm:w-32`}
+              placeholder="Unlimited"
+              value={formData.bandwidthLimitMbps}
+              onChange={(e) => updateField("bandwidthLimitMbps", e.target.value)}
+              onBlur={() => {
+                const raw = formDataRef.current.bandwidthLimitMbps
+                if (raw.trim() && Number(raw) <= 0) {
+                  updateField("bandwidthLimitMbps", "")
+                }
+              }}
+              aria-invalid={Boolean(fieldError("bandwidthLimitKbps"))}
+            />
+            <span className="text-sm text-muted-foreground">MB/s</span>
+          </div>
+          <FieldError message={fieldError("bandwidthLimitKbps")} />
+          <p className="text-xs text-muted-foreground">
+            Optional. Caps this backup&apos;s transfers (rsync, S3 and Bro uploads) so it
+            does not saturate your connection. Decimals are fine (e.g. 2.5). Leave empty
+            for unlimited.
+          </p>
+        </div>
       </div>
 
       <div className="flex justify-end gap-2 pt-2">
@@ -2742,6 +2780,7 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     enabled: true,
     enableEncryption: false,
     deleteExtraneous: false,
+    bandwidthLimitMbps: "",
     enableVersioning: false,
     versionsToKeep: 5,
     enableFileRetention: false,

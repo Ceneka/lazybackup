@@ -169,6 +169,8 @@ export type PushFileOptions = {
   identityKeyPath: string;
   rsyncAvailable: boolean;
   scpAvailable: boolean;
+  /** Cap the transfer in KiB/s. Omitted/null = unlimited. */
+  bandwidthLimitKbps?: number | null;
 };
 
 /**
@@ -188,6 +190,7 @@ export async function pushFileToRemote(options: PushFileOptions): Promise<{
         sourcePath: options.localPath,
         destinationPath: remoteTarget,
         rsh,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
       })
     );
     return { method: 'rsync', stdout: result.stdout, stderr: result.stderr };
@@ -201,6 +204,7 @@ export async function pushFileToRemote(options: PushFileOptions): Promise<{
         port: options.port,
         keyPath: options.identityKeyPath,
         knownHostsPath,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
       }),
       options.localPath,
       remoteTarget,
@@ -225,6 +229,8 @@ export async function pullFileFromRemote(options: {
   identityKeyPath: string;
   rsyncAvailable: boolean;
   scpAvailable: boolean;
+  /** Cap the transfer in KiB/s. Omitted/null = unlimited. */
+  bandwidthLimitKbps?: number | null;
 }): Promise<{
   method: 'rsync' | 'scp';
   stdout: string;
@@ -239,6 +245,7 @@ export async function pullFileFromRemote(options: {
         sourcePath: remoteSource,
         destinationPath: options.localPath,
         rsh,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
       })
     );
     return { method: 'rsync', stdout: result.stdout, stderr: result.stderr };
@@ -252,6 +259,7 @@ export async function pullFileFromRemote(options: {
         port: options.port,
         keyPath: options.identityKeyPath,
         knownHostsPath,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
       }),
       remoteSource,
       options.localPath,

@@ -118,6 +118,7 @@ import {
   markArtifactsRemoved,
 } from './artifact-retention';
 import { assertSafeTarGzArchive } from './archive-safety';
+import { formatBandwidthLimit } from './bandwidth';
 import {
   buildRemotePathKindCommand,
   parseRemotePathKind,
@@ -182,6 +183,8 @@ export type BackupConfigWithEndpoints = {
   enabled: boolean;
   enableEncryption?: boolean | null;
   deleteExtraneous?: boolean | null;
+  /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null = unlimited. */
+  bandwidthLimitKbps?: number | null;
   enableVersioning: boolean;
   versionsToKeep?: number | null;
   enableFileRetention?: boolean | null;
@@ -461,6 +464,8 @@ async function pullPathFromServer(options: {
   deleteExtraneous?: boolean;
   /** Previous version (`../<version>`) to hard-link unchanged files from. */
   linkDest?: string | null;
+  /** Optional transfer cap in KiB/s. */
+  bandwidthLimitKbps?: number | null;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
   const rsh = await sshRshForIdentity(options.server.port, options.keyPath);
@@ -475,6 +480,7 @@ async function pullPathFromServer(options: {
         rsh,
         deleteExtraneous: options.deleteExtraneous,
         linkDest: options.linkDest,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
       })
     );
     return { stdout: result.stdout, stderr: result.stderr, method: 'rsync' };
@@ -500,6 +506,7 @@ async function pullPathFromServer(options: {
     port: options.server.port,
     keyPath: options.keyPath,
     knownHostsPath,
+    bandwidthLimitKbps: options.bandwidthLimitKbps,
   });
   const remoteUserHost = sshUserHost(options.server.username, options.server.host);
 
@@ -672,6 +679,8 @@ async function pushPathToServer(options: {
   deleteExtraneous?: boolean;
   /** Previous version (`../<version>`) to hard-link unchanged files from. */
   linkDest?: string | null;
+  /** Optional transfer cap in KiB/s. */
+  bandwidthLimitKbps?: number | null;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
   await ensureRemoteDirectory(options.ssh, options.remoteDestination);
@@ -691,6 +700,7 @@ async function pushPathToServer(options: {
         rsh,
         deleteExtraneous: options.deleteExtraneous,
         linkDest: options.linkDest,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
       })
     );
     return { stdout: result.stdout, stderr: result.stderr, method: 'rsync' };
@@ -709,6 +719,7 @@ async function pushPathToServer(options: {
       keyPath: options.keyPath,
       knownHostsPath,
       recursive: true,
+      bandwidthLimitKbps: options.bandwidthLimitKbps,
     }),
     source,
     remoteTarget,
@@ -721,7 +732,8 @@ async function localPathCopy(
   destinationPath: string,
   excludePatterns: string[],
   deleteExtraneous?: boolean,
-  linkDest?: string | null
+  linkDest?: string | null,
+  bandwidthLimitKbps?: number | null
 ): Promise<{ stdout: string; stderr: string }> {
   await fs.mkdir(destinationPath, { recursive: true });
   const source = sourcePath.endsWith('/') ? sourcePath : `${sourcePath}/`;
@@ -732,6 +744,7 @@ async function localPathCopy(
       excludePatterns,
       deleteExtraneous,
       linkDest,
+      bandwidthLimitKbps,
     })
   );
 }
@@ -791,6 +804,7 @@ async function relayServerToServer(
     excludePatterns: string[];
     deleteExtraneous?: boolean;
     linkDest?: string | null;
+    bandwidthLimitKbps?: number | null;
     sourceSsh: Awaited<ReturnType<typeof connectToServer>>;
     destSsh: Awaited<ReturnType<typeof connectToServer>>;
   },
@@ -811,6 +825,7 @@ async function relayServerToServer(
         localDestination: relayDir,
         keyPath: sourceKeyPath,
         excludePatterns: options.excludePatterns,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
       });
     } finally {
       await cleanupSourceKey();
@@ -829,6 +844,7 @@ async function relayServerToServer(
         excludePatterns: [],
         deleteExtraneous: options.deleteExtraneous,
         linkDest: options.linkDest,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
       });
       return { stdout: push.stdout, stderr: push.stderr };
     } finally {
@@ -857,6 +873,7 @@ export async function transferServerToServer(
     excludePatterns: string[];
     deleteExtraneous?: boolean;
     linkDest?: string | null;
+    bandwidthLimitKbps?: number | null;
   },
   deps: S2sTransferDeps = defaultS2sTransferDeps
 ): Promise<ServerToServerTransferResult> {
@@ -950,6 +967,7 @@ export async function transferServerToServer(
         excludePatterns: options.excludePatterns,
         deleteExtraneous: options.deleteExtraneous,
         linkDest: options.linkDest,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
         remoteCredentials: credentials,
       });
       return {
@@ -1034,6 +1052,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   /** Server→server only: how bytes moved, and why the relay was chosen. */
   let transferMode: ServerToServerMode | null = null;
   let transferModeReason: string | null = null;
+  /** One log line when this run is bandwidth-limited (empty otherwise). */
+  let bandwidthLog = '';
 
   try {
     console.log(`Starting backup: ${config.name} (${historyId})`);
@@ -1050,6 +1070,12 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       ? config.excludePatterns.split('\n').filter(Boolean)
       : [];
     const timestamp = dayjs().format('YYYY-MM-DD_HH-mm-ss');
+    // Optional per-backup cap (KiB/s). Restores never pass it, so they stay
+    // unlimited; backups apply it to every network leg below.
+    const bandwidthLimitKbps = config.bandwidthLimitKbps ?? null;
+    if (bandwidthLimitKbps != null) {
+      bandwidthLog = `Bandwidth limit: ${formatBandwidthLimit(bandwidthLimitKbps)}`;
+    }
 
     if (sourceKind === 'server' && !config.server) {
       throw new Error('Source server is missing from backup configuration');
@@ -1315,6 +1341,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         destinationPeer: config.destinationPeer,
         peerPrefix: peerPrefix || '',
         clearStalePeerDeletes: true,
+        bandwidthLimitKbps,
       });
       if (landed.cleanupDestIdentity) {
         cleanupDestIdentity = landed.cleanupDestIdentity;
@@ -1383,6 +1410,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         destinationPeer: config.destinationPeer,
         peerPrefix: peerPrefix || '',
         clearStalePeerDeletes: true,
+        bandwidthLimitKbps,
         unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
       });
       if (landed.cleanupDestIdentity) {
@@ -1471,6 +1499,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               port: config.server.port,
               identityKeyPath: keyPath,
             },
+            bandwidthLimitKbps,
           });
           packedLocalPath = packed.archivePath;
           packBytes = packed.bytes;
@@ -1512,6 +1541,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               destinationPeer: config.destinationPeer,
               peerPrefix: peerPrefix || '',
               clearStalePeerDeletes: true,
+              bandwidthLimitKbps,
               unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
             });
         landedEncrypted = encrypted;
@@ -1628,6 +1658,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             },
             excludePatterns,
             hostLabel: volumeHostLabel,
+            bandwidthLimitKbps,
           });
           packedLocalPath = packed.localArchivePath;
           packBytes = packed.bytes;
@@ -1667,6 +1698,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               destinationPeer: config.destinationPeer,
               peerPrefix: peerPrefix || '',
               clearStalePeerDeletes: true,
+              bandwidthLimitKbps,
               unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
             });
         landedEncrypted = encrypted;
@@ -1737,6 +1769,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           localDestination: pathTmpDir,
           keyPath,
           excludePatterns,
+          bandwidthLimitKbps,
         });
       } else if (sourceKind === 's3' && s3SourceProfile) {
         pathTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-s3src-'));
@@ -1770,6 +1803,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         destinationPeer: config.destinationPeer,
         peerPrefix: peerPrefix || '',
         clearStalePeerDeletes: true,
+        bandwidthLimitKbps,
         unchangedSkip: unchangedSkipFor(packed.encrypted, packed.sourceSha256),
       });
       if (landed.cleanupDestIdentity) {
@@ -1808,7 +1842,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         localDestination,
         excludePatterns,
         deleteExtraneous,
-        linkDest
+        linkDest,
+        bandwidthLimitKbps
       );
       usedMethod = 'local-rsync';
       artifactPath = localDestination;
@@ -1831,6 +1866,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         excludePatterns,
         deleteExtraneous,
         linkDest,
+        bandwidthLimitKbps,
       });
       backupResult = push;
       usedMethod = `push-${push.method}`;
@@ -1852,6 +1888,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         excludePatterns,
         deleteExtraneous,
         linkDest,
+        bandwidthLimitKbps,
       });
       backupResult = pull;
       usedMethod = pull.method;
@@ -1881,6 +1918,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         excludePatterns,
         deleteExtraneous,
         linkDest,
+        bandwidthLimitKbps,
       });
       backupResult = { stdout: transfer.stdout, stderr: transfer.stderr };
       usedMethod = `s2s-${transfer.mode}`;
@@ -1889,7 +1927,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       artifactPath = remoteDestination;
     } else if (sourceKind === 'local' && destinationKind === 's3' && s3DestProfile && s3DestinationPrefix != null) {
       const localSource = expandLocalPath(config.sourcePath);
-      const uploaded = await uploadDirectory(s3DestProfile, localSource, s3DestinationPrefix);
+      const uploaded = await uploadDirectory(s3DestProfile, localSource, s3DestinationPrefix, {
+        bandwidthLimitKbps,
+      });
       usedMethod = 'local-s3';
       artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
       backupResult = {
@@ -1926,8 +1966,11 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           localDestination: relayDir,
           keyPath,
           excludePatterns,
+          bandwidthLimitKbps,
         });
-        const uploaded = await uploadDirectory(s3DestProfile, relayDir, s3DestinationPrefix);
+        const uploaded = await uploadDirectory(s3DestProfile, relayDir, s3DestinationPrefix, {
+          bandwidthLimitKbps,
+        });
         usedMethod = 'server-s3';
         artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
         backupResult = {
@@ -1986,6 +2029,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           keyPath: destKeyPath,
           excludePatterns,
           linkDest,
+          bandwidthLimitKbps,
         });
         usedMethod = 's3-server';
         artifactPath = remoteDestination;
@@ -2014,7 +2058,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const relayDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-s3-'));
       try {
         const downloaded = await downloadPrefix(s3SourceProfile, sourcePrefix, relayDir);
-        const uploaded = await uploadDirectory(s3DestProfile, relayDir, s3DestinationPrefix);
+        const uploaded = await uploadDirectory(s3DestProfile, relayDir, s3DestinationPrefix, {
+          bandwidthLimitKbps,
+        });
         usedMethod = 's3-s3';
         artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
         backupResult = {
@@ -2274,7 +2320,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       ...parsedOutput,
       logOutput: combineBackupLog(
         preBackupLog,
-        backupResult.stdout,
+        [bandwidthLog, backupResult.stdout].filter(Boolean).join('\n'),
         transferLogMethod(usedMethod),
         fileRetentionLog,
         backupResult.stderr
@@ -2304,7 +2350,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     const transferLog = transferMode
       ? transferModeSummary(transferMode, transferModeReason ?? undefined)
       : '';
-    const failureLog = [preBackupLog, transferLog].filter(Boolean).join('\n');
+    const failureLog = [preBackupLog, bandwidthLog, transferLog]
+      .filter(Boolean)
+      .join('\n');
     await updateBackupHistoryFailure(
       historyId,
       error instanceof Error ? error.message : 'Unknown error',

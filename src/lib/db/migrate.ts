@@ -655,6 +655,15 @@ export async function runMigration() {
         ON backup_history(status, start_time)
     `);
 
+    // --- bandwidth-limit: optional per-backup transfer cap (KiB/s, NULL = unlimited) ---
+    // Kept at the end of the column migrations so parallel branches can add
+    // their own blocks above without conflicting with this one.
+    const backupBandwidthInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const backupBandwidthColumns = backupBandwidthInfo.rows.map((row: any) => row.name);
+    if (!backupBandwidthColumns.includes('bandwidth_limit_kbps')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN bandwidth_limit_kbps INTEGER`);
+    }
+
     // DB holds SSH/S3/DB credentials and tokens; keep it owner-only.
     await restrictSqliteFilePermissions();
 

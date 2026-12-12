@@ -46,6 +46,8 @@ export type RestoreConfigSnapshot = {
   destinationPath: string;
   enableEncryption: boolean;
   enableVersioning: boolean;
+  /** Recorded for the history view only; restores are never bandwidth-limited. */
+  bandwidthLimitKbps?: number | null;
 };
 
 export type RestoreSnapshotConfigLike = {
@@ -68,6 +70,7 @@ export type RestoreSnapshotConfigLike = {
   destinationPath: string;
   enableEncryption?: boolean | null;
   enableVersioning?: boolean | null;
+  bandwidthLimitKbps?: number | null;
 };
 
 function normalizeSourceKind(value: string | null | undefined): RestoreSnapshotSourceKind {
@@ -124,6 +127,7 @@ export function buildRestoreSnapshot(
     destinationPath: config.destinationPath ?? '',
     enableEncryption: Boolean(config.enableEncryption),
     enableVersioning: Boolean(config.enableVersioning),
+    bandwidthLimitKbps: config.bandwidthLimitKbps ?? null,
   };
 }
 
@@ -178,6 +182,8 @@ export function parseRestoreSnapshot(value: unknown): RestoreConfigSnapshot | nu
     destinationPath: obj.destinationPath,
     enableEncryption: obj.enableEncryption === true,
     enableVersioning: obj.enableVersioning === true,
+    bandwidthLimitKbps:
+      typeof obj.bandwidthLimitKbps === 'number' ? obj.bandwidthLimitKbps : null,
   };
 }
 
@@ -251,6 +257,8 @@ export function snapshotDiffersFromConfig(
 ): boolean {
   const live = buildRestoreSnapshot(config);
   return (
+    // bandwidthLimitKbps is intentionally ignored: it only affects run speed,
+    // never what a restore does.
     snapshot.sourceKind !== live.sourceKind ||
     snapshot.sourceType !== live.sourceType ||
     snapshot.serverId !== live.serverId ||

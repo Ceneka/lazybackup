@@ -52,6 +52,8 @@ export interface Backup {
   enabled: boolean
   enableEncryption?: boolean
   deleteExtraneous?: boolean
+  /** Optional transfer cap in KiB/s; null/undefined = unlimited. */
+  bandwidthLimitKbps?: number | null
   enableVersioning?: boolean
   versionsToKeep?: number
   enableFileRetention?: boolean

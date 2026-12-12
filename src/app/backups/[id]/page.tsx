@@ -24,6 +24,7 @@ import {
   deliveryErrorFor,
   deriveDeliveryState,
 } from "@/lib/backup/delivery-state"
+import { formatBandwidthLimit } from "@/lib/backup/bandwidth"
 import {
   destinationEndpointName,
   destinationKindOf,
@@ -573,6 +574,9 @@ export default function BackupDetailPage() {
                       {backup.enableVersioning
                         ? `Enabled (keep ${backup.versionsToKeep ?? 5})`
                         : "Disabled"}
+                    </DetailField>
+                    <DetailField label="Bandwidth limit">
+                      {formatBandwidthLimit(backup.bandwidthLimitKbps)}
                     </DetailField>
                     {backup && destinationKindOf(backup) === "peer" ? (
                       <DetailField label="Last delivery">

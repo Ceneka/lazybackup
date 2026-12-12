@@ -1,4 +1,8 @@
 import { MIN_WRAP_PASSPHRASE_LENGTH } from '@/lib/crypto/constants';
+import {
+  MAX_BANDWIDTH_LIMIT_KBPS,
+  MIN_BANDWIDTH_LIMIT_KBPS,
+} from '@/lib/backup/bandwidth';
 import { getNextCronDate } from '@/lib/cron/next';
 import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { assertValidSqlitePath } from '@/lib/database';
@@ -72,6 +76,18 @@ const backupConfigFields = {
   enableEncryption: z.boolean(),
   /** rsync --delete for unencrypted path transfers (ignored for S3/peer/archives) */
   deleteExtraneous: z.boolean(),
+  /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null/omitted = unlimited */
+  bandwidthLimitKbps: z
+    .preprocess(
+      (v) => (v === null || v === '' ? null : v),
+      z.coerce
+        .number()
+        .int()
+        .min(MIN_BANDWIDTH_LIMIT_KBPS)
+        .max(MAX_BANDWIDTH_LIMIT_KBPS)
+        .nullable()
+    )
+    .optional(),
   enableVersioning: z.boolean(),
   versionsToKeep: z.coerce.number().min(1).max(100).nullable().optional(),
   enableFileRetention: z.boolean(),
@@ -89,6 +105,7 @@ const backupConfigObjectSchema = z.object({
   enabled: backupConfigFields.enabled.default(true),
   enableEncryption: backupConfigFields.enableEncryption.default(false),
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
+  bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
   enableVersioning: backupConfigFields.enableVersioning.default(false),
   versionsToKeep: backupConfigFields.versionsToKeep.default(5),
   enableFileRetention: backupConfigFields.enableFileRetention.default(false),
