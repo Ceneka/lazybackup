@@ -25,3 +25,14 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Passkeys** — WebAuthn login alongside or instead of the app password (Settings → General)
 - **Bro Space** — Share encrypted backup space with a friend (Settings → Bro). Invite them to install **LazyBro**, or pair with another LazyBackup.
 - **Update check** — Settings shows the running version and whether a newer GitHub release exists
+
+## Integrity checks
+
+Archive backups are verified during the run, not only on restore day:
+
+- **Before landing** — the freshly packed plaintext archive is streamed through gzip, and `.tar.gz` archives also have every tar header walked. A truncated or corrupt archive fails the run with `Archive self-test failed: …`; nothing broken is encrypted, uploaded, or renamed into place. Instance backups are tested before the passphrase wrap.
+- **S3** — uploads send a SHA-256 checksum, then `HEAD` the object and compare its size (and the stored checksum for a single-part upload). Providers that reject checksum headers (older MinIO, B2, Garage, …) are retried once without them and verified by size; the run log says so.
+- **SSH destinations** — the pushed file is re-read with `sha256sum` (fallback `shasum -a 256`) through the existing SSH control session. A mismatch fails the run; a destination with neither tool logs `Remote checksum not verified (no sha256sum/shasum)` and continues.
+- **Bro Space** — direct uploads send the digest in `X-Lazybro-Sha256`; mailbox deliveries are already confirmed end to end by the ACK checksum.
+
+Each check leaves one compact `Verified: …` line in the run log. Plain path trees (rsync and per-file S3 uploads) are not included.

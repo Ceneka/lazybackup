@@ -18,6 +18,15 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   timestamps and outcome, duration, size, per-backup run counters, and cached
   storage bytes. Scrape it with a `read_only` API token; the docs include
   alert examples for failed and overdue backups.
+- **Backups verify their own archives** — every Docker volume, database, Git,
+  instance and encrypted-path archive is stream-tested before it is encrypted
+  or lands, so a truncated archive fails the run instead of being discovered on
+  restore day. S3 uploads now send a SHA-256 checksum and `HEAD` the object to
+  confirm its size (providers without checksum support fall back to size-only,
+  as noted in the log). Files pushed to an SSH destination are re-hashed there;
+  a mismatch fails the run, and a host without `sha256sum`/`shasum` logs that
+  the remote checksum was skipped. Direct Bro uploads send their SHA-256 too.
+  Every check leaves a short `Verified: …` line in the run log.
 
 ## [0.7.0] - 2026-12-11
 

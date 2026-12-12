@@ -90,6 +90,10 @@ import {
 } from '@/lib/backup/remote-version-dirs';
 import { unchangedSkipEligible } from '@/lib/backup/unchanged-skip';
 import {
+  formatArchiveSelfTest,
+  verifyArchiveSelfTest,
+} from '@/lib/backup/verify-artifact';
+import {
   assertLocalDestinationPath,
   assertLocalSourcePath,
   assertRestorableLocalTarget,
@@ -1301,6 +1305,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         archiveBaseName: `lazybackup-instance-${timestamp}`,
       });
       encryptTmpPaths.push(packed.tmpDir);
+      const selfTestLine = packed.selfTest ? formatArchiveSelfTest(packed.selfTest) : '';
 
       const landed = await landLocalFileArtifact({
         localFilePath: packed.localPath,
@@ -1334,6 +1339,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           packed.snapshotFallback
             ? 'Snapshot: WAL copy (Bun unavailable — SQLite snapshot taken by copying db + WAL sidecars)'
             : null,
+          selfTestLine || null,
           landed.stdout,
         ]
           .filter(Boolean)
@@ -1351,6 +1357,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         archiveBaseName: slugifyArchiveBase(repo.name || config.name || 'git-mirror'),
       });
       encryptTmpPaths.push(packed.tmpDir);
+      const gitSelfTest = await verifyArchiveSelfTest(packed.localPath, packed.archiveName);
+      const selfTestLine = gitSelfTest ? formatArchiveSelfTest(gitSelfTest) : '';
 
       let landPath = packed.localPath;
       let landName = packed.archiveName;
@@ -1401,6 +1409,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           `Git: ${repo.url}`,
           `Refs: ${packed.refCount}`,
           encrypted ? 'Encryption: age' : '',
+          selfTestLine || null,
           landed.stdout,
         ]
           .filter(Boolean)
@@ -1428,6 +1437,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let packLog: string;
       let landed: Awaited<ReturnType<typeof landLocalFileArtifact>>;
       let landedEncrypted = false;
+      let selfTestLine = '';
 
       try {
         if (sourceKind === 'local') {
@@ -1477,6 +1487,11 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           packStderr = packed.stderr;
           packLog = `Streaming database dump from ${hostLabel} over SSH (no temp archive on the source)`;
         }
+
+        // A direct local landing is still a `.partial` file here: test before
+        // the rename, so a broken dump never appears under the final name.
+        const dbSelfTest = await verifyArchiveSelfTest(packedLocalPath, archiveName);
+        selfTestLine = dbSelfTest ? formatArchiveSelfTest(dbSelfTest) : '';
 
         // Converge every database run on the same local-artifact landing path as
         // volume archives (age, S3, peer/mailbox, SSH destination, unchanged skip).
@@ -1547,6 +1562,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           `Client: ${dbConn.client}`,
           packLog,
           `Packed size: ${packBytes} bytes`,
+          selfTestLine || null,
           // A remote dump always streams through this host first, even when the
           // destination is another server (relay, not ephemeral).
           transferModeReason
@@ -1580,6 +1596,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let packLog: string;
       let landed: Awaited<ReturnType<typeof landLocalFileArtifact>>;
       let landedEncrypted = false;
+      let selfTestLine = '';
 
       try {
         if (sourceKind === 'local') {
@@ -1634,6 +1651,11 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           packStderr = packed.stderr;
           packLog = `Streaming docker volume ${config.sourcePath} from ${volumeHostLabel} over SSH (no temp space used on the source)`;
         }
+
+        // Test the plaintext (the `.partial` file for a direct local landing)
+        // before encryption/rename, so a truncated volume tar fails the run.
+        const volumeSelfTest = await verifyArchiveSelfTest(packedLocalPath, archiveName);
+        selfTestLine = volumeSelfTest ? formatArchiveSelfTest(volumeSelfTest) : '';
 
         let landPath = packedLocalPath;
         let landName = archiveName;
@@ -1695,6 +1717,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           `Volume: ${config.sourcePath}`,
           packLog,
           `Packed size: ${packBytes} bytes`,
+          selfTestLine || null,
           // From a source server the archive always streams to this host first,
           // even when the destination is another server (relay, not ephemeral).
           transferModeReason
@@ -1791,6 +1814,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             ? transferModeSummary('relay', transferModeReason)
             : '',
           `Encryption: age`,
+          packed.selfTest ? formatArchiveSelfTest(packed.selfTest) : '',
           landed.stdout,
           // Repeat at the end: the 512 KiB log cap keeps the tail only.
           transferModeReason

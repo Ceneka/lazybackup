@@ -9,6 +9,10 @@ import {
 } from '@/lib/crypto/files';
 import { requireEncryptRecipients } from '@/lib/crypto/keys';
 import { sha256File } from '@/lib/peer/digest';
+import {
+  verifyArchiveSelfTest,
+  type ArchiveSelfTestResult,
+} from '@/lib/backup/verify-artifact';
 
 const execFileAsync = promisify(execFile);
 
@@ -62,6 +66,7 @@ export async function packLocalPathArchive(options: {
   encrypted: boolean;
   tmpDir: string;
   sourceSha256?: string;
+  selfTest: ArchiveSelfTestResult | null;
 }> {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-enc-'));
   const tarName = `${options.archiveBaseName}.tar.gz`;
@@ -77,35 +82,44 @@ export async function packLocalPathArchive(options: {
   const parent = path.dirname(resolved);
   const base = path.basename(resolved);
 
-  await execFileAsync(
-    'tar',
-    ['-czf', tarPath, ...excludeArgs, '-C', parent, base],
-    { maxBuffer: 10 * 1024 * 1024 }
-  );
+  try {
+    await execFileAsync(
+      'tar',
+      ['-czf', tarPath, ...excludeArgs, '-C', parent, base],
+      { maxBuffer: 10 * 1024 * 1024 }
+    );
 
-  const sourceSha256 = options.hashSource ? await sha256File(tarPath) : undefined;
+    // Fail here, on the plaintext, rather than landing/encrypting a truncated tar.
+    const selfTest = await verifyArchiveSelfTest(tarPath, tarName);
+    const sourceSha256 = options.hashSource ? await sha256File(tarPath) : undefined;
 
-  if (!options.enableEncryption) {
-    return {
+    if (!options.enableEncryption) {
+      return {
+        localPath: tarPath,
+        archiveName: tarName,
+        encrypted: false,
+        tmpDir,
+        sourceSha256,
+        selfTest,
+      };
+    }
+
+    const encrypted = await maybeEncryptLocalArtifact({
+      enableEncryption: true,
       localPath: tarPath,
       archiveName: tarName,
-      encrypted: false,
+    });
+
+    return {
+      localPath: encrypted.localPath,
+      archiveName: encrypted.archiveName,
+      encrypted: true,
       tmpDir,
       sourceSha256,
+      selfTest,
     };
+  } catch (error) {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
   }
-
-  const encrypted = await maybeEncryptLocalArtifact({
-    enableEncryption: true,
-    localPath: tarPath,
-    archiveName: tarName,
-  });
-
-  return {
-    localPath: encrypted.localPath,
-    archiveName: encrypted.archiveName,
-    encrypted: true,
-    tmpDir,
-    sourceSha256,
-  };
 }

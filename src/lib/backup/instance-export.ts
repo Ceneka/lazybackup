@@ -8,6 +8,10 @@ import { exportVaultSecrets } from '@/lib/crypto/keys';
 import { BunRuntimeUnavailableError, snapshotSqliteLocal } from '@/lib/database';
 import { db } from '@/lib/db';
 import { resolveSqliteFilePath } from '@/lib/db/sqlite-path';
+import {
+  verifyArchiveSelfTest,
+  type ArchiveSelfTestResult,
+} from '@/lib/backup/verify-artifact';
 
 const execFileAsync = promisify(execFile);
 
@@ -21,6 +25,8 @@ export type InstanceExportResult = {
   tmpDir: string;
   passphraseWrapped: boolean;
   snapshotFallback: InstanceSnapshotFallback;
+  /** Result of the gzip/tar self-test run on the plaintext tarball. */
+  selfTest: ArchiveSelfTestResult | null;
 };
 
 /**
@@ -141,6 +147,9 @@ export async function packLazybackupInstance(options?: {
     });
     // Contains the SQLite DB, age identities, and SSH keys: never group/world-readable.
     await fs.chmod(tarPath, 0o600);
+    // The plaintext tarball disappears into the age wrapper below, so test it
+    // here: a passphrase-wrapped archive cannot be self-tested as ciphertext.
+    const selfTest = await verifyArchiveSelfTest(tarPath, tarName);
 
     const passphrase = options?.passphrase?.trim();
     if (passphrase) {
@@ -156,6 +165,7 @@ export async function packLazybackupInstance(options?: {
         tmpDir,
         passphraseWrapped: true,
         snapshotFallback,
+        selfTest,
       };
     }
 
@@ -165,6 +175,7 @@ export async function packLazybackupInstance(options?: {
       tmpDir,
       passphraseWrapped: false,
       snapshotFallback,
+      selfTest,
     };
   } catch (error) {
     // Never leave a plaintext DB / age vault / SSH keys in /tmp on failure.
