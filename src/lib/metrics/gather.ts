@@ -3,6 +3,7 @@ import { peekBackupStorageStats } from '@/lib/backup/storage-stats'
 import { isBackupOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
 import { backupConfigs, backupHistory } from '@/lib/db/schema'
+import { getQueuedRunCount } from '@/lib/scheduler/run-queue-service'
 import { getAppTimezone } from '@/lib/settings/timezone'
 import { asc, count, eq, inArray, sql } from 'drizzle-orm'
 import type { BackupMetricsInput, MetricsSnapshot } from './prometheus'
@@ -146,6 +147,7 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
   return {
     version: APP_VERSION,
     backups,
+    queuedRuns: getQueuedRunCount(),
     storageBytes: storage ? storage.totalBytes : null,
   }
 }

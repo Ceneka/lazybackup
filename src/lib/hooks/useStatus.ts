@@ -8,6 +8,13 @@ import type {
 export type StatusData = {
   generatedAt: string
   timezone: string
+  /** Scheduled/catch-up/retry runs waiting for a concurrency slot. */
+  queuedRuns?: {
+    configId: string
+    name: string
+    queuedAt: string
+    reason: "schedule" | "catch-up" | "retry"
+  }[]
   summary: StatusSummary
   auth: {
     authEnabled: boolean

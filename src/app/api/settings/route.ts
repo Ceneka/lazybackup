@@ -17,6 +17,12 @@ import {
   clearTimezoneCache,
 } from '@/lib/settings/timezone';
 import { RUN_MISSED_BACKUPS_SETTING_KEY } from '@/lib/scheduler/catch-up-plan';
+import {
+  MAX_CONCURRENT_RUNS_SETTING_KEY,
+  SCHEDULED_RUN_RETRIES_SETTING_KEY,
+  validateMaxConcurrentRuns,
+  validateScheduledRunRetries,
+} from '@/lib/scheduler/run-settings';
 import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { NextRequest, NextResponse } from 'next/server';
@@ -67,6 +73,14 @@ function validateSettingValue(key: string, value: string | undefined): string | 
     return normalized === 'true' || normalized === 'false'
       ? null
       : `Invalid ${key}: use true or false.`;
+  }
+
+  if (key === MAX_CONCURRENT_RUNS_SETTING_KEY) {
+    return validateMaxConcurrentRuns(value);
+  }
+
+  if (key === SCHEDULED_RUN_RETRIES_SETTING_KEY) {
+    return validateScheduledRunRetries(value);
   }
 
   if (WEBHOOK_URL_KEYS.has(key)) {

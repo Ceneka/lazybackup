@@ -29,6 +29,7 @@ function render(over: Partial<MetricsSnapshot> = {}): string {
   return renderPrometheusMetrics({
     version: '0.7.0',
     backups: [backup()],
+    queuedRuns: 0,
     storageBytes: null,
     ...over,
   })
@@ -173,10 +174,16 @@ describe('renderPrometheusMetrics', () => {
     expect(withStorage).toContain('lazybackup_storage_bytes 987654')
   })
 
+  test('always publishes the queued-runs gauge', () => {
+    expect(render()).toContain('lazybackup_queued_runs 0')
+    expect(render({ queuedRuns: 4 })).toContain('lazybackup_queued_runs 4')
+  })
+
   test('emits HELP and TYPE for every family', () => {
     const body = render({ storageBytes: 1 })
     const names = [
       'lazybackup_info',
+      'lazybackup_queued_runs',
       'lazybackup_backup_enabled',
       'lazybackup_backup_overdue',
       'lazybackup_backup_running',
