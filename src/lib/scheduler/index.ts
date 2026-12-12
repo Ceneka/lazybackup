@@ -124,10 +124,13 @@ export async function runBackup(config: any) {
   let historyEntry;
   try {
     // Create a backup history record under the same lock as manual runs so two
-    // starts cannot both pass the running check.
+    // starts cannot both pass the running check. A parent also waits while a
+    // linked copy is still reading its output.
     const { createBackupHistoryEntry } = await import('../backup/history');
+    const { assertLinkedCopiesIdle } = await import('../backup/linked-copy-runner');
     historyEntry = await withBackupStartLock(config.id, async () => {
       await assertCanStartBackup(config.id);
+      await assertLinkedCopiesIdle(config.id);
       return createBackupHistoryEntry(config.id, { backupName: config.name });
     });
   } catch (error) {

@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import {
   BackupAlreadyRunningError,
+  LinkedCopyRunningError,
   findActiveRunningEntry,
   isBackupAlreadyRunningError,
+  isBackupStartConflictError,
 } from './concurrent-run';
 import { DEFAULT_STALE_RUNNING_MS } from './stale-running';
 
@@ -57,5 +59,12 @@ describe('BackupAlreadyRunningError', () => {
     expect(isBackupAlreadyRunningError(err)).toBe(true);
     expect(isBackupAlreadyRunningError(new Error('nope'))).toBe(false);
     expect(err.historyId).toBe('h1');
+  });
+
+  test('a running copy is a start conflict (409) for the parent', () => {
+    const err = new LinkedCopyRunningError('h-copy');
+    expect(isBackupStartConflictError(err)).toBe(true);
+    expect(err.historyId).toBe('h-copy');
+    expect(err.message).toContain('linked copy');
   });
 });

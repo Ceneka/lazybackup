@@ -52,6 +52,8 @@ pause switch, but **no source and no cron of its own**.
   run; History can still retarget onto another host.
 - **Manual Run now** on a copy re-copies the parent's latest successful run
   whose artifact still exists. If none exists, it fails with a clear message.
+  A parent does not start while one of its copies is running, and a copy does
+  not start while the parent is running.
 - **Rules**: the parent must exist and must not itself be a copy (no chains),
   the parent's destination cannot be Bro Space yet, the copy must land on a
   different destination, and the parent link cannot be changed after creation.

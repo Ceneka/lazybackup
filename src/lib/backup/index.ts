@@ -3549,8 +3549,10 @@ export async function startBackup(configId: string): Promise<string> {
 
     // Check + insert under a per-config in-process lock. Without it, two
     // simultaneous requests both pass assertCanStartBackup and both insert.
+    const { assertLinkedCopiesIdle } = await import('./linked-copy-runner');
     const historyEntry = await withBackupStartLock(configId, async () => {
       await assertCanStartBackup(configId);
+      await assertLinkedCopiesIdle(configId);
       return createBackupHistoryEntry(configId);
     });
 

@@ -1,7 +1,12 @@
 import { db } from '@/lib/db';
 import { backupConfigs, backupHistory } from '@/lib/db/schema';
-import { and, asc, desc, eq, isNotNull } from 'drizzle-orm';
-import { assertCanStartBackup, findActiveRunningEntry, withBackupStartLock } from './concurrent-run';
+import { and, asc, desc, eq, inArray, isNotNull } from 'drizzle-orm';
+import {
+  assertCanStartBackup,
+  findActiveRunningEntry,
+  LinkedCopyRunningError,
+  withBackupStartLock,
+} from './concurrent-run';
 import { createBackupHistoryEntry } from './history';
 import {
   buildLinkedCopySnapshot,
@@ -185,11 +190,17 @@ export async function prepareLinkedCopyRun(
     copyOfConfigId: parent.id,
   });
 
-  const historyEntry = await withBackupStartLock(copy.id, async () => {
-    await assertCanStartBackup(copy.id);
-    return createBackupHistoryEntry(copy.id, {
-      backupName: copy.name,
-      configSnapshot: snapshot,
+  // Serialize with the parent's start path: while this lock is held the parent
+  // cannot start, and once the copy's running row exists the parent's own
+  // `assertLinkedCopiesIdle` refuses. (Copy execution continues after release.)
+  const historyEntry = await withBackupStartLock(parent.id, async () => {
+    await assertParentNotRunning(parent);
+    return withBackupStartLock(copy.id, async () => {
+      await assertCanStartBackup(copy.id);
+      return createBackupHistoryEntry(copy.id, {
+        backupName: copy.name,
+        configSnapshot: snapshot,
+      });
     });
   });
 
@@ -222,6 +233,33 @@ async function assertParentNotRunning(parent: BackupConfigWithEndpoints) {
       `Waiting for "${parent.name}" to finish (run ${active.id}); try the copy after it completes`,
       409
     );
+  }
+}
+
+/**
+ * A parent with a running copy must not start: the copy is still reading the
+ * parent's destination tree. Called under the parent's start lock.
+ */
+export async function assertLinkedCopiesIdle(parentConfigId: string): Promise<void> {
+  const copies = await db.query.backupConfigs.findMany({
+    where: eq(backupConfigs.copyOfConfigId, parentConfigId),
+    columns: { id: true },
+  });
+  if (copies.length === 0) return;
+
+  const running = await db.query.backupHistory.findMany({
+    where: and(
+      inArray(
+        backupHistory.configId,
+        copies.map((copy) => copy.id)
+      ),
+      eq(backupHistory.status, 'running')
+    ),
+    columns: { id: true, status: true, startTime: true },
+  });
+  const active = findActiveRunningEntry(running);
+  if (active) {
+    throw new LinkedCopyRunningError(active.id);
   }
 }
 

@@ -53,6 +53,19 @@ export class BackupAlreadyRunningError extends Error {
   }
 }
 
+/** A linked copy of this parent is running; do not rewrite the parent's output. */
+export class LinkedCopyRunningError extends Error {
+  readonly historyId: string;
+
+  constructor(historyId: string) {
+    super(
+      `A linked copy of this backup is running (history ${historyId}); try again when it finishes`
+    );
+    this.name = 'LinkedCopyRunningError';
+    this.historyId = historyId;
+  }
+}
+
 export function isBackupAlreadyRunningError(
   error: unknown
 ): error is BackupAlreadyRunningError {
@@ -167,9 +180,14 @@ export class RestoreRunningForBackupError extends RestoreConflictError {
 /** Either conflict that should answer "run backup" with HTTP 409. */
 export function isBackupStartConflictError(
   error: unknown
-): error is BackupAlreadyRunningError | RestoreRunningForBackupError {
+): error is
+  | BackupAlreadyRunningError
+  | RestoreRunningForBackupError
+  | LinkedCopyRunningError {
   return (
-    isBackupAlreadyRunningError(error) || error instanceof RestoreRunningForBackupError
+    isBackupAlreadyRunningError(error) ||
+    error instanceof RestoreRunningForBackupError ||
+    error instanceof LinkedCopyRunningError
   );
 }
 
