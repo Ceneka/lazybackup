@@ -1,5 +1,5 @@
 import { CronJob } from 'cron';
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { db } from '../db';
 import { backupConfigs } from '../db/schema';
 import { getAppTimezone } from '../settings/timezone';
@@ -11,9 +11,13 @@ const activeJobs = new Map<string, CronJob>();
 export async function initializeScheduler() {
   console.log('Initializing backup scheduler...');
   
-  // Get all enabled backup configurations
+  // Get all enabled backup configurations (linked copies run from their parent,
+  // never on their own cron).
   const configs = await db.query.backupConfigs.findMany({
-    where: eq(backupConfigs.enabled, true),
+    where: and(
+      eq(backupConfigs.enabled, true),
+      isNull(backupConfigs.copyOfConfigId)
+    ),
     with: {
       server: true,
       destinationServer: true,
@@ -81,6 +85,12 @@ export function stopBackup(backupId: string): boolean {
 export async function scheduleBackup(config: any, timeZone?: string) {
   // Cancel existing job if it exists
   stopBackup(config.id);
+
+  // Linked copies are triggered by their parent run; never register a cron job
+  // (even a valid placeholder schedule would otherwise fire once a year).
+  if (config.copyOfConfigId) {
+    return;
+  }
 
   const tz = timeZone ?? (await getAppTimezone());
   

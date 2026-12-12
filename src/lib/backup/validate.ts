@@ -131,6 +131,126 @@ const defaultValidateDeps: ValidateBackupDeps = {
 };
 
 /**
+ * Linked copies have no source of their own: validate the parent link and the
+ * destination endpoint instead of probing a placeholder source path.
+ */
+async function validateLinkedCopyConfig(
+  config: BackupConfigWithEndpoints
+): Promise<ValidateBackupResult> {
+  const checks: ValidateCheck[] = [];
+  const destinationKind = config.destinationKind || 'local';
+
+  try {
+    const { db } = await import('@/lib/db');
+    const { backupConfigs, backupHistory } = await import('@/lib/db/schema');
+    const { and, desc, eq, isNotNull } = await import('drizzle-orm');
+
+    const parent = await db.query.backupConfigs.findFirst({
+      where: eq(backupConfigs.id, config.copyOfConfigId!),
+      with: { destinationServer: { columns: { authType: true } } },
+    });
+    if (!parent) {
+      push(checks, 'copy-parent', 'Parent backup', 'fail', 'Parent backup no longer exists');
+    } else if (parent.copyOfConfigId) {
+      push(checks, 'copy-parent', 'Parent backup', 'fail', 'Linked copies cannot chain');
+    } else if ((parent.destinationKind || 'local') === 'peer') {
+      push(
+        checks,
+        'copy-parent',
+        'Parent backup',
+        'fail',
+        'Cannot copy from a Bro Space destination yet'
+      );
+    } else if (
+      (parent.destinationKind || 'local') === 'server' &&
+      parent.destinationServer?.authType === 'password'
+    ) {
+      push(
+        checks,
+        'copy-parent',
+        'Parent backup',
+        'fail',
+        'Parent destination server needs SSH key authentication'
+      );
+    } else {
+      const latest = await db.query.backupHistory.findFirst({
+        where: and(
+          eq(backupHistory.configId, parent.id),
+          eq(backupHistory.status, 'success'),
+          eq(backupHistory.artifactRemoved, false),
+          isNotNull(backupHistory.artifactPath)
+        ),
+        orderBy: [desc(backupHistory.startTime)],
+        columns: { id: true, startTime: true },
+      });
+      push(
+        checks,
+        'copy-parent',
+        'Parent backup',
+        latest ? 'pass' : 'warn',
+        latest
+          ? `Ready to copy "${parent.name}" (last success ${latest.startTime.toISOString()})`
+          : `No successful run of "${parent.name}" yet — run the parent first`
+      );
+    }
+  } catch (error) {
+    push(
+      checks,
+      'copy-parent',
+      'Parent backup',
+      'fail',
+      error instanceof Error ? error.message : 'Could not read the parent backup'
+    );
+  }
+
+  if (destinationKind === 'server' && !config.destinationServer) {
+    push(checks, 'config-dest', 'Destination endpoint', 'fail', 'Destination server is missing');
+  } else if (destinationKind === 'server' && config.destinationServer?.authType === 'password') {
+    push(
+      checks,
+      'config-dest',
+      'Destination endpoint',
+      'fail',
+      'Destination server needs SSH key authentication to receive the copy'
+    );
+  } else if (destinationKind === 's3' && !config.destinationS3Profile) {
+    push(
+      checks,
+      'config-dest',
+      'Destination endpoint',
+      'fail',
+      'Destination S3 profile is missing'
+    );
+  } else if (destinationKind === 'peer' && !config.destinationPeer) {
+    push(checks, 'config-dest', 'Destination endpoint', 'fail', 'Bro peer is missing');
+  } else {
+    push(
+      checks,
+      'config-dest',
+      'Destination endpoint',
+      'pass',
+      `Destination kind: ${destinationKind}`
+    );
+  }
+
+  if (config.enableEncryption || destinationKind === 'peer') {
+    const { getEncryptionKeyStatus } = await import('@/lib/crypto/keys');
+    const enc = await getEncryptionKeyStatus();
+    push(
+      checks,
+      'config-encryption',
+      'Encryption key',
+      enc.configured ? 'pass' : 'fail',
+      enc.configured
+        ? 'age key configured'
+        : 'Generate an age key in Settings → Encryption'
+    );
+  }
+
+  return { ok: checks.every((check) => check.status !== 'fail'), checks };
+}
+
+/**
  * Probe a backup config without transferring data or writing history.
  * May create local destination directories (mkdir) so the first real run can succeed.
  */
@@ -138,6 +258,10 @@ export async function validateBackupConfig(
   config: BackupConfigWithEndpoints,
   deps: ValidateBackupDeps = defaultValidateDeps
 ): Promise<ValidateBackupResult> {
+  if (config.copyOfConfigId) {
+    return validateLinkedCopyConfig(config);
+  }
+
   const checks: ValidateCheck[] = [];
   const sourceKind = config.sourceKind || 'server';
   const destinationKind = config.destinationKind || 'local';

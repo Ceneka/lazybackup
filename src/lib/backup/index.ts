@@ -1,6 +1,7 @@
 import { db } from '@/lib/db';
 import { backupConfigs, backupHistory, gitRepos, peers, s3Profiles, servers } from '@/lib/db/schema';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
+import { prepareBackupDestination } from '@/lib/backup/destination-prep';
 import { landLocalFileArtifact, prepareDirectLocalArtifact } from '@/lib/backup/land-file';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
@@ -29,14 +30,9 @@ import { requireDecryptIdentities } from '@/lib/crypto/keys';
 import { downloadPeerObject } from '@/lib/peer/client';
 import { assertFileSha256 } from '@/lib/peer/digest';
 import {
-  cleanupS3FileRetention,
-  deletePrefix,
   downloadFile,
   downloadPrefix,
   formatS3ArtifactPath,
-  joinS3Key,
-  listObjectsUnderPrefix,
-  listVersionPrefixes,
   parseS3ArtifactPath,
   uploadDirectory,
   uploadFile,
@@ -53,7 +49,6 @@ import {
 } from '@/lib/ssh';
 import {
   cleanupEphemeralCredentials,
-  cleanupRemoteOldFiles,
   ensureRemoteDirectory,
   generateEphemeralEd25519KeyPair,
   handshakeEphemeralDestination,
@@ -76,19 +71,15 @@ import {
   sshUserHost,
 } from '@/lib/ssh/rsync';
 import { ensureKnownHostsFile } from '@/lib/ssh/known-hosts';
-import {
-  createUniqueLocalVersionDir,
-  cleanupLocalVersionDirs,
-  findLocalLinkDest,
-  formatVersionDirName,
-  selectVersionDirNamesToDelete,
-} from '@/lib/backup/version-dirs';
-import {
-  cleanupRemoteVersionDirs,
-  createUniqueRemoteVersionDir,
-  findRemoteLinkDest,
-} from '@/lib/backup/remote-version-dirs';
+import { findLocalLinkDest } from '@/lib/backup/version-dirs';
+import { findRemoteLinkDest } from '@/lib/backup/remote-version-dirs';
 import { unchangedSkipEligible } from '@/lib/backup/unchanged-skip';
+import { applyDestinationRetention } from '@/lib/backup/retention-apply';
+import {
+  buildLinkedCopyLogHeader,
+  deriveLinkedCopySource,
+  type LinkedCopyLogInfo,
+} from '@/lib/backup/linked-copy';
 import {
   assertLocalDestinationPath,
   assertLocalSourcePath,
@@ -96,7 +87,7 @@ import {
   confineRelativePath,
   isUnderBackupStoragePath,
 } from '@/lib/backup/local-paths';
-import { isBackupArtifactFileName, selectFilesToDelete, type RetentionAgeUnit } from './file-retention';
+import type { RetentionAgeUnit } from './file-retention';
 import { assertCanStartBackup, beginRestore, withBackupStartLock } from './concurrent-run';
 import { assertTransferServersHaveKeys } from './assert-transfer-keys';
 import { resolveRestoreHost, type ResolvedRestoreHost } from './restore-target';
@@ -112,11 +103,6 @@ import {
   restoreRequestError,
   translateRestoreWriteError,
 } from './restore-errors';
-import {
-  ARTIFACT_REMOVED_BY_FILE_RETENTION,
-  ARTIFACT_REMOVED_BY_VERSION_RETENTION,
-  markArtifactsRemoved,
-} from './artifact-retention';
 import { assertSafeTarGzArchive } from './archive-safety';
 import {
   buildRemotePathKindCommand,
@@ -125,8 +111,6 @@ import {
 import { createBackupHistoryEntry, updateBackupHistoryFailure, updateBackupHistorySuccess } from './history';
 import { errorSnippet } from './error-snippet';
 import {
-  buildFileRetentionLog,
-  buildPeerRetentionLog,
   buildSkippedSymlinkWarning,
   combineBackupLog,
   isArchiveTransferMethod,
@@ -164,6 +148,8 @@ export type BackupConfigWithEndpoints = {
   destinationServerId?: string | null;
   destinationS3ProfileId?: string | null;
   destinationPeerId?: string | null;
+  /** Set on linked copies; parent config id (never changed after creation). */
+  copyOfConfigId?: string | null;
   name: string;
   sourceType?: 'path' | 'docker_volume' | 'database' | 'lazybackup_instance' | 'git_repo' | null;
   sourcePath: string;
@@ -194,6 +180,11 @@ export type BackupConfigWithEndpoints = {
   destinationS3Profile?: S3ProfileRow | null;
   destinationPeer?: PeerRow | null;
   sourceGitRepo?: GitRepoRow | null;
+  /**
+   * Linked copy run: set by the copy runner on the synthetic transfer config so
+   * the log names the parent run. Not a DB column.
+   */
+  linkedCopy?: LinkedCopyLogInfo | null;
 };
 
 function toS3ProfileConfig(row: S3ProfileRow): S3ProfileConfig {
@@ -267,72 +258,6 @@ function normalizeServer(server: ServerRow) {
   };
 }
 
-async function createUniqueS3VersionPrefix(
-  profile: S3ProfileConfig,
-  basePrefix: string,
-  timestamp: string
-): Promise<string> {
-  for (let ordinal = 1; ordinal <= 10_000; ordinal += 1) {
-    const candidate = joinS3Key(basePrefix, formatVersionDirName(timestamp, ordinal));
-    const objects = await listObjectsUnderPrefix(profile, candidate);
-    if (objects.length === 0) return candidate;
-  }
-  throw new Error(`Could not allocate a unique S3 version prefix for ${timestamp}`);
-}
-
-async function createUniquePeerVersionPrefix(
-  configId: string,
-  basePrefix: string,
-  timestamp: string
-): Promise<string> {
-  const rows = await db.query.backupHistory.findMany({
-    where: eq(backupHistory.configId, configId),
-    columns: { artifactPath: true },
-  });
-  const existing = rows
-    .map((row) => row.artifactPath)
-    .filter((value): value is string => Boolean(value));
-
-  for (let ordinal = 1; ordinal <= 10_000; ordinal += 1) {
-    const name = formatVersionDirName(timestamp, ordinal);
-    const candidate = basePrefix ? `${basePrefix}/${name}` : name;
-    if (!existing.some((path) => path.includes(`/${candidate}/`) || path.endsWith(`/${candidate}`))) {
-      return candidate;
-    }
-  }
-  throw new Error(`Could not allocate a unique peer version prefix for ${timestamp}`);
-}
-
-/** Delete S3 version prefixes beyond `keep`; returns deleted s3:// artifact paths. */
-async function cleanupS3VersionPrefixes(
-  profile: S3ProfileConfig,
-  basePrefix: string,
-  versionsToKeep: number,
-  protectedPrefix?: string | null
-): Promise<string[]> {
-  const versions = await listVersionPrefixes(profile, basePrefix);
-  const byName = new Map(versions.map((version) => [version.name, version]));
-  const normalizedProtected = protectedPrefix
-    ? normalizeS3Prefix(protectedPrefix)
-    : null;
-  const protectedNames = normalizedProtected
-    ? versions
-        .filter((version) => normalizeS3Prefix(version.prefix) === normalizedProtected)
-        .map((version) => version.name)
-    : [];
-  const toDelete = selectVersionDirNamesToDelete(
-    versions.map((version) => version.name),
-    versionsToKeep,
-    protectedNames
-  ).map((name) => byName.get(name)).filter((version): version is NonNullable<typeof version> => Boolean(version));
-
-  const deleted: string[] = [];
-  for (const version of toDelete) {
-    await deletePrefix(profile, version.prefix);
-    deleted.push(formatS3ArtifactPath(profile.bucket, version.prefix));
-  }
-  return deleted;
-}
 
 export type RestoreEndpointRows = {
   destinationServer: ServerRow | null;
@@ -1034,6 +959,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   /** Server→server only: how bytes moved, and why the relay was chosen. */
   let transferMode: ServerToServerMode | null = null;
   let transferModeReason: string | null = null;
+  /** Linked copy run: names the parent run at the top of the log. */
+  const linkedCopyLogHeader = config.linkedCopy
+    ? buildLinkedCopyLogHeader(config.linkedCopy)
+    : '';
 
   try {
     console.log(`Starting backup: ${config.name} (${historyId})`);
@@ -1176,82 +1105,22 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       }
     }
 
-    // Resolve destination path (with optional versioning subdir)
-    let localDestination: string | null = null;
-    let remoteDestination: string | null = null;
-    let s3DestinationPrefix: string | null = null;
-    let s3DestProfile: S3ProfileConfig | null = null;
+    // Resolve destination path (with optional versioning subdir). The prep
+    // helper also allocates the version folder and knows how to remove it when
+    // this run never lands (a failed run must not consume a retention slot).
     let s3SourceProfile: S3ProfileConfig | null = null;
-    let peerPrefix: string | null = null;
-
     if (config.sourceS3Profile) {
       s3SourceProfile = toS3ProfileConfig(config.sourceS3Profile);
     }
-    if (config.destinationS3Profile) {
-      s3DestProfile = toS3ProfileConfig(config.destinationS3Profile);
-    }
 
-    if (destinationKind === 'local') {
-      localDestination = assertLocalDestinationPath(config.destinationPath);
-      if (config.enableVersioning) {
-        localDestination = await createUniqueLocalVersionDir(localDestination, timestamp);
-      } else {
-        await fs.mkdir(localDestination, { recursive: true });
-      }
-    } else if (destinationKind === 'server' && config.destinationServer) {
-      const baseDestination = config.destinationPath.replace(/\/+$/, '') || '/';
-      destSsh = await connectToServer(normalizeServer(config.destinationServer));
-      if (config.enableVersioning) {
-        remoteDestination = await createUniqueRemoteVersionDir(destSsh, baseDestination, timestamp);
-      } else {
-        remoteDestination = baseDestination;
-        await ensureRemoteDirectory(destSsh, remoteDestination);
-      }
-    } else if (destinationKind === 's3' && s3DestProfile) {
-      s3DestinationPrefix = normalizeS3Prefix(config.destinationPath);
-      if (config.enableVersioning) {
-        s3DestinationPrefix = await createUniqueS3VersionPrefix(
-          s3DestProfile,
-          s3DestinationPrefix,
-          timestamp
-        );
-      }
-    } else if (destinationKind === 'peer') {
-      peerPrefix = normalizeS3Prefix(config.destinationPath);
-      if (config.enableVersioning) {
-        peerPrefix = await createUniquePeerVersionPrefix(config.id, peerPrefix, timestamp);
-      }
-    }
-
-    // A version folder is allocated before the transfer. If the transfer never
-    // completes, remove that empty/partial folder: otherwise every failed run
-    // consumes a retention slot and can push a good older backup out.
-    if (config.enableVersioning) {
-      if (destinationKind === 'local' && localDestination) {
-        const createdDir = localDestination;
-        failedVersionCleanup = async () => {
-          await fs.rm(createdDir, { recursive: true, force: true });
-        };
-      } else if (destinationKind === 'server' && remoteDestination) {
-        const createdDir = remoteDestination;
-        failedVersionCleanup = async () => {
-          if (!destSsh) return;
-          await destSsh.execCommand(
-            `PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" rm -rf -- ${remotePathShellWord(createdDir)}`
-          );
-        };
-      } else if (
-        destinationKind === 's3' &&
-        s3DestinationPrefix != null &&
-        s3DestProfile
-      ) {
-        const createdPrefix = s3DestinationPrefix;
-        const profile = s3DestProfile;
-        failedVersionCleanup = async () => {
-          await deletePrefix(profile, createdPrefix);
-        };
-      }
-    }
+    const preparedDestination = await prepareBackupDestination(config, timestamp);
+    const localDestination = preparedDestination.localDestination;
+    const remoteDestination = preparedDestination.remoteDestination;
+    const s3DestinationPrefix = preparedDestination.s3DestinationPrefix;
+    const s3DestProfile = preparedDestination.s3DestProfile;
+    const peerPrefix = preparedDestination.peerPrefix;
+    destSsh = preparedDestination.destSsh;
+    failedVersionCleanup = preparedDestination.failedVersionCleanup;
 
     // Versioned plain path trees: hard-link files unchanged since the previous
     // version (rsync --link-dest) so each version only costs what changed.
@@ -2074,160 +1943,19 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
     console.log(`Backup completed for ${config.name} using ${usedMethod}`);
 
-    // Version / file retention
-    let fileRetentionLog = '';
-    if (destinationKind === 'local' && localDestination) {
-      if (config.enableVersioning && config.versionsToKeep) {
-        const baseDir = path.dirname(localDestination);
-        const deleted = await cleanupLocalVersionDirs(baseDir, config.versionsToKeep, {
-          protectedNames: [path.basename(localDestination)],
-        });
-        if (deleted.length > 0) {
-          await markArtifactsRemoved(
-            config.id,
-            deleted,
-            ARTIFACT_REMOVED_BY_VERSION_RETENTION
-          );
-        }
-      }
-      if (
-        !config.enableVersioning &&
-        config.enableFileRetention &&
-        config.retentionMaxAge &&
-        config.retentionMinKeep
-      ) {
-        const deletedFiles = await cleanupOldFiles(
-          config.destinationPath,
-          config.retentionMaxAge,
-          config.retentionMaxAgeUnit || 'days',
-          config.retentionMinKeep
-        );
-        if (deletedFiles.length > 0) {
-          const destinationDir = path.resolve(expandLocalPath(config.destinationPath));
-          await markArtifactsRemoved(
-            config.id,
-            deletedFiles.map((name) => path.join(destinationDir, name)),
-            ARTIFACT_REMOVED_BY_FILE_RETENTION
-          );
-        }
-        fileRetentionLog = buildFileRetentionLog(deletedFiles);
-      }
-    } else if (destinationKind === 'server' && config.destinationServer && remoteDestination) {
-      if (!destSsh) {
-        destSsh = await connectToServer(normalizeServer(config.destinationServer));
-      }
-      if (config.enableVersioning && config.versionsToKeep) {
-        const baseDir = path.posix.dirname(remoteDestination);
-        const deleted = await cleanupRemoteVersionDirs(
-          destSsh,
-          baseDir,
-          config.versionsToKeep,
-          [path.posix.basename(remoteDestination)]
-        );
-        if (deleted.length > 0) {
-          await markArtifactsRemoved(
-            config.id,
-            deleted,
-            ARTIFACT_REMOVED_BY_VERSION_RETENTION
-          );
-        }
-      }
-      if (
-        !config.enableVersioning &&
-        config.enableFileRetention &&
-        config.retentionMaxAge &&
-        config.retentionMinKeep
-      ) {
-        const deleted = await cleanupRemoteOldFiles(
-          destSsh,
-          config.destinationPath,
-          config.retentionMaxAge,
-          config.retentionMaxAgeUnit || 'days',
-          config.retentionMinKeep
-        );
-        if (deleted.length > 0) {
-          const destinationDir = config.destinationPath.replace(/\/+$/, '');
-          await markArtifactsRemoved(
-            config.id,
-            deleted.map((name) => `${destinationDir}/${name}`),
-            ARTIFACT_REMOVED_BY_FILE_RETENTION
-          );
-        }
-        fileRetentionLog = buildFileRetentionLog(deleted);
-      }
-    } else if (destinationKind === 's3' && s3DestProfile) {
-      const basePrefix = normalizeS3Prefix(config.destinationPath);
-      if (config.enableVersioning && config.versionsToKeep) {
-        // A skipped upload points at an earlier version: protect that one.
-        const bucketRoot = `s3://${s3DestProfile.bucket}/`;
-        const protectedS3Prefix =
-          landProvenance.uploadSkipped && artifactPath.startsWith(bucketRoot)
-            ? path.posix.dirname(artifactPath.slice(bucketRoot.length))
-            : s3DestinationPrefix;
-        const deleted = await cleanupS3VersionPrefixes(
-          s3DestProfile,
-          basePrefix,
-          config.versionsToKeep,
-          protectedS3Prefix
-        );
-        if (deleted.length > 0) {
-          await markArtifactsRemoved(
-            config.id,
-            deleted,
-            ARTIFACT_REMOVED_BY_VERSION_RETENTION
-          );
-          fileRetentionLog = buildFileRetentionLog(
-            deleted.map((artifact) => path.posix.basename(artifact))
-          );
-        }
-      }
-      if (
-        !config.enableVersioning &&
-        config.enableFileRetention &&
-        config.retentionMaxAge &&
-        config.retentionMinKeep
-      ) {
-        const cleaned = await cleanupS3FileRetention(s3DestProfile, basePrefix, {
-          maxAge: config.retentionMaxAge,
-          unit: config.retentionMaxAgeUnit || 'days',
-          minKeep: config.retentionMinKeep,
-        });
-        if (cleaned.names.length > 0) {
-          await markArtifactsRemoved(
-            config.id,
-            cleaned.names.map((name) =>
-              formatS3ArtifactPath(s3DestProfile!.bucket, joinS3Key(basePrefix, name))
-            ),
-            ARTIFACT_REMOVED_BY_FILE_RETENTION
-          );
-        }
-        fileRetentionLog = buildFileRetentionLog(cleaned.names);
-      }
-    } else if (destinationKind === 'peer' && config.destinationPeer) {
-      try {
-        const parsedCurrent = artifactPath.match(/^peer:\/\/([^/]+)\/(.+)$/);
-        const extraObjects =
-          parsedCurrent?.[2] && !parsedCurrent[2].includes('..')
-            ? [{ key: parsedCurrent[2], mtimeMs: Date.now() }]
-            : [];
-        const { applyPeerDestinationRetention } = await import('@/lib/peer/retention');
-        const cleaned = await applyPeerDestinationRetention({
-          configId: config.id,
-          peer: config.destinationPeer,
-          destinationPath: config.destinationPath,
-          enableVersioning: Boolean(config.enableVersioning),
-          versionsToKeep: config.versionsToKeep,
-          enableFileRetention: config.enableFileRetention,
-          retentionMaxAge: config.retentionMaxAge,
-          retentionMaxAgeUnit: config.retentionMaxAgeUnit || 'days',
-          retentionMinKeep: config.retentionMinKeep,
-          extraObjects,
-        });
-        fileRetentionLog = buildPeerRetentionLog(cleaned.keys);
-      } catch (error) {
-        console.error(`Peer retention failed: ${error}`);
-      }
-    }
+    // Version / file retention (shared with linked copies)
+    const retention = await applyDestinationRetention({
+      config,
+      localDestination,
+      remoteDestination,
+      s3DestProfile,
+      s3DestinationPrefix,
+      destSsh,
+      artifactPath,
+      uploadSkipped: landProvenance.uploadSkipped,
+    });
+    destSsh = retention.destSsh;
+    const fileRetentionLog = retention.fileRetentionLog;
 
     const isArchiveTransfer = isArchiveTransferMethod(usedMethod);
     const archiveStats = isArchiveTransfer
@@ -2273,7 +2001,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     await updateBackupHistorySuccess(historyId, {
       ...parsedOutput,
       logOutput: combineBackupLog(
-        preBackupLog,
+        [linkedCopyLogHeader, preBackupLog].filter(Boolean).join('\n\n'),
         backupResult.stdout,
         transferLogMethod(usedMethod),
         fileRetentionLog,
@@ -2286,6 +2014,28 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       transferModeReason,
       ...landProvenance,
     });
+
+    // Linked copies run after a successful parent, one at a time. Fire and
+    // forget: the parent's history is already written and a failing copy must
+    // never affect it. A copy itself never triggers copies (no chains).
+    if (!config.copyOfConfigId) {
+      void import('./linked-copy-runner')
+        .then(({ triggerLinkedCopies }) =>
+          triggerLinkedCopies({
+            parentConfig: {
+              id: config.id,
+              name: config.name,
+              destinationKind,
+              copyOfConfigId: config.copyOfConfigId ?? null,
+            },
+            parentHistoryId: historyId,
+            parentStatus: 'success',
+          })
+        )
+        .catch((triggerError) => {
+          console.error('Linked copies failed to start:', triggerError);
+        });
+    }
   } catch (error) {
     console.error(`Backup failed: ${error}`);
     if (!landed && failedVersionCleanup) {
@@ -2304,7 +2054,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     const transferLog = transferMode
       ? transferModeSummary(transferMode, transferModeReason ?? undefined)
       : '';
-    const failureLog = [preBackupLog, transferLog].filter(Boolean).join('\n');
+    const failureLog = [linkedCopyLogHeader, preBackupLog, transferLog]
+      .filter(Boolean)
+      .join('\n\n');
     await updateBackupHistoryFailure(
       historyId,
       error instanceof Error ? error.message : 'Unknown error',
@@ -2324,6 +2076,264 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     await cleanupIdentity?.();
     await cleanupDestIdentity?.();
     sourceSsh?.dispose();
+    destSsh?.dispose();
+  }
+}
+
+export type LinkedCopyParentRun = {
+  parentConfig: BackupConfigWithEndpoints;
+  /** The parent run's restore snapshot (its source), when it has one. */
+  parentSnapshot: RestoreConfigSnapshot | null;
+  parentRun: {
+    id: string;
+    artifactPath: string;
+    artifactSha256?: string | null;
+  };
+};
+
+/**
+ * Execute a linked copy run: land the parent run's output at the copy's
+ * destination with the copy's encryption/versioning/retention.
+ *
+ * Path parents become a normal path transfer whose source is the parent's
+ * destination tree (so rsync/push/pull and server↔server direct/relay keep
+ * working). Archive parents (volume, database, Git mirror, instance) are pulled
+ * to this host, verified/decrypted with the restore helpers, then re-landed.
+ *
+ * The history row was created by the runner with the merged restore snapshot.
+ */
+export async function executeLinkedCopy(
+  copyConfig: BackupConfigWithEndpoints,
+  historyId: string,
+  parent: LinkedCopyParentRun
+): Promise<void> {
+  const parentDestKind = parent.parentConfig.destinationKind || 'local';
+  const parentSourceType =
+    parent.parentSnapshot?.sourceType ?? parent.parentConfig.sourceType ?? 'path';
+  const linkInfo: LinkedCopyLogInfo = {
+    parentConfigId: parent.parentConfig.id,
+    parentName: parent.parentConfig.name,
+    parentHistoryId: parent.parentRun.id,
+    parentArtifactPath: parent.parentRun.artifactPath,
+  };
+
+  if (parentSourceType === 'path' && parentDestKind !== 'peer') {
+    const source = deriveLinkedCopySource(
+      parent.parentConfig,
+      parent.parentRun.artifactPath
+    );
+    // The copy row's source fields are placeholders; the transfer config swaps
+    // in the parent's destination tree as the From endpoint.
+    const transferConfig: BackupConfigWithEndpoints = {
+      ...copyConfig,
+      sourceKind: source.sourceKind,
+      serverId: source.sourceKind === 'server' ? source.serverId : null,
+      server:
+        source.sourceKind === 'server'
+          ? parent.parentConfig.destinationServer ?? null
+          : null,
+      sourceS3ProfileId:
+        source.sourceKind === 's3' ? source.sourceS3ProfileId : null,
+      sourceS3Profile:
+        source.sourceKind === 's3'
+          ? parent.parentConfig.destinationS3Profile ?? null
+          : null,
+      sourceGitRepoId: null,
+      sourceGitRepo: null,
+      sourceType: 'path',
+      sourcePath: source.sourcePath,
+      preBackupCommands: null,
+      excludePatterns: null,
+      deleteExtraneous: false,
+      linkedCopy: linkInfo,
+    };
+    await executeBackup(transferConfig, historyId);
+    return;
+  }
+
+  await executeLinkedCopyArchive(copyConfig, historyId, parent, parentSourceType, linkInfo);
+}
+
+async function executeLinkedCopyArchive(
+  copyConfig: BackupConfigWithEndpoints,
+  historyId: string,
+  parent: LinkedCopyParentRun,
+  parentSourceType: string,
+  linkInfo: LinkedCopyLogInfo
+): Promise<void> {
+  if (process.env.NEXT_RUNTIME !== 'nodejs') {
+    throw new Error('Not in Node.js environment');
+  }
+
+  const destinationKind = (copyConfig.destinationKind || 'local') as
+    | 'local'
+    | 'server'
+    | 's3'
+    | 'peer';
+  const isPeer = destinationKind === 'peer';
+  const enableEncryption = isPeer ? true : Boolean(copyConfig.enableEncryption);
+
+  let resolvedTempDir: string | null = null;
+  const tempPaths: string[] = [];
+  let destSsh: Awaited<ReturnType<typeof connectToServer>> | null = null;
+  let cleanupDestIdentity: (() => Promise<void>) | undefined;
+  let failedVersionCleanup: (() => Promise<void>) | null = null;
+  let landed = false;
+
+  try {
+    await assertTransferServersHaveKeys({
+      sourceType: 'path',
+      sourceKind: 'local',
+      destinationKind,
+      destinationServer: copyConfig.destinationServer,
+      enableEncryption,
+    });
+
+    // Reuse the restore pipeline: local path as-is, S3 download, SSH pull; verifies
+    // artifactSha256 and decrypts `.age` with the vault when the parent encrypted.
+    const resolved = await resolveLocalRestoreArtifact({
+      artifactPath: parent.parentRun.artifactPath,
+      destinationKind: parent.parentConfig.destinationKind,
+      destinationS3Profile: parent.parentConfig.destinationS3Profile,
+      destinationServer: parent.parentConfig.destinationServer,
+      expectedSha256: parent.parentRun.artifactSha256,
+      historyId: parent.parentRun.id,
+    });
+    resolvedTempDir = resolved.tempDir;
+    const archiveName = path.basename(resolved.localPath);
+
+    const timestamp = dayjs().format('YYYY-MM-DD_HH-mm-ss');
+    const prepared = await prepareBackupDestination(copyConfig, timestamp);
+    destSsh = prepared.destSsh;
+    failedVersionCleanup = prepared.failedVersionCleanup;
+
+    const unchangedSkipEnabled = unchangedSkipEligible({
+      enableVersioning: copyConfig.enableVersioning,
+      enableFileRetention: copyConfig.enableFileRetention,
+      destinationKind,
+      sourceType: parentSourceType,
+    });
+    const materialized = await materializeLocalArtifact({
+      hashSource: unchangedSkipEnabled,
+      enableEncryption,
+      archiveName,
+      localPath: resolved.localPath,
+    });
+    tempPaths.push(...materialized.tmpPaths);
+
+    const landedArtifact = await landLocalFileArtifact({
+      localFilePath: materialized.localPath,
+      archiveName: materialized.archiveName,
+      destinationKind,
+      localDestination: prepared.localDestination,
+      remoteDestination: prepared.remoteDestination,
+      destinationServer: copyConfig.destinationServer,
+      destSsh,
+      s3DestProfile: prepared.s3DestProfile,
+      s3DestinationPrefix: prepared.s3DestinationPrefix,
+      destinationPeer: copyConfig.destinationPeer,
+      peerPrefix: prepared.peerPrefix || '',
+      clearStalePeerDeletes: true,
+      unchangedSkip: unchangedSkipEnabled
+        ? {
+            configId: copyConfig.id,
+            historyId,
+            encrypted: materialized.encrypted,
+            sourceSha256: materialized.sourceSha256,
+            versioned: Boolean(copyConfig.enableVersioning),
+          }
+        : null,
+    });
+    destSsh = landedArtifact.destSsh ?? destSsh;
+    if (landedArtifact.cleanupDestIdentity) {
+      cleanupDestIdentity = landedArtifact.cleanupDestIdentity;
+    }
+    landed = true;
+
+    const retention = await applyDestinationRetention({
+      config: copyConfig,
+      localDestination: prepared.localDestination,
+      remoteDestination: prepared.remoteDestination,
+      s3DestProfile: prepared.s3DestProfile,
+      s3DestinationPrefix: prepared.s3DestinationPrefix,
+      destSsh,
+      artifactPath: landedArtifact.artifactPath,
+      uploadSkipped: landedArtifact.uploadSkipped,
+    });
+    destSsh = retention.destSsh;
+
+    const method = `linked-copy-${landedArtifact.usedMethod}${
+      materialized.encrypted ? '-age' : ''
+    }`;
+    let stats: {
+      fileCount: number;
+      totalSize: number;
+      transferredSize: number;
+    };
+    if (destinationKind === 'local') {
+      const size = (await fs.stat(landedArtifact.artifactPath)).size;
+      stats = { fileCount: 1, totalSize: size, transferredSize: size };
+    } else {
+      const parsed = parseArchiveTransferStats(landedArtifact.stdout);
+      if (parsed) {
+        stats = parsed;
+      } else {
+        // SSH pushes do not print a "Size: N bytes" line; the staged archive
+        // on this host is the same artifact.
+        const size = (await fs.stat(materialized.localPath)).size;
+        stats = { fileCount: 1, totalSize: size, transferredSize: size };
+      }
+    }
+    if (landedArtifact.uploadSkipped) {
+      stats.transferredSize = 0;
+    }
+
+    await updateBackupHistorySuccess(historyId, {
+      ...stats,
+      logOutput: combineBackupLog(
+        buildLinkedCopyLogHeader(linkInfo),
+        [
+          `Archive: ${materialized.archiveName}`,
+          materialized.encrypted ? 'Encryption: age' : '',
+          landedArtifact.stdout,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        method,
+        retention.fileRetentionLog,
+        ''
+      ),
+      artifactPath: landedArtifact.artifactPath,
+      artifactSha256: landedArtifact.artifactSha256,
+      mailboxPending: Boolean(landedArtifact.mailboxPending),
+      ...landProvenanceOf(landedArtifact),
+    });
+  } catch (error) {
+    if (!landed && failedVersionCleanup) {
+      await failedVersionCleanup().catch((cleanupError) =>
+        console.warn(`Failed to remove partial version directory: ${cleanupError}`)
+      );
+    }
+    await updateBackupHistoryFailure(
+      historyId,
+      error instanceof Error ? error.message : 'Unknown error',
+      {
+        logOutput: buildLinkedCopyLogHeader(linkInfo),
+        configId: copyConfig.id,
+        backupName: copyConfig.name,
+      }
+    ).catch((historyError) => {
+      console.error('Failed to record linked copy failure:', historyError);
+    });
+    throw error;
+  } finally {
+    if (resolvedTempDir) {
+      await fs.rm(resolvedTempDir, { recursive: true, force: true }).catch(() => {});
+    }
+    for (const p of tempPaths) {
+      await fs.rm(p, { recursive: true, force: true }).catch(() => {});
+    }
+    await cleanupDestIdentity?.();
     destSsh?.dispose();
   }
 }
@@ -3509,54 +3519,6 @@ async function restoreGitRepoBackupUnlocked(
   }
 }
 
-async function cleanupOldFiles(
-  destinationPath: string,
-  maxAge: number,
-  unit: RetentionAgeUnit,
-  minKeep: number
-): Promise<string[]> {
-  try {
-    let expandedDir = destinationPath;
-    if (expandedDir.startsWith('~')) {
-      expandedDir = expandedDir.replace('~', process.env.HOME || os.homedir());
-    }
-    if (!path.isAbsolute(expandedDir)) {
-      expandedDir = path.resolve(expandedDir);
-    }
-
-    if (!(await fs.access(expandedDir).then(() => true).catch(() => false))) {
-      console.log(`Directory does not exist, skipping file retention: ${expandedDir}`);
-      return [];
-    }
-
-    const entries = await fs.readdir(expandedDir, { withFileTypes: true });
-    const files: { name: string; mtimeMs: number }[] = [];
-
-    for (const entry of entries) {
-      if (!entry.isFile()) {
-        continue;
-      }
-      const stat = await fs.stat(path.join(expandedDir, entry.name));
-      files.push({ name: entry.name, mtimeMs: stat.mtimeMs });
-    }
-
-    const toDelete = selectFilesToDelete(
-      files.filter((file) => isBackupArtifactFileName(file.name)),
-      { maxAge, unit, minKeep }
-    );
-
-    for (const name of toDelete) {
-      console.log(`Deleting old backup file (retention): ${name}`);
-      await fs.unlink(path.join(expandedDir, name));
-    }
-
-    return toDelete;
-  } catch (error) {
-    console.error(`Error cleaning up old backup files: ${error}`);
-    return [];
-  }
-}
-
 /**
  * Start a backup for a specific config
  */
@@ -3576,6 +3538,13 @@ export async function startBackup(configId: string): Promise<string> {
 
     if (!config) {
       throw new Error(`Backup configuration with ID ${configId} not found`);
+    }
+
+    // A linked copy has no schedule of its own: it re-lands the parent's latest
+    // successful artifact, serialized with the parent through the same locks.
+    if (config.copyOfConfigId) {
+      const { startLinkedCopyRun } = await import('./linked-copy-runner');
+      return startLinkedCopyRun(configId);
     }
 
     // Check + insert under a per-config in-process lock. Without it, two

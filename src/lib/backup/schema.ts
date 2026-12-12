@@ -2,6 +2,7 @@ import { MIN_WRAP_PASSPHRASE_LENGTH } from '@/lib/crypto/constants';
 import { getNextCronDate } from '@/lib/cron/next';
 import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { assertValidSqlitePath } from '@/lib/database';
+import { LINKED_COPY_SCHEDULE, LINKED_COPY_SOURCE_PATH } from './linked-copy';
 import { z } from 'zod';
 
 /** Database name: alphanumeric start, then alnum / _ $ - */
@@ -49,7 +50,10 @@ const backupConfigFields = {
   schedule: z
     .string()
     .min(1, 'Schedule is required')
-    .refine(isValidCronExpression, { message: CRON_VALIDATION_MESSAGE }),
+    .refine(isValidCronExpression, { message: CRON_VALIDATION_MESSAGE })
+    // Linked copies have no cron of their own; omitted schedule gets a
+    // placeholder in the transform below (required for normal configs).
+    .optional(),
   // GET returns null for unset fields; the form sends null when a field is
   // cleared. null = clear explicitly, undefined = field omitted (keep stored).
   excludePatterns: z.string().nullable().optional(),
@@ -78,6 +82,11 @@ const backupConfigFields = {
   retentionMaxAge: z.coerce.number().min(1).max(3650).nullable().optional(),
   retentionMaxAgeUnit: z.enum(['days', 'months']).nullable().optional(),
   retentionMinKeep: z.coerce.number().min(1).max(10000).nullable().optional(),
+  /**
+   * Linked copy: parent backup whose output this config re-lands. Set only on
+   * create; the source fields are ignored and stored as placeholders.
+   */
+  copyOfConfigId: z.string().nullable().optional(),
 };
 
 const backupConfigObjectSchema = z.object({
@@ -99,7 +108,24 @@ const backupConfigObjectSchema = z.object({
 
 export const backupConfigSchema = backupConfigObjectSchema
   .superRefine((data, ctx) => {
-    if (data.sourceType !== 'lazybackup_instance' && data.sourceType !== 'git_repo' && !data.sourcePath.trim()) {
+    // A linked copy reads the parent's output; its own source fields are
+    // placeholders and are ignored (see the transform below).
+    const isCopy = Boolean(data.copyOfConfigId?.trim());
+
+    if (!isCopy && !data.schedule?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Schedule is required',
+        path: ['schedule'],
+      });
+    }
+
+    if (
+      !isCopy &&
+      data.sourceType !== 'lazybackup_instance' &&
+      data.sourceType !== 'git_repo' &&
+      !data.sourcePath.trim()
+    ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'Source path is required',
@@ -107,7 +133,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       });
     }
 
-    if (data.sourceKind === 'server') {
+    if (!isCopy && data.sourceKind === 'server') {
       if (!data.serverId || !data.serverId.trim()) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -117,7 +143,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       }
     }
 
-    if (data.sourceKind === 's3') {
+    if (!isCopy && data.sourceKind === 's3') {
       if (!data.sourceS3ProfileId || !data.sourceS3ProfileId.trim()) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -134,7 +160,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       }
     }
 
-    if (data.sourceKind === 'git') {
+    if (!isCopy && data.sourceKind === 'git') {
       if (!data.sourceGitRepoId || !data.sourceGitRepoId.trim()) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -151,7 +177,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       }
     }
 
-    if (data.sourceType === 'git_repo' && data.sourceKind !== 'git') {
+    if (!isCopy && data.sourceType === 'git_repo' && data.sourceKind !== 'git') {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'Git repository backups require a Git source',
@@ -189,7 +215,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       }
     }
 
-    if (data.sourceType === 'docker_volume' && data.sourceKind !== 'server' && data.sourceKind !== 'local') {
+    if (!isCopy && data.sourceType === 'docker_volume' && data.sourceKind !== 'server' && data.sourceKind !== 'local') {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'Docker volume sources require this host or a source server',
@@ -197,7 +223,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       });
     }
 
-    if (data.sourceType === 'docker_volume' && !DOCKER_VOLUME_NAME_RE.test(data.sourcePath)) {
+    if (!isCopy && data.sourceType === 'docker_volume' && !DOCKER_VOLUME_NAME_RE.test(data.sourcePath)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message:
@@ -206,7 +232,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       });
     }
 
-    if (data.sourceType === 'lazybackup_instance') {
+    if (!isCopy && data.sourceType === 'lazybackup_instance') {
       if (data.sourceKind !== 'local') {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -231,7 +257,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       }
     }
 
-    if (data.sourceType === 'database') {
+    if (!isCopy && data.sourceType === 'database') {
       if (data.sourceKind === 's3') {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -314,7 +340,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       });
     }
 
-    if (data.sourceType === 'path' || data.sourceType === 'docker_volume') {
+    if (!isCopy && (data.sourceType === 'path' || data.sourceType === 'docker_volume')) {
       const sameServer =
         data.sourceKind === 'server' &&
         data.destinationKind === 'server' &&
@@ -341,6 +367,7 @@ export const backupConfigSchema = backupConfigObjectSchema
     }
   })
   .transform((data) => {
+    const isCopy = Boolean(data.copyOfConfigId?.trim());
     const isDatabase = data.sourceType === 'database';
     const isInstance = data.sourceType === 'lazybackup_instance';
     const isGit = data.sourceType === 'git_repo' || data.sourceKind === 'git';
@@ -352,6 +379,7 @@ export const backupConfigSchema = backupConfigObjectSchema
         ? true
         : Boolean(data.enableEncryption);
     const deleteExtraneous =
+      !isCopy &&
       data.sourceType === 'path' &&
       data.sourceKind !== 's3' &&
       data.sourceKind !== 'git' &&
@@ -359,8 +387,42 @@ export const backupConfigSchema = backupConfigObjectSchema
       data.destinationKind !== 'peer' &&
       !enableEncryption &&
       Boolean(data.deleteExtraneous);
+    if (isCopy) {
+      // Ignore every source field: the runner derives the transfer source from
+      // the parent run. Placeholders keep the NOT NULL columns valid.
+      return {
+        ...data,
+        copyOfConfigId: data.copyOfConfigId!.trim(),
+        sourceKind: 'local' as const,
+        sourceType: 'path' as const,
+        sourcePath: LINKED_COPY_SOURCE_PATH,
+        schedule: data.schedule?.trim() || LINKED_COPY_SCHEDULE,
+        serverId: null,
+        sourceS3ProfileId: null,
+        sourceGitRepoId: null,
+        destinationServerId:
+          data.destinationKind === 'server' ? data.destinationServerId || null : null,
+        destinationS3ProfileId:
+          data.destinationKind === 's3' ? data.destinationS3ProfileId || null : null,
+        destinationPeerId: isPeer ? data.destinationPeerId || null : null,
+        enableEncryption,
+        deleteExtraneous: false,
+        instanceBackupPassphrase: null,
+        dbEngine: null,
+        dbClient: null,
+        dbContainer: null,
+        dbHost: null,
+        dbPort: null,
+        dbUser: null,
+        dbPassword: null,
+        preBackupCommands: null,
+        excludePatterns: null,
+      };
+    }
     return {
       ...data,
+      copyOfConfigId: null,
+      schedule: data.schedule!,
       sourceKind: isInstance ? ('local' as const) : isGit ? ('git' as const) : data.sourceKind,
       sourcePath: isInstance ? 'lazybackup-instance' : isGit ? 'git-mirror' : data.sourcePath,
       serverId: isInstance || isGit

@@ -24,6 +24,8 @@ export type CatchUpConfig = {
   schedule: string
   createdAt: Date | string | number
   enabled?: boolean
+  /** Linked copies run after their parent; they are never caught up. */
+  copyOfConfigId?: string | null
 }
 
 export type LastBackupRun = {
@@ -108,6 +110,9 @@ export function planMissedRuns(
 
   for (const config of configs) {
     if (config.enabled === false) continue
+    // A copy has a placeholder schedule and no cron of its own: its work is
+    // triggered by the parent, not replayed at startup.
+    if (config.copyOfConfigId) continue
 
     const lastRun = lastRunByConfig[config.id]
     if (lastRun?.status === 'running') continue

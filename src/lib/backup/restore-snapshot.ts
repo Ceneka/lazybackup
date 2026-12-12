@@ -46,6 +46,12 @@ export type RestoreConfigSnapshot = {
   destinationPath: string;
   enableEncryption: boolean;
   enableVersioning: boolean;
+  /**
+   * Linked copy runs only: the copy config this run belongs to and the parent
+   * history it copied. Restores still use the parent source fields above.
+   */
+  copyOfConfigId?: string | null;
+  parentHistoryId?: string | null;
 };
 
 export type RestoreSnapshotConfigLike = {
@@ -178,6 +184,12 @@ export function parseRestoreSnapshot(value: unknown): RestoreConfigSnapshot | nu
     destinationPath: obj.destinationPath,
     enableEncryption: obj.enableEncryption === true,
     enableVersioning: obj.enableVersioning === true,
+    ...(asStringOrNull(obj.copyOfConfigId)
+      ? {
+          copyOfConfigId: asStringOrNull(obj.copyOfConfigId),
+          parentHistoryId: asStringOrNull(obj.parentHistoryId),
+        }
+      : {}),
   };
 }
 
@@ -250,6 +262,20 @@ export function snapshotDiffersFromConfig(
   config: RestoreSnapshotConfigLike
 ): boolean {
   const live = buildRestoreSnapshot(config);
+  // A copy's snapshot deliberately carries the parent's source: comparing it to
+  // the copy row (placeholder source) would always report a change. Only the
+  // destination is user-editable on a copy.
+  if (snapshot.copyOfConfigId) {
+    return (
+      snapshot.destinationKind !== live.destinationKind ||
+      snapshot.destinationServerId !== live.destinationServerId ||
+      snapshot.destinationS3ProfileId !== live.destinationS3ProfileId ||
+      snapshot.destinationPeerId !== live.destinationPeerId ||
+      snapshot.destinationPath !== live.destinationPath ||
+      snapshot.enableEncryption !== live.enableEncryption ||
+      snapshot.enableVersioning !== live.enableVersioning
+    );
+  }
   return (
     snapshot.sourceKind !== live.sourceKind ||
     snapshot.sourceType !== live.sourceType ||

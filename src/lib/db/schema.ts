@@ -1,5 +1,11 @@
 import { relations, sql } from 'drizzle-orm';
-import { integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+import {
+  integer,
+  sqliteTable,
+  text,
+  uniqueIndex,
+  type AnySQLiteColumn,
+} from 'drizzle-orm/sqlite-core';
 
 // Application settings
 export const settings = sqliteTable('settings', {
@@ -93,6 +99,15 @@ export const backupConfigs = sqliteTable('backup_configs', {
   }),
   /** Destination bro peer when destinationKind === 'peer' */
   destinationPeerId: text('destination_peer_id'),
+  /**
+   * Linked copy (3-2-1): this config copies the output of the referenced
+   * parent backup instead of reading a source of its own. Parent dest kind
+   * cannot be `peer`; chains are rejected. Deleting the parent deletes copies.
+   */
+  copyOfConfigId: text('copy_of_config_id').references(
+    (): AnySQLiteColumn => backupConfigs.id,
+    { onDelete: 'cascade' }
+  ),
   name: text('name').notNull(),
   /**
    * 'path' | 'docker_volume' (server or local Docker) | 'database' (local or server; sourcePath = DB name)

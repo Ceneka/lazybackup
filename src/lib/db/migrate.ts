@@ -655,6 +655,18 @@ export async function runMigration() {
         ON backup_history(status, start_time)
     `);
 
+    // --- linked-copies: "Also copy to…" backups reference their parent ---
+    // A copy reads the parent's output instead of a source of its own. The
+    // self-reference cascades so deleting a parent removes its copies (the
+    // DELETE route also removes them explicitly for FK-off connections).
+    const linkedCopyInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const linkedCopyColumns = linkedCopyInfo.rows.map((row: any) => row.name);
+    if (!linkedCopyColumns.includes('copy_of_config_id')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN copy_of_config_id TEXT REFERENCES backup_configs(id) ON DELETE CASCADE`
+      );
+    }
+
     // DB holds SSH/S3/DB credentials and tokens; keep it owner-only.
     await restrictSqliteFilePermissions();
 
