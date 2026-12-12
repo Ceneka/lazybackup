@@ -40,7 +40,9 @@ export default function EditBackupPage() {
       const response = await fetch(`/api/backups/${backupId}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(formDataToPayload(data)),
+        body: JSON.stringify(
+          formDataToPayload(data, backupQuery.data?.copyOfConfigId || null)
+        ),
       })
       if (!response.ok) {
         const { message, fieldErrors } = await readApiError(response)
@@ -56,13 +58,19 @@ export default function EditBackupPage() {
   }
 
   const ready = backupQuery.data && serversQuery.data
+  const isCopy = Boolean(backupQuery.data?.copyOfConfigId)
+  const parentName = backupQuery.data?.parent?.name
 
   return (
     <ResourceEditLayout
       backHref={`/backups/${backupId}`}
       backLabel="Back to backup"
-      title="Edit backup"
-      description="Update the From → To transfer and schedule."
+      title={isCopy ? "Edit linked copy" : "Edit backup"}
+      description={
+        isCopy
+          ? "Adjust the copy's destination, encryption and retention. It runs after the parent."
+          : "Update the From → To transfer and schedule."
+      }
     >
         <QueryState
           query={backupQuery}
@@ -82,6 +90,14 @@ export default function EditBackupPage() {
                 submitting={saving}
                 onSubmit={handleSubmit}
                 excludeBackupId={backupId}
+                copyOf={
+                  isCopy
+                    ? {
+                        id: backupQuery.data!.copyOfConfigId!,
+                        name: parentName || "parent backup",
+                      }
+                    : null
+                }
               />
             ) : null}
           </QueryState>

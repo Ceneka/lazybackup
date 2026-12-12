@@ -311,6 +311,19 @@ function BackupsPageContent() {
                         {backup.enabled ? "Active" : "Paused"}
                       </Badge>
                       <RunStatusBadge run={backup.latestRun} />
+                      {backup.copyOfConfigId ? (
+                        <Badge
+                          variant="info"
+                          className="pointer-events-auto"
+                          title="Linked copy: runs after its parent backup"
+                        >
+                          Copy of{" "}
+                          {backup.parentName ||
+                            query.data?.find((c) => c.id === backup.copyOfConfigId)
+                              ?.name ||
+                            "parent"}
+                        </Badge>
+                      ) : null}
                       {backup.overdue ? (
                         <Badge
                           variant="warning"
@@ -375,11 +388,26 @@ function BackupsPageContent() {
                   <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
                     <span className="inline-flex items-center gap-1">
                       <CalendarIcon className="h-3.5 w-3.5" />
-                      {backup.enabled
-                        ? backup.nextRunFormatted
-                          ? `Next ${backup.nextRunFormatted}`
-                          : "No next run"
-                        : "Paused"}
+                      {backup.copyOfConfigId ? (
+                        backup.enabled ? (
+                          `Runs after ${
+                            backup.parentName ||
+                            query.data?.find((c) => c.id === backup.copyOfConfigId)
+                              ?.name ||
+                            "parent"
+                          }`
+                        ) : (
+                          "Paused"
+                        )
+                      ) : backup.enabled ? (
+                        backup.nextRunFormatted ? (
+                          `Next ${backup.nextRunFormatted}`
+                        ) : (
+                          "No next run"
+                        )
+                      ) : (
+                        "Paused"
+                      )}
                     </span>
                   </p>
                 </ResourceListCard>
