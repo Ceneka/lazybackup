@@ -22,6 +22,8 @@ import {
   useToggleBackup,
   type Backup,
 } from "@/lib/hooks/useBackups"
+import { usePeers } from "@/lib/hooks/usePeers"
+import { friendNamesForPeerDestinations } from "@/lib/peer/friend-copy"
 import { useResourceQuickActions } from "@/lib/resource-actions"
 import { cn } from "@/lib/utils"
 import {
@@ -105,6 +107,8 @@ function matchesStatusFilter(backup: Backup, filter: StatusFilter): boolean {
 
 function BackupsPageContent() {
   const query = useBackups()
+  const peersQuery = usePeers()
+  const peers = peersQuery.data?.peers ?? []
   const actions = useResourceQuickActions()
   const deleteBackup = useDeleteBackup()
   const toggleBackup = useToggleBackup()
@@ -360,6 +364,11 @@ function BackupsPageContent() {
                     running: backup.latestRun
                       ? Boolean(pickActiveRunningRun([backup.latestRun]))
                       : false,
+                    linkedCopyNames: (backup.copies ?? []).map((copy) => copy.name),
+                    deleteFriendNames: friendNamesForPeerDestinations(peers, [
+                      backup,
+                      ...(backup.copies ?? []),
+                    ]),
                     actions,
                     onToggle: () => toggleBackup.mutate(backup.id),
                     isToggling:

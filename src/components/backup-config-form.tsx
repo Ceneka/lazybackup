@@ -2372,7 +2372,9 @@ export function BackupConfigForm({
           <p className="text-xs text-muted-foreground">
             {!formData.enabled ? (
               <>Disabled — this schedule will not run.</>
-            ) : !cronInvalid && nextRunPreview ? (
+            ) : cronInvalid ? (
+              "No next run — fix the schedule above."
+            ) : nextRunPreview ? (
               <>
                 Next run: {nextRunPreview}{" "}
                 <span>
@@ -2384,7 +2386,7 @@ export function BackupConfigForm({
                 </span>
               </>
             ) : (
-              "No next run — fix the schedule above."
+              "Calculating next run…"
             )}
           </p>
           <p className="text-xs text-muted-foreground">

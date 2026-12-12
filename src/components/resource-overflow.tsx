@@ -1,6 +1,7 @@
 "use client"
 
 import { OverflowMenu, type OverflowItem } from "@/components/overflow-menu"
+import { backupDeleteDescription } from "@/lib/peer/friend-copy"
 import type { useResourceQuickActions } from "@/lib/resource-actions"
 import {
   CableIcon,
@@ -150,6 +151,10 @@ export function backupOverflowItems(opts: {
   enabled?: boolean
   /** A run for this config is in flight — Delete is blocked server-side safety. */
   running?: boolean
+  /** Linked copies deleted with this config (the API cascades them). */
+  linkedCopyNames?: readonly string[]
+  /** Friends whose disks hold peer artifacts of this config or its copies. */
+  deleteFriendNames?: readonly string[]
   actions: QuickActions
   onToggle?: () => void
   isToggling?: boolean
@@ -161,6 +166,8 @@ export function backupOverflowItems(opts: {
     name,
     enabled = true,
     running = false,
+    linkedCopyNames = [],
+    deleteFriendNames = [],
     actions,
     onToggle,
     isToggling = false,
@@ -213,8 +220,10 @@ export function backupOverflowItems(opts: {
           {
             type: "delete" as const,
             title: `Delete “${name}”?`,
-            description:
-              "This deletes the backup configuration and its history and restore entries. Files stay at the destination, but they can no longer be restored through LazyBackup.",
+            description: backupDeleteDescription({
+              linkedCopyNames,
+              friendNames: deleteFriendNames,
+            }),
             onDelete,
             isDeleting,
           },

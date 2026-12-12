@@ -59,7 +59,11 @@ The image is multi-arch (`amd64`, `arm64`). `:latest` follows the
 
 - **Any direction.** Local, SSH servers, S3 (AWS, MinIO, R2, B2…), Git sources and Bro Space peers. Server → server transfers go direct over an ephemeral key, or relay through LazyBackup when the servers can't reach each other.
 - **Docker volumes and databases.** Postgres, MySQL, MariaDB and SQLite dumps (native client or `docker exec`), streamed straight to LazyBackup over SSH.
-- **Schedules and retention.** Cron with timezone support, versioned snapshots that hard-link unchanged files, and age-based cleanup.
+- **Schedules and retention.** Cron with timezone support, versioned snapshots that hard-link unchanged files, count or smart daily/weekly/monthly (GFS) retention, and age-based cleanup.
+- **Linked copies (3-2-1).** After each successful run, copy its output to a second destination — local, SSH server, S3 or a friend's disk — with its own retention, history and restore. A failing copy never affects the parent.
+- **Verified archives.** Packed archives are stream-tested before encryption or upload; S3 uploads carry a SHA-256 checksum and are re-checked, and files pushed over SSH are re-hashed on the destination.
+- **Bandwidth limit.** Optional per-backup cap in MB/s so a run does not saturate your upload link; restores are never throttled.
+- **Prometheus metrics.** `GET /api/metrics` exposes backup health (last run, failures, overdue, sizes) in Prometheus text format for alerting.
 - **One-click restore.** Restore paths, volumes, databases and Git mirrors from History, back to the source or onto a different host.
 - **Encryption.** Optional [age](https://age-encryption.org) encryption with a key vault and recovery recipients.
 - **Bro Space.** Swap encrypted backup space with a friend using [LazyBro](./bro/) or another LazyBackup.
