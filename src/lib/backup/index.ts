@@ -71,8 +71,9 @@ import {
   sshUserHost,
 } from '@/lib/ssh/rsync';
 import { ensureKnownHostsFile } from '@/lib/ssh/known-hosts';
-import { findLocalLinkDest } from '@/lib/backup/version-dirs';
+import { findLocalLinkDest, formatVersionTimestamp } from '@/lib/backup/version-dirs';
 import { findRemoteLinkDest } from '@/lib/backup/remote-version-dirs';
+import { getAppTimezone } from '@/lib/settings/timezone';
 import { unchangedSkipEligible } from '@/lib/backup/unchanged-skip';
 import { applyDestinationRetention } from '@/lib/backup/retention-apply';
 import {
@@ -132,7 +133,6 @@ import {
   type PreBackupCommandResult,
 } from './pre-backup';
 import { exec, execFile } from 'child_process';
-import dayjs from 'dayjs';
 import { eq } from 'drizzle-orm';
 import * as fs from 'fs/promises';
 import * as os from 'os';
@@ -1048,7 +1048,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     const excludePatterns = config.excludePatterns
       ? config.excludePatterns.split('\n').filter(Boolean)
       : [];
-    const timestamp = dayjs().format('YYYY-MM-DD_HH-mm-ss');
+    const timestamp = formatVersionTimestamp(new Date(), await getAppTimezone());
     // Optional per-backup cap (KiB/s). Restores never pass it, so they stay
     // unlimited; backups apply it to every network leg below.
     const bandwidthLimitKbps = config.bandwidthLimitKbps ?? null;
@@ -2443,7 +2443,7 @@ async function executeLinkedCopyArchive(
     resolvedTempDir = resolved.tempDir;
     const archiveName = path.basename(resolved.localPath);
 
-    const timestamp = dayjs().format('YYYY-MM-DD_HH-mm-ss');
+    const timestamp = formatVersionTimestamp(new Date(), await getAppTimezone());
     const prepared = await prepareBackupDestination(copyConfig, timestamp);
     destSsh = prepared.destSsh;
     failedVersionCleanup = prepared.failedVersionCleanup;

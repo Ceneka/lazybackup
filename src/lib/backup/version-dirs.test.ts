@@ -7,6 +7,7 @@ import {
   createUniqueLocalVersionDir,
   cleanupLocalVersionDirs,
   formatVersionDirName,
+  formatVersionTimestamp,
   parseVersionDirName,
   selectVersionDirNamesToDelete,
 } from './version-dirs';
@@ -30,6 +31,45 @@ describe('version dir names', () => {
     expect(formatVersionDirName('2026-08-07_23-15-01', 2)).toBe(
       '2026-08-07_23-15-01-2'
     );
+  });
+
+  test('names a 23:30 run on the local date (negative offset)', () => {
+    // 2026-12-13T02:30Z is 23:30 on Dec 12 in Buenos Aires (UTC-3, no DST).
+    const instant = new Date('2026-12-13T02:30:00Z');
+    expect(
+      formatVersionTimestamp(instant, 'America/Argentina/Buenos_Aires')
+    ).toBe('2026-12-12_23-30-00');
+    // The same instant named in the process/UTC timezone would be Dec 13.
+    expect(formatVersionTimestamp(instant, 'UTC')).toBe('2026-12-13_02-30-00');
+  });
+
+  test('names a 00:30 run on the local date (positive offset)', () => {
+    // 2026-12-12T11:30Z is 00:30 on Dec 13 in Auckland (UTC+13 in December).
+    expect(formatVersionTimestamp(new Date('2026-12-12T11:30:00Z'), 'Pacific/Auckland')).toBe(
+      '2026-12-13_00-30-00'
+    );
+  });
+
+  test('a DST fall-back second collision gets a sortable suffix', () => {
+    // Europe/Madrid 2026-10-25: 02:30 happens twice (CEST, then CET).
+    const first = new Date('2026-10-25T00:30:00Z');
+    const second = new Date('2026-10-25T01:30:00Z');
+    const firstName = formatVersionTimestamp(first, 'Europe/Madrid');
+    const secondName = formatVersionTimestamp(second, 'Europe/Madrid');
+    expect(firstName).toBe('2026-10-25_02-30-00');
+    expect(secondName).toBe(firstName);
+
+    // The second run in that wall-clock second must take the -2 suffix, and the
+    // suffix still sorts after the plain name (newest wins).
+    const collision = formatVersionDirName(secondName, 2);
+    expect(collision).toBe('2026-10-25_02-30-00-2');
+    expect(compareVersionDirNames(firstName, collision)).toBeLessThan(0);
+  });
+
+  test('an invalid timezone falls back to the process timezone', () => {
+    const local = new Date(2026, 7, 7, 23, 15, 1);
+    expect(formatVersionTimestamp(local, 'Not/AZone')).toBe('2026-08-07_23-15-01');
+    expect(formatVersionTimestamp(local, null)).toBe('2026-08-07_23-15-01');
   });
 
   test('sorts chronologically with numeric collision suffixes', () => {

@@ -64,6 +64,14 @@ export async function registerNode(): Promise<void> {
   void runMissedBackups().catch((error) => {
     console.error('❌ Catch-up of missed backups failed:', error);
   });
+  // A restart between a parent success and its linked copies would otherwise
+  // drop the 3-2-1 copy forever; replay those after a short settle delay.
+  const { startLinkedCopyReconciliation } = await import(
+    './lib/backup/linked-copy-reconcile'
+  );
+  void startLinkedCopyReconciliation().catch((error) => {
+    console.error('❌ Linked copy reconciliation failed:', error);
+  });
   startPeerSyncWorker();
   // Warm the dashboard storage totals so the first visit does not walk the tree.
   watchBackupStorageStats();

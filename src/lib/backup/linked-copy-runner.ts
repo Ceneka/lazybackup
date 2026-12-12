@@ -7,9 +7,11 @@ import {
   LinkedCopyRunningError,
   withBackupStartLock,
 } from './concurrent-run';
-import { createBackupHistoryEntry } from './history';
+import { createBackupHistoryEntry, updateBackupHistoryFailure } from './history';
 import {
+  buildLinkedCopyLogHeader,
   buildLinkedCopySnapshot,
+  type LinkedCopyLogInfo,
 } from './linked-copy';
 import { parseRestoreSnapshot } from './restore-snapshot';
 import {
@@ -30,12 +32,28 @@ const backupWithEndpoints = {
 /** A copy could not start (missing parent run, parent busy, not a copy). */
 export class LinkedCopyStartError extends Error {
   readonly status: number;
+  /** Machine-readable cause, e.g. `parent-running` for the soft skip. */
+  readonly reason: string | null;
 
-  constructor(message: string, status = 400) {
+  constructor(message: string, status = 400, reason: string | null = null) {
     super(message);
     this.name = 'LinkedCopyStartError';
     this.status = status;
+    this.reason = reason;
   }
+}
+
+/**
+ * The parent started again before the copy could reserve its history row. No
+ * bytes were sent, but the 3-2-1 copy is still missing: record it in History
+ * (and fire the normal failure webhook) instead of dropping it silently.
+ */
+export const LINKED_COPY_PARENT_RUNNING_SKIP_MESSAGE =
+  'Skipped: the parent started again before this copy could run. The next successful parent run will be copied.';
+
+function linkedCopyStartSkipMessage(error: unknown): string {
+  const reason = error instanceof Error ? error.message : String(error);
+  return `Skipped: the copy could not start (${reason}). The next successful parent run will be copied.`;
 }
 
 export type LinkedCopyTriggerParent = {
@@ -138,15 +156,23 @@ type PreparedLinkedCopy = {
   historyId: string;
 };
 
+type LinkedCopyContext = {
+  copy: BackupConfigWithEndpoints;
+  parent: BackupConfigWithEndpoints;
+  parentRun: Awaited<ReturnType<typeof loadParentRun>>;
+  parentSnapshot: ReturnType<typeof parseRestoreSnapshot>;
+  snapshot: ReturnType<typeof buildLinkedCopySnapshot>;
+};
+
 /**
- * Validate and reserve a copy run against a specific parent run (automatic
- * trigger) or the parent's latest successful run with a live artifact (manual
- * "Run now"). Creates the history row with the merged restore snapshot.
+ * Load and validate everything a copy needs from its parent run, *without*
+ * caring whether the parent is currently running. Kept separate so a skipped
+ * copy can still persist the same merged restore snapshot as a real run.
  */
-export async function prepareLinkedCopyRun(
+async function loadLinkedCopyContext(
   copyId: string,
-  options: { parentHistoryId?: string } = {}
-): Promise<PreparedLinkedCopy> {
+  options: { parentHistoryId?: string }
+): Promise<LinkedCopyContext> {
   const copy = (await db.query.backupConfigs.findFirst({
     where: eq(backupConfigs.id, copyId),
     with: backupWithEndpoints,
@@ -178,8 +204,6 @@ export async function prepareLinkedCopyRun(
     );
   }
 
-  await assertParentNotRunning(parent);
-
   const parentRun = await loadParentRun(parent, options.parentHistoryId);
   const parentSnapshot = parseRestoreSnapshot(parentRun.configSnapshot);
   const snapshot = buildLinkedCopySnapshot({
@@ -190,6 +214,23 @@ export async function prepareLinkedCopyRun(
     copyOfConfigId: parent.id,
   });
 
+  return { copy, parent, parentRun, parentSnapshot, snapshot };
+}
+
+/**
+ * Validate and reserve a copy run against a specific parent run (automatic
+ * trigger) or the parent's latest successful run with a live artifact (manual
+ * "Run now"). Creates the history row with the merged restore snapshot.
+ */
+export async function prepareLinkedCopyRun(
+  copyId: string,
+  options: { parentHistoryId?: string } = {}
+): Promise<PreparedLinkedCopy> {
+  const context = await loadLinkedCopyContext(copyId, options);
+  const { copy, parent, parentRun, parentSnapshot } = context;
+
+  await assertParentNotRunning(parent);
+
   // Serialize with the parent's start path: while this lock is held the parent
   // cannot start, and once the copy's running row exists the parent's own
   // `assertLinkedCopiesIdle` refuses. (Copy execution continues after release.)
@@ -199,7 +240,7 @@ export async function prepareLinkedCopyRun(
       await assertCanStartBackup(copy.id);
       return createBackupHistoryEntry(copy.id, {
         backupName: copy.name,
-        configSnapshot: snapshot,
+        configSnapshot: context.snapshot,
       });
     });
   });
@@ -219,6 +260,46 @@ export async function prepareLinkedCopyRun(
   };
 }
 
+/**
+ * Persist a failed copy run when the automatic trigger/reconciliation could
+ * not even reserve its history row. Uses the real merged snapshot so History
+ * links it to the parent run it was supposed to copy. Never throws.
+ */
+async function recordLinkedCopyStartFailure(
+  copyId: string,
+  options: { parentHistoryId?: string },
+  error: unknown
+): Promise<void> {
+  try {
+    const context = await loadLinkedCopyContext(copyId, options);
+    const parentRunning =
+      error instanceof LinkedCopyStartError && error.reason === 'parent-running';
+    const errorMessage = parentRunning
+      ? LINKED_COPY_PARENT_RUNNING_SKIP_MESSAGE
+      : linkedCopyStartSkipMessage(error);
+    const logInfo: LinkedCopyLogInfo = {
+      parentConfigId: context.parent.id,
+      parentName: context.parent.name,
+      parentHistoryId: context.parentRun.id,
+      parentArtifactPath: context.parentRun.artifactPath!,
+    };
+    const entry = await createBackupHistoryEntry(copyId, {
+      backupName: context.copy.name,
+      configSnapshot: context.snapshot,
+    });
+    await updateBackupHistoryFailure(entry.id, errorMessage, {
+      configId: context.copy.id,
+      backupName: context.copy.name,
+      logOutput: [buildLinkedCopyLogHeader(logInfo), errorMessage].join('\n\n'),
+    });
+  } catch (recordError) {
+    console.error(
+      `Linked copy "${copyId}" could not start and the skipped run could not be recorded:`,
+      recordError
+    );
+  }
+}
+
 async function assertParentNotRunning(parent: BackupConfigWithEndpoints) {
   const running = await db.query.backupHistory.findMany({
     where: and(
@@ -231,7 +312,8 @@ async function assertParentNotRunning(parent: BackupConfigWithEndpoints) {
   if (active) {
     throw new LinkedCopyStartError(
       `Waiting for "${parent.name}" to finish (run ${active.id}); try the copy after it completes`,
-      409
+      409,
+      'parent-running'
     );
   }
 }
@@ -307,12 +389,22 @@ async function loadParentRun(
   return run;
 }
 
-/** Run a copy end to end (used by the automatic trigger; sequential). */
+/**
+ * Run a copy end to end (used by the automatic trigger and startup
+ * reconciliation; sequential). A copy that cannot reserve its history row
+ * still gets a failed run recorded, so a 3-2-1 copy is never dropped silently.
+ */
 export async function runLinkedCopyNow(
   copyId: string,
   options: { parentHistoryId?: string } = {}
 ): Promise<string> {
-  const prepared = await prepareLinkedCopyRun(copyId, options);
+  let prepared: PreparedLinkedCopy;
+  try {
+    prepared = await prepareLinkedCopyRun(copyId, options);
+  } catch (error) {
+    await recordLinkedCopyStartFailure(copyId, options, error);
+    throw error;
+  }
   await executeLinkedCopy(prepared.copy, prepared.historyId, prepared.parent);
   return prepared.historyId;
 }

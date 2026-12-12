@@ -18,6 +18,7 @@ export {
   VERSION_DIR_PATTERN,
   compareVersionDirNames,
   formatVersionDirName,
+  formatVersionTimestamp,
   parseVersionDirName,
   type ParsedVersionDirName,
 } from './version-names';
@@ -93,6 +94,8 @@ export function selectVersionDirNamesToDelete(
 /**
  * The newest version folder older than `currentName`, or null. Used as the
  * rsync `--link-dest` so a new version hard-links unchanged files from it.
+ * Around a DST fall-back the name order can disagree with real time; picking a
+ * neighbor is still safe because `--link-dest` only hard-links identical files.
  */
 export function pickPreviousVersionName(
   names: readonly string[],
