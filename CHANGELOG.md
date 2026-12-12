@@ -49,6 +49,50 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   cannot be used as copy parents yet (their archive is passphrase-wrapped, not
   age-vault encrypted) — use a separate instance backup for the second
   destination.
+- **Snapshot before upgrading** — when a new version starts for the first
+  time, LazyBackup saves a copy of its database next to it
+  (`data.db.pre-<version>-<time>.db`, newest 3 kept) before running
+  migrations, so a failed upgrade can be rolled back by swapping the file.
+
+### Changed
+
+- **API tokens stay inside their permissions** — tokens without
+  `remote_exec` can no longer create or change backups of local paths,
+  local Docker volumes or the instance outside `BACKUP_STORAGE_PATH`, and
+  can only restore a run in place (a different path, database, volume or
+  host needs `remote_exec`). `read_only` tokens can no longer download
+  backup contents. Browser sessions are unchanged.
+- **Safer restore targets** — restores refuse to write onto system folders
+  such as `/etc`, `/usr` or `/home` themselves, on this host and now also on
+  remote servers (subfolders like `/etc/nginx` still work).
+- **Version folders use your timezone** — new version folders are named in
+  the app timezone (Settings → General) instead of the container's UTC clock,
+  so smart retention keeps the right copy for each day. Existing folders keep
+  their names.
+- The SQLite database now runs in WAL mode and waits for a busy database
+  instead of failing at once, so runs finishing at the same time no longer
+  trip over each other. Expect `data.db-wal` / `data.db-shm` next to the
+  database.
+
+### Fixed
+
+- **Runs interrupted by a restart no longer block their backup** — after a
+  restart, runs that were in progress are marked failed right away instead
+  of blocking **Run now** for up to 6 hours.
+- **Scheduled runs use your latest connection settings** — editing a
+  server, S3 profile or Git repository takes effect on the next scheduled
+  run without restarting LazyBackup.
+- **Linked copies are never silently skipped** — a copy that cannot start
+  (for example because its parent started again) now records a failed run
+  with the reason, and copies missed because LazyBackup restarted run
+  shortly after startup.
+- **Delete dialogs mention Bro Space copies** — deleting a run or a backup
+  whose files are stored with a friend now says that the friend's copy is
+  deleted too.
+- **Add copy** is disabled, with the reason, for backups that cannot be
+  copied (Bro Space destinations, instance backups, copies of copies).
+- The schedule preview no longer flashes "fix the schedule" while settings
+  load.
 
 ## [0.7.0] - 2026-12-11
 
