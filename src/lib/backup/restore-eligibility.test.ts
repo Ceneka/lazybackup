@@ -4,6 +4,7 @@ import {
   canRestoreBackup,
   canRestoreDockerVolumeBackup,
   contentDispositionAttachment,
+  downloadBlockedReason,
   downloadFilenameForLocalPath,
   downloadFilenameFromArtifactPath,
   restoreBlockedReason,
@@ -345,7 +346,7 @@ describe('download filename helpers', () => {
     );
   });
 
-  test('canDownloadBackup matches restore eligibility', () => {
+  test('canDownloadBackup matches restore eligibility for restorable sources', () => {
     expect(
       canDownloadBackup({
         status: 'success',
@@ -372,5 +373,99 @@ describe('download filename helpers', () => {
         destinationAuthType: 'key',
       })
     ).toBe(true);
+  });
+
+  test('instance archives are downloadable but not restorable', () => {
+    const base = {
+      status: 'success',
+      sourceType: 'lazybackup_instance',
+      artifactPath: '/backups/lazybackup-instance.tar.gz.age',
+    };
+    expect(canDownloadBackup({ ...base, destinationKind: 'local' })).toBe(true);
+    expect(
+      canDownloadBackup({
+        ...base,
+        destinationKind: 's3',
+        artifactPath: 's3://bucket/instance.tar.gz.age',
+      })
+    ).toBe(true);
+    expect(
+      canDownloadBackup({
+        ...base,
+        destinationKind: 'peer',
+        artifactPath: 'peer://p1/instance.tar.gz.age',
+      })
+    ).toBe(true);
+    expect(
+      canDownloadBackup({
+        ...base,
+        destinationKind: 'server',
+        artifactPath: '/remote/instance.tar.gz.age',
+        destinationAuthType: 'key',
+      })
+    ).toBe(true);
+    expect(
+      canDownloadBackup({
+        ...base,
+        destinationKind: 'server',
+        artifactPath: '/remote/instance.tar.gz.age',
+        destinationAuthType: 'password',
+      })
+    ).toBe(false);
+    expect(
+      canDownloadBackup({ ...base, destinationKind: 'local', status: 'failed' })
+    ).toBe(false);
+    expect(
+      canDownloadBackup({ ...base, destinationKind: 'local', artifactRemoved: true })
+    ).toBe(false);
+
+    // Restore must stay manual.
+    expect(canRestoreBackup({ ...base, destinationKind: 'local' })).toBe(false);
+    expect(
+      restoreBlockedReason({ ...base, destinationKind: 'local' })
+    ).toBeNull();
+  });
+});
+
+describe('downloadBlockedReason', () => {
+  test('explains why an instance archive download is blocked', () => {
+    expect(
+      downloadBlockedReason({
+        status: 'failed',
+        sourceType: 'lazybackup_instance',
+        destinationKind: 'local',
+        artifactPath: '/x',
+      })
+    ).toBe('Only successful instance backups can be downloaded.');
+    expect(
+      downloadBlockedReason({
+        status: 'success',
+        sourceType: 'lazybackup_instance',
+        destinationKind: 'server',
+        artifactPath: '/remote/x',
+        destinationAuthType: 'password',
+      })
+    ).toMatch(/key authentication|password-only/i);
+    expect(
+      downloadBlockedReason({
+        status: 'success',
+        sourceType: 'lazybackup_instance',
+        destinationKind: 'local',
+        artifactPath: '/x',
+        artifactRemoved: true,
+        artifactRemovedReason: 'Replaced by a newer run',
+      })
+    ).toBe('This backup is no longer available: Replaced by a newer run');
+  });
+
+  test('returns null when the download is allowed', () => {
+    expect(
+      downloadBlockedReason({
+        status: 'success',
+        sourceType: 'lazybackup_instance',
+        destinationKind: 's3',
+        artifactPath: 's3://bucket/instance.tar.gz.age',
+      })
+    ).toBeNull();
   });
 });

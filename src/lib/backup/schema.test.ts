@@ -418,6 +418,67 @@ describe('backupConfigSchema', () => {
     expect(result.success).toBe(false);
   });
 
+  test('requires an instance passphrase for server and S3 destinations', () => {
+    for (const destination of [
+      { destinationKind: 'server' as const, destinationServerId: 'srv1', destinationPath: '/srv/backups' },
+      { destinationKind: 's3' as const, destinationS3ProfileId: 's3p1', destinationPath: 'backups/lb' },
+    ]) {
+      const result = backupConfigSchema.safeParse({
+        sourceKind: 'local',
+        name: 'LB data',
+        sourceType: 'lazybackup_instance',
+        sourcePath: '',
+        schedule: '0 0 * * *',
+        ...destination,
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(
+          result.error.issues.some(
+            (issue) =>
+              issue.path.join('.') === 'instanceBackupPassphrase' &&
+              /passphrase/.test(issue.message)
+          )
+        ).toBe(true);
+      }
+
+      const withPassphrase = backupConfigSchema.safeParse({
+        sourceKind: 'local',
+        name: 'LB data',
+        sourceType: 'lazybackup_instance',
+        sourcePath: '',
+        schedule: '0 0 * * *',
+        instanceBackupPassphrase: 'secret-pass-12',
+        ...destination,
+      });
+      expect(withPassphrase.success).toBe(true);
+    }
+  });
+
+  test('requires an instance passphrase for a local destination outside the storage root', () => {
+    const outside = backupConfigSchema.safeParse({
+      sourceKind: 'local',
+      destinationKind: 'local',
+      name: 'LB data',
+      sourceType: 'lazybackup_instance',
+      sourcePath: '',
+      destinationPath: '/var/lib/instance-backups',
+      schedule: '0 0 * * *',
+    });
+    expect(outside.success).toBe(false);
+
+    const underStorage = backupConfigSchema.safeParse({
+      sourceKind: 'local',
+      destinationKind: 'local',
+      name: 'LB data',
+      sourceType: 'lazybackup_instance',
+      sourcePath: '',
+      destinationPath: '/backups/lb',
+      schedule: '0 0 * * *',
+    });
+    expect(underStorage.success).toBe(true);
+  });
+
   test('accepts deleteExtraneous for unencrypted path transfers', () => {
     const parsed = backupConfigSchema.parse({
       ...base,

@@ -92,8 +92,11 @@ import {
   assertRestorableLocalTarget,
   assertRestorableRemoteTarget,
   confineRelativePath,
-  isUnderBackupStoragePath,
 } from '@/lib/backup/local-paths';
+import {
+  INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
+  instanceBackupNeedsPassphrase,
+} from '@/lib/backup/instance-passphrase';
 import type { RetentionAgeUnit } from './file-retention';
 import { assertCanStartBackup, beginRestore, withBackupStartLock } from './concurrent-run';
 import { assertTransferServersHaveKeys } from './assert-transfer-keys';
@@ -1231,15 +1234,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
     // --- LazyBackup instance meta-backup ---
     if (sourceType === 'lazybackup_instance') {
-      const passphrase = config.instanceBackupPassphrase?.trim();
-      const destIsLocalStorage =
-        destinationKind === 'local' &&
-        localDestination !== null &&
-        isUnderBackupStoragePath(localDestination);
-      if (!passphrase && (destinationKind === 'peer' || !destIsLocalStorage)) {
-        throw new Error(
-          'Instance meta-backup to a non-local destination requires a passphrase wrap (or a local destination under BACKUP_STORAGE_PATH).'
-        );
+      if (
+        instanceBackupNeedsPassphrase({
+          instanceBackupPassphrase: config.instanceBackupPassphrase,
+          destinationKind,
+          localDestination,
+        })
+      ) {
+        throw new Error(INSTANCE_PASSPHRASE_REQUIRED_MESSAGE);
       }
       const packed = await packLazybackupInstance({
         passphrase: config.instanceBackupPassphrase,

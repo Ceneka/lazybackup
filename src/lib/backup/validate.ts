@@ -1,4 +1,8 @@
 import { normalizeS3Prefix } from '@/lib/backup/destination';
+import {
+  INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
+  instanceBackupNeedsPassphrase,
+} from '@/lib/backup/instance-passphrase';
 import type { BackupConfigWithEndpoints } from '@/lib/backup/index';
 import { assertLocalDestinationPath, expandLocalPath } from '@/lib/backup/local-paths';
 import { buildRemoteDestWritableCommand } from '@/lib/backup/remote-path-probe';
@@ -472,13 +476,19 @@ export async function validateBackupConfig(
           'fail',
           'Instance backups require a local source'
         );
-      } else if (destinationKind === 'peer' && !config.instanceBackupPassphrase?.trim()) {
+      } else if (
+        instanceBackupNeedsPassphrase({
+          instanceBackupPassphrase: config.instanceBackupPassphrase,
+          destinationKind,
+          localDestination: config.destinationPath,
+        })
+      ) {
         push(
           checks,
           'config-source-type',
           'Source type',
           'fail',
-          'Bro destinations require an archive passphrase for instance backups'
+          INSTANCE_PASSPHRASE_REQUIRED_MESSAGE
         );
       } else {
         try {

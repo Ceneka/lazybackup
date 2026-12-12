@@ -49,9 +49,11 @@ describe('validateFailureWebhookUrl', () => {
     expect(validateFailureWebhookUrl('http://192.168.1.10/hook').ok).toBe(true);
   });
 
-  test('rejects http public hosts', () => {
-    const result = validateFailureWebhookUrl('http://example.com/hook');
-    expect(result.ok).toBe(false);
+  test('rejects http public IP literals (names are checked after DNS)', () => {
+    expect(validateFailureWebhookUrl('http://8.8.8.8/hook').ok).toBe(false);
+    // A public *name* is accepted at save time and refused when it resolves to
+    // a public address (same deferral as the peer URL policy).
+    expect(validateFailureWebhookUrl('http://example.com/hook').ok).toBe(true);
   });
 
   test('rejects non-http schemes', () => {

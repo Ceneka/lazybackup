@@ -3,6 +3,10 @@ import {
   MAX_BANDWIDTH_LIMIT_KBPS,
   MIN_BANDWIDTH_LIMIT_KBPS,
 } from '@/lib/backup/bandwidth';
+import {
+  INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
+  instanceBackupNeedsPassphrase,
+} from '@/lib/backup/instance-passphrase';
 import { getNextCronDate } from '@/lib/cron/next';
 import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { assertValidSqlitePath } from '@/lib/database';
@@ -274,10 +278,18 @@ export const backupConfigSchema = backupConfigObjectSchema
           path: ['instanceBackupPassphrase'],
         });
       }
-      if (data.destinationKind === 'peer' && !passphrase) {
+      // Same rule the run enforces (and the same message): non-local, or a
+      // local destination outside the backup storage root, needs the wrap.
+      if (
+        instanceBackupNeedsPassphrase({
+          instanceBackupPassphrase: data.instanceBackupPassphrase,
+          destinationKind: data.destinationKind,
+          localDestination: data.destinationPath,
+        })
+      ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: 'Bro destinations require an archive passphrase for instance backups',
+          message: INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
           path: ['instanceBackupPassphrase'],
         });
       }

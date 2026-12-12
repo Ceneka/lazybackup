@@ -11,6 +11,7 @@ import {
 } from '@/lib/backup/file-retention';
 import type { VersionRetentionInput } from '@/lib/backup/gfs-retention';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
+import { ARTIFACT_REMOVED_BY_NEWER_RUN } from '@/lib/backup/artifact-retention';
 import { deletePeerObject } from './client';
 import { withPeerLock } from './peer-lock';
 import { expireRecallsForObject, listObjectKeysWithOpenRecalls } from './recall';
@@ -26,8 +27,7 @@ export { advertiseMailboxDeletes, parsePeerArtifactPath };
 
 export const ARTIFACT_REMOVED_BY_RETENTION = 'artifact removed by retention';
 /** A non-versioned destination reused this object key for a newer run. */
-export const ARTIFACT_SUPERSEDED_MESSAGE =
-  'This backup was replaced by a newer run (versioning is off for this backup)';
+export const ARTIFACT_SUPERSEDED_MESSAGE = ARTIFACT_REMOVED_BY_NEWER_RUN;
 
 export async function assertPeerArtifactRestorable(
   artifactPath: string,

@@ -187,9 +187,9 @@ export function isLocalPathInsideStorageRoots(
   });
 }
 
-/** Normalized key for comparing local destinations (resolved + no trailing slash). */
+/** Normalized key for comparing local destinations (resolved, dot segments collapsed). */
 export function destinationCompareKey(destinationPath: string): string {
-  return resolveLocalBackupPath(destinationPath);
+  return collapsePathForCompare(resolveLocalBackupPath(destinationPath));
 }
 
 /**
@@ -203,19 +203,26 @@ export function destinationEndpointKey(options: {
   destinationPath: string;
 }): string {
   const kind = options.destinationKind || 'local';
+  // Collapse `.`/`..`/duplicate slashes for every endpoint kind: the run-time
+  // paths (path.resolve / POSIX semantics) treat those spellings as the same
+  // destination, so the uniqueness guard must too.
+  const path = normalizeDestinationPathForCompare({
+    destinationKind: kind,
+    destinationPath: options.destinationPath,
+  });
   if (kind === 'server') {
     const serverId = options.destinationServerId || '';
-    return `server:${serverId}:${normalizeRemotePath(options.destinationPath)}`;
+    return `server:${serverId}:${path}`;
   }
   if (kind === 's3') {
     const profileId = options.destinationS3ProfileId || '';
-    return `s3:${profileId}:${normalizeS3Prefix(options.destinationPath)}`;
+    return `s3:${profileId}:${path}`;
   }
   if (kind === 'peer') {
     const peerId = options.destinationPeerId || '';
-    return `peer:${peerId}:${normalizeS3Prefix(options.destinationPath)}`;
+    return `peer:${peerId}:${path}`;
   }
-  return `local:${destinationCompareKey(options.destinationPath)}`;
+  return `local:${path}`;
 }
 
 export function destinationsAreSame(a: string, b: string): boolean {

@@ -251,6 +251,42 @@ describe('buildBackupConfigUpdate type changes', () => {
     expect(patch.instanceBackupPassphrase).toBe('passphrase-123');
   });
 
+  test('a stored instance passphrase satisfies a destination change to a server', () => {
+    const existing = makeExisting({
+      sourceKind: 'local',
+      serverId: null,
+      sourceType: 'lazybackup_instance',
+      sourcePath: 'lazybackup-instance',
+      instanceBackupPassphrase: 'passphrase-123',
+    });
+
+    const { candidate, update: patch } = update(existing, {
+      destinationKind: 'server',
+      destinationServerId: 'srv2',
+      destinationPath: '/srv/backups/lb',
+    });
+    expect(patch.instanceBackupPassphrase).toBe('passphrase-123');
+    expect(candidate.destinationKind).toBe('server');
+  });
+
+  test('changing an instance backup to a non-local destination without a passphrase fails', () => {
+    const existing = makeExisting({
+      sourceKind: 'local',
+      serverId: null,
+      sourceType: 'lazybackup_instance',
+      sourcePath: 'lazybackup-instance',
+      instanceBackupPassphrase: null,
+    });
+
+    expect(() =>
+      update(existing, {
+        destinationKind: 's3',
+        destinationS3ProfileId: 's3p1',
+        destinationPath: 'backups/lb',
+      })
+    ).toThrow(/archive passphrase/);
+  });
+
   test('clears a dangling peer id when the destination kind changes', () => {
     const existing = makeExisting({
       destinationKind: 'peer',

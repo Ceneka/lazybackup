@@ -108,6 +108,114 @@ describe('findExactConflictInList', () => {
   });
 });
 
+describe('dot-segment destination equivalence', () => {
+  test('local destinations collapse . / .. / duplicate slashes', () => {
+    const configs = [
+      { id: '1', name: 'Alpha', destinationPath: '/backups/x' },
+    ];
+    for (const candidate of [
+      '/backups/x',
+      '/backups/x/',
+      '/backups/x/.',
+      '/backups/./x',
+      '/backups/a/../x',
+      '//backups//x//',
+    ]) {
+      expect(findExactConflictInList(configs, candidate)).toEqual({
+        id: '1',
+        name: 'Alpha',
+      });
+    }
+    expect(destinationCompareKey('/a/../x')).toBe('/x');
+    expect(destinationCompareKey('/x/.')).toBe('/x');
+    expect(destinationCompareKey('//x//')).toBe('/x');
+  });
+
+  test('remote server destinations collapse dot segments too', () => {
+    const configs = [
+      {
+        id: '1',
+        name: 'Remote',
+        destinationPath: '/srv/backups/app',
+        destinationKind: 'server' as const,
+        destinationServerId: 'srv-1',
+      },
+    ];
+    for (const candidate of [
+      '/srv/backups/app',
+      '/srv/backups/app/',
+      '/srv/backups/./app',
+      '/srv/backups/x/../app',
+      '//srv//backups//app',
+    ]) {
+      expect(
+        findExactConflictInList(configs, candidate, undefined, {
+          destinationKind: 'server',
+          destinationServerId: 'srv-1',
+        })
+      ).toEqual({ id: '1', name: 'Remote' });
+    }
+    expect(
+      findExactConflictInList(configs, '/srv/backups/app', undefined, {
+        destinationKind: 'server',
+        destinationServerId: 'srv-2',
+      })
+    ).toBeNull();
+  });
+
+  test('S3 prefixes ignore leading/trailing slashes and collapse dot segments', () => {
+    const configs = [
+      {
+        id: '1',
+        name: 'S3',
+        destinationPath: 'backups/app',
+        destinationKind: 's3' as const,
+        destinationS3ProfileId: 'p1',
+      },
+    ];
+    for (const candidate of [
+      'backups/app',
+      '/backups/app/',
+      '//backups//app//',
+      'backups/./app',
+      'backups/other/../app',
+    ]) {
+      expect(
+        findExactConflictInList(configs, candidate, undefined, {
+          destinationKind: 's3',
+          destinationS3ProfileId: 'p1',
+        })
+      ).toEqual({ id: '1', name: 'S3' });
+    }
+  });
+
+  test('peer prefixes collapse dot segments and slash spellings', () => {
+    const configs = [
+      {
+        id: '1',
+        name: 'Peer',
+        destinationPath: 'docs/site',
+        destinationKind: 'peer' as const,
+        destinationPeerId: 'peer-1',
+      },
+    ];
+    for (const candidate of [
+      'docs/site',
+      '/docs/site/',
+      'docs/./site',
+      'docs/other/../site',
+      '//docs//site//',
+    ]) {
+      expect(
+        findExactConflictInList(configs, candidate, undefined, {
+          destinationKind: 'peer',
+          destinationPeerId: 'peer-1',
+        })
+      ).toEqual({ id: '1', name: 'Peer' });
+    }
+  });
+});
+
 describe('findNestedOverlapsInList', () => {
   const configs = [
     { id: '1', name: 'Parent', destinationPath: '/backups/site' },

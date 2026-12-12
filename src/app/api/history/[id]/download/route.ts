@@ -2,8 +2,8 @@ import { loadRestoreEndpointRows, resolveLocalRestoreArtifact } from '@/lib/back
 import {
   canDownloadBackup,
   contentDispositionAttachment,
+  downloadBlockedReason,
   downloadFilenameForLocalPath,
-  restoreBlockedReason,
 } from '@/lib/backup/restore-eligibility';
 import { httpStatusForRestoreError } from '@/lib/backup/restore-errors';
 import {
@@ -160,6 +160,7 @@ export async function GET(
       destinationKind: effective.destinationKind,
       artifactPath: historyEntry.artifactPath,
       artifactRemoved: historyEntry.artifactRemoved,
+      artifactRemovedReason: historyEntry.artifactRemovedReason,
       destinationAuthType: endpoints.destinationServer?.authType,
     };
 
@@ -167,7 +168,7 @@ export async function GET(
       return NextResponse.json(
         {
           error:
-            restoreBlockedReason(eligibility) ||
+            downloadBlockedReason(eligibility) ||
             'This artifact cannot be downloaded',
         },
         { status: 400 }
