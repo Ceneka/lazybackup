@@ -26,7 +26,9 @@ async function applyStagedInstanceRestore(): Promise<void> {
 export async function registerNode(): Promise<void> {
   await applyStagedInstanceRestore();
   const { runMigration } = await import('./lib/db/migrate');
-  const { markStaleRunningBackups } = await import('./lib/backup/mark-stale-running');
+  const { markInterruptedRunningBackups } = await import(
+    './lib/backup/interrupted-runs'
+  );
   const { initializeScheduler } = await import('./lib/scheduler');
   const { startPeerSyncWorker } = await import('./lib/peer/sync-worker');
   const { watchBackupStorageStats } = await import('./lib/backup/storage-stats');
@@ -35,9 +37,11 @@ export async function registerNode(): Promise<void> {
   await runMigration();
   console.log('✅ Database migrations completed');
 
-  const staleCount = await markStaleRunningBackups();
-  if (staleCount > 0) {
-    console.log(`⚠️ Marked ${staleCount} stale running backup(s) as failed`);
+  const interruptedCount = await markInterruptedRunningBackups();
+  if (interruptedCount > 0) {
+    console.log(
+      `⚠️ Marked ${interruptedCount} interrupted backup run(s) as failed`
+    );
   }
 
   // SSH keys generated in server/Git forms but never used are swept hourly.

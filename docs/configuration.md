@@ -2,7 +2,7 @@
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DATABASE_URL` | `file:./data.db` | SQLite database location (`file:/app/data/data.db` in Docker) |
+| `DATABASE_URL` | `file:./data.db` | SQLite database location (`file:/app/data/data.db` in Docker). Runs in WAL mode: keep `data.db` with any `-wal`/`-shm`. Pre-upgrade snapshots (`data.db.pre-<version>-<timestamp>.db`, newest 3) are written next to it. |
 | `PORT` | `3000` | HTTP port (Compose interpolation) |
 | `BACKUP_STORAGE_PATH` | `./backups` | Host directory for backup files (Compose mounts this at `/backups` and `/app/backups`) |
 | `SSH_KEYS_PATH` | `~/.ssh` | System SSH keys (Docker mount, read-only) |

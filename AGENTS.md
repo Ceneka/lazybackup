@@ -19,7 +19,8 @@ Guide for AI coding agents. User-facing docs live in [README.md](./README.md), [
 - **Bro Space** (Settings → Bro Space): 1:1 reciprocal peer storage. Invite code → accept → `destinationKind=peer`. **Mailbox** transport (default for new pairs): land to local staging, peer pulls via `/api/peers/agent/*`; ACK = off-site. **LazyBro** clients are outbound-only (`mode=client`, no remote URL). A LazyBro can also back up **its own folders** here: it writes `v1/f/<folderId>/<versionId>/{part-NNNN,manifest}.age` (and optional `v1/k/<id>.age` key escrow) through `/api/peers/store`; those keys are allowlisted (`lib/peer/store-policy.ts`), `X-Lazybro-Create-Only` / `X-Lazybro-Sha256` are honoured, and `POST /api/peers/store/delete` batch-deletes (empty folders pruned). Owner controls on the peer (Bro Space card → "Their backups here"): `accept_backups` switch (403 while paused; GET/DELETE still work), `store_limit_bytes` cap (effective limit = min(quota, cap)), and purge of `v1/`. `GET /api/peers` reports `storedBy` (folders/versions/bytes/lastUploadAt, one cached walk). A re-pair matches the row by `remote_client_id` (sent as optional `acceptor.clientId`) before `remotePeerId`. Full LB↔LB both run the outbound sync worker. Opaque quota’d blobs (32 GiB / 20 000 objects per peer); instances need a reachable HTTPS/Tailscale URL for LazyBro to dial.
 - Middleware verifies the session **in-process** (Node.js runtime + SQLite). Never HTTP self-fetch `/api/auth/status` from middleware (LAN Host hangs; loopback from Edge fails → pages load, APIs 401).
 - Cookies default **non-Secure**; set `AUTH_COOKIE_SECURE=true` only behind HTTPS.
-- Cron runs in the app **timezone** setting. Migrations are **`src/lib/db/migrate.ts`** only (never `bun run db:generate`, which writes `./migrations`).
+- Cron runs in the app **timezone** setting. Each tick reloads the backup config **and its endpoint relations** by id before starting, so server/S3/Git edits apply without rescheduling; deleted/disabled configs are skipped. Migrations are **`src/lib/db/migrate.ts`** only (never `bun run db:generate`, which writes `./migrations`).
+- **SQLite runtime:** local file databases run with `journal_mode=WAL`, `busy_timeout=5000` (libsql's `timeout` client option covers every pooled connection) and `synchronous=NORMAL`, applied at startup before migrations. Keep `data.db` together with any `-wal`/`-shm`. When the stored `schemaAppVersion` marker differs from the running app version, startup writes `data.db.pre-<version>-<YYYYMMDD-HHmmss>.db` next to it (0600, newest 3 kept) before migrating; brand-new databases are not snapshotted. `markInterruptedRunningBackups` then fails every `running` history row left by the previous process.
 
 Links: [GitHub](https://github.com/Ceneka/lazybackup) · [landing](https://lazy.zic.ar) (`landing/` static export; Cloudflare Pages root = `landing`, output `out`; deploys only on `v*` releases or a manual `Deploy landing` run, via the `CF_PAGES_DEPLOY_HOOK` deploy hook) · image `ghcr.io/ceneka/lazybackup:latest`
 
@@ -48,7 +49,7 @@ src/lib/hooks/     # React Query hooks (1:1 with APIs)
 src/lib/scheduler/ # CronJob registry (timezone-aware)
 src/lib/ssh/       # connect, key validation, rsync/scp pull+push, stream-command (remote stdout↔file, no remote temp), ephemeral S2S helpers, known_hosts
 src/middleware.ts  # auth gate, CSRF, JSON content-type, read_only, 405/Allow
-src/instrumentation.ts  # migrate + scheduler + storage cache warm (skip during next build)
+src/instrumentation.ts  # SQLite pragmas + pre-migration snapshot + migrate + scheduler + storage cache warm (skip during next build)
 ```
 
 Alias `@/*` → `src/*`. Config: `next.config.ts` (standalone), `docker-compose.yml`, `Dockerfile`.
@@ -57,7 +58,7 @@ Alias `@/*` → `src/*`. Config: `next.config.ts` (standalone), `docker-compose.
 
 ```
 Browser (useQuery) → /api/* (Zod → Drizzle → JSON) → SQLite
-instrumentation (nodejs, not during build) → migrate → schedule enabled configs → warm storage cache
+instrumentation (nodejs, not during build) → SQLite pragmas + pre-migration snapshot → migrate → fail interrupted runs → schedule enabled configs (ticks reload the config) → warm storage cache
 Backup: resolve From/To → pre-backup cmds → path transfer **or** docker pack **or** database dump **or** Git mirror **or** instance pack → land artifact (FS, S3, peer staging, SSH dest) → version/file retention → history + artifactPath
 Restore (path/volume/database/git; local, S3, bro, SSH dest): run's configSnapshot → artifact (download if needed) → rsync/push tree, extract volume, load dump, or unpack a Git bare mirror
 Storage totals: on demand (`/api/dashboard/storage`, `/api/backups/[id]/storage`), 5 min stale-while-revalidate cache, warmed at startup, dirtied on backup.finished
@@ -73,7 +74,7 @@ Storage totals: on demand (`/api/dashboard/storage`, `/api/backups/[id]/storage`
 | `git_repos` | name, URL (`git@…` / `ssh://` / public `https://`), optional `sshKeyId` → `ssh_keys` `ON DELETE SET NULL` (existence + key material validated) |
 | `backup_configs` | `sourceKind`/`destinationKind` local\|server\|s3\|**peer** (source also **git**), nullable `serverId` / `destinationServerId` / `sourceS3ProfileId` / `destinationS3ProfileId` / **`destinationPeerId`** / **`sourceGitRepoId`**, `sourceType` path\|docker_volume\|database\|**`lazybackup_instance`**\|**`git_repo`**, `sourcePath`/`destinationPath` (prefix when S3/peer), **`copyOfConfigId`** (linked copy → parent; source/schedule are placeholders and ignored), `db_*` for dumps, `instanceBackupPassphrase`, 5-field cron, excludes, pre-cmds, **`enableEncryption`**, **`deleteExtraneous`**, **`bandwidthLimitKbps`** (optional transfer cap in KiB/s for rsync/scp and archive uploads; NULL = unlimited, restores never throttled), versioning + file retention (**mutually exclusive**), `versionRetentionMode` `count`\|`gfs` (newest N vs newest per day/ISO week/month, `gfs_keep_daily`/`weekly`/`monthly` 0–1000, ≥1 > 0 for gfs; mode `count` is the default and ignores them), last validation (stored flat; `GET` exposes nested `lastValidation: { ok, at, checks }`). Save validates referenced ids (400), never stores dangling peers. |
 | `backup_history` | status running\|success\|failed, file/size counters, `logOutput` (**capped at 512 KiB**, tail kept + marker), `artifactPath` (local path, `s3://bucket/key`, `peer://<peerId>/<key>` or an SSH-destination path), `artifactSha256`, `sourceSha256` (pre-encryption hash) / `uploadSkipped` / `artifactUploadedAt` (unchanged-upload skip), `mailboxPending`, `artifactRemoved`(+`Reason`), `deliveryError` (API also returns the legacy `mailboxError` alias), `configSnapshot` (restores use the run's settings), `transfer_mode` (`direct`\|`relay`; null unless server→server) + `transfer_mode_reason` (probe failed, direct rsync failed, fixed relay type). Indexes: `(config_id,start_time)`, `(start_time)`, `(mailbox_pending)`, `(status,start_time)`. |
-| `settings` | KV: timezone, `runMissedBackupsAfterStartup` (opt-in startup catch-up, one run at a time, off by default), SSH defaults, `appPasswordHash`, `sessionSecret`, `sessionEpoch` (invalidates sessions on password change), `authSetupCompleted`, failure webhook + success ping URL/method/headers/body |
+| `settings` | KV: timezone, `runMissedBackupsAfterStartup` (opt-in startup catch-up, one run at a time, off by default), SSH defaults, `appPasswordHash`, `sessionSecret`, `sessionEpoch` (invalidates sessions on password change), `authSetupCompleted`, `schemaAppVersion` (app version whose migrations last completed; drives pre-migration snapshots), failure webhook + success ping URL/method/headers/body |
 | `age_keys` | Age vault: identity + recipient, status active\|retired\|compromised, export ack |
 | `age_recovery_recipients` | Extra public `age1…` included on every encrypt |
 | `webauthn_credentials` | Passkey login credentials |
@@ -148,7 +149,7 @@ bun run build && bun run start
 docker compose up -d
 ```
 
-CI publishes GHCR on `v*` tags only (`:latest` + `:vX.Y.Z`; amd64 and arm64 native, then a manifest — not on `main`). Docs/`LICENSE`/`landing` are skipped via `paths-ignore`; LazyBro has its own `bro-test` job. Startup: migrate + cron + storage warm via instrumentation. Healthcheck: `GET /api/health`.
+CI publishes GHCR on `v*` tags only (`:latest` + `:vX.Y.Z`; amd64 and arm64 native, then a manifest — not on `main`). Docs/`LICENSE`/`landing` are skipped via `paths-ignore`; LazyBro has its own `bro-test` job. Startup: SQLite pragmas + pre-migration snapshot + migrate + fail interrupted runs + cron + storage warm via instrumentation. Healthcheck: `GET /api/health`.
 
 ## Conventions
 
@@ -216,7 +217,7 @@ CI publishes GHCR on `v*` tags only (`:latest` + `:vX.Y.Z`; amd64 and arm64 nati
 | Git repositories | `lib/git/` (incl. `ssh-env.ts`), `/api/git-repos`, `app/connections` (Git tab), `app/git-repos` |
 | Database dumps | `lib/database/`, `POST /api/backups/database/test`, restore via `POST …/history/[id]/restore` |
 | Scheduling / timezone | `lib/scheduler/`, `instrumentation.ts` |
-| DB | `lib/db/schema.ts`, `lib/db/migrate.ts` (indexes) |
+| DB | `lib/db/schema.ts`, `lib/db/migrate.ts` (indexes), `lib/db/pragmas.ts`, `lib/db/pre-migration-snapshot.ts` |
 | Encryption / vault / passkeys | `lib/crypto/` (age streaming), `lib/auth/webauthn.ts`, `/api/encryption`, `/api/auth/webauthn/*`, `components/encryption-settings-panel.tsx` |
 | Auth / tokens / permissions | `lib/auth/{public-paths,permissions,csrf,request-content}.ts`, `middleware.ts`, `app/api/auth/`, `app/api/api-tokens/` |
 | Safety status | `lib/status/build-status.ts`, `/api/status`, `app/status` |
