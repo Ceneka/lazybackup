@@ -303,6 +303,32 @@ describe('runEphemeralDirectRsync option injection', () => {
     expect(rsyncCommand).not.toContain('accept-new');
     expect(rsyncCommand).toContain('backup@10.0.0.2:~/dest');
   });
+
+  test('direct rsync passes --bwlimit to the source-host rsync when limited', async () => {
+    const commands: string[] = [];
+    const fakeSsh = {
+      putFile: async () => undefined,
+      execCommand: async (command: string) => {
+        commands.push(command);
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    } as unknown as SshSession;
+
+    await runEphemeralDirectRsync({
+      sourceSsh: fakeSsh,
+      sourcePath: '/srv/data',
+      destUsername: 'backup',
+      destHost: '10.0.0.2',
+      destPort: 2222,
+      destPath: '/srv/dest',
+      ephemeralPrivateKeyPath: path.join(tmpDir, 'id_ed25519'),
+      bandwidthLimitKbps: 2560,
+    });
+
+    expect(commands.find((command) => command.includes('rsync -avz'))).toContain(
+      '--bwlimit=2560'
+    );
+  });
 });
 
 describe('server→server reachability probe strictness', () => {

@@ -34,6 +34,7 @@ function makeExisting(overrides: Partial<BackupConfigRow> = {}): BackupConfigRow
     enabled: true,
     enableEncryption: false,
     deleteExtraneous: false,
+    bandwidthLimitKbps: null,
     enableVersioning: false,
     versionsToKeep: 5,
     enableFileRetention: false,
@@ -90,6 +91,7 @@ describe('buildBackupConfigUpdate omitted fields', () => {
     const { update: patch } = update(existing, { enabled: false });
     expect(patch).not.toHaveProperty('excludePatterns');
     expect(patch).not.toHaveProperty('preBackupCommands');
+    expect(patch).not.toHaveProperty('bandwidthLimitKbps');
   });
 });
 
@@ -119,6 +121,15 @@ describe('buildBackupConfigUpdate explicit fields', () => {
     expect(patch.retentionMaxAge).toBeNull();
     expect(patch.retentionMaxAgeUnit).toBeNull();
     expect(patch.retentionMinKeep).toBeNull();
+  });
+
+  test('bandwidth limit merges like other nullable numbers', () => {
+    const existing = makeExisting({ bandwidthLimitKbps: 2048 });
+
+    expect(update(existing, { name: 'Renamed' }).update.bandwidthLimitKbps).toBeUndefined();
+    expect(update(existing, { bandwidthLimitKbps: 2560 }).update.bandwidthLimitKbps).toBe(2560);
+    expect(update(existing, { bandwidthLimitKbps: null }).update.bandwidthLimitKbps).toBeNull();
+    expect(update(existing, { bandwidthLimitKbps: '' }).update.bandwidthLimitKbps).toBeNull();
   });
 
   test('null resets NOT NULL booleans to their documented defaults', () => {

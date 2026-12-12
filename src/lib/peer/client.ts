@@ -1,10 +1,11 @@
 import fs from 'fs/promises';
-import { createReadStream } from 'fs';
 import {
   PEER_CONTROL_JSON_LIMIT,
   readCappedResponseJson,
 } from '@/lib/net/capped-json';
 import { pinnedFetch, type PinnedRequestInit } from '@/lib/net/pinned-fetch';
+import { createThrottledReadStream } from '@/lib/net/throttle';
+import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
 import { peerUrlPolicy } from '@/lib/net/url-guard';
 import { writeCappedResponseToFile } from './capped-body';
 import { PEER_UPLOAD_HARD_CAP_BYTES } from './upload-limit';
@@ -56,6 +57,7 @@ export async function uploadPeerObject(
   options?: {
     /** Expected SHA-256 (hex); sent as X-Lazybro-Sha256 for the peer to verify. */
     sha256Hex?: string | null;
+    bandwidthLimitKbps?: number | null;
   }
 ): Promise<{ size: number; sha256?: string; checksumVerified: boolean }> {
   const stat = await fs.stat(localFilePath);
@@ -64,7 +66,12 @@ export async function uploadPeerObject(
     throw new Error(`Peer upload exceeds maximum of ${maxBytes} bytes`);
   }
   const expected = options?.sha256Hex?.trim().toLowerCase() || null;
-  const body = createReadStream(localFilePath);
+  const body = createThrottledReadStream(
+    localFilePath,
+    options?.bandwidthLimitKbps != null
+      ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)
+      : null
+  );
   const res = await peerFetch(peer, storeUrl(objectKey), {
     method: 'PUT',
     headers: {

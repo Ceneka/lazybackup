@@ -127,6 +127,8 @@ export const backupConfigs = sqliteTable('backup_configs', {
   enableEncryption: integer('enable_encryption', { mode: 'boolean' }).notNull().default(false),
   /** rsync --delete: remove dest files that no longer exist at source (path transfers only) */
   deleteExtraneous: integer('delete_extraneous', { mode: 'boolean' }).notNull().default(false),
+  /** Optional per-backup transfer cap in KiB/s (rsync --bwlimit unit); NULL = unlimited */
+  bandwidthLimitKbps: integer('bandwidth_limit_kbps'),
   enableVersioning: integer('enable_versioning', { mode: 'boolean' }).notNull().default(false),
   versionsToKeep: integer('versions_to_keep').default(5),
   enableFileRetention: integer('enable_file_retention', { mode: 'boolean' }).notNull().default(false),

@@ -114,6 +114,8 @@ export async function landLocalFileArtifact(options: {
   s3DestinationPrefix?: string | null;
   destinationPeer?: PeerRow | null;
   peerPrefix?: string;
+  /** Cap uploads at this rate in KiB/s. Omitted/null = unlimited. */
+  bandwidthLimitKbps?: number | null;
   /**
    * A non-versioned peer destination reuses one object key. Clear any
    * retention delete still queued for that key *before* the new object becomes
@@ -217,6 +219,7 @@ export async function landLocalFileArtifact(options: {
       identityKeyPath: destKeyPath,
       rsyncAvailable,
       scpAvailable,
+      bandwidthLimitKbps: options.bandwidthLimitKbps,
     });
     // Re-read the landed bytes: rsync/scp report success even if the remote
     // disk silently truncated or the file was replaced. Password servers can
@@ -255,13 +258,14 @@ export async function landLocalFileArtifact(options: {
     if (reused) return skippedResult(reused, 'file-s3-unchanged');
     const uploaded = await uploadFile(options.s3DestProfile, localFilePath, key, {
       sha256Hex: artifactSha256,
+      bandwidthLimitKbps: options.bandwidthLimitKbps,
     });
     const verificationLine =
       uploaded.verification === 'checksum'
         ? `Verified: S3 SHA-256 checksum ok (size ${uploaded.size} bytes)`
         : uploaded.verification === 'size'
           ? `S3 provider does not support checksums; verified by size only (${uploaded.size} bytes)`
-          : `S3 provider reported no object size; landed object was not verified (${uploaded.size} bytes)`;
+          : `Landed S3 object size could not be read back (no read permission or no size reported); upload not re-checked (${uploaded.size} bytes)`;
     return {
       artifactPath,
       usedMethod: 'file-s3',
@@ -301,6 +305,7 @@ export async function landLocalFileArtifact(options: {
     if (transport === 'direct') {
       const uploaded = await uploadPeerObject(peer, objectKey, localFilePath, {
         sha256Hex: artifactSha256,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
       });
       return {
         artifactPath: `peer://${peer.id}/${objectKey}`,

@@ -27,6 +27,11 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   a mismatch fails the run, and a host without `sha256sum`/`shasum` logs that
   the remote checksum was skipped. Direct Bro uploads send their SHA-256 too.
   Every check leaves a short `Verified: …` line in the run log.
+- **Bandwidth limit per backup** — an optional cap (Backups → Bandwidth limit,
+  in MB/s) so a run does not saturate your upload link. It applies to rsync/scp
+  path copies, archive uploads to S3, Bro Space and SSH destinations, and
+  streamed Docker-volume/database archives; restores always run unlimited.
+  Leave it empty for no limit.
 
 ## [0.7.0] - 2026-12-11
 

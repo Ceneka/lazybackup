@@ -29,6 +29,7 @@ function makeFormData(overrides: Partial<BackupFormData> = {}): BackupFormData {
     enabled: true,
     enableEncryption: false,
     deleteExtraneous: false,
+    bandwidthLimitMbps: '',
     enableVersioning: false,
     versionsToKeep: 5,
     enableFileRetention: false,
@@ -74,6 +75,16 @@ describe('formDataToPayload preBackupCommands', () => {
         makeFormData({ sourceType: 'lazybackup_instance', preBackupCommands: value })
       ).preBackupCommands
     ).toBeNull();
+  });
+});
+
+describe('formDataToPayload bandwidth limit', () => {
+  test('converts MB/s to KiB/s and empty means unlimited', () => {
+    expect(formDataToPayload(makeFormData({ bandwidthLimitMbps: '2.5' })).bandwidthLimitKbps).toBe(
+      2560
+    );
+    expect(formDataToPayload(makeFormData({ bandwidthLimitMbps: '' })).bandwidthLimitKbps).toBeNull();
+    expect(formDataToPayload(makeFormData({ bandwidthLimitMbps: '0' })).bandwidthLimitKbps).toBeNull();
   });
 });
 

@@ -9,13 +9,15 @@ import {
 } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { NodeHttpHandler } from '@smithy/node-http-handler';
-import { createReadStream, createWriteStream } from 'fs';
+import { createWriteStream } from 'fs';
 import fs from 'fs/promises';
 import http from 'http';
 import https from 'https';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
+import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
+import { createThrottledReadStream } from '@/lib/net/throttle';
 import {
   selectFilesToDelete,
   isBackupArtifactFileName,
@@ -293,6 +295,7 @@ export async function uploadFile(
     sha256Hex?: string | null;
     /** HEAD the object after upload (default true). */
     verifyLanded?: boolean;
+    bandwidthLimitKbps?: number | null;
   }
 ): Promise<{ key: string; size: number; verification: S3UploadVerification }> {
   profile = normalizeS3ProfileFields(profile);
@@ -303,7 +306,12 @@ export async function uploadFile(
   let checksumsRejected = false;
 
   const push = async (withChecksum: boolean) => {
-    const body = createReadStream(localFilePath);
+    const body = createThrottledReadStream(
+      localFilePath,
+      options?.bandwidthLimitKbps != null
+        ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)
+        : null
+    );
     try {
       if (multipart) {
         const upload = new Upload({
@@ -439,7 +447,8 @@ export async function listLocalFilesForS3Upload(rootDir: string): Promise<{
 export async function uploadDirectory(
   profile: S3ProfileConfig,
   localDir: string,
-  prefix: string
+  prefix: string,
+  options?: { bandwidthLimitKbps?: number | null }
 ): Promise<S3UploadDirectoryResult> {
   const { files, skippedSymlinks } = await listLocalFilesForS3Upload(localDir);
   const basePrefix = normalizeS3Prefix(prefix);
@@ -449,7 +458,7 @@ export async function uploadDirectory(
     const key = joinS3Key(basePrefix, rel);
     // Plain path trees are not archive landings: skipping the per-file HEAD
     // keeps a 10 000-file upload from issuing 10 000 extra requests.
-    const result = await uploadFile(profile, file, key, { verifyLanded: false });
+    const result = await uploadFile(profile, file, key, { ...options, verifyLanded: false });
     totalSize += result.size;
   }
   return { fileCount: files.length, totalSize, skippedSymlinks };

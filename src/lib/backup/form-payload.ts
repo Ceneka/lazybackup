@@ -1,4 +1,5 @@
 import type { EndpointKind } from "@/lib/backup/destination"
+import { parseBandwidthLimitMbps } from "@/lib/backup/bandwidth"
 
 export type SourceKind = EndpointKind | "git"
 
@@ -32,6 +33,8 @@ export type BackupFormData = {
   enabled: boolean
   enableEncryption: boolean
   deleteExtraneous: boolean
+  /** Optional cap in MB/s (decimal); empty = unlimited. Stored as KiB/s. */
+  bandwidthLimitMbps: string
   enableVersioning: boolean
   versionsToKeep: number
   enableFileRetention: boolean
@@ -112,6 +115,7 @@ export function formDataToPayload(data: BackupFormData) {
       data.destinationKind !== "peer" &&
       !data.enableEncryption &&
       data.deleteExtraneous,
+    bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
     enableVersioning: data.destinationKind === "peer" ? true : data.enableVersioning,
     versionsToKeep: data.versionsToKeep,
     enableFileRetention: data.destinationKind === "peer" ? false : data.enableFileRetention,
