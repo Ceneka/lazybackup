@@ -5,7 +5,16 @@ import {
   restoreHistorySchema,
 } from '@/lib/backup/history-schema';
 import { httpStatusForRestoreError } from '@/lib/backup/restore-errors';
-import { parseRestoreSnapshot } from '@/lib/backup/restore-snapshot';
+import {
+  effectiveRestoreConfig,
+  parseRestoreSnapshot,
+} from '@/lib/backup/restore-snapshot';
+import { restoreRequestIsRetarget } from '@/lib/backup/restore-target';
+import {
+  RemoteExecPermissionError,
+  assertCanRetargetRestore,
+  resolvePermissionAuth,
+} from '@/lib/auth';
 import { isValidDockerVolumeName } from '@/lib/docker/volumes';
 import { DB_NAME_RE, assertValidSqlitePath } from '@/lib/database';
 import { db } from '@/lib/db';
@@ -127,6 +136,15 @@ export async function POST(
         { status: 400 }
       );
     }
+
+    const auth = await resolvePermissionAuth(
+      request.headers.get('cookie'),
+      request.headers.get('authorization')
+    );
+    if (!auth.authorized) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
     const { volumeName, databaseName, targetPath, allowRetarget, targetServerId } =
       restoreHistorySchema.parse(body);
 
@@ -140,9 +158,7 @@ export async function POST(
     const historyEntry = await db.query.backupHistory.findFirst({
       where: eq(backupHistory.id, id),
       with: {
-        backupConfig: {
-          columns: { sourceKind: true, sourceType: true, dbEngine: true },
-        },
+        backupConfig: true,
       },
     });
 
@@ -164,9 +180,23 @@ export async function POST(
     }
 
     const snapshot = parseRestoreSnapshot(historyEntry.configSnapshot);
-    const sourceType = snapshot?.sourceType || historyEntry.backupConfig?.sourceType || 'path';
-    const sourceKind = snapshot?.sourceKind || historyEntry.backupConfig?.sourceKind || null;
-    const dbEngine = snapshot?.dbEngine ?? historyEntry.backupConfig?.dbEngine;
+    const effective = effectiveRestoreConfig(
+      snapshot,
+      historyEntry.backupConfig ?? { sourcePath: '', destinationPath: '' }
+    );
+    const sourceType = effective.sourceType;
+    const sourceKind = effective.sourceKind;
+    const dbEngine = effective.dbEngine ?? historyEntry.backupConfig?.dbEngine;
+
+    // A plain write token may only restore the run's original target; changing
+    // path/host/database/volume (or asking for allowRetarget) is remote_exec.
+    assertCanRetargetRestore(
+      auth,
+      restoreRequestIsRetarget(
+        { targetPath, targetServerId, databaseName, volumeName, allowRetarget },
+        effective
+      )
+    );
 
     // Retarget preflight: only path/volume/database/Git restores can land on a
     // server, and an S3 source explicitly forbids one (the pipeline says so).
@@ -277,6 +307,10 @@ export async function POST(
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
     console.error(`Failed to restore backup ${id}:`, error);
+
+    if (error instanceof RemoteExecPermissionError) {
+      return NextResponse.json({ error: error.message }, { status: 403 });
+    }
 
     if (error instanceof z.ZodError) {
       return NextResponse.json(

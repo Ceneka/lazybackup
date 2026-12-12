@@ -22,7 +22,7 @@ mock.module('@/lib/db', () => ({
 // other test files that import @/lib/auth while this mock is installed.
 mock.module('@/lib/auth', () => ({
   ...realAuth,
-  resolveAuth: async () => ({
+  resolvePermissionAuth: async () => ({
     authorized: true,
     via: 'bearer',
     apiToken: { id: 'tok', name: 'agent', permissions: ['read_only'] },
@@ -67,6 +67,25 @@ describe('GET download retry is a mutation', () => {
     expect(response.status).toBe(403);
     expect(await response.json()).toMatchObject({
       error: expect.stringContaining('read_only'),
+    });
+  });
+
+  test('read_only bearer cannot download artifacts at all', async () => {
+    historyFixture = {
+      id: 'h2',
+      status: 'success',
+      artifactPath: 'peer://p1/backups/app.tar.gz.age',
+      artifactRemoved: false,
+      backupConfig: { destinationKind: 'peer' },
+    };
+
+    const response = await GET(request('h2'), {
+      params: Promise.resolve({ id: 'h2' }),
+    });
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({
+      error: expect.stringContaining('Downloading backup contents'),
     });
   });
 });

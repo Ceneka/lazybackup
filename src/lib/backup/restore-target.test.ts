@@ -3,6 +3,7 @@ import {
   RESTORE_S3_SOURCE_TO_SERVER,
   RESTORE_SERVER_RETARGET_REQUIRED,
   resolveRestoreHost,
+  restoreRequestIsRetarget,
 } from './restore-target';
 
 describe('resolveRestoreHost', () => {
@@ -148,5 +149,118 @@ describe('resolveRestoreHost', () => {
       originalServerId: null,
       retargeted: false,
     });
+  });
+});
+
+describe('restoreRequestIsRetarget', () => {
+  const localPath = {
+    sourceType: 'path',
+    sourceKind: 'local',
+    sourcePath: '/srv/app',
+    serverId: null,
+  } as const;
+  const serverPath = {
+    sourceType: 'path',
+    sourceKind: 'server',
+    sourcePath: '/srv/app',
+    serverId: 's1',
+  } as const;
+  const sqlite = {
+    sourceType: 'database',
+    sourceKind: 'local',
+    sourcePath: '/srv/app/app.db',
+    dbName: '/srv/app/app.db',
+    serverId: null,
+  } as const;
+  const volume = {
+    sourceType: 'docker_volume',
+    sourceKind: 'server',
+    sourcePath: 'appdata',
+    volumeName: 'appdata',
+    serverId: 's1',
+  } as const;
+
+  test('an in-place restore is not a retarget', () => {
+    expect(restoreRequestIsRetarget({}, localPath)).toBe(false);
+    expect(
+      restoreRequestIsRetarget({ targetPath: '/srv/app' }, localPath)
+    ).toBe(false);
+    expect(
+      restoreRequestIsRetarget({ targetPath: '/srv/app/' }, localPath)
+    ).toBe(false);
+    expect(
+      restoreRequestIsRetarget({ targetPath: '/srv/./app' }, localPath)
+    ).toBe(false);
+    expect(
+      restoreRequestIsRetarget({ targetServerId: 's1' }, serverPath)
+    ).toBe(false);
+    expect(
+      restoreRequestIsRetarget(
+        { databaseName: '/srv/app/app.db' },
+        sqlite
+      )
+    ).toBe(false);
+    expect(
+      restoreRequestIsRetarget({ volumeName: 'appdata' }, volume)
+    ).toBe(false);
+  });
+
+  test('a different path, database, volume or server is a retarget', () => {
+    expect(
+      restoreRequestIsRetarget({ targetPath: '/srv/other' }, localPath)
+    ).toBe(true);
+    expect(
+      restoreRequestIsRetarget({ targetServerId: 's2' }, serverPath)
+    ).toBe(true);
+    // Local source restored onto any SSH host.
+    expect(
+      restoreRequestIsRetarget({ targetServerId: 's1' }, localPath)
+    ).toBe(true);
+    expect(
+      restoreRequestIsRetarget(
+        { databaseName: '/srv/app/other.db' },
+        sqlite
+      )
+    ).toBe(true);
+    expect(
+      restoreRequestIsRetarget({ volumeName: 'other' }, volume)
+    ).toBe(true);
+  });
+
+  test('explicit allowRetarget always counts', () => {
+    expect(
+      restoreRequestIsRetarget({ allowRetarget: true }, localPath)
+    ).toBe(true);
+    expect(
+      restoreRequestIsRetarget(
+        { allowRetarget: true, targetPath: '/srv/app' },
+        localPath
+      )
+    ).toBe(true);
+  });
+
+  test('a Git source has no original filesystem target', () => {
+    expect(
+      restoreRequestIsRetarget(
+        { targetPath: '/srv/repo' },
+        {
+          sourceType: 'git_repo',
+          sourceKind: 'git',
+          sourcePath: 'git-mirror',
+          serverId: null,
+        }
+      )
+    ).toBe(true);
+    expect(
+      restoreRequestIsRetarget(
+        {},
+        {
+          sourceType: 'git_repo',
+          sourceKind: 'git',
+          sourcePath: 'git-mirror',
+          serverId: null,
+        }
+      )
+    ).toBe(false);
   });
 });

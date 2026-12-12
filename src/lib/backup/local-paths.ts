@@ -110,9 +110,90 @@ export function assertLocalSourcePath(src: string): string {
 }
 
 /**
+ * Reading this host's filesystem outside BACKUP_STORAGE_PATH exposes whatever
+ * the path names (the instance SQLite database, `~/.ssh`, application secrets).
+ * A Bearer token needs `remote_exec` for that, since the artifact can be
+ * downloaded afterwards.
+ *
+ * Linked copies ignore their placeholder source fields: the parent already ran
+ * (and was checked when it was created).
+ */
+export function localSourceRequiresRemoteExec(input: {
+  sourceKind?: string | null;
+  sourcePath?: string | null;
+  copyOfConfigId?: string | null;
+}): boolean {
+  if (input.copyOfConfigId?.trim()) return false;
+  if ((input.sourceKind || 'server') !== 'local') return false;
+  const raw = (input.sourcePath || '').trim();
+  if (!raw) return false;
+  try {
+    return !isUnderBackupStoragePath(expandLocalPath(raw));
+  } catch {
+    // A path we cannot resolve is not a safe "inside storage" answer.
+    return true;
+  }
+}
+
+/**
+ * PUT merge case: only a change of the effective local source needs the
+ * permission. Editing the schedule or destination of a legacy config that
+ * already reads such a path keeps working.
+ */
+export function localSourceChangeRequiresRemoteExec(input: {
+  previous: {
+    sourceKind?: string | null;
+    sourcePath?: string | null;
+    copyOfConfigId?: string | null;
+  };
+  next: {
+    sourceKind?: string | null;
+    sourcePath?: string | null;
+    copyOfConfigId?: string | null;
+  };
+}): boolean {
+  const changed =
+    (input.next.sourceKind || 'server') !== (input.previous.sourceKind || 'server') ||
+    (input.next.sourcePath || '') !== (input.previous.sourcePath || '');
+  if (!changed) return false;
+  return localSourceRequiresRemoteExec(input.next);
+}
+
+/**
+ * A local destination outside BACKUP_STORAGE_PATH is rejected at save time, not
+ * only when the run starts (a run would fail anyway unless
+ * ALLOW_ARBITRARY_LOCAL_PATHS=true).
+ */
+export class LocalDestinationInvalidError extends Error {
+  readonly status = 400;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'LocalDestinationInvalidError';
+  }
+}
+
+export function assertSavableLocalDestination(config: {
+  destinationKind?: string | null;
+  destinationPath: string;
+}): void {
+  if ((config.destinationKind || 'local') !== 'local') return;
+  try {
+    assertLocalDestinationPath(config.destinationPath);
+  } catch (error) {
+    throw new LocalDestinationInvalidError(
+      error instanceof Error ? error.message : 'Invalid local destination path'
+    );
+  }
+}
+
+/**
  * Paths a restore must never write to: they are the running system, the
  * instance's own state, or backup storage. Restoring onto these is always a
  * mistake and, on a bad day, unrecoverable.
+ *
+ * Subpaths stay allowed (restoring `/etc/nginx` or `/usr/local/share/app` is
+ * legitimate); only the whole tree is refused.
  */
 const FORBIDDEN_RESTORE_TARGETS = [
   '/',
@@ -123,6 +204,62 @@ const FORBIDDEN_RESTORE_TARGETS = [
   '/run',
   '/var/lib/docker',
 ];
+
+/** Exact system directories a local restore must never replace wholesale. */
+const EXACT_FORBIDDEN_LOCAL_RESTORE_TARGETS = [
+  '/etc',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+];
+
+/**
+ * Exact targets an SSH restore must never overwrite: the remote root and the
+ * system trees. Subpaths (`/etc/nginx`, `/home/app/data`) remain allowed, so a
+ * real recovery into an application tree still works.
+ */
+const FORBIDDEN_REMOTE_RESTORE_TARGETS = [
+  '/',
+  '/dev',
+  '/proc',
+  '/sys',
+  '/boot',
+  '/run',
+  '/etc',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/var',
+  '/home',
+  '/root',
+  '/root/.ssh',
+];
+
+/** Collapse `.`, `..`, duplicate and trailing slashes for remote target checks. */
+export function normalizeRestoreTargetPath(value: string): string {
+  const trimmed = assertSafePathString(value, 'Restore target').trim();
+  const normalized = path.posix.normalize(trimmed.replace(/\\/g, '/'));
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') : normalized;
+}
+
+/**
+ * Guard a remote filesystem target pushed over SSH. Remote paths are POSIX and
+ * `never write the running system`. Exact match only: `/etc/nginx` is a normal
+ * restore target, `/etc` is not.
+ */
+export function assertRestorableRemoteTarget(dest: string): string {
+  const normalized = normalizeRestoreTargetPath(dest);
+  if (FORBIDDEN_REMOTE_RESTORE_TARGETS.includes(normalized)) {
+    throw new Error(
+      `Refusing to restore onto ${normalized}: this is the running system. Choose a subfolder or a different target.`
+    );
+  }
+  return normalized;
+}
 
 function instanceDataDir(): string | null {
   const raw = (process.env.DATABASE_URL || '').trim();
@@ -187,6 +324,14 @@ export function assertRestorableLocalTarget(
     if (isPathInside(resolved, root)) {
       throw new Error(
         `Refusing to restore onto ${resolved}: it contains backup storage or LazyBackup's own data (${root}). Choose a subfolder or a different target.`
+      );
+    }
+  }
+
+  for (const blocked of EXACT_FORBIDDEN_LOCAL_RESTORE_TARGETS) {
+    if (resolved === blocked) {
+      throw new Error(
+        `Refusing to restore onto ${resolved}: this is a system directory. Choose a subfolder or a different target.`
       );
     }
   }

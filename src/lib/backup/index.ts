@@ -89,6 +89,7 @@ import {
   assertLocalDestinationPath,
   assertLocalSourcePath,
   assertRestorableLocalTarget,
+  assertRestorableRemoteTarget,
   confineRelativePath,
   isUnderBackupStoragePath,
 } from '@/lib/backup/local-paths';
@@ -3268,6 +3269,14 @@ async function restoreDatabaseBackupUnlocked(
     allowRetarget: restoreOpts.allowRetarget,
     confirm: restoreOpts.confirm,
   });
+  // SQLite "databases" are filesystem paths. Guard the target on both sides:
+  // a local restore onto the system tree, an SSH push onto the remote one.
+  const sqliteTarget =
+    (effective.dbEngine || '') === 'sqlite'
+      ? host.kind === 'local'
+        ? assertRestorableLocalTarget(targetDatabase)
+        : assertRestorableRemoteTarget(targetDatabase)
+      : targetDatabase;
 
   const endpoints = await loadRestoreEndpointRows(config, effective);
   let downloadTempDir: string | null = null;
@@ -3302,11 +3311,8 @@ async function restoreDatabaseBackupUnlocked(
       dbContainer: connection.dbContainer as typeof config.dbContainer,
       dbPassword: connection.dbPassword,
       // SQLite "databases" are filesystem paths: a restore writes over a file.
-      // Apply the same target guard as path restores on this host.
-      sourcePath:
-        (effective.dbEngine || '') === 'sqlite' && host.kind === 'local'
-          ? assertRestorableLocalTarget(targetDatabase)
-          : targetDatabase,
+      // sqliteTarget already applied the local/remote target guard.
+      sourcePath: sqliteTarget,
     });
 
     if (host.kind === 'local') {
@@ -3475,6 +3481,10 @@ async function restorePathBackupUnlocked(
     allowRetarget: options?.allowRetarget,
     confirm: options?.confirm,
   });
+  // A remote target is a POSIX path on another machine: refuse `/`, system
+  // trees and the remote SSH directory before downloading the artifact.
+  const remoteTargetPath =
+    host.kind === 'server' ? assertRestorableRemoteTarget(targetPath) : null;
   const endpoints = await loadRestoreEndpointRows(config, effective);
 
   let tempDir: string | null = null;
@@ -3506,6 +3516,7 @@ async function restorePathBackupUnlocked(
     } else if (host.kind === 'server') {
       const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
       const serverConfig = normalizeServer(targetServer);
+      const serverTargetPath = remoteTargetPath ?? targetPath;
       let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
       let cleanupIdentity: (() => Promise<void>) | undefined;
       try {
@@ -3518,12 +3529,12 @@ async function restorePathBackupUnlocked(
           ssh,
           server: targetServer,
           localSource: treePath,
-          remoteDestination: targetPath,
+          remoteDestination: serverTargetPath,
           keyPath,
           excludePatterns: [],
         });
         transferLines.push(
-          `Remote restore: ${treePath} → ${targetServer.host}:${targetPath}`,
+          `Remote restore: ${treePath} → ${targetServer.host}:${serverTargetPath}`,
           `Host: ${targetServer.name}`,
           `Transfer: ${push.method}`,
           push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
@@ -3665,6 +3676,8 @@ async function restoreGitRepoBackupUnlocked(
     allowRetarget: options?.allowRetarget,
     confirm: options?.confirm,
   });
+  const remoteTargetPath =
+    host.kind === 'server' ? assertRestorableRemoteTarget(targetPath) : null;
   const endpoints = await loadRestoreEndpointRows(config, effective);
 
   let tempDir: string | null = null;
@@ -3697,6 +3710,7 @@ async function restoreGitRepoBackupUnlocked(
     } else if (host.kind === 'server') {
       const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
       const serverConfig = normalizeServer(targetServer);
+      const serverTargetPath = remoteTargetPath ?? targetPath;
       let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
       let cleanupIdentity: (() => Promise<void>) | undefined;
       let remoteTmpDir: string | null = null;
@@ -3706,7 +3720,7 @@ async function restoreGitRepoBackupUnlocked(
         const { path: keyPath, cleanup: cleanupKeyFile } =
           await writeTemporarySshIdentityFile(privateKey);
         cleanupIdentity = cleanupKeyFile;
-        await ensureRemoteDirectory(ssh, targetPath);
+        await ensureRemoteDirectory(ssh, serverTargetPath);
 
         const mktemp = await ssh.execCommand(
           'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" mktemp -d /tmp/lazybackup-git-XXXXXX'
@@ -3733,7 +3747,7 @@ async function restoreGitRepoBackupUnlocked(
           scpAvailable,
         });
         const extract = await ssh.execCommand(
-          `tar -xzf ${shellSingleQuote(remoteTar)} -C ${remotePathShellWord(targetPath)}`
+          `tar -xzf ${shellSingleQuote(remoteTar)} -C ${remotePathShellWord(serverTargetPath)}`
         );
         if (
           extract.signal ||
@@ -3745,7 +3759,7 @@ async function restoreGitRepoBackupUnlocked(
           );
         }
         transferLines.push(
-          `Remote Git restore: ${localPath} → ${targetServer.host}:${targetPath}`,
+          `Remote Git restore: ${localPath} → ${targetServer.host}:${serverTargetPath}`,
           `Host: ${targetServer.name}`,
           `Transfer: ${pushed.method}`,
           extract.stdout?.trim() ? `--- tar stdout ---\n${extract.stdout.trim()}` : ''

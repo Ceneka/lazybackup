@@ -1,4 +1,5 @@
 import { resolveLocalBackupPath } from "@/lib/backup/destination"
+import { assertLocalDestinationPath } from "@/lib/backup/local-paths"
 import { subscribeBackupEvents } from "@/lib/events/backup-events"
 import { formatBytes } from "@/lib/utils"
 import { readdir, stat } from "fs/promises"
@@ -43,6 +44,8 @@ export type BackupDestinationSummary = {
   /** When true, destination lives on a remote server — local disk walk was skipped */
   remote?: boolean
   remoteServerName?: string | null
+  /** Local destination refused by the storage-root guard; nothing was walked. */
+  skippedReason?: string
   totalBytes: number
   totalSize: string
   fileCount: number
@@ -418,6 +421,19 @@ export async function getBackupDestinationSummary(options: {
       versions: [],
     },
     topLevel: [],
+  }
+
+  // Never walk an arbitrary local path just because a config names it: the
+  // same roots that bound local *destinations* bound this summary. A legacy or
+  // hand-edited config pointing at `/` gets an empty summary, not a disk scan.
+  try {
+    assertLocalDestinationPath(configuredPath)
+  } catch (error) {
+    return {
+      ...empty,
+      skippedReason:
+        error instanceof Error ? error.message : 'Local destination is not allowed',
+    }
   }
 
   let rootStat

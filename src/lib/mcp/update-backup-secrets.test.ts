@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 type Row = Record<string, unknown> | null
 
 let configFixture: Row = null
+let historyFixture: Row = null
 let extraFindFirstResults: Row[] = []
 let findFirstCalls = 0
 const updates: Array<Record<string, unknown>> = []
@@ -19,7 +20,13 @@ mock.module('@/lib/db', () => ({
           return extraFindFirstResults.shift() ?? configFixture
         },
       },
+      backupHistory: {
+        findFirst: async () => historyFixture,
+      },
     },
+    insert: () => ({
+      values: async () => undefined,
+    }),
     update: () => ({
       set: (values: Record<string, unknown>) => {
         updates.push(values)
@@ -80,7 +87,9 @@ mock.module('@/lib/ssh/exec-remote', () => ({
   execRemoteCommand: async () => ({ exitCode: 0 }),
 }))
 
-const { updateBackupOp } = await import('@/lib/mcp/operations')
+const { createBackupOp, restoreHistoryOp, updateBackupOp } = await import(
+  '@/lib/mcp/operations'
+)
 
 const ctx = { canWrite: true, canRemoteExec: true } as const
 
@@ -138,6 +147,7 @@ function lastUpdate() {
 
 beforeEach(() => {
   configFixture = null
+  historyFixture = null
   extraFindFirstResults = []
   findFirstCalls = 0
   updates.length = 0
@@ -303,6 +313,131 @@ describe('updateBackupOp secret preservation', () => {
     await updateBackupOp(ctx, 'cfg-1', pathConfig())
 
     expect(lastUpdate().instanceBackupPassphrase).toBeNull()
+  })
+})
+
+describe('MCP local source permission', () => {
+  const noExecCtx = { canWrite: true, canRemoteExec: false } as const
+
+  test('create_backup of a local path outside BACKUP_STORAGE_PATH is denied', async () => {
+    const result = await createBackupOp(noExecCtx, {
+      name: 'Secrets',
+      sourceKind: 'local',
+      sourceType: 'path',
+      sourcePath: '/root/.ssh',
+      destinationKind: 'local',
+      destinationPath: '/backups/secrets',
+      schedule: '0 3 * * *',
+    })
+
+    expect('isError' in result).toBe(true)
+    if ('isError' in result) {
+      expect(result.content[0]?.text).toMatch(/remote_exec/)
+    }
+  })
+
+  test('create_backup of a local path inside BACKUP_STORAGE_PATH is allowed', async () => {
+    const result = await createBackupOp(noExecCtx, {
+      name: 'Restored source',
+      sourceKind: 'local',
+      sourceType: 'path',
+      sourcePath: '/backups/restored-src',
+      destinationKind: 'local',
+      destinationPath: '/backups/job',
+      schedule: '0 3 * * *',
+    })
+
+    expect('isError' in result).toBe(false)
+  })
+
+  test('update_backup may edit an existing outside-path config without changing its source', async () => {
+    configFixture = {
+      ...pathConfig({
+        sourceKind: 'local',
+        serverId: null,
+        sourcePath: '/srv/app',
+      }),
+      id: 'cfg-local',
+      dbPassword: null,
+      instanceBackupPassphrase: null,
+      preBackupCommands: null,
+      enabled: false,
+    }
+
+    const result = await updateBackupOp(
+      noExecCtx,
+      'cfg-local',
+      pathConfig({
+        sourceKind: 'local',
+        serverId: null,
+        sourcePath: '/srv/app',
+        destinationPath: '/backups/app-2',
+      })
+    )
+
+    expect('isError' in result).toBe(false)
+    expect(updates).toHaveLength(1)
+  })
+
+  test('update_backup that moves the source outside storage is denied', async () => {
+    configFixture = {
+      ...pathConfig(),
+      id: 'cfg-local',
+      dbPassword: null,
+      instanceBackupPassphrase: null,
+      preBackupCommands: null,
+      enabled: false,
+    }
+
+    const result = await updateBackupOp(
+      noExecCtx,
+      'cfg-local',
+      pathConfig({ sourceKind: 'local', serverId: null, sourcePath: '/etc' })
+    )
+
+    expect('isError' in result).toBe(true)
+    if ('isError' in result) {
+      expect(result.content[0]?.text).toMatch(/remote_exec/)
+    }
+    expect(updates).toHaveLength(0)
+  })
+})
+
+describe('MCP restore retarget permission', () => {
+  const noExecCtx = { canWrite: true, canRemoteExec: false } as const
+
+  test('retargeting a restore is denied; in place is allowed', async () => {
+    configFixture = {
+      ...pathConfig(),
+      id: 'cfg-1',
+      dbPassword: null,
+      instanceBackupPassphrase: null,
+      preBackupCommands: null,
+      enabled: false,
+    }
+    historyFixture = {
+      id: 'h-1',
+      status: 'success',
+      artifactPath: '/backups/app/tree',
+      configSnapshot: null,
+      backupConfig: {
+        ...pathConfig(),
+        id: 'cfg-1',
+      },
+    }
+
+    const blocked = await restoreHistoryOp(noExecCtx, 'h-1', true, {
+      targetPath: '/srv/other',
+    })
+    expect('isError' in blocked).toBe(true)
+    if ('isError' in blocked) {
+      expect(blocked.content[0]?.text).toMatch(/remote_exec/)
+    }
+
+    const allowed = await restoreHistoryOp(noExecCtx, 'h-1', true, {
+      targetPath: '/srv/app',
+    })
+    expect('isError' in allowed).toBe(false)
   })
 })
 

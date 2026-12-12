@@ -13,6 +13,15 @@ type Row = Record<string, unknown> | null;
 let historyFixture: Row = null;
 let captured: Record<string, unknown> | null = null;
 
+const realAuth = await import(`../../../../../lib/auth/index.ts?real=${Date.now()}`);
+
+mock.module('@/lib/auth', () => ({
+  ...realAuth,
+  // The route is reached through the auth middleware in production; these
+  // tests exercise the download itself.
+  resolveAuth: async () => ({ authorized: true, via: 'session' }),
+}));
+
 mock.module('@/lib/db', () => ({
   db: {
     query: {
@@ -58,6 +67,8 @@ afterAll(async () => {
   mock.module('@/lib/backup', () => freshBackup);
   const freshDb = await import(`../../../../../lib/db/index.ts?real=${Date.now()}`);
   mock.module('@/lib/db', () => freshDb);
+  const freshAuth = await import(`../../../../../lib/auth/index.ts?real=${Date.now()}`);
+  mock.module('@/lib/auth', () => freshAuth);
 });
 
 describe('GET /api/history/[id]/download', () => {

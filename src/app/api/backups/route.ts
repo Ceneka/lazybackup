@@ -1,6 +1,7 @@
 import { redactBackup } from '@/lib/api/redact';
 import {
   RemoteExecPermissionError,
+  assertCanBackUpLocalSource,
   assertCanSetPreBackupCommands,
   resolveAuth,
 } from '@/lib/auth';
@@ -9,6 +10,11 @@ import {
   assertBackupConfigReferences,
 } from '@/lib/backup/config-update';
 import { findExactDestinationConflict } from '@/lib/backup/destination-guard';
+import {
+  LocalDestinationInvalidError,
+  assertSavableLocalDestination,
+  localSourceRequiresRemoteExec,
+} from '@/lib/backup/local-paths';
 import { LinkedCopyValidationError } from '@/lib/backup/linked-copy';
 import { assertLinkedCopyRules } from '@/lib/backup/linked-copy-rules';
 import { backupConfigSchema } from '@/lib/backup/schema';
@@ -120,9 +126,14 @@ export async function POST(request: NextRequest) {
     // Validate the request body. Linked copies omit the schedule (the parent
     // triggers them); the schema stores a placeholder for that case.
     const validatedData = backupConfigSchema.parse(body);
+    assertSavableLocalDestination(validatedData);
     await assertLinkedCopyRules(validatedData);
     await assertBackupConfigReferences(validatedData);
     assertCanSetPreBackupCommands(auth, validatedData.preBackupCommands);
+    assertCanBackUpLocalSource(
+      auth,
+      localSourceRequiresRemoteExec(validatedData)
+    );
     await assertTransferServersHaveKeys(validatedData);
 
     const conflictingBackup = await findExactDestinationConflict(
@@ -205,6 +216,10 @@ export async function POST(request: NextRequest) {
     }
 
     if (error instanceof TransferKeyRequiredError) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+
+    if (error instanceof LocalDestinationInvalidError) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 

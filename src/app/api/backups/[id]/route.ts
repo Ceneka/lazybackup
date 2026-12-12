@@ -1,6 +1,7 @@
 import { redactBackup } from '@/lib/api/redact';
 import {
   RemoteExecPermissionError,
+  assertCanBackUpLocalSource,
   assertCanRetargetPreBackupCommands,
   assertCanSetPreBackupCommands,
   resolveAuth,
@@ -11,6 +12,11 @@ import {
   buildBackupConfigUpdate,
 } from '@/lib/backup/config-update';
 import { findExactDestinationConflict } from '@/lib/backup/destination-guard';
+import {
+  LocalDestinationInvalidError,
+  assertSavableLocalDestination,
+  localSourceChangeRequiresRemoteExec,
+} from '@/lib/backup/local-paths';
 import {
   LinkedCopyValidationError,
   copyOfConfigIdChangeIssue,
@@ -163,6 +169,7 @@ export async function PUT(
 
     const { candidate, update } = buildBackupConfigUpdate(existing, input);
 
+    assertSavableLocalDestination(candidate);
     await assertLinkedCopyRules({ ...candidate, copyId: id });
     await assertParentCanKeepCopies({ id, destinationKind: candidate.destinationKind });
 
@@ -170,6 +177,10 @@ export async function PUT(
       auth,
       input.preBackupCommands,
       existing.preBackupCommands
+    );
+    assertCanBackUpLocalSource(
+      auth,
+      localSourceChangeRequiresRemoteExec({ previous: existing, next: candidate })
     );
     const sourceEndpointChanged =
       candidate.sourceKind !== existing.sourceKind ||
@@ -261,6 +272,10 @@ export async function PUT(
     }
 
     if (error instanceof TransferKeyRequiredError) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+
+    if (error instanceof LocalDestinationInvalidError) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 

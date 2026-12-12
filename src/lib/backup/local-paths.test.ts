@@ -3,14 +3,20 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import {
+  LocalDestinationInvalidError,
   allowArbitraryLocalPaths,
   assertLocalDestinationPath,
   assertRestorableLocalTarget,
+  assertRestorableRemoteTarget,
   assertSafePathString,
+  assertSavableLocalDestination,
   confineRelativePath,
   expandLocalPath,
   getAllowedLocalStorageRoots,
   isPathInside,
+  localSourceChangeRequiresRemoteExec,
+  localSourceRequiresRemoteExec,
+  normalizeRestoreTargetPath,
 } from './local-paths';
 
 describe('assertSafePathString', () => {
@@ -137,6 +143,21 @@ describe('assertRestorableLocalTarget', () => {
     );
   });
 
+  test('refuses whole system directories but not their subfolders', () => {
+    process.env.BACKUP_STORAGE_PATH = '/backups';
+    for (const target of ['/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64']) {
+      expect(() => assertRestorableLocalTarget(target)).toThrow(
+        /system directory/
+      );
+    }
+    expect(assertRestorableLocalTarget('/usr/local/share/app')).toBe(
+      path.resolve('/usr/local/share/app')
+    );
+    expect(assertRestorableLocalTarget('/etc/nginx')).toBe(
+      path.resolve('/etc/nginx')
+    );
+  });
+
   test('refuses the storage root and the backup\'s own destination, not other subfolders', () => {
     tmp = path.join(os.tmpdir(), `lbtest-storage-${Date.now()}`);
     process.env.BACKUP_STORAGE_PATH = tmp;
@@ -203,5 +224,184 @@ describe('assertRestorableLocalTarget', () => {
     process.env.HOME = tmp;
     // Restoring a home tree onto $HOME would overwrite .ssh/authorized_keys.
     expect(() => assertRestorableLocalTarget(tmp)).toThrow(/Refusing to restore/);
+  });
+});
+
+describe('local source permission helpers', () => {
+  const prevStorage = process.env.BACKUP_STORAGE_PATH;
+  const prevAllow = process.env.ALLOW_ARBITRARY_LOCAL_PATHS;
+
+  afterEach(() => {
+    if (prevStorage === undefined) delete process.env.BACKUP_STORAGE_PATH;
+    else process.env.BACKUP_STORAGE_PATH = prevStorage;
+    if (prevAllow === undefined) delete process.env.ALLOW_ARBITRARY_LOCAL_PATHS;
+    else process.env.ALLOW_ARBITRARY_LOCAL_PATHS = prevAllow;
+  });
+
+  test('a local path inside BACKUP_STORAGE_PATH is allowed', () => {
+    process.env.BACKUP_STORAGE_PATH = '/backups';
+    expect(
+      localSourceRequiresRemoteExec({ sourceKind: 'local', sourcePath: '/backups/restore-src' })
+    ).toBe(false);
+  });
+
+  test('a local path outside BACKUP_STORAGE_PATH needs remote_exec', () => {
+    process.env.BACKUP_STORAGE_PATH = '/backups';
+    expect(
+      localSourceRequiresRemoteExec({ sourceKind: 'local', sourcePath: '/srv/app/data' })
+    ).toBe(true);
+    expect(
+      localSourceRequiresRemoteExec({ sourceKind: 'local', sourcePath: '/root/.ssh' })
+    ).toBe(true);
+  });
+
+  test('sibling prefixes are not considered inside storage', () => {
+    process.env.BACKUP_STORAGE_PATH = '/backups';
+    expect(
+      localSourceRequiresRemoteExec({ sourceKind: 'local', sourcePath: '/backups-other/x' })
+    ).toBe(true);
+  });
+
+  test('non-local sources and linked copies are ignored', () => {
+    process.env.BACKUP_STORAGE_PATH = '/backups';
+    expect(
+      localSourceRequiresRemoteExec({ sourceKind: 'server', sourcePath: '/srv/app' })
+    ).toBe(false);
+    expect(
+      localSourceRequiresRemoteExec({
+        sourceKind: 'local',
+        sourcePath: 'linked-copy',
+        copyOfConfigId: 'parent-1',
+      })
+    ).toBe(false);
+  });
+
+  test('PUT merge: only a changed local source is checked', () => {
+    process.env.BACKUP_STORAGE_PATH = '/backups';
+    const previous = { sourceKind: 'local', sourcePath: '/srv/app' };
+    // Unrelated edit (source unchanged): no new permission needed.
+    expect(
+      localSourceChangeRequiresRemoteExec({
+        previous,
+        next: { ...previous, sourceKind: 'local' },
+      })
+    ).toBe(false);
+    // Same unchanged source, even though it is outside storage.
+    expect(
+      localSourceChangeRequiresRemoteExec({
+        previous,
+        next: { sourceKind: 'local', sourcePath: '/srv/app' },
+      })
+    ).toBe(false);
+    // Switching to a new outside path is a new read.
+    expect(
+      localSourceChangeRequiresRemoteExec({
+        previous,
+        next: { sourceKind: 'local', sourcePath: '/etc' },
+      })
+    ).toBe(true);
+    // Moving from a server source to an outside local one is a new read too.
+    expect(
+      localSourceChangeRequiresRemoteExec({
+        previous: { sourceKind: 'server', sourcePath: '/srv/app' },
+        next: { sourceKind: 'local', sourcePath: '/srv/app' },
+      })
+    ).toBe(true);
+    // Moving into storage is allowed.
+    expect(
+      localSourceChangeRequiresRemoteExec({
+        previous,
+        next: { sourceKind: 'local', sourcePath: '/backups/src' },
+      })
+    ).toBe(false);
+  });
+});
+
+describe('assertRestorableRemoteTarget', () => {
+  test('normalizes trailing slashes, dot segments and duplicate slashes', () => {
+    expect(normalizeRestoreTargetPath('/srv/app/')).toBe('/srv/app');
+    expect(normalizeRestoreTargetPath('//srv///app/./data')).toBe('/srv/app/data');
+    expect(normalizeRestoreTargetPath('/srv/app/../data')).toBe('/srv/data');
+    expect(normalizeRestoreTargetPath('/')).toBe('/');
+  });
+
+  test('refuses exact system targets and the remote SSH directory', () => {
+    for (const target of [
+      '/',
+      '//',
+      '/dev/',
+      '/proc',
+      '/sys',
+      '/boot',
+      '/run',
+      '/etc/',
+      '/usr',
+      '/bin',
+      '/sbin',
+      '/lib',
+      '/lib64',
+      '/var',
+      '/home',
+      '/root',
+      '/root/.ssh/',
+    ]) {
+      expect(() => assertRestorableRemoteTarget(target)).toThrow(/running system/);
+    }
+  });
+
+  test('allows subfolders of system trees (real recovery targets)', () => {
+    expect(assertRestorableRemoteTarget('/etc/nginx')).toBe('/etc/nginx');
+    expect(assertRestorableRemoteTarget('/usr/local/share/app')).toBe(
+      '/usr/local/share/app'
+    );
+    expect(assertRestorableRemoteTarget('/home/app/data')).toBe('/home/app/data');
+    expect(assertRestorableRemoteTarget('/srv/app//data/')).toBe('/srv/app/data');
+  });
+
+  test('rejects control characters', () => {
+    expect(() => assertRestorableRemoteTarget('/srv/app\nrm -rf /')).toThrow(
+      /invalid characters/
+    );
+  });
+});
+
+describe('assertSavableLocalDestination', () => {
+  const prevStorage = process.env.BACKUP_STORAGE_PATH;
+  const prevAllow = process.env.ALLOW_ARBITRARY_LOCAL_PATHS;
+
+  afterEach(() => {
+    if (prevStorage === undefined) delete process.env.BACKUP_STORAGE_PATH;
+    else process.env.BACKUP_STORAGE_PATH = prevStorage;
+    if (prevAllow === undefined) delete process.env.ALLOW_ARBITRARY_LOCAL_PATHS;
+    else process.env.ALLOW_ARBITRARY_LOCAL_PATHS = prevAllow;
+  });
+
+  test('accepts a local destination under storage and remote destinations', () => {
+    process.env.BACKUP_STORAGE_PATH = '/backups';
+    expect(() =>
+      assertSavableLocalDestination({
+        destinationKind: 'local',
+        destinationPath: '/backups/job',
+      })
+    ).not.toThrow();
+    expect(() =>
+      assertSavableLocalDestination({
+        destinationKind: 's3',
+        destinationPath: 'any/prefix',
+      })
+    ).not.toThrow();
+  });
+
+  test('rejects an outside local destination with a 400-shaped error', () => {
+    process.env.BACKUP_STORAGE_PATH = '/backups';
+    expect(() =>
+      assertSavableLocalDestination({ destinationKind: 'local', destinationPath: '/etc/cron.d' })
+    ).toThrow(LocalDestinationInvalidError);
+    try {
+      assertSavableLocalDestination({ destinationKind: 'local', destinationPath: '/etc/cron.d' });
+    } catch (error) {
+      expect((error as { status?: number }).status).toBe(400);
+      expect((error as Error).message).toMatch(/BACKUP_STORAGE_PATH/);
+    }
   });
 });

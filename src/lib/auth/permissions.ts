@@ -12,6 +12,15 @@ export type AuthPermissionView = {
 export const REMOTE_EXEC_DENIED =
   'API token lacks remote_exec permission. Create a token with “Allow remote command execution” in Settings → API / MCP (or use a browser session).'
 
+export const LOCAL_SOURCE_REMOTE_EXEC_DENIED =
+  'API tokens need the remote_exec permission to back up local paths outside BACKUP_STORAGE_PATH. Create a token with “Allow remote command execution” in Settings → API / MCP (or use a browser session).'
+
+export const READ_ONLY_DOWNLOAD_DENIED =
+  'API token is read_only. Downloading backup contents requires a token without read_only (or a browser session).'
+
+export const RESTORE_RETARGET_DENIED =
+  'API tokens need the remote_exec permission to restore onto a different path, database, volume, or host. Restore in place (omit the target fields and allowRetarget) or use a token with remote_exec (or a browser session).'
+
 export function isApiTokenPermission(value: string): value is ApiTokenPermission {
   return (API_TOKEN_PERMISSIONS as readonly string[]).includes(value)
 }
@@ -171,6 +180,37 @@ export function assertCanSetPreBackupCommands(
   if (!preBackupChangeRequiresRemoteExec(incoming, existing)) return
   if (!authAllowsRemoteExec(auth)) {
     throw new RemoteExecPermissionError()
+  }
+}
+
+/**
+ * Backing up a local path outside BACKUP_STORAGE_PATH reads this host's own
+ * filesystem (instance database, `~/.ssh`, application data) and the artifact
+ * can then be downloaded. Treat it as remote execution.
+ */
+export function assertCanBackUpLocalSource(
+  auth: AuthPermissionView,
+  outsideBackupStorage: boolean
+): void {
+  if (!outsideBackupStorage) return
+  if (!authAllowsRemoteExec(auth)) {
+    throw new RemoteExecPermissionError(LOCAL_SOURCE_REMOTE_EXEC_DENIED)
+  }
+}
+
+/**
+ * A restore that is not the run's original target writes data somewhere the
+ * token's creator did not configure as this job's source (another path, host,
+ * database, or volume). Only remote_exec tokens may do that; in-place restores
+ * stay allowed for plain write tokens.
+ */
+export function assertCanRetargetRestore(
+  auth: AuthPermissionView,
+  retargets: boolean
+): void {
+  if (!retargets) return
+  if (!authAllowsRemoteExec(auth)) {
+    throw new RemoteExecPermissionError(RESTORE_RETARGET_DENIED)
   }
 }
 

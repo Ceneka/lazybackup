@@ -1,13 +1,22 @@
 import { findExactDestinationConflict } from '@/lib/backup/destination-guard'
 import { copyOfConfigIdChangeIssue } from '@/lib/backup/linked-copy'
 import { assertLinkedCopyRules, assertParentCanKeepCopies } from '@/lib/backup/linked-copy-rules'
+import {
+  assertSavableLocalDestination,
+  localSourceChangeRequiresRemoteExec,
+  localSourceRequiresRemoteExec,
+} from '@/lib/backup/local-paths'
+import { restoreRequestIsRetarget } from '@/lib/backup/restore-target'
+import { effectiveRestoreConfig, parseRestoreSnapshot } from '@/lib/backup/restore-snapshot'
 import { backupConfigSchema } from '@/lib/backup/schema'
 import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys'
 import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup'
 import {
   READ_ONLY_DENIED,
   REMOTE_EXEC_DENIED,
+  assertCanBackUpLocalSource,
   assertCanRetargetPreBackupCommands,
+  assertCanRetargetRestore,
   assertCanSetPreBackupCommands,
 } from '@/lib/auth/permissions'
 import { writeAuditLog, type AuditActor } from '@/lib/auth/audit'
@@ -156,6 +165,31 @@ function assertMcpCanRetargetPreBackup(
   )
 }
 
+function assertMcpCanBackUpLocalSource(
+  ctx: McpOpsContext,
+  outsideBackupStorage: boolean
+) {
+  assertCanBackUpLocalSource(
+    {
+      authorized: true,
+      via: ctx.canRemoteExec ? 'session' : 'bearer',
+      apiToken: ctx.canRemoteExec ? undefined : { permissions: [] },
+    },
+    outsideBackupStorage
+  )
+}
+
+function assertMcpCanRetargetRestore(ctx: McpOpsContext, retargets: boolean) {
+  assertCanRetargetRestore(
+    {
+      authorized: true,
+      via: ctx.canRemoteExec ? 'session' : 'bearer',
+      apiToken: ctx.canRemoteExec ? undefined : { permissions: [] },
+    },
+    retargets
+  )
+}
+
 export async function listBackupsOp(_ctx: McpOpsContext) {
   const configs = await db.query.backupConfigs.findMany({
     with: backupWithEndpoints,
@@ -177,8 +211,10 @@ export async function createBackupOp(ctx: McpOpsContext, input: unknown) {
   if (denied) return denied
   return audited(ctx.actor, 'create_backup', undefined, async () => {
     const validatedData = backupConfigSchema.parse(input)
+    assertSavableLocalDestination(validatedData)
     await assertLinkedCopyRules(validatedData)
     assertMcpCanSetPreBackup(ctx, validatedData.preBackupCommands)
+    assertMcpCanBackUpLocalSource(ctx, localSourceRequiresRemoteExec(validatedData))
     await assertTransferServersHaveKeys(validatedData)
     const conflictingBackup = await findExactDestinationConflict(
       validatedData.destinationPath,
@@ -246,6 +282,7 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
         ? { ...rawInput, copyOfConfigId: existing.copyOfConfigId }
         : input
     const validatedData = backupConfigSchema.parse(inputToParse)
+    assertSavableLocalDestination(validatedData)
     await assertLinkedCopyRules({
       ...validatedData,
       copyOfConfigId: existing.copyOfConfigId,
@@ -256,6 +293,10 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
       destinationKind: validatedData.destinationKind,
     })
     assertMcpCanSetPreBackup(ctx, validatedData.preBackupCommands, existing.preBackupCommands)
+    assertMcpCanBackUpLocalSource(
+      ctx,
+      localSourceChangeRequiresRemoteExec({ previous: existing, next: validatedData })
+    )
     const sourceEndpointChanged =
       (validatedData.sourceKind ?? 'server') !== (existing.sourceKind ?? 'server') ||
       (validatedData.serverId ?? null) !== (existing.serverId ?? null)
@@ -516,13 +557,26 @@ export async function restoreHistoryOp(
 
     // The run's frozen type wins: editing a config from path → database must
     // not route an old artifact into a different restore pipeline.
-    const { parseRestoreSnapshot } = await import('@/lib/backup/restore-snapshot')
-    const sourceType =
-      parseRestoreSnapshot(historyEntry.configSnapshot)?.sourceType ||
-      historyEntry.backupConfig?.sourceType ||
-      'path'
+    const effective = effectiveRestoreConfig(
+      parseRestoreSnapshot(historyEntry.configSnapshot),
+      historyEntry.backupConfig ?? { sourcePath: '', destinationPath: '' }
+    )
+    const sourceType = effective.sourceType
     const allowRetarget = Boolean(
       opts.databaseName || opts.volumeName || opts.targetPath || opts.targetServerId
+    )
+    // Bearer tokens without remote_exec may only replay the original target.
+    assertMcpCanRetargetRestore(
+      ctx,
+      restoreRequestIsRetarget(
+        {
+          targetPath: opts.targetPath,
+          targetServerId: opts.targetServerId,
+          databaseName: opts.databaseName,
+          volumeName: opts.volumeName,
+        },
+        effective
+      )
     )
     if (sourceType === 'database') {
       const result = await restoreDatabaseBackup(id, {
