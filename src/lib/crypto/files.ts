@@ -21,14 +21,17 @@ const STREAM_THRESHOLD = 16 * 1024 * 1024; // 16 MiB
 export async function encryptLocalFile(
   inputPath: string,
   recipients: string | string[],
-  outPath?: string
+  outPath?: string,
+  options?: { signal?: AbortSignal }
 ): Promise<{ outPath: string; bytesIn: number; bytesOut: number }> {
   const dest = outPath ?? `${inputPath}.age`;
   const list = Array.isArray(recipients) ? recipients : [recipients];
   const stat = await fs.stat(inputPath);
+  options?.signal?.throwIfAborted();
 
   if (stat.size <= STREAM_THRESHOLD) {
     const result = await encryptFileToPath(inputPath, dest, list);
+    options?.signal?.throwIfAborted();
     return { outPath: dest, ...result };
   }
 
@@ -36,9 +39,22 @@ export async function encryptLocalFile(
   for (const recipient of list) {
     encrypter.addRecipient(recipient);
   }
-  const webIn = Readable.toWeb(createReadStream(inputPath)) as ReadableStream<Uint8Array>;
-  const encryptedStream = await encrypter.encrypt(webIn);
-  await pipeline(Readable.fromWeb(encryptedStream as never), createWriteStream(dest));
+  const inputStream = createReadStream(inputPath);
+  try {
+    const webIn = Readable.toWeb(inputStream) as ReadableStream<Uint8Array>;
+    const encryptedStream = await encrypter.encrypt(webIn);
+    if (options?.signal) {
+      await pipeline(Readable.fromWeb(encryptedStream as never), createWriteStream(dest), {
+        signal: options.signal,
+      });
+    } else {
+      await pipeline(Readable.fromWeb(encryptedStream as never), createWriteStream(dest));
+    }
+  } catch (error) {
+    inputStream.destroy();
+    await fs.unlink(dest).catch(() => {});
+    throw error;
+  }
   const outStat = await fs.stat(dest);
   return { outPath: dest, bytesIn: stat.size, bytesOut: outStat.size };
 }

@@ -23,6 +23,8 @@ function makeExisting(overrides: Partial<BackupConfigRow> = {}): BackupConfigRow
     schedule: '0 0 * * *',
     excludePatterns: '*.log',
     preBackupCommands: 'echo before',
+    postBackupCommands: 'echo after',
+    onFailureCommands: 'echo failed',
     dbEngine: null,
     dbClient: null,
     dbContainer: null,
@@ -35,6 +37,7 @@ function makeExisting(overrides: Partial<BackupConfigRow> = {}): BackupConfigRow
     enableEncryption: false,
     deleteExtraneous: false,
     bandwidthLimitKbps: null,
+    runTimeoutMinutes: null,
     enableVersioning: false,
     versionsToKeep: 5,
     versionRetentionMode: 'count',
@@ -91,10 +94,14 @@ describe('buildBackupConfigUpdate omitted fields', () => {
     const existing = makeExisting({
       excludePatterns: '*.log',
       preBackupCommands: 'echo before',
+      postBackupCommands: 'echo after',
+      onFailureCommands: 'echo failed',
     });
     const { update: patch } = update(existing, { enabled: false });
     expect(patch).not.toHaveProperty('excludePatterns');
     expect(patch).not.toHaveProperty('preBackupCommands');
+    expect(patch).not.toHaveProperty('postBackupCommands');
+    expect(patch).not.toHaveProperty('onFailureCommands');
     expect(patch).not.toHaveProperty('bandwidthLimitKbps');
   });
 });
@@ -113,6 +120,8 @@ describe('buildBackupConfigUpdate explicit fields', () => {
     const { update: patch } = update(existing, {
       excludePatterns: null,
       preBackupCommands: null,
+      postBackupCommands: null,
+      onFailureCommands: null,
       versionsToKeep: null,
       retentionMaxAge: null,
       retentionMaxAgeUnit: null,
@@ -121,6 +130,8 @@ describe('buildBackupConfigUpdate explicit fields', () => {
 
     expect(patch.excludePatterns).toBeNull();
     expect(patch.preBackupCommands).toBeNull();
+    expect(patch.postBackupCommands).toBeNull();
+    expect(patch.onFailureCommands).toBeNull();
     expect(patch.versionsToKeep).toBeNull();
     expect(patch.retentionMaxAge).toBeNull();
     expect(patch.retentionMaxAgeUnit).toBeNull();
@@ -134,6 +145,20 @@ describe('buildBackupConfigUpdate explicit fields', () => {
     expect(update(existing, { bandwidthLimitKbps: 2560 }).update.bandwidthLimitKbps).toBe(2560);
     expect(update(existing, { bandwidthLimitKbps: null }).update.bandwidthLimitKbps).toBeNull();
     expect(update(existing, { bandwidthLimitKbps: '' }).update.bandwidthLimitKbps).toBeNull();
+  });
+
+  test('run time limit merges, clears, and validates its range', () => {
+    const existing = makeExisting({ runTimeoutMinutes: 60 });
+
+    expect(update(existing, { name: 'Renamed' }).update.runTimeoutMinutes).toBeUndefined();
+    expect(update(existing, { runTimeoutMinutes: 90 }).update.runTimeoutMinutes).toBe(90);
+    expect(update(existing, { runTimeoutMinutes: null }).update.runTimeoutMinutes).toBeNull();
+    expect(update(existing, { runTimeoutMinutes: '' }).update.runTimeoutMinutes).toBeNull();
+
+    expect(() => update(existing, { runTimeoutMinutes: 0 })).toThrow();
+    expect(() => update(existing, { runTimeoutMinutes: -5 })).toThrow();
+    expect(() => update(existing, { runTimeoutMinutes: 10081 })).toThrow();
+    expect(() => update(existing, { runTimeoutMinutes: 1.5 })).toThrow();
   });
 
   test('null resets NOT NULL booleans to their documented defaults', () => {
@@ -161,6 +186,8 @@ describe('buildBackupConfigUpdate explicit fields', () => {
       enabled: false,
       versionsToKeep: 12,
       preBackupCommands: 'echo next',
+      postBackupCommands: 'echo next after',
+      onFailureCommands: 'echo next failed',
       excludePatterns: 'node_modules',
       retentionMaxAgeUnit: 'months',
     });
@@ -168,6 +195,8 @@ describe('buildBackupConfigUpdate explicit fields', () => {
     expect(patch.enabled).toBe(false);
     expect(patch.versionsToKeep).toBe(12);
     expect(patch.preBackupCommands).toBe('echo next');
+    expect(patch.postBackupCommands).toBe('echo next after');
+    expect(patch.onFailureCommands).toBe('echo next failed');
     expect(patch.excludePatterns).toBe('node_modules');
     expect(patch.retentionMaxAgeUnit).toBe('months');
   });
@@ -249,6 +278,42 @@ describe('buildBackupConfigUpdate type changes', () => {
 
     const { update: patch } = update(existing, { name: 'Renamed' });
     expect(patch.instanceBackupPassphrase).toBe('passphrase-123');
+  });
+
+  test('a stored instance passphrase satisfies a destination change to a server', () => {
+    const existing = makeExisting({
+      sourceKind: 'local',
+      serverId: null,
+      sourceType: 'lazybackup_instance',
+      sourcePath: 'lazybackup-instance',
+      instanceBackupPassphrase: 'passphrase-123',
+    });
+
+    const { candidate, update: patch } = update(existing, {
+      destinationKind: 'server',
+      destinationServerId: 'srv2',
+      destinationPath: '/srv/backups/lb',
+    });
+    expect(patch.instanceBackupPassphrase).toBe('passphrase-123');
+    expect(candidate.destinationKind).toBe('server');
+  });
+
+  test('changing an instance backup to a non-local destination without a passphrase fails', () => {
+    const existing = makeExisting({
+      sourceKind: 'local',
+      serverId: null,
+      sourceType: 'lazybackup_instance',
+      sourcePath: 'lazybackup-instance',
+      instanceBackupPassphrase: null,
+    });
+
+    expect(() =>
+      update(existing, {
+        destinationKind: 's3',
+        destinationS3ProfileId: 's3p1',
+        destinationPath: 'backups/lb',
+      })
+    ).toThrow(/archive passphrase/);
   });
 
   test('clears a dangling peer id when the destination kind changes', () => {

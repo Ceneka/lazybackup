@@ -9,6 +9,14 @@ process.env.NEXT_RUNTIME = 'nodejs';
 type Row = Record<string, unknown> | null;
 let historyFixture: Row = null;
 
+const realAuth = await import(`../../../../../lib/auth/index.ts?real=${Date.now()}`);
+
+mock.module('@/lib/auth', () => ({
+  ...realAuth,
+  // Middleware authenticated the request; the route checks token permissions.
+  resolveAuth: async () => ({ authorized: true, via: 'session' }),
+}));
+
 mock.module('@/lib/db', () => ({
   db: {
     query: {
@@ -53,6 +61,8 @@ afterAll(async () => {
     `../../../../../lib/backup/index.ts?real=${Date.now()}`
   );
   mock.module('@/lib/backup', () => freshBackup);
+  const freshAuth = await import(`../../../../../lib/auth/index.ts?real=${Date.now()}`);
+  mock.module('@/lib/auth', () => freshAuth);
 });
 
 describe('POST /api/history/[id]/restore — sqlite targets', () => {

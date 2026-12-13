@@ -27,6 +27,7 @@ import {
 } from '@/lib/docker/volumes';
 import { decryptLocalFile, isAgeEncryptedPath, stripAgeExtension } from '@/lib/crypto/files';
 import { requireDecryptIdentities } from '@/lib/crypto/keys';
+import { buildDiskSpacePreflightWarning } from '@/lib/maintenance/disk-space';
 import { downloadPeerObject } from '@/lib/peer/client';
 import { assertFileSha256 } from '@/lib/peer/digest';
 import {
@@ -71,8 +72,9 @@ import {
   sshUserHost,
 } from '@/lib/ssh/rsync';
 import { ensureKnownHostsFile } from '@/lib/ssh/known-hosts';
-import { findLocalLinkDest } from '@/lib/backup/version-dirs';
+import { findLocalLinkDest, formatVersionTimestamp } from '@/lib/backup/version-dirs';
 import { findRemoteLinkDest } from '@/lib/backup/remote-version-dirs';
+import { getAppTimezone } from '@/lib/settings/timezone';
 import { unchangedSkipEligible } from '@/lib/backup/unchanged-skip';
 import { applyDestinationRetention } from '@/lib/backup/retention-apply';
 import {
@@ -89,9 +91,13 @@ import {
   assertLocalDestinationPath,
   assertLocalSourcePath,
   assertRestorableLocalTarget,
+  assertRestorableRemoteTarget,
   confineRelativePath,
-  isUnderBackupStoragePath,
 } from '@/lib/backup/local-paths';
+import {
+  INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
+  instanceBackupNeedsPassphrase,
+} from '@/lib/backup/instance-passphrase';
 import type { RetentionAgeUnit } from './file-retention';
 import { assertCanStartBackup, beginRestore, withBackupStartLock } from './concurrent-run';
 import { assertTransferServersHaveKeys } from './assert-transfer-keys';
@@ -117,9 +123,15 @@ import {
   parseRemotePathKind,
 } from './remote-path-probe';
 import { createBackupHistoryEntry, updateBackupHistoryFailure, updateBackupHistorySuccess } from './history';
+import {
+  acquireRunControl,
+  cancellationErrorFromSignal,
+  type RunControlHandle,
+} from './run-control';
 import { errorSnippet } from './error-snippet';
 import {
   buildSkippedSymlinkWarning,
+  buildLifecycleCommandLog,
   combineBackupLog,
   isArchiveTransferMethod,
   LOG_SECTION,
@@ -130,8 +142,18 @@ import {
   runPreBackupCommands,
   type PreBackupCommandResult,
 } from './pre-backup';
+import {
+  buildLifecycleEnvPrefix,
+  formatLifecycleCommandBudget,
+  formatLifecycleFailureLines,
+  ON_FAILURE_COMMAND_TIMEOUT_MS,
+  POST_BACKUP_COMMAND_TIMEOUT_MS,
+  runLifecycleCommands,
+  type LifecycleCommandExecutor,
+  type LifecycleCommandLabel,
+  type LifecycleCommandStatus,
+} from './lifecycle-commands';
 import { exec, execFile } from 'child_process';
-import dayjs from 'dayjs';
 import { eq } from 'drizzle-orm';
 import * as fs from 'fs/promises';
 import * as os from 'os';
@@ -165,6 +187,10 @@ export type BackupConfigWithEndpoints = {
   schedule: string;
   excludePatterns?: string | null;
   preBackupCommands?: string | null;
+  /** Runs after a successful run; a failing hook never fails the backup. */
+  postBackupCommands?: string | null;
+  /** Runs when a run fails (not on an operator cancel; yes on a time limit). */
+  onFailureCommands?: string | null;
   dbEngine?: 'postgres' | 'mysql' | 'mariadb' | 'sqlite' | null;
   dbClient?: 'native' | 'docker' | null;
   dbContainer?: string | null;
@@ -178,6 +204,8 @@ export type BackupConfigWithEndpoints = {
   deleteExtraneous?: boolean | null;
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null = unlimited. */
   bandwidthLimitKbps?: number | null;
+  /** Optional wall-clock limit in minutes; null/undefined = no limit. */
+  runTimeoutMinutes?: number | null;
   enableVersioning: boolean;
   versionsToKeep?: number | null;
   versionRetentionMode?: 'count' | 'gfs' | null;
@@ -440,6 +468,8 @@ async function pullPathFromServer(options: {
   linkDest?: string | null;
   /** Optional transfer cap in KiB/s. */
   bandwidthLimitKbps?: number | null;
+  /** Abort the transfer (run cancelled). */
+  signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
   const rsh = await sshRshForIdentity(options.server.port, options.keyPath);
@@ -455,7 +485,8 @@ async function pullPathFromServer(options: {
         deleteExtraneous: options.deleteExtraneous,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
-      })
+      }),
+      { signal: options.signal }
     );
     return { stdout: result.stdout, stderr: result.stderr, method: 'rsync' };
   }
@@ -489,6 +520,7 @@ async function pullPathFromServer(options: {
   const scpPromises = [];
 
   for (const filePath of filesToCopy) {
+    options.signal?.throwIfAborted();
     const relative = filePath.replace(/^\.\//, '');
     if (!relative || relative === '.') continue;
 
@@ -507,7 +539,10 @@ async function pullPathFromServer(options: {
     const remoteFilePath = `${options.remotePath.replace(/\/+$/, '')}/${relative}`;
 
     scpPromises.push(
-      runScp([...scpBase, `${remoteUserHost}:${remoteFilePath}`, localFilePath]).then(async () => {
+      runScp(
+        [...scpBase, `${remoteUserHost}:${remoteFilePath}`, localFilePath],
+        { signal: options.signal }
+      ).then(async () => {
         const written = await fs.lstat(localFilePath);
         if (written.isSymbolicLink()) {
           throw new Error(`Refusing symlink created at destination: ${relative}`);
@@ -655,6 +690,8 @@ async function pushPathToServer(options: {
   linkDest?: string | null;
   /** Optional transfer cap in KiB/s. */
   bandwidthLimitKbps?: number | null;
+  /** Abort the transfer (run cancelled). */
+  signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
   await ensureRemoteDirectory(options.ssh, options.remoteDestination);
@@ -675,7 +712,8 @@ async function pushPathToServer(options: {
         deleteExtraneous: options.deleteExtraneous,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
-      })
+      }),
+      { signal: options.signal }
     );
     return { stdout: result.stdout, stderr: result.stderr, method: 'rsync' };
   }
@@ -687,17 +725,20 @@ async function pushPathToServer(options: {
   }
 
   const knownHostsPath = await ensureKnownHostsFile();
-  const result = await runScp([
-    ...buildScpArgv({
-      port: options.server.port,
-      keyPath: options.keyPath,
-      knownHostsPath,
-      recursive: true,
-      bandwidthLimitKbps: options.bandwidthLimitKbps,
-    }),
-    source,
-    remoteTarget,
-  ]);
+  const result = await runScp(
+    [
+      ...buildScpArgv({
+        port: options.server.port,
+        keyPath: options.keyPath,
+        knownHostsPath,
+        recursive: true,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
+      }),
+      source,
+      remoteTarget,
+    ],
+    { signal: options.signal }
+  );
   return { stdout: result.stdout, stderr: result.stderr, method: 'scp' };
 }
 
@@ -707,7 +748,8 @@ async function localPathCopy(
   excludePatterns: string[],
   deleteExtraneous?: boolean,
   linkDest?: string | null,
-  bandwidthLimitKbps?: number | null
+  bandwidthLimitKbps?: number | null,
+  signal?: AbortSignal
 ): Promise<{ stdout: string; stderr: string }> {
   await fs.mkdir(destinationPath, { recursive: true });
   const source = sourcePath.endsWith('/') ? sourcePath : `${sourcePath}/`;
@@ -719,7 +761,8 @@ async function localPathCopy(
       deleteExtraneous,
       linkDest,
       bandwidthLimitKbps,
-    })
+    }),
+    { signal }
   );
 }
 
@@ -781,6 +824,7 @@ async function relayServerToServer(
     bandwidthLimitKbps?: number | null;
     sourceSsh: Awaited<ReturnType<typeof connectToServer>>;
     destSsh: Awaited<ReturnType<typeof connectToServer>>;
+    signal?: AbortSignal;
   },
   deps: S2sTransferDeps
 ): Promise<{ stdout: string; stderr: string }> {
@@ -800,11 +844,13 @@ async function relayServerToServer(
         keyPath: sourceKeyPath,
         excludePatterns: options.excludePatterns,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
+        signal: options.signal,
       });
     } finally {
       await cleanupSourceKey();
     }
 
+    options.signal?.throwIfAborted();
     const destKey = await deps.resolveKey(destConfig);
     const { path: destKeyPath, cleanup: cleanupDestKey } =
       await deps.writeIdentity(destKey);
@@ -819,6 +865,7 @@ async function relayServerToServer(
         deleteExtraneous: options.deleteExtraneous,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
+        signal: options.signal,
       });
       return { stdout: push.stdout, stderr: push.stderr };
     } finally {
@@ -848,10 +895,13 @@ export async function transferServerToServer(
     deleteExtraneous?: boolean;
     linkDest?: string | null;
     bandwidthLimitKbps?: number | null;
+    /** Abort the relay legs (run cancelled); the direct remote rsync cannot be killed. */
+    signal?: AbortSignal;
   },
   deps: S2sTransferDeps = defaultS2sTransferDeps
 ): Promise<ServerToServerTransferResult> {
   const destHostPort = `${options.destServer.host}:${options.destServer.port}`;
+  options.signal?.throwIfAborted();
   const sourceSsh = await deps.connectToServer(normalizeServer(options.sourceServer));
   const destSsh = await deps.connectToServer(normalizeServer(options.destServer));
 
@@ -866,6 +916,7 @@ export async function transferServerToServer(
       relayReason: string,
       extraDetail?: string
     ): Promise<ServerToServerTransferResult> => {
+      options.signal?.throwIfAborted();
       const relay = await relayServerToServer(
         {
           ...options,
@@ -956,6 +1007,8 @@ export async function transferServerToServer(
         stderr: result.stderr,
       };
     } catch (directError) {
+      // A cancelled run must not fall back to the relay and keep transferring.
+      options.signal?.throwIfAborted();
       const detail =
         errorSnippet(
           directError instanceof Error ? directError.message : String(directError)
@@ -1008,6 +1061,241 @@ function landProvenanceOf(landed: LandProvenance): LandProvenance {
   };
 }
 
+type HookSshSession = Awaited<ReturnType<typeof connectToServer>>;
+
+const LIFECYCLE_HOOK_SECTIONS: Record<LifecycleCommandLabel, string> = {
+  'post-backup': LOG_SECTION.postBackup,
+  'on-failure': LOG_SECTION.onFailure,
+};
+
+const LIFECYCLE_HOOK_TITLES: Record<LifecycleCommandLabel, string> = {
+  'post-backup': 'Post-backup',
+  'on-failure': 'On-failure',
+};
+
+/** Hook output can be chatty; keep more than exec's 1 MiB default. */
+const LIFECYCLE_COMMAND_MAX_BUFFER = 4 * 1024 * 1024;
+
+/**
+ * Why this backup must not run pre/post/on-failure commands, or null when it
+ * can. A linked copy has no source of its own (its commands are placeholders),
+ * S3/Git sources have no shell host, and an instance backup must never execute
+ * commands against the data it is packing.
+ */
+export function lifecycleHookSkipReason(config: {
+  sourceKind?: 'local' | 'server' | 's3' | 'git' | null;
+  sourceType?:
+    | 'path'
+    | 'docker_volume'
+    | 'database'
+    | 'lazybackup_instance'
+    | 'git_repo'
+    | null;
+  copyOfConfigId?: string | null;
+  linkedCopy?: unknown;
+}): string | null {
+  if (config.copyOfConfigId || config.linkedCopy) {
+    return 'linked copies have no source of their own';
+  }
+  const sourceKind = config.sourceKind || 'server';
+  const sourceType = config.sourceType || 'path';
+  if (!shouldRunPreBackupCommands(sourceKind, sourceType)) {
+    if (sourceKind === 's3' || sourceKind === 'git') {
+      return `${sourceKind === 's3' ? 'S3' : 'Git'} sources have no shell host`;
+    }
+    return 'instance backups never run shell commands against the packed data';
+  }
+  return null;
+}
+
+export function shouldRunLifecycleCommands(config: {
+  sourceKind?: 'local' | 'server' | 's3' | 'git' | null;
+  sourceType?:
+    | 'path'
+    | 'docker_volume'
+    | 'database'
+    | 'lazybackup_instance'
+    | 'git_repo'
+    | null;
+  copyOfConfigId?: string | null;
+  linkedCopy?: unknown;
+}): boolean {
+  return lifecycleHookSkipReason(config) === null;
+}
+
+/**
+ * Abort signal for one hook command: the caller's signal (a post-backup hook
+ * follows the run) plus a hard per-command timeout.
+ */
+function lifecycleHookAbortSignal(
+  timeoutMs: number,
+  parent?: AbortSignal
+): AbortSignal {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error(`timed out after ${timeoutMs} ms`)),
+    Math.max(1, timeoutMs)
+  );
+  (timer as unknown as { unref?: () => void }).unref?.();
+  if (parent) {
+    if (parent.aborted) controller.abort(parent.reason);
+    else parent.addEventListener('abort', () => controller.abort(parent.reason), { once: true });
+  }
+  return controller.signal;
+}
+
+/**
+ * Same execution host as pre-backup commands: this host's shell, or the source
+ * server over SSH. Reuses an open source session when there is one (the run
+ * already connected for pre-backup/transfers) and closes the one it opened.
+ */
+async function prepareLifecycleHookSession(options: {
+  config: BackupConfigWithEndpoints;
+  sourceKind: 'local' | 'server' | 's3' | 'git';
+  sourceSsh: HookSshSession | null;
+  signal?: AbortSignal;
+}): Promise<{ execute: LifecycleCommandExecutor; dispose: () => Promise<void> }> {
+  if (options.sourceKind === 'server' && options.config.server) {
+    const reused = options.sourceSsh;
+    const ssh = reused ?? (await connectToServer(normalizeServer(options.config.server)));
+    return {
+      execute: async (command, { timeoutMs }) => {
+        const result = await ssh.execCommand(command, {
+          signal: lifecycleHookAbortSignal(timeoutMs, options.signal),
+        });
+        return {
+          stdout: result.stdout || '',
+          stderr: result.stderr || '',
+          code: result.code,
+        };
+      },
+      dispose: async () => {
+        if (!reused) ssh.dispose();
+      },
+    };
+  }
+
+  return {
+    execute: async (command, { timeoutMs }) => {
+      const result = await execAsync(command, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        timeout: Math.max(1, timeoutMs),
+        maxBuffer: LIFECYCLE_COMMAND_MAX_BUFFER,
+      });
+      return {
+        stdout: String(result.stdout || ''),
+        stderr: String(result.stderr || ''),
+        code: 0,
+      };
+    },
+    dispose: async () => {},
+  };
+}
+
+/** Race a hook against its budget so it can never keep a run open forever. */
+async function runLifecycleHookWithBudget(
+  work: Promise<string>,
+  budgetMs: number,
+  onTimeout: () => string
+): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<string>((resolve) => {
+    timer = setTimeout(() => resolve(onTimeout()), budgetMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Run a configured post-backup / on-failure hook and return the log block to
+ * append. Never throws: a broken hook is data-safety-neutral and must not
+ * change the run's outcome.
+ */
+async function runConfiguredLifecycleHook(options: {
+  config: BackupConfigWithEndpoints;
+  kind: 'postBackup' | 'onFailure';
+  historyId: string;
+  status: LifecycleCommandStatus;
+  artifactPath: string;
+  errorMessage?: string | null;
+  sourceSsh: HookSshSession | null;
+  signal?: AbortSignal;
+}): Promise<string> {
+  const commandsText = (
+    options.kind === 'postBackup'
+      ? options.config.postBackupCommands
+      : options.config.onFailureCommands
+  )?.trim();
+  if (!commandsText) return '';
+
+  const label: LifecycleCommandLabel =
+    options.kind === 'postBackup' ? 'post-backup' : 'on-failure';
+  const section = LIFECYCLE_HOOK_SECTIONS[label];
+  const title = LIFECYCLE_HOOK_TITLES[label];
+
+  const skipReason = lifecycleHookSkipReason(options.config);
+  if (skipReason) {
+    return buildLifecycleCommandLog(section, [
+      `${title} commands skipped: ${skipReason}`,
+    ]);
+  }
+
+  const budgetMs =
+    label === 'post-backup'
+      ? POST_BACKUP_COMMAND_TIMEOUT_MS
+      : ON_FAILURE_COMMAND_TIMEOUT_MS;
+  const sourceKind = options.config.sourceKind || 'server';
+  const envPrefix = buildLifecycleEnvPrefix({
+    backupId: options.config.id,
+    backupName: options.config.name,
+    historyId: options.historyId,
+    status: options.status,
+    artifactPath: options.artifactPath,
+    errorMessage: options.errorMessage,
+  });
+
+  const work = (async () => {
+    const session = await prepareLifecycleHookSession({
+      config: options.config,
+      sourceKind,
+      sourceSsh: options.sourceSsh,
+      signal: options.signal,
+    });
+    try {
+      const run = await runLifecycleCommands({
+        commandsText,
+        execute: session.execute,
+        envPrefix,
+        label,
+        budgetMs,
+      });
+      const failureLines = formatLifecycleFailureLines(label, run.failures);
+      const body = [run.log, failureLines].filter(Boolean).join('\n\n');
+      return body ? buildLifecycleCommandLog(section, [body]) : '';
+    } finally {
+      await session.dispose().catch(() => {});
+    }
+  })().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    const snippet = errorSnippet(message) || message;
+    return buildLifecycleCommandLog(section, [
+      `${title} commands could not run: ${snippet}`,
+    ]);
+  });
+
+  return runLifecycleHookWithBudget(work, budgetMs, () =>
+    buildLifecycleCommandLog(section, [
+      `${title} commands stopped after ${formatLifecycleCommandBudget(
+        budgetMs
+      )}: time limit reached; their output was not recorded`,
+    ])
+  );
+}
+
 /**
  * Execute a backup based on its configuration
  */
@@ -1017,6 +1305,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   let cleanupIdentity: (() => Promise<void>) | undefined;
   let cleanupDestIdentity: (() => Promise<void>) | undefined;
   let preBackupLog = '';
+  /** Current artifact path (function scope so a failed run can pass LB_ARTIFACT). */
+  let artifactPath = '';
   let localDbTmpDir: string | null = null;
   let localDockerTmpDir: string | null = null;
   const encryptTmpPaths: string[] = [];
@@ -1028,10 +1318,19 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   let transferModeReason: string | null = null;
   /** One log line when this run is bandwidth-limited (empty otherwise). */
   let bandwidthLog = '';
+  /** One `Low disk space:` block when this host is tight on space (never fatal). */
+  let diskSpaceLog = '';
   /** Linked copy run: names the parent run at the top of the log. */
   const linkedCopyLogHeader = config.linkedCopy
     ? buildLinkedCopyLogHeader(config.linkedCopy)
     : '';
+  // Register for cancellation/time limits (reused when an enclosing linked
+  // copy runner already registered this history id). The signal is threaded
+  // into the child processes below; `finally` removes the registration.
+  const runControl: RunControlHandle = acquireRunControl(historyId, {
+    timeoutMinutes: config.runTimeoutMinutes ?? null,
+  });
+  const signal = runControl.signal;
 
   try {
     console.log(`Starting backup: ${config.name} (${historyId})`);
@@ -1047,7 +1346,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     const excludePatterns = config.excludePatterns
       ? config.excludePatterns.split('\n').filter(Boolean)
       : [];
-    const timestamp = dayjs().format('YYYY-MM-DD_HH-mm-ss');
+    const timestamp = formatVersionTimestamp(new Date(), await getAppTimezone());
     // Optional per-backup cap (KiB/s). Restores never pass it, so they stay
     // unlimited; backups apply it to every network leg below.
     const bandwidthLimitKbps = config.bandwidthLimitKbps ?? null;
@@ -1114,6 +1413,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       destinationServer: config.destinationServer,
     });
 
+    // Preflight only: warn in the log when this host (or a local destination)
+    // cannot hold twice the last successful run. Never aborts a backup.
+    diskSpaceLog = await buildDiskSpacePreflightWarning({
+      id: config.id,
+      destinationKind,
+      destinationPath: config.destinationPath,
+    }).catch(() => '');
+
     const isPeerDestination = destinationKind === 'peer';
     // Instance archives are protected by their passphrase wrap; never age-vault encrypted.
     const enableEncryption =
@@ -1164,8 +1471,12 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         };
       } else {
         executePreBackupCommand = async (command) => {
-          const result = await execAsync(command);
-          return { stdout: result.stdout || '', stderr: result.stderr || '', code: 0 };
+          const result = await execAsync(command, signal ? { signal } : undefined);
+          return {
+            stdout: String(result.stdout || ''),
+            stderr: String(result.stderr || ''),
+            code: 0,
+          };
         };
       }
 
@@ -1180,6 +1491,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       }
     }
 
+    signal.throwIfAborted();
     // Resolve destination path (with optional versioning subdir). The prep
     // helper also allocates the version folder and knows how to remove it when
     // this run never lands (a failed run must not consume a retention slot).
@@ -1219,7 +1531,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     let mailboxPending = false;
     let artifactSha256: string | undefined;
     let landProvenance: LandProvenance = {};
-    let artifactPath =
+    artifactPath =
       destinationKind === 'local'
         ? localDestination!
         : destinationKind === 'server'
@@ -1230,23 +1542,24 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
     // --- LazyBackup instance meta-backup ---
     if (sourceType === 'lazybackup_instance') {
-      const passphrase = config.instanceBackupPassphrase?.trim();
-      const destIsLocalStorage =
-        destinationKind === 'local' &&
-        localDestination !== null &&
-        isUnderBackupStoragePath(localDestination);
-      if (!passphrase && (destinationKind === 'peer' || !destIsLocalStorage)) {
-        throw new Error(
-          'Instance meta-backup to a non-local destination requires a passphrase wrap (or a local destination under BACKUP_STORAGE_PATH).'
-        );
+      if (
+        instanceBackupNeedsPassphrase({
+          instanceBackupPassphrase: config.instanceBackupPassphrase,
+          destinationKind,
+          localDestination,
+        })
+      ) {
+        throw new Error(INSTANCE_PASSPHRASE_REQUIRED_MESSAGE);
       }
       const packed = await packLazybackupInstance({
         passphrase: config.instanceBackupPassphrase,
         archiveBaseName: `lazybackup-instance-${timestamp}`,
+        signal,
       });
       encryptTmpPaths.push(packed.tmpDir);
       const selfTestLine = packed.selfTest ? formatArchiveSelfTest(packed.selfTest) : '';
 
+      signal.throwIfAborted();
       const landed = await landLocalFileArtifact({
         localFilePath: packed.localPath,
         archiveName: packed.archiveName,
@@ -1261,6 +1574,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         peerPrefix: peerPrefix || '',
         clearStalePeerDeletes: true,
         bandwidthLimitKbps,
+        signal,
       });
       if (landed.cleanupDestIdentity) {
         cleanupDestIdentity = landed.cleanupDestIdentity;
@@ -1296,6 +1610,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         url: repo.url,
         keyContent,
         archiveBaseName: slugifyArchiveBase(repo.name || config.name || 'git-mirror'),
+        signal,
       });
       encryptTmpPaths.push(packed.tmpDir);
       const gitSelfTest = await verifyArchiveSelfTest(packed.localPath, packed.archiveName);
@@ -1311,6 +1626,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           enableEncryption: true,
           archiveName: packed.archiveName,
           localPath: packed.localPath,
+          signal,
         });
         encryptTmpPaths.push(...materialized.tmpPaths);
         landPath = materialized.localPath;
@@ -1319,6 +1635,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         landSourceSha256 = materialized.sourceSha256;
       }
 
+      signal.throwIfAborted();
       const landed = await landLocalFileArtifact({
         localFilePath: landPath,
         archiveName: landName,
@@ -1334,6 +1651,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         clearStalePeerDeletes: true,
         bandwidthLimitKbps,
         unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+        signal,
       });
       if (landed.cleanupDestIdentity) {
         cleanupDestIdentity = landed.cleanupDestIdentity;
@@ -1385,6 +1703,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         if (sourceKind === 'local') {
           const packed = await packDatabaseDumpLocal(dbConn, {
             outputPath: directLanding?.outputPath,
+            signal,
           });
           localDbTmpDir = packed.tmpDir;
           packedLocalPath = packed.archivePath;
@@ -1424,6 +1743,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               identityKeyPath: keyPath,
             },
             bandwidthLimitKbps,
+            signal,
           });
           packedLocalPath = packed.archivePath;
           packBytes = packed.bytes;
@@ -1435,6 +1755,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         // the rename, so a broken dump never appears under the final name.
         const dbSelfTest = await verifyArchiveSelfTest(packedLocalPath, archiveName);
         selfTestLine = dbSelfTest ? formatArchiveSelfTest(dbSelfTest) : '';
+        signal.throwIfAborted();
 
         // Converge every database run on the same local-artifact landing path as
         // volume archives (age, S3, peer/mailbox, SSH destination, unchanged skip).
@@ -1448,6 +1769,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             enableEncryption: true,
             archiveName,
             localPath: packedLocalPath,
+            signal,
           });
           encryptTmpPaths.push(...materialized.tmpPaths);
           landPath = materialized.localPath;
@@ -1455,6 +1777,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           encrypted = materialized.encrypted;
           landSourceSha256 = materialized.sourceSha256;
         }
+        signal.throwIfAborted();
         landed = directLanding
           ? await directLanding.commit()
           : await landLocalFileArtifact({
@@ -1472,6 +1795,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               clearStalePeerDeletes: true,
               bandwidthLimitKbps,
               unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+              signal,
             });
         landedEncrypted = encrypted;
       } catch (error) {
@@ -1549,7 +1873,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             config.sourcePath,
             excludePatterns,
             undefined,
-            { outputPath: directLanding?.outputPath }
+            { outputPath: directLanding?.outputPath, signal }
           );
           localDockerTmpDir = packed.localTmpDir;
           packedLocalPath = packed.localArchivePath;
@@ -1590,6 +1914,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             excludePatterns,
             hostLabel: volumeHostLabel,
             bandwidthLimitKbps,
+            signal,
           });
           packedLocalPath = packed.localArchivePath;
           packBytes = packed.bytes;
@@ -1601,6 +1926,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         // before encryption/rename, so a truncated volume tar fails the run.
         const volumeSelfTest = await verifyArchiveSelfTest(packedLocalPath, archiveName);
         selfTestLine = volumeSelfTest ? formatArchiveSelfTest(volumeSelfTest) : '';
+        signal.throwIfAborted();
 
         let landPath = packedLocalPath;
         let landName = archiveName;
@@ -1612,6 +1938,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             enableEncryption: true,
             archiveName,
             localPath: packedLocalPath,
+            signal,
           });
           encryptTmpPaths.push(...materialized.tmpPaths);
           landPath = materialized.localPath;
@@ -1619,6 +1946,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           encrypted = materialized.encrypted;
           landSourceSha256 = materialized.sourceSha256;
         }
+        signal.throwIfAborted();
         landed = directLanding
           ? await directLanding.commit()
           : await landLocalFileArtifact({
@@ -1636,6 +1964,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               clearStalePeerDeletes: true,
               bandwidthLimitKbps,
               unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+              signal,
             });
         landedEncrypted = encrypted;
       } catch (error) {
@@ -1707,12 +2036,15 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           keyPath,
           excludePatterns,
           bandwidthLimitKbps,
+          signal,
         });
       } else if (sourceKind === 's3' && s3SourceProfile) {
         pathTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-s3src-'));
         encryptTmpPaths.push(pathTmpDir);
         localSourceDir = pathTmpDir;
-        await downloadPrefix(s3SourceProfile, normalizeS3Prefix(config.sourcePath), pathTmpDir);
+        await downloadPrefix(s3SourceProfile, normalizeS3Prefix(config.sourcePath), pathTmpDir, {
+          signal,
+        });
       } else {
         throw new Error('Unsupported source for encrypted path backup');
       }
@@ -1724,9 +2056,11 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         archiveBaseName: archiveBase,
         enableEncryption: true,
         excludePatterns,
+        signal,
       });
       encryptTmpPaths.push(packed.tmpDir);
 
+      signal.throwIfAborted();
       const landed = await landLocalFileArtifact({
         localFilePath: packed.localPath,
         archiveName: packed.archiveName,
@@ -1742,6 +2076,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         clearStalePeerDeletes: true,
         bandwidthLimitKbps,
         unchangedSkip: unchangedSkipFor(packed.encrypted, packed.sourceSha256),
+        signal,
       });
       if (landed.cleanupDestIdentity) {
         cleanupDestIdentity = landed.cleanupDestIdentity;
@@ -1781,7 +2116,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         excludePatterns,
         deleteExtraneous,
         linkDest,
-        bandwidthLimitKbps
+        bandwidthLimitKbps,
+        signal
       );
       usedMethod = 'local-rsync';
       artifactPath = localDestination;
@@ -1805,6 +2141,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         deleteExtraneous,
         linkDest,
         bandwidthLimitKbps,
+        signal,
       });
       backupResult = push;
       usedMethod = `push-${push.method}`;
@@ -1827,6 +2164,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         deleteExtraneous,
         linkDest,
         bandwidthLimitKbps,
+        signal,
       });
       backupResult = pull;
       usedMethod = pull.method;
@@ -1857,6 +2195,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         deleteExtraneous,
         linkDest,
         bandwidthLimitKbps,
+        signal,
       });
       backupResult = { stdout: transfer.stdout, stderr: transfer.stderr };
       usedMethod = `s2s-${transfer.mode}`;
@@ -1867,6 +2206,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const localSource = expandLocalPath(config.sourcePath);
       const uploaded = await uploadDirectory(s3DestProfile, localSource, s3DestinationPrefix, {
         bandwidthLimitKbps,
+        signal,
       });
       usedMethod = 'local-s3';
       artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
@@ -1905,9 +2245,11 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           keyPath,
           excludePatterns,
           bandwidthLimitKbps,
+          signal,
         });
         const uploaded = await uploadDirectory(s3DestProfile, relayDir, s3DestinationPrefix, {
           bandwidthLimitKbps,
+          signal,
         });
         usedMethod = 'server-s3';
         artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
@@ -1929,7 +2271,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       }
     } else if (sourceKind === 's3' && destinationKind === 'local' && s3SourceProfile && localDestination) {
       const sourcePrefix = normalizeS3Prefix(config.sourcePath);
-      const downloaded = await downloadPrefix(s3SourceProfile, sourcePrefix, localDestination);
+      const downloaded = await downloadPrefix(s3SourceProfile, sourcePrefix, localDestination, {
+        signal,
+      });
       usedMethod = 's3-local';
       artifactPath = localDestination;
       backupResult = {
@@ -1951,7 +2295,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const sourcePrefix = normalizeS3Prefix(config.sourcePath);
       const relayDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-s3-'));
       try {
-        const downloaded = await downloadPrefix(s3SourceProfile, sourcePrefix, relayDir);
+        const downloaded = await downloadPrefix(s3SourceProfile, sourcePrefix, relayDir, {
+          signal,
+        });
         if (!destSsh) {
           destSsh = await connectToServer(normalizeServer(config.destinationServer));
         }
@@ -1968,6 +2314,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           excludePatterns,
           linkDest,
           bandwidthLimitKbps,
+          signal,
         });
         usedMethod = 's3-server';
         artifactPath = remoteDestination;
@@ -1995,9 +2342,12 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const sourcePrefix = normalizeS3Prefix(config.sourcePath);
       const relayDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-s3-'));
       try {
-        const downloaded = await downloadPrefix(s3SourceProfile, sourcePrefix, relayDir);
+        const downloaded = await downloadPrefix(s3SourceProfile, sourcePrefix, relayDir, {
+          signal,
+        });
         const uploaded = await uploadDirectory(s3DestProfile, relayDir, s3DestinationPrefix, {
           bandwidthLimitKbps,
+          signal,
         });
         usedMethod = 's3-s3';
         artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
@@ -2058,6 +2408,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
     console.log(`Backup completed for ${config.name} using ${usedMethod}`);
 
+    // A cancel that arrived during the transfer stops here: the artifact was
+    // written but retention must not run for a run the operator stopped.
+    signal.throwIfAborted();
+
     // Version / file retention (shared with linked copies)
     const retention = await applyDestinationRetention({
       config,
@@ -2113,14 +2467,28 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       }
     }
 
+    // Post-backup commands run once the artifact is landed and retention ran,
+    // before the success row is finalised so their output lands in the run log.
+    // A failing hook never changes the outcome: the data is already safe.
+    const postBackupLog = await runConfiguredLifecycleHook({
+      config,
+      kind: 'postBackup',
+      historyId,
+      status: 'success',
+      artifactPath,
+      sourceSsh,
+      signal,
+    });
+
     await updateBackupHistorySuccess(historyId, {
       ...parsedOutput,
       logOutput: combineBackupLog(
         [linkedCopyLogHeader, preBackupLog].filter(Boolean).join('\n\n'),
-        [bandwidthLog, backupResult.stdout].filter(Boolean).join('\n'),
+        [bandwidthLog, diskSpaceLog, backupResult.stdout].filter(Boolean).join('\n'),
         transferLogMethod(usedMethod),
         fileRetentionLog,
-        backupResult.stderr
+        backupResult.stderr,
+        postBackupLog
       ),
       artifactPath,
       artifactSha256,
@@ -2164,27 +2532,63 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     if (localDockerTmpDir) {
       await cleanupLocalDockerTmpDir(localDockerTmpDir).catch(() => {});
     }
+    // A user cancel / time limit aborts child processes, whose raw error only
+    // says "signal SIGTERM". Store the meaningful reason instead, and keep the
+    // interrupted stage's stderr in the log.
+    const cancellation = cancellationErrorFromSignal(signal);
+    const failureMessage =
+      cancellation?.message ?? (error instanceof Error ? error.message : 'Unknown error');
+    const interruptDetail =
+      cancellation && error instanceof Error && error.message !== failureMessage
+        ? `--- interrupted ---\n${error.message}`
+        : '';
     // Keep the transfer mode in the failure log too (the tail is what survives
     // the cap); the column is set independently in updateBackupHistoryFailure.
     const transferLog = transferMode
       ? transferModeSummary(transferMode, transferModeReason ?? undefined)
       : '';
-    const failureLog = [linkedCopyLogHeader, preBackupLog, bandwidthLog, transferLog]
+    // On-failure commands add context to the failed row. An operator cancel is
+    // deliberate and skips them; a time limit still runs them. Never throws,
+    // and its short budget cannot delay the failure write/webhook.
+    const onFailureLog =
+      cancellation?.reason === 'user'
+        ? ''
+        : await runConfiguredLifecycleHook({
+            config,
+            kind: 'onFailure',
+            historyId,
+            status: 'failed',
+            artifactPath: landed ? artifactPath : '',
+            errorMessage: failureMessage,
+            sourceSsh,
+          });
+    const failureLog = [
+      linkedCopyLogHeader,
+      preBackupLog,
+      diskSpaceLog,
+      bandwidthLog,
+      transferLog,
+      cancellation?.message ?? '',
+      interruptDetail,
+      onFailureLog,
+    ]
       .filter(Boolean)
       .join('\n\n');
-    await updateBackupHistoryFailure(
-      historyId,
-      error instanceof Error ? error.message : 'Unknown error',
-      {
-        ...(failureLog ? { logOutput: failureLog } : {}),
-        configId: config.id,
-        backupName: config.name,
-        transferMode,
-        transferModeReason,
-      }
-    );
-    throw error;
+    await updateBackupHistoryFailure(historyId, failureMessage, {
+      ...(failureLog ? { logOutput: failureLog } : {}),
+      configId: config.id,
+      backupName: config.name,
+      transferMode,
+      transferModeReason,
+      // An operator stopping a run is deliberate: no failure webhook. A time
+      // limit is a real failure and still notifies.
+      notify: cancellation?.reason !== 'user',
+    });
+    throw cancellation ?? error;
   } finally {
+    if (runControl.owned) {
+      runControl.finish();
+    }
     for (const p of encryptTmpPaths) {
       await fs.rm(p, { recursive: true, force: true }).catch(() => {});
     }
@@ -2297,6 +2701,25 @@ export async function executeLinkedCopy(
   historyId: string,
   parent: LinkedCopyParentRun
 ): Promise<void> {
+  // The copy registers itself; a path transfer delegated to executeBackup
+  // reuses this registration, so cancelling the copy kills the delegated run.
+  const runControl = acquireRunControl(historyId, {
+    timeoutMinutes: copyConfig.runTimeoutMinutes ?? null,
+  });
+  const signal = runControl.signal;
+  try {
+    await executeLinkedCopyWithSignal(copyConfig, historyId, parent, signal);
+  } finally {
+    if (runControl.owned) runControl.finish();
+  }
+}
+
+async function executeLinkedCopyWithSignal(
+  copyConfig: BackupConfigWithEndpoints,
+  historyId: string,
+  parent: LinkedCopyParentRun,
+  signal: AbortSignal
+): Promise<void> {
   const parentDestination = linkedCopyParentDestination(parent);
   const parentSourceType =
     parent.parentSnapshot?.sourceType ?? parent.parentConfig.sourceType ?? 'path';
@@ -2361,6 +2784,8 @@ export async function executeLinkedCopy(
       sourceType: 'path',
       sourcePath: source.sourcePath,
       preBackupCommands: null,
+      postBackupCommands: null,
+      onFailureCommands: null,
       excludePatterns: null,
       deleteExtraneous: false,
       linkedCopy: linkInfo,
@@ -2380,7 +2805,8 @@ export async function executeLinkedCopy(
     parentSourceType,
     linkInfo,
     parentDestination,
-    parentEndpoints
+    parentEndpoints,
+    signal
   );
 }
 
@@ -2391,7 +2817,8 @@ async function executeLinkedCopyArchive(
   parentSourceType: string,
   linkInfo: LinkedCopyLogInfo,
   parentDestination: LinkedCopyParentDestination,
-  parentEndpoints: LinkedCopyParentEndpoints
+  parentEndpoints: LinkedCopyParentEndpoints,
+  signal: AbortSignal
 ): Promise<void> {
   if (process.env.NEXT_RUNTIME !== 'nodejs') {
     throw new Error('Not in Node.js environment');
@@ -2442,7 +2869,7 @@ async function executeLinkedCopyArchive(
     resolvedTempDir = resolved.tempDir;
     const archiveName = path.basename(resolved.localPath);
 
-    const timestamp = dayjs().format('YYYY-MM-DD_HH-mm-ss');
+    const timestamp = formatVersionTimestamp(new Date(), await getAppTimezone());
     const prepared = await prepareBackupDestination(copyConfig, timestamp);
     destSsh = prepared.destSsh;
     failedVersionCleanup = prepared.failedVersionCleanup;
@@ -2458,9 +2885,11 @@ async function executeLinkedCopyArchive(
       enableEncryption,
       archiveName,
       localPath: resolved.localPath,
+      signal,
     });
     tempPaths.push(...materialized.tmpPaths);
 
+    signal.throwIfAborted();
     const landedArtifact = await landLocalFileArtifact({
       localFilePath: materialized.localPath,
       archiveName: materialized.archiveName,
@@ -2484,6 +2913,7 @@ async function executeLinkedCopyArchive(
             versioned: Boolean(copyConfig.enableVersioning),
           }
         : null,
+      signal,
     });
     destSsh = landedArtifact.destSsh ?? destSsh;
     if (landedArtifact.cleanupDestIdentity) {
@@ -2491,6 +2921,7 @@ async function executeLinkedCopyArchive(
     }
     landed = true;
 
+    signal.throwIfAborted();
     const retention = await applyDestinationRetention({
       config: copyConfig,
       localDestination: prepared.localDestination,
@@ -2556,20 +2987,29 @@ async function executeLinkedCopyArchive(
         console.warn(`Failed to remove partial version directory: ${cleanupError}`)
       );
     }
-    await updateBackupHistoryFailure(
-      historyId,
-      error instanceof Error ? error.message : 'Unknown error',
-      {
-        logOutput: [buildLinkedCopyLogHeader(linkInfo), bandwidthLog]
-          .filter(Boolean)
-          .join('\n\n'),
-        configId: copyConfig.id,
-        backupName: copyConfig.name,
-      }
-    ).catch((historyError) => {
+    const cancellation = cancellationErrorFromSignal(signal);
+    const failureMessage =
+      cancellation?.message ?? (error instanceof Error ? error.message : 'Unknown error');
+    const interruptDetail =
+      cancellation && error instanceof Error && error.message !== failureMessage
+        ? `--- interrupted ---\n${error.message}`
+        : '';
+    await updateBackupHistoryFailure(historyId, failureMessage, {
+      logOutput: [
+        buildLinkedCopyLogHeader(linkInfo),
+        bandwidthLog,
+        cancellation?.message ?? '',
+        interruptDetail,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+      configId: copyConfig.id,
+      backupName: copyConfig.name,
+      notify: cancellation?.reason !== 'user',
+    }).catch((historyError) => {
       console.error('Failed to record linked copy failure:', historyError);
     });
-    throw error;
+    throw cancellation ?? error;
   } finally {
     if (resolvedTempDir) {
       await fs.rm(resolvedTempDir, { recursive: true, force: true }).catch(() => {});
@@ -3268,6 +3708,14 @@ async function restoreDatabaseBackupUnlocked(
     allowRetarget: restoreOpts.allowRetarget,
     confirm: restoreOpts.confirm,
   });
+  // SQLite "databases" are filesystem paths. Guard the target on both sides:
+  // a local restore onto the system tree, an SSH push onto the remote one.
+  const sqliteTarget =
+    (effective.dbEngine || '') === 'sqlite'
+      ? host.kind === 'local'
+        ? assertRestorableLocalTarget(targetDatabase)
+        : assertRestorableRemoteTarget(targetDatabase)
+      : targetDatabase;
 
   const endpoints = await loadRestoreEndpointRows(config, effective);
   let downloadTempDir: string | null = null;
@@ -3302,11 +3750,8 @@ async function restoreDatabaseBackupUnlocked(
       dbContainer: connection.dbContainer as typeof config.dbContainer,
       dbPassword: connection.dbPassword,
       // SQLite "databases" are filesystem paths: a restore writes over a file.
-      // Apply the same target guard as path restores on this host.
-      sourcePath:
-        (effective.dbEngine || '') === 'sqlite' && host.kind === 'local'
-          ? assertRestorableLocalTarget(targetDatabase)
-          : targetDatabase,
+      // sqliteTarget already applied the local/remote target guard.
+      sourcePath: sqliteTarget,
     });
 
     if (host.kind === 'local') {
@@ -3475,6 +3920,10 @@ async function restorePathBackupUnlocked(
     allowRetarget: options?.allowRetarget,
     confirm: options?.confirm,
   });
+  // A remote target is a POSIX path on another machine: refuse `/`, system
+  // trees and the remote SSH directory before downloading the artifact.
+  const remoteTargetPath =
+    host.kind === 'server' ? assertRestorableRemoteTarget(targetPath) : null;
   const endpoints = await loadRestoreEndpointRows(config, effective);
 
   let tempDir: string | null = null;
@@ -3506,6 +3955,7 @@ async function restorePathBackupUnlocked(
     } else if (host.kind === 'server') {
       const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
       const serverConfig = normalizeServer(targetServer);
+      const serverTargetPath = remoteTargetPath ?? targetPath;
       let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
       let cleanupIdentity: (() => Promise<void>) | undefined;
       try {
@@ -3518,12 +3968,12 @@ async function restorePathBackupUnlocked(
           ssh,
           server: targetServer,
           localSource: treePath,
-          remoteDestination: targetPath,
+          remoteDestination: serverTargetPath,
           keyPath,
           excludePatterns: [],
         });
         transferLines.push(
-          `Remote restore: ${treePath} → ${targetServer.host}:${targetPath}`,
+          `Remote restore: ${treePath} → ${targetServer.host}:${serverTargetPath}`,
           `Host: ${targetServer.name}`,
           `Transfer: ${push.method}`,
           push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
@@ -3665,6 +4115,8 @@ async function restoreGitRepoBackupUnlocked(
     allowRetarget: options?.allowRetarget,
     confirm: options?.confirm,
   });
+  const remoteTargetPath =
+    host.kind === 'server' ? assertRestorableRemoteTarget(targetPath) : null;
   const endpoints = await loadRestoreEndpointRows(config, effective);
 
   let tempDir: string | null = null;
@@ -3697,6 +4149,7 @@ async function restoreGitRepoBackupUnlocked(
     } else if (host.kind === 'server') {
       const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
       const serverConfig = normalizeServer(targetServer);
+      const serverTargetPath = remoteTargetPath ?? targetPath;
       let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
       let cleanupIdentity: (() => Promise<void>) | undefined;
       let remoteTmpDir: string | null = null;
@@ -3706,7 +4159,7 @@ async function restoreGitRepoBackupUnlocked(
         const { path: keyPath, cleanup: cleanupKeyFile } =
           await writeTemporarySshIdentityFile(privateKey);
         cleanupIdentity = cleanupKeyFile;
-        await ensureRemoteDirectory(ssh, targetPath);
+        await ensureRemoteDirectory(ssh, serverTargetPath);
 
         const mktemp = await ssh.execCommand(
           'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" mktemp -d /tmp/lazybackup-git-XXXXXX'
@@ -3733,7 +4186,7 @@ async function restoreGitRepoBackupUnlocked(
           scpAvailable,
         });
         const extract = await ssh.execCommand(
-          `tar -xzf ${shellSingleQuote(remoteTar)} -C ${remotePathShellWord(targetPath)}`
+          `tar -xzf ${shellSingleQuote(remoteTar)} -C ${remotePathShellWord(serverTargetPath)}`
         );
         if (
           extract.signal ||
@@ -3745,7 +4198,7 @@ async function restoreGitRepoBackupUnlocked(
           );
         }
         transferLines.push(
-          `Remote Git restore: ${localPath} → ${targetServer.host}:${targetPath}`,
+          `Remote Git restore: ${localPath} → ${targetServer.host}:${serverTargetPath}`,
           `Host: ${targetServer.name}`,
           `Transfer: ${pushed.method}`,
           extract.stdout?.trim() ? `--- tar stdout ---\n${extract.stdout.trim()}` : ''

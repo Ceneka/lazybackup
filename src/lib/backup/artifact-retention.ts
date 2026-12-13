@@ -1,11 +1,16 @@
 import { db } from '@/lib/db';
 import { backupHistory } from '@/lib/db/schema';
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, ne } from 'drizzle-orm';
 
 /** Why a history row's artifact no longer exists at the destination. */
 export const ARTIFACT_REMOVED_BY_VERSION_RETENTION = 'removed by version retention';
 export const ARTIFACT_REMOVED_BY_SMART_RETENTION = 'removed by smart retention';
 export const ARTIFACT_REMOVED_BY_FILE_RETENTION = 'removed by file retention';
+/**
+ * A non-versioned destination reused the same artifact name/path for a newer
+ * run. The older row's bytes are gone even though the path still exists.
+ */
+export const ARTIFACT_REMOVED_BY_NEWER_RUN = 'Replaced by a newer run';
 
 /** True when `artifactPath` is exactly `deletedPath` or lives inside it. */
 export function artifactPathMatchesDeletedPath(
@@ -32,6 +37,37 @@ export function selectHistoryIdsRemovedByPaths(
         paths.some((deleted) => artifactPathMatchesDeletedPath(row.artifactPath!, deleted))
     )
     .map((row) => row.id);
+}
+
+/**
+ * Flag older history rows of the same config that point at the artifact this
+ * run just wrote: non-versioned destinations reuse a fixed path/key, so those
+ * rows would restore the new bytes. Call after the success row is persisted,
+ * and never when the new run reused the existing upload (unchanged-skip: the
+ * old row still describes the same bytes).
+ */
+export async function markSupersededArtifacts(options: {
+  configId: string;
+  artifactPath: string;
+  currentHistoryId: string;
+}): Promise<number> {
+  const updated = await db
+    .update(backupHistory)
+    .set({
+      artifactRemoved: true,
+      artifactRemovedReason: ARTIFACT_REMOVED_BY_NEWER_RUN,
+      mailboxPending: false,
+    })
+    .where(
+      and(
+        eq(backupHistory.configId, options.configId),
+        eq(backupHistory.artifactPath, options.artifactPath),
+        eq(backupHistory.artifactRemoved, false),
+        ne(backupHistory.id, options.currentHistoryId)
+      )
+    )
+    .returning({ id: backupHistory.id });
+  return updated.length;
 }
 
 /**

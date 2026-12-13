@@ -1,6 +1,7 @@
 import { db } from '@/lib/db';
 import { backupConfigs, backupHistory } from '@/lib/db/schema';
 import { emitBackupEvent } from '@/lib/events/backup-events';
+import { markSupersededArtifacts } from '@/lib/backup/artifact-retention';
 import {
   clearPendingForArtifact,
   reconcileDeliveryAfterSuccess,
@@ -8,29 +9,10 @@ import {
 import { eq } from 'drizzle-orm';
 import { parsePeerArtifactPath } from '@/lib/peer/delivery-state';
 import { buildRestoreSnapshot, type RestoreConfigSnapshot } from './restore-snapshot';
+import { capLogOutput } from './log-cap';
 
-/** Stored log cap: keeps SQLite rows small; the tail has the failure text. */
-export const LOG_OUTPUT_MAX_CHARS = 512 * 1024;
-
-/**
- * Cap a log before it is written to `backup_history.log_output`.
- *
- * Keeps the LAST 512K characters (errors are at the end) and prefixes a
- * marker with how many characters were dropped. Smaller logs are untouched.
- */
-export function capLogOutput(logOutput?: string | null): string | null | undefined {
-  if (logOutput == null || logOutput.length <= LOG_OUTPUT_MAX_CHARS) {
-    return logOutput;
-  }
-  const truncated = logOutput.length - LOG_OUTPUT_MAX_CHARS;
-  let tail = logOutput.slice(-LOG_OUTPUT_MAX_CHARS);
-  // Do not start the stored tail in the middle of a surrogate pair.
-  const first = tail.charCodeAt(0);
-  if (first >= 0xdc00 && first <= 0xdfff) {
-    tail = tail.slice(1);
-  }
-  return `…[truncated ${truncated} characters]\n${tail}`;
-}
+// Re-exported for existing callers/tests (`./history` used to own the cap).
+export { LOG_OUTPUT_MAX_CHARS, capLogOutput } from './log-cap';
 
 async function backupNameForConfig(configId: string): Promise<string> {
   const row = await db.query.backupConfigs.findFirst({
@@ -183,6 +165,24 @@ export async function updateBackupHistorySuccess(
     .where(eq(backupHistory.id, historyId))
     .returning();
 
+  const updatedRow = updatedEntry[0];
+  // Non-versioned destinations (database/volume/Git archives, path trees, S3
+  // keys) reuse the same artifact path every run. Once this run's success row
+  // exists, older rows of this config point at the new bytes: mark them gone
+  // instead of letting a restore silently return the wrong data. An
+  // unchanged-skip run reused the exact same object, so older rows stay valid.
+  if (artifactPath && updatedRow?.configId && uploadSkipped !== true) {
+    try {
+      await markSupersededArtifacts({
+        configId: updatedRow.configId,
+        artifactPath,
+        currentHistoryId: historyId,
+      });
+    } catch (supersedeError) {
+      console.warn('Failed to mark superseded artifacts:', supersedeError);
+    }
+  }
+
   // Mailbox staging is not off-host yet — ping when the bro ACK verifies.
   // The helper also resolves the race where the ACK lands before this row.
   const effectivePending = await reconcileDeliveryAfterSuccess({
@@ -282,6 +282,11 @@ export async function updateBackupHistoryFailure(
     backupName?: string;
     transferMode?: 'direct' | 'relay' | null;
     transferModeReason?: string | null;
+    /**
+     * Fire the failure webhook (default true). An operator cancelling a run is
+     * deliberate and must not page anyone; a time limit still notifies.
+     */
+    notify?: boolean;
   }
 ) {
   const errorMessage = error instanceof Error ? error.message : String(error);
@@ -309,18 +314,20 @@ export async function updateBackupHistoryFailure(
     .returning();
 
   // Fire-and-forget: never block or fail the backup outcome on webhook errors
-  void import('@/lib/notify/failure-webhook')
-    .then(({ notifyBackupFailure }) =>
-      notifyBackupFailure({
-        historyId,
-        errorMessage,
-        configId: options?.configId ?? updatedEntry[0]?.configId,
-        backupName: options?.backupName,
-      })
-    )
-    .catch((notifyError) => {
-      console.error('Failure webhook notify error:', notifyError);
-    });
+  if (options?.notify !== false) {
+    void import('@/lib/notify/failure-webhook')
+      .then(({ notifyBackupFailure }) =>
+        notifyBackupFailure({
+          historyId,
+          errorMessage,
+          configId: options?.configId ?? updatedEntry[0]?.configId,
+          backupName: options?.backupName,
+        })
+      )
+      .catch((notifyError) => {
+        console.error('Failure webhook notify error:', notifyError);
+      });
+  }
 
   const configId = options?.configId ?? updatedEntry[0]?.configId;
   if (configId) {

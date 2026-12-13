@@ -1,17 +1,37 @@
 import { findExactDestinationConflict } from '@/lib/backup/destination-guard'
 import { copyOfConfigIdChangeIssue } from '@/lib/backup/linked-copy'
 import { assertLinkedCopyRules, assertParentCanKeepCopies } from '@/lib/backup/linked-copy-rules'
-import { backupConfigSchema } from '@/lib/backup/schema'
+import {
+  assertSavableLocalDestination,
+  localSourceChangeRequiresRemoteExec,
+  localSourceRequiresRemoteExec,
+} from '@/lib/backup/local-paths'
+import { restoreRequestIsRetarget } from '@/lib/backup/restore-target'
+import { effectiveRestoreConfig, parseRestoreSnapshot } from '@/lib/backup/restore-snapshot'
+import { buildRestoreTargetSummary } from '@/lib/backup/restore-target-summary'
+import {
+  RESTORE_TRIGGER_MCP,
+  withRestoreRun,
+} from '@/lib/backup/restore-runs'
+import { backupConfigSchema, retentionPolicySchema } from '@/lib/backup/schema'
 import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys'
+import { cancelRun } from '@/lib/backup/run-control'
 import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup'
 import {
   READ_ONLY_DENIED,
   REMOTE_EXEC_DENIED,
-  assertCanRetargetPreBackupCommands,
-  assertCanSetPreBackupCommands,
+  assertCanBackUpLocalSource,
+  assertCanRetargetLifecycleCommands,
+  assertCanRetargetRestore,
+  assertCanSetLifecycleCommands,
 } from '@/lib/auth/permissions'
 import { writeAuditLog, type AuditActor } from '@/lib/auth/audit'
 import { attachLastValidation, validateBackupConfig } from '@/lib/backup/validate'
+import {
+  previewRetention,
+  retentionPolicyFromConfig,
+} from '@/lib/backup/retention-preview'
+import { toS3ProfileConfig } from '@/lib/backup/destination-prep'
 import { loadOperatorStatus } from '@/lib/status/load-status'
 import { PeerRecallPendingError, peerRecallWaitingResponse } from '@/lib/peer/recall'
 import { deliveryStateForHistoryRow } from '@/lib/peer/delivery-state'
@@ -122,12 +142,20 @@ function denyIfReadOnly(ctx: McpOpsContext) {
   return null
 }
 
-function assertMcpCanSetPreBackup(
+function assertMcpCanSetLifecycleCommands(
   ctx: McpOpsContext,
-  incoming: string | null | undefined,
-  existing?: string | null
+  incoming: {
+    preBackupCommands?: string | null
+    postBackupCommands?: string | null
+    onFailureCommands?: string | null
+  },
+  existing?: {
+    preBackupCommands?: string | null
+    postBackupCommands?: string | null
+    onFailureCommands?: string | null
+  }
 ) {
-  assertCanSetPreBackupCommands(
+  assertCanSetLifecycleCommands(
     {
       authorized: true,
       via: ctx.canRemoteExec ? 'session' : 'bearer',
@@ -138,13 +166,21 @@ function assertMcpCanSetPreBackup(
   )
 }
 
-function assertMcpCanRetargetPreBackup(
+function assertMcpCanRetargetLifecycleCommands(
   ctx: McpOpsContext,
-  incoming: string | null | undefined,
-  existing: string | null | undefined,
+  incoming: {
+    preBackupCommands?: string | null
+    postBackupCommands?: string | null
+    onFailureCommands?: string | null
+  },
+  existing: {
+    preBackupCommands?: string | null
+    postBackupCommands?: string | null
+    onFailureCommands?: string | null
+  },
   sourceEndpointChanged: boolean
 ) {
-  assertCanRetargetPreBackupCommands(
+  assertCanRetargetLifecycleCommands(
     {
       authorized: true,
       via: ctx.canRemoteExec ? 'session' : 'bearer',
@@ -153,6 +189,31 @@ function assertMcpCanRetargetPreBackup(
     incoming,
     existing,
     sourceEndpointChanged
+  )
+}
+
+function assertMcpCanBackUpLocalSource(
+  ctx: McpOpsContext,
+  outsideBackupStorage: boolean
+) {
+  assertCanBackUpLocalSource(
+    {
+      authorized: true,
+      via: ctx.canRemoteExec ? 'session' : 'bearer',
+      apiToken: ctx.canRemoteExec ? undefined : { permissions: [] },
+    },
+    outsideBackupStorage
+  )
+}
+
+function assertMcpCanRetargetRestore(ctx: McpOpsContext, retargets: boolean) {
+  assertCanRetargetRestore(
+    {
+      authorized: true,
+      via: ctx.canRemoteExec ? 'session' : 'bearer',
+      apiToken: ctx.canRemoteExec ? undefined : { permissions: [] },
+    },
+    retargets
   )
 }
 
@@ -177,8 +238,10 @@ export async function createBackupOp(ctx: McpOpsContext, input: unknown) {
   if (denied) return denied
   return audited(ctx.actor, 'create_backup', undefined, async () => {
     const validatedData = backupConfigSchema.parse(input)
+    assertSavableLocalDestination(validatedData)
     await assertLinkedCopyRules(validatedData)
-    assertMcpCanSetPreBackup(ctx, validatedData.preBackupCommands)
+    assertMcpCanSetLifecycleCommands(ctx, validatedData)
+    assertMcpCanBackUpLocalSource(ctx, localSourceRequiresRemoteExec(validatedData))
     await assertTransferServersHaveKeys(validatedData)
     const conflictingBackup = await findExactDestinationConflict(
       validatedData.destinationPath,
@@ -246,6 +309,7 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
         ? { ...rawInput, copyOfConfigId: existing.copyOfConfigId }
         : input
     const validatedData = backupConfigSchema.parse(inputToParse)
+    assertSavableLocalDestination(validatedData)
     await assertLinkedCopyRules({
       ...validatedData,
       copyOfConfigId: existing.copyOfConfigId,
@@ -255,14 +319,18 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
       id,
       destinationKind: validatedData.destinationKind,
     })
-    assertMcpCanSetPreBackup(ctx, validatedData.preBackupCommands, existing.preBackupCommands)
+    assertMcpCanSetLifecycleCommands(ctx, validatedData, existing)
+    assertMcpCanBackUpLocalSource(
+      ctx,
+      localSourceChangeRequiresRemoteExec({ previous: existing, next: validatedData })
+    )
     const sourceEndpointChanged =
       (validatedData.sourceKind ?? 'server') !== (existing.sourceKind ?? 'server') ||
       (validatedData.serverId ?? null) !== (existing.serverId ?? null)
-    assertMcpCanRetargetPreBackup(
+    assertMcpCanRetargetLifecycleCommands(
       ctx,
-      validatedData.preBackupCommands,
-      existing.preBackupCommands,
+      validatedData,
+      existing,
       sourceEndpointChanged
     )
     await assertTransferServersHaveKeys(validatedData)
@@ -401,8 +469,38 @@ export async function runBackupOp(ctx: McpOpsContext, id: string) {
   )
 }
 
-export async function toggleBackupOp(ctx: McpOpsContext, id: string, enabled?: boolean) {
+/**
+ * Stop a running backup (same in-process registry as
+ * `POST /api/history/:id/cancel`). The run ends `failed` with
+ * "Cancelled by user" and no failure webhook.
+ */
+export async function cancelRunOp(ctx: McpOpsContext, id: string) {
   const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'cancel_run', id, async () => {
+    const entry = await db.query.backupHistory.findFirst({
+      where: eq(backupHistory.id, id),
+      columns: { id: true, status: true, configId: true },
+    })
+    if (!entry) throw new Error(`History entry not found: ${id}`)
+    if (entry.status !== 'running') throw new Error('Run already finished; nothing to cancel')
+    if (!cancelRun(id)) {
+      throw new Error(
+        'This run is not active in this process (started before a restart or by another instance); it cannot be cancelled from here'
+      )
+    }
+    return jsonResult({
+      success: true,
+      message: 'Cancellation requested',
+      historyId: id,
+      configId: entry.configId,
+    })
+  }).catch((error) =>
+    errorResult(error instanceof Error ? error.message : 'Failed to cancel run')
+  )
+}
+
+export async function toggleBackupOp(ctx: McpOpsContext, id: string, enabled?: boolean) {  const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'toggle_backup', id, async () => {
     const current = await db.query.backupConfigs.findFirst({
@@ -516,63 +614,102 @@ export async function restoreHistoryOp(
 
     // The run's frozen type wins: editing a config from path → database must
     // not route an old artifact into a different restore pipeline.
-    const { parseRestoreSnapshot } = await import('@/lib/backup/restore-snapshot')
-    const sourceType =
-      parseRestoreSnapshot(historyEntry.configSnapshot)?.sourceType ||
-      historyEntry.backupConfig?.sourceType ||
-      'path'
+    const effective = effectiveRestoreConfig(
+      parseRestoreSnapshot(historyEntry.configSnapshot),
+      historyEntry.backupConfig ?? { sourcePath: '', destinationPath: '' }
+    )
+    const sourceType = effective.sourceType
     const allowRetarget = Boolean(
       opts.databaseName || opts.volumeName || opts.targetPath || opts.targetServerId
     )
-    if (sourceType === 'database') {
-      const result = await restoreDatabaseBackup(id, {
+    const retargeted = restoreRequestIsRetarget(
+      {
+        targetPath: opts.targetPath,
+        targetServerId: opts.targetServerId,
         databaseName: opts.databaseName,
-        confirm: true,
-        allowRetarget,
-        targetServerId: opts.targetServerId,
-      })
-      return jsonResult({ success: true, database: result.database, log: truncateLog(result.log) })
-    }
-    if (sourceType === 'docker_volume') {
-      const result = await restoreDockerVolumeBackup(id, {
         volumeName: opts.volumeName,
-        confirm: true,
-        allowRetarget,
-        targetServerId: opts.targetServerId,
-      })
-      return jsonResult({
-        success: true,
-        volume: result.volumeName,
-        log: truncateLog(result.log),
-      })
+      },
+      effective
+    )
+    // Bearer tokens without remote_exec may only replay the original target.
+    assertMcpCanRetargetRestore(ctx, retargeted)
+    if (
+      sourceType !== 'database' &&
+      sourceType !== 'docker_volume' &&
+      sourceType !== 'path' &&
+      sourceType !== 'git_repo'
+    ) {
+      throw new Error('Only path, database, docker_volume, and git_repo backups can be restored via MCP')
     }
-    if (sourceType === 'path') {
-      const result = await restorePathBackup(id, {
+
+    const target = buildRestoreTargetSummary({
+      sourceKind: effective.sourceKind,
+      sourceType,
+      serverId: effective.serverId,
+      sourcePath: effective.sourcePath,
+      dbName: effective.dbName,
+      volumeName: effective.volumeName,
+      request: {
         targetPath: opts.targetPath,
-        confirm: true,
-        allowRetarget,
         targetServerId: opts.targetServerId,
-      })
-      return jsonResult({
-        success: true,
-        targetPath: result.targetPath,
-        log: truncateLog(result.log),
-      })
-    }
-    if (sourceType === 'git_repo') {
-      const result = await restoreGitRepoBackup(id, {
-        targetPath: opts.targetPath,
-        confirm: true,
-        allowRetarget,
-        targetServerId: opts.targetServerId,
-      })
-      return jsonResult({
-        success: true,
-        targetPath: result.targetPath,
-        log: truncateLog(result.log),
-      })
-    }
-    throw new Error('Only path, database, docker_volume, and git_repo backups can be restored via MCP')
+        databaseName: opts.databaseName,
+        volumeName: opts.volumeName,
+      },
+      retargeted,
+    })
+
+    const { restoreId, result } = await withRestoreRun(
+      {
+        historyId: id,
+        configId: historyEntry.configId,
+        sourceType,
+        target,
+        triggeredBy: RESTORE_TRIGGER_MCP,
+      },
+      async (): Promise<{ body: Record<string, unknown>; log: string }> => {
+        if (sourceType === 'database') {
+          const restored = await restoreDatabaseBackup(id, {
+            databaseName: opts.databaseName,
+            confirm: true,
+            allowRetarget,
+            targetServerId: opts.targetServerId,
+          })
+          return { body: { database: restored.database }, log: restored.log }
+        }
+        if (sourceType === 'docker_volume') {
+          const restored = await restoreDockerVolumeBackup(id, {
+            volumeName: opts.volumeName,
+            confirm: true,
+            allowRetarget,
+            targetServerId: opts.targetServerId,
+          })
+          return { body: { volume: restored.volumeName }, log: restored.log }
+        }
+        if (sourceType === 'path') {
+          const restored = await restorePathBackup(id, {
+            targetPath: opts.targetPath,
+            confirm: true,
+            allowRetarget,
+            targetServerId: opts.targetServerId,
+          })
+          return { body: { targetPath: restored.targetPath }, log: restored.log }
+        }
+        const restored = await restoreGitRepoBackup(id, {
+          targetPath: opts.targetPath,
+          confirm: true,
+          allowRetarget,
+          targetServerId: opts.targetServerId,
+        })
+        return { body: { targetPath: restored.targetPath }, log: restored.log }
+      }
+    )
+
+    return jsonResult({
+      success: true,
+      ...result.body,
+      restoreId,
+      log: truncateLog(result.log),
+    })
   }).catch((error) => {
     if (error instanceof PeerRecallPendingError) {
       return jsonResult(peerRecallWaitingResponse(error.recallId))
@@ -789,6 +926,49 @@ export async function validateBackupOp(_ctx: McpOpsContext, id: string) {
 export async function getStatusOp(_ctx: McpOpsContext) {
   const payload = await loadOperatorStatus()
   return jsonResult(payload)
+}
+
+/** What the retention policy would delete; allowed for read_only tokens. */
+export async function previewRetentionOp(
+  _ctx: McpOpsContext,
+  id: string,
+  overrides: Record<string, unknown> = {}
+) {
+  const config = await db.query.backupConfigs.findFirst({
+    where: eq(backupConfigs.id, id),
+    with: {
+      destinationServer: true,
+      destinationS3Profile: true,
+      destinationPeer: true,
+    },
+  })
+  if (!config) return errorResult(`Backup not found: ${id}`)
+
+  const parsed = retentionPolicySchema.safeParse({
+    ...retentionPolicyFromConfig(config),
+    ...overrides,
+  })
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .map((issue) => `${issue.path.join('.') || 'policy'}: ${issue.message}`)
+      .join('; ')
+    return errorResult(`Invalid retention policy: ${issues}`)
+  }
+
+  try {
+    const preview = await previewRetention({
+      ...config,
+      ...parsed.data,
+      destinationS3ProfileConfig: config.destinationS3Profile
+        ? toS3ProfileConfig(config.destinationS3Profile)
+        : null,
+    })
+    return jsonResult(preview)
+  } catch (error) {
+    return errorResult(
+      error instanceof Error ? error.message : 'Failed to preview retention'
+    )
+  }
 }
 
 /**

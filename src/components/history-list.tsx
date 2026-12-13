@@ -1,6 +1,7 @@
 "use client"
 
 import { HistoryRestoreButton } from "@/components/history-restore-button"
+import { CancelRunButton } from "@/components/history-cancel-button"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -29,7 +30,7 @@ import {
 } from "@/lib/backup/delivery-state"
 import { formatCount, formatDuration } from "@/lib/format/duration"
 import { usePeers, type PeerSummary } from "@/lib/hooks/usePeers"
-import { resolveFriendName } from "@/lib/peer/friend-copy"
+import { historyDeleteCopy, resolveFriendName } from "@/lib/peer/friend-copy"
 import { cn, formatBytes } from "@/lib/utils"
 import { format } from "date-fns"
 import {
@@ -237,6 +238,7 @@ function historyStats(item: HistoryListItem) {
 
 function HistoryEntryActions({
   item,
+  peers,
   isDeleting,
   deletingId,
   onDelete,
@@ -244,6 +246,7 @@ function HistoryEntryActions({
   className,
 }: {
   item: HistoryListItem
+  peers: readonly PeerSummary[]
   isDeleting: boolean
   deletingId: string | null
   onDelete: (id: string) => void
@@ -251,8 +254,15 @@ function HistoryEntryActions({
   className?: string
 }) {
   const showRestore = canRestoreBackup(restoreEligibilityFromHistory(item))
+  const isRunning = item.status === "running"
+  const deleteCopy = historyDeleteCopy({
+    artifactPath: item.artifactPath,
+    artifactRemoved: item.artifactRemoved,
+    friendName: historyFriendName(item, peers),
+  })
   return (
     <div className={cn("flex flex-wrap items-center gap-1", className)}>
+      {isRunning ? <CancelRunButton historyId={item.id} /> : null}
       {showRestore && <HistoryRestoreButton entry={item} />}
       <Button variant="ghost" size="sm" asChild>
         <Link href={historyDetailHref(item.id, returnQuery)}>
@@ -261,17 +271,19 @@ function HistoryEntryActions({
         </Link>
       </Button>
       <DeleteConfirmationDialog
-        title="Delete this history entry?"
-        description="This deletes the history row only. Backup files on disk (if any) are left in place."
+        title={deleteCopy.title}
+        description={deleteCopy.description}
         isDeleting={isDeleting && deletingId === item.id}
         buttonText="Delete"
         onDelete={() => onDelete(item.id)}
       >
         <Button
           type="button"
-          variant="ghost"
+          variant={deleteCopy.peerCopy ? "destructive" : "ghost"}
           size="sm"
-          className="text-destructive hover:text-destructive"
+          className={
+            deleteCopy.peerCopy ? undefined : "text-destructive hover:text-destructive"
+          }
         >
           Delete
         </Button>
@@ -336,6 +348,7 @@ function HistoryCards({
             <div className="relative z-10 mt-2 border-t pt-2">
               <HistoryEntryActions
                 item={item}
+                peers={peers}
                 isDeleting={isDeleting}
                 deletingId={deletingId}
                 onDelete={onDelete}
@@ -431,6 +444,7 @@ function HistoryTable({
                 <TableCell className="text-right">
                   <HistoryEntryActions
                     item={item}
+                    peers={peers}
                     isDeleting={isDeleting}
                     deletingId={deletingId}
                     onDelete={onDelete}

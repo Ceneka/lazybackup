@@ -34,6 +34,7 @@ export type BackupHistory = {
   artifactSha256?: string | null
   mailboxPending?: boolean
   artifactRemoved?: boolean
+  artifactRemovedReason?: string | null
   /** Server→server only: direct (ephemeral key) or relay (through this host). */
   transferMode?: "direct" | "relay" | null
   transferModeReason?: string | null
@@ -208,8 +209,38 @@ export function useDeleteHistory() {
   })
 }
 
+/** Stop a running backup: aborts its child processes; the run ends failed. */
+export function useCancelRun() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async (id: string) => {
+      const res = await fetch(`/api/history/${id}/cancel`, { method: "POST" })
+      if (!res.ok) {
+        const { message } = await readApiError(res)
+        throw new Error(message)
+      }
+      return id
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["history"] })
+      queryClient.invalidateQueries({ queryKey: ["historyStats"] })
+      queryClient.invalidateQueries({ queryKey: ["backups"] })
+      queryClient.invalidateQueries({ queryKey: ["backup"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] })
+      toast.success("Cancellation requested")
+    },
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : "Failed to cancel the run")
+      console.error(error)
+    },
+  })
+}
+
 /** Restore a successful path, Docker volume, or database dump backup */
 export function useRestoreBackupHistory() {
+  const queryClient = useQueryClient()
+
   return useMutation({
     mutationFn: async ({
       id,
@@ -264,11 +295,14 @@ export function useRestoreBackupHistory() {
         volumeName: data.volumeName as string | undefined,
         database: data.database as string | undefined,
         targetPath: data.targetPath as string | undefined,
+        restoreId: typeof data.restoreId === "string" ? data.restoreId : undefined,
         log: data.log as string,
       }
     },
     onSuccess: (data) => {
       if (data.status === "waiting") return
+      // A restore leaves a restore_runs row: refresh the run/backup timelines.
+      void queryClient.invalidateQueries({ queryKey: ["restores"] })
       if (data.database) {
         toast.success(`Restored database "${data.database}" successfully`)
       } else if (data.targetPath) {
@@ -278,6 +312,8 @@ export function useRestoreBackupHistory() {
       }
     },
     onError: (error) => {
+      // A failed attempt still wrote a `restore_runs` row.
+      void queryClient.invalidateQueries({ queryKey: ["restores"] })
       toast.error(error instanceof Error ? error.message : "Failed to restore backup")
       console.error(error)
     },

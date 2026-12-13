@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DeleteConfirmationDialog } from "@/components/ui/delete-confirmation-dialog"
 import {
+  DetailActionButton,
   DetailActionLink,
   DetailActions,
   DetailActionsDivider,
@@ -18,8 +19,10 @@ import {
   detailActionSecondaryClassName,
 } from "@/components/ui/detail-actions"
 import { LoadingButton } from "@/components/ui/loading-button"
+import { CancelRunButton } from "@/components/history-cancel-button"
 import { QueryState } from "@/components/ui/query-state"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
+import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
 import {
   deliveryErrorFor,
   deriveDeliveryState,
@@ -42,11 +45,25 @@ import {
   describeVersionRetention,
   versionRetentionPolicyFromConfig,
 } from "@/lib/backup/gfs-retention"
+import {
+  linkedCopyParentIssue,
+  linkedCopyParentIssueTitle,
+} from "@/lib/backup/linked-copy"
 import { formatCronExpression, formatInTimezone } from "@/lib/cron/format"
 import { formatDuration } from "@/lib/format/duration"
 import { useHistoryList } from "@/lib/hooks/useHistory"
 import { usePeers } from "@/lib/hooks/usePeers"
-import { resolveFriendName } from "@/lib/peer/friend-copy"
+import { useRestoreRuns } from "@/lib/hooks/useRestores"
+import {
+  RestoreStatusBadge,
+  RestoreTargetText,
+} from "@/components/restore-run-display"
+import { useStatus } from "@/lib/hooks/useStatus"
+import {
+  backupDeleteDescription,
+  friendNamesForPeerDestinations,
+  resolveFriendName,
+} from "@/lib/peer/friend-copy"
 import {
   BackupNotFoundError,
   backupKeys,
@@ -253,6 +270,7 @@ function RunningRunBanner({
       >
         View log
       </Link>
+      <CancelRunButton historyId={run.id} />
     </div>
   )
 }
@@ -276,10 +294,13 @@ export default function BackupDetailPage() {
     { limit: 5, offset: 0 }
   )
   const peersQuery = usePeers()
+  const statusQuery = useStatus()
   const latestHistoryQuery = useHistoryList(
     { configId: backupId },
     { limit: 1, offset: 0 }
   )
+  const lastRestoreQuery = useRestoreRuns({ configId: backupId, limit: 1 })
+  const lastRestore = lastRestoreQuery.data?.restores?.[0]
   const latestRun = latestHistoryQuery.data?.history?.[0] as
     | {
         startTime: string
@@ -331,10 +352,31 @@ export default function BackupDetailPage() {
   const isInstanceBackup = backup?.sourceType === "lazybackup_instance"
   const linkedCopyParentName = backup?.parent?.name || backup?.parentName || "parent backup"
   const linkedCopies = backup?.copies ?? []
+  // Same parent rules as the API: Bro Space destinations and password-only
+  // destination servers cannot be copy parents today.
+  const addCopyIssue = backup
+    ? linkedCopyParentIssue({
+        id: backup.id,
+        name: backup.name,
+        copyOfConfigId: backup.copyOfConfigId ?? null,
+        sourceType: backup.sourceType ?? null,
+        destinationKind: backup.destinationKind ?? null,
+        destinationServerId: backup.destinationServerId ?? null,
+        destinationS3ProfileId: backup.destinationS3ProfileId ?? null,
+        destinationPeerId: backup.destinationPeerId ?? null,
+        destinationPath: backup.destinationPath,
+        destinationServerAuthType: backup.destinationServer?.authType ?? null,
+      })
+    : null
+  const deleteFriendNames = backup
+    ? friendNamesForPeerDestinations(peers, [backup, ...linkedCopies])
+    : []
 
   const runningRows = (runningQuery.data?.history ?? []) as RunningHistoryRow[]
   const runningRun = pickActiveRunningRun(runningRows)
   const isRunning = Boolean(runningRun)
+  const queuedRun =
+    statusQuery.data?.queuedRuns?.find((item) => item.configId === backupId) ?? null
 
   const displayedValidation: ValidateBackupResult | null =
     validateResult ??
@@ -597,11 +639,42 @@ export default function BackupDetailPage() {
                         <span className="text-muted-foreground">Never run</span>
                       )}
                     </DetailField>
+                    <DetailField label="Last restore">
+                      {lastRestore ? (
+                        <span className="flex flex-wrap items-center gap-2">
+                          <RestoreStatusBadge status={lastRestore.status} />
+                          <span
+                            className="text-sm text-muted-foreground"
+                            title={lastRestore.startTime}
+                          >
+                            {formatRelativeTime(lastRestore.startTime)}
+                          </span>
+                          <span className="text-sm" aria-hidden>
+                            →
+                          </span>
+                          <span className="text-sm">
+                            <RestoreTargetText target={lastRestore.target} />
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="text-muted-foreground">Never restored</span>
+                      )}
+                    </DetailField>
                     <DetailField label="Status">
                       <div className="flex flex-wrap items-center gap-2">
                         <Badge variant={backup.enabled ? "success" : "muted"}>
                           {backup.enabled ? "Active" : "Paused"}
                         </Badge>
+                        {queuedRun ? (
+                          <Badge
+                            variant="info"
+                            className="gap-1"
+                            title={`Waiting for a free run slot — ${queuedRun.reason} queued at ${queuedRun.queuedAt}`}
+                          >
+                            <ClockIcon className="h-3 w-3" aria-hidden />
+                            Queued
+                          </Badge>
+                        ) : null}
                         <LoadingButton
                           onClick={() => toggleBackup.mutate(backup.id)}
                           isLoading={toggleBackup.isPending}
@@ -641,6 +714,15 @@ export default function BackupDetailPage() {
                             versionRetentionPolicyFromConfig(backup)
                           )})`
                         : "Disabled"}
+                    </DetailField>
+                    <DetailField label="Retention preview">
+                      <div className="space-y-1">
+                        <RetentionPreviewButton backupId={backup.id} />
+                        <p className="text-xs text-muted-foreground">
+                          Shows which versions or archives the next successful run would
+                          delete. Reads only.
+                        </p>
+                      </div>
                     </DetailField>
                     <DetailField label="Bandwidth limit">
                       {formatBandwidthLimit(backup.bandwidthLimitKbps)}
@@ -699,6 +781,26 @@ export default function BackupDetailPage() {
                         </dd>
                       </div>
                     )}
+                    {backup.postBackupCommands && (
+                      <div className="min-w-0">
+                        <dt className="text-sm font-medium text-muted-foreground">
+                          Post-Backup Commands
+                        </dt>
+                        <dd className="mt-1 whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono text-sm">
+                          {backup.postBackupCommands}
+                        </dd>
+                      </div>
+                    )}
+                    {backup.onFailureCommands && (
+                      <div className="min-w-0">
+                        <dt className="text-sm font-medium text-muted-foreground">
+                          On-Failure Commands
+                        </dt>
+                        <dd className="mt-1 whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono text-sm">
+                          {backup.onFailureCommands}
+                        </dd>
+                      </div>
+                    )}
                   </DetailFields>
                 }
               actions={
@@ -739,7 +841,17 @@ export default function BackupDetailPage() {
 
                   {isLinkedCopy ? null : (
                     <>
-                      {isInstanceBackup ? null : (
+                      {isInstanceBackup ? null : addCopyIssue ? (
+                        <DetailActionButton
+                          type="button"
+                          disabled
+                          title={`${linkedCopyParentIssueTitle(addCopyIssue)}: ${addCopyIssue.message}`}
+                          className="cursor-not-allowed opacity-60"
+                        >
+                          <CopyIcon />
+                          Add copy
+                        </DetailActionButton>
+                      ) : (
                         <DetailActionLink href={`/backups/new?copyOf=${backup.id}`}>
                           <CopyIcon />
                           Add copy
@@ -794,13 +906,10 @@ export default function BackupDetailPage() {
 
                   <DeleteConfirmationDialog
                     title="Delete this backup?"
-                    description={
-                      linkedCopies.length > 0
-                        ? `This deletes the backup configuration, its history, its restore entries, and its ${linkedCopies.length} linked cop${
-                            linkedCopies.length === 1 ? "y" : "ies"
-                          } (${linkedCopies.map((c) => c.name).join(", ")}). Files stay at the destinations, but they can no longer be restored through LazyBackup.`
-                        : "This deletes the backup configuration, its history, and its restore entries. Files stay at the destination, but they can no longer be restored through LazyBackup."
-                    }
+                    description={backupDeleteDescription({
+                      linkedCopyNames: linkedCopies.map((copy) => copy.name),
+                      friendNames: deleteFriendNames,
+                    })}
                     onConfirm={async () => {
                       await deleteBackup.mutateAsync(backup.id)
                       router.push("/backups")
@@ -915,18 +1024,36 @@ export default function BackupDetailPage() {
                         affects this backup.
                       </p>
                     </div>
-                    <Link
-                      href={`/backups/new?copyOf=${backup.id}`}
-                      className="inline-flex h-9 items-center justify-center rounded-md border px-3 text-sm font-medium transition-colors hover:bg-accent"
-                    >
-                      <PlusIcon className="mr-1.5 h-4 w-4" />
-                      Add copy
-                    </Link>
+                    {addCopyIssue ? (
+                      <button
+                        type="button"
+                        disabled
+                        title={`${linkedCopyParentIssueTitle(addCopyIssue)}: ${addCopyIssue.message}`}
+                        className="inline-flex h-9 cursor-not-allowed items-center justify-center rounded-md border px-3 text-sm font-medium text-muted-foreground opacity-60"
+                      >
+                        <PlusIcon className="mr-1.5 h-4 w-4" />
+                        Add copy
+                      </button>
+                    ) : (
+                      <Link
+                        href={`/backups/new?copyOf=${backup.id}`}
+                        className="inline-flex h-9 items-center justify-center rounded-md border px-3 text-sm font-medium transition-colors hover:bg-accent"
+                      >
+                        <PlusIcon className="mr-1.5 h-4 w-4" />
+                        Add copy
+                      </Link>
+                    )}
                   </div>
+                  {addCopyIssue && (
+                    <p className="mb-3 text-xs text-muted-foreground">
+                      {linkedCopyParentIssueTitle(addCopyIssue)}. {addCopyIssue.message}
+                    </p>
+                  )}
                   {linkedCopies.length === 0 ? (
                     <p className="text-sm text-muted-foreground">
-                      No copies yet. Add one to keep a second copy on another disk,
-                      server, S3 or a friend&apos;s computer.
+                      {addCopyIssue
+                        ? "No copies yet."
+                        : "No copies yet. Add one to keep a second copy on another disk, server, S3 or a friend's computer."}
                     </p>
                   ) : (
                     <ul className="divide-y rounded-md border">

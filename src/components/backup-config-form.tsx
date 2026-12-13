@@ -27,6 +27,7 @@ import {
 import { useS3Profiles, type S3Profile } from "@/lib/hooks/useS3Profiles"
 import { useEncryption } from "@/lib/hooks/useEncryption"
 import { PeerPresence } from "@/components/peer/peer-presence"
+import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
 import { friendPossessive } from "@/lib/peer/friend-copy"
 import {
   AlertTriangleIcon,
@@ -655,6 +656,8 @@ export function backupToFormData(backup: Backup): BackupFormData {
     schedule: backup.schedule,
     excludePatterns: backup.excludePatterns || "",
     preBackupCommands: backup.preBackupCommands || "",
+    postBackupCommands: backup.postBackupCommands || "",
+    onFailureCommands: backup.onFailureCommands || "",
     dbEngine: backup.dbEngine || "postgres",
     dbClient: backup.dbClient || "native",
     dbContainer: backup.dbContainer || "",
@@ -672,6 +675,8 @@ export function backupToFormData(backup: Backup): BackupFormData {
         : Boolean(backup.enableEncryption) || backup.destinationKind === "peer",
     deleteExtraneous: Boolean(backup.deleteExtraneous),
     bandwidthLimitMbps: formatBandwidthLimitInput(backup.bandwidthLimitKbps),
+    runTimeoutMinutes:
+      backup.runTimeoutMinutes != null ? String(backup.runTimeoutMinutes) : "",
     // Peer destinations must keep old runs restorable: versioning is forced on.
     enableVersioning: Boolean(backup.enableVersioning) || backup.destinationKind === "peer",
     versionsToKeep: backup.versionsToKeep ?? 5,
@@ -1183,6 +1188,10 @@ export function BackupConfigForm({
         return "excludePatterns"
       case "preBackupCommands":
         return "preBackupCommands"
+      case "postBackupCommands":
+        return "postBackupCommands"
+      case "onFailureCommands":
+        return "onFailureCommands"
       case "instanceBackupPassphrase":
         return "instanceBackupPassphrase"
       case "enableFileRetention":
@@ -1203,6 +1212,8 @@ export function BackupConfigForm({
         return "retentionMinKeep"
       case "bandwidthLimitKbps":
         return "bandwidthLimit"
+      case "runTimeoutMinutes":
+        return "runTimeoutMinutes"
       default:
         return null
     }
@@ -1237,12 +1248,15 @@ export function BackupConfigForm({
       dbPort: "Database port",
       excludePatterns: "Exclude patterns",
       preBackupCommands: "Pre-backup commands",
+      postBackupCommands: "Post-backup commands",
+      onFailureCommands: "On-failure commands",
       instanceBackupPassphrase: "Archive passphrase",
       enableFileRetention: "File retention",
       retentionMaxAge: "Retention max age",
       retentionMinKeep: "Retention min keep",
       versionsToKeep: "Versions to keep",
       bandwidthLimitKbps: "Bandwidth limit",
+      runTimeoutMinutes: "Run time limit",
       versionRetentionMode: "Version retention",
       gfsKeepDaily: "Daily versions",
       gfsKeepWeekly: "Weekly versions",
@@ -2372,7 +2386,9 @@ export function BackupConfigForm({
           <p className="text-xs text-muted-foreground">
             {!formData.enabled ? (
               <>Disabled — this schedule will not run.</>
-            ) : !cronInvalid && nextRunPreview ? (
+            ) : cronInvalid ? (
+              "No next run — fix the schedule above."
+            ) : nextRunPreview ? (
               <>
                 Next run: {nextRunPreview}{" "}
                 <span>
@@ -2384,7 +2400,7 @@ export function BackupConfigForm({
                 </span>
               </>
             ) : (
-              "No next run — fix the schedule above."
+              "Calculating next run…"
             )}
           </p>
           <p className="text-xs text-muted-foreground">
@@ -2443,6 +2459,80 @@ export function BackupConfigForm({
               remaining commands still run so cleanup steps can complete.
             </p>
             <FieldError message={fieldError("preBackupCommands")} />
+          </div>
+        )}
+
+        {!isCopyMode &&
+          formData.sourceKind !== "s3" &&
+          formData.sourceKind !== "git" &&
+          formData.sourceType !== "lazybackup_instance" && (
+          <div className="space-y-2">
+            <label htmlFor="postBackupCommands" className="block text-sm font-medium">
+              Post-backup commands
+            </label>
+            <textarea
+              id="postBackupCommands"
+              className={inputClass}
+              value={formData.postBackupCommands}
+              onChange={(e) => updateField("postBackupCommands", e.target.value)}
+              rows={3}
+              placeholder={
+                formData.sourceKind === "local"
+                  ? "Commands run on this host after a successful run"
+                  : "Commands run on the source server after a successful run"
+              }
+              spellCheck={false}
+              aria-invalid={Boolean(fieldError("postBackupCommands"))}
+            />
+            <p className="text-xs text-muted-foreground">
+              Runs only after the artifact landed and retention finished, on the
+              same host as the pre-backup commands. A non-zero exit is logged
+              (<code>Post-backup command failed …</code>) but never fails the
+              backup. Environment:{" "}
+              <code className="break-all">
+                LB_BACKUP_ID LB_BACKUP_NAME LB_HISTORY_ID LB_STATUS LB_ARTIFACT
+                LB_ERROR
+              </code>{" "}
+              (LB_STATUS=success, LB_ERROR empty).
+            </p>
+            <FieldError message={fieldError("postBackupCommands")} />
+          </div>
+        )}
+
+        {!isCopyMode &&
+          formData.sourceKind !== "s3" &&
+          formData.sourceKind !== "git" &&
+          formData.sourceType !== "lazybackup_instance" && (
+          <div className="space-y-2">
+            <label htmlFor="onFailureCommands" className="block text-sm font-medium">
+              On-failure commands
+            </label>
+            <textarea
+              id="onFailureCommands"
+              className={inputClass}
+              value={formData.onFailureCommands}
+              onChange={(e) => updateField("onFailureCommands", e.target.value)}
+              rows={3}
+              placeholder={
+                formData.sourceKind === "local"
+                  ? "Commands run on this host when a run fails"
+                  : "Commands run on the source server when a run fails"
+              }
+              spellCheck={false}
+              aria-invalid={Boolean(fieldError("onFailureCommands"))}
+            />
+            <p className="text-xs text-muted-foreground">
+              Runs when a run fails, on the same host as the pre-backup
+              commands. A run you cancel from History is deliberate and skips
+              these; a run stopped by its time limit still runs them. Output
+              goes to the failed run&apos;s log. Same{" "}
+              <code className="break-all">
+                LB_BACKUP_ID LB_BACKUP_NAME LB_HISTORY_ID LB_STATUS LB_ARTIFACT
+                LB_ERROR
+              </code>{" "}
+              environment (LB_STATUS=failed, LB_ERROR=one-line failure).
+            </p>
+            <FieldError message={fieldError("onFailureCommands")} />
           </div>
         )}
 
@@ -2882,6 +2972,31 @@ export function BackupConfigForm({
           </div>
         )}
 
+        {mode === "edit" && excludeBackupId && (
+          <div className="flex flex-wrap items-center gap-2">
+            <RetentionPreviewButton
+              backupId={excludeBackupId}
+              label="Preview what retention would delete"
+              overrides={{
+                enableVersioning: versioningOn,
+                versionsToKeep: formData.versionsToKeep,
+                versionRetentionMode: formData.versionRetentionMode,
+                gfsKeepDaily: formData.gfsKeepDaily,
+                gfsKeepWeekly: formData.gfsKeepWeekly,
+                gfsKeepMonthly: formData.gfsKeepMonthly,
+                enableFileRetention: formData.enableFileRetention,
+                retentionMaxAge: formData.retentionMaxAge,
+                retentionMaxAgeUnit: formData.retentionMaxAgeUnit,
+                retentionMinKeep: formData.retentionMinKeep,
+              }}
+            />
+            <p className="text-xs text-muted-foreground">
+              Lists the saved destination and shows the keep/delete split for these values.
+              Reads only — nothing is deleted.
+            </p>
+          </div>
+        )}
+
         <div className="space-y-1">
           <label htmlFor="bandwidthLimit" className="block text-sm font-medium">
             Bandwidth limit
@@ -2912,6 +3027,33 @@ export function BackupConfigForm({
             Optional. Caps this backup&apos;s transfers (rsync, S3 and Bro uploads) so it
             does not saturate your connection. Decimals are fine (e.g. 2.5). Leave empty
             for unlimited.
+          </p>
+        </div>
+
+        <div className="space-y-1">
+          <label htmlFor="runTimeoutMinutes" className="block text-sm font-medium">
+            Run time limit
+          </label>
+          <div className="flex items-center gap-2">
+            <input
+              id="runTimeoutMinutes"
+              type="number"
+              min={1}
+              max={10080}
+              step="1"
+              className={`${inputClass} sm:w-32`}
+              placeholder="No limit"
+              value={formData.runTimeoutMinutes}
+              onChange={(e) => updateField("runTimeoutMinutes", e.target.value)}
+              aria-invalid={Boolean(fieldError("runTimeoutMinutes"))}
+            />
+            <span className="text-sm text-muted-foreground">minutes</span>
+          </div>
+          <FieldError message={fieldError("runTimeoutMinutes")} />
+          <p className="text-xs text-muted-foreground">
+            Optional. Stops a run that takes longer than this (1–10080 minutes) and marks
+            it failed with a time-limit message. Leave empty so a hung transfer keeps
+            retrying until SSH keepalives give up (about 3 minutes of silence).
           </p>
         </div>
       </div>
@@ -2956,6 +3098,8 @@ export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
     enableEncryption: Boolean(parent.enableEncryption),
     deleteExtraneous: false,
     bandwidthLimitMbps: formatBandwidthLimitInput(parent.bandwidthLimitKbps),
+    runTimeoutMinutes:
+      parent.runTimeoutMinutes != null ? String(parent.runTimeoutMinutes) : "",
     enableVersioning: Boolean(parent.enableVersioning),
     versionsToKeep: parent.versionsToKeep ?? 5,
     versionRetentionMode: parent.versionRetentionMode === "gfs" ? "gfs" : "count",
@@ -2986,6 +3130,8 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     schedule: "0 2 * * *",
     excludePatterns: "",
     preBackupCommands: "",
+    postBackupCommands: "",
+    onFailureCommands: "",
     dbEngine: "postgres",
     dbClient: "native",
     dbContainer: "",
@@ -2998,6 +3144,7 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     enableEncryption: false,
     deleteExtraneous: false,
     bandwidthLimitMbps: "",
+    runTimeoutMinutes: "",
     enableVersioning: false,
     versionsToKeep: 5,
     versionRetentionMode: "count",

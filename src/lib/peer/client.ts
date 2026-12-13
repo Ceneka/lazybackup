@@ -58,6 +58,8 @@ export async function uploadPeerObject(
     /** Expected SHA-256 (hex); sent as X-Lazybro-Sha256 for the peer to verify. */
     sha256Hex?: string | null;
     bandwidthLimitKbps?: number | null;
+    /** Abort the upload (run cancelled). */
+    signal?: AbortSignal;
   }
 ): Promise<{ size: number; sha256?: string; checksumVerified: boolean }> {
   const stat = await fs.stat(localFilePath);
@@ -66,6 +68,7 @@ export async function uploadPeerObject(
     throw new Error(`Peer upload exceeds maximum of ${maxBytes} bytes`);
   }
   const expected = options?.sha256Hex?.trim().toLowerCase() || null;
+  options?.signal?.throwIfAborted();
   const body = createThrottledReadStream(
     localFilePath,
     options?.bandwidthLimitKbps != null
@@ -80,6 +83,7 @@ export async function uploadPeerObject(
       ...(expected ? { 'X-Lazybro-Sha256': expected } : {}),
     },
     body,
+    signal: options?.signal,
   });
   if (!res.ok) {
     const err = await readPeerError(res);
@@ -122,10 +126,12 @@ export async function deletePeerObject(
 export async function downloadPeerObject(
   peer: PeerRow,
   objectKey: string,
-  localFilePath: string
+  localFilePath: string,
+  options?: { signal?: AbortSignal }
 ): Promise<void> {
   const res = await peerFetch(peer, storeUrl(objectKey), {
     method: 'GET',
+    signal: options?.signal,
   });
   if (!res.ok) {
     const err = await readPeerError(res);

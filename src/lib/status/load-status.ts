@@ -3,18 +3,24 @@ import { sessionCookieSecure } from '@/lib/auth/session'
 import { getPasswordHash } from '@/lib/auth/settings'
 import { countPasskeys } from '@/lib/auth/webauthn'
 import { getEncryptionKeyStatus } from '@/lib/crypto/keys'
+import { parseRestoreTargetSummary, type RestoreTargetSummary } from '@/lib/backup/restore-target-summary'
 import { isScheduleOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
-import { backupHistory, settings } from '@/lib/db/schema'
+import { backupHistory, restoreRuns, settings } from '@/lib/db/schema'
+import { gatherDiskSpaceSnapshot } from '@/lib/maintenance/disk-space'
 import { FAILURE_WEBHOOK_URL_KEY } from '@/lib/notify/failure-webhook'
+import { getQueuedRuns } from '@/lib/scheduler/run-queue-service'
+import type { QueuedRunSnapshot } from '@/lib/scheduler/run-queue'
 import { getAppTimezone } from '@/lib/settings/timezone'
 import { getAppUpdateInfo } from '@/lib/version/check-update'
+import type { SecurityAdvisory } from '@/lib/version/advisories'
 import { and, desc, eq, gte, inArray } from 'drizzle-orm'
 import {
   buildStatusChecks,
   summarizeStatusChecks,
   type StatusSnapshot,
 } from './build-status'
+import { listLastEndedByConfig } from './last-ended'
 
 function daysSince(date: Date | null | undefined): number | null {
   if (!date) return null
@@ -26,6 +32,8 @@ function daysSince(date: Date | null | undefined): number | null {
 export type OperatorStatusPayload = {
   generatedAt: string
   timezone: string
+  /** Scheduled/catch-up/retry runs waiting for a concurrency slot. */
+  queuedRuns: QueuedRunSnapshot[]
   summary: ReturnType<typeof summarizeStatusChecks>
   auth: {
     authEnabled: boolean
@@ -70,11 +78,33 @@ export type OperatorStatusPayload = {
     failedLast24h: number
     overdueSchedules: { id: string; name: string }[]
   }
+  restores: {
+    lastSuccess: {
+      id: string
+      historyId: string | null
+      configId: string
+      startTime: string
+      ageDays: number
+      target: RestoreTargetSummary | null
+    } | null
+  }
   servers: {
     total: number
     passwordOnlyCount: number
   }
   cookieSecure: boolean
+  disk: {
+    storage: { path: string; freeBytes: number | null; totalBytes: number }
+    tmp: { path: string; freeBytes: number | null; totalBytes: number }
+  }
+  /** Latest release + affecting advisories; null when the check is off/unknown. */
+  update: {
+    available: boolean
+    latest: string | null
+    htmlUrl: string | null
+    current: string | null
+    advisories: SecurityAdvisory[]
+  } | null
   checks: ReturnType<typeof buildStatusChecks>
 }
 
@@ -89,6 +119,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     tokens,
     webhookRow,
     failedRecent,
+    lastRestoreRow,
     timeZone,
   ] = await Promise.all([
     getPasswordHash(),
@@ -127,6 +158,17 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
         gte(backupHistory.startTime, new Date(Date.now() - 24 * 60 * 60 * 1000))
       ),
       columns: { id: true },
+    }),
+    db.query.restoreRuns.findFirst({
+      where: eq(restoreRuns.status, 'success'),
+      orderBy: [desc(restoreRuns.startTime)],
+      columns: {
+        id: true,
+        historyId: true,
+        configId: true,
+        startTime: true,
+        targetSummary: true,
+      },
     }),
     getAppTimezone(),
   ])
@@ -189,19 +231,10 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
   // cron check on the placeholder would be a false alarm.
   const enabledConfigs = allConfigs.filter((c) => c.enabled && !c.copyOfConfigId)
   const enabledIds = enabledConfigs.map((c) => c.id)
-  const lastEndedByConfig = new Map<string, Date>()
-  if (enabledIds.length > 0) {
-    const historyRows = await db.query.backupHistory.findMany({
-      where: inArray(backupHistory.configId, enabledIds),
-      columns: { configId: true, endTime: true, status: true },
-      orderBy: [desc(backupHistory.endTime)],
-    })
-    for (const row of historyRows) {
-      if (lastEndedByConfig.has(row.configId)) continue
-      if (row.status === 'running' || !row.endTime) continue
-      lastEndedByConfig.set(row.configId, new Date(row.endTime))
-    }
-  }
+  const lastEndedByConfig =
+    enabledIds.length > 0
+      ? await listLastEndedByConfig(enabledIds)
+      : new Map<string, Date>()
   const now = new Date()
   const overdueSchedules = enabledConfigs
     .filter((c) =>
@@ -219,6 +252,23 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
   const compromisedKeyCount = encryption.keys.filter(
     (k) => k.status === 'compromised'
   ).length
+  const lastRestoreAgeDays = lastRestoreRow
+    ? daysSince(lastRestoreRow.startTime)
+    : null
+
+  const disk = await gatherDiskSpaceSnapshot()
+  const diskSnapshot = {
+    storage: {
+      path: disk.storage.info?.path ?? disk.storage.path,
+      freeBytes: disk.storage.info?.freeBytes ?? null,
+      totalBytes: disk.storage.info?.totalBytes ?? 0,
+    },
+    tmp: {
+      path: disk.tmp.info?.path ?? disk.tmp.path,
+      freeBytes: disk.tmp.info?.freeBytes ?? null,
+      totalBytes: disk.tmp.info?.totalBytes ?? 0,
+    },
+  }
 
   const snapshot: StatusSnapshot = {
     auth: {
@@ -258,21 +308,27 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       failedLast24h: failedRecent.length,
       overdueSchedules,
     },
+    restores: {
+      lastSuccessAgeDays: lastRestoreAgeDays,
+    },
     servers: {
       total: allServers.length,
       passwordOnlyCount,
     },
     cookieSecure: sessionCookieSecure(),
+    disk: diskSnapshot,
   }
 
   try {
     const info = await getAppUpdateInfo()
-    if (info.updateAvailable && info.htmlUrl) {
+    if (info.status === 'ok') {
       snapshot.update = {
-        available: true,
+        // A release without a URL cannot be linked from the checklist.
+        available: info.updateAvailable && Boolean(info.htmlUrl),
         latest: info.latest,
         htmlUrl: info.htmlUrl,
         current: info.current,
+        advisories: info.advisories,
       }
     }
   } catch {
@@ -285,6 +341,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
   return {
     generatedAt: new Date().toISOString(),
     timezone: timeZone,
+    queuedRuns: getQueuedRuns(),
     summary,
     auth: {
       authEnabled,
@@ -323,11 +380,33 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       failedLast24h: failedRecent.length,
       overdueSchedules,
     },
+    restores: {
+      lastSuccess: lastRestoreRow
+        ? {
+            id: lastRestoreRow.id,
+            historyId: lastRestoreRow.historyId,
+            configId: lastRestoreRow.configId,
+            startTime: new Date(lastRestoreRow.startTime).toISOString(),
+            ageDays: lastRestoreAgeDays ?? 0,
+            target: parseRestoreTargetSummary(lastRestoreRow.targetSummary),
+          }
+        : null,
+    },
     servers: {
       total: allServers.length,
       passwordOnlyCount,
     },
     cookieSecure: sessionCookieSecure(),
+    disk: diskSnapshot,
+    update: snapshot.update
+      ? {
+          available: snapshot.update.available,
+          latest: snapshot.update.latest,
+          htmlUrl: snapshot.update.htmlUrl,
+          current: snapshot.update.current ?? null,
+          advisories: snapshot.update.advisories ?? [],
+        }
+      : null,
     checks,
   }
 }

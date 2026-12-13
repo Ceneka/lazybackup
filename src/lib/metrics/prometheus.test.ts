@@ -29,7 +29,9 @@ function render(over: Partial<MetricsSnapshot> = {}): string {
   return renderPrometheusMetrics({
     version: '0.7.0',
     backups: [backup()],
+    queuedRuns: 0,
     storageBytes: null,
+    lastRestoreSuccessAtMs: null,
     ...over,
   })
 }
@@ -173,10 +175,65 @@ describe('renderPrometheusMetrics', () => {
     expect(withStorage).toContain('lazybackup_storage_bytes 987654')
   })
 
+  test('exposes the last successful restore timestamp only when one exists', () => {
+    expect(render()).not.toContain(
+      'lazybackup_last_restore_success_timestamp_seconds'
+    )
+    const at = Date.UTC(2026, 5, 1, 12, 0, 0)
+    const body = render({ lastRestoreSuccessAtMs: at })
+    expect(body).toContain(
+      '# TYPE lazybackup_last_restore_success_timestamp_seconds gauge'
+    )
+    expect(body).toContain(
+      `lazybackup_last_restore_success_timestamp_seconds ${Math.floor(at / 1000)}`
+    )
+  })
+
+  test('includes storage free/total gauges when statfs reports them', () => {
+    const body = render({ storageFreeBytes: 123456, storageTotalBytes: 999999 })
+    expect(body).toContain('# TYPE lazybackup_storage_free_bytes gauge')
+    expect(body).toContain('lazybackup_storage_free_bytes 123456')
+    expect(body).toContain('# TYPE lazybackup_storage_total_bytes gauge')
+    expect(body).toContain('lazybackup_storage_total_bytes 999999')
+  })
+
+  test('omits disk gauges when statfs is unavailable', () => {
+    const body = render({ storageFreeBytes: null, storageTotalBytes: null })
+    expect(body).not.toContain('lazybackup_storage_free_bytes')
+    expect(body).not.toContain('lazybackup_storage_total_bytes')
+  })
+
+  test('update and advisory gauges come from the cache and are omitted when cold', () => {
+    expect(render()).not.toContain('lazybackup_update_available')
+    expect(render()).not.toContain('lazybackup_security_advisories_affecting')
+
+    const body = render({
+      updateAvailable: true,
+      securityAdvisoriesAffecting: 2,
+    })
+    expect(body).toContain('# TYPE lazybackup_update_available gauge')
+    expect(body).toContain('lazybackup_update_available 1')
+    expect(body).toContain('# TYPE lazybackup_security_advisories_affecting gauge')
+    expect(body).toContain('lazybackup_security_advisories_affecting 2')
+
+    const current = render({
+      updateAvailable: false,
+      securityAdvisoriesAffecting: 0,
+    })
+    expect(current).toContain('lazybackup_update_available 0')
+    expect(current).toContain('lazybackup_security_advisories_affecting 0')
+  })
+
+  test('always publishes the queued-runs gauge', () => {
+    expect(render()).toContain('lazybackup_queued_runs 0')
+    expect(render({ queuedRuns: 4 })).toContain('lazybackup_queued_runs 4')
+  })
+
   test('emits HELP and TYPE for every family', () => {
     const body = render({ storageBytes: 1 })
     const names = [
       'lazybackup_info',
+      'lazybackup_queued_runs',
       'lazybackup_backup_enabled',
       'lazybackup_backup_overdue',
       'lazybackup_backup_running',

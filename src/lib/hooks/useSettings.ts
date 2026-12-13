@@ -17,6 +17,10 @@ type SettingsPayload = Record<string, string>
 const SETTING_LABELS: Record<string, string> = {
   timezone: "Timezone",
   runMissedBackupsAfterStartup: "Run missed backups after startup",
+  historyRetentionDays: "History retention (days)",
+  historyKeepPerBackup: "History kept per backup",
+  maxConcurrentRuns: "Maximum concurrent backups",
+  scheduledRunRetries: "Scheduled run retries",
   defaultSshKeyPath: "Default SSH key path",
   sshKeepAliveInterval: "SSH keep-alive interval",
   failureWebhookUrl: "Failure webhook URL",
@@ -172,6 +176,41 @@ export function useSettings() {
     },
   })
 
+  // Run one history-maintenance pass now (Settings → General → Maintenance).
+  const runMaintenance = useMutation({
+    mutationFn: async () => {
+      const response = await fetch("/api/settings/maintenance", {
+        method: "POST",
+      })
+      if (!response.ok) {
+        const error = (await response.json().catch(() => ({}))) as { error?: string }
+        throw new Error(error.error || "Maintenance pass failed")
+      }
+      return (await response.json()) as {
+        deletedHistoryRows: number
+        trimmedLogs: number
+        deletedAuditRows: number
+        vacuumed: boolean
+        durationMs: number
+      }
+    },
+    onSuccess: (data) => {
+      const parts = [
+        `${data.deletedHistoryRows} history row${data.deletedHistoryRows === 1 ? "" : "s"} deleted`,
+        `${data.trimmedLogs} log${data.trimmedLogs === 1 ? "" : "s"} trimmed`,
+        `${data.deletedAuditRows} audit row${data.deletedAuditRows === 1 ? "" : "s"} pruned`,
+      ]
+      toast.success(`Maintenance finished in ${Math.round(data.durationMs / 1000)}s`, {
+        description: `${parts.join(" · ")}${data.vacuumed ? " · database compacted" : ""}`,
+      })
+      void queryClient.invalidateQueries({ queryKey: ["history"] })
+      void queryClient.invalidateQueries({ queryKey: ["status"] })
+    },
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : "Maintenance pass failed")
+    },
+  })
+
   return {
     // Real query fields — pages can pass this straight to QueryState.
     ...query,
@@ -184,6 +223,7 @@ export function useSettings() {
     refetch: query.refetch,
     updateSetting,
     updateSettings,
+    runMaintenance,
     deleteSetting,
     // Helper to get specific setting value with default
     getSetting: (key: string, defaultValue: string | null = null): string | null => {

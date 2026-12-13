@@ -26,7 +26,9 @@ async function applyStagedInstanceRestore(): Promise<void> {
 export async function registerNode(): Promise<void> {
   await applyStagedInstanceRestore();
   const { runMigration } = await import('./lib/db/migrate');
-  const { markStaleRunningBackups } = await import('./lib/backup/mark-stale-running');
+  const { markInterruptedRunningBackups } = await import(
+    './lib/backup/interrupted-runs'
+  );
   const { initializeScheduler } = await import('./lib/scheduler');
   const { startPeerSyncWorker } = await import('./lib/peer/sync-worker');
   const { watchBackupStorageStats } = await import('./lib/backup/storage-stats');
@@ -35,9 +37,22 @@ export async function registerNode(): Promise<void> {
   await runMigration();
   console.log('✅ Database migrations completed');
 
-  const staleCount = await markStaleRunningBackups();
-  if (staleCount > 0) {
-    console.log(`⚠️ Marked ${staleCount} stale running backup(s) as failed`);
+  const interruptedCount = await markInterruptedRunningBackups();
+  if (interruptedCount > 0) {
+    console.log(
+      `⚠️ Marked ${interruptedCount} interrupted backup run(s) as failed`
+    );
+  }
+
+  // Restores run in this process too: a restart leaves `running` rows behind.
+  const { markInterruptedRestoreRuns } = await import(
+    './lib/backup/restore-runs'
+  );
+  const interruptedRestores = await markInterruptedRestoreRuns();
+  if (interruptedRestores > 0) {
+    console.log(
+      `⚠️ Marked ${interruptedRestores} interrupted restore run(s) as failed`
+    );
   }
 
   // SSH keys generated in server/Git forms but never used are swept hourly.
@@ -45,6 +60,18 @@ export async function registerNode(): Promise<void> {
   startProvisionalKeySweeper();
 
   console.log('🚀 Initializing server components...');
+  // A crash can leave plaintext archives in os.tmpdir() and aborted local
+  // landings as `.partial` files. Sweep them before any run starts.
+  const { sweepStaleAppTemps } = await import('./lib/maintenance/temp-sweep');
+  const sweptTemps = await sweepStaleAppTemps().catch(() => null);
+  if (
+    sweptTemps &&
+    (sweptTemps.tempDirsRemoved > 0 || sweptTemps.partialFilesRemoved > 0)
+  ) {
+    console.log(
+      `🧹 Removed ${sweptTemps.tempDirsRemoved} stale temp dir(s) and ${sweptTemps.partialFilesRemoved} partial archive(s)`
+    );
+  }
   const { sweepOrphanPeerUploadTemps } = await import('./lib/peer/capped-body');
   const { getPeerIncomingDir } = await import('./lib/peer/storage');
   const swept = await sweepOrphanPeerUploadTemps(undefined, undefined, [
@@ -54,14 +81,29 @@ export async function registerNode(): Promise<void> {
     console.log(`🧹 Removed ${swept} stale peer upload temp dir(s)`);
   }
   await initializeScheduler();
+  // Daily history janitor: retention for old finished runs, log trimming,
+  // WAL checkpoint and an occasional VACUUM. First pass ~5 min after boot.
+  const { startMaintenanceJanitor } = await import('./lib/maintenance/janitor');
+  startMaintenanceJanitor();
   // Opt-in: replay runs missed while the app was down, strictly one at a time.
   // Fire-and-forget so a long catch-up does not block startup.
   const { runMissedBackups } = await import('./lib/scheduler/catch-up');
   void runMissedBackups().catch((error) => {
     console.error('❌ Catch-up of missed backups failed:', error);
   });
+  // A restart between a parent success and its linked copies would otherwise
+  // drop the 3-2-1 copy forever; replay those after a short settle delay.
+  const { startLinkedCopyReconciliation } = await import(
+    './lib/backup/linked-copy-reconcile'
+  );
+  void startLinkedCopyReconciliation().catch((error) => {
+    console.error('❌ Linked copy reconciliation failed:', error);
+  });
   startPeerSyncWorker();
   // Warm the dashboard storage totals so the first visit does not walk the tree.
   watchBackupStorageStats();
+  // Warm the release/security check (skipped when DISABLE_UPDATE_CHECK is on).
+  const { getAppUpdateInfo } = await import('./lib/version/check-update');
+  void getAppUpdateInfo().catch(() => {});
   console.log('✅ Server components initialized successfully');
 }

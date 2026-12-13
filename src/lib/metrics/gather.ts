@@ -1,10 +1,13 @@
 import { APP_VERSION } from '@/lib/app-version'
 import { peekBackupStorageStats } from '@/lib/backup/storage-stats'
+import { storageDiskSpace } from '@/lib/maintenance/disk-space'
 import { isBackupOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
-import { backupConfigs, backupHistory } from '@/lib/db/schema'
+import { backupConfigs, backupHistory, restoreRuns } from '@/lib/db/schema'
+import { getQueuedRunCount } from '@/lib/scheduler/run-queue-service'
 import { getAppTimezone } from '@/lib/settings/timezone'
-import { asc, count, eq, inArray, sql } from 'drizzle-orm'
+import { peekAppUpdateInfo } from '@/lib/version/check-update'
+import { asc, count, desc, eq, inArray, sql } from 'drizzle-orm'
 import type { BackupMetricsInput, MetricsSnapshot } from './prometheus'
 
 type HistoryRow = {
@@ -37,11 +40,12 @@ function secondsBetween(start: Date, end: Date | null): number | null {
  *
  * Deliberately cheap: three SQLite reads for all backups (configs, latest
  * per-status history row, grouped run counts) and a cached-only storage read.
- * Nothing here triggers a disk walk, SSH probe or GitHub update check, so a
- * 15 s scrape interval stays harmless.
+ * Update/security gauges come from the cached check too — nothing here
+ * triggers a disk walk, SSH probe or GitHub fetch, so a 15 s scrape interval
+ * stays harmless.
  */
 export async function gatherMetrics(): Promise<MetricsSnapshot> {
-  const [configs, rankedRows, runCounts, timeZone] = await Promise.all([
+  const [configs, rankedRows, runCounts, lastRestoreRows, timeZone] = await Promise.all([
     db
       .select({
         id: backupConfigs.id,
@@ -91,6 +95,13 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
       .from(backupHistory)
       .where(inArray(backupHistory.status, ['success', 'failed']))
       .groupBy(backupHistory.configId, backupHistory.status),
+    // Global "restores actually work" timestamp for alerting on untested backups.
+    db
+      .select({ startTime: restoreRuns.startTime })
+      .from(restoreRuns)
+      .where(eq(restoreRuns.status, 'success'))
+      .orderBy(desc(restoreRuns.startTime))
+      .limit(1),
     getAppTimezone(),
   ])
 
@@ -142,10 +153,28 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
   })
 
   const storage = peekBackupStorageStats()
+  const storageDisk = await storageDiskSpace()
+  // Cache only: null until a check finished (or when opt-out is on).
+  const update = peekAppUpdateInfo()
+  const checked =
+    update && update.status !== 'disabled'
+      ? {
+          available: update.status === 'ok' ? update.updateAvailable : null,
+          affecting: update.advisories.length,
+        }
+      : null
 
   return {
     version: APP_VERSION,
     backups,
+    queuedRuns: getQueuedRunCount(),
     storageBytes: storage ? storage.totalBytes : null,
+    lastRestoreSuccessAtMs: lastRestoreRows[0]
+      ? lastRestoreRows[0].startTime.getTime()
+      : null,
+    storageFreeBytes: storageDisk?.freeBytes ?? null,
+    storageTotalBytes: storageDisk?.totalBytes ?? null,
+    updateAvailable: checked ? checked.available : null,
+    securityAdvisoriesAffecting: checked ? checked.affecting : null,
   }
 }

@@ -1,5 +1,7 @@
 export const LOG_SECTION = {
   preBackup: '========== Pre-Backup Commands ==========',
+  postBackup: '========== Post-Backup Commands ==========',
+  onFailure: '========== On-Failure Commands ==========',
   transferRsync: '========== Backup Transfer (rsync) ==========',
   transferScp: '========== Backup Transfer (scp) ==========',
   transferDocker: '========== Docker Volume Backup ==========',
@@ -45,12 +47,21 @@ export function buildPreBackupLog(commandLogs: string[]): string {
   return [LOG_SECTION.preBackup, '', commandLogs.join('\n\n')].join('\n');
 }
 
+/** Post-backup / on-failure command block (same shape as the pre-backup log). */
+export function buildLifecycleCommandLog(section: string, commandLogs: string[]): string {
+  if (!section || commandLogs.length === 0) {
+    return '';
+  }
+  return [section, '', commandLogs.join('\n\n')].join('\n');
+}
+
 export function combineBackupLog(
   preBackupLog: string,
   transferLog: string,
   method: string,
   fileRetentionLog = '',
-  transferStderr = ''
+  transferStderr = '',
+  postBackupLog = ''
 ): string {
   const transferHeader =
     method.includes('lazybackup-instance')
@@ -86,6 +97,10 @@ export function combineBackupLog(
 
   if (fileRetentionLog) {
     sections.push(fileRetentionLog);
+  }
+
+  if (postBackupLog) {
+    sections.push(postBackupLog);
   }
 
   return sections.join('\n\n');
@@ -191,11 +206,22 @@ export function isArchiveTransferMethod(method: string): boolean {
   );
 }
 
-export function splitBackupLog(logOutput: string): {
+export type SplitBackupLog = {
   preBackup?: string;
   transfer: string;
   fileRetention?: string;
-} {
+  postBackup?: string;
+  onFailure?: string;
+};
+
+/** Sections that may follow the transfer block, in the order they appear. */
+const TAIL_LOG_SECTIONS = [
+  { key: 'fileRetention', header: LOG_SECTION.fileRetention },
+  { key: 'postBackup', header: LOG_SECTION.postBackup },
+  { key: 'onFailure', header: LOG_SECTION.onFailure },
+] as const;
+
+export function splitBackupLog(logOutput: string): SplitBackupLog {
   const transferMatch = logOutput.match(TRANSFER_HEADER_RE);
 
   if (!transferMatch || transferMatch.index === undefined) {
@@ -204,29 +230,38 @@ export function splitBackupLog(logOutput: string): {
 
   const transferStart = transferMatch.index;
   const transferHeaderEnd = transferStart + transferMatch[0].length;
-  let afterTransfer = logOutput.slice(transferHeaderEnd).trimStart();
+  const afterTransfer = logOutput.slice(transferHeaderEnd);
 
-  let fileRetention: string | undefined;
-  const retentionIndex = afterTransfer.indexOf(LOG_SECTION.fileRetention);
-  if (retentionIndex !== -1) {
-    fileRetention = afterTransfer
-      .slice(retentionIndex + LOG_SECTION.fileRetention.length)
-      .trim() || undefined;
-    afterTransfer = afterTransfer.slice(0, retentionIndex).trimEnd();
-  }
+  const tailSections = TAIL_LOG_SECTIONS.map((section) => ({
+    ...section,
+    index: afterTransfer.indexOf(section.header),
+  }))
+    .filter((section) => section.index !== -1)
+    .sort((a, b) => a.index - b.index);
 
-  const transfer = afterTransfer;
+  const result: SplitBackupLog = {
+    transfer: afterTransfer.slice(0, tailSections[0]?.index ?? afterTransfer.length).trim(),
+  };
+
+  tailSections.forEach((section, position) => {
+    const bodyStart = section.index + section.header.length;
+    const bodyEnd =
+      position + 1 < tailSections.length
+        ? tailSections[position + 1].index
+        : afterTransfer.length;
+    const body = afterTransfer.slice(bodyStart, bodyEnd).trim();
+    if (body) result[section.key] = body;
+  });
 
   if (!logOutput.includes(LOG_SECTION.preBackup)) {
-    return { transfer, fileRetention };
+    return result;
   }
 
   const preStart = logOutput.indexOf(LOG_SECTION.preBackup) + LOG_SECTION.preBackup.length;
   const preBackup = logOutput.slice(preStart, transferStart).trim();
 
   return {
-    preBackup: preBackup || undefined,
-    transfer,
-    fileRetention,
+    ...result,
+    ...(preBackup ? { preBackup } : {}),
   };
 }

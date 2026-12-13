@@ -102,12 +102,12 @@ export async function runMissedBackups(
     if (plan.length === 0) return
 
     console.log(
-      `Catch-up: ${plan.length} missed backup(s), running one at a time: ${plan
+      `Catch-up: queueing ${plan.length} missed backup(s) through the run queue: ${plan
         .map((item) => item.name)
         .join(', ')}`
     )
 
-    const { runBackup } = await import('./index')
+    const { enqueueScheduledRun } = await import('./run-queue-service')
 
     for (const item of plan) {
       // The config may have been deleted, disabled or edited while we waited.
@@ -135,12 +135,13 @@ export async function runMissedBackups(
       }
 
       try {
-        // runBackup awaits the full run and honours the per-config start lock,
-        // so a regular cron tick that fires meanwhile simply skips.
-        await runBackup(current)
+        // Queued without jitter. The queue runs at most maxConcurrentRuns at
+        // once; the per-config start lock makes a cron tick that fires
+        // meanwhile skip instead of starting a second run.
+        await enqueueScheduledRun(current, 'catch-up')
       } catch (error) {
         console.error(
-          `Catch-up: backup "${current.name}" failed to start:`,
+          `Catch-up: backup "${current.name}" could not be queued:`,
           error
         )
       }

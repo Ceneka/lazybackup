@@ -200,6 +200,41 @@ describe('buildConfigExport', () => {
     })
   })
 
+  test('exports lifecycle command fields verbatim', () => {
+    const snapshot = buildConfigExport({
+      servers: [],
+      sshKeys: [],
+      s3Profiles: [],
+      backupConfigs: [
+        {
+          id: 'b2',
+          name: 'Hooked',
+          enabled: true,
+          sourceKind: 'server',
+          destinationKind: 'local',
+          sourceType: 'path',
+          sourcePath: '/srv/app',
+          destinationPath: '/backups/app',
+          schedule: '0 2 * * *',
+          preBackupCommands: 'systemctl stop app',
+          postBackupCommands: 'systemctl start app',
+          onFailureCommands: 'notify.sh "$LB_ERROR"',
+          enableEncryption: false,
+          deleteExtraneous: false,
+          enableVersioning: false,
+          enableFileRetention: false,
+        },
+      ],
+      settings: [],
+    })
+
+    expect(snapshot.backupConfigs[0]).toMatchObject({
+      preBackupCommands: 'systemctl stop app',
+      postBackupCommands: 'systemctl start app',
+      onFailureCommands: 'notify.sh "$LB_ERROR"',
+    })
+  })
+
   test('omits auth hashes and redacts webhook header secrets', () => {
     const snapshot = fakeExport()
     const json = JSON.stringify(snapshot)

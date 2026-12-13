@@ -2,12 +2,15 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import { selectVersionsToKeepWithReasons } from './gfs-retention';
 import {
   compareVersionDirNames,
   createUniqueLocalVersionDir,
   cleanupLocalVersionDirs,
   formatVersionDirName,
+  formatVersionTimestamp,
   parseVersionDirName,
+  planVersionRetention,
   selectVersionDirNamesToDelete,
 } from './version-dirs';
 
@@ -30,6 +33,45 @@ describe('version dir names', () => {
     expect(formatVersionDirName('2026-08-07_23-15-01', 2)).toBe(
       '2026-08-07_23-15-01-2'
     );
+  });
+
+  test('names a 23:30 run on the local date (negative offset)', () => {
+    // 2026-12-13T02:30Z is 23:30 on Dec 12 in Buenos Aires (UTC-3, no DST).
+    const instant = new Date('2026-12-13T02:30:00Z');
+    expect(
+      formatVersionTimestamp(instant, 'America/Argentina/Buenos_Aires')
+    ).toBe('2026-12-12_23-30-00');
+    // The same instant named in the process/UTC timezone would be Dec 13.
+    expect(formatVersionTimestamp(instant, 'UTC')).toBe('2026-12-13_02-30-00');
+  });
+
+  test('names a 00:30 run on the local date (positive offset)', () => {
+    // 2026-12-12T11:30Z is 00:30 on Dec 13 in Auckland (UTC+13 in December).
+    expect(formatVersionTimestamp(new Date('2026-12-12T11:30:00Z'), 'Pacific/Auckland')).toBe(
+      '2026-12-13_00-30-00'
+    );
+  });
+
+  test('a DST fall-back second collision gets a sortable suffix', () => {
+    // Europe/Madrid 2026-10-25: 02:30 happens twice (CEST, then CET).
+    const first = new Date('2026-10-25T00:30:00Z');
+    const second = new Date('2026-10-25T01:30:00Z');
+    const firstName = formatVersionTimestamp(first, 'Europe/Madrid');
+    const secondName = formatVersionTimestamp(second, 'Europe/Madrid');
+    expect(firstName).toBe('2026-10-25_02-30-00');
+    expect(secondName).toBe(firstName);
+
+    // The second run in that wall-clock second must take the -2 suffix, and the
+    // suffix still sorts after the plain name (newest wins).
+    const collision = formatVersionDirName(secondName, 2);
+    expect(collision).toBe('2026-10-25_02-30-00-2');
+    expect(compareVersionDirNames(firstName, collision)).toBeLessThan(0);
+  });
+
+  test('an invalid timezone falls back to the process timezone', () => {
+    const local = new Date(2026, 7, 7, 23, 15, 1);
+    expect(formatVersionTimestamp(local, 'Not/AZone')).toBe('2026-08-07_23-15-01');
+    expect(formatVersionTimestamp(local, null)).toBe('2026-08-07_23-15-01');
   });
 
   test('sorts chronologically with numeric collision suffixes', () => {
@@ -86,6 +128,98 @@ describe('version dir names', () => {
     expect(
       selectVersionDirNamesToDelete(names, 2, ['2026-08-07_23-15-04'])
     ).toEqual(['2026-08-07_23-15-02', '2026-08-07_23-15-01']);
+  });
+});
+
+describe('planVersionRetention', () => {
+  const names = [
+    '2026-01-01_00-00-00',
+    '2026-01-02_00-00-00',
+    '2026-01-03_00-00-00',
+    '2026-01-04_00-00-00',
+  ];
+
+  test('count mode keeps the newest N and flags the rest for deletion', () => {
+    const plan = planVersionRetention(names, 2, { timeZone: 'UTC' });
+
+    expect(plan.mode).toBe('count');
+    expect(plan.items.map((item) => item.name)).toEqual([...names].reverse());
+    expect(plan.keep).toEqual(['2026-01-04_00-00-00', '2026-01-03_00-00-00']);
+    expect(plan.delete).toEqual(['2026-01-02_00-00-00', '2026-01-01_00-00-00']);
+    expect(plan.items[0]!.reasons).toEqual(['within newest 2']);
+    expect(plan.items[0]!.date).toBe('2026-01-04');
+    expect(plan.items.filter((item) => !item.keep)[0]!.reasons).toEqual([]);
+  });
+
+  test('count mode explains a protected folder outside the newest N', () => {
+    const plan = planVersionRetention(
+      ['2030-01-01_00-00-00', '2026-01-01_00-00-00'],
+      1,
+      { protectedNames: ['2026-01-01_00-00-00'], timeZone: 'UTC' }
+    );
+
+    const protectedItem = plan.items.find((item) => item.name === '2026-01-01_00-00-00')!;
+    expect(protectedItem.keep).toBe(true);
+    expect(protectedItem.reasons).toEqual(['just written']);
+    expect(plan.delete).toEqual([]);
+  });
+
+  test('gfs mode names the daily/weekly/monthly rule that kept each version', () => {
+    const plan = planVersionRetention(
+      [
+        '2025-12-31_10-00-00',
+        '2026-01-01_10-00-00',
+        '2026-01-02_10-00-00',
+        '2026-01-03_10-00-00',
+      ],
+      { mode: 'gfs', keepDaily: 2, keepWeekly: 0, keepMonthly: 0 },
+      { timeZone: 'UTC' }
+    );
+
+    expect(plan.mode).toBe('gfs');
+    expect(plan.keep).toEqual(['2026-01-03_10-00-00', '2026-01-02_10-00-00']);
+    expect(plan.items.find((item) => item.name === '2026-01-03_10-00-00')!.reasons).toEqual([
+      'newest',
+      'daily 2026-01-03',
+    ]);
+    expect(plan.items.find((item) => item.name === '2026-01-02_10-00-00')!.reasons).toEqual([
+      'daily 2026-01-02',
+    ]);
+    expect(plan.delete).toEqual(['2026-01-01_10-00-00', '2025-12-31_10-00-00']);
+  });
+
+  test('gfs mode labels weekly ISO weeks and calendar months', () => {
+    const plan = planVersionRetention(
+      ['2026-01-01_10-00-00', '2026-02-01_10-00-00'],
+      { mode: 'gfs', keepDaily: 0, keepWeekly: 1, keepMonthly: 1 },
+      { timeZone: 'UTC' }
+    );
+
+    expect(plan.items.find((item) => item.name === '2026-02-01_10-00-00')!.reasons).toEqual([
+      'newest',
+      'weekly 2026-W05',
+      'monthly 2026-02',
+    ]);
+    expect(plan.delete).toEqual(['2026-01-01_10-00-00']);
+  });
+
+  test('gfs day buckets follow the app timezone for versions without a folder name', () => {
+    const versions = [
+      // 2026-01-02T03:00Z = Jan 1 22:00 in New York, Jan 2 in UTC.
+      { name: 'snapshot-a', time: new Date('2026-01-02T03:00:00Z') },
+      { name: 'snapshot-b', time: new Date('2026-01-02T05:00:00Z') },
+    ];
+    const oneDay = { mode: 'gfs' as const, keepDaily: 1, keepWeekly: 0, keepMonthly: 0 };
+
+    expect([...selectVersionsToKeepWithReasons(versions, oneDay, 'UTC').keys()]).toEqual([
+      'snapshot-b',
+    ]);
+
+    const twoDays = { ...oneDay, keepDaily: 2 };
+    const ny = selectVersionsToKeepWithReasons(versions, twoDays, 'America/New_York');
+    expect([...ny.keys()]).toEqual(['snapshot-b', 'snapshot-a']);
+    expect(ny.get('snapshot-b')).toEqual(['newest', 'daily 2026-01-02']);
+    expect(ny.get('snapshot-a')).toEqual(['daily 2026-01-01']);
   });
 });
 

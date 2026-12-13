@@ -21,14 +21,16 @@ Example `mcp.json` (replace host and token):
 }
 ```
 
-Tokens can manage backups and servers. **Remote shell** (`exec_command` / `POST /api/servers/:id/exec`) and **setting or changing pre-backup commands** require the opt-in **Allow remote command execution** permission (browser sessions always have it). Prefer HTTPS or a trusted LAN. Revoke tokens anytime from the same Settings tab. Destructive MCP tools (`delete_*`, `restore_history`, `exec_command`) require `confirm: true`.
+Tokens can manage backups and servers. **Remote shell** (`exec_command` / `POST /api/servers/:id/exec`), **setting or changing backup commands** (`preBackupCommands`, `postBackupCommands`, `onFailureCommands`), **backing up a local path outside `BACKUP_STORAGE_PATH`**, and **retargeted restores** require the opt-in **Allow remote command execution** permission (browser sessions always have it). A Bearer token without it may only restore a run onto its original target (same path, database, volume, and host). Prefer HTTPS or a trusted LAN. Revoke tokens anytime from the same Settings tab. Destructive MCP tools (`delete_*`, `restore_history`, `exec_command`) require `confirm: true`. `cancel_run` (write permission) stops a run that is active in this process; it ends failed with `Cancelled by user` and does not fire the failure webhook.
+
+Why local paths: `sourceKind=local` outside the backup storage root reads this host's own filesystem (the instance SQLite database, `~/.ssh`, application secrets), and the resulting artifact can be downloaded. The same applies to a local SQLite database file. Local destinations are likewise validated at save time: they must be under `BACKUP_STORAGE_PATH` unless `ALLOW_ARBITRARY_LOCAL_PATHS=true`.
 
 An **authorize_keys** token may add/remove its own OpenSSH public key in a server's
 `~/.ssh/authorized_keys` (`POST|DELETE /api/servers/:id/authorize-key`). It can be combined with
 `read_only` and is implied by `remote_exec`; treat it as **shell-level access** to that server.
 Each call is audited with the key fingerprint.
 
-A **read_only** token can list/inspect, run `validate_backup`, and test endpoints that are already stored (by id). It cannot create/run/delete backups, cannot call ad-hoc probe endpoints that accept a caller-supplied host or URL (`POST /api/servers/test`, `/api/s3-profiles/test`, `/api/git-repos/test`, `/api/backups/database/test`, MCP `test_database`) — those would otherwise be usable for SSRF / port scanning. Registering a new passkey also requires a fresh password/passkey check.
+A **read_only** token can list/inspect, run `validate_backup`, preview a retention policy (`preview_retention` / `GET /api/backups/:id/retention-preview` — read-only, it lists the destination but deletes nothing), and test endpoints that are already stored (by id). It cannot create/run/delete backups, cannot download backup artifacts (`GET /api/history/[id]/download` returns 403 — contents are data, not monitoring), and cannot call ad-hoc probe endpoints that accept a caller-supplied host or URL (`POST /api/servers/test`, `/api/s3-profiles/test`, `/api/git-repos/test`, `/api/backups/database/test`, MCP `test_database`) — those would otherwise be usable for SSRF / port scanning. Registering a new passkey also requires a fresh password/passkey check.
 
 ## Prometheus metrics
 
@@ -53,7 +55,10 @@ overdue, running, last run/success timestamps, last run outcome, duration,
 size, and `lazybackup_backup_runs_total{status="success|failed"}` counters.
 `lazybackup_backup_last_run_success` is omitted while a run is in progress,
 and `lazybackup_storage_bytes` only appears after LazyBackup has warmed its
-local storage cache — the endpoint never walks the disk.
+local storage cache — the endpoint never walks the disk. The release gauges
+work the same way: `lazybackup_update_available` (1/0) and
+`lazybackup_security_advisories_affecting` (count) appear once the ~24 h
+update/security check has finished, and a scrape never triggers a fetch.
 
 Example alert rules:
 

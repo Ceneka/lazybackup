@@ -30,8 +30,19 @@ export type BackupMetricsInput = {
 export type MetricsSnapshot = {
   version: string
   backups: BackupMetricsInput[]
+  /** Scheduled/catch-up/retry runs waiting for a concurrency slot. */
+  queuedRuns: number
   /** Cached local storage total; null when no walk has finished yet. */
   storageBytes: number | null
+  /** Start of the most recent successful restore; null when never restored. */
+  lastRestoreSuccessAtMs: number | null
+  /** Free/total bytes on the filesystem holding BACKUP_STORAGE_PATH (statfs). */
+  storageFreeBytes?: number | null
+  storageTotalBytes?: number | null
+  /** Cached release check: true/false when warm, null when cold or disabled. */
+  updateAvailable?: boolean | null
+  /** Cached count of advisories affecting the running version; null when cold/disabled. */
+  securityAdvisoriesAffecting?: number | null
 }
 
 type Sample = {
@@ -107,6 +118,12 @@ export function renderPrometheusMetrics(snapshot: MetricsSnapshot): string {
       'Build information for this LazyBackup instance.',
       'gauge',
       [{ labels: { version: snapshot.version }, value: 1 }]
+    ),
+    family(
+      'lazybackup_queued_runs',
+      'Scheduled, catch-up and retry runs waiting for a concurrency slot.',
+      'gauge',
+      [{ labels: {}, value: snapshot.queuedRuns }]
     ),
     family(
       'lazybackup_backup_enabled',
@@ -207,6 +224,17 @@ export function renderPrometheusMetrics(snapshot: MetricsSnapshot): string {
     ),
   ]
 
+  if (snapshot.lastRestoreSuccessAtMs !== null) {
+    families.push(
+      family(
+        'lazybackup_last_restore_success_timestamp_seconds',
+        'Unix timestamp of the most recent successful restore. Missing when never restored.',
+        'gauge',
+        [{ labels: {}, value: seconds(snapshot.lastRestoreSuccessAtMs) }]
+      )
+    )
+  }
+
   if (snapshot.storageBytes !== null) {
     families.push(
       family(
@@ -214,6 +242,50 @@ export function renderPrometheusMetrics(snapshot: MetricsSnapshot): string {
         'Total bytes in the cached local backup storage walk.',
         'gauge',
         [{ labels: {}, value: snapshot.storageBytes }]
+      )
+    )
+  }
+
+  if (typeof snapshot.storageFreeBytes === 'number') {
+    families.push(
+      family(
+        'lazybackup_storage_free_bytes',
+        'Bytes available to unprivileged writers on the backup storage filesystem.',
+        'gauge',
+        [{ labels: {}, value: snapshot.storageFreeBytes }]
+      )
+    )
+  }
+
+  if (typeof snapshot.storageTotalBytes === 'number' && snapshot.storageTotalBytes > 0) {
+    families.push(
+      family(
+        'lazybackup_storage_total_bytes',
+        'Total size of the backup storage filesystem.',
+        'gauge',
+        [{ labels: {}, value: snapshot.storageTotalBytes }]
+      )
+    )
+  }
+
+  if (typeof snapshot.updateAvailable === 'boolean') {
+    families.push(
+      family(
+        'lazybackup_update_available',
+        'Whether a newer stable release is available (1) or the running version is current (0), from the cached check.',
+        'gauge',
+        [{ labels: {}, value: snapshot.updateAvailable ? 1 : 0 }]
+      )
+    )
+  }
+
+  if (typeof snapshot.securityAdvisoriesAffecting === 'number') {
+    families.push(
+      family(
+        'lazybackup_security_advisories_affecting',
+        'Number of known security advisories affecting the running version, from the cached check.',
+        'gauge',
+        [{ labels: {}, value: snapshot.securityAdvisoriesAffecting }]
       )
     )
   }

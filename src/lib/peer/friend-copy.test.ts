@@ -1,11 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  backupDeleteDescription,
   FRIEND_FALLBACK_NAME,
   friendAppKind,
   friendAppLabel,
   friendIsOnline,
+  friendNamesForPeerDestinations,
   friendPossessive,
   formatElapsed,
+  historyDeleteCopy,
   peerIdFromArtifactPath,
   peerObjectKeyFromArtifactPath,
   RECALL_CLOSE_HINT_AFTER_MS,
@@ -176,5 +179,59 @@ describe('restore stages and waiting copy', () => {
     expect(formatElapsed(0)).toBe('0:00')
     expect(formatElapsed(65_000)).toBe('1:05')
     expect(formatElapsed(-5)).toBe('0:00')
+  })
+})
+
+describe('delete-dialog copy', () => {
+  test('history row on a friend disk warns that the copy is deleted too', () => {
+    const copy = historyDeleteCopy({
+      artifactPath: 'peer://p1/backups/docs/app.tar.gz.age',
+      friendName: 'Alex',
+    })
+    expect(copy.peerCopy).toBe(true)
+    expect(copy.title).toBe('Delete this history entry and the copy stored with Alex?')
+    expect(copy.description).toContain('and the copy stored with Alex')
+    expect(copy.description).toContain("Alex's disk")
+  })
+
+  test('local or already-removed history rows keep the old copy', () => {
+    const local = historyDeleteCopy({ artifactPath: '/backups/app.tar.gz' })
+    expect(local.peerCopy).toBe(false)
+    expect(local.description).toBe(
+      'This deletes the history row only. Backup files on disk (if any) are left in place.'
+    )
+
+    const removed = historyDeleteCopy({
+      artifactPath: 'peer://p1/backups/app.tar.gz.age',
+      artifactRemoved: true,
+      friendName: 'Alex',
+    })
+    expect(removed.peerCopy).toBe(false)
+    expect(removed.description).toContain('was already removed')
+  })
+
+  test('friend names for peer destinations skip local/server/S3 targets', () => {
+    expect(
+      friendNamesForPeerDestinations(peers, [
+        { destinationKind: 'local', destinationPeerId: null },
+        { destinationKind: 'peer', destinationPeerId: 'p2' },
+        { destinationKind: 'peer', destinationPeerId: 'missing' },
+      ])
+    ).toEqual(['Sam', FRIEND_FALLBACK_NAME])
+  })
+
+  test('a peer config delete says the friend copies are deleted', () => {
+    const description = backupDeleteDescription({
+      linkedCopyNames: ['Offsite'],
+      friendNames: ['Alex', 'Alex'],
+    })
+    expect(description).toContain('and its 1 linked copy (Offsite)')
+    expect(description).toContain('copies stored with Alex are deleted')
+    expect(description).not.toContain('Files stay at the destination')
+  })
+
+  test('a config with no peer artifacts keeps the files-stay wording', () => {
+    const description = backupDeleteDescription({})
+    expect(description).toContain('Files stay at the destination')
   })
 })

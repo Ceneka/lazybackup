@@ -9,7 +9,7 @@ import {
   versionCalendar,
   versionRetentionPolicyFromConfig,
 } from './gfs-retention';
-import { selectVersionDirNamesToDeleteByPolicy } from './version-dirs';
+import { formatVersionTimestamp, selectVersionDirNamesToDeleteByPolicy } from './version-dirs';
 
 const GFS = (keepDaily: number, keepWeekly: number, keepMonthly: number) => ({
   keepDaily,
@@ -145,6 +145,31 @@ describe('selectVersionsToKeep', () => {
     ];
     expect(selectVersionsToKeep(versions, GFS(1, 0, 0), 'Europe/Madrid')).toEqual([
       '2026-10-25_02-30-00-2',
+    ]);
+  });
+
+  test('a run at 23:30 in Buenos Aires is bucketed on its local date', () => {
+    const timeZone = 'America/Argentina/Buenos_Aires';
+    // 2026-12-13T02:30Z = Dec 12 23:30 local; 2026-12-13T03:30Z = Dec 13 00:30 local.
+    // Named in the app timezone the two runs are different calendar days, so
+    // "keep 2 daily" keeps both.
+    const late = formatVersionTimestamp(new Date('2026-12-13T02:30:00Z'), timeZone);
+    const early = formatVersionTimestamp(new Date('2026-12-13T03:30:00Z'), timeZone);
+    expect(late).toBe('2026-12-12_23-30-00');
+    expect(early).toBe('2026-12-13_00-30-00');
+    expect(versionCalendar({ name: late }, timeZone)?.day).toBe('2026-12-12');
+    expect(selectVersionsToKeep([{ name: late }, { name: early }], GFS(2, 0, 0), timeZone)).toEqual([
+      '2026-12-13_00-30-00',
+      '2026-12-12_23-30-00',
+    ]);
+
+    // The same instants named in UTC share Dec 13, which is the bug this fixes:
+    // the daily tier then sees one bucket and drops the older run.
+    const lateUtc = formatVersionTimestamp(new Date('2026-12-13T02:30:00Z'), 'UTC');
+    const earlyUtc = formatVersionTimestamp(new Date('2026-12-13T03:30:00Z'), 'UTC');
+    expect(versionCalendar({ name: lateUtc }, 'UTC')?.day).toBe('2026-12-13');
+    expect(selectVersionsToKeep([{ name: lateUtc }, { name: earlyUtc }], GFS(2, 0, 0), 'UTC')).toEqual([
+      '2026-12-13_03-30-00',
     ]);
   });
 

@@ -14,7 +14,7 @@ async function requireSession(request: NextRequest) {
   return null
 }
 
-/** GET /api/version — running version vs latest GitHub release (cached ~24h). */
+/** GET /api/version — running version vs latest GitHub release + affecting security advisories (cached ~24h). */
 export async function GET(request: NextRequest) {
   const denied = await requireSession(request)
   if (denied) return denied
@@ -34,6 +34,7 @@ export async function GET(request: NextRequest) {
       updateAvailable: false,
       status: 'unknown',
       checkedAt: new Date().toISOString(),
+      advisories: [],
     })
   }
 }

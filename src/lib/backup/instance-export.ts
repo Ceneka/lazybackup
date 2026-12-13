@@ -80,12 +80,15 @@ export async function snapshotInstanceDatabase(
 export async function packLazybackupInstance(options?: {
   passphrase?: string | null;
   archiveBaseName?: string;
+  /** Abort the pack (run cancelled). */
+  signal?: AbortSignal;
 }): Promise<InstanceExportResult> {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-instance-'));
   try {
     const staging = path.join(tmpDir, 'bundle');
     await fs.mkdir(staging, { recursive: true });
 
+    options?.signal?.throwIfAborted();
     const dbPath = resolveSqliteFilePath();
     await fs.access(dbPath);
     // A plain copyFile of a WAL-mode database misses every commit still in
@@ -144,6 +147,7 @@ export async function packLazybackupInstance(options?: {
 
     await execFileAsync('tar', ['-czf', tarPath, '-C', staging, '.'], {
       maxBuffer: 50 * 1024 * 1024,
+      ...(options?.signal ? { signal: options.signal } : {}),
     });
     // Contains the SQLite DB, age identities, and SSH keys: never group/world-readable.
     await fs.chmod(tarPath, 0o600);

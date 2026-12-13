@@ -1,8 +1,9 @@
 import { redactBackup } from '@/lib/api/redact';
 import {
   RemoteExecPermissionError,
-  assertCanRetargetPreBackupCommands,
-  assertCanSetPreBackupCommands,
+  assertCanBackUpLocalSource,
+  assertCanRetargetLifecycleCommands,
+  assertCanSetLifecycleCommands,
   resolveAuth,
 } from '@/lib/auth';
 import {
@@ -11,6 +12,11 @@ import {
   buildBackupConfigUpdate,
 } from '@/lib/backup/config-update';
 import { findExactDestinationConflict } from '@/lib/backup/destination-guard';
+import {
+  LocalDestinationInvalidError,
+  assertSavableLocalDestination,
+  localSourceChangeRequiresRemoteExec,
+} from '@/lib/backup/local-paths';
 import {
   LinkedCopyValidationError,
   copyOfConfigIdChangeIssue,
@@ -163,21 +169,22 @@ export async function PUT(
 
     const { candidate, update } = buildBackupConfigUpdate(existing, input);
 
+    assertSavableLocalDestination(candidate);
     await assertLinkedCopyRules({ ...candidate, copyId: id });
     await assertParentCanKeepCopies({ id, destinationKind: candidate.destinationKind });
 
-    assertCanSetPreBackupCommands(
+    assertCanSetLifecycleCommands(auth, input, existing);
+    assertCanBackUpLocalSource(
       auth,
-      input.preBackupCommands,
-      existing.preBackupCommands
+      localSourceChangeRequiresRemoteExec({ previous: existing, next: candidate })
     );
     const sourceEndpointChanged =
       candidate.sourceKind !== existing.sourceKind ||
       candidate.serverId !== existing.serverId;
-    assertCanRetargetPreBackupCommands(
+    assertCanRetargetLifecycleCommands(
       auth,
-      input.preBackupCommands,
-      existing.preBackupCommands,
+      input,
+      existing,
       sourceEndpointChanged
     );
     await assertBackupConfigReferences(candidate);
@@ -261,6 +268,10 @@ export async function PUT(
     }
 
     if (error instanceof TransferKeyRequiredError) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+
+    if (error instanceof LocalDestinationInvalidError) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
 

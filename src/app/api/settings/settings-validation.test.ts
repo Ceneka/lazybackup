@@ -139,4 +139,82 @@ describe('POST /api/settings webhook validation', () => {
     }
     expect(writes).toHaveLength(2)
   })
+
+  test('validates the history retention settings', async () => {
+    for (const [key, value] of [
+      ['historyRetentionDays', '-1'],
+      ['historyRetentionDays', 'abc'],
+      ['historyRetentionDays', '1.5'],
+      ['historyRetentionDays', '3651'],
+      ['historyKeepPerBackup', '-5'],
+      ['historyKeepPerBackup', '100001'],
+    ] as const) {
+      const response = await POST(request({ key, value }))
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({
+        error: expect.stringContaining(key),
+      })
+    }
+    expect(writes).toHaveLength(0)
+
+    for (const [key, value] of [
+      ['historyRetentionDays', '0'],
+      ['historyRetentionDays', '30'],
+      ['historyRetentionDays', ''],
+      ['historyKeepPerBackup', '0'],
+      ['historyKeepPerBackup', '50'],
+    ] as const) {
+      const response = await POST(request({ key, value }))
+      expect(response.status).toBe(201)
+    }
+    expect(writes).toHaveLength(5)
+  })
+
+  test('validates maxConcurrentRuns as an integer from 1 to 20', async () => {
+    for (const value of ['0', '21', '3.5', '-1', 'abc', '']) {
+      const response = await POST(request({ key: 'maxConcurrentRuns', value }))
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({
+        error: expect.stringContaining('maxConcurrentRuns'),
+      })
+    }
+    expect(writes).toHaveLength(0)
+
+    for (const value of ['1', '3', '20']) {
+      const response = await POST(request({ key: 'maxConcurrentRuns', value }))
+      expect(response.status).toBe(201)
+    }
+    expect(writes).toHaveLength(3)
+  })
+
+  test('validates scheduledRunRetries as an integer from 0 to 3', async () => {
+    for (const value of ['-1', '4', '1.5', 'many', '']) {
+      const response = await POST(request({ key: 'scheduledRunRetries', value }))
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({
+        error: expect.stringContaining('scheduledRunRetries'),
+      })
+    }
+    expect(writes).toHaveLength(0)
+
+    for (const value of ['0', '1', '3']) {
+      const response = await POST(request({ key: 'scheduledRunRetries', value }))
+      expect(response.status).toBe(201)
+    }
+    expect(writes).toHaveLength(3)
+  })
+
+  test('rejects a batch with an invalid queue setting and writes nothing', async () => {
+    const response = await POST(
+      request({
+        settings: {
+          maxConcurrentRuns: '2',
+          scheduledRunRetries: '9',
+        },
+      })
+    )
+
+    expect(response.status).toBe(400)
+    expect(writes).toHaveLength(0)
+  })
 })

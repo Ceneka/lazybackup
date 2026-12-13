@@ -49,6 +49,121 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   cannot be used as copy parents yet (their archive is passphrase-wrapped, not
   age-vault encrypted) — use a separate instance backup for the second
   destination.
+- **Snapshot before upgrading** — when a new version starts for the first
+  time, LazyBackup saves a copy of its database next to it
+  (`data.db.pre-<version>-<time>.db`, newest 3 kept) before running
+  migrations, so a failed upgrade can be rolled back by swapping the file.
+
+- **Cancel a running backup** — **Cancel run** in History or on the backup
+  page stops a run and its transfer (rsync, dumps, Docker/Git packs, S3 and
+  Bro uploads) and cleans up partial files. Also available as
+  `POST /api/history/:id/cancel` and the MCP `cancel_run` tool. A cancelled run
+  is marked failed with "Cancelled by user" and does not send the failure
+  webhook.
+- **Run time limit per backup** — optional, in minutes (Advanced options). A
+  run that goes over is stopped and reported as failed, with the webhook.
+- **Run queue and automatic retries** — at most 3 scheduled backups run at
+  once (Settings → General → *Run at most N backups at once*); the rest wait
+  in a queue, and backups on the same schedule start a few seconds apart. A
+  failed scheduled run is retried once by default (up to 3 times, after 5, 15
+  and 45 minutes); cancelled runs and configuration errors are not retried.
+  Run now always starts right away. Queued backups show a **Queued** badge.
+- **Restore records** — every restore is saved with its target, result and
+  log. The run page lists *Restores from this run*, the backup page shows the
+  last restore, and Status warns when no restore has succeeded in 90 days.
+  `GET /api/restores` lists them.
+- **History cleanup** — Settings → General → Maintenance can delete runs
+  older than N days (off by default), always keeping the newest 50 per backup
+  and every run whose files still exist. Run logs older than 30 days are
+  trimmed to their last 16 KB, and the database is compacted afterwards.
+  **Clean up now** runs it on demand.
+- **Disk space warnings** — runs log a warning when the temp directory or a
+  local destination is low on space; Status and the dashboard show free space
+  for backup storage, and `/api/metrics` adds free/total bytes.
+
+- **Post-backup and on-failure commands** — next to pre-backup commands,
+  run commands after a successful backup (for example restart a database
+  container) or when a run fails, on the same host. They get `LB_BACKUP_ID`,
+  `LB_BACKUP_NAME`, `LB_HISTORY_ID`, `LB_STATUS`, `LB_ARTIFACT` and
+  `LB_ERROR`. A failing post-backup command is logged but keeps the run
+  successful; on-failure commands don't run when you cancel a run. API tokens
+  need `remote_exec` to set them, like pre-backup commands.
+- **Retention preview** — **Preview** next to the retention settings (and on
+  the backup page) lists what is at the destination and shows which versions
+  or files the policy would keep or delete, and why, before anything is
+  deleted. Also `GET /api/backups/:id/retention-preview` and the MCP
+  `preview_retention` tool.
+- **Update notice** — the dashboard shows a small, dismissible banner when a
+  new LazyBackup version is out. If the version you run is affected by a
+  published security advisory, the banner stays and Status raises a security
+  alert. The check only talks to GitHub once a day; set
+  `DISABLE_UPDATE_CHECK=true` to turn it off.
+
+### Changed
+
+- **API tokens stay inside their permissions** — tokens without
+  `remote_exec` can no longer create or change backups of local paths,
+  local Docker volumes or the instance outside `BACKUP_STORAGE_PATH`, and
+  can only restore a run in place (a different path, database, volume or
+  host needs `remote_exec`). `read_only` tokens can no longer download
+  backup contents. Browser sessions are unchanged.
+- **Safer restore targets** — restores refuse to write onto system folders
+  such as `/etc`, `/usr` or `/home` themselves, on this host and now also on
+  remote servers (subfolders like `/etc/nginx` still work).
+- **Version folders use your timezone** — new version folders are named in
+  the app timezone (Settings → General) instead of the container's UTC clock,
+  so smart retention keeps the right copy for each day. Existing folders keep
+  their names.
+- The SQLite database now runs in WAL mode and waits for a busy database
+  instead of failing at once, so runs finishing at the same time no longer
+  trip over each other. Expect `data.db-wal` / `data.db-shm` next to the
+  database.
+
+- **Restores default to a new location** — restoring a path backup now
+  suggests a fresh `<source>-restore-<date>` folder; overwriting the original
+  needs an explicit confirmation naming it (database, volume and Git restores
+  always ask).
+- **Postgres dumps include `--clean --if-exists`**, so restoring into a
+  database that still has the old tables works. Restores also drop the
+  `SET transaction_timeout` line that newer `pg_dump` versions write and older
+  servers reject.
+- SSH transfers (rsync/scp) now give up on an unreachable or silent host
+  after about 3 minutes instead of hanging.
+- Status, the dashboard and the Bro mailbox are faster on instances with a
+  long history.
+
+### Fixed
+
+- **Runs interrupted by a restart no longer block their backup** — after a
+  restart, runs that were in progress are marked failed right away instead
+  of blocking **Run now** for up to 6 hours.
+- **Scheduled runs use your latest connection settings** — editing a
+  server, S3 profile or Git repository takes effect on the next scheduled
+  run without restarting LazyBackup.
+- **Linked copies are never silently skipped** — a copy that cannot start
+  (for example because its parent started again) now records a failed run
+  with the reason, and copies missed because LazyBackup restarted run
+  shortly after startup.
+- **Delete dialogs mention Bro Space copies** — deleting a run or a backup
+  whose files are stored with a friend now says that the friend's copy is
+  deleted too.
+- **Add copy** is disabled, with the reason, for backups that cannot be
+  copied (Bro Space destinations, instance backups, copies of copies).
+- The schedule preview no longer flashes "fix the schedule" while settings
+  load.
+
+- **Older runs no longer restore newer data** — when a backup without
+  versioning overwrites the same file or folder, older runs are marked
+  *Replaced by a newer run* instead of silently restoring the latest copy.
+- **Instance backups can be downloaded** from History again, for the manual
+  restore.
+- **Duplicate destinations written differently** (`/x/.`, `/a/../x`,
+  `//x//`) are now caught when saving.
+- **Instance backups ask for the archive passphrase when saved** for any
+  destination that needs one, instead of failing at the first run.
+- **Webhooks to LAN hostnames** such as `http://homeassistant:8123` work when
+  `ALLOW_LAN_WEBHOOKS=true`.
+- Leftover temp files from crashed runs are removed at startup.
 
 ## [0.7.0] - 2026-12-11
 

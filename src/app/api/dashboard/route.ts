@@ -40,35 +40,47 @@ export async function GET(request: NextRequest) {
       dayKeys.push(`${y}-${m}-${day}`)
     }
     const since = zonedDayStart(dayKeys[0], timeZone)
+    const windowWhere = gte(backupHistory.startTime, since)
 
-    const [serverCountRow] = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(servers)
-    const [s3CountRow] = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(s3Profiles)
-    const [gitCountRow] = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(gitRepos)
-    const [backupCountRow] = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(backupConfigs)
-    const [enabledCountRow] = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(backupConfigs)
-      .where(sql`${backupConfigs.enabled} = 1`)
-
-    const serverList = await db
-      .select({
-        id: servers.id,
-        name: servers.name,
-        host: servers.host,
-        port: servers.port,
-      })
-      .from(servers)
-      .orderBy(servers.name)
-    const s3ProfileList = (
-      await db
+    // One round trip for the five table counts; independent reads run together.
+    const [
+      countsRow,
+      serverList,
+      s3ProfileList,
+      backupList,
+      statusCountsQuery,
+      waitingDeliveryRow,
+      sizeAgg,
+      historyRows,
+      recentHistoryRows,
+      lastFailedRow,
+      lastSuccessRow,
+      enabledConfigs,
+    ] = await Promise.all([
+      db.get<{
+        servers: number
+        s3Profiles: number
+        gitRepos: number
+        backups: number
+        enabledBackups: number
+      }>(sql`
+        select
+          (select count(*) from ${servers}) as servers,
+          (select count(*) from ${s3Profiles}) as s3Profiles,
+          (select count(*) from ${gitRepos}) as gitRepos,
+          (select count(*) from ${backupConfigs}) as backups,
+          (select count(*) from ${backupConfigs} where ${backupConfigs.enabled} = 1) as enabledBackups
+      `),
+      db
+        .select({
+          id: servers.id,
+          name: servers.name,
+          host: servers.host,
+          port: servers.port,
+        })
+        .from(servers)
+        .orderBy(servers.name),
+      db
         .select({
           id: s3Profiles.id,
           name: s3Profiles.name,
@@ -76,27 +88,106 @@ export async function GET(request: NextRequest) {
           endpoint: s3Profiles.endpoint,
         })
         .from(s3Profiles)
-        .orderBy(s3Profiles.name)
-    ).map((row) => ({ ...row, bucket: row.bucket.trim() }))
-    const backupList = await db
-      .select({
-        id: backupConfigs.id,
-        name: backupConfigs.name,
-        enabled: backupConfigs.enabled,
-      })
-      .from(backupConfigs)
-      .orderBy(backupConfigs.name)
-
-    const windowWhere = gte(backupHistory.startTime, since)
-
-    const statusCountsQuery = await db
-      .select({
-        status: backupHistory.status,
-        count: sql<number>`count(*)`,
-      })
-      .from(backupHistory)
-      .where(windowWhere)
-      .groupBy(backupHistory.status)
+        .orderBy(s3Profiles.name),
+      db
+        .select({
+          id: backupConfigs.id,
+          name: backupConfigs.name,
+          enabled: backupConfigs.enabled,
+        })
+        .from(backupConfigs)
+        .orderBy(backupConfigs.name),
+      db
+        .select({
+          status: backupHistory.status,
+          count: sql<number>`count(*)`,
+        })
+        .from(backupHistory)
+        .where(windowWhere)
+        .groupBy(backupHistory.status),
+      // A peer backup is `success` once staged locally; it is not off-site until
+      // the friend ACKs. Keep those out of "delivered" success counts.
+      db
+        .select({ count: sql<number>`count(*)` })
+        .from(backupHistory)
+        .where(
+          and(
+            windowWhere,
+            eq(backupHistory.status, "success"),
+            eq(backupHistory.mailboxPending, true)
+          )
+        )
+        .then((rows) => rows[0]),
+      db
+        .select({
+          totalTransferred: sql<number>`coalesce(sum(${backupHistory.transferredSize}), 0)`,
+          totalSize: sql<number>`coalesce(sum(${backupHistory.totalSize}), 0)`,
+          avgSize: sql<number>`coalesce(avg(${backupHistory.totalSize}), 0)`,
+        })
+        .from(backupHistory)
+        .where(and(windowWhere, sql`${backupHistory.status} = 'success'`))
+        .then((rows) => rows[0]),
+      db
+        .select({
+          status: backupHistory.status,
+          startTime: backupHistory.startTime,
+        })
+        .from(backupHistory)
+        .where(windowWhere)
+        .orderBy(backupHistory.startTime),
+      db.query.backupHistory.findMany({
+        orderBy: [desc(backupHistory.startTime)],
+        limit: 5,
+        columns: {
+          id: true,
+          status: true,
+          startTime: true,
+          errorMessage: true,
+          mailboxPending: true,
+          artifactPath: true,
+        },
+        with: {
+          backupConfig: {
+            columns: { name: true, destinationKind: true },
+          },
+        },
+      }),
+      db.query.backupHistory.findFirst({
+        where: and(eq(backupHistory.status, "failed"), windowWhere),
+        orderBy: [desc(backupHistory.startTime)],
+        columns: {
+          id: true,
+          configId: true,
+          startTime: true,
+          errorMessage: true,
+        },
+        with: {
+          backupConfig: {
+            columns: { name: true },
+          },
+        },
+      }),
+      db.query.backupHistory.findFirst({
+        where: eq(backupHistory.status, "success"),
+        orderBy: [desc(backupHistory.startTime)],
+        columns: {
+          id: true,
+          configId: true,
+          startTime: true,
+        },
+        with: {
+          backupConfig: {
+            columns: { name: true },
+          },
+        },
+      }),
+      db.query.backupConfigs.findMany({
+        // Copies have no schedule of their own (placeholder cron): a parent run
+        // triggers them, so they never belong in "Upcoming backups".
+        where: and(eq(backupConfigs.enabled, true), isNull(backupConfigs.copyOfConfigId)),
+        with: { server: true, destinationServer: true, sourceS3Profile: true, destinationS3Profile: true },
+      }),
+    ])
 
     const statusCounts = statusCountsQuery.reduce(
       (acc, { status, count }) => {
@@ -106,18 +197,6 @@ export async function GET(request: NextRequest) {
       { running: 0, success: 0, failed: 0 }
     )
 
-    // A peer backup is `success` once staged locally; it is not off-site until
-    // the friend ACKs. Keep those out of "delivered" success counts.
-    const [waitingDeliveryRow] = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(backupHistory)
-      .where(
-        and(
-          windowWhere,
-          eq(backupHistory.status, "success"),
-          eq(backupHistory.mailboxPending, true)
-        )
-      )
     const waitingDelivery = Number(waitingDeliveryRow?.count || 0)
     const deliveredSuccess = Math.max(0, statusCounts.success - waitingDelivery)
 
@@ -125,24 +204,6 @@ export async function GET(request: NextRequest) {
       statusCounts.running + statusCounts.success + statusCounts.failed
     const finishedInWindow = statusCounts.success + statusCounts.failed
     const successRate = calcSuccessRate(statusCounts.success, finishedInWindow)
-
-    const [sizeAgg] = await db
-      .select({
-        totalTransferred: sql<number>`coalesce(sum(${backupHistory.transferredSize}), 0)`,
-        totalSize: sql<number>`coalesce(sum(${backupHistory.totalSize}), 0)`,
-        avgSize: sql<number>`coalesce(avg(${backupHistory.totalSize}), 0)`,
-      })
-      .from(backupHistory)
-      .where(and(windowWhere, sql`${backupHistory.status} = 'success'`))
-
-    const historyRows = await db
-      .select({
-        status: backupHistory.status,
-        startTime: backupHistory.startTime,
-      })
-      .from(backupHistory)
-      .where(windowWhere)
-      .orderBy(backupHistory.startTime)
 
     const byDay: Record<string, { success: number; failed: number; running: number }> = {}
     for (const key of dayKeys) {
@@ -163,23 +224,6 @@ export async function GET(request: NextRequest) {
       total: byDay[date].success + byDay[date].failed + byDay[date].running,
     }))
 
-    const recentHistoryRows = await db.query.backupHistory.findMany({
-      orderBy: [desc(backupHistory.startTime)],
-      limit: 5,
-      columns: {
-        id: true,
-        status: true,
-        startTime: true,
-        errorMessage: true,
-        mailboxPending: true,
-        artifactPath: true,
-      },
-      with: {
-        backupConfig: {
-          columns: { name: true, destinationKind: true },
-        },
-      },
-    })
     const recentHistory = recentHistoryRows.map((row) => ({
       id: row.id,
       status: row.status,
@@ -192,21 +236,6 @@ export async function GET(request: NextRequest) {
         : null,
     }))
 
-    const lastFailedRow = await db.query.backupHistory.findFirst({
-      where: and(eq(backupHistory.status, "failed"), windowWhere),
-      orderBy: [desc(backupHistory.startTime)],
-      columns: {
-        id: true,
-        configId: true,
-        startTime: true,
-        errorMessage: true,
-      },
-      with: {
-        backupConfig: {
-          columns: { name: true },
-        },
-      },
-    })
     let lastFailure: {
       id: string
       configId: string
@@ -247,20 +276,6 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    const lastSuccessRow = await db.query.backupHistory.findFirst({
-      where: eq(backupHistory.status, "success"),
-      orderBy: [desc(backupHistory.startTime)],
-      columns: {
-        id: true,
-        configId: true,
-        startTime: true,
-      },
-      with: {
-        backupConfig: {
-          columns: { name: true },
-        },
-      },
-    })
     const lastSuccess = lastSuccessRow
       ? {
           id: lastSuccessRow.id,
@@ -270,12 +285,6 @@ export async function GET(request: NextRequest) {
         }
       : null
 
-    const enabledConfigs = await db.query.backupConfigs.findMany({
-      // Copies have no schedule of their own (placeholder cron): a parent run
-      // triggers them, so they never belong in "Upcoming backups".
-      where: and(eq(backupConfigs.enabled, true), isNull(backupConfigs.copyOfConfigId)),
-      with: { server: true, destinationServer: true, sourceS3Profile: true, destinationS3Profile: true },
-    })
     const upcomingBackups = enabledConfigs
       .map((config) => buildUpcomingEntry(config, timeZone))
       .filter((entry) => entry.nextRun)
@@ -288,13 +297,16 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       days,
       since: since.toISOString(),
-      servers: Number(serverCountRow?.count || 0),
-      s3Profiles: Number(s3CountRow?.count || 0),
-      gitRepos: Number(gitCountRow?.count || 0),
-      backups: Number(backupCountRow?.count || 0),
-      enabledBackups: Number(enabledCountRow?.count || 0),
+      servers: Number(countsRow?.servers || 0),
+      s3Profiles: Number(countsRow?.s3Profiles || 0),
+      gitRepos: Number(countsRow?.gitRepos || 0),
+      backups: Number(countsRow?.backups || 0),
+      enabledBackups: Number(countsRow?.enabledBackups || 0),
       serverList,
-      s3ProfileList,
+      s3ProfileList: s3ProfileList.map((row) => ({
+        ...row,
+        bucket: row.bucket.trim(),
+      })),
       backupList,
       statusCounts,
       totalRuns: totalInWindow,

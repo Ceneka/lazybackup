@@ -24,6 +24,7 @@ export async function maybeEncryptLocalArtifact(options: {
   enableEncryption: boolean;
   localPath: string;
   archiveName: string;
+  signal?: AbortSignal;
 }): Promise<{
   localPath: string;
   archiveName: string;
@@ -40,10 +41,13 @@ export async function maybeEncryptLocalArtifact(options: {
     };
   }
 
+  options.signal?.throwIfAborted();
   const recipients = await requireEncryptRecipients();
   const encName = ageEncryptedFileName(options.archiveName);
   const encPath = path.join(path.dirname(options.localPath), encName);
-  await encryptLocalFile(options.localPath, recipients, encPath);
+  await encryptLocalFile(options.localPath, recipients, encPath, {
+    signal: options.signal,
+  });
   return {
     localPath: encPath,
     archiveName: encName,
@@ -60,6 +64,7 @@ export async function packLocalPathArchive(options: {
   excludePatterns?: string[];
   /** Hash the tarball before encryption (unchanged-upload detection). */
   hashSource?: boolean;
+  signal?: AbortSignal;
 }): Promise<{
   localPath: string;
   archiveName: string;
@@ -83,10 +88,11 @@ export async function packLocalPathArchive(options: {
   const base = path.basename(resolved);
 
   try {
+    options.signal?.throwIfAborted();
     await execFileAsync(
       'tar',
       ['-czf', tarPath, ...excludeArgs, '-C', parent, base],
-      { maxBuffer: 10 * 1024 * 1024 }
+      { maxBuffer: 10 * 1024 * 1024, ...(options.signal ? { signal: options.signal } : {}) }
     );
 
     // Fail here, on the plaintext, rather than landing/encrypting a truncated tar.
@@ -108,6 +114,7 @@ export async function packLocalPathArchive(options: {
       enableEncryption: true,
       localPath: tarPath,
       archiveName: tarName,
+      signal: options.signal,
     });
 
     return {

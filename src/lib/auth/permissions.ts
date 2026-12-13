@@ -12,6 +12,15 @@ export type AuthPermissionView = {
 export const REMOTE_EXEC_DENIED =
   'API token lacks remote_exec permission. Create a token with “Allow remote command execution” in Settings → API / MCP (or use a browser session).'
 
+export const LOCAL_SOURCE_REMOTE_EXEC_DENIED =
+  'API tokens need the remote_exec permission to back up local paths outside BACKUP_STORAGE_PATH. Create a token with “Allow remote command execution” in Settings → API / MCP (or use a browser session).'
+
+export const READ_ONLY_DOWNLOAD_DENIED =
+  'API token is read_only. Downloading backup contents requires a token without read_only (or a browser session).'
+
+export const RESTORE_RETARGET_DENIED =
+  'API tokens need the remote_exec permission to restore onto a different path, database, volume, or host. Restore in place (omit the target fields and allowRetarget) or use a token with remote_exec (or a browser session).'
+
 export function isApiTokenPermission(value: string): value is ApiTokenPermission {
   return (API_TOKEN_PERMISSIONS as readonly string[]).includes(value)
 }
@@ -157,6 +166,31 @@ export function preBackupChangeRequiresRemoteExec(
   incoming: string | null | undefined,
   existing?: string | null
 ): boolean {
+  return lifecycleCommandChangeRequiresRemoteExec(incoming, existing)
+}
+
+/**
+ * Command fields that make this host (or the source server) run shell code.
+ * Pre-backup runs before the transfer; post-backup and on-failure run after it
+ * (or after it fails) on the same host, so they need the same permission.
+ */
+export const LIFECYCLE_COMMAND_FIELDS = [
+  'preBackupCommands',
+  'postBackupCommands',
+  'onFailureCommands',
+] as const
+
+export type LifecycleCommandField = (typeof LIFECYCLE_COMMAND_FIELDS)[number]
+
+export type LifecycleCommandValues = Partial<
+  Record<LifecycleCommandField, string | null | undefined>
+>
+
+/** One field's text is new/changed and non-empty (clearing never needs it). */
+export function lifecycleCommandChangeRequiresRemoteExec(
+  incoming: string | null | undefined,
+  existing?: string | null
+): boolean {
   const next = (incoming ?? '').trim()
   if (!next) return false
   const prev = (existing ?? '').trim()
@@ -168,29 +202,90 @@ export function assertCanSetPreBackupCommands(
   incoming: string | null | undefined,
   existing?: string | null
 ): void {
-  if (!preBackupChangeRequiresRemoteExec(incoming, existing)) return
-  if (!authAllowsRemoteExec(auth)) {
-    throw new RemoteExecPermissionError()
+  assertCanSetLifecycleCommands(
+    auth,
+    { preBackupCommands: incoming },
+    { preBackupCommands: existing }
+  )
+}
+
+/** Gateway for pre-backup, post-backup and on-failure command edits. */
+export function assertCanSetLifecycleCommands(
+  auth: AuthPermissionView,
+  incoming: LifecycleCommandValues,
+  existing?: LifecycleCommandValues
+): void {
+  for (const field of LIFECYCLE_COMMAND_FIELDS) {
+    const next = incoming[field]
+    if (next === undefined) continue
+    if (!lifecycleCommandChangeRequiresRemoteExec(next, existing?.[field])) continue
+    if (!authAllowsRemoteExec(auth)) {
+      throw new RemoteExecPermissionError()
+    }
   }
 }
 
 /**
- * Moving a job that still carries pre-backup commands to another source host
- * (or from an SSH host to this host) runs those commands somewhere new. The
- * command text is unchanged, but the effect is still remote execution.
+ * Backing up a local path outside BACKUP_STORAGE_PATH reads this host's own
+ * filesystem (instance database, `~/.ssh`, application data) and the artifact
+ * can then be downloaded. Treat it as remote execution.
+ */
+export function assertCanBackUpLocalSource(
+  auth: AuthPermissionView,
+  outsideBackupStorage: boolean
+): void {
+  if (!outsideBackupStorage) return
+  if (!authAllowsRemoteExec(auth)) {
+    throw new RemoteExecPermissionError(LOCAL_SOURCE_REMOTE_EXEC_DENIED)
+  }
+}
+
+/**
+ * A restore that is not the run's original target writes data somewhere the
+ * token's creator did not configure as this job's source (another path, host,
+ * database, or volume). Only remote_exec tokens may do that; in-place restores
+ * stay allowed for plain write tokens.
+ */
+export function assertCanRetargetRestore(
+  auth: AuthPermissionView,
+  retargets: boolean
+): void {
+  if (!retargets) return
+  if (!authAllowsRemoteExec(auth)) {
+    throw new RemoteExecPermissionError(RESTORE_RETARGET_DENIED)
+  }
+}
+
+/**
+ * Moving a job that still carries shell commands to another source host (or
+ * from an SSH host to this host) runs those commands somewhere new. The command
+ * text is unchanged, but the effect is still remote execution.
  */
 export function preBackupRetargetRequiresRemoteExec(input: {
   incomingCommands: string | null | undefined
   existingCommands: string | null | undefined
   sourceEndpointChanged: boolean
 }): boolean {
+  return lifecycleRetargetRequiresRemoteExec({
+    incoming: { preBackupCommands: input.incomingCommands },
+    existing: { preBackupCommands: input.existingCommands },
+    sourceEndpointChanged: input.sourceEndpointChanged,
+  })
+}
+
+/** Any pre/post/on-failure command would run on the new source endpoint. */
+export function lifecycleRetargetRequiresRemoteExec(input: {
+  incoming: LifecycleCommandValues
+  existing: LifecycleCommandValues
+  sourceEndpointChanged: boolean
+}): boolean {
   if (!input.sourceEndpointChanged) return false
-  // undefined = field omitted from a full-config PUT, so the stored value stays.
-  const effective =
-    input.incomingCommands === undefined
-      ? input.existingCommands
-      : input.incomingCommands
-  return Boolean((effective ?? '').trim())
+  return LIFECYCLE_COMMAND_FIELDS.some((field) => {
+    // undefined = field omitted from a full-config PUT, so the stored value stays.
+    const effective =
+      input.incoming[field] === undefined ? input.existing[field] : input.incoming[field]
+    return Boolean((effective ?? '').trim())
+  })
 }
 
 export function assertCanRetargetPreBackupCommands(
@@ -199,10 +294,24 @@ export function assertCanRetargetPreBackupCommands(
   existing: string | null | undefined,
   sourceEndpointChanged: boolean
 ): void {
+  assertCanRetargetLifecycleCommands(
+    auth,
+    { preBackupCommands: incoming },
+    { preBackupCommands: existing },
+    sourceEndpointChanged
+  )
+}
+
+export function assertCanRetargetLifecycleCommands(
+  auth: AuthPermissionView,
+  incoming: LifecycleCommandValues,
+  existing: LifecycleCommandValues,
+  sourceEndpointChanged: boolean
+): void {
   if (
-    !preBackupRetargetRequiresRemoteExec({
-      incomingCommands: incoming,
-      existingCommands: existing,
+    !lifecycleRetargetRequiresRemoteExec({
+      incoming,
+      existing,
       sourceEndpointChanged,
     })
   ) {
@@ -210,7 +319,7 @@ export function assertCanRetargetPreBackupCommands(
   }
   if (!authAllowsRemoteExec(auth)) {
     throw new RemoteExecPermissionError(
-      'API token lacks remote_exec permission. Moving a backup with pre-backup commands to another source host would run those commands on the new host.'
+      'API token lacks remote_exec permission. Moving a backup with pre-backup, post-backup or on-failure commands to another source host would run those commands on the new host.'
     )
   }
 }

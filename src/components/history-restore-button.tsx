@@ -32,6 +32,16 @@ import {
   restoreEligibilityFromHistory,
 } from "@/lib/backup/restore-eligibility"
 import {
+  defaultRestoreTargetMode,
+  initialRestoreTarget,
+  restoreModeDescription,
+  restoreModeLabel,
+  restoreNeedsOverwriteConfirm,
+  restoreOverwriteConfirmLabel,
+  restoreSupportsTargetModes,
+  type RestoreTargetMode,
+} from "@/lib/backup/restore-defaults"
+import {
   deliveryErrorFor,
   deriveDeliveryState,
   peerIdForHistoryRow,
@@ -52,7 +62,7 @@ import {
   shouldStopRecallPolling,
 } from "@/lib/peer/friend-copy"
 import { PEER_RECALL_WAITING_MESSAGE } from "@/lib/peer/recall-pending"
-import { formatBytes } from "@/lib/utils"
+import { cn, formatBytes } from "@/lib/utils"
 import { format } from "date-fns"
 import { AlertTriangleIcon, CheckCircle2Icon, RotateCcwIcon } from "lucide-react"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
@@ -66,6 +76,7 @@ export type HistoryRestoreEntry = {
   status?: string | null
   artifactPath?: string | null
   artifactRemoved?: boolean | null
+  artifactRemovedReason?: string | null
   mailboxPending?: boolean | null
   deliveryState?: string | null
   deliveryError?: string | null
@@ -120,6 +131,8 @@ type RestoreMutationData = {
   database?: string
   targetPath?: string
   volumeName?: string
+  /** `restore_runs` id for the stored attempt (when recording worked). */
+  restoreId?: string
   log?: string
 }
 
@@ -147,7 +160,29 @@ export function HistoryRestoreButton({
   const peersQuery = usePeers()
   const peers = peersQuery.data?.peers || []
   const [open, setOpen] = useState(false)
-  const [targetName, setTargetName] = useState(entry.backupConfig?.sourcePath || "")
+  const sourceType = entry.backupConfig?.sourceType || "path"
+  const isDatabase = sourceType === "database"
+  const isPath = sourceType === "path"
+  const isGit = sourceType === "git_repo"
+  /** The run's original target: path, database name, or volume name. */
+  const originalTarget = isDatabase
+    ? entry.restoreDefaults?.databaseName || entry.backupConfig?.sourcePath || ""
+    : isGit
+      ? entry.restoreDefaults?.targetPath || ""
+      : isPath
+        ? entry.restoreDefaults?.targetPath || entry.backupConfig?.sourcePath || ""
+        : entry.restoreDefaults?.volumeName || entry.backupConfig?.sourcePath || ""
+  const [targetMode, setTargetMode] = useState<RestoreTargetMode>(() =>
+    defaultRestoreTargetMode(entry.backupConfig?.sourceType)
+  )
+  const [targetName, setTargetName] = useState(() =>
+    initialRestoreTarget({
+      sourceType: entry.backupConfig?.sourceType,
+      mode: defaultRestoreTargetMode(entry.backupConfig?.sourceType),
+      originalTarget,
+      now: new Date(),
+    })
+  )
   const [waitingForBro, setWaitingForBro] = useState(false)
   const [recallStartedAt, setRecallStartedAt] = useState<number | null>(null)
   const [elapsedMs, setElapsedMs] = useState(0)
@@ -155,15 +190,12 @@ export function HistoryRestoreButton({
   const [restoreError, setRestoreError] = useState<string | null>(null)
   const [restoredTarget, setRestoredTarget] = useState<string | null>(null)
   const [retargetAcknowledged, setRetargetAcknowledged] = useState(false)
+  const [overwriteAcknowledged, setOverwriteAcknowledged] = useState(false)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const inFlightRef = useRef(false)
   const defaultsAppliedFor = useRef<string | null>(null)
 
-  const sourceType = entry.backupConfig?.sourceType || "path"
   const sourceKind = entry.backupConfig?.sourceKind || "server"
-  const isDatabase = sourceType === "database"
-  const isPath = sourceType === "path"
-  const isGit = sourceType === "git_repo"
   const originalServerId = entry.backupConfig?.server?.id || ""
   const showHostPicker = sourceKind !== "s3"
   const defaultHostValue =
@@ -214,38 +246,37 @@ export function HistoryRestoreButton({
 
   const eligible = canRestoreBackup(restoreEligibilityFromHistory(entry))
 
+  // Contract C5: prefill from the run itself (not today's live config), and
+  // pick the safe default: paths get a fresh `<source>-restore-<stamp>` copy,
+  // database/volume keep their original target behind an explicit confirmation.
   useEffect(() => {
-    if (entry.restoreDefaults) return
-    if (isGit) {
-      setTargetName("")
-      return
-    }
-    if (entry.backupConfig?.sourcePath) {
-      setTargetName(entry.backupConfig.sourcePath)
-    }
-  }, [entry.backupConfig?.sourcePath, entry.restoreDefaults, isGit])
+    const mode = defaultRestoreTargetMode(sourceType)
+    setTargetMode(mode)
+    setTargetName(
+      initialRestoreTarget({
+        sourceType,
+        mode,
+        originalTarget,
+        now: new Date(),
+      })
+    )
+    setOverwriteAcknowledged(false)
+  }, [entry.id, sourceType, originalTarget])
 
   useEffect(() => {
     if (entry.restoreDefaults) return
     setTargetHost(defaultHostValue)
   }, [defaultHostValue, entry.restoreDefaults])
 
-  // Contract C5: prefill from the run itself, not today's live config.
+  // Contract C5: the run snapshot's host wins over the live config.
   useEffect(() => {
     const defaults = entry.restoreDefaults
     if (!defaults || defaultsAppliedFor.current === entry.id) return
     defaultsAppliedFor.current = entry.id
-    if (isDatabase) {
-      if (defaults.databaseName) setTargetName(defaults.databaseName)
-    } else if (isPath || isGit) {
-      if (defaults.targetPath) setTargetName(defaults.targetPath)
-    } else if (defaults.volumeName) {
-      setTargetName(defaults.volumeName)
-    }
     if (showHostPicker) {
       setTargetHost(defaults.targetServerId || LOCAL_HOST_VALUE)
     }
-  }, [entry.id, entry.restoreDefaults, isDatabase, isGit, isPath, showHostPicker])
+  }, [entry.id, entry.restoreDefaults, showHostPicker])
 
   const stopPolling = useCallback(() => {
     if (pollRef.current) {
@@ -338,6 +369,20 @@ export function HistoryRestoreButton({
   )
   const retargeting = hostChanged || nameChanged
   const needsRetargetAck = retargeting && !retargetAcknowledged
+  // Explicit choice: new location vs overwriting the original. Database,
+  // volume and Git restores always require the confirmation.
+  const supportsTargetModes = restoreSupportsTargetModes(sourceType)
+  const needsOverwriteAck = restoreNeedsOverwriteConfirm({
+    sourceType,
+    mode: targetMode,
+    targetName: requestedTarget,
+    originalTarget,
+  })
+  const overwriteAckMissing = needsOverwriteAck && !overwriteAcknowledged
+  const overwriteConfirmLabel = restoreOverwriteConfirmLabel({
+    sourceType,
+    targetName: requestedTarget,
+  })
 
   const summaryParts = [
     entry.backupConfig?.name || "Backup",
@@ -366,9 +411,19 @@ export function HistoryRestoreButton({
 
   const resetForm = () => {
     stopPolling()
-    setTargetName(isGit ? "" : entry.backupConfig?.sourcePath || "")
+    const mode = defaultRestoreTargetMode(sourceType)
+    setTargetMode(mode)
+    setTargetName(
+      initialRestoreTarget({
+        sourceType,
+        mode,
+        originalTarget,
+        now: new Date(),
+      })
+    )
     setTargetHost(defaultHostValue)
     setRetargetAcknowledged(false)
+    setOverwriteAcknowledged(false)
     setRestoreError(null)
     setRestoredTarget(null)
     setWaitingForBro(false)
@@ -376,12 +431,27 @@ export function HistoryRestoreButton({
     inFlightRef.current = false
   }
 
+  const handleModeChange = (mode: RestoreTargetMode) => {
+    if (mode === targetMode) return
+    setTargetMode(mode)
+    setTargetName(
+      initialRestoreTarget({
+        sourceType,
+        mode,
+        originalTarget,
+        now: new Date(),
+      })
+    )
+    setOverwriteAcknowledged(false)
+  }
+
   const handleRestore = () => {
     if (
       !requestedTarget ||
       restoreMutation.isPending ||
       waitingForBro ||
-      needsRetargetAck
+      needsRetargetAck ||
+      overwriteAckMissing
     ) {
       return
     }
@@ -485,7 +555,7 @@ export function HistoryRestoreButton({
               : isDatabase
                 ? "This loads the .sql.gz dump into the target database using the backup’s connection settings. Existing objects may be overwritten or conflict depending on the dump contents. Credentials on a new host may not match — restore will fail clearly rather than using the original box."
                 : isPath
-                  ? "This copies the backed-up files back onto the target path (this host, an SSH host, or an S3 prefix). Existing files at the target may be overwritten. Artifacts on S3, Bro, or an SSH destination are pulled onto this host first."
+                  ? "This copies the backed-up files back onto the target path (this host, an SSH host, or an S3 prefix). Choose a new location to keep the original untouched, or restore in place to overwrite it. Files at the target that are not in the backup are not deleted."
                   : isGit
                     ? "This unpacks the bare Git mirror archive into the target directory (this host or an SSH dest). Existing files at that path may be overwritten."
                     : "This uploads the backup archive to the target host and extracts it into the target volume. Existing files in that volume will be overwritten. Images, networks, and compose config are not restored."}
@@ -617,6 +687,51 @@ export function HistoryRestoreButton({
           ) : null}
 
           <div className="space-y-3">
+            {supportsTargetModes ? (
+              <div
+                className="space-y-2"
+                role="radiogroup"
+                aria-label="Restore destination choice"
+              >
+                {(["new-location", "in-place"] as const).map((mode) => (
+                  <label
+                    key={mode}
+                    className={cn(
+                      "flex items-start gap-2 rounded-md border p-3 text-sm",
+                      targetMode === mode
+                        ? mode === "in-place"
+                          ? "border-amber-500/50 bg-amber-500/10"
+                          : "border-primary/40 bg-primary/5"
+                        : "border-border"
+                    )}
+                  >
+                    <input
+                      type="radio"
+                      name={`restore-mode-${entry.id}`}
+                      value={mode}
+                      checked={targetMode === mode}
+                      onChange={() => handleModeChange(mode)}
+                      disabled={waitingForBro || Boolean(restoredTarget)}
+                      className="mt-0.5 size-4 shrink-0 accent-primary"
+                    />
+                    <span className="min-w-0 space-y-0.5">
+                      <span className="block font-medium">
+                        {restoreModeLabel(mode)}
+                      </span>
+                      <span className="block text-xs text-muted-foreground">
+                        {restoreModeDescription(mode)}
+                      </span>
+                      {mode === "in-place" && originalTarget ? (
+                        <span className="block break-all font-mono text-xs text-amber-800 dark:text-amber-300">
+                          {originalTarget}
+                        </span>
+                      ) : null}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            ) : null}
+
             {showHostPicker ? (
               <div className="space-y-2">
                 <Label htmlFor={`restore-host-${entry.id}`}>Restore onto</Label>
@@ -687,7 +802,9 @@ export function HistoryRestoreButton({
                   ? "The dump is loaded into this database name on the selected host."
                   : isGit
                     ? "The bare mirror archive is unpacked into this directory."
-                    : "Existing files are overwritten; files absent from the backup are not deleted."}
+                    : targetMode === "in-place"
+                      ? "Overwrites the original source. Files at the target that are not in the backup are not deleted."
+                      : "Writes a fresh copy next to the original; the original stays untouched. Files at the target that are not in the backup are not deleted."}
               </p>
             </div>
           </div>
@@ -704,6 +821,18 @@ export function HistoryRestoreButton({
                 I understand this restores to {retargetReason} than the backup’s
                 source location.
               </span>
+            </label>
+          ) : null}
+
+          {needsOverwriteAck ? (
+            <label className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm text-foreground">
+              <input
+                type="checkbox"
+                checked={overwriteAcknowledged}
+                onChange={(e) => setOverwriteAcknowledged(e.target.checked)}
+                className="mt-0.5 size-4 shrink-0 rounded border-input accent-primary"
+              />
+              <span className="break-words">{overwriteConfirmLabel}</span>
             </label>
           ) : null}
 
@@ -729,7 +858,8 @@ export function HistoryRestoreButton({
                   !requestedTarget ||
                   restoreMutation.isPending ||
                   waitingForBro ||
-                  needsRetargetAck
+                  needsRetargetAck ||
+                  overwriteAckMissing
                 }
               >
                 {actionLabel}

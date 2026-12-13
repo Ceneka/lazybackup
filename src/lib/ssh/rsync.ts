@@ -48,6 +48,38 @@ export function sshUserHost(username: string, host: string): string {
   return `${username}@${host}`;
 }
 
+/**
+ * Keepalive/connect limits for transfer SSH clients (rsync `-e ssh`, scp and
+ * streamed ssh commands). A blackholed peer otherwise keeps a run "running"
+ * for hours; with these it fails after ~3 minutes of silence. The multiplexed
+ * control session in session.ts arms its own options.
+ */
+const TRANSFER_SSH_KEEPALIVE_OPTIONS: ReadonlyArray<readonly [string, string]> = [
+  ['ConnectTimeout', '20'],
+  ['ServerAliveInterval', '30'],
+  ['ServerAliveCountMax', '6'],
+];
+
+function hasSshOption(argv: readonly string[], key: string): boolean {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '-o' && argv[i + 1]?.startsWith(`${key}=`)) return true;
+    if (arg?.startsWith(`${key}=`)) return true;
+  }
+  return false;
+}
+
+/** Append the transfer keepalive options unless the argv already sets them. */
+export function withTransferSshKeepalive(argv: readonly string[]): string[] {
+  const result = [...argv];
+  for (const [key, value] of TRANSFER_SSH_KEEPALIVE_OPTIONS) {
+    if (!hasSshOption(result, key)) {
+      result.push('-o', `${key}=${value}`);
+    }
+  }
+  return result;
+}
+
 export async function sshCliArgv(options: {
   port: number;
   keyPath: string;
@@ -55,7 +87,7 @@ export async function sshCliArgv(options: {
   const port = assertSshPort(options.port);
   assertSafeCliToken(options.keyPath, 'SSH identity path');
   const knownHostsPath = await ensureKnownHostsFile();
-  return [
+  return withTransferSshKeepalive([
     'ssh',
     '-p',
     String(port),
@@ -64,7 +96,7 @@ export async function sshCliArgv(options: {
     '-F',
     '/dev/null',
     ...sshStrictHostKeyCliOptions(knownHostsPath),
-  ];
+  ]);
 }
 
 /**
@@ -174,10 +206,11 @@ export function buildRsyncCommand(
 
 export async function runRsync(
   argv: string[],
-  options?: { maxBuffer?: number }
+  options?: { maxBuffer?: number; signal?: AbortSignal }
 ): Promise<{ stdout: string; stderr: string }> {
   const { stdout, stderr } = await execFileAsync('rsync', argv, {
     maxBuffer: options?.maxBuffer ?? 32 * 1024 * 1024,
+    ...(options?.signal ? { signal: options.signal } : {}),
   });
   return { stdout: stdout || '', stderr: stderr || '' };
 }
@@ -192,7 +225,7 @@ export function buildScpArgv(options: {
 }): string[] {
   const port = assertSshPort(options.port);
   assertSafeCliToken(options.keyPath, 'SSH identity path');
-  const args = [
+  const args = withTransferSshKeepalive([
     '-P',
     String(port),
     '-F',
@@ -200,7 +233,7 @@ export function buildScpArgv(options: {
     '-i',
     options.keyPath,
     ...sshStrictHostKeyCliOptions(options.knownHostsPath),
-  ];
+  ]);
   if (options.bandwidthLimitKbps != null) {
     // scp -l is Kbit/s; the limit is stored in KiB/s.
     args.push('-l', String(assertBandwidthLimitKbps(options.bandwidthLimitKbps) * 8));
@@ -213,10 +246,11 @@ export function buildScpArgv(options: {
 
 export async function runScp(
   argv: string[],
-  options?: { maxBuffer?: number }
+  options?: { maxBuffer?: number; signal?: AbortSignal }
 ): Promise<{ stdout: string; stderr: string }> {
   const { stdout, stderr } = await execFileAsync('scp', argv, {
     maxBuffer: options?.maxBuffer ?? 32 * 1024 * 1024,
+    ...(options?.signal ? { signal: options.signal } : {}),
   });
   return { stdout: stdout || '', stderr: stderr || '' };
 }

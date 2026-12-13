@@ -2,10 +2,15 @@ import { loadRestoreEndpointRows, resolveLocalRestoreArtifact } from '@/lib/back
 import {
   canDownloadBackup,
   contentDispositionAttachment,
+  downloadBlockedReason,
   downloadFilenameForLocalPath,
-  restoreBlockedReason,
 } from '@/lib/backup/restore-eligibility';
 import { httpStatusForRestoreError } from '@/lib/backup/restore-errors';
+import {
+  READ_ONLY_DOWNLOAD_DENIED,
+  authAllowsWrite,
+  resolvePermissionAuth,
+} from '@/lib/auth';
 import {
   effectiveRestoreConfig,
   parseRestoreSnapshot,
@@ -76,6 +81,22 @@ export async function GET(
       );
     }
 
+    const auth = await resolvePermissionAuth(
+      request.headers.get('cookie'),
+      request.headers.get('authorization')
+    );
+    if (!auth.authorized) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+    // Backup contents are data, not monitoring: a read_only token must not
+    // download the instance's files even though download is a GET.
+    if (!authAllowsWrite(auth)) {
+      return NextResponse.json(
+        { error: READ_ONLY_DOWNLOAD_DENIED },
+        { status: 403 }
+      );
+    }
+
     const historyEntry = await db.query.backupHistory.findFirst({
       where: eq(backupHistory.id, id),
       with: {
@@ -101,14 +122,9 @@ export async function GET(
     if (request.nextUrl.searchParams.get('retry') === '1' && historyEntry.artifactPath) {
       // Retrying forgets a failed recall (deletes rows + spool data). A GET is
       // fine for a download, but read_only API tokens must not mutate state.
-      const { authAllowsWrite, resolveAuth } = await import('@/lib/auth');
-      const auth = await resolveAuth(
-        request.headers.get('cookie'),
-        request.headers.get('authorization')
-      );
       if (!authAllowsWrite(auth)) {
         return NextResponse.json(
-          { error: 'API token is read_only' },
+          { error: READ_ONLY_DOWNLOAD_DENIED },
           { status: 403 }
         );
       }
@@ -144,6 +160,7 @@ export async function GET(
       destinationKind: effective.destinationKind,
       artifactPath: historyEntry.artifactPath,
       artifactRemoved: historyEntry.artifactRemoved,
+      artifactRemovedReason: historyEntry.artifactRemovedReason,
       destinationAuthType: endpoints.destinationServer?.authType,
     };
 
@@ -151,7 +168,7 @@ export async function GET(
       return NextResponse.json(
         {
           error:
-            restoreBlockedReason(eligibility) ||
+            downloadBlockedReason(eligibility) ||
             'This artifact cannot be downloaded',
         },
         { status: 400 }

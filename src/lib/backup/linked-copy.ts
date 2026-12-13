@@ -68,6 +68,63 @@ export type LinkedCopyDestinationLike = {
 
 export type LinkedCopyIssue = { path: string[]; message: string };
 
+/**
+ * Parent-only blockers, checked by the server before it looks at the copy
+ * destination. Exported so the UI can disable **Add copy** with the same rule
+ * instead of drifting from the API.
+ */
+export function linkedCopyParentIssue(
+  parent: LinkedCopyParentLike | null,
+  options?: {
+    /**
+     * Only creating a copy must reject an unsupported parent: an existing copy
+     * of an instance backup must stay editable (e.g. paused) and deletable.
+     */
+    creating?: boolean;
+  }
+): LinkedCopyIssue | null {
+  if (!parent) {
+    return { path: ['copyOfConfigId'], message: 'Parent backup not found' };
+  }
+  if (parent.copyOfConfigId) {
+    return { path: ['copyOfConfigId'], message: LINKED_COPY_NO_CHAIN_MESSAGE };
+  }
+  if (parent.sourceType === 'lazybackup_instance' && options?.creating !== false) {
+    return { path: ['copyOfConfigId'], message: LINKED_COPY_INSTANCE_PARENT_MESSAGE };
+  }
+  if ((parent.destinationKind || 'local') === 'peer') {
+    return { path: ['copyOfConfigId'], message: LINKED_COPY_PEER_PARENT_MESSAGE };
+  }
+  if (
+    (parent.destinationKind || 'local') === 'server' &&
+    parent.destinationServerAuthType === 'password'
+  ) {
+    return {
+      path: ['copyOfConfigId'],
+      message: `Parent destination server "${parent.name}" uses password authentication; copies need an SSH key on it`,
+    };
+  }
+  return null;
+}
+
+/** Short heading for a parent blocker, used by the Add copy action and page. */
+export function linkedCopyParentIssueTitle(issue: LinkedCopyIssue | null): string {
+  if (!issue) return '';
+  if (issue.message === LINKED_COPY_PEER_PARENT_MESSAGE) {
+    return "Copies of Bro Space backups aren't supported yet";
+  }
+  if (issue.message === LINKED_COPY_INSTANCE_PARENT_MESSAGE) {
+    return 'Instance backups cannot be copied yet';
+  }
+  if (issue.message === LINKED_COPY_NO_CHAIN_MESSAGE) {
+    return 'That backup is already a copy';
+  }
+  if (issue.message.includes('SSH key')) {
+    return 'Parent destination needs an SSH key';
+  }
+  return 'This backup cannot be a copy parent';
+}
+
 /** Shared validation for creating/updating a copy. Pure. */
 export function linkedCopyRuleIssues(options: {
   parent: LinkedCopyParentLike | null;
@@ -84,27 +141,8 @@ export function linkedCopyRuleIssues(options: {
   }
 
   const issues: LinkedCopyIssue[] = [];
-  if (parent.copyOfConfigId) {
-    issues.push({ path: ['copyOfConfigId'], message: LINKED_COPY_NO_CHAIN_MESSAGE });
-  }
-  if (parent.sourceType === 'lazybackup_instance' && options.creating !== false) {
-    issues.push({
-      path: ['copyOfConfigId'],
-      message: LINKED_COPY_INSTANCE_PARENT_MESSAGE,
-    });
-  }
-  if ((parent.destinationKind || 'local') === 'peer') {
-    issues.push({ path: ['copyOfConfigId'], message: LINKED_COPY_PEER_PARENT_MESSAGE });
-  }
-  if (
-    (parent.destinationKind || 'local') === 'server' &&
-    parent.destinationServerAuthType === 'password'
-  ) {
-    issues.push({
-      path: ['copyOfConfigId'],
-      message: `Parent destination server "${parent.name}" uses password authentication; copies need an SSH key on it`,
-    });
-  }
+  const parentIssue = linkedCopyParentIssue(parent, { creating: options.creating });
+  if (parentIssue) issues.push(parentIssue);
   if (isSameDestination(parent, copy)) {
     issues.push({
       path: ['destinationPath'],

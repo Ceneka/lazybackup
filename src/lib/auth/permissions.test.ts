@@ -1,15 +1,24 @@
 import { describe, expect, test } from 'bun:test'
 // Bypass process-wide module mocks (middleware.test mocks @/lib/auth).
 const {
+  LOCAL_SOURCE_REMOTE_EXEC_DENIED,
+  READ_ONLY_DOWNLOAD_DENIED,
   REMOTE_EXEC_DENIED,
+  RESTORE_RETARGET_DENIED,
   RemoteExecPermissionError,
+  assertCanBackUpLocalSource,
+  assertCanRetargetLifecycleCommands,
   assertCanRetargetPreBackupCommands,
+  assertCanRetargetRestore,
+  assertCanSetLifecycleCommands,
   assertCanSetPreBackupCommands,
   authAllowsAuthorizeKeys,
   authAllowsRemoteExec,
   authAllowsWrite,
   authHasPermission,
   isReadOnlyApiException,
+  lifecycleCommandChangeRequiresRemoteExec,
+  lifecycleRetargetRequiresRemoteExec,
   normalizeApiTokenPermissionsInput,
   parseApiTokenPermissions,
   preBackupChangeRequiresRemoteExec,
@@ -216,6 +225,224 @@ describe('assertCanRetargetPreBackupCommands', () => {
         true
       )
     ).not.toThrow()
+  })
+})
+
+describe('assertCanSetLifecycleCommands', () => {
+  const noExec = {
+    authorized: true,
+    via: 'bearer' as const,
+    apiToken: { permissions: [] },
+  }
+  const exec = {
+    authorized: true,
+    via: 'bearer' as const,
+    apiToken: { permissions: ['remote_exec'] },
+  }
+
+  test('blocks post-backup and on-failure commands for a plain bearer', () => {
+    expect(() =>
+      assertCanSetLifecycleCommands(noExec, { postBackupCommands: 'docker restart app' })
+    ).toThrow(RemoteExecPermissionError)
+    expect(() =>
+      assertCanSetLifecycleCommands(noExec, { onFailureCommands: 'notify.sh' })
+    ).toThrow(RemoteExecPermissionError)
+  })
+
+  test('blocks only the field that changed', () => {
+    expect(() =>
+      assertCanSetLifecycleCommands(
+        noExec,
+        { preBackupCommands: 'echo same', postBackupCommands: 'echo new' },
+        { preBackupCommands: 'echo same', postBackupCommands: null }
+      )
+    ).toThrow(RemoteExecPermissionError)
+    expect(() =>
+      assertCanSetLifecycleCommands(
+        noExec,
+        { preBackupCommands: 'echo same', postBackupCommands: '' },
+        { preBackupCommands: 'echo same', postBackupCommands: 'echo old' }
+      )
+    ).not.toThrow()
+  })
+
+  test('allows unchanged, cleared, omitted and remote_exec edits', () => {
+    expect(() =>
+      assertCanSetLifecycleCommands(
+        noExec,
+        { onFailureCommands: 'notify.sh' },
+        { onFailureCommands: 'notify.sh' }
+      )
+    ).not.toThrow()
+    expect(() =>
+      assertCanSetLifecycleCommands(noExec, { postBackupCommands: null })
+    ).not.toThrow()
+    expect(() => assertCanSetLifecycleCommands(noExec, {})).not.toThrow()
+    expect(() =>
+      assertCanSetLifecycleCommands(exec, { postBackupCommands: 'echo hi' })
+    ).not.toThrow()
+  })
+
+  test('lifecycleCommandChangeRequiresRemoteExec matches the pre-backup rule', () => {
+    expect(lifecycleCommandChangeRequiresRemoteExec('echo hi', null)).toBe(true)
+    expect(lifecycleCommandChangeRequiresRemoteExec('  echo hi\n', 'echo hi')).toBe(false)
+    expect(lifecycleCommandChangeRequiresRemoteExec('', 'echo hi')).toBe(false)
+    expect(lifecycleCommandChangeRequiresRemoteExec(undefined, null)).toBe(false)
+  })
+})
+
+describe('assertCanRetargetLifecycleCommands', () => {
+  const noExec = {
+    authorized: true,
+    via: 'bearer' as const,
+    apiToken: { permissions: [] },
+  }
+
+  test('blocks moving any stored hook to another source host', () => {
+    expect(() =>
+      assertCanRetargetLifecycleCommands(
+        noExec,
+        {},
+        { onFailureCommands: 'notify.sh' },
+        true
+      )
+    ).toThrow(RemoteExecPermissionError)
+    expect(() =>
+      assertCanRetargetLifecycleCommands(
+        noExec,
+        { postBackupCommands: 'docker restart app' },
+        { postBackupCommands: null },
+        true
+      )
+    ).toThrow(RemoteExecPermissionError)
+  })
+
+  test('does not block unchanged endpoints or cleared commands', () => {
+    expect(() =>
+      assertCanRetargetLifecycleCommands(
+        noExec,
+        {},
+        { postBackupCommands: 'docker restart app' },
+        false
+      )
+    ).not.toThrow()
+    expect(() =>
+      assertCanRetargetLifecycleCommands(
+        noExec,
+        { onFailureCommands: '' },
+        { onFailureCommands: 'notify.sh' },
+        true
+      )
+    ).not.toThrow()
+  })
+
+  test('lifecycleRetargetRequiresRemoteExec ignores blank command text', () => {
+    expect(
+      lifecycleRetargetRequiresRemoteExec({
+        incoming: { postBackupCommands: '  ' },
+        existing: { preBackupCommands: null },
+        sourceEndpointChanged: true,
+      })
+    ).toBe(false)
+    expect(
+      lifecycleRetargetRequiresRemoteExec({
+        incoming: {},
+        existing: { onFailureCommands: 'notify.sh' },
+        sourceEndpointChanged: true,
+      })
+    ).toBe(true)
+  })
+})
+
+describe('assertCanBackUpLocalSource', () => {
+  const noExec = {
+    authorized: true,
+    via: 'bearer' as const,
+    apiToken: { permissions: [] },
+  }
+  const exec = {
+    authorized: true,
+    via: 'bearer' as const,
+    apiToken: { permissions: ['remote_exec'] },
+  }
+
+  test('does nothing for paths inside storage or non-local sources', () => {
+    expect(() => assertCanBackUpLocalSource(noExec, false)).not.toThrow()
+  })
+
+  test('blocks a plain bearer for an outside path', () => {
+    expect(() => assertCanBackUpLocalSource(noExec, true)).toThrow(
+      RemoteExecPermissionError
+    )
+    try {
+      assertCanBackUpLocalSource(noExec, true)
+    } catch (error) {
+      expect((error as Error).message).toBe(LOCAL_SOURCE_REMOTE_EXEC_DENIED)
+    }
+  })
+
+  test('allows sessions, unlocked and remote_exec tokens', () => {
+    expect(() =>
+      assertCanBackUpLocalSource({ authorized: true, via: 'session' }, true)
+    ).not.toThrow()
+    expect(() =>
+      assertCanBackUpLocalSource({ authorized: true, via: 'unlocked' }, true)
+    ).not.toThrow()
+    expect(() => assertCanBackUpLocalSource(exec, true)).not.toThrow()
+  })
+
+  test('read_only is still blocked (it has no remote_exec)', () => {
+    expect(() =>
+      assertCanBackUpLocalSource(
+        { authorized: true, via: 'bearer', apiToken: { permissions: ['read_only'] } },
+        true
+      )
+    ).toThrow(RemoteExecPermissionError)
+  })
+})
+
+describe('assertCanRetargetRestore', () => {
+  const noExec = {
+    authorized: true,
+    via: 'bearer' as const,
+    apiToken: { permissions: [] },
+  }
+  const exec = {
+    authorized: true,
+    via: 'bearer' as const,
+    apiToken: { permissions: ['remote_exec'] },
+  }
+
+  test('in-place restores do not need remote_exec', () => {
+    expect(() => assertCanRetargetRestore(noExec, false)).not.toThrow()
+  })
+
+  test('retargets are blocked with a clear message', () => {
+    expect(() => assertCanRetargetRestore(noExec, true)).toThrow(
+      RemoteExecPermissionError
+    )
+    try {
+      assertCanRetargetRestore(noExec, true)
+    } catch (error) {
+      expect((error as Error).message).toBe(RESTORE_RETARGET_DENIED)
+    }
+  })
+
+  test('sessions, unlocked and remote_exec tokens may retarget', () => {
+    expect(() =>
+      assertCanRetargetRestore({ authorized: true, via: 'session' }, true)
+    ).not.toThrow()
+    expect(() =>
+      assertCanRetargetRestore({ authorized: true, via: 'unlocked' }, true)
+    ).not.toThrow()
+    expect(() => assertCanRetargetRestore(exec, true)).not.toThrow()
+  })
+})
+
+describe('read_only download message', () => {
+  test('names the permission and the alternative', () => {
+    expect(READ_ONLY_DOWNLOAD_DENIED).toMatch(/read_only/)
+    expect(READ_ONLY_DOWNLOAD_DENIED).toMatch(/browser session/)
   })
 })
 

@@ -26,7 +26,7 @@ const { clearBackupStorageStatsCache } = await import(
   '@/lib/backup/storage-stats'
 )
 const { APP_VERSION } = await import('@/lib/app-version')
-const { backupConfigs, backupHistory } = schema
+const { backupConfigs, backupHistory, restoreRuns } = schema
 
 const DAY = 24 * 60 * 60 * 1000
 const now = Date.now()
@@ -110,6 +110,18 @@ beforeAll(async () => {
       totalSize: 512,
     },
   ])
+
+  await testDb.insert(restoreRuns).values({
+    id: 'restore-ok',
+    historyId: 'h-ok-success',
+    configId: 'cfg-ok',
+    sourceType: 'path',
+    targetSummary: JSON.stringify({ hostKind: 'local' }),
+    startTime: new Date(now - 3 * DAY),
+    endTime: new Date(now - 3 * DAY + 1000),
+    status: 'success',
+    triggeredBy: 'session',
+  })
 })
 
 afterAll(async () => {
@@ -118,6 +130,8 @@ afterAll(async () => {
   if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL
   else process.env.DATABASE_URL = previousDatabaseUrl
   clearBackupStorageStatsCache()
+  const { clearUpdateCheckCache } = await import('@/lib/version/check-update')
+  clearUpdateCheckCache()
   await fs.rm(dir, { recursive: true, force: true })
 })
 
@@ -173,5 +187,58 @@ describe('GET /api/metrics', () => {
 
     // Storage is only exposed once the cache has warmed; this test never walks.
     expect(body).not.toContain('lazybackup_storage_bytes')
+
+    // Restore confidence is a global gauge from the restore_runs history.
+    expect(body).toContain(
+      `lazybackup_last_restore_success_timestamp_seconds ${Math.floor(
+        (now - 3 * DAY) / 1000
+      )}`
+    )
+  })
+
+  test('update/security gauges are cold-safe and come from the cached check', async () => {
+    const { clearUpdateCheckCache, getAppUpdateInfo, GITHUB_RELEASES_LATEST_URL } =
+      await import('@/lib/version/check-update')
+    const { SECURITY_ADVISORIES_URL } = await import('@/lib/version/advisories')
+
+    clearUpdateCheckCache()
+    const cold = await (await GET(request())).text()
+    expect(cold).not.toContain('lazybackup_update_available')
+    expect(cold).not.toContain('lazybackup_security_advisories_affecting')
+
+    const fetcher = async (url: string | URL) =>
+      String(url) === GITHUB_RELEASES_LATEST_URL
+        ? new Response(
+            JSON.stringify({
+              tag_name: 'v99.0.0',
+              html_url: 'https://example.com/release',
+              prerelease: false,
+            })
+          )
+        : new Response(
+            JSON.stringify({
+              advisories: [
+                {
+                  id: 'LB-TEST-1',
+                  severity: 'high',
+                  summary: 'Test advisory',
+                  affected: '<99.0.0',
+                  fixed: '99.0.0',
+                  url: 'https://example.com/advisory',
+                },
+              ],
+            })
+          )
+
+    await getAppUpdateInfo({
+      fetch: fetcher as typeof fetch,
+      current: APP_VERSION,
+      now: Date.now(),
+    })
+
+    const warm = await (await GET(request())).text()
+    expect(warm).toContain('lazybackup_update_available 1')
+    expect(warm).toContain('lazybackup_security_advisories_affecting 1')
+    clearUpdateCheckCache()
   })
 })

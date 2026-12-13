@@ -4,6 +4,7 @@ import { BackupRecipesEmpty } from "@/components/backup-recipes-empty"
 import { DashboardBackupStatus } from "@/components/dashboard-backup-status"
 import { DashboardFriendStorage } from "@/components/dashboard-friend-storage"
 import { DashboardQuickActions } from "@/components/dashboard-quick-actions"
+import { DashboardUpdateNotice } from "@/components/dashboard-update-notice"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
 import { PageHeader, PageLayout } from "@/components/page-layout"
 import { Badge } from "@/components/ui/badge"
@@ -162,6 +163,26 @@ function DashboardStorageCard({
               <div className="text-3xl font-bold">{storage.totalSize}</div>
               <div className="text-sm text-muted-foreground">Total on disk</div>
             </div>
+            {storage.disk && storage.disk.totalBytes > 0 ? (
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-x-3 text-xs text-muted-foreground">
+                  <span>
+                    {storage.disk.free} free of {storage.disk.total}
+                  </span>
+                  <span>{Math.max(0, Math.round(100 - storage.disk.usedPercent))}% free</span>
+                </div>
+                <div
+                  className="h-2 overflow-hidden rounded-full bg-muted"
+                  role="img"
+                  aria-label={`${storage.disk.free} free of ${storage.disk.total}`}
+                >
+                  <div
+                    className="h-2 rounded-full bg-primary"
+                    style={{ width: `${Math.min(100, Math.max(0, storage.disk.usedPercent))}%` }}
+                  />
+                </div>
+              </div>
+            ) : null}
             <dl className="grid grid-cols-2 gap-3 text-sm">
               <div className="rounded-md bg-muted/40 p-3">
                 <dt className="text-muted-foreground">Files</dt>
@@ -250,6 +271,8 @@ export default function Dashboard() {
           </div>
         }
       />
+
+      <DashboardUpdateNotice />
 
       <QueryState
         query={{

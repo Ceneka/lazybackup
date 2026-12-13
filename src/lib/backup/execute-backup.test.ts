@@ -37,8 +37,15 @@ mock.module('./history', () => ({
   updateBackupHistoryFailure: updateFailure,
 }));
 
-const { executeBackup } = await import(`./index.ts?real=${Date.now()}`);
+const { executeBackup, shouldRunLifecycleCommands, lifecycleHookSkipReason } = await import(
+  `./index.ts?real=${Date.now()}`
+);
 import type { BackupConfigWithEndpoints } from './index';
+import {
+  acquireRunControl,
+  cancelRun,
+  triggerRunTimeout,
+} from './run-control';
 
 function baseLocalConfig(
   overrides: Partial<BackupConfigWithEndpoints> & {
@@ -385,5 +392,212 @@ describe('executeBackup', () => {
     const successStats = updateSuccess.mock.calls[0][1] as { logOutput?: string };
     expect(successStats.logOutput).toContain('Pre-Backup Commands');
     expect(successStats.logOutput).toContain('exit code: 0');
+  });
+
+  test('post-backup commands run after a successful run with the LB_* environment', async () => {
+    const sourceDir = path.join(tmpRoot, 'post-src');
+    const destDir = path.join(tmpRoot, 'post-dest');
+    const marker = path.join(tmpRoot, 'post-env.txt');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'hello.txt'), 'hello world');
+
+    const config = baseLocalConfig({
+      sourcePath: sourceDir,
+      destinationPath: destDir,
+      postBackupCommands: `test -f "$LB_ARTIFACT/hello.txt" && printf '%s|%s|%s|%s' "$LB_STATUS" "$LB_HISTORY_ID" "$LB_BACKUP_ID" "$LB_ERROR" > ${JSON.stringify(marker)}`,
+    });
+
+    await executeBackup(config, 'hist-post');
+
+    expect(updateSuccess).toHaveBeenCalledTimes(1);
+    expect(updateFailure).not.toHaveBeenCalled();
+    expect(await fs.readFile(marker, 'utf8')).toBe('success|hist-post|cfg-1|');
+
+    const successStats = updateSuccess.mock.calls[0][1] as { logOutput?: string };
+    expect(successStats.logOutput).toContain('Post-Backup Commands');
+    expect(successStats.logOutput).toContain('$ test -f');
+  });
+
+  test('a failing post-backup command keeps the run successful and logs it', async () => {
+    const sourceDir = path.join(tmpRoot, 'postfail-src');
+    const destDir = path.join(tmpRoot, 'postfail-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'hello.txt'), 'hello world');
+
+    const config = baseLocalConfig({
+      sourcePath: sourceDir,
+      destinationPath: destDir,
+      postBackupCommands: 'echo post-hook-output; exit 9',
+    });
+
+    await executeBackup(config, 'hist-postfail');
+
+    expect(updateFailure).not.toHaveBeenCalled();
+    expect(updateSuccess).toHaveBeenCalledTimes(1);
+    const successStats = updateSuccess.mock.calls[0][1] as { logOutput?: string };
+    expect(successStats.logOutput).toContain('Post-backup command failed (exit 9)');
+    expect(successStats.logOutput).toContain('post-hook-output');
+    // The artifact is still there.
+    expect(await fs.readFile(path.join(destDir, 'hello.txt'), 'utf8')).toBe('hello world');
+  });
+
+  test('on-failure commands run for a failed run with LB_STATUS=failed and LB_ERROR', async () => {
+    const marker = path.join(tmpRoot, 'failure-env.txt');
+    const postMarker = path.join(tmpRoot, 'post-should-not-run.txt');
+    const config = baseLocalConfig({
+      sourcePath: path.join(tmpRoot, 'missing-source'),
+      destinationPath: path.join(tmpRoot, 'failure-dest'),
+      postBackupCommands: `touch ${JSON.stringify(postMarker)}`,
+      onFailureCommands: `printf '%s|%s|%s' "$LB_STATUS" "$LB_HISTORY_ID" "$LB_ERROR" > ${JSON.stringify(marker)}`,
+    });
+
+    await expect(executeBackup(config, 'hist-onfail')).rejects.toThrow();
+
+    expect(updateSuccess).not.toHaveBeenCalled();
+    expect(updateFailure).toHaveBeenCalledTimes(1);
+    expect(await fs.stat(postMarker).then(() => true).catch(() => false)).toBe(false);
+    const content = await fs.readFile(marker, 'utf8');
+    expect(content.startsWith('failed|hist-onfail|')).toBe(true);
+    expect(content).toContain('missing-source');
+    const options = updateFailure.mock.calls[0][2];
+    expect(options?.logOutput).toContain('On-Failure Commands');
+  });
+
+  test('on-failure command errors are only logged on the failed run', async () => {
+    const config = baseLocalConfig({
+      sourcePath: path.join(tmpRoot, 'missing-source-2'),
+      destinationPath: path.join(tmpRoot, 'failure-dest-2'),
+      onFailureCommands: 'exit 4',
+    });
+
+    await expect(executeBackup(config, 'hist-onfail-error')).rejects.toThrow();
+
+    expect(updateFailure).toHaveBeenCalledTimes(1);
+    const [, message, options] = updateFailure.mock.calls[0];
+    expect(message).not.toBe('On-failure command failed');
+    expect(options?.logOutput).toContain('On-failure command failed (exit 4): exit 4');
+  });
+
+  test('a user cancel skips on-failure commands but a time limit runs them', async () => {
+    const userMarker = path.join(tmpRoot, 'user-cancel-hook.txt');
+    const timeoutMarker = path.join(tmpRoot, 'timeout-hook.txt');
+
+    const cancelling = baseLocalConfig({
+      sourcePath: path.join(tmpRoot, 'cancel-hook-src'),
+      destinationPath: path.join(tmpRoot, 'cancel-hook-dest'),
+      onFailureCommands: `touch ${JSON.stringify(userMarker)}`,
+    });
+    const cancelHandle = acquireRunControl('hist-user-cancel-hook');
+    try {
+      expect(cancelRun('hist-user-cancel-hook')).toBe(true);
+      await expect(executeBackup(cancelling, 'hist-user-cancel-hook')).rejects.toThrow(
+        'Cancelled by user'
+      );
+    } finally {
+      cancelHandle.finish();
+    }
+    expect(await fs.stat(userMarker).then(() => true).catch(() => false)).toBe(false);
+    const cancelOptions = updateFailure.mock.calls.at(-1)?.[2];
+    expect(cancelOptions?.logOutput ?? '').not.toContain('On-Failure Commands');
+
+    const timingOut = baseLocalConfig({
+      sourcePath: path.join(tmpRoot, 'timeout-hook-src'),
+      destinationPath: path.join(tmpRoot, 'timeout-hook-dest'),
+      onFailureCommands: `touch ${JSON.stringify(timeoutMarker)}`,
+    });
+    const timeoutHandle = acquireRunControl('hist-timeout-hook', { timeoutMinutes: 5 });
+    try {
+      expect(triggerRunTimeout('hist-timeout-hook')).toBe(true);
+      await expect(executeBackup(timingOut, 'hist-timeout-hook')).rejects.toThrow(
+        'Cancelled: run exceeded its time limit'
+      );
+    } finally {
+      timeoutHandle.finish();
+    }
+    expect(await fs.stat(timeoutMarker).then(() => true).catch(() => false)).toBe(true);
+  });
+
+  test('lifecycle hooks skip copies, S3, Git and instance sources', () => {
+    expect(
+      shouldRunLifecycleCommands({ sourceKind: 'server', sourceType: 'path' })
+    ).toBe(true);
+    expect(
+      lifecycleHookSkipReason({ copyOfConfigId: 'parent-1', sourceKind: 'local' })
+    ).toContain('linked copies');
+    expect(
+      lifecycleHookSkipReason({ linkedCopy: { parentConfigId: 'p' }, sourceKind: 'local' })
+    ).toContain('linked copies');
+    expect(lifecycleHookSkipReason({ sourceKind: 's3', sourceType: 'path' })).toContain(
+      'S3 sources'
+    );
+    expect(lifecycleHookSkipReason({ sourceKind: 'git', sourceType: 'git_repo' })).toContain(
+      'Git sources'
+    );
+    expect(
+      lifecycleHookSkipReason({ sourceKind: 'local', sourceType: 'lazybackup_instance' })
+    ).toContain('instance backups');
+    expect(shouldRunLifecycleCommands({ copyOfConfigId: 'p', sourceKind: 'local' })).toBe(
+      false
+    );
+  });
+
+  test('a user-cancelled run fails with "Cancelled by user" and skips the failure webhook', async () => {
+    const sourceDir = path.join(tmpRoot, 'cancel-src');
+    const destDir = path.join(tmpRoot, 'cancel-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'hello.txt'), 'hello world');
+
+    const config = baseLocalConfig({
+      sourcePath: sourceDir,
+      destinationPath: destDir,
+    });
+
+    const handle = acquireRunControl('hist-user-cancel');
+    try {
+      expect(cancelRun('hist-user-cancel')).toBe(true);
+      await expect(executeBackup(config, 'hist-user-cancel')).rejects.toThrow(
+        'Cancelled by user'
+      );
+    } finally {
+      handle.finish();
+    }
+
+    expect(updateSuccess).not.toHaveBeenCalled();
+    expect(updateFailure).toHaveBeenCalledTimes(1);
+    const [historyId, message, options] = updateFailure.mock.calls[0];
+    expect(historyId).toBe('hist-user-cancel');
+    expect(message).toBe('Cancelled by user');
+    expect(options?.notify).toBe(false);
+    expect(options?.logOutput).toContain('Cancelled by user');
+    // Nothing landed.
+    expect(await fs.readdir(destDir).catch(() => [])).toEqual([]);
+  });
+
+  test('a run stopped by its time limit keeps the failure webhook', async () => {
+    const sourceDir = path.join(tmpRoot, 'timeout-src');
+    const destDir = path.join(tmpRoot, 'timeout-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'hello.txt'), 'hello world');
+
+    const config = baseLocalConfig({
+      sourcePath: sourceDir,
+      destinationPath: destDir,
+    });
+
+    const handle = acquireRunControl('hist-timeout', { timeoutMinutes: 5 });
+    try {
+      expect(triggerRunTimeout('hist-timeout')).toBe(true);
+      await expect(executeBackup(config, 'hist-timeout')).rejects.toThrow(
+        'Cancelled: run exceeded its time limit of 5 min'
+      );
+    } finally {
+      handle.finish();
+    }
+
+    expect(updateSuccess).not.toHaveBeenCalled();
+    expect(updateFailure).toHaveBeenCalledTimes(1);
+    const [, message, options] = updateFailure.mock.calls[0];
+    expect(message).toBe('Cancelled: run exceeded its time limit of 5 min');
+    expect(options?.notify).toBe(true);
   });
 });

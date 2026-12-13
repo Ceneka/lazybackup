@@ -176,6 +176,29 @@ export function registerLazyBackupTools(
   )
 
   server.registerTool(
+    'preview_retention',
+    {
+      title: 'Preview retention',
+      description:
+        'Read-only: list the destination with the same listing code retention uses and report which versions/files a policy would keep or delete, with the rule that keeps each one. Allowed for read_only tokens. Optional overrides preview unsaved changes (same validation as saving).',
+      inputSchema: z.object({
+        id: z.string().describe('Backup config id'),
+        enableVersioning: z.boolean().optional(),
+        versionsToKeep: z.number().min(1).max(100).nullable().optional(),
+        versionRetentionMode: z.enum(['count', 'gfs']).optional(),
+        gfsKeepDaily: z.number().int().min(0).max(1000).nullable().optional(),
+        gfsKeepWeekly: z.number().int().min(0).max(1000).nullable().optional(),
+        gfsKeepMonthly: z.number().int().min(0).max(1000).nullable().optional(),
+        enableFileRetention: z.boolean().optional(),
+        retentionMaxAge: z.number().min(1).max(3650).nullable().optional(),
+        retentionMaxAgeUnit: z.enum(['days', 'months']).nullable().optional(),
+        retentionMinKeep: z.number().min(1).max(10000).nullable().optional(),
+      }),
+    },
+    async ({ id, ...overrides }) => ops.previewRetentionOp(c, id, overrides)
+  )
+
+  server.registerTool(
     'list_history',
     {
       title: 'List history',
@@ -253,7 +276,7 @@ ${DISCOVER_FIRST}
 Required: name, sourceKind, destinationKind, sourceType, sourcePath, destinationPath, schedule (5-field cron).
 When sourceKind=server set serverId from find_server; for docker_volume use list_docker_volumes; for database use get_container_db_hints + test_database.
 Linked copy ("also copy to…"): pass copyOfConfigId (parent backup id) plus name, destination fields, destinationPath, enableEncryption and retention; source fields and schedule are ignored. The parent must not be a copy or a Bro Space peer; its destination must differ from the copy's.
-Setting or changing preBackupCommands requires remote_exec (prefer exec_command for one-off shell).`,
+Setting or changing preBackupCommands, postBackupCommands or onFailureCommands requires remote_exec (prefer exec_command for one-off shell).`,
         inputSchema: z.object({
           config: z
             .record(z.string(), z.unknown())
@@ -268,7 +291,7 @@ Setting or changing preBackupCommands requires remote_exec (prefer exec_command 
       {
         title: 'Update backup',
         description: `Replace a backup configuration by id with a full config object. ${BACKUP_GUIDE} ${DISCOVER_FIRST}
-copyOfConfigId cannot be changed after creation (a copy's source comes from its parent). Setting or changing preBackupCommands requires remote_exec.`,
+copyOfConfigId cannot be changed after creation (a copy's source comes from its parent). Setting or changing preBackupCommands, postBackupCommands or onFailureCommands requires remote_exec.`,
         inputSchema: z.object({
           id: z.string(),
           config: z.record(z.string(), z.unknown()),
@@ -300,6 +323,19 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
         }),
       },
       async ({ id }) => ops.runBackupOp(c, id)
+    )
+
+    server.registerTool(
+      'cancel_run',
+      {
+        title: 'Cancel running backup',
+        description:
+          'Stop a running backup or linked copy. It ends failed with "Cancelled by user" and does not fire the failure webhook. Use get_history/list_history to find a running historyId.',
+        inputSchema: z.object({
+          id: z.string().describe('History entry id of the running run'),
+        }),
+      },
+      async ({ id }) => ops.cancelRunOp(c, id)
     )
 
     server.registerTool(

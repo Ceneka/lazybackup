@@ -1,5 +1,11 @@
 import { db } from '@/lib/db';
+import { applySqliteRuntimePragmas, type SqlRunner } from '@/lib/db/pragmas';
+import {
+  maybeSnapshotBeforeMigration,
+  recordSchemaAppVersion,
+} from '@/lib/db/pre-migration-snapshot';
 import { restrictSqliteFilePermissions } from '@/lib/db/sqlite-path';
+import { APP_VERSION } from '@/lib/app-version';
 import { sql } from 'drizzle-orm';
 import { createHash } from 'crypto';
 
@@ -7,7 +13,18 @@ import { createHash } from 'crypto';
 export async function runMigration() {
   console.log('Running database migrations...');
 
+  const run: SqlRunner = (query) => db.run(query);
+
   try {
+    // WAL lets reads continue while a writer (e.g. the instance-export
+    // subprocess) holds the database; the busy timeout turns a concurrent
+    // writer into a short wait instead of an immediate SQLITE_BUSY throw.
+    await applySqliteRuntimePragmas(run);
+
+    // Migrations are sequential DDL with a table rebuild, so a crash halfway
+    // can lose configs. Keep a copy of the last version's database first.
+    await maybeSnapshotBeforeMigration({ run });
+
     await db.run(sql`
       CREATE TABLE IF NOT EXISTS backup_configs (
         id text PRIMARY KEY NOT NULL,
@@ -674,6 +691,16 @@ export async function runMigration() {
       CREATE INDEX IF NOT EXISTS idx_backup_history_status_start
         ON backup_history(status, start_time)
     `);
+    // Bro Space retention / recall lookups filter (peer, object, status) and
+    // (peer, status); without these each sync walks the whole queue tables.
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_peer_deletes_peer_key_status
+        ON peer_deletes(peer_id, object_key, status)
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_peer_recalls_peer_status
+        ON peer_recalls(peer_id, status)
+    `);
 
     // --- bandwidth-limit: optional per-backup transfer cap (KiB/s, NULL = unlimited) ---
     // Kept at the end of the column migrations so parallel branches can add
@@ -695,6 +722,65 @@ export async function runMigration() {
         sql`ALTER TABLE backup_configs ADD COLUMN copy_of_config_id TEXT REFERENCES backup_configs(id) ON DELETE CASCADE`
       );
     }
+
+    // --- run-control: optional per-backup wall-clock limit (minutes, NULL = none) ---
+    // A timer aborts the run (and its child processes) with a clear reason, so
+    // a blackholed transfer cannot keep a backup "running" forever.
+    const runTimeoutInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const runTimeoutColumns = runTimeoutInfo.rows.map((row: any) => row.name);
+    if (!runTimeoutColumns.includes('run_timeout_minutes')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN run_timeout_minutes INTEGER`);
+    }
+
+    // --- lifecycle-commands: optional post-backup / on-failure hooks ---
+    // Same execution host and skip rule as pre-backup commands. Post-backup
+    // hooks never fail a run that already landed; on-failure hooks only add
+    // context to a failed run (and are skipped for a user cancel).
+    const lifecycleCommandInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const lifecycleCommandColumns = lifecycleCommandInfo.rows.map((row: any) => row.name);
+    if (!lifecycleCommandColumns.includes('post_backup_commands')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN post_backup_commands TEXT`);
+    }
+    if (!lifecycleCommandColumns.includes('on_failure_commands')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN on_failure_commands TEXT`);
+    }
+    // --- restore-records: every restore attempt leaves an auditable row ---
+    // Written `running` at start and finished in `finally` (route/MCP), so a
+    // crash leaves rows for the startup sweep to fail. history_id is nullable
+    // (the run can be deleted while the restore record stays); config_id
+    // cascades with the backup config.
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS restore_runs (
+        id text PRIMARY KEY NOT NULL,
+        history_id text REFERENCES backup_history(id) ON DELETE SET NULL,
+        config_id text NOT NULL REFERENCES backup_configs(id) ON DELETE CASCADE,
+        source_type text NOT NULL,
+        target_summary text,
+        start_time integer NOT NULL,
+        end_time integer,
+        status text NOT NULL,
+        error_message text,
+        log_output text,
+        triggered_by text
+      )
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_restore_runs_config_start
+        ON restore_runs(config_id, start_time)
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_restore_runs_history_start
+        ON restore_runs(history_id, start_time)
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_restore_runs_status_start
+        ON restore_runs(status, start_time)
+    `);
+
+    // Record the version that completed this migration pass. A failed or
+    // interrupted migration keeps the old marker, so the next boot snapshots
+    // again before retrying.
+    await recordSchemaAppVersion(run, APP_VERSION);
 
     // DB holds SSH/S3/DB credentials and tokens; keep it owner-only.
     await restrictSqliteFilePermissions();

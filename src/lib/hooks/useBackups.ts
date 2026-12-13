@@ -46,6 +46,8 @@ export interface Backup {
   overdue?: boolean
   excludePatterns?: string | null
   preBackupCommands?: string | null
+  postBackupCommands?: string | null
+  onFailureCommands?: string | null
   dbEngine?: 'postgres' | 'mysql' | 'mariadb' | 'sqlite' | null
   dbClient?: 'native' | 'docker' | null
   dbContainer?: string | null
@@ -61,6 +63,8 @@ export interface Backup {
   deleteExtraneous?: boolean
   /** Optional transfer cap in KiB/s; null/undefined = unlimited. */
   bandwidthLimitKbps?: number | null
+  /** Optional wall-clock limit in minutes; null/undefined = no limit. */
+  runTimeoutMinutes?: number | null
   enableVersioning?: boolean
   versionsToKeep?: number
   versionRetentionMode?: 'count' | 'gfs' | null
@@ -80,6 +84,7 @@ export interface Backup {
     id?: string
     name: string
     host?: string
+    authType?: 'password' | 'key' | null
   } | null
   sourceS3Profile?: {
     id?: string

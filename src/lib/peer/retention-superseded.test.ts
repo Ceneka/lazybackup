@@ -83,9 +83,7 @@ describe('non-versioned peer overwrite', () => {
 
     await expect(
       assertPeerArtifactRestorable(ARTIFACT, 'old-run')
-    ).rejects.toThrow(
-      'This backup was replaced by a newer run (versioning is off for this backup)'
-    );
+    ).rejects.toThrow('Replaced by a newer run');
     await expect(
       assertPeerArtifactRestorable(ARTIFACT, 'new-run')
     ).resolves.toBeUndefined();

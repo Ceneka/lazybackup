@@ -296,6 +296,8 @@ export async function uploadFile(
     /** HEAD the object after upload (default true). */
     verifyLanded?: boolean;
     bandwidthLimitKbps?: number | null;
+    /** Abort the upload (run cancelled). */
+    signal?: AbortSignal;
   }
 ): Promise<{ key: string; size: number; verification: S3UploadVerification }> {
   profile = normalizeS3ProfileFields(profile);
@@ -304,8 +306,10 @@ export async function uploadFile(
   const expectedSha256 = options?.sha256Hex?.trim().toLowerCase() || null;
   const multipart = stat.size > 5 * 1024 * 1024;
   let checksumsRejected = false;
+  const signal = options?.signal;
 
   const push = async (withChecksum: boolean) => {
+    signal?.throwIfAborted();
     const body = createThrottledReadStream(
       localFilePath,
       options?.bandwidthLimitKbps != null
@@ -323,7 +327,16 @@ export async function uploadFile(
             ...(withChecksum ? { ChecksumAlgorithm: 'SHA256' as const } : {}),
           },
         });
-        await upload.done();
+        const abortUpload = () => {
+          void upload.abort().catch(() => {});
+        };
+        if (signal?.aborted) abortUpload();
+        signal?.addEventListener('abort', abortUpload, { once: true });
+        try {
+          await upload.done();
+        } finally {
+          signal?.removeEventListener('abort', abortUpload);
+        }
       } else {
         await client.send(
           new PutObjectCommand({
@@ -334,7 +347,8 @@ export async function uploadFile(
             ...(withChecksum && expectedSha256
               ? { ChecksumSHA256: sha256HexToBase64(expectedSha256) }
               : {}),
-          })
+          }),
+          { abortSignal: signal }
         );
       }
     } catch (error) {
@@ -349,7 +363,7 @@ export async function uploadFile(
       try {
         await push(true);
       } catch (error) {
-        if (!isChecksumUnsupportedError(error)) throw error;
+        if (signal?.aborted || !isChecksumUnsupportedError(error)) throw error;
         // Older MinIO / B2 / Garage reject x-amz-checksum-*; the object was not
         // stored, so retry once without integrity headers.
         checksumsRejected = true;
@@ -364,7 +378,8 @@ export async function uploadFile(
       let head: { ContentLength?: number; ChecksumSHA256?: string } = {};
       try {
         head = await client.send(
-          new HeadObjectCommand({ Bucket: profile.bucket, Key: key })
+          new HeadObjectCommand({ Bucket: profile.bucket, Key: key }),
+          { abortSignal: signal }
         );
       } catch (error) {
         // Write-only credentials (e.g. a B2/R2 key without read) cannot HEAD
@@ -448,12 +463,13 @@ export async function uploadDirectory(
   profile: S3ProfileConfig,
   localDir: string,
   prefix: string,
-  options?: { bandwidthLimitKbps?: number | null }
+  options?: { bandwidthLimitKbps?: number | null; signal?: AbortSignal }
 ): Promise<S3UploadDirectoryResult> {
   const { files, skippedSymlinks } = await listLocalFilesForS3Upload(localDir);
   const basePrefix = normalizeS3Prefix(prefix);
   let totalSize = 0;
   for (const file of files) {
+    options?.signal?.throwIfAborted();
     const rel = path.relative(localDir, file).split(path.sep).join('/');
     const key = joinS3Key(basePrefix, rel);
     // Plain path trees are not archive landings: skipping the per-file HEAD
@@ -467,7 +483,8 @@ export async function uploadDirectory(
 export async function downloadFile(
   profile: S3ProfileConfig,
   key: string,
-  localFilePath: string
+  localFilePath: string,
+  options?: { signal?: AbortSignal }
 ): Promise<{ size: number }> {
   profile = normalizeS3ProfileFields(profile);
   const client = await createS3Client(profile);
@@ -477,7 +494,8 @@ export async function downloadFile(
       new GetObjectCommand({
         Bucket: profile.bucket,
         Key: key,
-      })
+      }),
+      { abortSignal: options?.signal }
     );
     if (!result.Body) {
       throw new Error(`Empty body for s3://${profile.bucket}/${key}`);
@@ -486,7 +504,13 @@ export async function downloadFile(
     // let the process umask decide their mode.
     const writeStream = createWriteStream(localFilePath, { mode: 0o600 });
     // Body is a Readable in Node
-    await pipeline(result.Body as NodeJS.ReadableStream, writeStream);
+    if (options?.signal) {
+      await pipeline(result.Body as NodeJS.ReadableStream, writeStream, {
+        signal: options.signal,
+      });
+    } else {
+      await pipeline(result.Body as NodeJS.ReadableStream, writeStream);
+    }
     await fs.chmod(localFilePath, 0o600).catch(() => undefined);
     const stat = await fs.stat(localFilePath);
     return { size: stat.size };
@@ -509,7 +533,8 @@ export function confinedS3DownloadPath(
 export async function downloadPrefix(
   profile: S3ProfileConfig,
   prefix: string,
-  localDir: string
+  localDir: string,
+  options?: { signal?: AbortSignal }
 ): Promise<{ fileCount: number; totalSize: number }> {
   const objects = await listObjectsUnderPrefix(profile, prefix);
   if (objects.length === 0) {
@@ -521,13 +546,44 @@ export async function downloadPrefix(
   let totalSize = 0;
   let fileCount = 0;
   for (const obj of objects) {
+    options?.signal?.throwIfAborted();
     const localPath = confinedS3DownloadPath(localDir, obj.key, prefix);
     if (!localPath) continue;
-    const downloaded = await downloadFile(profile, obj.key, localPath);
+    const downloaded = await downloadFile(profile, obj.key, localPath, {
+      signal: options?.signal,
+    });
     totalSize += downloaded.size;
     fileCount += 1;
   }
   return { fileCount, totalSize };
+}
+
+export type S3TopLevelArtifact = {
+  key: string;
+  /** Basename of the object key. */
+  name: string;
+  lastModifiedMs: number;
+};
+
+/**
+ * Backup artifact objects directly under a prefix (not nested version dirs),
+ * exactly what age-based file retention considers. Shared with the preview.
+ */
+export async function listS3TopLevelArtifacts(
+  profile: S3ProfileConfig,
+  prefix: string
+): Promise<S3TopLevelArtifact[]> {
+  const objects = await listObjectsUnderPrefix(profile, prefix);
+  const base = normalizeS3Prefix(prefix);
+  const artifacts: S3TopLevelArtifact[] = [];
+  for (const obj of objects) {
+    const rel = base ? obj.key.slice(base.length).replace(/^\//, '') : obj.key;
+    if (rel.length === 0 || rel.includes('/')) continue;
+    const name = path.posix.basename(obj.key);
+    if (!isBackupArtifactFileName(name)) continue;
+    artifacts.push({ key: obj.key, name, lastModifiedMs: obj.lastModifiedMs });
+  }
+  return artifacts;
 }
 
 /**
@@ -543,26 +599,18 @@ export async function cleanupS3FileRetention(
     minKeep: number;
   }
 ): Promise<{ deleted: number; names: string[] }> {
-  const objects = await listObjectsUnderPrefix(profile, prefix);
-  const base = normalizeS3Prefix(prefix);
-  const topLevel = objects.filter((obj) => {
-    const rel = base ? obj.key.slice(base.length).replace(/^\//, '') : obj.key;
-    return rel.length > 0 && !rel.includes('/');
-  });
-
+  const artifacts = await listS3TopLevelArtifacts(profile, prefix);
   const toDeleteNames = selectFilesToDelete(
-    topLevel
-      .filter((obj) => isBackupArtifactFileName(path.posix.basename(obj.key)))
-      .map((obj) => ({
-        name: path.posix.basename(obj.key),
-        mtimeMs: obj.lastModifiedMs,
-      })),
+    artifacts.map((artifact) => ({
+      name: artifact.name,
+      mtimeMs: artifact.lastModifiedMs,
+    })),
     options
   );
   const nameSet = new Set(toDeleteNames);
-  const keys = topLevel
-    .filter((obj) => nameSet.has(path.posix.basename(obj.key)))
-    .map((obj) => obj.key);
+  const keys = artifacts
+    .filter((artifact) => nameSet.has(artifact.name))
+    .map((artifact) => artifact.key);
   const deleted = await deleteObjectsByKeys(profile, keys);
   return { deleted, names: toDeleteNames };
 }

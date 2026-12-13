@@ -89,6 +89,41 @@ export function friendPossessive(name: string): string {
   return trimmed.endsWith('s') ? `${trimmed}'` : `${trimmed}'s`
 }
 
+/**
+ * Friend names whose disks hold this config's (or its linked copies') peer
+ * artifacts. Unknown/deleted peers fall back to "your friend"; dedup is left to
+ * the caller's copy builder.
+ */
+export function friendNamesForPeerDestinations(
+  peers: readonly FriendPeerLike[] | null | undefined,
+  destinations: readonly {
+    destinationKind?: string | null
+    destinationPeerId?: string | null
+  }[]
+): string[] {
+  return destinations
+    .filter((destination) => (destination.destinationKind || 'local') === 'peer')
+    .map((destination) => resolveFriendName(peers, destination.destinationPeerId))
+}
+
+function uniqueFriendNames(names: readonly string[] | null | undefined): string[] {
+  const seen = new Set<string>()
+  const unique: string[] = []
+  for (const raw of names ?? []) {
+    const name = raw.trim() || FRIEND_FALLBACK_NAME
+    if (seen.has(name)) continue
+    seen.add(name)
+    unique.push(name)
+  }
+  return unique
+}
+
+function joinFriendNames(names: readonly string[]): string {
+  if (names.length <= 1) return names[0] ?? ''
+  if (names.length === 2) return `${names[0]} and ${names[1]}`
+  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+}
+
 /** Contract C1 `kind`, inferred from the legacy `remoteBaseUrl` when absent. */
 export function friendAppKind(
   peer: Pick<FriendPeerLike, 'kind' | 'remoteBaseUrl'> | null | undefined
@@ -124,6 +159,74 @@ export function isPeerArtifactPath(
   artifactPath: string | null | undefined
 ): boolean {
   return peerIdFromArtifactPath(artifactPath) !== null
+}
+
+export type HistoryDeleteCopy = {
+  /** Deleting also frees an object on the friend's disk. */
+  peerCopy: boolean
+  title: string
+  description: string
+}
+
+const HISTORY_DELETE_LOCAL_DESCRIPTION =
+  'This deletes the history row only. Backup files on disk (if any) are left in place.'
+
+/**
+ * Delete-dialog copy for a history row. Only a live `peer://` artifact queues a
+ * peer delete (`enqueuePeerDeleteForHistory` ignores anything else), so local
+ * and already-removed rows keep the old text.
+ */
+export function historyDeleteCopy(input: {
+  artifactPath?: string | null
+  artifactRemoved?: boolean | null
+  friendName?: string | null
+}): HistoryDeleteCopy {
+  const friend = (input.friendName || '').trim() || FRIEND_FALLBACK_NAME
+  if (!isPeerArtifactPath(input.artifactPath)) {
+    return {
+      peerCopy: false,
+      title: 'Delete this history entry?',
+      description: HISTORY_DELETE_LOCAL_DESCRIPTION,
+    }
+  }
+  if (input.artifactRemoved) {
+    return {
+      peerCopy: false,
+      title: 'Delete this history entry?',
+      description: `This deletes the history row only. The copy stored with ${friend} was already removed.`,
+    }
+  }
+  return {
+    peerCopy: true,
+    title: `Delete this history entry and the copy stored with ${friend}?`,
+    description: `This deletes the history row and the copy stored with ${friend}. That copy is deleted from ${friendPossessive(friend)} disk, and this run can no longer be restored.`,
+  }
+}
+
+/**
+ * Delete-dialog copy for a backup config. Deleting a config queues peer deletes
+ * for every artifact it (and its linked copies) left on a friend's disk, so the
+ * old "files stay at the destination" line is only true for non-peer targets.
+ */
+export function backupDeleteDescription(input: {
+  linkedCopyNames?: readonly string[] | null
+  /** Friends whose disks hold artifacts of this config or its copies. */
+  friendNames?: readonly string[] | null
+}): string {
+  const copies = (input.linkedCopyNames ?? [])
+    .map((name) => name.trim())
+    .filter(Boolean)
+  const base =
+    copies.length > 0
+      ? `This deletes the backup configuration, its history, its restore entries, and its ${copies.length} linked cop${copies.length === 1 ? 'y' : 'ies'} (${copies.join(', ')})`
+      : 'This deletes the backup configuration, its history, and its restore entries'
+  const friends = uniqueFriendNames(input.friendNames)
+  if (friends.length === 0) {
+    return `${base}. Files stay at the destination, but they can no longer be restored through LazyBackup.`
+  }
+  const disk =
+    friends.length === 1 ? `${friendPossessive(friends[0])} disk` : 'their disks'
+  return `${base}. Any copies stored with ${joinFriendNames(friends)} are deleted from ${disk}. Anything left at other destinations stays, but nothing can be restored through LazyBackup anymore.`
 }
 
 export type RestoreStageId = 'asking' | 'downloading' | 'restoring'

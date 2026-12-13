@@ -180,9 +180,9 @@ describe('postSuccessPing', () => {
     expect(result.ok).toBe(false);
   });
 
-  test('reuses webhook URL rules (https required, IMDS blocked)', () => {
+  test('reuses webhook URL rules (IMDS blocked, public http IP rejected)', () => {
     expect(validateFailureWebhookUrl('https://hc-ping.com/x').ok).toBe(true);
-    expect(validateFailureWebhookUrl('http://example.com/x').ok).toBe(false);
+    expect(validateFailureWebhookUrl('http://8.8.8.8/x').ok).toBe(false);
     expect(validateFailureWebhookUrl('https://169.254.169.254/').ok).toBe(false);
   });
 });

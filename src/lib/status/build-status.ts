@@ -1,3 +1,10 @@
+import { diskSpaceLevel, formatDiskBytes } from '@/lib/maintenance/disk-plan'
+import {
+  latestFixedVersion,
+  worstAdvisorySeverity,
+  type SecurityAdvisory,
+} from '@/lib/version/advisories'
+
 export type StatusSeverity = 'ok' | 'info' | 'warn' | 'critical'
 
 export type StatusCheck = {
@@ -46,17 +53,28 @@ export type StatusSnapshot = {
     failedLast24h: number
     overdueSchedules: Array<{ id: string; name: string }>
   }
+  restores: {
+    /** Days since the last successful restore; null when never restored. */
+    lastSuccessAgeDays: number | null
+  }
   servers: {
     total: number
     passwordOnlyCount: number
   }
   cookieSecure: boolean
-  /** Optional GitHub latest vs running version — info only, never critical. */
+  /** Free/total bytes for the backup storage root and the host temp dir. */
+  disk?: {
+    storage: { path: string; freeBytes: number | null; totalBytes: number }
+    tmp: { path: string; freeBytes: number | null; totalBytes: number }
+  }
+  /** Optional GitHub latest vs running version — info only unless an advisory affects it. */
   update?: {
     available: boolean
     latest: string | null
     htmlUrl: string | null
     current?: string | null
+    /** Advisories whose affected range includes the running version. */
+    advisories?: SecurityAdvisory[]
   }
 }
 
@@ -70,6 +88,8 @@ export type StatusSummary = {
 }
 
 const INSTANCE_STALE_DAYS = 7
+/** A restore older than this no longer proves the current backups work. */
+const RESTORE_STALE_DAYS = 90
 
 /** Build operator-facing safety checks from a gathered snapshot. */
 export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
@@ -336,6 +356,100 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
     })
   }
 
+  // --- Restore confidence (informational: never a failure) ---
+  if (s.restores.lastSuccessAgeDays === null) {
+    checks.push({
+      id: 'restore-untested',
+      severity: 'warn',
+      title: 'Backups have never been restore-tested',
+      detail:
+        'A backup you never restored is only a guess. Restore a recent run to a scratch path to verify it.',
+      href: '/history',
+      linkLabel: 'Pick a run to restore',
+    })
+  } else if (s.restores.lastSuccessAgeDays > RESTORE_STALE_DAYS) {
+    checks.push({
+      id: 'restore-stale',
+      severity: 'warn',
+      title: 'Last successful restore is old',
+      detail: `The last restore succeeded ${s.restores.lastSuccessAgeDays} days ago (threshold ${RESTORE_STALE_DAYS}). Restore a recent run to a scratch path to re-check it.`,
+      href: '/history',
+      linkLabel: 'Pick a run to restore',
+    })
+  } else {
+    checks.push({
+      id: 'restore-tested',
+      severity: 'ok',
+      title: 'Restore tested recently',
+      detail:
+        s.restores.lastSuccessAgeDays === 0
+          ? 'A restore succeeded today.'
+          : `Last successful restore ${s.restores.lastSuccessAgeDays} day${s.restores.lastSuccessAgeDays === 1 ? '' : 's'} ago.`,
+      href: '/history',
+      linkLabel: 'View restores',
+    })
+  }
+
+  // --- Disk space ---
+  if (s.disk) {
+    const storage = s.disk.storage
+    if (storage.freeBytes != null) {
+      const level = diskSpaceLevel(storage.freeBytes, storage.totalBytes)
+      const free = formatDiskBytes(storage.freeBytes)
+      const total = storage.totalBytes > 0 ? formatDiskBytes(storage.totalBytes) : null
+      const share =
+        storage.totalBytes > 0
+          ? `${Math.max(0, Math.round((storage.freeBytes / storage.totalBytes) * 100))}% of ${total}`
+          : `${free} free`
+      const path = storage.path
+      if (level === 'critical') {
+        checks.push({
+          id: 'storage-disk-critical',
+          severity: 'critical',
+          title: 'Backup storage is almost full',
+          detail: `${path} has only ${free} free (${share}). Backups will start failing; free space or lower history retention.`,
+          href: '/settings?tab=general#maintenance',
+          linkLabel: 'Review maintenance',
+        })
+      } else if (level === 'warn') {
+        checks.push({
+          id: 'storage-disk-low',
+          severity: 'warn',
+          title: 'Backup storage is running low',
+          detail: `${path} has ${free} free (${share}). Clean up old runs or enlarge the volume.`,
+          href: '/settings?tab=general#maintenance',
+          linkLabel: 'Review maintenance',
+        })
+      } else {
+        checks.push({
+          id: 'storage-disk-ok',
+          severity: 'ok',
+          title: 'Backup storage has room',
+          detail: `${free} free on ${path}${total ? ` (${share})` : ''}.`,
+          href: '/settings?tab=general#maintenance',
+        })
+      }
+    }
+
+    const tmp = s.disk.tmp
+    if (tmp.freeBytes != null) {
+      const level = diskSpaceLevel(tmp.freeBytes, tmp.totalBytes)
+      if (level !== 'ok') {
+        const free = formatDiskBytes(tmp.freeBytes)
+        checks.push({
+          id: 'tmp-disk-low',
+          severity: level === 'critical' ? 'critical' : 'warn',
+          title:
+            level === 'critical'
+              ? 'Host temp directory is almost full'
+              : 'Host temp directory is running low',
+          detail: `${tmp.path} has ${free} free. Volume/database archives and S3/Bro transfers stage here first.`,
+          href: '/settings?tab=general#maintenance',
+        })
+      }
+    }
+  }
+
   // --- Servers ---
   if (s.servers.passwordOnlyCount > 0) {
     checks.push({
@@ -374,7 +488,26 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
     })
   }
 
-  if (s.update?.available && s.update.htmlUrl) {
+  const advisories = s.update?.advisories ?? []
+  if (advisories.length > 0) {
+    const severity = worstAdvisorySeverity(advisories)
+    const isCritical = severity === 'high' || severity === 'critical'
+    const currentLabel = s.update?.current ? `v${s.update.current}` : 'This build'
+    const fixed = latestFixedVersion(advisories)
+    const primary = advisories[0]
+    const summary =
+      advisories.length > 1
+        ? `${primary.summary} (+${advisories.length - 1} more advisory${advisories.length === 2 ? '' : 'ies'})`
+        : primary.summary
+    checks.push({
+      id: 'app-security-advisory',
+      severity: isCritical ? 'critical' : 'warn',
+      title: isCritical ? 'Security update required' : 'Security update recommended',
+      detail: `${currentLabel} is affected by ${summary}${fixed ? ` — update to v${fixed}` : ''}.`,
+      href: primary.url || s.update?.htmlUrl || undefined,
+      linkLabel: 'Read advisory',
+    })
+  } else if (s.update?.available && s.update.htmlUrl) {
     const latestLabel = s.update.latest ? `v${s.update.latest}` : 'a newer release'
     const currentLabel = s.update.current ? `v${s.update.current}` : 'this build'
     checks.push({

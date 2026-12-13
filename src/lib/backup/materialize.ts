@@ -27,6 +27,8 @@ export async function materializeLocalArtifact(options: {
   sourceSsh?: SshSession | null;
   /** Hash the archive before encryption (unchanged-upload detection). */
   hashSource?: boolean;
+  /** Abort the pull/encrypt (run cancelled). */
+  signal?: AbortSignal;
 }): Promise<{
   localPath: string;
   archiveName: string;
@@ -44,6 +46,7 @@ export async function materializeLocalArtifact(options: {
     if (!options.remotePath || !options.sourceServer || !options.sourceSsh) {
       throw new Error('Cannot materialize artifact: missing remote path or source server');
     }
+    options.signal?.throwIfAborted();
     const privateKey = await resolvePrivateKeyForServer(options.sourceServer);
     const { path: keyPath, cleanup } = await writeTemporarySshIdentityFile(privateKey);
     cleanupIdentity = cleanup;
@@ -63,6 +66,7 @@ export async function materializeLocalArtifact(options: {
       identityKeyPath: keyPath,
       rsyncAvailable,
       scpAvailable,
+      signal: options.signal,
     });
     tmpPaths.push(localPath);
   }
@@ -73,6 +77,7 @@ export async function materializeLocalArtifact(options: {
     enableEncryption: options.enableEncryption,
     localPath,
     archiveName: options.archiveName,
+    signal: options.signal,
   });
   if (encrypted.cleanupPath && encrypted.cleanupPath !== localPath) {
     tmpPaths.push(encrypted.cleanupPath);

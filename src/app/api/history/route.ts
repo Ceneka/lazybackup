@@ -1,4 +1,5 @@
 import { historyBackupConfigWith } from '@/lib/api/history-query';
+import { parseHistoryListLimit, parseHistoryListOffset } from '@/lib/api/history-params';
 import { redactHistoryEntry } from '@/lib/api/redact';
 import { deliveryErrorForHistoryRow } from '@/lib/backup/history';
 import { db } from '@/lib/db';
@@ -17,8 +18,8 @@ function escapeLike(value: string): string {
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
-    const limit = searchParams.get('limit') ? parseInt(searchParams.get('limit')!) : 1000;
-    const offset = searchParams.get('offset') ? parseInt(searchParams.get('offset')!) : 0;
+    const limit = parseHistoryListLimit(searchParams.get('limit'));
+    const offset = parseHistoryListOffset(searchParams.get('offset'));
     const status = searchParams.get('status');
     // backupId is accepted as an alias used by older UI links
     const configId = searchParams.get('configId') || searchParams.get('backupId');

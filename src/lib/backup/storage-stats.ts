@@ -1,4 +1,6 @@
 import { resolveLocalBackupPath } from "@/lib/backup/destination"
+import { assertLocalDestinationPath } from "@/lib/backup/local-paths"
+import { storageDiskSpace } from "@/lib/maintenance/disk-space"
 import { subscribeBackupEvents } from "@/lib/events/backup-events"
 import { formatBytes } from "@/lib/utils"
 import { readdir, stat } from "fs/promises"
@@ -16,6 +18,15 @@ export type BackupStorageStats = {
   fileCount: number
   directoryCount: number
   topLevelEntries: number
+  /** Filesystem holding the storage root (null when statfs is unavailable). */
+  disk?: {
+    freeBytes: number
+    totalBytes: number
+    free: string
+    total: string
+    /** 0–100, one decimal. */
+    usedPercent: number
+  } | null
   latest?: {
     name: string
     path: string
@@ -43,6 +54,8 @@ export type BackupDestinationSummary = {
   /** When true, destination lives on a remote server — local disk walk was skipped */
   remote?: boolean
   remoteServerName?: string | null
+  /** Local destination refused by the storage-root guard; nothing was walked. */
+  skippedReason?: string
   totalBytes: number
   totalSize: string
   fileCount: number
@@ -144,7 +157,28 @@ export async function getBackupStorageStats(
     fileCount: 0,
     directoryCount: 0,
     topLevelEntries: 0,
+    disk: null,
     latest: null,
+  }
+
+  // Free/total of the filesystem holding the root (cheap statfs; no walk).
+  try {
+    const info = await storageDiskSpace({ storagePath: rootPath })
+    if (info) {
+      const usedPercent =
+        info.totalBytes > 0
+          ? Math.round(((info.totalBytes - info.freeBytes) / info.totalBytes) * 1000) / 10
+          : 0
+      result.disk = {
+        freeBytes: info.freeBytes,
+        totalBytes: info.totalBytes,
+        free: formatBytes(info.freeBytes),
+        total: formatBytes(info.totalBytes),
+        usedPercent,
+      }
+    }
+  } catch {
+    // statfs unavailable: the card simply omits the free/total line.
   }
 
   let rootStat
@@ -418,6 +452,19 @@ export async function getBackupDestinationSummary(options: {
       versions: [],
     },
     topLevel: [],
+  }
+
+  // Never walk an arbitrary local path just because a config names it: the
+  // same roots that bound local *destinations* bound this summary. A legacy or
+  // hand-edited config pointing at `/` gets an empty summary, not a disk scan.
+  try {
+    assertLocalDestinationPath(configuredPath)
+  } catch (error) {
+    return {
+      ...empty,
+      skippedReason:
+        error instanceof Error ? error.message : 'Local destination is not allowed',
+    }
   }
 
   let rootStat

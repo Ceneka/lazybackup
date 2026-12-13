@@ -3,6 +3,10 @@ import {
   MAX_BANDWIDTH_LIMIT_KBPS,
   MIN_BANDWIDTH_LIMIT_KBPS,
 } from '@/lib/backup/bandwidth';
+import {
+  INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
+  instanceBackupNeedsPassphrase,
+} from '@/lib/backup/instance-passphrase';
 import { getNextCronDate } from '@/lib/cron/next';
 import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { assertValidSqlitePath } from '@/lib/database';
@@ -62,6 +66,10 @@ const backupConfigFields = {
   // cleared. null = clear explicitly, undefined = field omitted (keep stored).
   excludePatterns: z.string().nullable().optional(),
   preBackupCommands: z.string().nullable().optional(),
+  /** Run after a successful run; a non-zero exit is logged, never fails the run. */
+  postBackupCommands: z.string().nullable().optional(),
+  /** Run when a run fails (skipped for an operator cancel, runs on a time limit). */
+  onFailureCommands: z.string().nullable().optional(),
   dbEngine: dbEngineSchema.nullable().optional(),
   dbClient: dbClientSchema.nullable().optional(),
   dbContainer: z.string().nullable().optional(),
@@ -92,6 +100,13 @@ const backupConfigFields = {
         .nullable()
     )
     .optional(),
+  /** Optional wall-clock limit in minutes (1–10080); null/omitted = no limit. */
+  runTimeoutMinutes: z
+    .preprocess(
+      (v) => (v === null || v === '' ? null : v),
+      z.coerce.number().int().min(1).max(10080).nullable()
+    )
+    .optional(),
   enableVersioning: z.boolean(),
   versionsToKeep: z.coerce.number().min(1).max(100).nullable().optional(),
   /** 'count' keeps the newest N; 'gfs' keeps newest per day/week/month. */
@@ -110,16 +125,11 @@ const backupConfigFields = {
   copyOfConfigId: z.string().nullable().optional(),
 };
 
-const backupConfigObjectSchema = z.object({
-  ...backupConfigFields,
-  sourceKind: backupConfigFields.sourceKind.default('server'),
-  destinationKind: backupConfigFields.destinationKind.default('local'),
-  sourceType: backupConfigFields.sourceType.default('path'),
-  sourcePath: backupConfigFields.sourcePath.default(''),
-  enabled: backupConfigFields.enabled.default(true),
-  enableEncryption: backupConfigFields.enableEncryption.default(false),
-  deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
-  bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
+/**
+ * Retention subset shared by the full config schema and the retention preview
+ * endpoint (stored values overlaid with unsaved form values).
+ */
+const retentionPolicyFields = {
   enableVersioning: backupConfigFields.enableVersioning.default(false),
   versionsToKeep: backupConfigFields.versionsToKeep.default(5),
   versionRetentionMode: backupConfigFields.versionRetentionMode.default('count'),
@@ -130,6 +140,62 @@ const backupConfigObjectSchema = z.object({
   retentionMaxAge: backupConfigFields.retentionMaxAge.default(30),
   retentionMaxAgeUnit: backupConfigFields.retentionMaxAgeUnit.default('days'),
   retentionMinKeep: backupConfigFields.retentionMinKeep.default(5),
+};
+
+/** Cross-field retention rules: save and preview must agree on what is valid. */
+function refineRetentionPolicy(
+  data: {
+    enableVersioning: boolean;
+    enableFileRetention: boolean;
+    versionRetentionMode?: 'count' | 'gfs';
+    gfsKeepDaily?: number | null;
+    gfsKeepWeekly?: number | null;
+    gfsKeepMonthly?: number | null;
+  },
+  ctx: z.RefinementCtx
+): void {
+  if (data.enableVersioning && data.enableFileRetention) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'File retention cannot be enabled together with versioning',
+      path: ['enableFileRetention'],
+    });
+  }
+
+  if (data.versionRetentionMode === 'gfs') {
+    const daily = data.gfsKeepDaily ?? 0;
+    const weekly = data.gfsKeepWeekly ?? 0;
+    const monthly = data.gfsKeepMonthly ?? 0;
+    if (daily + weekly + monthly <= 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          'Smart retention needs at least one daily, weekly or monthly version',
+        path: ['gfsKeepDaily'],
+      });
+    }
+  }
+}
+
+/** Retention policy validated with the same rules as create/update. */
+export const retentionPolicySchema = z
+  .object(retentionPolicyFields)
+  .superRefine(refineRetentionPolicy);
+
+export type RetentionPolicyInput = z.input<typeof retentionPolicySchema>;
+
+const backupConfigObjectSchema = z.object({
+  ...backupConfigFields,
+  sourceKind: backupConfigFields.sourceKind.default('server'),
+  destinationKind: backupConfigFields.destinationKind.default('local'),
+  sourceType: backupConfigFields.sourceType.default('path'),
+  sourcePath: backupConfigFields.sourcePath.default(''),
+  enabled: backupConfigFields.enabled.default(true),
+  enableEncryption: backupConfigFields.enableEncryption.default(false),
+  deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
+  bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
+  runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
+  ...retentionPolicyFields,
 });
 
 export const backupConfigSchema = backupConfigObjectSchema
@@ -274,10 +340,18 @@ export const backupConfigSchema = backupConfigObjectSchema
           path: ['instanceBackupPassphrase'],
         });
       }
-      if (data.destinationKind === 'peer' && !passphrase) {
+      // Same rule the run enforces (and the same message): non-local, or a
+      // local destination outside the backup storage root, needs the wrap.
+      if (
+        instanceBackupNeedsPassphrase({
+          instanceBackupPassphrase: data.instanceBackupPassphrase,
+          destinationKind: data.destinationKind,
+          localDestination: data.destinationPath,
+        })
+      ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: 'Bro destinations require an archive passphrase for instance backups',
+          message: INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
           path: ['instanceBackupPassphrase'],
         });
       }
@@ -358,27 +432,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       }
     }
 
-    if (data.enableVersioning && data.enableFileRetention) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'File retention cannot be enabled together with versioning',
-        path: ['enableFileRetention'],
-      });
-    }
-
-    if (data.versionRetentionMode === 'gfs') {
-      const daily = data.gfsKeepDaily ?? 0;
-      const weekly = data.gfsKeepWeekly ?? 0;
-      const monthly = data.gfsKeepMonthly ?? 0;
-      if (daily + weekly + monthly <= 0) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message:
-            'Smart retention needs at least one daily, weekly or monthly version',
-          path: ['gfsKeepDaily'],
-        });
-      }
-    }
+    refineRetentionPolicy(data, ctx);
 
     if (!isCopy && (data.sourceType === 'path' || data.sourceType === 'docker_volume')) {
       const sameServer =
@@ -456,6 +510,8 @@ export const backupConfigSchema = backupConfigObjectSchema
         dbUser: null,
         dbPassword: null,
         preBackupCommands: null,
+        postBackupCommands: null,
+        onFailureCommands: null,
         excludePatterns: null,
       };
     }
@@ -509,6 +565,16 @@ export const backupConfigSchema = backupConfigObjectSchema
           ? undefined
           : null
         : data.preBackupCommands,
+      postBackupCommands: isInstance || isGit
+        ? data.postBackupCommands === undefined
+          ? undefined
+          : null
+        : data.postBackupCommands,
+      onFailureCommands: isInstance || isGit
+        ? data.onFailureCommands === undefined
+          ? undefined
+          : null
+        : data.onFailureCommands,
       excludePatterns: isInstance || isDatabase || isGit
         ? data.excludePatterns === undefined
           ? undefined

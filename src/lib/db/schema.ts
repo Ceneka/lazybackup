@@ -124,6 +124,10 @@ export const backupConfigs = sqliteTable('backup_configs', {
   schedule: text('schedule').notNull(), // Cron expression
   excludePatterns: text('exclude_patterns'), // JSON string of patterns to exclude
   preBackupCommands: text('pre_backup_commands'), // Commands to run before backup starts
+  /** Commands to run after a successful run (never fail the backup) */
+  postBackupCommands: text('post_backup_commands'),
+  /** Commands to run when a run fails (skipped for a user cancel) */
+  onFailureCommands: text('on_failure_commands'),
   /** Database dump settings when sourceType === 'database' */
   dbEngine: text('db_engine', { enum: ['postgres', 'mysql', 'mariadb', 'sqlite'] }),
   dbClient: text('db_client', { enum: ['native', 'docker'] }),
@@ -144,6 +148,8 @@ export const backupConfigs = sqliteTable('backup_configs', {
   deleteExtraneous: integer('delete_extraneous', { mode: 'boolean' }).notNull().default(false),
   /** Optional per-backup transfer cap in KiB/s (rsync --bwlimit unit); NULL = unlimited */
   bandwidthLimitKbps: integer('bandwidth_limit_kbps'),
+  /** Optional wall-clock limit in minutes; NULL = no limit. Aborts a hung run. */
+  runTimeoutMinutes: integer('run_timeout_minutes'),
   enableVersioning: integer('enable_versioning', { mode: 'boolean' }).notNull().default(false),
   versionsToKeep: integer('versions_to_keep').default(5),
   /**
@@ -230,6 +236,34 @@ export const backupHistory = sqliteTable('backup_history', {
   transferMode: text('transfer_mode', { enum: ['direct', 'relay'] }),
   /** Why the relay was used (probe failed, direct rsync failed, fixed type). */
   transferModeReason: text('transfer_mode_reason'),
+});
+
+/**
+ * Restore attempts, one row per `POST /api/history/[id]/restore` (and MCP
+ * `restore_history`). Written `running` at start and finished in `finally` so
+ * Status/metrics can tell whether restores actually work.
+ */
+export const restoreRuns = sqliteTable('restore_runs', {
+  id: text('id').primaryKey().notNull(),
+  /** Run that was restored; null after its history row is deleted. */
+  historyId: text('history_id').references(() => backupHistory.id, {
+    onDelete: 'set null',
+  }),
+  configId: text('config_id')
+    .notNull()
+    .references(() => backupConfigs.id, { onDelete: 'cascade' }),
+  /** Snapshot source type: path | docker_volume | database | git_repo. */
+  sourceType: text('source_type').notNull(),
+  /** JSON RestoreTargetSummary: host kind/server id/path/database/volume/retargeted. */
+  targetSummary: text('target_summary'),
+  startTime: integer('start_time', { mode: 'timestamp' }).notNull(),
+  endTime: integer('end_time', { mode: 'timestamp' }),
+  status: text('status', { enum: ['running', 'success', 'failed'] }).notNull(),
+  errorMessage: text('error_message'),
+  /** Same 512 KiB cap as backup history (tail kept). */
+  logOutput: text('log_output'),
+  /** `session`, `mcp`, or the API token name. */
+  triggeredBy: text('triggered_by'),
 });
 
 /** Machine API tokens for MCP / Bearer auth (hash only; plaintext shown once) */
@@ -525,6 +559,7 @@ export const backupConfigsRelations = relations(backupConfigs, ({ one, many }) =
     relationName: 'backupDestinationPeer',
   }),
   backupHistory: many(backupHistory),
+  restoreRuns: many(restoreRuns),
 }));
 
 export const peersRelations = relations(peers, ({ many }) => ({
@@ -547,9 +582,21 @@ export const peerRecallsRelations = relations(peerRecalls, ({ one }) => ({
   }),
 }));
 
-export const backupHistoryRelations = relations(backupHistory, ({ one }) => ({
+export const backupHistoryRelations = relations(backupHistory, ({ one, many }) => ({
   backupConfig: one(backupConfigs, {
     fields: [backupHistory.configId],
     references: [backupConfigs.id],
+  }),
+  restoreRuns: many(restoreRuns),
+}));
+
+export const restoreRunsRelations = relations(restoreRuns, ({ one }) => ({
+  backupConfig: one(backupConfigs, {
+    fields: [restoreRuns.configId],
+    references: [backupConfigs.id],
+  }),
+  backupHistory: one(backupHistory, {
+    fields: [restoreRuns.historyId],
+    references: [backupHistory.id],
   }),
 }));

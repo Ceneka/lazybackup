@@ -1,10 +1,16 @@
 "use client"
 
 import { HistoryDownloadButton } from "@/components/history-download-button"
+import { CancelRunButton } from "@/components/history-cancel-button"
 import {
   HistoryRestoreButton,
   type HistoryRestoreResult,
 } from "@/components/history-restore-button"
+import { RestoreLogDialog } from "@/components/restore-log-dialog"
+import {
+  RestoreStatusBadge,
+  RestoreTargetText,
+} from "@/components/restore-run-display"
 import {
   Accordion,
   AccordionContent,
@@ -52,9 +58,11 @@ import { copyToClipboard } from "@/lib/clipboard"
 import { formatCount, formatDuration } from "@/lib/format/duration"
 import { useDeleteHistory, useHistoryDetail } from "@/lib/hooks/useHistory"
 import { usePeers } from "@/lib/hooks/usePeers"
+import { useRestoreRuns } from "@/lib/hooks/useRestores"
 import {
   friendAppKind,
   friendAppLabel,
+  historyDeleteCopy,
   peerObjectKeyFromArtifactPath,
   resolveFriendName,
   resolvePeer,
@@ -140,11 +148,13 @@ export default function HistoryDetailPage() {
 
   const query = useHistoryDetail(id)
   const { mutate: deleteHistory, isPending: isDeleting } = useDeleteHistory()
+  const restoresQuery = useRestoreRuns({ historyId: id, limit: 20 })
 
   const [backHref, setBackHref] = useState("/history")
   const [restoreResult, setRestoreResult] = useState<
     (HistoryRestoreResult & { at: string }) | null
   >(null)
+  const [restoreLogId, setRestoreLogId] = useState<string | null>(null)
   const restoreResultRef = useRef<HTMLDivElement | null>(null)
   const [now, setNow] = useState(() => Date.now())
 
@@ -235,6 +245,11 @@ export default function HistoryDetailPage() {
       })
     : null
   const friendName = resolveFriendName(peers, peerId)
+  const deleteCopy = historyDeleteCopy({
+    artifactPath: entry?.artifactPath,
+    artifactRemoved: entry?.artifactRemoved,
+    friendName,
+  })
   const friendPeer = resolvePeer(peers, peerId)
   const friendApp = friendAppLabel(friendPeer ? friendAppKind(friendPeer) : null)
   const deliveryState = entry
@@ -277,6 +292,11 @@ export default function HistoryDetailPage() {
           </Link>
         </Button>
         <h1 className="text-3xl font-bold">Backup Details</h1>
+        {isRunning ? (
+          <div className="ml-auto">
+            <CancelRunButton historyId={id} />
+          </div>
+        ) : null}
       </div>
 
       <QueryState
@@ -577,7 +597,7 @@ export default function HistoryDetailPage() {
                     <CardContent>
                       <Accordion type="single" collapsible>
                         {(() => {
-                          const { preBackup, transfer, fileRetention } =
+                          const { preBackup, transfer, fileRetention, postBackup, onFailure } =
                             splitBackupLog(query.data.logOutput ?? "")
 
                           return (
@@ -614,6 +634,28 @@ export default function HistoryDetailPage() {
                                   </AccordionContent>
                                 </AccordionItem>
                               )}
+
+                              {postBackup && (
+                                <AccordionItem value="post-backup">
+                                  <AccordionTrigger>Post-Backup Commands</AccordionTrigger>
+                                  <AccordionContent>
+                                    <div className="bg-emerald-50 dark:bg-emerald-950/40 p-4 rounded border border-emerald-200 dark:border-emerald-900 whitespace-pre-wrap font-mono text-sm max-h-96 overflow-y-auto">
+                                      {postBackup}
+                                    </div>
+                                  </AccordionContent>
+                                </AccordionItem>
+                              )}
+
+                              {onFailure && (
+                                <AccordionItem value="on-failure">
+                                  <AccordionTrigger>On-Failure Commands</AccordionTrigger>
+                                  <AccordionContent>
+                                    <div className="bg-rose-50 dark:bg-rose-950/40 p-4 rounded border border-rose-200 dark:border-rose-900 whitespace-pre-wrap font-mono text-sm max-h-96 overflow-y-auto">
+                                      {onFailure}
+                                    </div>
+                                  </AccordionContent>
+                                </AccordionItem>
+                              )}
                             </>
                           )
                         })()}
@@ -621,6 +663,54 @@ export default function HistoryDetailPage() {
                     </CardContent>
                   </Card>
                 )}
+
+                {restoresQuery.data?.restores?.length ? (
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Restores from this run</CardTitle>
+                      <CardDescription>
+                        Every attempt is recorded so you can verify what was
+                        written and where.
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-3">
+                      {restoresQuery.data.restores.map((run) => (
+                        <div
+                          key={run.id}
+                          className="flex flex-wrap items-start justify-between gap-2 border-b pb-3 last:border-0 last:pb-0"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <RestoreStatusBadge status={run.status} />
+                              <span className="text-sm text-muted-foreground">
+                                {format(new Date(run.startTime), "PPp")}
+                              </span>
+                              <span className="text-xs text-muted-foreground">
+                                by {run.triggeredBy || "unknown"}
+                              </span>
+                            </div>
+                            <p className="text-sm">
+                              <RestoreTargetText target={run.target} />
+                            </p>
+                            {run.errorMessage ? (
+                              <p className="break-words text-xs text-destructive">
+                                {run.errorMessage}
+                              </p>
+                            ) : null}
+                          </div>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setRestoreLogId(run.id)}
+                          >
+                            View log
+                          </Button>
+                        </div>
+                      ))}
+                    </CardContent>
+                  </Card>
+                ) : null}
               </div>
 
               <div className="w-full self-start">
@@ -671,8 +761,8 @@ export default function HistoryDetailPage() {
                       <DetailActionsDivider />
 
                       <DeleteConfirmationDialog
-                        title="Delete this history entry?"
-                        description="This deletes the history row only. Backup files on disk (if any) are left in place."
+                        title={deleteCopy.title}
+                        description={deleteCopy.description}
                         onDelete={handleDelete}
                         isDeleting={isDeleting}
                         buttonText="Delete"
@@ -686,6 +776,13 @@ export default function HistoryDetailPage() {
           </div>
         )}
       </QueryState>
+
+      <RestoreLogDialog
+        restoreId={restoreLogId}
+        onOpenChange={(open) => {
+          if (!open) setRestoreLogId(null)
+        }}
+      />
     </div>
   )
 }

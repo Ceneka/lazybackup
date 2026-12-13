@@ -1,0 +1,353 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { createClient, type Client } from '@libsql/client';
+import { drizzle } from 'drizzle-orm/libsql';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import * as schema from '@/lib/db/schema';
+import { backupHistory } from '@/lib/db/schema';
+import { sql } from 'drizzle-orm';
+import { runMaintenancePass, type MaintenanceDatabase } from './history-janitor';
+import { LOG_OUTPUT_TRIM_CHARS } from './plan';
+import { HISTORY_KEEP_PER_BACKUP_KEY, HISTORY_RETENTION_DAYS_KEY } from './settings';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const NOW = new Date('2026-01-31T12:00:00Z');
+
+type TestDb = {
+  dir: string;
+  client: Client;
+  database: MaintenanceDatabase;
+};
+
+const openDbs: TestDb[] = [];
+
+async function makeDb(): Promise<TestDb> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-janitor-'));
+  const client = createClient({ url: `file:${path.join(dir, 'data.db')}` });
+  await client.executeMultiple(`
+    CREATE TABLE backup_configs (
+      id TEXT PRIMARY KEY NOT NULL,
+      copy_of_config_id TEXT
+    );
+    CREATE TABLE backup_history (
+      id TEXT PRIMARY KEY NOT NULL,
+      config_id TEXT NOT NULL,
+      start_time INTEGER NOT NULL,
+      end_time INTEGER,
+      status TEXT NOT NULL,
+      log_output TEXT,
+      artifact_path TEXT,
+      mailbox_pending INTEGER NOT NULL DEFAULT 0,
+      artifact_removed INTEGER NOT NULL DEFAULT 0,
+      config_snapshot TEXT
+    );
+    CREATE TABLE settings (
+      id TEXT PRIMARY KEY NOT NULL,
+      key TEXT NOT NULL,
+      value TEXT,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    CREATE TABLE audit_log (
+      id TEXT PRIMARY KEY NOT NULL,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+  `);
+  const database = drizzle(client, { schema }) as MaintenanceDatabase;
+  const db = { dir, client, database };
+  openDbs.push(db);
+  return db;
+}
+
+afterEach(async () => {
+  while (openDbs.length > 0) {
+    const db = openDbs.pop()!;
+    db.client.close();
+    await fs.rm(db.dir, { recursive: true, force: true });
+  }
+});
+
+function daysAgo(days: number): Date {
+  return new Date(NOW.getTime() - days * DAY_MS);
+}
+
+async function insertConfig(database: MaintenanceDatabase, id: string, copyOf?: string) {
+  await database.run(
+    sql`insert into backup_configs (id, copy_of_config_id) values (${id}, ${copyOf ?? null})`
+  )
+}
+
+async function insertHistory(
+  database: MaintenanceDatabase,
+  values: {
+    id: string;
+    configId: string;
+    status?: 'running' | 'success' | 'failed';
+    daysOld?: number;
+    logOutput?: string | null;
+    artifactPath?: string | null;
+    artifactRemoved?: boolean;
+    mailboxPending?: boolean;
+    configSnapshot?: string | null;
+  }
+) {
+  const startTime = daysAgo(values.daysOld ?? 60);
+  const startSeconds = Math.floor(startTime.getTime() / 1000);
+  const endSeconds = values.status === 'running' ? null : startSeconds + 60;
+  await database.run(sql`
+    insert into backup_history (
+      id, config_id, start_time, end_time, status, log_output, artifact_path,
+      mailbox_pending, artifact_removed, config_snapshot
+    ) values (
+      ${values.id}, ${values.configId}, ${startSeconds}, ${endSeconds},
+      ${values.status ?? 'failed'}, ${values.logOutput ?? null},
+      ${values.artifactPath ?? null}, ${values.mailboxPending ? 1 : 0},
+      ${values.artifactRemoved ? 1 : 0}, ${values.configSnapshot ?? null}
+    )
+  `)
+}
+
+async function remainingIds(database: MaintenanceDatabase): Promise<string[]> {
+  const rows = await database.select({ id: backupHistory.id }).from(backupHistory);
+  return rows.map((row) => row.id).sort();
+}
+
+function pass(database: MaintenanceDatabase, retention: { retentionDays: number; keepPerBackup: number }) {
+  return runMaintenancePass({ database, now: NOW, retention, vacuum: false });
+}
+
+describe('runMaintenancePass - history pruning safety', () => {
+  test('deletes only old finished rows whose artifact is gone', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    await insertHistory(database, { id: 'old-failed', configId: 'cfg-1' });
+    await insertHistory(database, {
+      id: 'old-success-removed',
+      configId: 'cfg-1',
+      status: 'success',
+      artifactPath: '/backups/x.tar.gz',
+      artifactRemoved: true,
+    });
+    await insertHistory(database, {
+      id: 'old-success-live',
+      configId: 'cfg-1',
+      status: 'success',
+      artifactPath: '/backups/live.tar.gz',
+    });
+    await insertHistory(database, {
+      id: 'old-failed-with-artifact',
+      configId: 'cfg-1',
+      artifactPath: '/backups/kept.bin',
+    });
+    await insertHistory(database, { id: 'fresh-failed', configId: 'cfg-1', daysOld: 1 });
+
+    const result = await pass(database, { retentionDays: 30, keepPerBackup: 0 });
+
+    expect(result.deletedHistoryRows).toBe(2);
+    expect(result.checkpointed).toBe(true);
+    expect(await remainingIds(database)).toEqual(
+      ['fresh-failed', 'old-failed-with-artifact', 'old-success-live'].sort()
+    );
+  });
+
+  test('never deletes running or mailbox-pending rows', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    await insertHistory(database, { id: 'running', configId: 'cfg-1', status: 'running' });
+    await insertHistory(database, { id: 'pending', configId: 'cfg-1', mailboxPending: true });
+    await insertHistory(database, { id: 'plain-old', configId: 'cfg-1' });
+
+    const result = await pass(database, { retentionDays: 30, keepPerBackup: 0 });
+
+    expect(result.deletedHistoryRows).toBe(1);
+    expect(await remainingIds(database)).toEqual(['pending', 'running']);
+  });
+
+  test('always keeps the newest N runs per config', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    for (let index = 0; index < 6; index += 1) {
+      await insertHistory(database, {
+        id: `run-${index}`,
+        configId: 'cfg-1',
+        daysOld: 60 - index,
+      });
+    }
+
+    const result = await pass(database, { retentionDays: 30, keepPerBackup: 2 });
+
+    // run-5 (newest) and run-4 are kept by rank; the rest are old + eligible.
+    expect(await remainingIds(database)).toEqual(['run-4', 'run-5']);
+    expect(result.deletedHistoryRows).toBe(4);
+  });
+
+  test('never deletes the parent run of a linked copy latest run', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'parent-cfg');
+    await insertConfig(database, 'copy-cfg', 'parent-cfg');
+    await insertHistory(database, { id: 'parent-run', configId: 'parent-cfg' });
+    await insertHistory(database, {
+      id: 'copy-run',
+      configId: 'copy-cfg',
+      status: 'success',
+      artifactPath: '/backups/copy.tar.gz',
+      configSnapshot: JSON.stringify({
+        version: 1,
+        sourcePath: '/srv/data',
+        destinationPath: '/backups/copy',
+        copyOfConfigId: 'parent-cfg',
+        parentHistoryId: 'parent-run',
+      }),
+    });
+    await insertHistory(database, { id: 'unrelated-old', configId: 'parent-cfg' });
+
+    const result = await pass(database, { retentionDays: 30, keepPerBackup: 0 });
+
+    expect(result.deletedHistoryRows).toBe(1);
+    expect(await remainingIds(database)).toEqual(
+      ['copy-run', 'parent-run'].sort()
+    );
+  });
+
+  test('retention 0 keeps every history row but still trims logs', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    const oldLog = `start\n${'x'.repeat(LOG_OUTPUT_TRIM_CHARS + 2000)}`;
+    await insertHistory(database, {
+      id: 'old-failed',
+      configId: 'cfg-1',
+      daysOld: 400,
+      logOutput: oldLog,
+    });
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+
+    expect(result.deletedHistoryRows).toBe(0);
+    expect(result.trimmedLogs).toBe(1);
+    expect(await remainingIds(database)).toEqual(['old-failed']);
+  });
+
+  test('deletes eligible rows in batches larger than one batch', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    const total = 620;
+    for (let index = 0; index < total; index += 1) {
+      await insertHistory(database, {
+        id: `run-${String(index).padStart(4, '0')}`,
+        configId: 'cfg-1',
+        daysOld: 60,
+      });
+    }
+
+    const result = await pass(database, { retentionDays: 30, keepPerBackup: 0 });
+
+    expect(result.deletedHistoryRows).toBe(total);
+    expect(await remainingIds(database)).toEqual([]);
+  });
+
+  test('reads the two maintenance settings from the settings table', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    await database.run(sql`
+      insert into settings (id, key, value) values
+        (${'s1'}, ${HISTORY_RETENTION_DAYS_KEY}, ${'10'}),
+        (${'s2'}, ${HISTORY_KEEP_PER_BACKUP_KEY}, ${'1'})
+    `);    await insertHistory(database, { id: 'older', configId: 'cfg-1', daysOld: 40 });
+    await insertHistory(database, { id: 'newer', configId: 'cfg-1', daysOld: 5 });
+    await insertHistory(database, { id: 'fresh', configId: 'cfg-1', daysOld: 1 });
+
+    const result = await runMaintenancePass({ database, now: NOW, vacuum: false });
+
+    expect(result.retentionDays).toBe(10);
+    expect(result.keepPerBackup).toBe(1);
+    expect(result.deletedHistoryRows).toBe(1);
+    expect(await remainingIds(database)).toEqual(['fresh', 'newer']);
+  });
+});
+
+describe('runMaintenancePass - log trimming', () => {
+  test('keeps the last 16K of logs older than 30 days with the truncation marker', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    const tail = 'z'.repeat(LOG_OUTPUT_TRIM_CHARS);
+    const log = `head\n${'a'.repeat(5000)}${tail}`;
+    await insertHistory(database, {
+      id: 'old',
+      configId: 'cfg-1',
+      daysOld: 60,
+      logOutput: log,
+    });
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+
+    expect(result.trimmedLogs).toBe(1);
+    const [row] = await database
+      .select({ logOutput: backupHistory.logOutput })
+      .from(backupHistory);
+    expect(row.logOutput?.startsWith('…[truncated ')).toBe(true);
+    expect(row.logOutput?.endsWith(tail)).toBe(true);
+    expect(row.logOutput?.length).toBeLessThan(LOG_OUTPUT_TRIM_CHARS + 128);
+    expect(row.logOutput?.length).toBeGreaterThan(LOG_OUTPUT_TRIM_CHARS);
+  });
+
+  test('does not trim fresh logs or short old logs', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    const longTail = 'z'.repeat(LOG_OUTPUT_TRIM_CHARS + 1000);
+    await insertHistory(database, {
+      id: 'fresh-long',
+      configId: 'cfg-1',
+      daysOld: 1,
+      logOutput: longTail,
+    });
+    await insertHistory(database, {
+      id: 'old-short',
+      configId: 'cfg-1',
+      daysOld: 90,
+      logOutput: 'short log',
+    });
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+
+    expect(result.trimmedLogs).toBe(0);
+    const rows = await database
+      .select({ id: backupHistory.id, logOutput: backupHistory.logOutput })
+      .from(backupHistory);
+    const byId = new Map(rows.map((row) => [row.id, row.logOutput]));
+    expect(byId.get('fresh-long')).toBe(longTail);
+    expect(byId.get('old-short')).toBe('short log');
+  });
+
+  test('does not loop on an already-trimmed log', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    const trimmed = `…[truncated 500 characters]\n${'q'.repeat(LOG_OUTPUT_TRIM_CHARS)}`;
+    await insertHistory(database, {
+      id: 'already-trimmed',
+      configId: 'cfg-1',
+      daysOld: 90,
+      logOutput: trimmed,
+    });
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+    expect(result.trimmedLogs).toBe(0);
+  });
+});
+
+describe('runMaintenancePass - audit log', () => {
+  test('prunes audit rows older than 180 days', async () => {
+    const { database } = await makeDb();
+    await database.run(sql`
+      insert into audit_log (id, created_at) values
+        (${'old-audit'}, ${Math.floor(daysAgo(200).getTime() / 1000)}),
+        (${'fresh-audit'}, ${Math.floor(daysAgo(10).getTime() / 1000)})
+    `);
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+
+    expect(result.deletedAuditRows).toBe(1);
+    const rows = await database.select({ id: schema.auditLog.id }).from(schema.auditLog);
+    expect(rows.map((row) => row.id)).toEqual(['fresh-audit']);
+  });
+});

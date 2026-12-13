@@ -20,6 +20,7 @@ import {
   assertSafeCliToken,
   assertSafePositionalPath,
   remotePathShellWord,
+  withTransferSshKeepalive,
 } from './rsync';
 import { ensureSshTempDir } from './temp-dir';
 
@@ -179,7 +180,7 @@ export function buildEphemeralSshCliOptions(options: {
   keyPath: string;
   knownHostsPath: string;
 }): string[] {
-  return [
+  return withTransferSshKeepalive([
     '-p',
     String(assertSshPort(options.destPort)),
     '-i',
@@ -187,7 +188,7 @@ export function buildEphemeralSshCliOptions(options: {
     '-F',
     '/dev/null',
     ...sshStrictHostKeyPinnedCliOptions(options.knownHostsPath),
-  ];
+  ]);
 }
 
 /**
@@ -443,6 +444,40 @@ export function parseRemoteFileListing(stdout: string): ParsedRemoteFileListing 
   return { files, invalidLines };
 }
 
+export type RemoteFileListing = {
+  ok: boolean;
+  /** Backup archives directly under the destination. */
+  files: FileCandidate[];
+  invalidLines: number;
+  error?: string;
+};
+
+/**
+ * List backup artifacts for age-based file retention on a remote destination.
+ * Shared by the cleanup run and the retention preview.
+ */
+export async function listRemoteArtifactFiles(
+  ssh: SshSession,
+  destinationPath: string
+): Promise<RemoteFileListing> {
+  const list = await ssh.execCommand(buildRemoteFileListCommand(destinationPath));
+  if (list.code !== 0) {
+    return {
+      ok: false,
+      files: [],
+      invalidLines: 0,
+      error: (list.stderr || list.stdout || '').trim() || undefined,
+    };
+  }
+
+  const { files, invalidLines } = parseRemoteFileListing(list.stdout || '');
+  return {
+    ok: true,
+    files: files.filter((file) => isBackupArtifactFileName(file.name)),
+    invalidLines,
+  };
+}
+
 /**
  * Age-based file retention on a remote destination directory.
  */
@@ -453,26 +488,23 @@ export async function cleanupRemoteOldFiles(
   unit: 'days' | 'months',
   minKeep: number
 ): Promise<string[]> {
-  const list = await ssh.execCommand(buildRemoteFileListCommand(destinationPath));
-  if (list.code !== 0) {
-    const detail = (list.stderr || list.stdout || '').trim();
+  const listing = await listRemoteArtifactFiles(ssh, destinationPath);
+  if (!listing.ok) {
     console.warn(
       `File retention: could not list remote files in ${destinationPath}` +
-        `${detail ? `: ${detail}` : ''}. Skipping age-based cleanup.`
+        `${listing.error ? `: ${listing.error}` : ''}. Skipping age-based cleanup.`
     );
     return [];
   }
 
-  const { files, invalidLines } = parseRemoteFileListing(list.stdout || '');
-  if (invalidLines > 0) {
+  if (listing.invalidLines > 0) {
     console.warn(
-      `File retention: ignored ${invalidLines} unparseable line(s) while listing ` +
+      `File retention: ignored ${listing.invalidLines} unparseable line(s) while listing ` +
         `${destinationPath}. Remote find/stat output may be unsupported.`
     );
   }
 
-  const artifacts = files.filter((file) => isBackupArtifactFileName(file.name));
-  const toDelete = selectFilesToDelete(artifacts, {
+  const toDelete = selectFilesToDelete(listing.files, {
     maxAge,
     unit,
     minKeep,

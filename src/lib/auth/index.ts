@@ -79,18 +79,28 @@ export {
 export {
   API_TOKEN_PERMISSIONS,
   AUTHORIZE_KEYS_DENIED,
+  LOCAL_SOURCE_REMOTE_EXEC_DENIED,
   READ_ONLY_DENIED,
+  READ_ONLY_DOWNLOAD_DENIED,
   REMOTE_EXEC_DENIED,
+  RESTORE_RETARGET_DENIED,
   ReadOnlyPermissionError,
   RemoteExecPermissionError,
   allowsPasswordSet,
+  assertCanBackUpLocalSource,
+  assertCanRetargetLifecycleCommands,
   assertCanRetargetPreBackupCommands,
+  assertCanRetargetRestore,
+  assertCanSetLifecycleCommands,
   assertCanSetPreBackupCommands,
   authAllowsAuthorizeKeys,
   authAllowsRemoteExec,
   authAllowsWrite,
   authHasPermission,
   isReadOnlyApiException,
+  LIFECYCLE_COMMAND_FIELDS,
+  lifecycleCommandChangeRequiresRemoteExec,
+  lifecycleRetargetRequiresRemoteExec,
   normalizeApiTokenPermissionsInput,
   parseApiTokenPermissions,
   preBackupChangeRequiresRemoteExec,
@@ -98,6 +108,8 @@ export {
   serializeApiTokenPermissions,
   type ApiTokenPermission,
   type AuthPermissionView,
+  type LifecycleCommandField,
+  type LifecycleCommandValues,
 } from './permissions'
 
 export { writeAuditLog, type AuditActor } from './audit'
@@ -198,6 +210,22 @@ export async function isAuthorized(
 ): Promise<boolean> {
   const result = await resolveAuth(cookieHeader, authorizationHeader)
   return result.authorized
+}
+
+/**
+ * Auth view for a permission check inside an API route that the middleware
+ * already gated. Sessions and unlocked first-run are full operator, so a
+ * request without a Bearer header needs no settings DB read; only Bearer
+ * tokens carry restrictions (and an invalid one is still rejected).
+ */
+export async function resolvePermissionAuth(
+  cookieHeader?: string | null,
+  authorizationHeader?: string | null
+): Promise<AuthResolution> {
+  if (!parseBearerToken(authorizationHeader)) {
+    return { authorized: true, via: 'session' }
+  }
+  return resolveAuth(cookieHeader, authorizationHeader)
 }
 
 export async function getAuthStatus(

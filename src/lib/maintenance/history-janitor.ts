@@ -1,0 +1,371 @@
+import { parseRestoreSnapshot } from '@/lib/backup/restore-snapshot';
+import {
+  auditLog,
+  backupConfigs,
+  backupHistory,
+} from '@/lib/db/schema';
+import type { LibSQLDatabase } from 'drizzle-orm/libsql';
+import type * as schemaTypes from '@/lib/db/schema';
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  ne,
+  notInArray,
+  or,
+  sql,
+} from 'drizzle-orm';
+import {
+  AUDIT_LOG_RETENTION_DAYS,
+  HISTORY_PRUNE_BATCH_SIZE,
+  LOG_OUTPUT_TRIM_CHARS,
+  LOG_TRIM_AFTER_DAYS,
+  LOG_TRIM_MARKER_MARGIN_CHARS,
+  isHistoryRowPrunable,
+  shouldVacuum,
+  type RetentionRow,
+} from './plan';
+import {
+  readHistoryRetentionSettings,
+  type HistoryRetentionSettings,
+} from './settings';
+
+export type MaintenanceDatabase = LibSQLDatabase<typeof schemaTypes>;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export type MaintenancePassResult = {
+  startedAt: string;
+  durationMs: number;
+  retentionDays: number;
+  keepPerBackup: number;
+  deletedHistoryRows: number;
+  trimmedLogs: number;
+  deletedAuditRows: number;
+  checkpointed: boolean;
+  vacuumed: boolean;
+  vacuumDurationMs: number | null;
+};
+
+export type MaintenancePassOptions = {
+  /** Injected database (tests). Defaults to the app singleton, loaded lazily. */
+  database?: MaintenanceDatabase;
+  now?: Date;
+  /** Override the stored settings (tests / explicit one-off passes). */
+  retention?: Partial<HistoryRetentionSettings>;
+  /** Skip VACUUM (tests that do not care about it). Defaults to true. */
+  vacuum?: boolean;
+};
+
+async function resolveDatabase(database?: MaintenanceDatabase): Promise<MaintenanceDatabase> {
+  if (database) return database;
+  const { db } = await import('@/lib/db');
+  return db as MaintenanceDatabase;
+}
+
+/**
+ * Ids protected from pruning: the parent run of every linked copy's latest run
+ * (stored inside the run's `configSnapshot` JSON) plus the latest successful
+ * run with a live artifact of every config. The artifact rule already covers
+ * the latter, but keeping it explicit makes the safety contract auditable.
+ */
+async function collectProtectedIds(database: MaintenanceDatabase): Promise<string[]> {
+  const protectedIds = new Set<string>();
+
+  const copies = await database
+    .select({ id: backupConfigs.id })
+    .from(backupConfigs)
+    .where(isNotNull(backupConfigs.copyOfConfigId));
+
+  for (const copy of copies) {
+    const latest = await database.query.backupHistory.findFirst({
+      where: eq(backupHistory.configId, copy.id),
+      orderBy: [desc(backupHistory.startTime)],
+      columns: { configSnapshot: true },
+    });
+    if (!latest?.configSnapshot) continue;
+    try {
+      const snapshot = parseRestoreSnapshot(latest.configSnapshot);
+      if (snapshot?.parentHistoryId) protectedIds.add(snapshot.parentHistoryId);
+    } catch {
+      // A corrupt snapshot must never block the janitor.
+    }
+  }
+
+  const ranked = database.$with('maintenance_live_success').as(
+    database
+      .select({
+        id: backupHistory.id,
+        rank: sql<number>`row_number() over (
+          partition by ${backupHistory.configId}
+          order by ${backupHistory.startTime} desc
+        )`.as('rank'),
+      })
+      .from(backupHistory)
+      .where(
+        and(
+          eq(backupHistory.status, 'success'),
+          eq(backupHistory.artifactRemoved, false),
+          isNotNull(backupHistory.artifactPath)
+        )
+      )
+  );
+  const liveSuccesses = await database
+    .with(ranked)
+    .select({ id: ranked.id })
+    .from(ranked)
+    .where(eq(ranked.rank, 1));
+  for (const row of liveSuccesses) protectedIds.add(row.id);
+
+  return [...protectedIds];
+}
+
+/** Up to `HISTORY_PRUNE_BATCH_SIZE` ids that the rules allow deleting now. */
+async function selectPrunableIds(
+  database: MaintenanceDatabase,
+  options: {
+    retentionCutoff: Date;
+    keepPerBackup: number;
+    protectedIds: string[];
+  }
+): Promise<RetentionRow[]> {
+  const ranked = database.$with('maintenance_history_rank').as(
+    database
+      .select({
+        id: backupHistory.id,
+        configId: backupHistory.configId,
+        status: backupHistory.status,
+        startTime: backupHistory.startTime,
+        mailboxPending: backupHistory.mailboxPending,
+        artifactRemoved: backupHistory.artifactRemoved,
+        artifactPath: backupHistory.artifactPath,
+        rank: sql<number>`row_number() over (
+          partition by ${backupHistory.configId}
+          order by ${backupHistory.startTime} desc
+        )`.as('rank'),
+      })
+      .from(backupHistory)
+  );
+
+  return database
+    .with(ranked)
+    .select({
+      id: ranked.id,
+      configId: ranked.configId,
+      status: ranked.status,
+      rank: ranked.rank,
+      mailboxPending: ranked.mailboxPending,
+      artifactRemoved: ranked.artifactRemoved,
+      artifactPath: ranked.artifactPath,
+    })
+    .from(ranked)
+    .where(
+      and(
+        sql`${ranked.rank} > ${options.keepPerBackup}`,
+        lt(ranked.startTime, options.retentionCutoff),
+        ne(ranked.status, 'running'),
+        eq(ranked.mailboxPending, false),
+        or(
+          eq(ranked.artifactRemoved, true),
+          and(isNull(ranked.artifactPath), eq(ranked.status, 'failed'))
+        ),
+        options.protectedIds.length > 0
+          ? notInArray(ranked.id, options.protectedIds)
+          : undefined
+      )
+    )
+    .limit(HISTORY_PRUNE_BATCH_SIZE);
+}
+
+async function pruneHistoryRows(
+  database: MaintenanceDatabase,
+  options: {
+    retentionCutoff: Date;
+    keepPerBackup: number;
+    protectedIds: string[];
+  }
+): Promise<number> {
+  const protectedSet = new Set(options.protectedIds);
+  let deleted = 0;
+
+  for (;;) {
+    const candidates = await selectPrunableIds(database, options);
+    if (candidates.length === 0) break;
+
+    // Defense in depth: the SQL applies the same filters, and the pure rule is
+    // re-checked here before anything is deleted.
+    const ids = candidates
+      .filter((row) =>
+        isHistoryRowPrunable(row, {
+          keepPerBackup: options.keepPerBackup,
+          protectedIds: protectedSet,
+        })
+      )
+      .map((row) => row.id);
+    if (ids.length === 0) break;
+
+    await database.delete(backupHistory).where(inArray(backupHistory.id, ids));
+    deleted += ids.length;
+
+    // A partially-rejected batch would be returned again by the next query;
+    // stop rather than loop forever.
+    if (ids.length !== candidates.length) break;
+  }
+
+  return deleted;
+}
+
+/**
+ * Keep only the last `LOG_OUTPUT_TRIM_CHARS` of logs older than
+ * `LOG_TRIM_AFTER_DAYS`, with the same `…[truncated N characters]` marker the
+ * write-time cap uses.
+ */
+async function trimOldLogs(database: MaintenanceDatabase, now: Date): Promise<number> {
+  const cutoff = new Date(now.getTime() - LOG_TRIM_AFTER_DAYS * DAY_MS);
+  const tooLong = LOG_OUTPUT_TRIM_CHARS + LOG_TRIM_MARKER_MARGIN_CHARS;
+  let trimmed = 0;
+
+  for (;;) {
+    const rows = await database
+      .select({ id: backupHistory.id })
+      .from(backupHistory)
+      .where(
+        and(
+          lt(backupHistory.startTime, cutoff),
+          sql`length(${backupHistory.logOutput}) > ${tooLong}`
+        )
+      )
+      .limit(HISTORY_PRUNE_BATCH_SIZE);
+    if (rows.length === 0) break;
+
+    await database
+      .update(backupHistory)
+      .set({
+        logOutput: sql<string>`'…[truncated ' || (length(${backupHistory.logOutput}) - ${LOG_OUTPUT_TRIM_CHARS}) || ' characters]' || char(10) || substr(${backupHistory.logOutput}, ${-LOG_OUTPUT_TRIM_CHARS})`,
+      })
+      .where(
+        inArray(
+          backupHistory.id,
+          rows.map((row) => row.id)
+        )
+      );
+    trimmed += rows.length;
+  }
+
+  return trimmed;
+}
+
+async function pruneAuditLog(database: MaintenanceDatabase, now: Date): Promise<number> {
+  const cutoff = new Date(now.getTime() - AUDIT_LOG_RETENTION_DAYS * DAY_MS);
+  const deleted = await database
+    .delete(auditLog)
+    .where(lt(auditLog.createdAt, cutoff))
+    .returning({ id: auditLog.id });
+  return deleted.length;
+}
+
+async function pragmaNumber(database: MaintenanceDatabase, pragma: string): Promise<number> {
+  const result = await database.run(sql.raw(`PRAGMA ${pragma}`));
+  const row = result.rows?.[0] as Record<string, unknown> | undefined;
+  if (!row) return 0;
+  const value = row[Object.keys(row)[0] as string];
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * One maintenance pass: prune old finished history rows (only those whose
+ * artifact is gone), trim old logs, prune the audit log, then checkpoint the
+ * WAL and optionally VACUUM.
+ *
+ * Uses direct DB deletes — never the history API — so pruning never enqueues
+ * Bro Space peer deletes for artifacts that no longer exist.
+ */
+export async function runMaintenancePass(
+  options: MaintenancePassOptions = {}
+): Promise<MaintenancePassResult> {
+  const startedAt = new Date();
+  const now = options.now ?? startedAt;
+  const database = await resolveDatabase(options.database);
+  const stored = await readHistoryRetentionSettings(database);
+  const retentionDays = options.retention?.retentionDays ?? stored.retentionDays;
+  const keepPerBackup = options.retention?.keepPerBackup ?? stored.keepPerBackup;
+
+  let deletedHistoryRows = 0;
+  if (retentionDays > 0) {
+    const protectedIds = await collectProtectedIds(database);
+    deletedHistoryRows = await pruneHistoryRows(database, {
+      retentionCutoff: new Date(now.getTime() - retentionDays * DAY_MS),
+      keepPerBackup,
+      protectedIds,
+    });
+  }
+
+  const trimmedLogs = await trimOldLogs(database, now);
+  const deletedAuditRows = await pruneAuditLog(database, now);
+
+  let checkpointed = false;
+  let vacuumed = false;
+  let vacuumDurationMs: number | null = null;
+
+  if (deletedHistoryRows > 0 || trimmedLogs > 0 || deletedAuditRows > 0) {
+    try {
+      await database.run(sql.raw('PRAGMA wal_checkpoint(TRUNCATE)'));
+      checkpointed = true;
+    } catch (error) {
+      console.warn('Maintenance: WAL checkpoint failed:', error);
+    }
+
+    if (options.vacuum !== false) {
+      try {
+        const pageCount = await pragmaNumber(database, 'page_count');
+        const freelistPages = await pragmaNumber(database, 'freelist_count');
+        // VACUUM rewrites the whole file and holds the write lock; a running
+        // backup or restore could time out on its history write. Defer it to
+        // the next pass instead.
+        const busy = await database.run(
+          sql.raw(
+            "SELECT (SELECT COUNT(*) FROM backup_history WHERE status = 'running') + (SELECT COUNT(*) FROM restore_runs WHERE status = 'running') AS n"
+          )
+        );
+        const activeWork = Number((busy.rows[0] as Record<string, unknown> | undefined)?.n ?? 0);
+        if (activeWork > 0 && shouldVacuum(freelistPages, pageCount)) {
+          console.log('Maintenance: VACUUM deferred (a backup or restore is running)');
+        } else if (shouldVacuum(freelistPages, pageCount)) {
+          const vacuumStart = Date.now();
+          await database.run(sql.raw('VACUUM'));
+          vacuumed = true;
+          vacuumDurationMs = Date.now() - vacuumStart;
+        }
+      } catch (error) {
+        console.warn('Maintenance: VACUUM failed:', error);
+      }
+    }
+  }
+
+  const result: MaintenancePassResult = {
+    startedAt: startedAt.toISOString(),
+    durationMs: Date.now() - startedAt.getTime(),
+    retentionDays,
+    keepPerBackup,
+    deletedHistoryRows,
+    trimmedLogs,
+    deletedAuditRows,
+    checkpointed,
+    vacuumed,
+    vacuumDurationMs,
+  };
+
+  if (deletedHistoryRows > 0 || trimmedLogs > 0 || deletedAuditRows > 0) {
+    console.log(
+      `🧹 Maintenance: deleted ${deletedHistoryRows} history row(s), trimmed ${trimmedLogs} log(s), deleted ${deletedAuditRows} audit row(s) in ${result.durationMs} ms` +
+        (vacuumed ? ` (VACUUM ${vacuumDurationMs} ms)` : '')
+    );
+  }
+
+  return result;
+}

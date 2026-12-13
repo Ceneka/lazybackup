@@ -17,6 +17,47 @@ Unknown `/api/*` paths return JSON `404 { error }`. Unsupported methods on **sta
 `405 { error }` with an `Allow` header, and `OPTIONS` returns `204` + `Allow`; routes with dynamic
 segments keep Next.js's default empty `405`.
 
+## Retention preview
+
+`GET /api/backups/:id/retention-preview` is read-only, so `read_only` tokens may
+call it. It lists the destination with the same code the cleanup pass uses and
+returns `{ supported, destinationKind, mode, timeZone, items, keepCount,
+deleteCount, truncated, warnings, policy }`. `items` are newest first, capped at
+2000 (`truncated: true`; the totals stay exact); each entry is
+`{ name, date, keep, reasons }`, where `date` is the version's calendar day
+(`YYYY-MM-DD`) or the file's modification time, and `reasons` names the rule
+that keeps it (`newest`, `daily 2026-12-10`, `weekly 2026-W49`,
+`monthly 2026-12`, `within newest N`, `just written`). Local, SSH, S3 and Bro
+Space destinations are supported; an endpoint that is not configured answers
+`{ supported: false, reason }`.
+
+Query parameters overlay unsaved form values on the stored policy:
+`enableVersioning`, `versionsToKeep`, `versionRetentionMode`, `gfsKeepDaily`,
+`gfsKeepWeekly`, `gfsKeepMonthly`, `enableFileRetention`, `retentionMaxAge`,
+`retentionMaxAgeUnit`, `retentionMinKeep`. They are validated with the same Zod
+rules as create/update (400 with `details` on failure). The preview deletes
+nothing and writes no history.
+
+`POST /api/history/:id/cancel` stops a run that is active in **this process** (404 when the row is not
+running here — e.g. after a restart or from another instance — and 409 when it already finished). The run
+ends failed with `Cancelled by user`, no failure webhook fires, and a linked copy of a cancelled parent does
+not run. Runs also stop on their own when the backup's optional `runTimeoutMinutes` (1–10080) is exceeded;
+that failure *does* fire the failure webhook.
+
+Restore attempts are recorded. `POST /api/history/:id/restore` (and MCP `restore_history`) returns a
+`restoreId`; `GET /api/restores?configId=&historyId=&limit=` lists attempts newest first without the
+log, and `GET /api/restores/:id` returns one attempt including its capped `logOutput`.
+
+## Backup command hooks
+
+`backup_configs` carries three optional shell-command fields, each newline-separated:
+
+- `preBackupCommands` runs before the transfer. A non-zero exit fails the run before anything lands.
+- `postBackupCommands` runs on the same host once the artifact landed and retention finished, before the success row is written. A failing command is logged as `Post-backup command failed (exit N): …` and the run stays **successful** (the data is already safe). Bounded by a 5 min budget.
+- `onFailureCommands` runs when the run fails. It is skipped for an operator cancel (`Cancelled by user`) but runs when the time limit fired, is bounded by a 60 s budget, and only adds output to the failed log.
+
+Commands are exported as `LB_BACKUP_ID`, `LB_BACKUP_NAME`, `LB_HISTORY_ID`, `LB_STATUS` (`success`/`failed`), `LB_ARTIFACT` and `LB_ERROR` (one line, max 500 chars; empty on success). S3, Git and `lazybackup_instance` sources skip all three (no shell host / never run code against the packed data), and linked copies never run them. Setting or changing a non-empty value requires a token with `remote_exec`; clearing and leaving it unchanged do not. `GET /api/settings/export` includes the command text as-is.
+
 ## CSRF and request rules
 
 Cookie-authenticated mutations are same-origin only. The server rejects `POST`/`PUT`/`PATCH`/`DELETE` when the browser says `Sec-Fetch-Site` is cross-site/same-site, or (without that header) when an `Origin` host does not match the host the instance is served on (`AUTH_PUBLIC_URL`, then `X-Forwarded-Host` when `AUTH_TRUST_PROXY=true`, then `Host`). Bearer API tokens are exempt because they are not ambient credentials. API mutations that carry a body must use `Content-Type: application/json` (bodyless calls such as `POST /api/backups/:id/run` are unaffected).

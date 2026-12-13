@@ -100,11 +100,58 @@ describe("getCachedBackupStorageStats", () => {
   })
 })
 
+describe("getBackupDestinationSummary local root guard", () => {
+  const previousRoot = process.env.BACKUP_STORAGE_PATH
+
+  afterEach(() => {
+    if (previousRoot === undefined) delete process.env.BACKUP_STORAGE_PATH
+    else process.env.BACKUP_STORAGE_PATH = previousRoot
+  })
+
+  test("refuses to walk a local destination outside BACKUP_STORAGE_PATH", async () => {
+    process.env.BACKUP_STORAGE_PATH = "/backups"
+    const summary = await getBackupDestinationSummary({
+      destinationPath: "/",
+      destinationKind: "local",
+    })
+
+    expect(summary.path).toBe("/")
+    expect(summary.exists).toBe(false)
+    expect(summary.fileCount).toBe(0)
+    expect(summary.totalBytes).toBe(0)
+    expect(summary.topLevel).toEqual([])
+    expect(summary.skippedReason).toMatch(/BACKUP_STORAGE_PATH/)
+  })
+
+  test("ALLOW_ARBITRARY_LOCAL_PATHS still permits the walk", async () => {
+    const root = await mkdtemp(join(tmpdir(), "lb-summary-allow-"))
+    const previousAllow = process.env.ALLOW_ARBITRARY_LOCAL_PATHS
+    process.env.BACKUP_STORAGE_PATH = "/backups"
+    process.env.ALLOW_ARBITRARY_LOCAL_PATHS = "true"
+    await writeFile(join(root, "f.txt"), "x")
+    try {
+      const summary = await getBackupDestinationSummary({
+        destinationPath: root,
+        destinationKind: "local",
+      })
+      expect(summary.exists).toBe(true)
+      expect(summary.fileCount).toBe(1)
+      expect(summary.skippedReason).toBeUndefined()
+    } finally {
+      if (previousAllow === undefined) delete process.env.ALLOW_ARBITRARY_LOCAL_PATHS
+      else process.env.ALLOW_ARBITRARY_LOCAL_PATHS = previousAllow
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
 describe("hard-linked versions", () => {
   let root: string
+  const previousRoot = process.env.BACKUP_STORAGE_PATH
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), "lb-hardlink-"))
+    process.env.BACKUP_STORAGE_PATH = root
     await mkdir(join(root, "2026-08-07_10-00-00"))
     await mkdir(join(root, "2026-08-08_10-00-00"))
     await writeFile(join(root, "2026-08-07_10-00-00", "big.bin"), Buffer.alloc(1000))
@@ -116,6 +163,8 @@ describe("hard-linked versions", () => {
   })
 
   afterEach(async () => {
+    if (previousRoot === undefined) delete process.env.BACKUP_STORAGE_PATH
+    else process.env.BACKUP_STORAGE_PATH = previousRoot
     await rm(root, { recursive: true, force: true })
   })
 
