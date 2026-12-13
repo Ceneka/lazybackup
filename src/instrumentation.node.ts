@@ -44,6 +44,17 @@ export async function registerNode(): Promise<void> {
     );
   }
 
+  // Restores run in this process too: a restart leaves `running` rows behind.
+  const { markInterruptedRestoreRuns } = await import(
+    './lib/backup/restore-runs'
+  );
+  const interruptedRestores = await markInterruptedRestoreRuns();
+  if (interruptedRestores > 0) {
+    console.log(
+      `⚠️ Marked ${interruptedRestores} interrupted restore run(s) as failed`
+    );
+  }
+
   // SSH keys generated in server/Git forms but never used are swept hourly.
   const { startProvisionalKeySweeper } = await import('./lib/ssh/provisional-keys');
   startProvisionalKeySweeper();

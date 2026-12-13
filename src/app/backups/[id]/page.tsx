@@ -52,6 +52,11 @@ import { formatCronExpression, formatInTimezone } from "@/lib/cron/format"
 import { formatDuration } from "@/lib/format/duration"
 import { useHistoryList } from "@/lib/hooks/useHistory"
 import { usePeers } from "@/lib/hooks/usePeers"
+import { useRestoreRuns } from "@/lib/hooks/useRestores"
+import {
+  RestoreStatusBadge,
+  RestoreTargetText,
+} from "@/components/restore-run-display"
 import {
   backupDeleteDescription,
   friendNamesForPeerDestinations,
@@ -291,6 +296,8 @@ export default function BackupDetailPage() {
     { configId: backupId },
     { limit: 1, offset: 0 }
   )
+  const lastRestoreQuery = useRestoreRuns({ configId: backupId, limit: 1 })
+  const lastRestore = lastRestoreQuery.data?.restores?.[0]
   const latestRun = latestHistoryQuery.data?.history?.[0] as
     | {
         startTime: string
@@ -625,6 +632,27 @@ export default function BackupDetailPage() {
                         </div>
                       ) : (
                         <span className="text-muted-foreground">Never run</span>
+                      )}
+                    </DetailField>
+                    <DetailField label="Last restore">
+                      {lastRestore ? (
+                        <span className="flex flex-wrap items-center gap-2">
+                          <RestoreStatusBadge status={lastRestore.status} />
+                          <span
+                            className="text-sm text-muted-foreground"
+                            title={lastRestore.startTime}
+                          >
+                            {formatRelativeTime(lastRestore.startTime)}
+                          </span>
+                          <span className="text-sm" aria-hidden>
+                            →
+                          </span>
+                          <span className="text-sm">
+                            <RestoreTargetText target={lastRestore.target} />
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="text-muted-foreground">Never restored</span>
                       )}
                     </DetailField>
                     <DetailField label="Status">

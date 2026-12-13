@@ -48,6 +48,10 @@ function baseSnapshot(over: Partial<StatusSnapshot> = {}): StatusSnapshot {
       overdueSchedules: [],
       ...over.backups,
     },
+    restores: {
+      lastSuccessAgeDays: null,
+      ...over.restores,
+    },
     servers: {
       total: 0,
       passwordOnlyCount: 0,
@@ -182,6 +186,33 @@ describe('buildStatusChecks', () => {
     const row = checks.find((c) => c.id === 'backups-failed-24h');
     expect(row?.href).toBe('/history?status=failed');
     expect(row?.linkLabel).toBe('See failures');
+  });
+
+  test('warns when backups were never restore-tested', () => {
+    const checks = buildStatusChecks(baseSnapshot());
+    const row = checks.find((c) => c.id === 'restore-untested');
+    expect(row?.severity).toBe('warn');
+    expect(row?.detail).toMatch(/scratch path/i);
+    // Informational: an untested restore is never a critical failure.
+    expect(summarizeStatusChecks(checks).overall).not.toBe('critical');
+  });
+
+  test('warns when the last successful restore is old', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({ restores: { lastSuccessAgeDays: 120 } })
+    );
+    const row = checks.find((c) => c.id === 'restore-stale');
+    expect(row?.severity).toBe('warn');
+    expect(row?.detail).toContain('120 days');
+  });
+
+  test('ok when a restore succeeded inside the 90-day window', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({ restores: { lastSuccessAgeDays: 89 } })
+    );
+    expect(checks.some((c) => c.id === 'restore-tested' && c.severity === 'ok')).toBe(
+      true
+    );
   });
 
   test('update available is info, not critical', () => {

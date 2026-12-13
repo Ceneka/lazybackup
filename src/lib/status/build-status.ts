@@ -46,6 +46,10 @@ export type StatusSnapshot = {
     failedLast24h: number
     overdueSchedules: Array<{ id: string; name: string }>
   }
+  restores: {
+    /** Days since the last successful restore; null when never restored. */
+    lastSuccessAgeDays: number | null
+  }
   servers: {
     total: number
     passwordOnlyCount: number
@@ -70,6 +74,8 @@ export type StatusSummary = {
 }
 
 const INSTANCE_STALE_DAYS = 7
+/** A restore older than this no longer proves the current backups work. */
+const RESTORE_STALE_DAYS = 90
 
 /** Build operator-facing safety checks from a gathered snapshot. */
 export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
@@ -333,6 +339,40 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       detail: `${s.backups.enabled} enabled backup${s.backups.enabled === 1 ? '' : 's'}.`,
       href: '/history',
       linkLabel: 'View history',
+    })
+  }
+
+  // --- Restore confidence (informational: never a failure) ---
+  if (s.restores.lastSuccessAgeDays === null) {
+    checks.push({
+      id: 'restore-untested',
+      severity: 'warn',
+      title: 'Backups have never been restore-tested',
+      detail:
+        'A backup you never restored is only a guess. Restore a recent run to a scratch path to verify it.',
+      href: '/history',
+      linkLabel: 'Pick a run to restore',
+    })
+  } else if (s.restores.lastSuccessAgeDays > RESTORE_STALE_DAYS) {
+    checks.push({
+      id: 'restore-stale',
+      severity: 'warn',
+      title: 'Last successful restore is old',
+      detail: `The last restore succeeded ${s.restores.lastSuccessAgeDays} days ago (threshold ${RESTORE_STALE_DAYS}). Restore a recent run to a scratch path to re-check it.`,
+      href: '/history',
+      linkLabel: 'Pick a run to restore',
+    })
+  } else {
+    checks.push({
+      id: 'restore-tested',
+      severity: 'ok',
+      title: 'Restore tested recently',
+      detail:
+        s.restores.lastSuccessAgeDays === 0
+          ? 'A restore succeeded today.'
+          : `Last successful restore ${s.restores.lastSuccessAgeDays} day${s.restores.lastSuccessAgeDays === 1 ? '' : 's'} ago.`,
+      href: '/history',
+      linkLabel: 'View restores',
     })
   }
 

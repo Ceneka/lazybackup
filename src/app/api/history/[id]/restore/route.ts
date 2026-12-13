@@ -5,11 +5,16 @@ import {
   restoreHistorySchema,
 } from '@/lib/backup/history-schema';
 import { httpStatusForRestoreError } from '@/lib/backup/restore-errors';
+import { buildRestoreTargetSummary } from '@/lib/backup/restore-target-summary';
 import {
   effectiveRestoreConfig,
   parseRestoreSnapshot,
 } from '@/lib/backup/restore-snapshot';
 import { restoreRequestIsRetarget } from '@/lib/backup/restore-target';
+import {
+  restoreTriggeredBy,
+  withRestoreRun,
+} from '@/lib/backup/restore-runs';
 import {
   RemoteExecPermissionError,
   assertCanRetargetRestore,
@@ -190,13 +195,11 @@ export async function POST(
 
     // A plain write token may only restore the run's original target; changing
     // path/host/database/volume (or asking for allowRetarget) is remote_exec.
-    assertCanRetargetRestore(
-      auth,
-      restoreRequestIsRetarget(
-        { targetPath, targetServerId, databaseName, volumeName, allowRetarget },
-        effective
-      )
+    const retargeted = restoreRequestIsRetarget(
+      { targetPath, targetServerId, databaseName, volumeName, allowRetarget },
+      effective
     );
+    assertCanRetargetRestore(auth, retargeted);
 
     // Retarget preflight: only path/volume/database/Git restores can land on a
     // server, and an S3 source explicitly forbids one (the pipeline says so).
@@ -229,74 +232,99 @@ export async function POST(
       } else if (databaseName && !DB_NAME_RE.test(databaseName)) {
         return NextResponse.json({ error: 'Invalid database name' }, { status: 400 });
       }
-      const result = await restoreDatabaseBackup(id, {
-        databaseName,
-        confirm: true,
-        allowRetarget,
-        targetServerId,
-      });
-      return NextResponse.json({
-        success: true,
-        database: result.database,
-        log: result.log,
-      });
     }
 
-    if (sourceType === 'docker_volume') {
-      if (volumeName && !isValidDockerVolumeName(volumeName)) {
-        return NextResponse.json(
-          { error: 'Invalid Docker volume name' },
-          { status: 400 }
-        );
-      }
-      const result = await restoreDockerVolumeBackup(id, {
-        volumeName,
-        confirm: true,
-        allowRetarget,
-        targetServerId,
-      });
-      return NextResponse.json({
-        success: true,
-        volumeName: result.volumeName,
-        log: result.log,
-      });
+    if (
+      sourceType === 'docker_volume' &&
+      volumeName &&
+      !isValidDockerVolumeName(volumeName)
+    ) {
+      return NextResponse.json(
+        { error: 'Invalid Docker volume name' },
+        { status: 400 }
+      );
     }
 
-    if (sourceType === 'path') {
-      const result = await restorePathBackup(id, {
-        targetPath,
-        confirm: true,
-        allowRetarget,
-        targetServerId,
-      });
-      return NextResponse.json({
-        success: true,
-        targetPath: result.targetPath,
-        log: result.log,
-      });
+    if (
+      sourceType !== 'database' &&
+      sourceType !== 'docker_volume' &&
+      sourceType !== 'path' &&
+      sourceType !== 'git_repo'
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            'Restore is only supported for path, Docker volume, database, and Git repository backups',
+        },
+        { status: 400 }
+      );
     }
 
-    if (sourceType === 'git_repo') {
-      const result = await restoreGitRepoBackup(id, {
-        targetPath,
-        confirm: true,
-        allowRetarget,
-        targetServerId,
-      });
-      return NextResponse.json({
-        success: true,
-        targetPath: result.targetPath,
-        log: result.log,
-      });
-    }
+    const target = buildRestoreTargetSummary({
+      sourceKind: effective.sourceKind,
+      sourceType,
+      serverId: effective.serverId,
+      sourcePath: effective.sourcePath,
+      dbName: effective.dbName,
+      volumeName: effective.volumeName,
+      request: { targetPath, targetServerId, databaseName, volumeName },
+      retargeted,
+    });
 
-    return NextResponse.json(
+    // Record the attempt (running → success/failed). The HTTP response stays
+    // synchronous; `restoreId` lets clients link to the stored log.
+    const { restoreId, result } = await withRestoreRun(
       {
-        error:
-          'Restore is only supported for path, Docker volume, database, and Git repository backups',
+        historyId: id,
+        configId: historyEntry.configId,
+        sourceType,
+        target,
+        triggeredBy: restoreTriggeredBy(auth),
       },
-      { status: 400 }
+      async (): Promise<{ body: Record<string, unknown>; log: string }> => {
+        if (sourceType === 'database') {
+          const restored = await restoreDatabaseBackup(id, {
+            databaseName,
+            confirm: true,
+            allowRetarget,
+            targetServerId,
+          });
+          return { body: { database: restored.database }, log: restored.log };
+        }
+        if (sourceType === 'docker_volume') {
+          const restored = await restoreDockerVolumeBackup(id, {
+            volumeName,
+            confirm: true,
+            allowRetarget,
+            targetServerId,
+          });
+          return { body: { volumeName: restored.volumeName }, log: restored.log };
+        }
+        if (sourceType === 'path') {
+          const restored = await restorePathBackup(id, {
+            targetPath,
+            confirm: true,
+            allowRetarget,
+            targetServerId,
+          });
+          return { body: { targetPath: restored.targetPath }, log: restored.log };
+        }
+        const restored = await restoreGitRepoBackup(id, {
+          targetPath,
+          confirm: true,
+          allowRetarget,
+          targetServerId,
+        });
+        return { body: { targetPath: restored.targetPath }, log: restored.log };
+      }
     );
+
+    return NextResponse.json({
+      success: true,
+      ...result.body,
+      log: result.log,
+      ...(restoreId ? { restoreId } : {}),
+    });
   } catch (error) {
     if (error instanceof PeerRecallPendingError) {
       return NextResponse.json(peerRecallWaitingResponse(error.recallId), {

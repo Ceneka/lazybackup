@@ -4,6 +4,7 @@ import type {
   StatusSeverity,
   StatusSummary,
 } from "@/lib/status/build-status"
+import type { RestoreTargetSummary } from "@/lib/backup/restore-target-summary"
 
 export type StatusData = {
   generatedAt: string
@@ -51,6 +52,16 @@ export type StatusData = {
     encryptedOrPeerCount: number
     failedLast24h: number
     overdueSchedules?: { id: string; name: string }[]
+  }
+  restores?: {
+    lastSuccess: {
+      id: string
+      historyId: string | null
+      configId: string
+      startTime: string
+      ageDays: number
+      target: RestoreTargetSummary | null
+    } | null
   }
   servers: {
     total: number

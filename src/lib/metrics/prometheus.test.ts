@@ -30,6 +30,7 @@ function render(over: Partial<MetricsSnapshot> = {}): string {
     version: '0.7.0',
     backups: [backup()],
     storageBytes: null,
+    lastRestoreSuccessAtMs: null,
     ...over,
   })
 }
@@ -171,6 +172,20 @@ describe('renderPrometheusMetrics', () => {
     const withStorage = render({ storageBytes: 987654 })
     expect(withStorage).toContain('# TYPE lazybackup_storage_bytes gauge')
     expect(withStorage).toContain('lazybackup_storage_bytes 987654')
+  })
+
+  test('exposes the last successful restore timestamp only when one exists', () => {
+    expect(render()).not.toContain(
+      'lazybackup_last_restore_success_timestamp_seconds'
+    )
+    const at = Date.UTC(2026, 5, 1, 12, 0, 0)
+    const body = render({ lastRestoreSuccessAtMs: at })
+    expect(body).toContain(
+      '# TYPE lazybackup_last_restore_success_timestamp_seconds gauge'
+    )
+    expect(body).toContain(
+      `lazybackup_last_restore_success_timestamp_seconds ${Math.floor(at / 1000)}`
+    )
   })
 
   test('emits HELP and TYPE for every family', () => {
