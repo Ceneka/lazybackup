@@ -50,3 +50,82 @@ export function isNewerVersion(latest: string, current: string): boolean {
     return false
   }
 }
+
+export type SemverComparatorOperator = '<' | '<=' | '>' | '>=' | '='
+
+export type SemverComparator = {
+  operator: SemverComparatorOperator
+  version: [number, number, number]
+}
+
+/**
+ * Parse a semver range built only from comparator tokens — `<0.8.0`,
+ * `<=1.2.3`, `>=0.7.0 <0.8.0` (whitespace or commas separate the tokens).
+ * Returns null for anything else: caret/tilde/wildcard ranges, hyphens,
+ * empty strings. Never throws.
+ */
+export function parseVersionRange(raw: string): SemverComparator[] | null {
+  try {
+    const tokens = raw.trim().split(/[\s,]+/).filter(Boolean)
+    if (tokens.length === 0) return null
+    const comparators: SemverComparator[] = []
+    for (const token of tokens) {
+      const match = token.match(/^(<=|>=|<|>|=)?v?(\d+)\.(\d+)\.(\d+)$/i)
+      if (!match) return null
+      const version = parseSemver(`${match[2]}.${match[3]}.${match[4]}`)
+      if (!version) return null
+      comparators.push({
+        operator: (match[1] as SemverComparatorOperator | undefined) ?? '=',
+        version,
+      })
+    }
+    return comparators
+  } catch {
+    return null
+  }
+}
+
+function comparatorMatches(
+  version: [number, number, number],
+  comparator: SemverComparator
+): boolean {
+  const target = comparator.version
+  let order = 0
+  for (let i = 0; i < 3; i++) {
+    if (version[i] > target[i]) {
+      order = 1
+      break
+    }
+    if (version[i] < target[i]) {
+      order = -1
+      break
+    }
+  }
+  switch (comparator.operator) {
+    case '<':
+      return order < 0
+    case '<=':
+      return order <= 0
+    case '>':
+      return order > 0
+    case '>=':
+      return order >= 0
+    case '=':
+      return order === 0
+  }
+}
+
+/**
+ * True when `version` satisfies every comparator in `range`. Malformed
+ * version or range returns false and never throws.
+ */
+export function satisfiesVersionRange(version: string, range: string): boolean {
+  try {
+    const parsed = parseSemver(version)
+    const comparators = parseVersionRange(range)
+    if (!parsed || !comparators) return false
+    return comparators.every((comparator) => comparatorMatches(parsed, comparator))
+  } catch {
+    return false
+  }
+}

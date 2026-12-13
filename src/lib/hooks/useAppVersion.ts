@@ -1,4 +1,5 @@
 import { APP_VERSION } from "@/lib/app-version"
+import type { SecurityAdvisory } from "@/lib/version/advisories"
 import { useQuery } from "@tanstack/react-query"
 
 export type AppVersionInfo = {
@@ -6,8 +7,10 @@ export type AppVersionInfo = {
   latest: string | null
   htmlUrl: string | null
   updateAvailable: boolean
-  status: "ok" | "unknown"
+  status: "ok" | "unknown" | "disabled"
   checkedAt: string
+  /** Advisories whose affected range includes this running version. */
+  advisories: SecurityAdvisory[]
 }
 
 export const versionKeys = {
@@ -22,6 +25,7 @@ function unknownInfo(): AppVersionInfo {
     updateAvailable: false,
     status: "unknown",
     checkedAt: new Date().toISOString(),
+    advisories: [],
   }
 }
 

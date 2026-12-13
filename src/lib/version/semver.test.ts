@@ -4,6 +4,8 @@ import {
   isNewerVersion,
   isPrereleaseTag,
   parseSemver,
+  parseVersionRange,
+  satisfiesVersionRange,
   stripVersionPrefix,
 } from './semver'
 
@@ -65,5 +67,47 @@ describe('compareSemver / isNewerVersion', () => {
 
   test('ignores pre-release latest tags', () => {
     expect(isNewerVersion('v0.3.0-rc.1', '0.2.0')).toBe(false)
+  })
+})
+
+describe('parseVersionRange', () => {
+  test('reads comparator ranges', () => {
+    expect(parseVersionRange('<0.8.0')).toEqual([
+      { operator: '<', version: [0, 8, 0] },
+    ])
+    expect(parseVersionRange('<=1.2.3')).toEqual([
+      { operator: '<=', version: [1, 2, 3] },
+    ])
+    expect(parseVersionRange('>=0.7.0 <0.8.0')).toEqual([
+      { operator: '>=', version: [0, 7, 0] },
+      { operator: '<', version: [0, 8, 0] },
+    ])
+    expect(parseVersionRange('v1.0.0')).toEqual([
+      { operator: '=', version: [1, 0, 0] },
+    ])
+    expect(parseVersionRange('>=0.7.0, <0.8.0')).toHaveLength(2)
+  })
+
+  test('rejects unsupported or malformed ranges', () => {
+    for (const range of ['', '   ', '^0.8.0', '~0.8.0', '0.8', '0.8.x', '>=0.8', 'nope']) {
+      expect(parseVersionRange(range)).toBeNull()
+    }
+  })
+})
+
+describe('satisfiesVersionRange', () => {
+  test('matches <, <= and >= ranges', () => {
+    expect(satisfiesVersionRange('0.7.2', '<0.8.0')).toBe(true)
+    expect(satisfiesVersionRange('0.8.0', '<0.8.0')).toBe(false)
+    expect(satisfiesVersionRange('0.8.0', '<=0.8.0')).toBe(true)
+    expect(satisfiesVersionRange('0.7.5', '>=0.7.0 <0.8.0')).toBe(true)
+    expect(satisfiesVersionRange('0.8.1', '>=0.7.0 <0.8.0')).toBe(false)
+    expect(satisfiesVersionRange('v0.7.5', '>=0.7.0 <0.8.0')).toBe(true)
+  })
+
+  test('malformed input is false and never throws', () => {
+    expect(satisfiesVersionRange('nope', '<0.8.0')).toBe(false)
+    expect(satisfiesVersionRange('0.8.0', '^0.8.0')).toBe(false)
+    expect(() => satisfiesVersionRange('', '')).not.toThrow()
   })
 })

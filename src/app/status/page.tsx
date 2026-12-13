@@ -210,16 +210,23 @@ function CheckList({ checks }: { checks: StatusCheck[] }) {
 }
 
 function UpdateAvailablePill({ checks }: { checks: StatusCheck[] }) {
-  const updateCheck = checks.find((c) => c.id === "app-update")
+  const updateCheck = checks.find(
+    (c) => c.id === "app-update" || c.id === "app-security-advisory"
+  )
   if (!updateCheck?.href) return null
+  const security = updateCheck.id === "app-security-advisory"
   return (
     <a
       href={updateCheck.href}
       target="_blank"
       rel="noopener noreferrer"
-      className="inline-flex items-center rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 text-xs font-medium text-sky-800 hover:bg-sky-500/20 dark:text-sky-300"
+      className={
+        security
+          ? "inline-flex items-center rounded-full border border-red-500/40 bg-red-500/10 px-2.5 py-0.5 text-xs font-medium text-red-800 hover:bg-red-500/20 dark:text-red-300"
+          : "inline-flex items-center rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 text-xs font-medium text-sky-800 hover:bg-sky-500/20 dark:text-sky-300"
+      }
     >
-      Update available
+      {security ? "Security update" : "Update available"}
     </a>
   )
 }

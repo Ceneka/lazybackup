@@ -1,4 +1,9 @@
 import { diskSpaceLevel, formatDiskBytes } from '@/lib/maintenance/disk-plan'
+import {
+  latestFixedVersion,
+  worstAdvisorySeverity,
+  type SecurityAdvisory,
+} from '@/lib/version/advisories'
 
 export type StatusSeverity = 'ok' | 'info' | 'warn' | 'critical'
 
@@ -62,12 +67,14 @@ export type StatusSnapshot = {
     storage: { path: string; freeBytes: number | null; totalBytes: number }
     tmp: { path: string; freeBytes: number | null; totalBytes: number }
   }
-  /** Optional GitHub latest vs running version — info only, never critical. */
+  /** Optional GitHub latest vs running version — info only unless an advisory affects it. */
   update?: {
     available: boolean
     latest: string | null
     htmlUrl: string | null
     current?: string | null
+    /** Advisories whose affected range includes the running version. */
+    advisories?: SecurityAdvisory[]
   }
 }
 
@@ -481,7 +488,26 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
     })
   }
 
-  if (s.update?.available && s.update.htmlUrl) {
+  const advisories = s.update?.advisories ?? []
+  if (advisories.length > 0) {
+    const severity = worstAdvisorySeverity(advisories)
+    const isCritical = severity === 'high' || severity === 'critical'
+    const currentLabel = s.update?.current ? `v${s.update.current}` : 'This build'
+    const fixed = latestFixedVersion(advisories)
+    const primary = advisories[0]
+    const summary =
+      advisories.length > 1
+        ? `${primary.summary} (+${advisories.length - 1} more advisory${advisories.length === 2 ? '' : 'ies'})`
+        : primary.summary
+    checks.push({
+      id: 'app-security-advisory',
+      severity: isCritical ? 'critical' : 'warn',
+      title: isCritical ? 'Security update required' : 'Security update recommended',
+      detail: `${currentLabel} is affected by ${summary}${fixed ? ` — update to v${fixed}` : ''}.`,
+      href: primary.url || s.update?.htmlUrl || undefined,
+      linkLabel: 'Read advisory',
+    })
+  } else if (s.update?.available && s.update.htmlUrl) {
     const latestLabel = s.update.latest ? `v${s.update.latest}` : 'a newer release'
     const currentLabel = s.update.current ? `v${s.update.current}` : 'this build'
     checks.push({

@@ -6,6 +6,7 @@ import { db } from '@/lib/db'
 import { backupConfigs, backupHistory, restoreRuns } from '@/lib/db/schema'
 import { getQueuedRunCount } from '@/lib/scheduler/run-queue-service'
 import { getAppTimezone } from '@/lib/settings/timezone'
+import { peekAppUpdateInfo } from '@/lib/version/check-update'
 import { asc, count, desc, eq, inArray, sql } from 'drizzle-orm'
 import type { BackupMetricsInput, MetricsSnapshot } from './prometheus'
 
@@ -39,8 +40,9 @@ function secondsBetween(start: Date, end: Date | null): number | null {
  *
  * Deliberately cheap: three SQLite reads for all backups (configs, latest
  * per-status history row, grouped run counts) and a cached-only storage read.
- * Nothing here triggers a disk walk, SSH probe or GitHub update check, so a
- * 15 s scrape interval stays harmless.
+ * Update/security gauges come from the cached check too — nothing here
+ * triggers a disk walk, SSH probe or GitHub fetch, so a 15 s scrape interval
+ * stays harmless.
  */
 export async function gatherMetrics(): Promise<MetricsSnapshot> {
   const [configs, rankedRows, runCounts, lastRestoreRows, timeZone] = await Promise.all([
@@ -152,6 +154,15 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
 
   const storage = peekBackupStorageStats()
   const storageDisk = await storageDiskSpace()
+  // Cache only: null until a check finished (or when opt-out is on).
+  const update = peekAppUpdateInfo()
+  const checked =
+    update && update.status !== 'disabled'
+      ? {
+          available: update.status === 'ok' ? update.updateAvailable : null,
+          affecting: update.advisories.length,
+        }
+      : null
 
   return {
     version: APP_VERSION,
@@ -163,5 +174,7 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
       : null,
     storageFreeBytes: storageDisk?.freeBytes ?? null,
     storageTotalBytes: storageDisk?.totalBytes ?? null,
+    updateAvailable: checked ? checked.available : null,
+    securityAdvisoriesAffecting: checked ? checked.affecting : null,
   }
 }

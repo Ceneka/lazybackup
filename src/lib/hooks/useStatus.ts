@@ -5,6 +5,7 @@ import type {
   StatusSummary,
 } from "@/lib/status/build-status"
 import type { RestoreTargetSummary } from "@/lib/backup/restore-target-summary"
+import type { SecurityAdvisory } from "@/lib/version/advisories"
 
 export type StatusData = {
   generatedAt: string
@@ -75,6 +76,14 @@ export type StatusData = {
     passwordOnlyCount: number
   }
   cookieSecure: boolean
+  /** Latest release + affecting advisories; null when the check is off/unknown. */
+  update?: {
+    available: boolean
+    latest: string | null
+    htmlUrl: string | null
+    current: string | null
+    advisories: SecurityAdvisory[]
+  } | null
   checks: StatusCheck[]
 }
 

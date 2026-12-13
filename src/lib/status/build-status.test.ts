@@ -232,6 +232,63 @@ describe('buildStatusChecks', () => {
     expect(summarizeStatusChecks(checks).overall).not.toBe('critical');
   });
 
+  test('high or critical advisory replaces the info update with a critical check', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        update: {
+          available: true,
+          latest: '0.8.1',
+          htmlUrl: 'https://github.com/Ceneka/lazybackup/releases/tag/v0.8.1',
+          current: '0.8.0',
+          advisories: [
+            {
+              id: 'LB-2026-001',
+              severity: 'high',
+              summary: 'Restore path escapes the destination root',
+              affected: '<0.8.1',
+              fixed: '0.8.1',
+              url: 'https://github.com/Ceneka/lazybackup/security/advisories/GHSA-x',
+            },
+          ],
+        },
+      })
+    );
+    const row = checks.find((c) => c.id === 'app-security-advisory');
+    expect(row?.severity).toBe('critical');
+    expect(row?.detail).toContain('v0.8.0 is affected by Restore path');
+    expect(row?.detail).toContain('update to v0.8.1');
+    expect(row?.href).toContain('/security/advisories/');
+    expect(checks.some((c) => c.id === 'app-update')).toBe(false);
+    expect(summarizeStatusChecks(checks).overall).toBe('critical');
+  });
+
+  test('low or medium advisories warn instead of failing status', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        update: {
+          available: false,
+          latest: '0.8.1',
+          htmlUrl: null,
+          current: '0.8.0',
+          advisories: [
+            {
+              id: 'LB-2026-002',
+              severity: 'medium',
+              summary: 'Webhook URL leaks into logs',
+              affected: '<=0.8.0',
+              fixed: '0.8.1',
+              url: 'https://example.com/advisory',
+            },
+          ],
+        },
+      })
+    );
+    const row = checks.find((c) => c.id === 'app-security-advisory');
+    expect(row?.severity).toBe('warn');
+    expect(row?.detail).toContain('Webhook URL leaks into logs');
+    expect(summarizeStatusChecks(checks).overall).toBe('warn');
+  });
+
   test('critical when backup storage has under 1 GiB free', () => {
     const GIB = 1024 * 1024 * 1024;
     const checks = buildStatusChecks(

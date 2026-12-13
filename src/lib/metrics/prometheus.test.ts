@@ -203,6 +203,27 @@ describe('renderPrometheusMetrics', () => {
     expect(body).not.toContain('lazybackup_storage_total_bytes')
   })
 
+  test('update and advisory gauges come from the cache and are omitted when cold', () => {
+    expect(render()).not.toContain('lazybackup_update_available')
+    expect(render()).not.toContain('lazybackup_security_advisories_affecting')
+
+    const body = render({
+      updateAvailable: true,
+      securityAdvisoriesAffecting: 2,
+    })
+    expect(body).toContain('# TYPE lazybackup_update_available gauge')
+    expect(body).toContain('lazybackup_update_available 1')
+    expect(body).toContain('# TYPE lazybackup_security_advisories_affecting gauge')
+    expect(body).toContain('lazybackup_security_advisories_affecting 2')
+
+    const current = render({
+      updateAvailable: false,
+      securityAdvisoriesAffecting: 0,
+    })
+    expect(current).toContain('lazybackup_update_available 0')
+    expect(current).toContain('lazybackup_security_advisories_affecting 0')
+  })
+
   test('always publishes the queued-runs gauge', () => {
     expect(render()).toContain('lazybackup_queued_runs 0')
     expect(render({ queuedRuns: 4 })).toContain('lazybackup_queued_runs 4')

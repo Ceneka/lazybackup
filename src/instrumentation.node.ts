@@ -102,5 +102,8 @@ export async function registerNode(): Promise<void> {
   startPeerSyncWorker();
   // Warm the dashboard storage totals so the first visit does not walk the tree.
   watchBackupStorageStats();
+  // Warm the release/security check (skipped when DISABLE_UPDATE_CHECK is on).
+  const { getAppUpdateInfo } = await import('./lib/version/check-update');
+  void getAppUpdateInfo().catch(() => {});
   console.log('✅ Server components initialized successfully');
 }

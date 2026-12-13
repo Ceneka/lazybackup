@@ -130,6 +130,8 @@ afterAll(async () => {
   if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL
   else process.env.DATABASE_URL = previousDatabaseUrl
   clearBackupStorageStatsCache()
+  const { clearUpdateCheckCache } = await import('@/lib/version/check-update')
+  clearUpdateCheckCache()
   await fs.rm(dir, { recursive: true, force: true })
 })
 
@@ -192,5 +194,51 @@ describe('GET /api/metrics', () => {
         (now - 3 * DAY) / 1000
       )}`
     )
+  })
+
+  test('update/security gauges are cold-safe and come from the cached check', async () => {
+    const { clearUpdateCheckCache, getAppUpdateInfo, GITHUB_RELEASES_LATEST_URL } =
+      await import('@/lib/version/check-update')
+    const { SECURITY_ADVISORIES_URL } = await import('@/lib/version/advisories')
+
+    clearUpdateCheckCache()
+    const cold = await (await GET(request())).text()
+    expect(cold).not.toContain('lazybackup_update_available')
+    expect(cold).not.toContain('lazybackup_security_advisories_affecting')
+
+    const fetcher = async (url: string | URL) =>
+      String(url) === GITHUB_RELEASES_LATEST_URL
+        ? new Response(
+            JSON.stringify({
+              tag_name: 'v99.0.0',
+              html_url: 'https://example.com/release',
+              prerelease: false,
+            })
+          )
+        : new Response(
+            JSON.stringify({
+              advisories: [
+                {
+                  id: 'LB-TEST-1',
+                  severity: 'high',
+                  summary: 'Test advisory',
+                  affected: '<99.0.0',
+                  fixed: '99.0.0',
+                  url: 'https://example.com/advisory',
+                },
+              ],
+            })
+          )
+
+    await getAppUpdateInfo({
+      fetch: fetcher as typeof fetch,
+      current: APP_VERSION,
+      now: Date.now(),
+    })
+
+    const warm = await (await GET(request())).text()
+    expect(warm).toContain('lazybackup_update_available 1')
+    expect(warm).toContain('lazybackup_security_advisories_affecting 1')
+    clearUpdateCheckCache()
   })
 })
