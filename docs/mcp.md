@@ -55,7 +55,10 @@ overdue, running, last run/success timestamps, last run outcome, duration,
 size, and `lazybackup_backup_runs_total{status="success|failed"}` counters.
 `lazybackup_backup_last_run_success` is omitted while a run is in progress,
 and `lazybackup_storage_bytes` only appears after LazyBackup has warmed its
-local storage cache — the endpoint never walks the disk.
+local storage cache — the endpoint never walks the disk. The release gauges
+work the same way: `lazybackup_update_available` (1/0) and
+`lazybackup_security_advisories_affecting` (count) appear once the ~24 h
+update/security check has finished, and a scrape never triggers a fetch.
 
 Example alert rules:
 

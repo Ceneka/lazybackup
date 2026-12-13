@@ -13,6 +13,7 @@ import { getQueuedRuns } from '@/lib/scheduler/run-queue-service'
 import type { QueuedRunSnapshot } from '@/lib/scheduler/run-queue'
 import { getAppTimezone } from '@/lib/settings/timezone'
 import { getAppUpdateInfo } from '@/lib/version/check-update'
+import type { SecurityAdvisory } from '@/lib/version/advisories'
 import { and, desc, eq, gte, inArray } from 'drizzle-orm'
 import {
   buildStatusChecks,
@@ -96,6 +97,14 @@ export type OperatorStatusPayload = {
     storage: { path: string; freeBytes: number | null; totalBytes: number }
     tmp: { path: string; freeBytes: number | null; totalBytes: number }
   }
+  /** Latest release + affecting advisories; null when the check is off/unknown. */
+  update: {
+    available: boolean
+    latest: string | null
+    htmlUrl: string | null
+    current: string | null
+    advisories: SecurityAdvisory[]
+  } | null
   checks: ReturnType<typeof buildStatusChecks>
 }
 
@@ -312,12 +321,14 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
 
   try {
     const info = await getAppUpdateInfo()
-    if (info.updateAvailable && info.htmlUrl) {
+    if (info.status === 'ok') {
       snapshot.update = {
-        available: true,
+        // A release without a URL cannot be linked from the checklist.
+        available: info.updateAvailable && Boolean(info.htmlUrl),
         latest: info.latest,
         htmlUrl: info.htmlUrl,
         current: info.current,
+        advisories: info.advisories,
       }
     }
   } catch {
@@ -387,6 +398,15 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     },
     cookieSecure: sessionCookieSecure(),
     disk: diskSnapshot,
+    update: snapshot.update
+      ? {
+          available: snapshot.update.available,
+          latest: snapshot.update.latest,
+          htmlUrl: snapshot.update.htmlUrl,
+          current: snapshot.update.current ?? null,
+          advisories: snapshot.update.advisories ?? [],
+        }
+      : null,
     checks,
   }
 }

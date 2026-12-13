@@ -39,6 +39,10 @@ export type MetricsSnapshot = {
   /** Free/total bytes on the filesystem holding BACKUP_STORAGE_PATH (statfs). */
   storageFreeBytes?: number | null
   storageTotalBytes?: number | null
+  /** Cached release check: true/false when warm, null when cold or disabled. */
+  updateAvailable?: boolean | null
+  /** Cached count of advisories affecting the running version; null when cold/disabled. */
+  securityAdvisoriesAffecting?: number | null
 }
 
 type Sample = {
@@ -260,6 +264,28 @@ export function renderPrometheusMetrics(snapshot: MetricsSnapshot): string {
         'Total size of the backup storage filesystem.',
         'gauge',
         [{ labels: {}, value: snapshot.storageTotalBytes }]
+      )
+    )
+  }
+
+  if (typeof snapshot.updateAvailable === 'boolean') {
+    families.push(
+      family(
+        'lazybackup_update_available',
+        'Whether a newer stable release is available (1) or the running version is current (0), from the cached check.',
+        'gauge',
+        [{ labels: {}, value: snapshot.updateAvailable ? 1 : 0 }]
+      )
+    )
+  }
+
+  if (typeof snapshot.securityAdvisoriesAffecting === 'number') {
+    families.push(
+      family(
+        'lazybackup_security_advisories_affecting',
+        'Number of known security advisories affecting the running version, from the cached check.',
+        'gauge',
+        [{ labels: {}, value: snapshot.securityAdvisoriesAffecting }]
       )
     )
   }

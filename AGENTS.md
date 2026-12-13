@@ -108,7 +108,7 @@ Pattern: Zod → Drizzle → `NextResponse.json`; errors `{ error, details? }`. 
 | SSH keys | `/api/ssh-keys`, `/api/ssh-keys/[id]`, `POST /api/ssh-keys/generate`, `GET /api/ssh-keys/[id]/install-command` (400 for an unparseable saved key) |
 | Settings | `POST /api/settings` (writes; `GET` lists, `DELETE` removes a key), `GET /api/settings/export`, `POST /api/settings/maintenance` (run one history-maintenance pass now; session or write token), `POST /api/settings/webhook-test`, `POST /api/settings/success-ping-test` |
 | Local Docker | `GET /api/docker/volumes`, `GET /api/docker/containers`, `GET /api/docker/containers/[name]/db-hints` |
-| Other | `GET /api/version` (session-only, GitHub latest cache), `/api/scheduler/restart`, `/api/dashboard`, `GET /api/dashboard/storage` (cached walk + storage-root free/total; warmed at startup, dirtied on `backup.finished`), `/api/status` (auth/encryption/instance/failures + storage-root and tmpdir free space), `GET /api/metrics` (Prometheus text; DB-only scrape, storage total from the warm cache, `lazybackup_storage_free_bytes`/`_total_bytes` via statfs), `/api/seed` (dev only) |
+| Other | `GET /api/version` (session-only; GitHub latest + `security/advisories.json` advisories affecting the running version, one ~24 h global cache shared by UI/Status/metrics, `DISABLE_UPDATE_CHECK=true` opts out), `/api/scheduler/restart`, `/api/dashboard`, `GET /api/dashboard/storage` (cached walk + storage-root free/total; warmed at startup, dirtied on `backup.finished`), `/api/status` (auth/encryption/instance/failures + storage-root and tmpdir free space + `update` with affecting advisories), `GET /api/metrics` (Prometheus text; DB-only scrape, storage total and update/security gauges from warm caches, `lazybackup_storage_free_bytes`/`_total_bytes` via statfs, `lazybackup_update_available`, `lazybackup_security_advisories_affecting`), `/api/seed` (dev only) |
 
 ## Backup workflow (`lib/backup/index.ts`)
 
@@ -142,7 +142,7 @@ Pattern: Zod → Drizzle → `NextResponse.json`; errors `{ error, details? }`. 
 
 ## Env & commands
 
-See [`docs/configuration.md`](./docs/configuration.md) / `.env.example`. Important: `DATABASE_URL`, `PORT`, `BACKUP_STORAGE_PATH`, `SSH_KEYS_PATH`, `AUTH_SECRET`, `AUTH_COOKIE_SECURE`. Local path/SSRF/TOFU knobs: `ALLOW_ARBITRARY_LOCAL_PATHS`, `ALLOW_PRIVATE_S3_ENDPOINTS`, `LAZYBACKUP_KNOWN_HOSTS`, `ALLOW_PRIVATE_PEER_URLS`, `ALLOW_LAN_WEBHOOKS` (LAN plain hostnames are accepted and checked after DNS), `AUTH_TRUST_PROXY`, `AUTH_PUBLIC_URL`, `ENABLE_HSTS`.
+See [`docs/configuration.md`](./docs/configuration.md) / `.env.example`. Important: `DATABASE_URL`, `PORT`, `BACKUP_STORAGE_PATH`, `SSH_KEYS_PATH`, `AUTH_SECRET`, `AUTH_COOKIE_SECURE`, `DISABLE_UPDATE_CHECK` (stop the GitHub release/advisory fetches). Local path/SSRF/TOFU knobs: `ALLOW_ARBITRARY_LOCAL_PATHS`, `ALLOW_PRIVATE_S3_ENDPOINTS`, `LAZYBACKUP_KNOWN_HOSTS`, `ALLOW_PRIVATE_PEER_URLS`, `ALLOW_LAN_WEBHOOKS` (LAN plain hostnames are accepted and checked after DNS), `AUTH_TRUST_PROXY`, `AUTH_PUBLIC_URL`, `ENABLE_HSTS`.
 
 ```bash
 bun install && bun run dev

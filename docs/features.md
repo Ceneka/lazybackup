@@ -27,7 +27,7 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Instance backup** — Back up LazyBackup itself (SQLite + age vault + SSH key rows) as a schedulable job; the archive passphrase is required at save time for any non-local destination (and for a local destination outside `BACKUP_STORAGE_PATH`). Restore is manual; download the passphrase-wrapped archive from History.
 - **Passkeys** — WebAuthn login alongside or instead of the app password (Settings → General)
 - **Bro Space** — Share encrypted backup space with a friend (Settings → Bro). Invite them to install **LazyBro**, or pair with another LazyBackup.
-- **Update check** — Settings shows the running version and whether a newer GitHub release exists
+- **Update check** — Settings, the dashboard and Status compare the running version with the latest GitHub release (one cached check per ~24 h; `DISABLE_UPDATE_CHECK=true` opts out). The dashboard shows a slim, dismissible upgrade banner once per release with the `docker compose pull && docker compose up -d` hint. A maintainer-curated advisory feed (`security/advisories.json`, same fetch) flags affected versions: the banner becomes a non-dismissible warning, Status raises a critical (high/critical) or warning (low/medium) check, and Prometheus exports `lazybackup_update_available` and `lazybackup_security_advisories_affecting` from the cache.
 
 ## Integrity checks
 

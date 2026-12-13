@@ -4,6 +4,7 @@ import { BackupRecipesEmpty } from "@/components/backup-recipes-empty"
 import { DashboardBackupStatus } from "@/components/dashboard-backup-status"
 import { DashboardFriendStorage } from "@/components/dashboard-friend-storage"
 import { DashboardQuickActions } from "@/components/dashboard-quick-actions"
+import { DashboardUpdateNotice } from "@/components/dashboard-update-notice"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
 import { PageHeader, PageLayout } from "@/components/page-layout"
 import { Badge } from "@/components/ui/badge"
@@ -270,6 +271,8 @@ export default function Dashboard() {
           </div>
         }
       />
+
+      <DashboardUpdateNotice />
 
       <QueryState
         query={{

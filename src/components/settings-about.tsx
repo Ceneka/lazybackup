@@ -83,12 +83,25 @@ export function ConfigExportCard() {
 export function AppVersionFooter() {
   const query = useAppVersion()
   const info = query.data
+  const advisories = info?.advisories ?? []
+  const showSecurity = advisories.length > 0
   const showUpdate =
+    !showSecurity &&
     Boolean(info?.updateAvailable && info.htmlUrl && info.status === "ok")
 
   return (
     <p className="flex flex-wrap items-center justify-center gap-2 pt-2 text-center text-xs text-muted-foreground">
       <span>LazyBackup v{APP_VERSION}</span>
+      {showSecurity && (
+        <a
+          href={advisories[0]?.url || info?.htmlUrl || undefined}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center rounded-full border border-red-500/40 bg-red-500/10 px-2 py-0.5 text-[10px] font-medium text-red-800 hover:bg-red-500/20 dark:text-red-300"
+        >
+          Security update
+        </a>
+      )}
       {showUpdate && (
         <a
           href={info!.htmlUrl!}

@@ -18,6 +18,7 @@
 | `LAZYBACKUP_KNOWN_HOSTS` | next to `DATABASE_URL` | SSH TOFU `known_hosts` file path (`ssh_known_hosts` in the data directory by default). |
 | `BUN_BINARY` | first `bun` on `PATH` | Bun executable used for SQLite snapshots when the app runs under Node. |
 | `PEER_LOCK_QUEUE_MAX` | `8` | Per-peer concurrent transfer slots; extra waiters get `429`. |
+| `DISABLE_UPDATE_CHECK` | unset (`false`) | Set `true` to stop **all** outbound update requests. LazyBackup only ever contacts GitHub for this: `api.github.com/.../releases/latest` and `raw.githubusercontent.com/.../security/advisories.json` (one check per ~24 h, 5 s timeout, shared by dashboard, Status, Settings and metrics). No telemetry, analytics or other callbacks. |
 | `TS_AUTHKEY` / `TS_HOSTNAME` | unset | Only for `docker-compose.tailscale.yml` (sidecar auth key / hostname). |
 
 See [`.env.example`](../.env.example) for a copy-paste template.
