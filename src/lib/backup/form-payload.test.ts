@@ -30,6 +30,7 @@ function makeFormData(overrides: Partial<BackupFormData> = {}): BackupFormData {
     enableEncryption: false,
     deleteExtraneous: false,
     bandwidthLimitMbps: '',
+    runTimeoutMinutes: '',
     enableVersioning: false,
     versionsToKeep: 5,
     versionRetentionMode: 'count',
@@ -89,6 +90,14 @@ describe('formDataToPayload bandwidth limit', () => {
     );
     expect(formDataToPayload(makeFormData({ bandwidthLimitMbps: '' })).bandwidthLimitKbps).toBeNull();
     expect(formDataToPayload(makeFormData({ bandwidthLimitMbps: '0' })).bandwidthLimitKbps).toBeNull();
+  });
+});
+
+describe('formDataToPayload run time limit', () => {
+  test('sends minutes as a number and empty means no limit', () => {
+    expect(formDataToPayload(makeFormData({ runTimeoutMinutes: '90' })).runTimeoutMinutes).toBe(90);
+    expect(formDataToPayload(makeFormData({ runTimeoutMinutes: '' })).runTimeoutMinutes).toBeNull();
+    expect(formDataToPayload(makeFormData({ runTimeoutMinutes: '  ' })).runTimeoutMinutes).toBeNull();
   });
 });
 

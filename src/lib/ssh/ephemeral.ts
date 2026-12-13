@@ -20,6 +20,7 @@ import {
   assertSafeCliToken,
   assertSafePositionalPath,
   remotePathShellWord,
+  withTransferSshKeepalive,
 } from './rsync';
 import { ensureSshTempDir } from './temp-dir';
 
@@ -179,7 +180,7 @@ export function buildEphemeralSshCliOptions(options: {
   keyPath: string;
   knownHostsPath: string;
 }): string[] {
-  return [
+  return withTransferSshKeepalive([
     '-p',
     String(assertSshPort(options.destPort)),
     '-i',
@@ -187,7 +188,7 @@ export function buildEphemeralSshCliOptions(options: {
     '-F',
     '/dev/null',
     ...sshStrictHostKeyPinnedCliOptions(options.knownHostsPath),
-  ];
+  ]);
 }
 
 /**

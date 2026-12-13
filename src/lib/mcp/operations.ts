@@ -10,6 +10,7 @@ import { restoreRequestIsRetarget } from '@/lib/backup/restore-target'
 import { effectiveRestoreConfig, parseRestoreSnapshot } from '@/lib/backup/restore-snapshot'
 import { backupConfigSchema } from '@/lib/backup/schema'
 import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys'
+import { cancelRun } from '@/lib/backup/run-control'
 import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup'
 import {
   READ_ONLY_DENIED,
@@ -442,8 +443,38 @@ export async function runBackupOp(ctx: McpOpsContext, id: string) {
   )
 }
 
-export async function toggleBackupOp(ctx: McpOpsContext, id: string, enabled?: boolean) {
+/**
+ * Stop a running backup (same in-process registry as
+ * `POST /api/history/:id/cancel`). The run ends `failed` with
+ * "Cancelled by user" and no failure webhook.
+ */
+export async function cancelRunOp(ctx: McpOpsContext, id: string) {
   const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'cancel_run', id, async () => {
+    const entry = await db.query.backupHistory.findFirst({
+      where: eq(backupHistory.id, id),
+      columns: { id: true, status: true, configId: true },
+    })
+    if (!entry) throw new Error(`History entry not found: ${id}`)
+    if (entry.status !== 'running') throw new Error('Run already finished; nothing to cancel')
+    if (!cancelRun(id)) {
+      throw new Error(
+        'This run is not active in this process (started before a restart or by another instance); it cannot be cancelled from here'
+      )
+    }
+    return jsonResult({
+      success: true,
+      message: 'Cancellation requested',
+      historyId: id,
+      configId: entry.configId,
+    })
+  }).catch((error) =>
+    errorResult(error instanceof Error ? error.message : 'Failed to cancel run')
+  )
+}
+
+export async function toggleBackupOp(ctx: McpOpsContext, id: string, enabled?: boolean) {  const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'toggle_backup', id, async () => {
     const current = await db.query.backupConfigs.findFirst({

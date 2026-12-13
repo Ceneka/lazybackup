@@ -4,6 +4,14 @@ import { LINKED_COPY_SCHEDULE, LINKED_COPY_SOURCE_PATH } from "@/lib/backup/link
 
 export type SourceKind = EndpointKind | "git"
 
+/** "90" → 90; empty/undefined → null (no limit). Validation happens server-side. */
+export function parseRunTimeoutMinutes(value: string | null | undefined): number | null {
+  const trimmed = value?.trim()
+  if (!trimmed) return null
+  const parsed = Number(trimmed)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
 export type BackupFormData = {
   name: string
   sourceKind: SourceKind
@@ -36,6 +44,8 @@ export type BackupFormData = {
   deleteExtraneous: boolean
   /** Optional cap in MB/s (decimal); empty = unlimited. Stored as KiB/s. */
   bandwidthLimitMbps: string
+  /** Optional run time limit in minutes; empty = no limit. */
+  runTimeoutMinutes: string
   enableVersioning: boolean
   versionsToKeep: number
   versionRetentionMode: "count" | "gfs"
@@ -89,6 +99,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
         data.destinationKind === "peer" ? true : data.enableEncryption,
       deleteExtraneous: false,
       bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
+      runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
       enableVersioning:
         data.destinationKind === "peer" ? true : data.enableVersioning,
       versionsToKeep: data.versionsToKeep,
@@ -173,6 +184,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       !data.enableEncryption &&
       data.deleteExtraneous,
     bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
+    runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
     enableVersioning: data.destinationKind === "peer" ? true : data.enableVersioning,
     versionsToKeep: data.versionsToKeep,
     versionRetentionMode: data.versionRetentionMode,

@@ -136,8 +136,11 @@ export async function landLocalFileArtifact(options: {
     /** The destination keeps versions: match the previous run in any version folder. */
     versioned?: boolean;
   } | null;
+  /** Abort the landing (run cancelled); network transfers are cancelled. */
+  signal?: AbortSignal;
 }): Promise<LandLocalFileArtifactResult> {
   const { localFilePath, archiveName, destinationKind } = options;
+  options.signal?.throwIfAborted();
   const artifactSha256 = await sha256File(localFilePath);
   const skipCtx = options.unchangedSkip ?? null;
   const sourceSha256 = skipCtx
@@ -220,6 +223,7 @@ export async function landLocalFileArtifact(options: {
       rsyncAvailable,
       scpAvailable,
       bandwidthLimitKbps: options.bandwidthLimitKbps,
+      signal: options.signal,
     });
     // Re-read the landed bytes: rsync/scp report success even if the remote
     // disk silently truncated or the file was replaced. Password servers can
@@ -259,6 +263,7 @@ export async function landLocalFileArtifact(options: {
     const uploaded = await uploadFile(options.s3DestProfile, localFilePath, key, {
       sha256Hex: artifactSha256,
       bandwidthLimitKbps: options.bandwidthLimitKbps,
+      signal: options.signal,
     });
     const verificationLine =
       uploaded.verification === 'checksum'
@@ -306,6 +311,7 @@ export async function landLocalFileArtifact(options: {
       const uploaded = await uploadPeerObject(peer, objectKey, localFilePath, {
         sha256Hex: artifactSha256,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
+        signal: options.signal,
       });
       return {
         artifactPath: `peer://${peer.id}/${objectKey}`,

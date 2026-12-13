@@ -144,6 +144,8 @@ export const backupConfigs = sqliteTable('backup_configs', {
   deleteExtraneous: integer('delete_extraneous', { mode: 'boolean' }).notNull().default(false),
   /** Optional per-backup transfer cap in KiB/s (rsync --bwlimit unit); NULL = unlimited */
   bandwidthLimitKbps: integer('bandwidth_limit_kbps'),
+  /** Optional wall-clock limit in minutes; NULL = no limit. Aborts a hung run. */
+  runTimeoutMinutes: integer('run_timeout_minutes'),
   enableVersioning: integer('enable_versioning', { mode: 'boolean' }).notNull().default(false),
   versionsToKeep: integer('versions_to_keep').default(5),
   /**

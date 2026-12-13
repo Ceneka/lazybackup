@@ -927,11 +927,16 @@ function localPasswordEnv(conn: DatabaseConnection): NodeJS.ProcessEnv {
 async function pipeDumpToGzip(
   argv: string[],
   archivePath: string,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   const [bin, ...args] = argv;
-  const dump = spawn(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  const gzip = spawn('gzip', ['-c'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const spawnOptions = signal ? { env, signal } : { env };
+  const dump = spawn(bin, args, { ...spawnOptions, stdio: ['ignore', 'pipe', 'pipe'] });
+  const gzip = spawn('gzip', ['-c'], {
+    ...(signal ? { signal } : {}),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
   const out = createWriteStream(archivePath, { mode: 0o600 });
   dump.stdout.pipe(gzip.stdin);
   gzip.stdout.pipe(out);
@@ -1038,10 +1043,16 @@ function testClientArgv(conn: DatabaseConnection): string[] {
 async function runArgv(
   argv: string[],
   env: NodeJS.ProcessEnv,
-  stdin?: NodeJS.ReadableStream
+  stdin?: NodeJS.ReadableStream,
+  signal?: AbortSignal
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   const [bin, ...args] = argv;
-  const child = spawn(bin, args, { env, stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+  signal?.throwIfAborted();
+  const child = spawn(bin, args, {
+    env,
+    ...(signal ? { signal } : {}),
+    stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+  });
   if (stdin && child.stdin) {
     stdin.pipe(child.stdin);
   }
@@ -1079,7 +1090,7 @@ export function formatSqliteFallbackWarning(error: unknown): string {
  */
 export async function packDatabaseDumpLocal(
   conn: DatabaseConnection,
-  options?: { outputPath?: string }
+  options?: { outputPath?: string; signal?: AbortSignal }
 ): Promise<PackDatabaseResult> {
   const tmpDir = options?.outputPath
     ? null
@@ -1087,11 +1098,12 @@ export async function packDatabaseDumpLocal(
   const archiveName = archiveFileNameForDatabase(conn.database, conn.engine);
   const archivePath = options?.outputPath ?? path.join(tmpDir!, archiveName);
   try {
+    options?.signal?.throwIfAborted();
     let result: { stdout: string; stderr: string; code: number };
     if (conn.engine === 'sqlite') {
       if (await localSqlite3Available()) {
         const cmd = buildPackDatabaseCommand(conn, archivePath);
-        result = await runArgv(['/bin/sh', '-c', cmd], { ...process.env });
+        result = await runArgv(['/bin/sh', '-c', cmd], { ...process.env }, undefined, options?.signal);
       } else {
         try {
           result = await packSqliteSnapshotLocal(conn.database, archivePath);
@@ -1101,7 +1113,9 @@ export async function packDatabaseDumpLocal(
           // dump stderr so it reaches the backup log, and say why.
           const fallback = await runArgv(
             ['/bin/sh', '-c', buildPackDatabaseCommand(conn, archivePath)],
-            { ...process.env }
+            { ...process.env },
+            undefined,
+            options?.signal
           );
           result = {
             ...fallback,
@@ -1112,10 +1126,20 @@ export async function packDatabaseDumpLocal(
     } else if (conn.client === 'docker') {
       result = await withLocalPasswordFile(conn, async (passwordFile) => {
         const cmd = buildPackDatabaseCommand(conn, archivePath, { passwordFile });
-        return runArgv(['/bin/sh', '-c', cmd], { ...process.env });
+        return runArgv(
+          ['/bin/sh', '-c', cmd],
+          { ...process.env },
+          undefined,
+          options?.signal
+        );
       });
     } else {
-      result = await pipeDumpToGzip(buildDumpArgv(conn), archivePath, localPasswordEnv(conn));
+      result = await pipeDumpToGzip(
+        buildDumpArgv(conn),
+        archivePath,
+        localPasswordEnv(conn),
+        options?.signal
+      );
     }
     if (result.code !== 0) {
       throw new Error((result.stderr || result.stdout).trim() || `exit ${result.code}`);

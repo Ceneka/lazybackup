@@ -35,6 +35,7 @@ function makeExisting(overrides: Partial<BackupConfigRow> = {}): BackupConfigRow
     enableEncryption: false,
     deleteExtraneous: false,
     bandwidthLimitKbps: null,
+    runTimeoutMinutes: null,
     enableVersioning: false,
     versionsToKeep: 5,
     versionRetentionMode: 'count',
@@ -134,6 +135,20 @@ describe('buildBackupConfigUpdate explicit fields', () => {
     expect(update(existing, { bandwidthLimitKbps: 2560 }).update.bandwidthLimitKbps).toBe(2560);
     expect(update(existing, { bandwidthLimitKbps: null }).update.bandwidthLimitKbps).toBeNull();
     expect(update(existing, { bandwidthLimitKbps: '' }).update.bandwidthLimitKbps).toBeNull();
+  });
+
+  test('run time limit merges, clears, and validates its range', () => {
+    const existing = makeExisting({ runTimeoutMinutes: 60 });
+
+    expect(update(existing, { name: 'Renamed' }).update.runTimeoutMinutes).toBeUndefined();
+    expect(update(existing, { runTimeoutMinutes: 90 }).update.runTimeoutMinutes).toBe(90);
+    expect(update(existing, { runTimeoutMinutes: null }).update.runTimeoutMinutes).toBeNull();
+    expect(update(existing, { runTimeoutMinutes: '' }).update.runTimeoutMinutes).toBeNull();
+
+    expect(() => update(existing, { runTimeoutMinutes: 0 })).toThrow();
+    expect(() => update(existing, { runTimeoutMinutes: -5 })).toThrow();
+    expect(() => update(existing, { runTimeoutMinutes: 10081 })).toThrow();
+    expect(() => update(existing, { runTimeoutMinutes: 1.5 })).toThrow();
   });
 
   test('null resets NOT NULL booleans to their documented defaults', () => {

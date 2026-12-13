@@ -87,6 +87,8 @@ export type ExportBackupRow = {
   excludePatterns?: string | null
   /** Optional transfer cap in KiB/s (NULL = unlimited). */
   bandwidthLimitKbps?: number | null
+  /** Optional wall-clock limit in minutes (NULL = no limit). */
+  runTimeoutMinutes?: number | null
   /** Linked copy: parent backup id (the copy has no source of its own). */
   copyOfConfigId?: string | null
   enableEncryption: boolean
@@ -182,6 +184,7 @@ export type ConfigExportSnapshot = {
     schedule: string
     excludePatterns: string | null
     bandwidthLimitKbps: number | null
+    runTimeoutMinutes: number | null
     copyOfConfigId: string | null
     enableEncryption: boolean
     deleteExtraneous: boolean
@@ -350,6 +353,7 @@ function exportBackup(row: ExportBackupRow) {
     schedule: row.schedule,
     excludePatterns: row.excludePatterns ?? null,
     bandwidthLimitKbps: row.bandwidthLimitKbps ?? null,
+    runTimeoutMinutes: row.runTimeoutMinutes ?? null,
     copyOfConfigId: row.copyOfConfigId ?? null,
     enableEncryption: Boolean(row.enableEncryption),
     deleteExtraneous: Boolean(row.deleteExtraneous),

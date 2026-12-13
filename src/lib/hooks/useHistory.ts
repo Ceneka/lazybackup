@@ -208,6 +208,34 @@ export function useDeleteHistory() {
   })
 }
 
+/** Stop a running backup: aborts its child processes; the run ends failed. */
+export function useCancelRun() {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: async (id: string) => {
+      const res = await fetch(`/api/history/${id}/cancel`, { method: "POST" })
+      if (!res.ok) {
+        const { message } = await readApiError(res)
+        throw new Error(message)
+      }
+      return id
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["history"] })
+      queryClient.invalidateQueries({ queryKey: ["historyStats"] })
+      queryClient.invalidateQueries({ queryKey: ["backups"] })
+      queryClient.invalidateQueries({ queryKey: ["backup"] })
+      queryClient.invalidateQueries({ queryKey: ["dashboard"] })
+      toast.success("Cancellation requested")
+    },
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : "Failed to cancel the run")
+      console.error(error)
+    },
+  })
+}
+
 /** Restore a successful path, Docker volume, or database dump backup */
 export function useRestoreBackupHistory() {
   return useMutation({

@@ -282,6 +282,11 @@ export async function updateBackupHistoryFailure(
     backupName?: string;
     transferMode?: 'direct' | 'relay' | null;
     transferModeReason?: string | null;
+    /**
+     * Fire the failure webhook (default true). An operator cancelling a run is
+     * deliberate and must not page anyone; a time limit still notifies.
+     */
+    notify?: boolean;
   }
 ) {
   const errorMessage = error instanceof Error ? error.message : String(error);
@@ -309,18 +314,20 @@ export async function updateBackupHistoryFailure(
     .returning();
 
   // Fire-and-forget: never block or fail the backup outcome on webhook errors
-  void import('@/lib/notify/failure-webhook')
-    .then(({ notifyBackupFailure }) =>
-      notifyBackupFailure({
-        historyId,
-        errorMessage,
-        configId: options?.configId ?? updatedEntry[0]?.configId,
-        backupName: options?.backupName,
-      })
-    )
-    .catch((notifyError) => {
-      console.error('Failure webhook notify error:', notifyError);
-    });
+  if (options?.notify !== false) {
+    void import('@/lib/notify/failure-webhook')
+      .then(({ notifyBackupFailure }) =>
+        notifyBackupFailure({
+          historyId,
+          errorMessage,
+          configId: options?.configId ?? updatedEntry[0]?.configId,
+          backupName: options?.backupName,
+        })
+      )
+      .catch((notifyError) => {
+        console.error('Failure webhook notify error:', notifyError);
+      });
+  }
 
   const configId = options?.configId ?? updatedEntry[0]?.configId;
   if (configId) {

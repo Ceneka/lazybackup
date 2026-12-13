@@ -713,6 +713,15 @@ export async function runMigration() {
       );
     }
 
+    // --- run-control: optional per-backup wall-clock limit (minutes, NULL = none) ---
+    // A timer aborts the run (and its child processes) with a clear reason, so
+    // a blackholed transfer cannot keep a backup "running" forever.
+    const runTimeoutInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const runTimeoutColumns = runTimeoutInfo.rows.map((row: any) => row.name);
+    if (!runTimeoutColumns.includes('run_timeout_minutes')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN run_timeout_minutes INTEGER`);
+    }
+
     // Record the version that completed this migration pass. A failed or
     // interrupted migration keeps the old marker, so the next boot snapshots
     // again before retrying.

@@ -171,6 +171,8 @@ export type PushFileOptions = {
   scpAvailable: boolean;
   /** Cap the transfer in KiB/s. Omitted/null = unlimited. */
   bandwidthLimitKbps?: number | null;
+  /** Abort the transfer (run cancelled); the child process is killed. */
+  signal?: AbortSignal;
 };
 
 /**
@@ -191,7 +193,8 @@ export async function pushFileToRemote(options: PushFileOptions): Promise<{
         destinationPath: remoteTarget,
         rsh,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
-      })
+      }),
+      { signal: options.signal }
     );
     return { method: 'rsync', stdout: result.stdout, stderr: result.stderr };
   }
@@ -199,16 +202,19 @@ export async function pushFileToRemote(options: PushFileOptions): Promise<{
   if (options.scpAvailable) {
     const { ensureKnownHostsFile } = await import('./known-hosts');
     const knownHostsPath = await ensureKnownHostsFile();
-    const result = await runScp([
-      ...buildScpArgv({
-        port: options.port,
-        keyPath: options.identityKeyPath,
-        knownHostsPath,
-        bandwidthLimitKbps: options.bandwidthLimitKbps,
-      }),
-      options.localPath,
-      remoteTarget,
-    ]);
+    const result = await runScp(
+      [
+        ...buildScpArgv({
+          port: options.port,
+          keyPath: options.identityKeyPath,
+          knownHostsPath,
+          bandwidthLimitKbps: options.bandwidthLimitKbps,
+        }),
+        options.localPath,
+        remoteTarget,
+      ],
+      { signal: options.signal }
+    );
     return { method: 'scp', stdout: result.stdout, stderr: result.stderr };
   }
 
@@ -231,6 +237,8 @@ export async function pullFileFromRemote(options: {
   scpAvailable: boolean;
   /** Cap the transfer in KiB/s. Omitted/null = unlimited. */
   bandwidthLimitKbps?: number | null;
+  /** Abort the transfer (run cancelled); the child process is killed. */
+  signal?: AbortSignal;
 }): Promise<{
   method: 'rsync' | 'scp';
   stdout: string;
@@ -246,7 +254,8 @@ export async function pullFileFromRemote(options: {
         destinationPath: options.localPath,
         rsh,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
-      })
+      }),
+      { signal: options.signal }
     );
     return { method: 'rsync', stdout: result.stdout, stderr: result.stderr };
   }
@@ -254,16 +263,19 @@ export async function pullFileFromRemote(options: {
   if (options.scpAvailable) {
     const { ensureKnownHostsFile } = await import('./known-hosts');
     const knownHostsPath = await ensureKnownHostsFile();
-    const result = await runScp([
-      ...buildScpArgv({
-        port: options.port,
-        keyPath: options.identityKeyPath,
-        knownHostsPath,
-        bandwidthLimitKbps: options.bandwidthLimitKbps,
-      }),
-      remoteSource,
-      options.localPath,
-    ]);
+    const result = await runScp(
+      [
+        ...buildScpArgv({
+          port: options.port,
+          keyPath: options.identityKeyPath,
+          knownHostsPath,
+          bandwidthLimitKbps: options.bandwidthLimitKbps,
+        }),
+        remoteSource,
+        options.localPath,
+      ],
+      { signal: options.signal }
+    );
     return { method: 'scp', stdout: result.stdout, stderr: result.stderr };
   }
 

@@ -19,6 +19,7 @@ import {
   detailActionSecondaryClassName,
 } from "@/components/ui/detail-actions"
 import { LoadingButton } from "@/components/ui/loading-button"
+import { CancelRunButton } from "@/components/history-cancel-button"
 import { QueryState } from "@/components/ui/query-state"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
 import {
@@ -262,6 +263,7 @@ function RunningRunBanner({
       >
         View log
       </Link>
+      <CancelRunButton historyId={run.id} />
     </div>
   )
 }

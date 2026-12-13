@@ -170,7 +170,12 @@ const gitRunError = describeGitRunError;
 
 async function runGit(
   args: string[],
-  options: { env?: NodeJS.ProcessEnv; cwd?: string; timeoutMs?: number }
+  options: {
+    env?: NodeJS.ProcessEnv;
+    cwd?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }
 ): Promise<{ stdout: string; stderr: string }> {
   const timeoutMs = options.timeoutMs ?? GIT_DEFAULT_TIMEOUT_MS;
   try {
@@ -179,6 +184,7 @@ async function runGit(
       cwd: options.cwd,
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
+      ...(options.signal ? { signal: options.signal } : {}),
     });
     return { stdout: stdout || '', stderr: stderr || '' };
   } catch (error) {
@@ -222,6 +228,8 @@ export async function packGitMirror(options: {
   url: string;
   keyContent?: string | null;
   archiveBaseName: string;
+  /** Abort the clone/tar (run cancelled). */
+  signal?: AbortSignal;
 }): Promise<GitMirrorPackResult> {
   const parsed = parseGitUrl(options.url);
   if (parsed.scheme === 'ssh' && !options.keyContent?.trim()) {
@@ -236,9 +244,11 @@ export async function packGitMirror(options: {
   const { env, cleanup } = await prepareGitEnv(parsed, options.keyContent);
 
   try {
+    options.signal?.throwIfAborted();
     await runGit(['clone', '--mirror', '--quiet', parsed.url, mirrorDir], {
       env,
       timeoutMs: gitCallTimeout('clone'),
+      signal: options.signal,
     });
 
     const refs = await runGit(['--git-dir', mirrorDir, 'show-ref'], { env });
@@ -247,8 +257,11 @@ export async function packGitMirror(options: {
       .map((line) => line.trim())
       .filter(Boolean).length;
 
+    options.signal?.throwIfAborted();
     try {
-      await execFileAsync('tar', ['-czf', localPath, '-C', tmpDir, 'mirror.git']);
+      await execFileAsync('tar', ['-czf', localPath, '-C', tmpDir, 'mirror.git'], {
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
     } catch (error) {
       throw error instanceof Error ? error : new Error(String(error));
     }

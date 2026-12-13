@@ -1,6 +1,7 @@
 "use client"
 
 import { HistoryRestoreButton } from "@/components/history-restore-button"
+import { CancelRunButton } from "@/components/history-cancel-button"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -253,6 +254,7 @@ function HistoryEntryActions({
   className?: string
 }) {
   const showRestore = canRestoreBackup(restoreEligibilityFromHistory(item))
+  const isRunning = item.status === "running"
   const deleteCopy = historyDeleteCopy({
     artifactPath: item.artifactPath,
     artifactRemoved: item.artifactRemoved,
@@ -260,6 +262,7 @@ function HistoryEntryActions({
   })
   return (
     <div className={cn("flex flex-wrap items-center gap-1", className)}>
+      {isRunning ? <CancelRunButton historyId={item.id} /> : null}
       {showRestore && <HistoryRestoreButton entry={item} />}
       <Button variant="ghost" size="sm" asChild>
         <Link href={historyDetailHref(item.id, returnQuery)}>

@@ -40,6 +40,7 @@ const WRITE_TOOLS = [
   'update_backup',
   'delete_backup',
   'run_backup',
+  'cancel_run',
   'toggle_backup',
   'restore_history',
   'create_server',

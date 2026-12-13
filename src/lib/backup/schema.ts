@@ -92,6 +92,13 @@ const backupConfigFields = {
         .nullable()
     )
     .optional(),
+  /** Optional wall-clock limit in minutes (1–10080); null/omitted = no limit. */
+  runTimeoutMinutes: z
+    .preprocess(
+      (v) => (v === null || v === '' ? null : v),
+      z.coerce.number().int().min(1).max(10080).nullable()
+    )
+    .optional(),
   enableVersioning: z.boolean(),
   versionsToKeep: z.coerce.number().min(1).max(100).nullable().optional(),
   /** 'count' keeps the newest N; 'gfs' keeps newest per day/week/month. */
@@ -120,6 +127,7 @@ const backupConfigObjectSchema = z.object({
   enableEncryption: backupConfigFields.enableEncryption.default(false),
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
   bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
+  runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
   enableVersioning: backupConfigFields.enableVersioning.default(false),
   versionsToKeep: backupConfigFields.versionsToKeep.default(5),
   versionRetentionMode: backupConfigFields.versionRetentionMode.default('count'),

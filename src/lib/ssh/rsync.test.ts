@@ -6,8 +6,11 @@ import {
   buildRsyncCommand,
   buildScpArgv,
   remotePathShellWord,
+  runRsync,
+  runScp,
   shellSingleQuote,
   sshUserHost,
+  withTransferSshKeepalive,
 } from './rsync';
 
 describe('shellSingleQuote', () => {
@@ -127,6 +130,49 @@ describe('buildScpArgv', () => {
 
   test('omits -l without a limit', () => {
     expect(buildScpArgv(base)).not.toContain('-l');
+  });
+});
+
+describe('runRsync / runScp abort signals', () => {
+  test('an already-aborted signal refuses to start the child', async () => {
+    const controller = new AbortController();
+    controller.abort(new Error('cancelled'));
+    await expect(runRsync(['--version'], { signal: controller.signal })).rejects.toBeTruthy();
+    await expect(runScp([], { signal: controller.signal })).rejects.toBeTruthy();
+  });
+});
+
+describe('transfer SSH keepalives', () => {
+  const base = { port: 22, keyPath: '/tmp/key', knownHostsPath: '/tmp/known_hosts' };
+
+  test('scp argv carries connect and server-alive limits', () => {
+    const argv = buildScpArgv(base);
+    for (const option of [
+      'ConnectTimeout=20',
+      'ServerAliveInterval=30',
+      'ServerAliveCountMax=6',
+    ]) {
+      expect(argv).toContain(option);
+    }
+    expect(argv.filter((arg) => arg === '-o').length).toBeGreaterThanOrEqual(3);
+  });
+
+  test('keeps options that are already set instead of duplicating them', () => {
+    const argv = withTransferSshKeepalive([
+      'ssh',
+      '-o',
+      'ServerAliveInterval=15',
+      '-o',
+      'ConnectTimeout=5',
+    ]);
+    expect(
+      argv.filter((arg) => arg === 'ServerAliveInterval=15').length
+    ).toBe(1);
+    expect(argv).not.toContain('ServerAliveInterval=30');
+    expect(argv).not.toContain('ConnectTimeout=20');
+    expect(argv).toContain('ConnectTimeout=5');
+    // The one missing option is still appended.
+    expect(argv).toContain('ServerAliveCountMax=6');
   });
 });
 

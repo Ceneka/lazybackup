@@ -61,6 +61,8 @@ export interface Backup {
   deleteExtraneous?: boolean
   /** Optional transfer cap in KiB/s; null/undefined = unlimited. */
   bandwidthLimitKbps?: number | null
+  /** Optional wall-clock limit in minutes; null/undefined = no limit. */
+  runTimeoutMinutes?: number | null
   enableVersioning?: boolean
   versionsToKeep?: number
   versionRetentionMode?: 'count' | 'gfs' | null

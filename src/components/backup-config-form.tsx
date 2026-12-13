@@ -672,6 +672,8 @@ export function backupToFormData(backup: Backup): BackupFormData {
         : Boolean(backup.enableEncryption) || backup.destinationKind === "peer",
     deleteExtraneous: Boolean(backup.deleteExtraneous),
     bandwidthLimitMbps: formatBandwidthLimitInput(backup.bandwidthLimitKbps),
+    runTimeoutMinutes:
+      backup.runTimeoutMinutes != null ? String(backup.runTimeoutMinutes) : "",
     // Peer destinations must keep old runs restorable: versioning is forced on.
     enableVersioning: Boolean(backup.enableVersioning) || backup.destinationKind === "peer",
     versionsToKeep: backup.versionsToKeep ?? 5,
@@ -1203,6 +1205,8 @@ export function BackupConfigForm({
         return "retentionMinKeep"
       case "bandwidthLimitKbps":
         return "bandwidthLimit"
+      case "runTimeoutMinutes":
+        return "runTimeoutMinutes"
       default:
         return null
     }
@@ -1243,6 +1247,7 @@ export function BackupConfigForm({
       retentionMinKeep: "Retention min keep",
       versionsToKeep: "Versions to keep",
       bandwidthLimitKbps: "Bandwidth limit",
+      runTimeoutMinutes: "Run time limit",
       versionRetentionMode: "Version retention",
       gfsKeepDaily: "Daily versions",
       gfsKeepWeekly: "Weekly versions",
@@ -2916,6 +2921,33 @@ export function BackupConfigForm({
             for unlimited.
           </p>
         </div>
+
+        <div className="space-y-1">
+          <label htmlFor="runTimeoutMinutes" className="block text-sm font-medium">
+            Run time limit
+          </label>
+          <div className="flex items-center gap-2">
+            <input
+              id="runTimeoutMinutes"
+              type="number"
+              min={1}
+              max={10080}
+              step="1"
+              className={`${inputClass} sm:w-32`}
+              placeholder="No limit"
+              value={formData.runTimeoutMinutes}
+              onChange={(e) => updateField("runTimeoutMinutes", e.target.value)}
+              aria-invalid={Boolean(fieldError("runTimeoutMinutes"))}
+            />
+            <span className="text-sm text-muted-foreground">minutes</span>
+          </div>
+          <FieldError message={fieldError("runTimeoutMinutes")} />
+          <p className="text-xs text-muted-foreground">
+            Optional. Stops a run that takes longer than this (1–10080 minutes) and marks
+            it failed with a time-limit message. Leave empty so a hung transfer keeps
+            retrying until SSH keepalives give up (about 3 minutes of silence).
+          </p>
+        </div>
       </div>
 
       <div className="flex justify-end gap-2 pt-2">
@@ -2958,6 +2990,8 @@ export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
     enableEncryption: Boolean(parent.enableEncryption),
     deleteExtraneous: false,
     bandwidthLimitMbps: formatBandwidthLimitInput(parent.bandwidthLimitKbps),
+    runTimeoutMinutes:
+      parent.runTimeoutMinutes != null ? String(parent.runTimeoutMinutes) : "",
     enableVersioning: Boolean(parent.enableVersioning),
     versionsToKeep: parent.versionsToKeep ?? 5,
     versionRetentionMode: parent.versionRetentionMode === "gfs" ? "gfs" : "count",
@@ -3000,6 +3034,7 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     enableEncryption: false,
     deleteExtraneous: false,
     bandwidthLimitMbps: "",
+    runTimeoutMinutes: "",
     enableVersioning: false,
     versionsToKeep: 5,
     versionRetentionMode: "count",

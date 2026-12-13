@@ -303,6 +303,19 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
     )
 
     server.registerTool(
+      'cancel_run',
+      {
+        title: 'Cancel running backup',
+        description:
+          'Stop a running backup or linked copy. It ends failed with "Cancelled by user" and does not fire the failure webhook. Use get_history/list_history to find a running historyId.',
+        inputSchema: z.object({
+          id: z.string().describe('History entry id of the running run'),
+        }),
+      },
+      async ({ id }) => ops.cancelRunOp(c, id)
+    )
+
+    server.registerTool(
       'toggle_backup',
       {
         title: 'Toggle backup',

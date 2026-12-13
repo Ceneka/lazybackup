@@ -17,6 +17,12 @@ Unknown `/api/*` paths return JSON `404 { error }`. Unsupported methods on **sta
 `405 { error }` with an `Allow` header, and `OPTIONS` returns `204` + `Allow`; routes with dynamic
 segments keep Next.js's default empty `405`.
 
+`POST /api/history/:id/cancel` stops a run that is active in **this process** (404 when the row is not
+running here — e.g. after a restart or from another instance — and 409 when it already finished). The run
+ends failed with `Cancelled by user`, no failure webhook fires, and a linked copy of a cancelled parent does
+not run. Runs also stop on their own when the backup's optional `runTimeoutMinutes` (1–10080) is exceeded;
+that failure *does* fire the failure webhook.
+
 ## CSRF and request rules
 
 Cookie-authenticated mutations are same-origin only. The server rejects `POST`/`PUT`/`PATCH`/`DELETE` when the browser says `Sec-Fetch-Site` is cross-site/same-site, or (without that header) when an `Origin` host does not match the host the instance is served on (`AUTH_PUBLIC_URL`, then `X-Forwarded-Host` when `AUTH_TRUST_PROXY=true`, then `Host`). Bearer API tokens are exempt because they are not ambient credentials. API mutations that carry a body must use `Content-Type: application/json` (bodyless calls such as `POST /api/backups/:id/run` are unaffected).

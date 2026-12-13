@@ -39,6 +39,11 @@ mock.module('./history', () => ({
 
 const { executeBackup } = await import(`./index.ts?real=${Date.now()}`);
 import type { BackupConfigWithEndpoints } from './index';
+import {
+  acquireRunControl,
+  cancelRun,
+  triggerRunTimeout,
+} from './run-control';
 
 function baseLocalConfig(
   overrides: Partial<BackupConfigWithEndpoints> & {
@@ -385,5 +390,65 @@ describe('executeBackup', () => {
     const successStats = updateSuccess.mock.calls[0][1] as { logOutput?: string };
     expect(successStats.logOutput).toContain('Pre-Backup Commands');
     expect(successStats.logOutput).toContain('exit code: 0');
+  });
+
+  test('a user-cancelled run fails with "Cancelled by user" and skips the failure webhook', async () => {
+    const sourceDir = path.join(tmpRoot, 'cancel-src');
+    const destDir = path.join(tmpRoot, 'cancel-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'hello.txt'), 'hello world');
+
+    const config = baseLocalConfig({
+      sourcePath: sourceDir,
+      destinationPath: destDir,
+    });
+
+    const handle = acquireRunControl('hist-user-cancel');
+    try {
+      expect(cancelRun('hist-user-cancel')).toBe(true);
+      await expect(executeBackup(config, 'hist-user-cancel')).rejects.toThrow(
+        'Cancelled by user'
+      );
+    } finally {
+      handle.finish();
+    }
+
+    expect(updateSuccess).not.toHaveBeenCalled();
+    expect(updateFailure).toHaveBeenCalledTimes(1);
+    const [historyId, message, options] = updateFailure.mock.calls[0];
+    expect(historyId).toBe('hist-user-cancel');
+    expect(message).toBe('Cancelled by user');
+    expect(options?.notify).toBe(false);
+    expect(options?.logOutput).toContain('Cancelled by user');
+    // Nothing landed.
+    expect(await fs.readdir(destDir).catch(() => [])).toEqual([]);
+  });
+
+  test('a run stopped by its time limit keeps the failure webhook', async () => {
+    const sourceDir = path.join(tmpRoot, 'timeout-src');
+    const destDir = path.join(tmpRoot, 'timeout-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'hello.txt'), 'hello world');
+
+    const config = baseLocalConfig({
+      sourcePath: sourceDir,
+      destinationPath: destDir,
+    });
+
+    const handle = acquireRunControl('hist-timeout', { timeoutMinutes: 5 });
+    try {
+      expect(triggerRunTimeout('hist-timeout')).toBe(true);
+      await expect(executeBackup(config, 'hist-timeout')).rejects.toThrow(
+        'Cancelled: run exceeded its time limit of 5 min'
+      );
+    } finally {
+      handle.finish();
+    }
+
+    expect(updateSuccess).not.toHaveBeenCalled();
+    expect(updateFailure).toHaveBeenCalledTimes(1);
+    const [, message, options] = updateFailure.mock.calls[0];
+    expect(message).toBe('Cancelled: run exceeded its time limit of 5 min');
+    expect(options?.notify).toBe(true);
   });
 });

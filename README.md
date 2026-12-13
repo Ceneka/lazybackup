@@ -63,6 +63,7 @@ The image is multi-arch (`amd64`, `arm64`). `:latest` follows the
 - **Linked copies (3-2-1).** After each successful run, copy its output to a second destination — local, SSH server, S3 or a friend's disk — with its own retention, history and restore. A failing copy never affects the parent.
 - **Verified archives.** Packed archives are stream-tested before encryption or upload; S3 uploads carry a SHA-256 checksum and are re-checked, and files pushed over SSH are re-hashed on the destination.
 - **Bandwidth limit.** Optional per-backup cap in MB/s so a run does not saturate your upload link; restores are never throttled.
+- **Cancel and time limits.** Stop a hung or unwanted run from History, or set an optional per-backup run time limit; cancelled runs fail cleanly without paging, and SSH keepalives fail a blackholed transfer instead of hanging.
 - **Prometheus metrics.** `GET /api/metrics` exposes backup health (last run, failures, overdue, sizes) in Prometheus text format for alerting.
 - **One-click restore.** Restore paths, volumes, databases and Git mirrors from History, back to the source or onto a different host.
 - **Encryption.** Optional [age](https://age-encryption.org) encryption with a key vault and recovery recipients.

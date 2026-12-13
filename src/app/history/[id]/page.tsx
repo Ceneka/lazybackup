@@ -1,6 +1,7 @@
 "use client"
 
 import { HistoryDownloadButton } from "@/components/history-download-button"
+import { CancelRunButton } from "@/components/history-cancel-button"
 import {
   HistoryRestoreButton,
   type HistoryRestoreResult,
@@ -283,6 +284,11 @@ export default function HistoryDetailPage() {
           </Link>
         </Button>
         <h1 className="text-3xl font-bold">Backup Details</h1>
+        {isRunning ? (
+          <div className="ml-auto">
+            <CancelRunButton historyId={id} />
+          </div>
+        ) : null}
       </div>
 
       <QueryState
