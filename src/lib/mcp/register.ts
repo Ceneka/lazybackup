@@ -176,6 +176,29 @@ export function registerLazyBackupTools(
   )
 
   server.registerTool(
+    'preview_retention',
+    {
+      title: 'Preview retention',
+      description:
+        'Read-only: list the destination with the same listing code retention uses and report which versions/files a policy would keep or delete, with the rule that keeps each one. Allowed for read_only tokens. Optional overrides preview unsaved changes (same validation as saving).',
+      inputSchema: z.object({
+        id: z.string().describe('Backup config id'),
+        enableVersioning: z.boolean().optional(),
+        versionsToKeep: z.number().min(1).max(100).nullable().optional(),
+        versionRetentionMode: z.enum(['count', 'gfs']).optional(),
+        gfsKeepDaily: z.number().int().min(0).max(1000).nullable().optional(),
+        gfsKeepWeekly: z.number().int().min(0).max(1000).nullable().optional(),
+        gfsKeepMonthly: z.number().int().min(0).max(1000).nullable().optional(),
+        enableFileRetention: z.boolean().optional(),
+        retentionMaxAge: z.number().min(1).max(3650).nullable().optional(),
+        retentionMaxAgeUnit: z.enum(['days', 'months']).nullable().optional(),
+        retentionMinKeep: z.number().min(1).max(10000).nullable().optional(),
+      }),
+    },
+    async ({ id, ...overrides }) => ops.previewRetentionOp(c, id, overrides)
+  )
+
+  server.registerTool(
     'list_history',
     {
       title: 'List history',

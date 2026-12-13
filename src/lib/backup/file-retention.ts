@@ -42,6 +42,36 @@ export function selectFilesToDelete(
     nowMs?: number;
   }
 ): string[] {
+  return planFileRetention(files, options).delete;
+}
+
+export type FileRetentionPlanItem = {
+  name: string;
+  mtimeMs: number;
+  keep: boolean;
+  reasons: string[];
+};
+
+export type FileRetentionPlan = {
+  /** Newest first. */
+  items: FileRetentionPlanItem[];
+  delete: string[];
+};
+
+/**
+ * Same age + min-keep selection as `selectFilesToDelete`, with the reason each
+ * surviving file is kept. Cleanup and the retention preview share this so the
+ * preview delete set is exactly what a run would remove.
+ */
+export function planFileRetention(
+  files: FileCandidate[],
+  options: {
+    maxAge: number;
+    unit: RetentionAgeUnit;
+    minKeep: number;
+    nowMs?: number;
+  }
+): FileRetentionPlan {
   const minKeep = Math.max(0, options.minKeep);
   const now = options.nowMs ?? Date.now();
   const cutoff = now - maxAgeToMs(options.maxAge, options.unit);
@@ -51,9 +81,24 @@ export function selectFilesToDelete(
     sortedNewestFirst.slice(0, minKeep).map((file) => file.name)
   );
 
-  return sortedNewestFirst
-    .filter((file) => !protectedNames.has(file.name) && file.mtimeMs < cutoff)
-    .map((file) => file.name);
+  const items = sortedNewestFirst.map((file) => {
+    const withinNewest = protectedNames.has(file.name);
+    const keep = withinNewest || file.mtimeMs >= cutoff;
+    const reasons: string[] = [];
+    if (keep) {
+      reasons.push(
+        withinNewest
+          ? `within newest ${minKeep}`
+          : `younger than ${options.maxAge} ${options.unit}`
+      );
+    }
+    return { name: file.name, mtimeMs: file.mtimeMs, keep, reasons };
+  });
+
+  return {
+    items,
+    delete: items.filter((item) => !item.keep).map((item) => item.name),
+  };
 }
 
 export type PeerObjectCandidate = {
@@ -73,6 +118,57 @@ export function relativeKeyUnderPrefix(key: string, prefix: string): string | nu
   return null;
 }
 
+export type PeerTopLevelArtifact = {
+  key: string;
+  name: string;
+  mtimeMs: number;
+};
+
+/** Artifact files directly under a peer prefix (shared by cleanup and preview). */
+export function listPeerTopLevelArtifacts(
+  objects: PeerObjectCandidate[],
+  prefix: string
+): PeerTopLevelArtifact[] {
+  const topLevel: PeerTopLevelArtifact[] = [];
+  for (const obj of objects) {
+    const rel = relativeKeyUnderPrefix(obj.key, prefix);
+    if (rel == null || rel.length === 0 || rel.includes('/')) continue;
+    if (!isBackupArtifactFileName(rel)) continue;
+    topLevel.push({ key: obj.key, name: rel, mtimeMs: obj.mtimeMs });
+  }
+  return topLevel;
+}
+
+export type PeerVersionGroup = {
+  name: string;
+  keys: string[];
+  lastModifiedMs: number;
+};
+
+/** Timestamp version folders directly under a peer prefix. */
+export function groupPeerVersionCandidates(
+  objects: PeerObjectCandidate[],
+  prefix: string
+): PeerVersionGroup[] {
+  const byVersion = new Map<string, { keys: string[]; lastModifiedMs: number }>();
+  for (const obj of objects) {
+    const rel = relativeKeyUnderPrefix(obj.key, prefix);
+    if (rel == null || !rel.includes('/')) continue;
+    const versionName = rel.slice(0, rel.indexOf('/'));
+    if (!PEER_VERSION_DIR_RE.test(versionName)) continue;
+    const group = byVersion.get(versionName) ?? { keys: [], lastModifiedMs: 0 };
+    group.keys.push(obj.key);
+    group.lastModifiedMs = Math.max(group.lastModifiedMs, obj.mtimeMs);
+    byVersion.set(versionName, group);
+  }
+
+  return [...byVersion.entries()].map(([name, group]) => ({
+    name,
+    keys: group.keys,
+    lastModifiedMs: group.lastModifiedMs,
+  }));
+}
+
 /**
  * Age + min-keep retention for peer objects directly under a prefix
  * (same semantics as S3 dump-folder cleanup).
@@ -87,14 +183,7 @@ export function selectPeerKeysForFileRetention(
     nowMs?: number;
   }
 ): string[] {
-  const topLevel: Array<{ key: string; name: string; mtimeMs: number }> = [];
-  for (const obj of objects) {
-    const rel = relativeKeyUnderPrefix(obj.key, prefix);
-    if (rel == null || rel.length === 0 || rel.includes('/')) continue;
-    if (!isBackupArtifactFileName(rel)) continue;
-    topLevel.push({ key: obj.key, name: rel, mtimeMs: obj.mtimeMs });
-  }
-
+  const topLevel = listPeerTopLevelArtifacts(objects, prefix);
   const toDeleteNames = new Set(
     selectFilesToDelete(
       topLevel.map((file) => ({ name: file.name, mtimeMs: file.mtimeMs })),
@@ -115,23 +204,7 @@ export function selectPeerKeysForVersionRetention(
   retention: VersionRetentionInput,
   options: { timeZone?: string; protectedVersions?: Iterable<string> } = {}
 ): string[] {
-  const byVersion = new Map<string, { keys: string[]; lastModifiedMs: number }>();
-  for (const obj of objects) {
-    const rel = relativeKeyUnderPrefix(obj.key, prefix);
-    if (rel == null || !rel.includes('/')) continue;
-    const versionName = rel.slice(0, rel.indexOf('/'));
-    if (!PEER_VERSION_DIR_RE.test(versionName)) continue;
-    const group = byVersion.get(versionName) ?? { keys: [], lastModifiedMs: 0 };
-    group.keys.push(obj.key);
-    group.lastModifiedMs = Math.max(group.lastModifiedMs, obj.mtimeMs);
-    byVersion.set(versionName, group);
-  }
-
-  const versions = [...byVersion.entries()].map(([name, group]) => ({
-    name,
-    keys: group.keys,
-    lastModifiedMs: group.lastModifiedMs,
-  }));
+  const versions = groupPeerVersionCandidates(objects, prefix);
   if (versions.length === 0) return [];
 
   const toDelete = new Set(

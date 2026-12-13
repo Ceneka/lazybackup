@@ -27,6 +27,7 @@ import {
 import { useS3Profiles, type S3Profile } from "@/lib/hooks/useS3Profiles"
 import { useEncryption } from "@/lib/hooks/useEncryption"
 import { PeerPresence } from "@/components/peer/peer-presence"
+import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
 import { friendPossessive } from "@/lib/peer/friend-copy"
 import {
   AlertTriangleIcon,
@@ -2968,6 +2969,31 @@ export function BackupConfigForm({
                 </p>
               </div>
             </div>
+          </div>
+        )}
+
+        {mode === "edit" && excludeBackupId && (
+          <div className="flex flex-wrap items-center gap-2">
+            <RetentionPreviewButton
+              backupId={excludeBackupId}
+              label="Preview what retention would delete"
+              overrides={{
+                enableVersioning: versioningOn,
+                versionsToKeep: formData.versionsToKeep,
+                versionRetentionMode: formData.versionRetentionMode,
+                gfsKeepDaily: formData.gfsKeepDaily,
+                gfsKeepWeekly: formData.gfsKeepWeekly,
+                gfsKeepMonthly: formData.gfsKeepMonthly,
+                enableFileRetention: formData.enableFileRetention,
+                retentionMaxAge: formData.retentionMaxAge,
+                retentionMaxAgeUnit: formData.retentionMaxAgeUnit,
+                retentionMinKeep: formData.retentionMinKeep,
+              }}
+            />
+            <p className="text-xs text-muted-foreground">
+              Lists the saved destination and shows the keep/delete split for these values.
+              Reads only — nothing is deleted.
+            </p>
           </div>
         )}
 

@@ -3,10 +3,14 @@ import * as os from 'os';
 import * as path from 'path';
 import {
   normalizeVersionRetention,
-  selectVersionsToKeep,
+  selectVersionsToKeepWithReasons,
+  sortVersionCandidatesNewestFirst,
+  versionCalendar,
   type VersionCandidate,
   type VersionRetentionInput,
+  type VersionRetentionPolicy,
 } from './gfs-retention';
+import { DEFAULT_TIMEZONE } from '@/lib/cron/format';
 import {
   compareVersionDirNames,
   formatVersionDirName,
@@ -32,8 +36,137 @@ export type VersionDirRetentionOptions = {
 
 export type VersionDirCandidate = string | VersionCandidate;
 
+export type VersionRetentionPlanItem = {
+  name: string;
+  /** Calendar day carried by the folder name (YYYY-MM-DD), when parseable. */
+  date: string | null;
+  keep: boolean;
+  /** Why the item survives (`newest`, `daily 2026-12-10`, `within newest 5`, …). */
+  reasons: string[];
+};
+
+export type VersionRetentionPlan = {
+  mode: VersionRetentionPolicy['mode'];
+  /** Newest first. */
+  items: VersionRetentionPlanItem[];
+  keep: string[];
+  delete: string[];
+};
+
 function asVersionCandidate(value: VersionDirCandidate): VersionCandidate {
   return typeof value === 'string' ? { name: value } : value;
+}
+
+function calendarDay(version: VersionCandidate, timeZone: string): string | null {
+  const calendar = versionCalendar(version, timeZone);
+  if (calendar) return calendar.day;
+  const time = version.time;
+  if (time == null) return null;
+  const date = time instanceof Date ? time : new Date(time);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/**
+ * One plan for every retention mode: which versions survive, the total
+ * keep/delete sets and the rule that kept each one. `cleanup*` deletion and the
+ * retention preview both read this, so a preview cannot disagree with a run.
+ */
+export function planVersionRetention(
+  versions: readonly VersionDirCandidate[],
+  retention: VersionRetentionInput,
+  options: VersionDirRetentionOptions = {}
+): VersionRetentionPlan {
+  const policy = normalizeVersionRetention(retention);
+  const timeZone = options.timeZone ?? DEFAULT_TIMEZONE;
+  const candidates = versions
+    .map(asVersionCandidate)
+    .filter((version) => parseVersionDirName(version.name) !== null);
+
+  if (policy.mode === 'count') {
+    return planCountRetention(
+      candidates.map((version) => version.name),
+      policy.versionsToKeep,
+      options.protectedNames,
+      timeZone
+    );
+  }
+
+  const sorted = sortVersionCandidatesNewestFirst(candidates);
+  const kept = selectVersionsToKeepWithReasons(sorted, policy, timeZone);
+  const protectedNames = new Set(options.protectedNames ?? []);
+  const available = new Set(sorted.map((version) => version.name));
+  for (const name of protectedNames) {
+    if (available.has(name) && !kept.has(name)) kept.set(name, ['just written']);
+  }
+  const items = sorted.map((version) => ({
+    name: version.name,
+    date: calendarDay(version, timeZone),
+    keep: kept.has(version.name),
+    reasons: kept.get(version.name) ?? [],
+  }));
+  return {
+    mode: 'gfs',
+    items,
+    keep: items.filter((item) => item.keep).map((item) => item.name),
+    delete: items.filter((item) => !item.keep).map((item) => item.name),
+  };
+}
+
+function planCountRetention(
+  names: readonly string[],
+  versionsToKeep: number,
+  protectedNames: Iterable<string> = [],
+  timeZone: string = DEFAULT_TIMEZONE
+): VersionRetentionPlan {
+  const sorted = names
+    .filter((name) => parseVersionDirName(name) !== null)
+    .sort(compareVersionDirNames)
+    .reverse();
+  const keepLimit = Math.max(0, versionsToKeep);
+  const newest = new Set(sorted.slice(0, keepLimit));
+  const keep = new Set(newest);
+  const protectedSet = new Set(protectedNames);
+  for (const name of protectedSet) {
+    if (sorted.includes(name)) keep.add(name);
+  }
+  const reasonsFor = (name: string): string[] => {
+    const reasons: string[] = [];
+    if (newest.has(name)) reasons.push(`within newest ${keepLimit}`);
+    if (protectedSet.has(name) && !newest.has(name) && keep.has(name)) {
+      reasons.push('just written');
+    }
+    return reasons;
+  };
+  const items = sorted.map((name) => ({
+    name,
+    date: calendarDay({ name }, timeZone),
+    keep: keep.has(name),
+    reasons: reasonsFor(name),
+  }));
+  return {
+    mode: 'count',
+    items,
+    keep: items.filter((item) => item.keep).map((item) => item.name),
+    delete: items.filter((item) => !item.keep).map((item) => item.name),
+  };
+}
+
+/** Version folder names directly under `baseDir`, newest-agnostic. */
+export async function listLocalVersionDirs(
+  baseDir: string
+): Promise<{ exists: boolean; names: string[] }> {
+  const expandedBaseDir = path.resolve(expandHome(baseDir));
+  try {
+    const entries = await fs.readdir(expandedBaseDir, { withFileTypes: true });
+    return {
+      exists: true,
+      names: entries
+        .filter((entry) => entry.isDirectory() && parseVersionDirName(entry.name) !== null)
+        .map((entry) => entry.name),
+    };
+  } catch {
+    return { exists: false, names: [] };
+  }
 }
 
 /**
@@ -46,24 +179,7 @@ export function selectVersionDirNamesToDeleteByPolicy(
   retention: VersionRetentionInput,
   options: VersionDirRetentionOptions = {}
 ): string[] {
-  const policy = normalizeVersionRetention(retention);
-  const versionCandidates = versions
-    .map(asVersionCandidate)
-    .filter((version) => parseVersionDirName(version.name) !== null);
-  const names = versionCandidates.map((version) => version.name);
-
-  if (policy.mode === 'count') {
-    return selectVersionDirNamesToDelete(names, policy.versionsToKeep, options.protectedNames);
-  }
-
-  const keep = new Set(
-    selectVersionsToKeep(versionCandidates, policy, options.timeZone)
-  );
-  const available = new Set(names);
-  for (const name of options.protectedNames ?? []) {
-    if (available.has(name)) keep.add(name);
-  }
-  return names.sort(compareVersionDirNames).reverse().filter((name) => !keep.has(name));
+  return planVersionRetention(versions, retention, options).delete;
 }
 
 /**
@@ -77,18 +193,7 @@ export function selectVersionDirNamesToDelete(
   versionsToKeep: number,
   protectedNames: Iterable<string> = []
 ): string[] {
-  const keep = Math.max(0, versionsToKeep);
-  const versionNames = names.filter((name) => parseVersionDirName(name) !== null);
-  const sorted = [...versionNames].sort(compareVersionDirNames).reverse();
-  const keepSet = new Set(sorted.slice(0, keep));
-  // Normally the current folder is inside the newest `keep` and costs no extra
-  // slot. Only a clock-skewed/future-named folder makes it fall outside; keep
-  // it anyway rather than delete the backup that just finished.
-  const available = new Set(versionNames);
-  for (const name of protectedNames) {
-    if (available.has(name)) keepSet.add(name);
-  }
-  return sorted.filter((name) => !keepSet.has(name));
+  return planCountRetention(names, versionsToKeep, protectedNames).delete;
 }
 
 /**
@@ -167,22 +272,14 @@ export async function cleanupLocalVersionDirs(
 ): Promise<string[]> {
   try {
     const expandedBaseDir = path.resolve(expandHome(baseDir));
-    const exists = await fs
-      .access(expandedBaseDir)
-      .then(() => true)
-      .catch(() => false);
-    if (!exists) {
+    const listing = await listLocalVersionDirs(expandedBaseDir);
+    if (!listing.exists) {
       console.log(`Directory does not exist, skipping cleanup: ${expandedBaseDir}`);
       return [];
     }
 
-    const entries = await fs.readdir(expandedBaseDir, { withFileTypes: true });
-    const versionDirs = entries
-      .filter((entry) => entry.isDirectory() && parseVersionDirName(entry.name) !== null)
-      .map((entry) => entry.name);
-
     const toDelete = selectVersionDirNamesToDeleteByPolicy(
-      versionDirs,
+      listing.names,
       retention,
       options
     );

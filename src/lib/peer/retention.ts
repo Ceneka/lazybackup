@@ -64,7 +64,12 @@ export async function assertPeerArtifactRestorable(
   }
 }
 
-async function listPeerHistoryObjects(
+/**
+ * Objects this config already landed on a peer, from its successful history
+ * (the source retention and the preview both read). Full rows would pull
+ * log_output/config_snapshot, so only the needed columns are selected.
+ */
+export async function listPeerHistoryObjects(
   configId: string,
   peerId: string
 ): Promise<PeerObjectCandidate[]> {

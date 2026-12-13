@@ -53,6 +53,23 @@ export async function createUniqueRemoteVersionDir(
 }
 
 /**
+ * Version folder names directly under `baseDir` on the remote host. A missing
+ * directory lists as empty, exactly like the cleanup path treats it.
+ */
+export async function listRemoteVersionDirNames(
+  ssh: RemoteShell,
+  baseDir: string
+): Promise<string[]> {
+  const list = await ssh.execCommand(
+    `${REMOTE_STANDARD_PATH} ls -1 -- ${remotePathShellWord(baseDir)} 2>/dev/null || true`
+  );
+  return (list.stdout || '')
+    .split('\n')
+    .map((name) => name.trim())
+    .filter((name) => parseVersionDirName(name) !== null);
+}
+
+/**
  * Delete remote version dirs outside the retention policy; returns deleted
  * absolute paths.
  */
@@ -63,13 +80,7 @@ export async function cleanupRemoteVersionDirs(
   protectedNames: Iterable<string> = [],
   timeZone?: string
 ): Promise<string[]> {
-  const list = await ssh.execCommand(
-    `${REMOTE_STANDARD_PATH} ls -1 -- ${remotePathShellWord(baseDir)} 2>/dev/null || true`
-  );
-  const names = (list.stdout || '')
-    .split('\n')
-    .map((name) => name.trim())
-    .filter((name) => parseVersionDirName(name) !== null);
+  const names = await listRemoteVersionDirNames(ssh, baseDir);
   const toDelete = selectVersionDirNamesToDeleteByPolicy(names, retention, {
     protectedNames,
     timeZone,

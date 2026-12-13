@@ -558,6 +558,34 @@ export async function downloadPrefix(
   return { fileCount, totalSize };
 }
 
+export type S3TopLevelArtifact = {
+  key: string;
+  /** Basename of the object key. */
+  name: string;
+  lastModifiedMs: number;
+};
+
+/**
+ * Backup artifact objects directly under a prefix (not nested version dirs),
+ * exactly what age-based file retention considers. Shared with the preview.
+ */
+export async function listS3TopLevelArtifacts(
+  profile: S3ProfileConfig,
+  prefix: string
+): Promise<S3TopLevelArtifact[]> {
+  const objects = await listObjectsUnderPrefix(profile, prefix);
+  const base = normalizeS3Prefix(prefix);
+  const artifacts: S3TopLevelArtifact[] = [];
+  for (const obj of objects) {
+    const rel = base ? obj.key.slice(base.length).replace(/^\//, '') : obj.key;
+    if (rel.length === 0 || rel.includes('/')) continue;
+    const name = path.posix.basename(obj.key);
+    if (!isBackupArtifactFileName(name)) continue;
+    artifacts.push({ key: obj.key, name, lastModifiedMs: obj.lastModifiedMs });
+  }
+  return artifacts;
+}
+
 /**
  * Age-based file retention for objects directly under a prefix (not nested version dirs).
  * Object "name" is the basename of the key.
@@ -571,26 +599,18 @@ export async function cleanupS3FileRetention(
     minKeep: number;
   }
 ): Promise<{ deleted: number; names: string[] }> {
-  const objects = await listObjectsUnderPrefix(profile, prefix);
-  const base = normalizeS3Prefix(prefix);
-  const topLevel = objects.filter((obj) => {
-    const rel = base ? obj.key.slice(base.length).replace(/^\//, '') : obj.key;
-    return rel.length > 0 && !rel.includes('/');
-  });
-
+  const artifacts = await listS3TopLevelArtifacts(profile, prefix);
   const toDeleteNames = selectFilesToDelete(
-    topLevel
-      .filter((obj) => isBackupArtifactFileName(path.posix.basename(obj.key)))
-      .map((obj) => ({
-        name: path.posix.basename(obj.key),
-        mtimeMs: obj.lastModifiedMs,
-      })),
+    artifacts.map((artifact) => ({
+      name: artifact.name,
+      mtimeMs: artifact.lastModifiedMs,
+    })),
     options
   );
   const nameSet = new Set(toDeleteNames);
-  const keys = topLevel
-    .filter((obj) => nameSet.has(path.posix.basename(obj.key)))
-    .map((obj) => obj.key);
+  const keys = artifacts
+    .filter((artifact) => nameSet.has(artifact.name))
+    .map((artifact) => artifact.key);
   const deleted = await deleteObjectsByKeys(profile, keys);
   return { deleted, names: toDeleteNames };
 }
