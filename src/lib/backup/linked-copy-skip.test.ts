@@ -6,6 +6,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import * as realDb from '@/lib/db';
+import * as realHistory from './history';
 import * as schema from '@/lib/db/schema';
 import { backupConfigs, backupHistory } from '@/lib/db/schema';
 import { buildRestoreSnapshot } from './restore-snapshot';
@@ -22,13 +23,24 @@ const testDb = drizzle(client, { schema });
 
 mock.module('@/lib/db', () => ({ db: testDb }));
 
+// Bun module mocks are process-wide and a module keeps the bindings it was
+// first loaded with. In a non-isolated run (CI's Alpine image) an earlier file
+// may already have loaded the runner against a stubbed ./history, so load fresh
+// copies of history and the runner here, both bound to this file's test DB.
+const bust = `linked-copy-skip=${Date.now()}`;
+const freshHistory = await import(`./history.ts?${bust}`);
+mock.module('./history', () => freshHistory);
+mock.module('@/lib/backup/history', () => freshHistory);
+
 const { runMigration } = await import('@/lib/db/migrate');
 const { runLinkedCopyNow, LINKED_COPY_PARENT_RUNNING_SKIP_MESSAGE } = await import(
-  './linked-copy-runner'
+  `./linked-copy-runner.ts?${bust}`
 );
 
 afterAll(async () => {
   mock.module('@/lib/db', () => realDb);
+  mock.module('./history', () => realHistory);
+  mock.module('@/lib/backup/history', () => realHistory);
   if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
   else process.env.DATABASE_URL = previousDatabaseUrl;
   client.close();
