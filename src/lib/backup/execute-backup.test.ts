@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -16,6 +16,15 @@ const updateFailure = mock(
     _options?: { logOutput?: string; configId?: string; backupName?: string }
   ) => ({ id: _historyId })
 );
+
+// Bun module mocks are process-wide: keep the real history module and put it
+// back after this file, or later files (linked-copy-skip, CI's non-isolated
+// Alpine run) get the stub and never write their history rows.
+const realHistory = { ...(await import('./history')) };
+afterAll(() => {
+  mock.module('@/lib/backup/history', () => realHistory);
+  mock.module('./history', () => realHistory);
+});
 
 mock.module('@/lib/backup/history', () => ({
   createBackupHistoryEntry: mock(async (configId: string) => ({
