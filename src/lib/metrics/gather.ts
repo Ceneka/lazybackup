@@ -1,5 +1,6 @@
 import { APP_VERSION } from '@/lib/app-version'
 import { peekBackupStorageStats } from '@/lib/backup/storage-stats'
+import { storageDiskSpace } from '@/lib/maintenance/disk-space'
 import { isBackupOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
 import { backupConfigs, backupHistory, restoreRuns } from '@/lib/db/schema'
@@ -149,6 +150,7 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
   })
 
   const storage = peekBackupStorageStats()
+  const storageDisk = await storageDiskSpace()
 
   return {
     version: APP_VERSION,
@@ -157,5 +159,7 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
     lastRestoreSuccessAtMs: lastRestoreRows[0]
       ? lastRestoreRows[0].startTime.getTime()
       : null,
+    storageFreeBytes: storageDisk?.freeBytes ?? null,
+    storageTotalBytes: storageDisk?.totalBytes ?? null,
   }
 }

@@ -92,6 +92,14 @@ export type DashboardStorage = {
   fileCount: number
   directoryCount: number
   topLevelEntries: number
+  /** Filesystem holding the storage root (null when statfs is unavailable). */
+  disk?: {
+    freeBytes: number
+    totalBytes: number
+    free: string
+    total: string
+    usedPercent: number
+  } | null
   latest?: {
     name: string
     path: string

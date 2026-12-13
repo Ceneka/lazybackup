@@ -1,3 +1,5 @@
+import { diskSpaceLevel, formatDiskBytes } from '@/lib/maintenance/disk-plan'
+
 export type StatusSeverity = 'ok' | 'info' | 'warn' | 'critical'
 
 export type StatusCheck = {
@@ -55,6 +57,11 @@ export type StatusSnapshot = {
     passwordOnlyCount: number
   }
   cookieSecure: boolean
+  /** Free/total bytes for the backup storage root and the host temp dir. */
+  disk?: {
+    storage: { path: string; freeBytes: number | null; totalBytes: number }
+    tmp: { path: string; freeBytes: number | null; totalBytes: number }
+  }
   /** Optional GitHub latest vs running version — info only, never critical. */
   update?: {
     available: boolean
@@ -374,6 +381,66 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       href: '/history',
       linkLabel: 'View restores',
     })
+  }
+
+  // --- Disk space ---
+  if (s.disk) {
+    const storage = s.disk.storage
+    if (storage.freeBytes != null) {
+      const level = diskSpaceLevel(storage.freeBytes, storage.totalBytes)
+      const free = formatDiskBytes(storage.freeBytes)
+      const total = storage.totalBytes > 0 ? formatDiskBytes(storage.totalBytes) : null
+      const share =
+        storage.totalBytes > 0
+          ? `${Math.max(0, Math.round((storage.freeBytes / storage.totalBytes) * 100))}% of ${total}`
+          : `${free} free`
+      const path = storage.path
+      if (level === 'critical') {
+        checks.push({
+          id: 'storage-disk-critical',
+          severity: 'critical',
+          title: 'Backup storage is almost full',
+          detail: `${path} has only ${free} free (${share}). Backups will start failing; free space or lower history retention.`,
+          href: '/settings?tab=general#maintenance',
+          linkLabel: 'Review maintenance',
+        })
+      } else if (level === 'warn') {
+        checks.push({
+          id: 'storage-disk-low',
+          severity: 'warn',
+          title: 'Backup storage is running low',
+          detail: `${path} has ${free} free (${share}). Clean up old runs or enlarge the volume.`,
+          href: '/settings?tab=general#maintenance',
+          linkLabel: 'Review maintenance',
+        })
+      } else {
+        checks.push({
+          id: 'storage-disk-ok',
+          severity: 'ok',
+          title: 'Backup storage has room',
+          detail: `${free} free on ${path}${total ? ` (${share})` : ''}.`,
+          href: '/settings?tab=general#maintenance',
+        })
+      }
+    }
+
+    const tmp = s.disk.tmp
+    if (tmp.freeBytes != null) {
+      const level = diskSpaceLevel(tmp.freeBytes, tmp.totalBytes)
+      if (level !== 'ok') {
+        const free = formatDiskBytes(tmp.freeBytes)
+        checks.push({
+          id: 'tmp-disk-low',
+          severity: level === 'critical' ? 'critical' : 'warn',
+          title:
+            level === 'critical'
+              ? 'Host temp directory is almost full'
+              : 'Host temp directory is running low',
+          detail: `${tmp.path} has ${free} free. Volume/database archives and S3/Bro transfers stage here first.`,
+          href: '/settings?tab=general#maintenance',
+        })
+      }
+    }
   }
 
   // --- Servers ---

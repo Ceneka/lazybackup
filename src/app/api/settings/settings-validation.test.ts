@@ -139,4 +139,34 @@ describe('POST /api/settings webhook validation', () => {
     }
     expect(writes).toHaveLength(2)
   })
+
+  test('validates the history retention settings', async () => {
+    for (const [key, value] of [
+      ['historyRetentionDays', '-1'],
+      ['historyRetentionDays', 'abc'],
+      ['historyRetentionDays', '1.5'],
+      ['historyRetentionDays', '3651'],
+      ['historyKeepPerBackup', '-5'],
+      ['historyKeepPerBackup', '100001'],
+    ] as const) {
+      const response = await POST(request({ key, value }))
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({
+        error: expect.stringContaining(key),
+      })
+    }
+    expect(writes).toHaveLength(0)
+
+    for (const [key, value] of [
+      ['historyRetentionDays', '0'],
+      ['historyRetentionDays', '30'],
+      ['historyRetentionDays', ''],
+      ['historyKeepPerBackup', '0'],
+      ['historyKeepPerBackup', '50'],
+    ] as const) {
+      const response = await POST(request({ key, value }))
+      expect(response.status).toBe(201)
+    }
+    expect(writes).toHaveLength(5)
+  })
 })

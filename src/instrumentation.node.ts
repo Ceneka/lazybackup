@@ -60,6 +60,18 @@ export async function registerNode(): Promise<void> {
   startProvisionalKeySweeper();
 
   console.log('🚀 Initializing server components...');
+  // A crash can leave plaintext archives in os.tmpdir() and aborted local
+  // landings as `.partial` files. Sweep them before any run starts.
+  const { sweepStaleAppTemps } = await import('./lib/maintenance/temp-sweep');
+  const sweptTemps = await sweepStaleAppTemps().catch(() => null);
+  if (
+    sweptTemps &&
+    (sweptTemps.tempDirsRemoved > 0 || sweptTemps.partialFilesRemoved > 0)
+  ) {
+    console.log(
+      `🧹 Removed ${sweptTemps.tempDirsRemoved} stale temp dir(s) and ${sweptTemps.partialFilesRemoved} partial archive(s)`
+    );
+  }
   const { sweepOrphanPeerUploadTemps } = await import('./lib/peer/capped-body');
   const { getPeerIncomingDir } = await import('./lib/peer/storage');
   const swept = await sweepOrphanPeerUploadTemps(undefined, undefined, [
@@ -69,6 +81,10 @@ export async function registerNode(): Promise<void> {
     console.log(`🧹 Removed ${swept} stale peer upload temp dir(s)`);
   }
   await initializeScheduler();
+  // Daily history janitor: retention for old finished runs, log trimming,
+  // WAL checkpoint and an occasional VACUUM. First pass ~5 min after boot.
+  const { startMaintenanceJanitor } = await import('./lib/maintenance/janitor');
+  startMaintenanceJanitor();
   // Opt-in: replay runs missed while the app was down, strictly one at a time.
   // Fire-and-forget so a long catch-up does not block startup.
   const { runMissedBackups } = await import('./lib/scheduler/catch-up');

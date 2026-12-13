@@ -691,6 +691,16 @@ export async function runMigration() {
       CREATE INDEX IF NOT EXISTS idx_backup_history_status_start
         ON backup_history(status, start_time)
     `);
+    // Bro Space retention / recall lookups filter (peer, object, status) and
+    // (peer, status); without these each sync walks the whole queue tables.
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_peer_deletes_peer_key_status
+        ON peer_deletes(peer_id, object_key, status)
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_peer_recalls_peer_status
+        ON peer_recalls(peer_id, status)
+    `);
 
     // --- bandwidth-limit: optional per-backup transfer cap (KiB/s, NULL = unlimited) ---
     // Kept at the end of the column migrations so parallel branches can add

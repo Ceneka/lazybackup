@@ -1,5 +1,6 @@
 import { resolveLocalBackupPath } from "@/lib/backup/destination"
 import { assertLocalDestinationPath } from "@/lib/backup/local-paths"
+import { storageDiskSpace } from "@/lib/maintenance/disk-space"
 import { subscribeBackupEvents } from "@/lib/events/backup-events"
 import { formatBytes } from "@/lib/utils"
 import { readdir, stat } from "fs/promises"
@@ -17,6 +18,15 @@ export type BackupStorageStats = {
   fileCount: number
   directoryCount: number
   topLevelEntries: number
+  /** Filesystem holding the storage root (null when statfs is unavailable). */
+  disk?: {
+    freeBytes: number
+    totalBytes: number
+    free: string
+    total: string
+    /** 0–100, one decimal. */
+    usedPercent: number
+  } | null
   latest?: {
     name: string
     path: string
@@ -147,7 +157,28 @@ export async function getBackupStorageStats(
     fileCount: 0,
     directoryCount: 0,
     topLevelEntries: 0,
+    disk: null,
     latest: null,
+  }
+
+  // Free/total of the filesystem holding the root (cheap statfs; no walk).
+  try {
+    const info = await storageDiskSpace({ storagePath: rootPath })
+    if (info) {
+      const usedPercent =
+        info.totalBytes > 0
+          ? Math.round(((info.totalBytes - info.freeBytes) / info.totalBytes) * 1000) / 10
+          : 0
+      result.disk = {
+        freeBytes: info.freeBytes,
+        totalBytes: info.totalBytes,
+        free: formatBytes(info.freeBytes),
+        total: formatBytes(info.totalBytes),
+        usedPercent,
+      }
+    }
+  } catch {
+    // statfs unavailable: the card simply omits the free/total line.
   }
 
   let rootStat
