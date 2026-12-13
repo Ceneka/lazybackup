@@ -27,6 +27,16 @@ Restore attempts are recorded. `POST /api/history/:id/restore` (and MCP `restore
 `restoreId`; `GET /api/restores?configId=&historyId=&limit=` lists attempts newest first without the
 log, and `GET /api/restores/:id` returns one attempt including its capped `logOutput`.
 
+## Backup command hooks
+
+`backup_configs` carries three optional shell-command fields, each newline-separated:
+
+- `preBackupCommands` runs before the transfer. A non-zero exit fails the run before anything lands.
+- `postBackupCommands` runs on the same host once the artifact landed and retention finished, before the success row is written. A failing command is logged as `Post-backup command failed (exit N): …` and the run stays **successful** (the data is already safe). Bounded by a 5 min budget.
+- `onFailureCommands` runs when the run fails. It is skipped for an operator cancel (`Cancelled by user`) but runs when the time limit fired, is bounded by a 60 s budget, and only adds output to the failed log.
+
+Commands are exported as `LB_BACKUP_ID`, `LB_BACKUP_NAME`, `LB_HISTORY_ID`, `LB_STATUS` (`success`/`failed`), `LB_ARTIFACT` and `LB_ERROR` (one line, max 500 chars; empty on success). S3, Git and `lazybackup_instance` sources skip all three (no shell host / never run code against the packed data), and linked copies never run them. Setting or changing a non-empty value requires a token with `remote_exec`; clearing and leaving it unchanged do not. `GET /api/settings/export` includes the command text as-is.
+
 ## CSRF and request rules
 
 Cookie-authenticated mutations are same-origin only. The server rejects `POST`/`PUT`/`PATCH`/`DELETE` when the browser says `Sec-Fetch-Site` is cross-site/same-site, or (without that header) when an `Origin` host does not match the host the instance is served on (`AUTH_PUBLIC_URL`, then `X-Forwarded-Host` when `AUTH_TRUST_PROXY=true`, then `Host`). Bearer API tokens are exempt because they are not ambient credentials. API mutations that carry a body must use `Content-Type: application/json` (bodyless calls such as `POST /api/backups/:id/run` are unaffected).

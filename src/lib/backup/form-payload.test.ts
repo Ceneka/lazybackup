@@ -18,6 +18,8 @@ function makeFormData(overrides: Partial<BackupFormData> = {}): BackupFormData {
     schedule: '0 2 * * *',
     excludePatterns: '',
     preBackupCommands: '',
+    postBackupCommands: '',
+    onFailureCommands: '',
     dbEngine: 'postgres',
     dbClient: 'native',
     dbContainer: '',
@@ -80,6 +82,60 @@ describe('formDataToPayload preBackupCommands', () => {
         makeFormData({ sourceType: 'lazybackup_instance', preBackupCommands: value })
       ).preBackupCommands
     ).toBeNull();
+  });
+});
+
+describe('formDataToPayload post-backup / on-failure commands', () => {
+  test('empty becomes null so the PUT clears the stored value', () => {
+    const payload = formDataToPayload(
+      makeFormData({ postBackupCommands: '  ', onFailureCommands: '' })
+    );
+    expect(payload.postBackupCommands).toBeNull();
+    expect(payload.onFailureCommands).toBeNull();
+  });
+
+  test('trims and keeps inner newlines', () => {
+    const payload = formDataToPayload(
+      makeFormData({
+        postBackupCommands: '  docker restart app  \n',
+        onFailureCommands: '  /opt/notify.sh\n',
+      })
+    );
+    expect(payload.postBackupCommands).toBe('docker restart app');
+    expect(payload.onFailureCommands).toBe('/opt/notify.sh');
+  });
+
+  test('is omitted for S3 and Git sources, cleared for instance backups', () => {
+    const value = 'echo hi';
+    for (const field of ['postBackupCommands', 'onFailureCommands'] as const) {
+      expect(
+        formDataToPayload(
+          makeFormData({ sourceKind: 's3', sourceS3ProfileId: 's3p1', [field]: value })
+        )[field]
+      ).toBeUndefined();
+      expect(
+        formDataToPayload(
+          makeFormData({ sourceKind: 'git', sourceGitRepoId: 'repo1', [field]: value })
+        )[field]
+      ).toBeUndefined();
+      expect(
+        formDataToPayload(
+          makeFormData({ sourceType: 'lazybackup_instance', [field]: value })
+        )[field]
+      ).toBeNull();
+    }
+  });
+
+  test('is null for linked copies (their commands are never run)', () => {
+    const payload = formDataToPayload(
+      makeFormData({
+        postBackupCommands: 'echo post',
+        onFailureCommands: 'echo fail',
+      }),
+      'parent-1'
+    );
+    expect(payload.postBackupCommands).toBeNull();
+    expect(payload.onFailureCommands).toBeNull();
   });
 });
 

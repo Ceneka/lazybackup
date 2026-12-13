@@ -88,14 +88,19 @@ export {
   RemoteExecPermissionError,
   allowsPasswordSet,
   assertCanBackUpLocalSource,
+  assertCanRetargetLifecycleCommands,
   assertCanRetargetPreBackupCommands,
   assertCanRetargetRestore,
+  assertCanSetLifecycleCommands,
   assertCanSetPreBackupCommands,
   authAllowsAuthorizeKeys,
   authAllowsRemoteExec,
   authAllowsWrite,
   authHasPermission,
   isReadOnlyApiException,
+  LIFECYCLE_COMMAND_FIELDS,
+  lifecycleCommandChangeRequiresRemoteExec,
+  lifecycleRetargetRequiresRemoteExec,
   normalizeApiTokenPermissionsInput,
   parseApiTokenPermissions,
   preBackupChangeRequiresRemoteExec,
@@ -103,6 +108,8 @@ export {
   serializeApiTokenPermissions,
   type ApiTokenPermission,
   type AuthPermissionView,
+  type LifecycleCommandField,
+  type LifecycleCommandValues,
 } from './permissions'
 
 export { writeAuditLog, type AuditActor } from './audit'

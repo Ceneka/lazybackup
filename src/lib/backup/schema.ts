@@ -66,6 +66,10 @@ const backupConfigFields = {
   // cleared. null = clear explicitly, undefined = field omitted (keep stored).
   excludePatterns: z.string().nullable().optional(),
   preBackupCommands: z.string().nullable().optional(),
+  /** Run after a successful run; a non-zero exit is logged, never fails the run. */
+  postBackupCommands: z.string().nullable().optional(),
+  /** Run when a run fails (skipped for an operator cancel, runs on a time limit). */
+  onFailureCommands: z.string().nullable().optional(),
   dbEngine: dbEngineSchema.nullable().optional(),
   dbClient: dbClientSchema.nullable().optional(),
   dbContainer: z.string().nullable().optional(),
@@ -476,6 +480,8 @@ export const backupConfigSchema = backupConfigObjectSchema
         dbUser: null,
         dbPassword: null,
         preBackupCommands: null,
+        postBackupCommands: null,
+        onFailureCommands: null,
         excludePatterns: null,
       };
     }
@@ -529,6 +535,16 @@ export const backupConfigSchema = backupConfigObjectSchema
           ? undefined
           : null
         : data.preBackupCommands,
+      postBackupCommands: isInstance || isGit
+        ? data.postBackupCommands === undefined
+          ? undefined
+          : null
+        : data.postBackupCommands,
+      onFailureCommands: isInstance || isGit
+        ? data.onFailureCommands === undefined
+          ? undefined
+          : null
+        : data.onFailureCommands,
       excludePatterns: isInstance || isDatabase || isGit
         ? data.excludePatterns === undefined
           ? undefined

@@ -85,6 +85,10 @@ export type ExportBackupRow = {
   destinationPath: string
   schedule: string
   excludePatterns?: string | null
+  /** Shell commands (exported as plain config text; they are not secrets by key). */
+  preBackupCommands?: string | null
+  postBackupCommands?: string | null
+  onFailureCommands?: string | null
   /** Optional transfer cap in KiB/s (NULL = unlimited). */
   bandwidthLimitKbps?: number | null
   /** Optional wall-clock limit in minutes (NULL = no limit). */
@@ -183,6 +187,9 @@ export type ConfigExportSnapshot = {
     destinationPath: string
     schedule: string
     excludePatterns: string | null
+    preBackupCommands: string | null
+    postBackupCommands: string | null
+    onFailureCommands: string | null
     bandwidthLimitKbps: number | null
     runTimeoutMinutes: number | null
     copyOfConfigId: string | null
@@ -352,6 +359,9 @@ function exportBackup(row: ExportBackupRow) {
     destinationPath: row.destinationPath,
     schedule: row.schedule,
     excludePatterns: row.excludePatterns ?? null,
+    preBackupCommands: row.preBackupCommands ?? null,
+    postBackupCommands: row.postBackupCommands ?? null,
+    onFailureCommands: row.onFailureCommands ?? null,
     bandwidthLimitKbps: row.bandwidthLimitKbps ?? null,
     runTimeoutMinutes: row.runTimeoutMinutes ?? null,
     copyOfConfigId: row.copyOfConfigId ?? null,

@@ -28,6 +28,8 @@ export type BackupFormData = {
   schedule: string
   excludePatterns: string
   preBackupCommands: string
+  postBackupCommands: string
+  onFailureCommands: string
   dbEngine: "postgres" | "mysql" | "mariadb" | "sqlite"
   dbClient: "native" | "docker"
   dbContainer: string
@@ -61,6 +63,8 @@ export type BackupFormData = {
 export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string | null) {
   const excludePatterns = data.excludePatterns.trim()
   const preBackupCommands = data.preBackupCommands.trim()
+  const postBackupCommands = data.postBackupCommands.trim()
+  const onFailureCommands = data.onFailureCommands.trim()
 
   if (copyOfConfigId) {
     // Copies store only destination/retention settings: the source fields are
@@ -86,6 +90,8 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       schedule: LINKED_COPY_SCHEDULE,
       excludePatterns: null,
       preBackupCommands: null,
+      postBackupCommands: null,
+      onFailureCommands: null,
       dbEngine: null,
       dbClient: null,
       dbContainer: null,
@@ -147,6 +153,18 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
         : data.sourceKind === "s3" || data.sourceKind === "git"
           ? undefined
           : preBackupCommands || null,
+    postBackupCommands:
+      data.sourceType === "lazybackup_instance"
+        ? null
+        : data.sourceKind === "s3" || data.sourceKind === "git"
+          ? undefined
+          : postBackupCommands || null,
+    onFailureCommands:
+      data.sourceType === "lazybackup_instance"
+        ? null
+        : data.sourceKind === "s3" || data.sourceKind === "git"
+          ? undefined
+          : onFailureCommands || null,
     dbEngine: data.sourceType === "database" ? data.dbEngine : null,
     dbClient: data.sourceType === "database" ? data.dbClient : null,
     dbContainer:

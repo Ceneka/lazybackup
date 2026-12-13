@@ -597,7 +597,7 @@ export default function HistoryDetailPage() {
                     <CardContent>
                       <Accordion type="single" collapsible>
                         {(() => {
-                          const { preBackup, transfer, fileRetention } =
+                          const { preBackup, transfer, fileRetention, postBackup, onFailure } =
                             splitBackupLog(query.data.logOutput ?? "")
 
                           return (
@@ -630,6 +630,28 @@ export default function HistoryDetailPage() {
                                   <AccordionContent>
                                     <div className="bg-amber-50 dark:bg-amber-950/40 p-4 rounded border border-amber-200 dark:border-amber-900 whitespace-pre-wrap font-mono text-sm max-h-96 overflow-y-auto">
                                       {fileRetention}
+                                    </div>
+                                  </AccordionContent>
+                                </AccordionItem>
+                              )}
+
+                              {postBackup && (
+                                <AccordionItem value="post-backup">
+                                  <AccordionTrigger>Post-Backup Commands</AccordionTrigger>
+                                  <AccordionContent>
+                                    <div className="bg-emerald-50 dark:bg-emerald-950/40 p-4 rounded border border-emerald-200 dark:border-emerald-900 whitespace-pre-wrap font-mono text-sm max-h-96 overflow-y-auto">
+                                      {postBackup}
+                                    </div>
+                                  </AccordionContent>
+                                </AccordionItem>
+                              )}
+
+                              {onFailure && (
+                                <AccordionItem value="on-failure">
+                                  <AccordionTrigger>On-Failure Commands</AccordionTrigger>
+                                  <AccordionContent>
+                                    <div className="bg-rose-50 dark:bg-rose-950/40 p-4 rounded border border-rose-200 dark:border-rose-900 whitespace-pre-wrap font-mono text-sm max-h-96 overflow-y-auto">
+                                      {onFailure}
                                     </div>
                                   </AccordionContent>
                                 </AccordionItem>

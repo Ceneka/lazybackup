@@ -2,8 +2,8 @@ import { redactBackup } from '@/lib/api/redact';
 import {
   RemoteExecPermissionError,
   assertCanBackUpLocalSource,
-  assertCanRetargetPreBackupCommands,
-  assertCanSetPreBackupCommands,
+  assertCanRetargetLifecycleCommands,
+  assertCanSetLifecycleCommands,
   resolveAuth,
 } from '@/lib/auth';
 import {
@@ -173,11 +173,7 @@ export async function PUT(
     await assertLinkedCopyRules({ ...candidate, copyId: id });
     await assertParentCanKeepCopies({ id, destinationKind: candidate.destinationKind });
 
-    assertCanSetPreBackupCommands(
-      auth,
-      input.preBackupCommands,
-      existing.preBackupCommands
-    );
+    assertCanSetLifecycleCommands(auth, input, existing);
     assertCanBackUpLocalSource(
       auth,
       localSourceChangeRequiresRemoteExec({ previous: existing, next: candidate })
@@ -185,10 +181,10 @@ export async function PUT(
     const sourceEndpointChanged =
       candidate.sourceKind !== existing.sourceKind ||
       candidate.serverId !== existing.serverId;
-    assertCanRetargetPreBackupCommands(
+    assertCanRetargetLifecycleCommands(
       auth,
-      input.preBackupCommands,
-      existing.preBackupCommands,
+      input,
+      existing,
       sourceEndpointChanged
     );
     await assertBackupConfigReferences(candidate);

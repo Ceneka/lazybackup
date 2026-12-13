@@ -46,6 +46,8 @@ export interface Backup {
   overdue?: boolean
   excludePatterns?: string | null
   preBackupCommands?: string | null
+  postBackupCommands?: string | null
+  onFailureCommands?: string | null
   dbEngine?: 'postgres' | 'mysql' | 'mariadb' | 'sqlite' | null
   dbClient?: 'native' | 'docker' | null
   dbContainer?: string | null

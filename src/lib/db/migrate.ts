@@ -731,6 +731,19 @@ export async function runMigration() {
     if (!runTimeoutColumns.includes('run_timeout_minutes')) {
       await db.run(sql`ALTER TABLE backup_configs ADD COLUMN run_timeout_minutes INTEGER`);
     }
+
+    // --- lifecycle-commands: optional post-backup / on-failure hooks ---
+    // Same execution host and skip rule as pre-backup commands. Post-backup
+    // hooks never fail a run that already landed; on-failure hooks only add
+    // context to a failed run (and are skipped for a user cancel).
+    const lifecycleCommandInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const lifecycleCommandColumns = lifecycleCommandInfo.rows.map((row: any) => row.name);
+    if (!lifecycleCommandColumns.includes('post_backup_commands')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN post_backup_commands TEXT`);
+    }
+    if (!lifecycleCommandColumns.includes('on_failure_commands')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN on_failure_commands TEXT`);
+    }
     // --- restore-records: every restore attempt leaves an auditable row ---
     // Written `running` at start and finished in `finally` (route/MCP), so a
     // crash leaves rows for the startup sweep to fail. history_id is nullable

@@ -403,6 +403,71 @@ describe('MCP local source permission', () => {
   })
 })
 
+describe('MCP lifecycle command permission', () => {
+  const noExecCtx = { canWrite: true, canRemoteExec: false } as const
+
+  test('create_backup with postBackupCommands is denied', async () => {
+    const result = await createBackupOp(
+      noExecCtx,
+      pathConfig({ postBackupCommands: 'docker restart app' })
+    )
+
+    expect('isError' in result).toBe(true)
+    if ('isError' in result) {
+      expect(result.content[0]?.text).toMatch(/remote_exec/)
+    }
+  })
+
+  test('create_backup with onFailureCommands is denied', async () => {
+    const result = await createBackupOp(
+      noExecCtx,
+      pathConfig({ onFailureCommands: '/opt/notify.sh' })
+    )
+
+    expect('isError' in result).toBe(true)
+    if ('isError' in result) {
+      expect(result.content[0]?.text).toMatch(/remote_exec/)
+    }
+  })
+
+  test('update_backup with a new onFailureCommands is denied', async () => {
+    configFixture = {
+      ...pathConfig(),
+      id: 'cfg-1',
+      dbPassword: null,
+      instanceBackupPassphrase: null,
+      preBackupCommands: null,
+      postBackupCommands: null,
+      onFailureCommands: null,
+      enabled: false,
+    }
+
+    const result = await updateBackupOp(
+      noExecCtx,
+      'cfg-1',
+      pathConfig({ onFailureCommands: '/opt/notify.sh' })
+    )
+
+    expect('isError' in result).toBe(true)
+    if ('isError' in result) {
+      expect(result.content[0]?.text).toMatch(/remote_exec/)
+    }
+    expect(updates).toHaveLength(0)
+  })
+
+  test('a remote_exec token may set both hooks', async () => {
+    const result = await createBackupOp(
+      ctx,
+      pathConfig({
+        postBackupCommands: 'docker restart app',
+        onFailureCommands: '/opt/notify.sh',
+      })
+    )
+
+    expect('isError' in result).toBe(false)
+  })
+})
+
 describe('MCP restore retarget permission', () => {
   const noExecCtx = { canWrite: true, canRemoteExec: false } as const
 

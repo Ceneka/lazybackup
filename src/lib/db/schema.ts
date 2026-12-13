@@ -124,6 +124,10 @@ export const backupConfigs = sqliteTable('backup_configs', {
   schedule: text('schedule').notNull(), // Cron expression
   excludePatterns: text('exclude_patterns'), // JSON string of patterns to exclude
   preBackupCommands: text('pre_backup_commands'), // Commands to run before backup starts
+  /** Commands to run after a successful run (never fail the backup) */
+  postBackupCommands: text('post_backup_commands'),
+  /** Commands to run when a run fails (skipped for a user cancel) */
+  onFailureCommands: text('on_failure_commands'),
   /** Database dump settings when sourceType === 'database' */
   dbEngine: text('db_engine', { enum: ['postgres', 'mysql', 'mariadb', 'sqlite'] }),
   dbClient: text('db_client', { enum: ['native', 'docker'] }),

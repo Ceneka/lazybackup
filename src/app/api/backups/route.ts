@@ -2,7 +2,7 @@ import { redactBackup } from '@/lib/api/redact';
 import {
   RemoteExecPermissionError,
   assertCanBackUpLocalSource,
-  assertCanSetPreBackupCommands,
+  assertCanSetLifecycleCommands,
   resolveAuth,
 } from '@/lib/auth';
 import {
@@ -129,7 +129,7 @@ export async function POST(request: NextRequest) {
     assertSavableLocalDestination(validatedData);
     await assertLinkedCopyRules(validatedData);
     await assertBackupConfigReferences(validatedData);
-    assertCanSetPreBackupCommands(auth, validatedData.preBackupCommands);
+    assertCanSetLifecycleCommands(auth, validatedData);
     assertCanBackUpLocalSource(
       auth,
       localSourceRequiresRemoteExec(validatedData)

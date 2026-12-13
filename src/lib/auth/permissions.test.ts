@@ -7,14 +7,18 @@ const {
   RESTORE_RETARGET_DENIED,
   RemoteExecPermissionError,
   assertCanBackUpLocalSource,
+  assertCanRetargetLifecycleCommands,
   assertCanRetargetPreBackupCommands,
   assertCanRetargetRestore,
+  assertCanSetLifecycleCommands,
   assertCanSetPreBackupCommands,
   authAllowsAuthorizeKeys,
   authAllowsRemoteExec,
   authAllowsWrite,
   authHasPermission,
   isReadOnlyApiException,
+  lifecycleCommandChangeRequiresRemoteExec,
+  lifecycleRetargetRequiresRemoteExec,
   normalizeApiTokenPermissionsInput,
   parseApiTokenPermissions,
   preBackupChangeRequiresRemoteExec,
@@ -221,6 +225,132 @@ describe('assertCanRetargetPreBackupCommands', () => {
         true
       )
     ).not.toThrow()
+  })
+})
+
+describe('assertCanSetLifecycleCommands', () => {
+  const noExec = {
+    authorized: true,
+    via: 'bearer' as const,
+    apiToken: { permissions: [] },
+  }
+  const exec = {
+    authorized: true,
+    via: 'bearer' as const,
+    apiToken: { permissions: ['remote_exec'] },
+  }
+
+  test('blocks post-backup and on-failure commands for a plain bearer', () => {
+    expect(() =>
+      assertCanSetLifecycleCommands(noExec, { postBackupCommands: 'docker restart app' })
+    ).toThrow(RemoteExecPermissionError)
+    expect(() =>
+      assertCanSetLifecycleCommands(noExec, { onFailureCommands: 'notify.sh' })
+    ).toThrow(RemoteExecPermissionError)
+  })
+
+  test('blocks only the field that changed', () => {
+    expect(() =>
+      assertCanSetLifecycleCommands(
+        noExec,
+        { preBackupCommands: 'echo same', postBackupCommands: 'echo new' },
+        { preBackupCommands: 'echo same', postBackupCommands: null }
+      )
+    ).toThrow(RemoteExecPermissionError)
+    expect(() =>
+      assertCanSetLifecycleCommands(
+        noExec,
+        { preBackupCommands: 'echo same', postBackupCommands: '' },
+        { preBackupCommands: 'echo same', postBackupCommands: 'echo old' }
+      )
+    ).not.toThrow()
+  })
+
+  test('allows unchanged, cleared, omitted and remote_exec edits', () => {
+    expect(() =>
+      assertCanSetLifecycleCommands(
+        noExec,
+        { onFailureCommands: 'notify.sh' },
+        { onFailureCommands: 'notify.sh' }
+      )
+    ).not.toThrow()
+    expect(() =>
+      assertCanSetLifecycleCommands(noExec, { postBackupCommands: null })
+    ).not.toThrow()
+    expect(() => assertCanSetLifecycleCommands(noExec, {})).not.toThrow()
+    expect(() =>
+      assertCanSetLifecycleCommands(exec, { postBackupCommands: 'echo hi' })
+    ).not.toThrow()
+  })
+
+  test('lifecycleCommandChangeRequiresRemoteExec matches the pre-backup rule', () => {
+    expect(lifecycleCommandChangeRequiresRemoteExec('echo hi', null)).toBe(true)
+    expect(lifecycleCommandChangeRequiresRemoteExec('  echo hi\n', 'echo hi')).toBe(false)
+    expect(lifecycleCommandChangeRequiresRemoteExec('', 'echo hi')).toBe(false)
+    expect(lifecycleCommandChangeRequiresRemoteExec(undefined, null)).toBe(false)
+  })
+})
+
+describe('assertCanRetargetLifecycleCommands', () => {
+  const noExec = {
+    authorized: true,
+    via: 'bearer' as const,
+    apiToken: { permissions: [] },
+  }
+
+  test('blocks moving any stored hook to another source host', () => {
+    expect(() =>
+      assertCanRetargetLifecycleCommands(
+        noExec,
+        {},
+        { onFailureCommands: 'notify.sh' },
+        true
+      )
+    ).toThrow(RemoteExecPermissionError)
+    expect(() =>
+      assertCanRetargetLifecycleCommands(
+        noExec,
+        { postBackupCommands: 'docker restart app' },
+        { postBackupCommands: null },
+        true
+      )
+    ).toThrow(RemoteExecPermissionError)
+  })
+
+  test('does not block unchanged endpoints or cleared commands', () => {
+    expect(() =>
+      assertCanRetargetLifecycleCommands(
+        noExec,
+        {},
+        { postBackupCommands: 'docker restart app' },
+        false
+      )
+    ).not.toThrow()
+    expect(() =>
+      assertCanRetargetLifecycleCommands(
+        noExec,
+        { onFailureCommands: '' },
+        { onFailureCommands: 'notify.sh' },
+        true
+      )
+    ).not.toThrow()
+  })
+
+  test('lifecycleRetargetRequiresRemoteExec ignores blank command text', () => {
+    expect(
+      lifecycleRetargetRequiresRemoteExec({
+        incoming: { postBackupCommands: '  ' },
+        existing: { preBackupCommands: null },
+        sourceEndpointChanged: true,
+      })
+    ).toBe(false)
+    expect(
+      lifecycleRetargetRequiresRemoteExec({
+        incoming: {},
+        existing: { onFailureCommands: 'notify.sh' },
+        sourceEndpointChanged: true,
+      })
+    ).toBe(true)
   })
 })
 

@@ -771,6 +771,26 @@ export default function BackupDetailPage() {
                         </dd>
                       </div>
                     )}
+                    {backup.postBackupCommands && (
+                      <div className="min-w-0">
+                        <dt className="text-sm font-medium text-muted-foreground">
+                          Post-Backup Commands
+                        </dt>
+                        <dd className="mt-1 whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono text-sm">
+                          {backup.postBackupCommands}
+                        </dd>
+                      </div>
+                    )}
+                    {backup.onFailureCommands && (
+                      <div className="min-w-0">
+                        <dt className="text-sm font-medium text-muted-foreground">
+                          On-Failure Commands
+                        </dt>
+                        <dd className="mt-1 whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono text-sm">
+                          {backup.onFailureCommands}
+                        </dd>
+                      </div>
+                    )}
                   </DetailFields>
                 }
               actions={

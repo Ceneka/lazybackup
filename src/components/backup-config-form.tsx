@@ -655,6 +655,8 @@ export function backupToFormData(backup: Backup): BackupFormData {
     schedule: backup.schedule,
     excludePatterns: backup.excludePatterns || "",
     preBackupCommands: backup.preBackupCommands || "",
+    postBackupCommands: backup.postBackupCommands || "",
+    onFailureCommands: backup.onFailureCommands || "",
     dbEngine: backup.dbEngine || "postgres",
     dbClient: backup.dbClient || "native",
     dbContainer: backup.dbContainer || "",
@@ -1185,6 +1187,10 @@ export function BackupConfigForm({
         return "excludePatterns"
       case "preBackupCommands":
         return "preBackupCommands"
+      case "postBackupCommands":
+        return "postBackupCommands"
+      case "onFailureCommands":
+        return "onFailureCommands"
       case "instanceBackupPassphrase":
         return "instanceBackupPassphrase"
       case "enableFileRetention":
@@ -1241,6 +1247,8 @@ export function BackupConfigForm({
       dbPort: "Database port",
       excludePatterns: "Exclude patterns",
       preBackupCommands: "Pre-backup commands",
+      postBackupCommands: "Post-backup commands",
+      onFailureCommands: "On-failure commands",
       instanceBackupPassphrase: "Archive passphrase",
       enableFileRetention: "File retention",
       retentionMaxAge: "Retention max age",
@@ -2453,6 +2461,80 @@ export function BackupConfigForm({
           </div>
         )}
 
+        {!isCopyMode &&
+          formData.sourceKind !== "s3" &&
+          formData.sourceKind !== "git" &&
+          formData.sourceType !== "lazybackup_instance" && (
+          <div className="space-y-2">
+            <label htmlFor="postBackupCommands" className="block text-sm font-medium">
+              Post-backup commands
+            </label>
+            <textarea
+              id="postBackupCommands"
+              className={inputClass}
+              value={formData.postBackupCommands}
+              onChange={(e) => updateField("postBackupCommands", e.target.value)}
+              rows={3}
+              placeholder={
+                formData.sourceKind === "local"
+                  ? "Commands run on this host after a successful run"
+                  : "Commands run on the source server after a successful run"
+              }
+              spellCheck={false}
+              aria-invalid={Boolean(fieldError("postBackupCommands"))}
+            />
+            <p className="text-xs text-muted-foreground">
+              Runs only after the artifact landed and retention finished, on the
+              same host as the pre-backup commands. A non-zero exit is logged
+              (<code>Post-backup command failed …</code>) but never fails the
+              backup. Environment:{" "}
+              <code className="break-all">
+                LB_BACKUP_ID LB_BACKUP_NAME LB_HISTORY_ID LB_STATUS LB_ARTIFACT
+                LB_ERROR
+              </code>{" "}
+              (LB_STATUS=success, LB_ERROR empty).
+            </p>
+            <FieldError message={fieldError("postBackupCommands")} />
+          </div>
+        )}
+
+        {!isCopyMode &&
+          formData.sourceKind !== "s3" &&
+          formData.sourceKind !== "git" &&
+          formData.sourceType !== "lazybackup_instance" && (
+          <div className="space-y-2">
+            <label htmlFor="onFailureCommands" className="block text-sm font-medium">
+              On-failure commands
+            </label>
+            <textarea
+              id="onFailureCommands"
+              className={inputClass}
+              value={formData.onFailureCommands}
+              onChange={(e) => updateField("onFailureCommands", e.target.value)}
+              rows={3}
+              placeholder={
+                formData.sourceKind === "local"
+                  ? "Commands run on this host when a run fails"
+                  : "Commands run on the source server when a run fails"
+              }
+              spellCheck={false}
+              aria-invalid={Boolean(fieldError("onFailureCommands"))}
+            />
+            <p className="text-xs text-muted-foreground">
+              Runs when a run fails, on the same host as the pre-backup
+              commands. A run you cancel from History is deliberate and skips
+              these; a run stopped by its time limit still runs them. Output
+              goes to the failed run&apos;s log. Same{" "}
+              <code className="break-all">
+                LB_BACKUP_ID LB_BACKUP_NAME LB_HISTORY_ID LB_STATUS LB_ARTIFACT
+                LB_ERROR
+              </code>{" "}
+              environment (LB_STATUS=failed, LB_ERROR=one-line failure).
+            </p>
+            <FieldError message={fieldError("onFailureCommands")} />
+          </div>
+        )}
+
         {formData.sourceType === "lazybackup_instance" && (
           <div className="space-y-2">
             <label htmlFor="instanceBackupPassphrase" className="block text-sm font-medium">
@@ -3022,6 +3104,8 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     schedule: "0 2 * * *",
     excludePatterns: "",
     preBackupCommands: "",
+    postBackupCommands: "",
+    onFailureCommands: "",
     dbEngine: "postgres",
     dbClient: "native",
     dbContainer: "",

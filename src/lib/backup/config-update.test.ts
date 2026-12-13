@@ -23,6 +23,8 @@ function makeExisting(overrides: Partial<BackupConfigRow> = {}): BackupConfigRow
     schedule: '0 0 * * *',
     excludePatterns: '*.log',
     preBackupCommands: 'echo before',
+    postBackupCommands: 'echo after',
+    onFailureCommands: 'echo failed',
     dbEngine: null,
     dbClient: null,
     dbContainer: null,
@@ -92,10 +94,14 @@ describe('buildBackupConfigUpdate omitted fields', () => {
     const existing = makeExisting({
       excludePatterns: '*.log',
       preBackupCommands: 'echo before',
+      postBackupCommands: 'echo after',
+      onFailureCommands: 'echo failed',
     });
     const { update: patch } = update(existing, { enabled: false });
     expect(patch).not.toHaveProperty('excludePatterns');
     expect(patch).not.toHaveProperty('preBackupCommands');
+    expect(patch).not.toHaveProperty('postBackupCommands');
+    expect(patch).not.toHaveProperty('onFailureCommands');
     expect(patch).not.toHaveProperty('bandwidthLimitKbps');
   });
 });
@@ -114,6 +120,8 @@ describe('buildBackupConfigUpdate explicit fields', () => {
     const { update: patch } = update(existing, {
       excludePatterns: null,
       preBackupCommands: null,
+      postBackupCommands: null,
+      onFailureCommands: null,
       versionsToKeep: null,
       retentionMaxAge: null,
       retentionMaxAgeUnit: null,
@@ -122,6 +130,8 @@ describe('buildBackupConfigUpdate explicit fields', () => {
 
     expect(patch.excludePatterns).toBeNull();
     expect(patch.preBackupCommands).toBeNull();
+    expect(patch.postBackupCommands).toBeNull();
+    expect(patch.onFailureCommands).toBeNull();
     expect(patch.versionsToKeep).toBeNull();
     expect(patch.retentionMaxAge).toBeNull();
     expect(patch.retentionMaxAgeUnit).toBeNull();
@@ -176,6 +186,8 @@ describe('buildBackupConfigUpdate explicit fields', () => {
       enabled: false,
       versionsToKeep: 12,
       preBackupCommands: 'echo next',
+      postBackupCommands: 'echo next after',
+      onFailureCommands: 'echo next failed',
       excludePatterns: 'node_modules',
       retentionMaxAgeUnit: 'months',
     });
@@ -183,6 +195,8 @@ describe('buildBackupConfigUpdate explicit fields', () => {
     expect(patch.enabled).toBe(false);
     expect(patch.versionsToKeep).toBe(12);
     expect(patch.preBackupCommands).toBe('echo next');
+    expect(patch.postBackupCommands).toBe('echo next after');
+    expect(patch.onFailureCommands).toBe('echo next failed');
     expect(patch.excludePatterns).toBe('node_modules');
     expect(patch.retentionMaxAgeUnit).toBe('months');
   });

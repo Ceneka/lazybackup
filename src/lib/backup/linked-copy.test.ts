@@ -534,6 +534,8 @@ describe('backupConfigSchema linked copies', () => {
     expect(parsed.sourcePath).toBe('linked-copy');
     expect(parsed.serverId).toBeNull();
     expect(parsed.preBackupCommands).toBeNull();
+    expect(parsed.postBackupCommands).toBeNull();
+    expect(parsed.onFailureCommands).toBeNull();
     expect(parsed.destinationKind).toBe('s3');
     expect(parsed.destinationS3ProfileId).toBe('s3-1');
     expect(parsed.enableEncryption).toBe(true);

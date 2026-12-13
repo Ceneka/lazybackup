@@ -609,6 +609,8 @@ describe('backupConfigSchema null clears by source type', () => {
     schedule: '0 0 * * *',
     excludePatterns: null,
     preBackupCommands: null,
+    postBackupCommands: null,
+    onFailureCommands: null,
   };
 
   test('path source keeps explicit nulls', () => {
@@ -620,6 +622,8 @@ describe('backupConfigSchema null clears by source type', () => {
     });
     expect(parsed.excludePatterns).toBeNull();
     expect(parsed.preBackupCommands).toBeNull();
+    expect(parsed.postBackupCommands).toBeNull();
+    expect(parsed.onFailureCommands).toBeNull();
   });
 
   test('database source keeps explicit nulls', () => {
@@ -634,6 +638,8 @@ describe('backupConfigSchema null clears by source type', () => {
     });
     expect(parsed.excludePatterns).toBeNull();
     expect(parsed.preBackupCommands).toBeNull();
+    expect(parsed.postBackupCommands).toBeNull();
+    expect(parsed.onFailureCommands).toBeNull();
   });
 
   test('instance source keeps explicit nulls', () => {
@@ -645,6 +651,8 @@ describe('backupConfigSchema null clears by source type', () => {
     });
     expect(parsed.excludePatterns).toBeNull();
     expect(parsed.preBackupCommands).toBeNull();
+    expect(parsed.postBackupCommands).toBeNull();
+    expect(parsed.onFailureCommands).toBeNull();
   });
 
   test('git source keeps explicit nulls', () => {
@@ -657,6 +665,8 @@ describe('backupConfigSchema null clears by source type', () => {
     });
     expect(parsed.excludePatterns).toBeNull();
     expect(parsed.preBackupCommands).toBeNull();
+    expect(parsed.postBackupCommands).toBeNull();
+    expect(parsed.onFailureCommands).toBeNull();
   });
 
   test('omitted values stay undefined for the update path', () => {
@@ -671,6 +681,8 @@ describe('backupConfigSchema null clears by source type', () => {
     });
     expect(parsed.excludePatterns).toBeUndefined();
     expect(parsed.preBackupCommands).toBeUndefined();
+    expect(parsed.postBackupCommands).toBeUndefined();
+    expect(parsed.onFailureCommands).toBeUndefined();
   });
 });
 
@@ -726,11 +738,15 @@ describe('backupConfigSchema null round-trip', () => {
       ...roundTripBase,
       excludePatterns: null,
       preBackupCommands: null,
+      postBackupCommands: null,
+      onFailureCommands: null,
     });
     expect(parsed.success).toBe(true);
     if (parsed.success) {
       expect(parsed.data.excludePatterns).toBeNull();
       expect(parsed.data.preBackupCommands).toBeNull();
+      expect(parsed.data.postBackupCommands).toBeNull();
+      expect(parsed.data.onFailureCommands).toBeNull();
     }
   });
 
@@ -738,6 +754,8 @@ describe('backupConfigSchema null round-trip', () => {
     const parsed = backupConfigSchema.parse(roundTripBase);
     expect(parsed.excludePatterns).toBeUndefined();
     expect(parsed.preBackupCommands).toBeUndefined();
+    expect(parsed.postBackupCommands).toBeUndefined();
+    expect(parsed.onFailureCommands).toBeUndefined();
   });
 
   test('keeps string values as-is', () => {
@@ -745,8 +763,12 @@ describe('backupConfigSchema null round-trip', () => {
       ...roundTripBase,
       excludePatterns: '*.log\nnode_modules',
       preBackupCommands: 'echo hi\nfalse',
+      postBackupCommands: 'docker restart app',
+      onFailureCommands: 'notify.sh "$LB_ERROR"',
     });
     expect(parsed.excludePatterns).toBe('*.log\nnode_modules');
     expect(parsed.preBackupCommands).toBe('echo hi\nfalse');
+    expect(parsed.postBackupCommands).toBe('docker restart app');
+    expect(parsed.onFailureCommands).toBe('notify.sh "$LB_ERROR"');
   });
 });

@@ -21,9 +21,9 @@ import {
   READ_ONLY_DENIED,
   REMOTE_EXEC_DENIED,
   assertCanBackUpLocalSource,
-  assertCanRetargetPreBackupCommands,
+  assertCanRetargetLifecycleCommands,
   assertCanRetargetRestore,
-  assertCanSetPreBackupCommands,
+  assertCanSetLifecycleCommands,
 } from '@/lib/auth/permissions'
 import { writeAuditLog, type AuditActor } from '@/lib/auth/audit'
 import { attachLastValidation, validateBackupConfig } from '@/lib/backup/validate'
@@ -137,12 +137,20 @@ function denyIfReadOnly(ctx: McpOpsContext) {
   return null
 }
 
-function assertMcpCanSetPreBackup(
+function assertMcpCanSetLifecycleCommands(
   ctx: McpOpsContext,
-  incoming: string | null | undefined,
-  existing?: string | null
+  incoming: {
+    preBackupCommands?: string | null
+    postBackupCommands?: string | null
+    onFailureCommands?: string | null
+  },
+  existing?: {
+    preBackupCommands?: string | null
+    postBackupCommands?: string | null
+    onFailureCommands?: string | null
+  }
 ) {
-  assertCanSetPreBackupCommands(
+  assertCanSetLifecycleCommands(
     {
       authorized: true,
       via: ctx.canRemoteExec ? 'session' : 'bearer',
@@ -153,13 +161,21 @@ function assertMcpCanSetPreBackup(
   )
 }
 
-function assertMcpCanRetargetPreBackup(
+function assertMcpCanRetargetLifecycleCommands(
   ctx: McpOpsContext,
-  incoming: string | null | undefined,
-  existing: string | null | undefined,
+  incoming: {
+    preBackupCommands?: string | null
+    postBackupCommands?: string | null
+    onFailureCommands?: string | null
+  },
+  existing: {
+    preBackupCommands?: string | null
+    postBackupCommands?: string | null
+    onFailureCommands?: string | null
+  },
   sourceEndpointChanged: boolean
 ) {
-  assertCanRetargetPreBackupCommands(
+  assertCanRetargetLifecycleCommands(
     {
       authorized: true,
       via: ctx.canRemoteExec ? 'session' : 'bearer',
@@ -219,7 +235,7 @@ export async function createBackupOp(ctx: McpOpsContext, input: unknown) {
     const validatedData = backupConfigSchema.parse(input)
     assertSavableLocalDestination(validatedData)
     await assertLinkedCopyRules(validatedData)
-    assertMcpCanSetPreBackup(ctx, validatedData.preBackupCommands)
+    assertMcpCanSetLifecycleCommands(ctx, validatedData)
     assertMcpCanBackUpLocalSource(ctx, localSourceRequiresRemoteExec(validatedData))
     await assertTransferServersHaveKeys(validatedData)
     const conflictingBackup = await findExactDestinationConflict(
@@ -298,7 +314,7 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
       id,
       destinationKind: validatedData.destinationKind,
     })
-    assertMcpCanSetPreBackup(ctx, validatedData.preBackupCommands, existing.preBackupCommands)
+    assertMcpCanSetLifecycleCommands(ctx, validatedData, existing)
     assertMcpCanBackUpLocalSource(
       ctx,
       localSourceChangeRequiresRemoteExec({ previous: existing, next: validatedData })
@@ -306,10 +322,10 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
     const sourceEndpointChanged =
       (validatedData.sourceKind ?? 'server') !== (existing.sourceKind ?? 'server') ||
       (validatedData.serverId ?? null) !== (existing.serverId ?? null)
-    assertMcpCanRetargetPreBackup(
+    assertMcpCanRetargetLifecycleCommands(
       ctx,
-      validatedData.preBackupCommands,
-      existing.preBackupCommands,
+      validatedData,
+      existing,
       sourceEndpointChanged
     )
     await assertTransferServersHaveKeys(validatedData)

@@ -131,6 +131,7 @@ import {
 import { errorSnippet } from './error-snippet';
 import {
   buildSkippedSymlinkWarning,
+  buildLifecycleCommandLog,
   combineBackupLog,
   isArchiveTransferMethod,
   LOG_SECTION,
@@ -141,6 +142,17 @@ import {
   runPreBackupCommands,
   type PreBackupCommandResult,
 } from './pre-backup';
+import {
+  buildLifecycleEnvPrefix,
+  formatLifecycleCommandBudget,
+  formatLifecycleFailureLines,
+  ON_FAILURE_COMMAND_TIMEOUT_MS,
+  POST_BACKUP_COMMAND_TIMEOUT_MS,
+  runLifecycleCommands,
+  type LifecycleCommandExecutor,
+  type LifecycleCommandLabel,
+  type LifecycleCommandStatus,
+} from './lifecycle-commands';
 import { exec, execFile } from 'child_process';
 import { eq } from 'drizzle-orm';
 import * as fs from 'fs/promises';
@@ -175,6 +187,10 @@ export type BackupConfigWithEndpoints = {
   schedule: string;
   excludePatterns?: string | null;
   preBackupCommands?: string | null;
+  /** Runs after a successful run; a failing hook never fails the backup. */
+  postBackupCommands?: string | null;
+  /** Runs when a run fails (not on an operator cancel; yes on a time limit). */
+  onFailureCommands?: string | null;
   dbEngine?: 'postgres' | 'mysql' | 'mariadb' | 'sqlite' | null;
   dbClient?: 'native' | 'docker' | null;
   dbContainer?: string | null;
@@ -1045,6 +1061,241 @@ function landProvenanceOf(landed: LandProvenance): LandProvenance {
   };
 }
 
+type HookSshSession = Awaited<ReturnType<typeof connectToServer>>;
+
+const LIFECYCLE_HOOK_SECTIONS: Record<LifecycleCommandLabel, string> = {
+  'post-backup': LOG_SECTION.postBackup,
+  'on-failure': LOG_SECTION.onFailure,
+};
+
+const LIFECYCLE_HOOK_TITLES: Record<LifecycleCommandLabel, string> = {
+  'post-backup': 'Post-backup',
+  'on-failure': 'On-failure',
+};
+
+/** Hook output can be chatty; keep more than exec's 1 MiB default. */
+const LIFECYCLE_COMMAND_MAX_BUFFER = 4 * 1024 * 1024;
+
+/**
+ * Why this backup must not run pre/post/on-failure commands, or null when it
+ * can. A linked copy has no source of its own (its commands are placeholders),
+ * S3/Git sources have no shell host, and an instance backup must never execute
+ * commands against the data it is packing.
+ */
+export function lifecycleHookSkipReason(config: {
+  sourceKind?: 'local' | 'server' | 's3' | 'git' | null;
+  sourceType?:
+    | 'path'
+    | 'docker_volume'
+    | 'database'
+    | 'lazybackup_instance'
+    | 'git_repo'
+    | null;
+  copyOfConfigId?: string | null;
+  linkedCopy?: unknown;
+}): string | null {
+  if (config.copyOfConfigId || config.linkedCopy) {
+    return 'linked copies have no source of their own';
+  }
+  const sourceKind = config.sourceKind || 'server';
+  const sourceType = config.sourceType || 'path';
+  if (!shouldRunPreBackupCommands(sourceKind, sourceType)) {
+    if (sourceKind === 's3' || sourceKind === 'git') {
+      return `${sourceKind === 's3' ? 'S3' : 'Git'} sources have no shell host`;
+    }
+    return 'instance backups never run shell commands against the packed data';
+  }
+  return null;
+}
+
+export function shouldRunLifecycleCommands(config: {
+  sourceKind?: 'local' | 'server' | 's3' | 'git' | null;
+  sourceType?:
+    | 'path'
+    | 'docker_volume'
+    | 'database'
+    | 'lazybackup_instance'
+    | 'git_repo'
+    | null;
+  copyOfConfigId?: string | null;
+  linkedCopy?: unknown;
+}): boolean {
+  return lifecycleHookSkipReason(config) === null;
+}
+
+/**
+ * Abort signal for one hook command: the caller's signal (a post-backup hook
+ * follows the run) plus a hard per-command timeout.
+ */
+function lifecycleHookAbortSignal(
+  timeoutMs: number,
+  parent?: AbortSignal
+): AbortSignal {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error(`timed out after ${timeoutMs} ms`)),
+    Math.max(1, timeoutMs)
+  );
+  (timer as unknown as { unref?: () => void }).unref?.();
+  if (parent) {
+    if (parent.aborted) controller.abort(parent.reason);
+    else parent.addEventListener('abort', () => controller.abort(parent.reason), { once: true });
+  }
+  return controller.signal;
+}
+
+/**
+ * Same execution host as pre-backup commands: this host's shell, or the source
+ * server over SSH. Reuses an open source session when there is one (the run
+ * already connected for pre-backup/transfers) and closes the one it opened.
+ */
+async function prepareLifecycleHookSession(options: {
+  config: BackupConfigWithEndpoints;
+  sourceKind: 'local' | 'server' | 's3' | 'git';
+  sourceSsh: HookSshSession | null;
+  signal?: AbortSignal;
+}): Promise<{ execute: LifecycleCommandExecutor; dispose: () => Promise<void> }> {
+  if (options.sourceKind === 'server' && options.config.server) {
+    const reused = options.sourceSsh;
+    const ssh = reused ?? (await connectToServer(normalizeServer(options.config.server)));
+    return {
+      execute: async (command, { timeoutMs }) => {
+        const result = await ssh.execCommand(command, {
+          signal: lifecycleHookAbortSignal(timeoutMs, options.signal),
+        });
+        return {
+          stdout: result.stdout || '',
+          stderr: result.stderr || '',
+          code: result.code,
+        };
+      },
+      dispose: async () => {
+        if (!reused) ssh.dispose();
+      },
+    };
+  }
+
+  return {
+    execute: async (command, { timeoutMs }) => {
+      const result = await execAsync(command, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        timeout: Math.max(1, timeoutMs),
+        maxBuffer: LIFECYCLE_COMMAND_MAX_BUFFER,
+      });
+      return {
+        stdout: String(result.stdout || ''),
+        stderr: String(result.stderr || ''),
+        code: 0,
+      };
+    },
+    dispose: async () => {},
+  };
+}
+
+/** Race a hook against its budget so it can never keep a run open forever. */
+async function runLifecycleHookWithBudget(
+  work: Promise<string>,
+  budgetMs: number,
+  onTimeout: () => string
+): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<string>((resolve) => {
+    timer = setTimeout(() => resolve(onTimeout()), budgetMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Run a configured post-backup / on-failure hook and return the log block to
+ * append. Never throws: a broken hook is data-safety-neutral and must not
+ * change the run's outcome.
+ */
+async function runConfiguredLifecycleHook(options: {
+  config: BackupConfigWithEndpoints;
+  kind: 'postBackup' | 'onFailure';
+  historyId: string;
+  status: LifecycleCommandStatus;
+  artifactPath: string;
+  errorMessage?: string | null;
+  sourceSsh: HookSshSession | null;
+  signal?: AbortSignal;
+}): Promise<string> {
+  const commandsText = (
+    options.kind === 'postBackup'
+      ? options.config.postBackupCommands
+      : options.config.onFailureCommands
+  )?.trim();
+  if (!commandsText) return '';
+
+  const label: LifecycleCommandLabel =
+    options.kind === 'postBackup' ? 'post-backup' : 'on-failure';
+  const section = LIFECYCLE_HOOK_SECTIONS[label];
+  const title = LIFECYCLE_HOOK_TITLES[label];
+
+  const skipReason = lifecycleHookSkipReason(options.config);
+  if (skipReason) {
+    return buildLifecycleCommandLog(section, [
+      `${title} commands skipped: ${skipReason}`,
+    ]);
+  }
+
+  const budgetMs =
+    label === 'post-backup'
+      ? POST_BACKUP_COMMAND_TIMEOUT_MS
+      : ON_FAILURE_COMMAND_TIMEOUT_MS;
+  const sourceKind = options.config.sourceKind || 'server';
+  const envPrefix = buildLifecycleEnvPrefix({
+    backupId: options.config.id,
+    backupName: options.config.name,
+    historyId: options.historyId,
+    status: options.status,
+    artifactPath: options.artifactPath,
+    errorMessage: options.errorMessage,
+  });
+
+  const work = (async () => {
+    const session = await prepareLifecycleHookSession({
+      config: options.config,
+      sourceKind,
+      sourceSsh: options.sourceSsh,
+      signal: options.signal,
+    });
+    try {
+      const run = await runLifecycleCommands({
+        commandsText,
+        execute: session.execute,
+        envPrefix,
+        label,
+        budgetMs,
+      });
+      const failureLines = formatLifecycleFailureLines(label, run.failures);
+      const body = [run.log, failureLines].filter(Boolean).join('\n\n');
+      return body ? buildLifecycleCommandLog(section, [body]) : '';
+    } finally {
+      await session.dispose().catch(() => {});
+    }
+  })().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    const snippet = errorSnippet(message) || message;
+    return buildLifecycleCommandLog(section, [
+      `${title} commands could not run: ${snippet}`,
+    ]);
+  });
+
+  return runLifecycleHookWithBudget(work, budgetMs, () =>
+    buildLifecycleCommandLog(section, [
+      `${title} commands stopped after ${formatLifecycleCommandBudget(
+        budgetMs
+      )}: time limit reached; their output was not recorded`,
+    ])
+  );
+}
+
 /**
  * Execute a backup based on its configuration
  */
@@ -1054,6 +1305,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   let cleanupIdentity: (() => Promise<void>) | undefined;
   let cleanupDestIdentity: (() => Promise<void>) | undefined;
   let preBackupLog = '';
+  /** Current artifact path (function scope so a failed run can pass LB_ARTIFACT). */
+  let artifactPath = '';
   let localDbTmpDir: string | null = null;
   let localDockerTmpDir: string | null = null;
   const encryptTmpPaths: string[] = [];
@@ -1278,7 +1531,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     let mailboxPending = false;
     let artifactSha256: string | undefined;
     let landProvenance: LandProvenance = {};
-    let artifactPath =
+    artifactPath =
       destinationKind === 'local'
         ? localDestination!
         : destinationKind === 'server'
@@ -2214,6 +2467,19 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       }
     }
 
+    // Post-backup commands run once the artifact is landed and retention ran,
+    // before the success row is finalised so their output lands in the run log.
+    // A failing hook never changes the outcome: the data is already safe.
+    const postBackupLog = await runConfiguredLifecycleHook({
+      config,
+      kind: 'postBackup',
+      historyId,
+      status: 'success',
+      artifactPath,
+      sourceSsh,
+      signal,
+    });
+
     await updateBackupHistorySuccess(historyId, {
       ...parsedOutput,
       logOutput: combineBackupLog(
@@ -2221,7 +2487,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         [bandwidthLog, diskSpaceLog, backupResult.stdout].filter(Boolean).join('\n'),
         transferLogMethod(usedMethod),
         fileRetentionLog,
-        backupResult.stderr
+        backupResult.stderr,
+        postBackupLog
       ),
       artifactPath,
       artifactSha256,
@@ -2280,6 +2547,21 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     const transferLog = transferMode
       ? transferModeSummary(transferMode, transferModeReason ?? undefined)
       : '';
+    // On-failure commands add context to the failed row. An operator cancel is
+    // deliberate and skips them; a time limit still runs them. Never throws,
+    // and its short budget cannot delay the failure write/webhook.
+    const onFailureLog =
+      cancellation?.reason === 'user'
+        ? ''
+        : await runConfiguredLifecycleHook({
+            config,
+            kind: 'onFailure',
+            historyId,
+            status: 'failed',
+            artifactPath: landed ? artifactPath : '',
+            errorMessage: failureMessage,
+            sourceSsh,
+          });
     const failureLog = [
       linkedCopyLogHeader,
       preBackupLog,
@@ -2288,6 +2570,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       transferLog,
       cancellation?.message ?? '',
       interruptDetail,
+      onFailureLog,
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -2501,6 +2784,8 @@ async function executeLinkedCopyWithSignal(
       sourceType: 'path',
       sourcePath: source.sourcePath,
       preBackupCommands: null,
+      postBackupCommands: null,
+      onFailureCommands: null,
       excludePatterns: null,
       deleteExtraneous: false,
       linkedCopy: linkInfo,

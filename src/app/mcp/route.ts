@@ -35,8 +35,8 @@ Use list_backups / get_dashboard / get_status to inspect state; validate_backup 
 Destructive tools (delete_*, restore_history${canRemoteExec ? ', exec_command' : ''}) require confirm=true.
 ${
   canRemoteExec
-    ? 'exec_command and changing preBackupCommands require the API token remote_exec permission (or a browser session). Prefer exec_command for one-off shell instead of abusing preBackupCommands.'
-    : 'This token cannot run remote shell (no remote_exec); changing preBackupCommands is also blocked.'
+    ? 'exec_command and changing pre/post/on-failure backup commands require the API token remote_exec permission (or a browser session). Prefer exec_command for one-off shell instead of abusing backup commands.'
+    : 'This token cannot run remote shell (no remote_exec); changing pre/post/on-failure backup commands is also blocked.'
 }`
     : `This connection is read_only: only inspect/list tools and validate_backup are available (mutating and ad-hoc probe tools are omitted or denied).
 Use list_backups / get_dashboard / get_status to inspect state; validate_backup to probe stored endpoints.`
