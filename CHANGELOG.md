@@ -81,6 +81,24 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   local destination is low on space; Status and the dashboard show free space
   for backup storage, and `/api/metrics` adds free/total bytes.
 
+- **Post-backup and on-failure commands** — next to pre-backup commands,
+  run commands after a successful backup (for example restart a database
+  container) or when a run fails, on the same host. They get `LB_BACKUP_ID`,
+  `LB_BACKUP_NAME`, `LB_HISTORY_ID`, `LB_STATUS`, `LB_ARTIFACT` and
+  `LB_ERROR`. A failing post-backup command is logged but keeps the run
+  successful; on-failure commands don't run when you cancel a run. API tokens
+  need `remote_exec` to set them, like pre-backup commands.
+- **Retention preview** — **Preview** next to the retention settings (and on
+  the backup page) lists what is at the destination and shows which versions
+  or files the policy would keep or delete, and why, before anything is
+  deleted. Also `GET /api/backups/:id/retention-preview` and the MCP
+  `preview_retention` tool.
+- **Update notice** — the dashboard shows a small, dismissible banner when a
+  new LazyBackup version is out. If the version you run is affected by a
+  published security advisory, the banner stays and Status raises a security
+  alert. The check only talks to GitHub once a day; set
+  `DISABLE_UPDATE_CHECK=true` to turn it off.
+
 ### Changed
 
 - **API tokens stay inside their permissions** — tokens without
