@@ -6,6 +6,7 @@ import { getEncryptionKeyStatus } from '@/lib/crypto/keys'
 import { isScheduleOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
 import { backupHistory, settings } from '@/lib/db/schema'
+import { gatherDiskSpaceSnapshot } from '@/lib/maintenance/disk-space'
 import { FAILURE_WEBHOOK_URL_KEY } from '@/lib/notify/failure-webhook'
 import { getAppTimezone } from '@/lib/settings/timezone'
 import { getAppUpdateInfo } from '@/lib/version/check-update'
@@ -15,6 +16,7 @@ import {
   summarizeStatusChecks,
   type StatusSnapshot,
 } from './build-status'
+import { listLastEndedByConfig } from './last-ended'
 
 function daysSince(date: Date | null | undefined): number | null {
   if (!date) return null
@@ -75,6 +77,10 @@ export type OperatorStatusPayload = {
     passwordOnlyCount: number
   }
   cookieSecure: boolean
+  disk: {
+    storage: { path: string; freeBytes: number | null; totalBytes: number }
+    tmp: { path: string; freeBytes: number | null; totalBytes: number }
+  }
   checks: ReturnType<typeof buildStatusChecks>
 }
 
@@ -189,19 +195,10 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
   // cron check on the placeholder would be a false alarm.
   const enabledConfigs = allConfigs.filter((c) => c.enabled && !c.copyOfConfigId)
   const enabledIds = enabledConfigs.map((c) => c.id)
-  const lastEndedByConfig = new Map<string, Date>()
-  if (enabledIds.length > 0) {
-    const historyRows = await db.query.backupHistory.findMany({
-      where: inArray(backupHistory.configId, enabledIds),
-      columns: { configId: true, endTime: true, status: true },
-      orderBy: [desc(backupHistory.endTime)],
-    })
-    for (const row of historyRows) {
-      if (lastEndedByConfig.has(row.configId)) continue
-      if (row.status === 'running' || !row.endTime) continue
-      lastEndedByConfig.set(row.configId, new Date(row.endTime))
-    }
-  }
+  const lastEndedByConfig =
+    enabledIds.length > 0
+      ? await listLastEndedByConfig(enabledIds)
+      : new Map<string, Date>()
   const now = new Date()
   const overdueSchedules = enabledConfigs
     .filter((c) =>
@@ -219,6 +216,20 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
   const compromisedKeyCount = encryption.keys.filter(
     (k) => k.status === 'compromised'
   ).length
+
+  const disk = await gatherDiskSpaceSnapshot()
+  const diskSnapshot = {
+    storage: {
+      path: disk.storage.info?.path ?? disk.storage.path,
+      freeBytes: disk.storage.info?.freeBytes ?? null,
+      totalBytes: disk.storage.info?.totalBytes ?? 0,
+    },
+    tmp: {
+      path: disk.tmp.info?.path ?? disk.tmp.path,
+      freeBytes: disk.tmp.info?.freeBytes ?? null,
+      totalBytes: disk.tmp.info?.totalBytes ?? 0,
+    },
+  }
 
   const snapshot: StatusSnapshot = {
     auth: {
@@ -263,6 +274,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       passwordOnlyCount,
     },
     cookieSecure: sessionCookieSecure(),
+    disk: diskSnapshot,
   }
 
   try {
@@ -328,6 +340,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       passwordOnlyCount,
     },
     cookieSecure: sessionCookieSecure(),
+    disk: diskSnapshot,
     checks,
   }
 }

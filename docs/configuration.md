@@ -21,3 +21,23 @@
 | `TS_AUTHKEY` / `TS_HOSTNAME` | unset | Only for `docker-compose.tailscale.yml` (sidecar auth key / hostname). |
 
 See [`.env.example`](../.env.example) for a copy-paste template.
+
+## Maintenance (Settings → General → Maintenance)
+
+These live in SQLite (settings KV), not in the environment:
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| Delete finished runs older than (days) | `0` | `historyRetentionDays`. `0` keeps every run forever. When > 0, a daily janitor deletes **only** runs older than N days that are beyond the newest `historyKeepPerBackup` and whose artifact is already gone — failed runs that never landed anything, and rows whose files version/file retention already deleted. Runs with a live artifact, `running` rows, Bro Space rows still waiting for delivery, the latest successful run of each backup and a linked copy's parent run are never deleted. |
+| Always keep the newest runs per backup | `50` | `historyKeepPerBackup`. Floor that is never pruned, whatever its age. |
+
+- The janitor runs ~5 minutes after startup and then every 24 hours; **Clean up now** (`POST /api/settings/maintenance`) runs one pass immediately and returns the counts.
+- Logs older than 30 days keep only their last 16 KB (same `…[truncated N characters]` marker as the 512 KB write cap). `audit_log` rows older than 180 days are pruned in the same pass.
+- After a pass that changed anything the WAL is checkpointed (`PRAGMA wal_checkpoint(TRUNCATE)`), and `VACUUM` runs when the freelist holds more than 25% of the database pages. Both keep long-running instances small; VACUUM briefly locks the database.
+- At startup, crash leftovers are removed: `os.tmpdir()` entries named `lazybackup-*` (except the persistent `lazybackup-ssh`), `lbcm-*`, `lb-recall-*` and `lb-peer-upload-*` older than 1 hour, plus `.<name>.<random>.partial` files under `BACKUP_STORAGE_PATH` (bounded depth, `peers/` excluded, symlinks never followed).
+
+## Disk space
+
+- Each backup run logs a `Low disk space: …` warning (never fails the run) when the host temp directory or a local destination has less free space than `max(1 GiB, 2 × the config's last successful run size)`.
+- Status warns when `BACKUP_STORAGE_PATH` or `os.tmpdir()` is under 10% or 5 GiB free, and fails the check under 2% or 1 GiB.
+- The dashboard storage card shows free/total for the storage filesystem, and Prometheus exposes `lazybackup_storage_free_bytes` and `lazybackup_storage_total_bytes` (statfs at scrape).

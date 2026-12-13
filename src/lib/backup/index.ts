@@ -27,6 +27,7 @@ import {
 } from '@/lib/docker/volumes';
 import { decryptLocalFile, isAgeEncryptedPath, stripAgeExtension } from '@/lib/crypto/files';
 import { requireDecryptIdentities } from '@/lib/crypto/keys';
+import { buildDiskSpacePreflightWarning } from '@/lib/maintenance/disk-space';
 import { downloadPeerObject } from '@/lib/peer/client';
 import { assertFileSha256 } from '@/lib/peer/digest';
 import {
@@ -1029,6 +1030,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   let transferModeReason: string | null = null;
   /** One log line when this run is bandwidth-limited (empty otherwise). */
   let bandwidthLog = '';
+  /** One `Low disk space:` block when this host is tight on space (never fatal). */
+  let diskSpaceLog = '';
   /** Linked copy run: names the parent run at the top of the log. */
   const linkedCopyLogHeader = config.linkedCopy
     ? buildLinkedCopyLogHeader(config.linkedCopy)
@@ -1114,6 +1117,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       server: config.server,
       destinationServer: config.destinationServer,
     });
+
+    // Preflight only: warn in the log when this host (or a local destination)
+    // cannot hold twice the last successful run. Never aborts a backup.
+    diskSpaceLog = await buildDiskSpacePreflightWarning({
+      id: config.id,
+      destinationKind,
+      destinationPath: config.destinationPath,
+    }).catch(() => '');
 
     const isPeerDestination = destinationKind === 'peer';
     // Instance archives are protected by their passphrase wrap; never age-vault encrypted.
@@ -2118,7 +2129,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       ...parsedOutput,
       logOutput: combineBackupLog(
         [linkedCopyLogHeader, preBackupLog].filter(Boolean).join('\n\n'),
-        [bandwidthLog, backupResult.stdout].filter(Boolean).join('\n'),
+        [bandwidthLog, diskSpaceLog, backupResult.stdout].filter(Boolean).join('\n'),
         transferLogMethod(usedMethod),
         fileRetentionLog,
         backupResult.stderr
@@ -2170,7 +2181,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     const transferLog = transferMode
       ? transferModeSummary(transferMode, transferModeReason ?? undefined)
       : '';
-    const failureLog = [linkedCopyLogHeader, preBackupLog, bandwidthLog, transferLog]
+    const failureLog = [linkedCopyLogHeader, preBackupLog, diskSpaceLog, bandwidthLog, transferLog]
       .filter(Boolean)
       .join('\n\n');
     await updateBackupHistoryFailure(

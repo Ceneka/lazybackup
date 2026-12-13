@@ -5,6 +5,11 @@ import { db } from '@/lib/db';
 import { settings } from '@/lib/db/schema';
 import { validateHttpUrl } from '@/lib/net/url-guard';
 import {
+  HISTORY_KEEP_PER_BACKUP_KEY,
+  HISTORY_RETENTION_DAYS_KEY,
+  validateMaintenanceSetting,
+} from '@/lib/maintenance/settings';
+import {
   FAILURE_WEBHOOK_METHOD_KEY,
   FAILURE_WEBHOOK_URL_KEY,
 } from '@/lib/notify/failure-webhook';
@@ -67,6 +72,10 @@ function validateSettingValue(key: string, value: string | undefined): string | 
     return normalized === 'true' || normalized === 'false'
       ? null
       : `Invalid ${key}: use true or false.`;
+  }
+
+  if (key === HISTORY_RETENTION_DAYS_KEY || key === HISTORY_KEEP_PER_BACKUP_KEY) {
+    return validateMaintenanceSetting(key, value);
   }
 
   if (WEBHOOK_URL_KEYS.has(key)) {

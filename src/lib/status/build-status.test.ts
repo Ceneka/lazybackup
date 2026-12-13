@@ -200,4 +200,49 @@ describe('buildStatusChecks', () => {
     expect(row?.href).toContain('/releases/tag/v0.3.0');
     expect(summarizeStatusChecks(checks).overall).not.toBe('critical');
   });
+
+  test('critical when backup storage has under 1 GiB free', () => {
+    const GIB = 1024 * 1024 * 1024;
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        disk: {
+          storage: { path: '/backups', freeBytes: GIB / 2, totalBytes: 100 * GIB },
+          tmp: { path: '/tmp', freeBytes: 50 * GIB, totalBytes: 100 * GIB },
+        },
+      })
+    );
+    const row = checks.find((c) => c.id === 'storage-disk-critical');
+    expect(row?.severity).toBe('critical');
+    expect(row?.detail).toContain('/backups');
+    expect(summarizeStatusChecks(checks).overall).toBe('critical');
+  });
+
+  test('warns when backup storage is under 10% or 5 GiB free', () => {
+    const GIB = 1024 * 1024 * 1024;
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        disk: {
+          storage: { path: '/backups', freeBytes: 4 * GIB, totalBytes: 100 * GIB },
+          tmp: { path: '/tmp', freeBytes: 50 * GIB, totalBytes: 100 * GIB },
+        },
+      })
+    );
+    const row = checks.find((c) => c.id === 'storage-disk-low');
+    expect(row?.severity).toBe('warn');
+  });
+
+  test('reports ok storage but only warns about tmp when it is tight', () => {
+    const GIB = 1024 * 1024 * 1024;
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        disk: {
+          storage: { path: '/backups', freeBytes: 50 * GIB, totalBytes: 100 * GIB },
+          tmp: { path: '/tmp', freeBytes: GIB / 2, totalBytes: 100 * GIB },
+        },
+      })
+    );
+    expect(checks.some((c) => c.id === 'storage-disk-ok')).toBe(true);
+    const tmp = checks.find((c) => c.id === 'tmp-disk-low');
+    expect(tmp?.severity).toBe('critical');
+  });
 });

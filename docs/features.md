@@ -15,7 +15,7 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Bandwidth limit** — Optional per-backup cap in MB/s so a run does not saturate your uplink. It throttles rsync/scp path copies, archive uploads to S3, Bro Space and SSH destinations, and streamed Docker-volume/database archives; restores always run unlimited
 - **Linked copies (3-2-1)** — **Add copy** re-lands a backup's latest successful output to a second destination after every run, with its own encryption, retention, history and restore. A failing copy never affects the parent
 - **Automated scheduling** — In-process cron scheduler; set an app timezone so schedules run when you expect. Optional *Run missed backups after startup* replays runs skipped while the host was down, one at a time
-- **History & dashboard** — Track runs, view logs, next run times, storage usage, and success rates; run logs keep the last 512 KiB (tail + truncation marker)
+- **History & dashboard** — Track runs, view logs, next run times, storage usage, and success rates; run logs keep the last 512 KiB (tail + truncation marker), and logs older than 30 days are trimmed to their last 16 KB. Optional daily retention deletes old finished runs (never one whose artifact still exists), and the dashboard storage card shows free space
 - **Restore** — One-click restore of paths, volumes, databases and Git mirrors from History, back to the source or onto another host; artifacts on S3, Bro or an SSH destination are pulled first, and SSH-destination pulls need key auth
 - **Validate before run** — Probe SSH/S3/paths/DB without transferring (backup detail → Validate); last result is stored with a timestamp
 - **Failure webhooks** — Customizable HTTPS webhook on backup failure (method, headers, `{{tag}}` body/URL templates; Discord / Telegram / Gotify / Kuma / ntfy / Slack presets)
@@ -38,6 +38,34 @@ Archive backups are verified during the run, not only on restore day:
 - **Bro Space** — direct uploads send the digest in `X-Lazybro-Sha256`; mailbox deliveries are already confirmed end to end by the ACK checksum.
 
 Each check leaves one compact `Verified: …` line in the run log. Plain path trees (rsync and per-file S3 uploads) are not included.
+
+## History retention & disk health
+
+Long-running instances stay small without losing anything restorable:
+
+- **Retention** (Settings → General → Maintenance) deletes finished runs older
+  than *N* days once they fall behind the newest *runs kept per backup*
+  (default 50). `0` days keeps every run forever. Only runs whose artifact is
+  **already gone** are pruned: failed runs that never landed anything, and rows
+  whose files were removed by version/file retention. A run with a live
+  artifact, a `running` run, a Bro Space delivery still waiting for its ACK, the
+  latest successful run of each backup, and a linked copy's parent run are
+  never deleted.
+- **Log trimming**: logs older than 30 days keep only their last 16 KB (same
+  truncation marker as the 512 KB per-run cap).
+- **Clean up now** runs a pass immediately and reports how many history rows,
+  logs and audit rows it handled. Each pass also prunes the audit log after 180
+  days, checkpoints the WAL, and runs `VACUUM` when the freelist is worth it.
+- **Crash leftovers** are swept at startup: plaintext temps in the host temp
+  directory and aborted `.partial` archives under `BACKUP_STORAGE_PATH`, only
+  when older than an hour and never following symlinks.
+- **Disk warnings**: every run logs `Low disk space: …` (without failing) when
+  the temp dir or a local destination has less free space than
+  `max(1 GiB, 2 × the last successful run)`. Status warns under 10% or 5 GiB
+  free and fails the check under 2% or 1 GiB for both the backup storage root
+  and the temp directory. The dashboard shows free/total for the storage
+  filesystem, and Prometheus exposes `lazybackup_storage_free_bytes` /
+  `lazybackup_storage_total_bytes`.
 
 ## Linked copies (3-2-1)
 

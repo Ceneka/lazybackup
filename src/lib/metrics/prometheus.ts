@@ -32,6 +32,9 @@ export type MetricsSnapshot = {
   backups: BackupMetricsInput[]
   /** Cached local storage total; null when no walk has finished yet. */
   storageBytes: number | null
+  /** Free/total bytes on the filesystem holding BACKUP_STORAGE_PATH (statfs). */
+  storageFreeBytes?: number | null
+  storageTotalBytes?: number | null
 }
 
 type Sample = {
@@ -214,6 +217,28 @@ export function renderPrometheusMetrics(snapshot: MetricsSnapshot): string {
         'Total bytes in the cached local backup storage walk.',
         'gauge',
         [{ labels: {}, value: snapshot.storageBytes }]
+      )
+    )
+  }
+
+  if (typeof snapshot.storageFreeBytes === 'number') {
+    families.push(
+      family(
+        'lazybackup_storage_free_bytes',
+        'Bytes available to unprivileged writers on the backup storage filesystem.',
+        'gauge',
+        [{ labels: {}, value: snapshot.storageFreeBytes }]
+      )
+    )
+  }
+
+  if (typeof snapshot.storageTotalBytes === 'number' && snapshot.storageTotalBytes > 0) {
+    families.push(
+      family(
+        'lazybackup_storage_total_bytes',
+        'Total size of the backup storage filesystem.',
+        'gauge',
+        [{ labels: {}, value: snapshot.storageTotalBytes }]
       )
     )
   }

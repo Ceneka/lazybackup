@@ -26,7 +26,7 @@ export class PeerDiskFullError extends Error {
 export const defaultStatfs: StatfsFn = (dir) => fs.statfs(dir);
 
 /** statfs the nearest existing ancestor (the target dir may not exist yet). */
-async function nearestExistingDir(dir: string): Promise<string> {
+export async function nearestExistingDir(dir: string): Promise<string> {
   let current = path.resolve(dir);
   for (;;) {
     try {

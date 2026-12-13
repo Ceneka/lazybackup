@@ -173,6 +173,20 @@ describe('renderPrometheusMetrics', () => {
     expect(withStorage).toContain('lazybackup_storage_bytes 987654')
   })
 
+  test('includes storage free/total gauges when statfs reports them', () => {
+    const body = render({ storageFreeBytes: 123456, storageTotalBytes: 999999 })
+    expect(body).toContain('# TYPE lazybackup_storage_free_bytes gauge')
+    expect(body).toContain('lazybackup_storage_free_bytes 123456')
+    expect(body).toContain('# TYPE lazybackup_storage_total_bytes gauge')
+    expect(body).toContain('lazybackup_storage_total_bytes 999999')
+  })
+
+  test('omits disk gauges when statfs is unavailable', () => {
+    const body = render({ storageFreeBytes: null, storageTotalBytes: null })
+    expect(body).not.toContain('lazybackup_storage_free_bytes')
+    expect(body).not.toContain('lazybackup_storage_total_bytes')
+  })
+
   test('emits HELP and TYPE for every family', () => {
     const body = render({ storageBytes: 1 })
     const names = [
