@@ -55,7 +55,16 @@ type RunControlEntry = {
   timer: ReturnType<typeof setTimeout> | null;
 };
 
-const activeRuns = new Map<string, RunControlEntry>();
+// Instrumentation (scheduled runs) and each API route can load separate copies
+// of this module; the registry must be shared or `POST …/cancel` would look in
+// an empty map. Same pattern as storage-stats / backup-events.
+type GlobalWithRunControl = typeof globalThis & {
+  __lazybackupRunControl?: Map<string, RunControlEntry>;
+};
+const runControlGlobal = globalThis as GlobalWithRunControl;
+const activeRuns: Map<string, RunControlEntry> =
+  runControlGlobal.__lazybackupRunControl ??
+  (runControlGlobal.__lazybackupRunControl = new Map<string, RunControlEntry>());
 
 function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
   (timer as unknown as { unref?: () => void }).unref?.();

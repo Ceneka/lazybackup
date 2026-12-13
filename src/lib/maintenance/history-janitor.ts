@@ -324,7 +324,18 @@ export async function runMaintenancePass(
       try {
         const pageCount = await pragmaNumber(database, 'page_count');
         const freelistPages = await pragmaNumber(database, 'freelist_count');
-        if (shouldVacuum(freelistPages, pageCount)) {
+        // VACUUM rewrites the whole file and holds the write lock; a running
+        // backup or restore could time out on its history write. Defer it to
+        // the next pass instead.
+        const busy = await database.run(
+          sql.raw(
+            "SELECT (SELECT COUNT(*) FROM backup_history WHERE status = 'running') + (SELECT COUNT(*) FROM restore_runs WHERE status = 'running') AS n"
+          )
+        );
+        const activeWork = Number((busy.rows[0] as Record<string, unknown> | undefined)?.n ?? 0);
+        if (activeWork > 0 && shouldVacuum(freelistPages, pageCount)) {
+          console.log('Maintenance: VACUUM deferred (a backup or restore is running)');
+        } else if (shouldVacuum(freelistPages, pageCount)) {
           const vacuumStart = Date.now();
           await database.run(sql.raw('VACUUM'));
           vacuumed = true;

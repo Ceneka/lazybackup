@@ -256,7 +256,28 @@ function createRetryController(): ScheduledRetryController {
   })
 }
 
-const retryController = createRetryController()
+// Instrumentation and route handlers can load separate copies of this module
+// (see storage-stats / backup-events): keep the queue, its wakeup wiring and the
+// retry chains on globalThis so the scheduler, `GET /api/status`, metrics and
+// manual runs all see one queue.
+type RunQueueGlobalState = {
+  queue: RunQueue | null
+  queueWakeupsWired: boolean
+  retryController: ReturnType<typeof createRetryController> | null
+}
+type GlobalWithRunQueue = typeof globalThis & {
+  __lazybackupRunQueue?: RunQueueGlobalState
+}
+const runQueueGlobal = globalThis as GlobalWithRunQueue
+const state: RunQueueGlobalState =
+  runQueueGlobal.__lazybackupRunQueue ??
+  (runQueueGlobal.__lazybackupRunQueue = {
+    queue: null,
+    queueWakeupsWired: false,
+    retryController: null,
+  })
+const retryController =
+  state.retryController ?? (state.retryController = createRetryController())
 
 async function runQueuedItem(item: QueuedRun): Promise<RunQueueOutcome> {
   const config = await loadRunnableBackupConfig(item.configId)
@@ -272,8 +293,6 @@ async function runQueuedItem(item: QueuedRun): Promise<RunQueueOutcome> {
   return startScheduledBackupRun(config, item)
 }
 
-let queue: RunQueue | null = null
-let queueWakeupsWired = false
 
 /**
  * A manual run never goes through the queue, so no queue event would fire when
@@ -281,8 +300,8 @@ let queueWakeupsWired = false
  * manual run start as soon as a slot frees up.
  */
 function ensureQueueWakeups(): void {
-  if (queueWakeupsWired) return
-  queueWakeupsWired = true
+  if (state.queueWakeupsWired) return
+  state.queueWakeupsWired = true
   subscribeBackupEvents((event) => {
     if (event.type !== 'backup.finished') return
     void getQueue().pump()
@@ -290,8 +309,8 @@ function ensureQueueWakeups(): void {
 }
 
 function getQueue(): RunQueue {
-  if (!queue) {
-    queue = new RunQueue({
+  if (!state.queue) {
+    state.queue = new RunQueue({
       run: runQueuedItem,
       getMaxConcurrent: getMaxConcurrentRuns,
       countActiveRuns: countActiveRunningRuns,
@@ -313,7 +332,7 @@ function getQueue(): RunQueue {
     })
     ensureQueueWakeups()
   }
-  return queue
+  return state.queue
 }
 
 /** Queued configs for `GET /api/status` and the Backups badges. */

@@ -54,6 +54,33 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   (`data.db.pre-<version>-<time>.db`, newest 3 kept) before running
   migrations, so a failed upgrade can be rolled back by swapping the file.
 
+- **Cancel a running backup** — **Cancel run** in History or on the backup
+  page stops a run and its transfer (rsync, dumps, Docker/Git packs, S3 and
+  Bro uploads) and cleans up partial files. Also available as
+  `POST /api/history/:id/cancel` and the MCP `cancel_run` tool. A cancelled run
+  is marked failed with "Cancelled by user" and does not send the failure
+  webhook.
+- **Run time limit per backup** — optional, in minutes (Advanced options). A
+  run that goes over is stopped and reported as failed, with the webhook.
+- **Run queue and automatic retries** — at most 3 scheduled backups run at
+  once (Settings → General → *Run at most N backups at once*); the rest wait
+  in a queue, and backups on the same schedule start a few seconds apart. A
+  failed scheduled run is retried once by default (up to 3 times, after 5, 15
+  and 45 minutes); cancelled runs and configuration errors are not retried.
+  Run now always starts right away. Queued backups show a **Queued** badge.
+- **Restore records** — every restore is saved with its target, result and
+  log. The run page lists *Restores from this run*, the backup page shows the
+  last restore, and Status warns when no restore has succeeded in 90 days.
+  `GET /api/restores` lists them.
+- **History cleanup** — Settings → General → Maintenance can delete runs
+  older than N days (off by default), always keeping the newest 50 per backup
+  and every run whose files still exist. Run logs older than 30 days are
+  trimmed to their last 16 KB, and the database is compacted afterwards.
+  **Clean up now** runs it on demand.
+- **Disk space warnings** — runs log a warning when the temp directory or a
+  local destination is low on space; Status and the dashboard show free space
+  for backup storage, and `/api/metrics` adds free/total bytes.
+
 ### Changed
 
 - **API tokens stay inside their permissions** — tokens without
@@ -74,6 +101,19 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   trip over each other. Expect `data.db-wal` / `data.db-shm` next to the
   database.
 
+- **Restores default to a new location** — restoring a path backup now
+  suggests a fresh `<source>-restore-<date>` folder; overwriting the original
+  needs an explicit confirmation naming it (database, volume and Git restores
+  always ask).
+- **Postgres dumps include `--clean --if-exists`**, so restoring into a
+  database that still has the old tables works. Restores also drop the
+  `SET transaction_timeout` line that newer `pg_dump` versions write and older
+  servers reject.
+- SSH transfers (rsync/scp) now give up on an unreachable or silent host
+  after about 3 minutes instead of hanging.
+- Status, the dashboard and the Bro mailbox are faster on instances with a
+  long history.
+
 ### Fixed
 
 - **Runs interrupted by a restart no longer block their backup** — after a
@@ -93,6 +133,19 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   copied (Bro Space destinations, instance backups, copies of copies).
 - The schedule preview no longer flashes "fix the schedule" while settings
   load.
+
+- **Older runs no longer restore newer data** — when a backup without
+  versioning overwrites the same file or folder, older runs are marked
+  *Replaced by a newer run* instead of silently restoring the latest copy.
+- **Instance backups can be downloaded** from History again, for the manual
+  restore.
+- **Duplicate destinations written differently** (`/x/.`, `/a/../x`,
+  `//x//`) are now caught when saving.
+- **Instance backups ask for the archive passphrase when saved** for any
+  destination that needs one, instead of failing at the first run.
+- **Webhooks to LAN hostnames** such as `http://homeassistant:8123` work when
+  `ALLOW_LAN_WEBHOOKS=true`.
+- Leftover temp files from crashed runs are removed at startup.
 
 ## [0.7.0] - 2026-12-11
 
