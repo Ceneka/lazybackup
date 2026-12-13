@@ -107,21 +107,50 @@ describe('validatePeerUrl', () => {
 });
 
 describe('webhook URL policy', () => {
-  test('allows public https and LAN http when LAN is enabled', () => {
+  test('allows LAN hostnames and literal addresses when LAN is enabled', async () => {
     const policy = webhookUrlPolicy({ allowLan: true });
     expect(validateHttpUrl('https://example.com/hook', policy).ok).toBe(true);
     expect(validateHttpUrl('http://127.0.0.1/hook', policy).ok).toBe(true);
     expect(validateHttpUrl('http://192.168.1.10/hook', policy).ok).toBe(true);
-    expect(validateHttpUrl('http://example.com/hook', policy).ok).toBe(false);
+    // Plain LAN names (`ntfy`, `homeassistant`, `nas.lan`) are accepted here
+    // and decided after DNS: a private/CGNAT answer is fine, a public one is not.
+    expect(validateHttpUrl('http://homeassistant:8123/hook', policy).ok).toBe(true);
+    expect(validateHttpUrl('http://nas.lan/hook', policy).ok).toBe(true);
+    expect(validateHttpUrl('http://ntfy/hook', policy).ok).toBe(true);
+    expect(validateHttpUrl('http://example.com/hook', policy).ok).toBe(true);
+
+    const lanName = await validateHttpUrlResolved(
+      'http://homeassistant:8123/hook',
+      policy,
+      async () => ['192.168.1.10']
+    );
+    expect(lanName.ok).toBe(true);
+    const publicName = await validateHttpUrlResolved(
+      'http://homeassistant.example/hook',
+      policy,
+      async () => ['93.184.216.34']
+    );
+    expect(publicName.ok).toBe(false);
+
     expect(validateHttpUrl('https://169.254.169.254/', policy).ok).toBe(false);
     expect(validateHttpUrl('http://169.254.169.254/', policy).ok).toBe(false);
   });
 
-  test('LAN off requires public HTTPS', () => {
+  test('LAN off still requires public HTTPS', async () => {
     const policy = webhookUrlPolicy({ allowLan: false });
     expect(validateHttpUrl('https://hooks.example.com/x', policy).ok).toBe(true);
     expect(validateHttpUrl('http://127.0.0.1/hook', policy).ok).toBe(false);
     expect(validateHttpUrl('http://192.168.1.10/hook', policy).ok).toBe(false);
+    // No DNS deferral: plain LAN names are refused for http at save time.
+    expect(validateHttpUrl('http://homeassistant:8123/hook', policy).ok).toBe(false);
+    expect(validateHttpUrl('http://nas.lan/hook', policy).ok).toBe(false);
+    // https names are still checked after resolution.
+    const privateName = await validateHttpUrlResolved(
+      'https://homeassistant:8123/hook',
+      policy,
+      async () => ['192.168.1.10']
+    );
+    expect(privateName.ok).toBe(false);
   });
 });
 

@@ -66,6 +66,7 @@ export type HistoryRestoreEntry = {
   status?: string | null
   artifactPath?: string | null
   artifactRemoved?: boolean | null
+  artifactRemovedReason?: string | null
   mailboxPending?: boolean | null
   deliveryState?: string | null
   deliveryError?: string | null

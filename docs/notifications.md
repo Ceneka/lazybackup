@@ -21,7 +21,7 @@ Empty body (POST/PUT) sends the built-in JSON:
 }
 ```
 
-HTTPS is required (`http://` only for localhost/LAN). Empty URL disables notifications. Use **Send test notification** to verify.
+HTTPS is required (`http://` only for localhost/LAN). With `ALLOW_LAN_WEBHOOKS=true` (the default), plain LAN hostnames such as `http://ntfy:80`, `http://homeassistant:8123/hook` or `http://nas.lan/…` are accepted and checked after DNS: a private/CGNAT answer is allowed, a public one is refused. Set `ALLOW_LAN_WEBHOOKS=false` to require public HTTPS. Empty URL disables notifications. Use **Send test notification** to verify.
 
 ## Success pings
 

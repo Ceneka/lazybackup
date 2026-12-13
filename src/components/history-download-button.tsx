@@ -55,7 +55,9 @@ export function HistoryDownloadButton({
   variant = "detail",
   className,
 }: HistoryDownloadButtonProps) {
-  const eligible = canDownloadBackup(restoreEligibilityFromHistory(entry))
+  const eligibility = restoreEligibilityFromHistory(entry)
+  const eligible = canDownloadBackup(eligibility)
+  const isInstanceArchive = eligibility.sourceType === "lazybackup_instance"
   const peersQuery = usePeers()
   const peers = peersQuery.data?.peers || []
   const [waiting, setWaiting] = useState(false)
@@ -107,7 +109,9 @@ export function HistoryDownloadButton({
   const label = encrypted ? "Download encrypted (.age)" : "Download"
   const inlineLabel = encrypted ? "Download encrypted" : "Download"
   const title = encrypted
-    ? "Age-encrypted artifact. Restoring on this host decrypts it with the vault key."
+    ? isInstanceArchive
+      ? "Passphrase-wrapped instance archive. Decrypt it outside LazyBackup with the archive passphrase."
+      : "Age-encrypted artifact. Restoring on this host decrypts it with the vault key."
     : sizeLabel
       ? `${label} · ${sizeLabel}`
       : label

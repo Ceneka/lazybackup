@@ -221,6 +221,10 @@ export function webhookUrlPolicy(options?: { allowLan?: boolean }): UrlGuardPoli
     allowCgnat: allowLan,
     allowHttp: 'private-only',
     label: 'Webhook URL',
+    // LAN operators use plain hostnames (`http://homeassistant:8123`,
+    // `http://nas.lan`). Accept the name here and let the resolve-time check
+    // decide: a private/CGNAT answer is allowed, a public one is not.
+    deferHttpNameCheckToResolve: allowLan,
   };
 }
 

@@ -10,6 +10,7 @@ import { gunzipSync, gzipSync } from 'zlib';
 import {
   archiveFileNameForDatabase,
   buildDatabaseTestCommand,
+  buildDumpArgv,
   buildDumpArgs,
   buildDumpToGzipWithStatus,
   buildDumpToStdoutWithStatus,
@@ -18,6 +19,7 @@ import {
   buildPackDatabaseStreamCommand,
   buildPackSqliteCommand,
   buildPackSqliteStreamCommand,
+  buildPostgresRestoreFilterCommand,
   buildRestoreDatabaseCommand,
   buildRestoreDatabaseStreamCommand,
   buildRestoreSqliteCommand,
@@ -75,7 +77,15 @@ describe('database command builders', () => {
     const args = buildDumpArgs(basePostgres);
     expect(args).toContain('pg_dump');
     expect(args).toContain("-d 'appdb'");
-    expect(args).toContain('--no-owner --no-acl');
+    expect(args).toContain('--no-owner --no-acl --clean --if-exists');
+    const argv = buildDumpArgv(basePostgres);
+    expect(argv).toContain('--clean');
+    expect(argv).toContain('--if-exists');
+  });
+
+  test('native mysql dump does not get postgres-only clean flags', () => {
+    expect(buildDumpArgs(baseMysql)).not.toContain('--clean');
+    expect(buildDumpArgv(baseMysql)).not.toContain('--clean');
   });
 
   test('native mysql dump uses mysqldump and single-transaction', () => {
@@ -163,6 +173,18 @@ describe('database command builders', () => {
     expect(cmd).toContain('gzip -dc');
     expect(cmd).toContain('psql');
     expect(cmd).toContain('ON_ERROR_STOP');
+    // Newer pg_dump emits a GUC older servers reject; it is filtered in-stream.
+    expect(cmd).toContain('transaction_timeout');
+  });
+
+  test('postgres restore filter drops the PG17 transaction_timeout statement', () => {
+    const filtered = execFileSync('sh', [
+      '-c',
+      `printf '%s\\n' 'SET transaction_timeout = 0;' 'SET client_encoding = UTF8;' 'CREATE TABLE t (id int);' | ${buildPostgresRestoreFilterCommand()}`,
+    ]).toString();
+    expect(filtered).toBe(
+      'SET client_encoding = UTF8;\nCREATE TABLE t (id int);\n'
+    );
   });
 
   test('docker restore uses docker exec -i', () => {
@@ -289,11 +311,13 @@ describe('streaming database restores', () => {
     expect(pg).toContain('[ "$gz" -eq 0 ] && [ "$client" -eq 0 ]');
     expect(pg).toContain('ON_ERROR_STOP=1');
     expect(pg).toContain('--single-transaction');
+    expect(pg).toContain('transaction_timeout');
 
     const mysql = buildRestoreDatabaseStreamCommand(baseMysql);
     expect(mysql).toContain('gzip -dc; echo $? > "$status"');
     expect(mysql).toMatch(/\} \| sed .* \| mysql /);
     expect(mysql).toContain('[ "$gz" -eq 0 ] && [ "$client" -eq 0 ]');
+    expect(mysql).not.toContain('transaction_timeout');
   });
 
   test('docker client restore keeps stdin attached and the password file out of argv', () => {

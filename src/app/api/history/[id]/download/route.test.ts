@@ -72,6 +72,51 @@ afterAll(async () => {
 });
 
 describe('GET /api/history/[id]/download', () => {
+  test('downloads a lazybackup_instance archive (manual restore path)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-download-instance-'));
+    const artifact = path.join(dir, 'lazybackup-instance-2026-01-01.tar.gz.age');
+    await fs.writeFile(artifact, 'wrapped-instance-archive');
+    try {
+      historyFixture = {
+        id: 'h-instance',
+        status: 'success',
+        artifactPath: artifact,
+        artifactSha256: null,
+        artifactRemoved: false,
+        configSnapshot: null,
+        backupConfig: {
+          sourceType: 'lazybackup_instance',
+          sourceKind: 'local',
+          sourcePath: 'lazybackup-instance',
+          destinationKind: 'local',
+          destinationPath: dir,
+          destinationServerId: null,
+          destinationServer: null,
+          destinationS3ProfileId: null,
+          destinationS3Profile: null,
+          destinationPeerId: null,
+          destinationPeer: null,
+          serverId: null,
+          server: null,
+          sourceS3ProfileId: null,
+          sourceS3Profile: null,
+        },
+      };
+      captured = null;
+
+      const res = await GET(request('h-instance'), {
+        params: Promise.resolve({ id: 'h-instance' }),
+      });
+      const body = await res.text();
+
+      expect(res.status).toBe(200);
+      expect(body).toBe('wrapped-instance-archive');
+      expect(captured?.destinationKind).toBe('local');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('resolves the artifact through the run snapshot, not the edited config', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-download-snapshot-'));
     const artifact = path.join(dir, 'app.tar.gz');

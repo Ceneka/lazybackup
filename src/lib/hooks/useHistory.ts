@@ -34,6 +34,7 @@ export type BackupHistory = {
   artifactSha256?: string | null
   mailboxPending?: boolean
   artifactRemoved?: boolean
+  artifactRemovedReason?: string | null
   /** Server→server only: direct (ephemeral key) or relay (through this host). */
   transferMode?: "direct" | "relay" | null
   transferModeReason?: string | null

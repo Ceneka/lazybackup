@@ -1,6 +1,7 @@
 import { db } from '@/lib/db';
 import { backupConfigs, backupHistory } from '@/lib/db/schema';
 import { emitBackupEvent } from '@/lib/events/backup-events';
+import { markSupersededArtifacts } from '@/lib/backup/artifact-retention';
 import {
   clearPendingForArtifact,
   reconcileDeliveryAfterSuccess,
@@ -182,6 +183,24 @@ export async function updateBackupHistorySuccess(
     })
     .where(eq(backupHistory.id, historyId))
     .returning();
+
+  const updatedRow = updatedEntry[0];
+  // Non-versioned destinations (database/volume/Git archives, path trees, S3
+  // keys) reuse the same artifact path every run. Once this run's success row
+  // exists, older rows of this config point at the new bytes: mark them gone
+  // instead of letting a restore silently return the wrong data. An
+  // unchanged-skip run reused the exact same object, so older rows stay valid.
+  if (artifactPath && updatedRow?.configId && uploadSkipped !== true) {
+    try {
+      await markSupersededArtifacts({
+        configId: updatedRow.configId,
+        artifactPath,
+        currentHistoryId: historyId,
+      });
+    } catch (supersedeError) {
+      console.warn('Failed to mark superseded artifacts:', supersedeError);
+    }
+  }
 
   // Mailbox staging is not off-host yet — ping when the bro ACK verifies.
   // The helper also resolves the race where the ACK lands before this row.
