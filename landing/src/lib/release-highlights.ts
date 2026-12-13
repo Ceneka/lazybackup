@@ -26,22 +26,23 @@ export type ReleaseHighlights = {
 };
 
 export const lazybackupHighlights: ReleaseHighlights = {
-  version: "0.7.0",
-  label: "one-click SSH keys",
+  version: "0.8.0",
+  label: "3-2-1 copies · verified archives",
   items: [
-    "Switch to SSH key",
-    "Catch up missed backups",
-    "Overdue badges",
-    "Git deploy keys",
-    "Keys checked on save",
+    "Linked copies (3-2-1)",
+    "Verified archives",
+    "Daily/weekly/monthly retention",
+    "Cancel runs and time limits",
+    "Prometheus metrics",
+    "Update notice",
   ],
   summary:
-    "a one-click “Switch to SSH key” for password servers, opt-in catch-up of backups missed while the app was down, Overdue badges on backup cards, and a deploy-key flow for Git repositories",
+    "linked copies for 3-2-1 backups, archives that verify themselves before and after landing, daily/weekly/monthly retention with a preview, cancellable runs with time limits, a scheduled-run queue with automatic retries, post-backup and on-failure commands, and Prometheus metrics",
   post: null,
 };
 
 export const lazybroHighlights: ReleaseHighlights = {
-  version: "0.7.0",
+  version: "0.8.0",
   label: "desktop app · back up your own folders",
   items: [
     "Desktop app with tray",

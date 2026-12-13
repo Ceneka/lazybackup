@@ -11,6 +11,8 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-13
+
 ### Added
 
 - **Prometheus metrics** — `GET /api/metrics` exposes backup health in
@@ -23,7 +25,8 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   or lands, so a truncated archive fails the run instead of being discovered on
   restore day. S3 uploads now send a SHA-256 checksum and `HEAD` the object to
   confirm its size (providers without checksum support fall back to size-only,
-  as noted in the log). Files pushed to an SSH destination are re-hashed there;
+  as noted in the log; write-only keys that cannot `HEAD` keep working and say
+  so). Files pushed to an SSH destination are re-hashed there;
   a mismatch fails the run, and a host without `sha256sum`/`shasum` logs that
   the remote checksum was skipped. Direct Bro uploads send their SHA-256 too.
   Every check leaves a short `Verified: …` line in the run log.
@@ -99,39 +102,6 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   alert. The check only talks to GitHub once a day; set
   `DISABLE_UPDATE_CHECK=true` to turn it off.
 
-### Changed
-
-- **API tokens stay inside their permissions** — tokens without
-  `remote_exec` can no longer create or change backups of local paths,
-  local Docker volumes or the instance outside `BACKUP_STORAGE_PATH`, and
-  can only restore a run in place (a different path, database, volume or
-  host needs `remote_exec`). `read_only` tokens can no longer download
-  backup contents. Browser sessions are unchanged.
-- **Safer restore targets** — restores refuse to write onto system folders
-  such as `/etc`, `/usr` or `/home` themselves, on this host and now also on
-  remote servers (subfolders like `/etc/nginx` still work).
-- **Version folders use your timezone** — new version folders are named in
-  the app timezone (Settings → General) instead of the container's UTC clock,
-  so smart retention keeps the right copy for each day. Existing folders keep
-  their names.
-- The SQLite database now runs in WAL mode and waits for a busy database
-  instead of failing at once, so runs finishing at the same time no longer
-  trip over each other. Expect `data.db-wal` / `data.db-shm` next to the
-  database.
-
-- **Restores default to a new location** — restoring a path backup now
-  suggests a fresh `<source>-restore-<date>` folder; overwriting the original
-  needs an explicit confirmation naming it (database, volume and Git restores
-  always ask).
-- **Postgres dumps include `--clean --if-exists`**, so restoring into a
-  database that still has the old tables works. Restores also drop the
-  `SET transaction_timeout` line that newer `pg_dump` versions write and older
-  servers reject.
-- SSH transfers (rsync/scp) now give up on an unreachable or silent host
-  after about 3 minutes instead of hanging.
-- Status, the dashboard and the Bro mailbox are faster on instances with a
-  long history.
-
 ### Fixed
 
 - **Runs interrupted by a restart no longer block their backup** — after a
@@ -164,6 +134,44 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 - **Webhooks to LAN hostnames** such as `http://homeassistant:8123` work when
   `ALLOW_LAN_WEBHOOKS=true`.
 - Leftover temp files from crashed runs are removed at startup.
+
+### Changed
+
+- **API tokens stay inside their permissions** — tokens without
+  `remote_exec` can no longer create or change backups of local paths,
+  local Docker volumes or the instance outside `BACKUP_STORAGE_PATH`, and
+  can only restore a run in place (a different path, database, volume or
+  host needs `remote_exec`). `read_only` tokens can no longer download
+  backup contents. Browser sessions are unchanged.
+- **Safer restore targets** — restores refuse to write onto system folders
+  such as `/etc`, `/usr` or `/home` themselves, on this host and now also on
+  remote servers (subfolders like `/etc/nginx` still work).
+- **Version folders use your timezone** — new version folders are named in
+  the app timezone (Settings → General) instead of the container's UTC clock,
+  so smart retention keeps the right copy for each day. Existing folders keep
+  their names.
+- The SQLite database now runs in WAL mode and waits for a busy database
+  instead of failing at once, so runs finishing at the same time no longer
+  trip over each other. Expect `data.db-wal` / `data.db-shm` next to the
+  database.
+
+- **Restores default to a new location** — restoring a path backup now
+  suggests a fresh `<source>-restore-<date>` folder; overwriting the original
+  needs an explicit confirmation naming it (database, volume and Git restores
+  always ask).
+- **Postgres dumps include `--clean --if-exists`**, so restoring into a
+  database that still has the old tables works. Restores also drop the
+  `SET transaction_timeout` line that newer `pg_dump` versions write and older
+  servers reject.
+- SSH transfers (rsync/scp) now give up on an unreachable or silent host
+  after about 3 minutes instead of hanging.
+- Status, the dashboard and the Bro mailbox are faster on instances with a
+  long history.
+- **Bro Space friend cards** are tidier: Recovery kit sits with Sync, Rename
+  and Remove, and storage limits and bulk delete for a friend's backups open in
+  a Manage dialog.
+- **Dependencies** — minor and patch updates (AWS SDK, Radix UI, TanStack
+  Query); none fix a known advisory.
 
 ## [0.7.0] - 2026-12-11
 
@@ -926,7 +934,7 @@ optional `remote_exec`.
    ignored) and opens a GitHub Release from that changelog section. Landing
    `/changelog` syncs on the next landing build.
 
-[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.8.0...HEAD
 [0.2.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.0
 [0.2.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.1
 [0.2.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.2
@@ -946,3 +954,4 @@ optional `remote_exec`.
 [0.6.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.6.0
 [0.6.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.6.1
 [0.7.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.7.0
+[0.8.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.8.0
