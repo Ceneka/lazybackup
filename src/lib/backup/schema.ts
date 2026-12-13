@@ -121,6 +121,65 @@ const backupConfigFields = {
   copyOfConfigId: z.string().nullable().optional(),
 };
 
+/**
+ * Retention subset shared by the full config schema and the retention preview
+ * endpoint (stored values overlaid with unsaved form values).
+ */
+const retentionPolicyFields = {
+  enableVersioning: backupConfigFields.enableVersioning.default(false),
+  versionsToKeep: backupConfigFields.versionsToKeep.default(5),
+  versionRetentionMode: backupConfigFields.versionRetentionMode.default('count'),
+  gfsKeepDaily: backupConfigFields.gfsKeepDaily.default(7),
+  gfsKeepWeekly: backupConfigFields.gfsKeepWeekly.default(4),
+  gfsKeepMonthly: backupConfigFields.gfsKeepMonthly.default(12),
+  enableFileRetention: backupConfigFields.enableFileRetention.default(false),
+  retentionMaxAge: backupConfigFields.retentionMaxAge.default(30),
+  retentionMaxAgeUnit: backupConfigFields.retentionMaxAgeUnit.default('days'),
+  retentionMinKeep: backupConfigFields.retentionMinKeep.default(5),
+};
+
+/** Cross-field retention rules: save and preview must agree on what is valid. */
+function refineRetentionPolicy(
+  data: {
+    enableVersioning: boolean;
+    enableFileRetention: boolean;
+    versionRetentionMode?: 'count' | 'gfs';
+    gfsKeepDaily?: number | null;
+    gfsKeepWeekly?: number | null;
+    gfsKeepMonthly?: number | null;
+  },
+  ctx: z.RefinementCtx
+): void {
+  if (data.enableVersioning && data.enableFileRetention) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'File retention cannot be enabled together with versioning',
+      path: ['enableFileRetention'],
+    });
+  }
+
+  if (data.versionRetentionMode === 'gfs') {
+    const daily = data.gfsKeepDaily ?? 0;
+    const weekly = data.gfsKeepWeekly ?? 0;
+    const monthly = data.gfsKeepMonthly ?? 0;
+    if (daily + weekly + monthly <= 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          'Smart retention needs at least one daily, weekly or monthly version',
+        path: ['gfsKeepDaily'],
+      });
+    }
+  }
+}
+
+/** Retention policy validated with the same rules as create/update. */
+export const retentionPolicySchema = z
+  .object(retentionPolicyFields)
+  .superRefine(refineRetentionPolicy);
+
+export type RetentionPolicyInput = z.input<typeof retentionPolicySchema>;
+
 const backupConfigObjectSchema = z.object({
   ...backupConfigFields,
   sourceKind: backupConfigFields.sourceKind.default('server'),
@@ -132,16 +191,7 @@ const backupConfigObjectSchema = z.object({
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
   bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
   runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
-  enableVersioning: backupConfigFields.enableVersioning.default(false),
-  versionsToKeep: backupConfigFields.versionsToKeep.default(5),
-  versionRetentionMode: backupConfigFields.versionRetentionMode.default('count'),
-  gfsKeepDaily: backupConfigFields.gfsKeepDaily.default(7),
-  gfsKeepWeekly: backupConfigFields.gfsKeepWeekly.default(4),
-  gfsKeepMonthly: backupConfigFields.gfsKeepMonthly.default(12),
-  enableFileRetention: backupConfigFields.enableFileRetention.default(false),
-  retentionMaxAge: backupConfigFields.retentionMaxAge.default(30),
-  retentionMaxAgeUnit: backupConfigFields.retentionMaxAgeUnit.default('days'),
-  retentionMinKeep: backupConfigFields.retentionMinKeep.default(5),
+  ...retentionPolicyFields,
 });
 
 export const backupConfigSchema = backupConfigObjectSchema
@@ -378,27 +428,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       }
     }
 
-    if (data.enableVersioning && data.enableFileRetention) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'File retention cannot be enabled together with versioning',
-        path: ['enableFileRetention'],
-      });
-    }
-
-    if (data.versionRetentionMode === 'gfs') {
-      const daily = data.gfsKeepDaily ?? 0;
-      const weekly = data.gfsKeepWeekly ?? 0;
-      const monthly = data.gfsKeepMonthly ?? 0;
-      if (daily + weekly + monthly <= 0) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message:
-            'Smart retention needs at least one daily, weekly or monthly version',
-          path: ['gfsKeepDaily'],
-        });
-      }
-    }
+    refineRetentionPolicy(data, ctx);
 
     if (!isCopy && (data.sourceType === 'path' || data.sourceType === 'docker_volume')) {
       const sameServer =

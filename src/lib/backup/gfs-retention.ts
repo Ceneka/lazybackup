@@ -229,6 +229,13 @@ function timeMs(version: VersionCandidate): number {
   return toValidDate(version.time)?.getTime() ?? 0;
 }
 
+/** Newest first: version folder names, then the candidate time for unknown names. */
+export function sortVersionCandidatesNewestFirst(
+  versions: ReadonlyArray<VersionCandidate>
+): VersionCandidate[] {
+  return [...versions].sort(compareNewestFirst);
+}
+
 function compareNewestFirst(a: VersionCandidate, b: VersionCandidate): number {
   const parsedA = parseVersionDirName(a.name);
   const parsedB = parseVersionDirName(b.name);
@@ -258,8 +265,37 @@ export function selectVersionsToKeep(
   policy: GfsRetentionPolicy,
   timeZone: string = DEFAULT_TIMEZONE
 ): string[] {
-  const sorted = [...versions].sort(compareNewestFirst);
-  if (sorted.length === 0) return [];
+  const { unique, reasons } = computeGfsKeep(versions, policy, timeZone);
+  return unique.filter((version) => reasons.has(version.name)).map((version) => version.name);
+}
+
+/**
+ * Same selection as `selectVersionsToKeep`, plus the rule that kept each
+ * version (`newest`, `daily 2026-12-10`, `weekly 2026-W49`, `monthly 2026-12`).
+ * Insertion order is newest first, like the name list.
+ */
+export function selectVersionsToKeepWithReasons(
+  versions: ReadonlyArray<VersionCandidate>,
+  policy: GfsRetentionPolicy,
+  timeZone: string = DEFAULT_TIMEZONE
+): Map<string, string[]> {
+  const { unique, reasons } = computeGfsKeep(versions, policy, timeZone);
+  const kept = new Map<string, string[]>();
+  for (const version of unique) {
+    const versionReasons = reasons.get(version.name);
+    if (versionReasons) kept.set(version.name, [...versionReasons]);
+  }
+  return kept;
+}
+
+function computeGfsKeep(
+  versions: ReadonlyArray<VersionCandidate>,
+  policy: GfsRetentionPolicy,
+  timeZone: string
+): { unique: VersionCandidate[]; reasons: Map<string, string[]> } {
+  const sorted = sortVersionCandidatesNewestFirst(versions);
+  const reasons = new Map<string, string[]>();
+  if (sorted.length === 0) return { unique: [], reasons };
 
   const seen = new Set<string>();
   const unique = sorted.filter((version) => {
@@ -274,11 +310,23 @@ export function selectVersionsToKeep(
     if (calendar) calendars.set(version.name, calendar);
   }
 
-  const keep = new Set<string>([unique[0]!.name]);
-  const tiers: Array<{ limit: number; bucket: (calendar: VersionCalendar) => string }> = [
-    { limit: policy.keepDaily, bucket: (calendar) => calendar.day },
-    { limit: policy.keepWeekly, bucket: (calendar) => calendar.week },
-    { limit: policy.keepMonthly, bucket: (calendar) => calendar.month },
+  const reasonsFor = (name: string): string[] => {
+    const existing = reasons.get(name);
+    if (existing) return existing;
+    const created: string[] = [];
+    reasons.set(name, created);
+    return created;
+  };
+
+  reasonsFor(unique[0]!.name).push('newest');
+  const tiers: Array<{
+    label: string;
+    limit: number;
+    bucket: (calendar: VersionCalendar) => string;
+  }> = [
+    { label: 'daily', limit: policy.keepDaily, bucket: (calendar) => calendar.day },
+    { label: 'weekly', limit: policy.keepWeekly, bucket: (calendar) => calendar.week },
+    { label: 'monthly', limit: policy.keepMonthly, bucket: (calendar) => calendar.month },
   ];
 
   for (const tier of tiers) {
@@ -291,10 +339,10 @@ export function selectVersionsToKeep(
       const key = tier.bucket(calendar);
       if (buckets.has(key)) continue;
       buckets.add(key);
-      keep.add(version.name);
+      reasonsFor(version.name).push(`${tier.label} ${key}`);
       if (buckets.size >= limit) break;
     }
   }
 
-  return unique.filter((version) => keep.has(version.name)).map((version) => version.name);
+  return { unique, reasons };
 }

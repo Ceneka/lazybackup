@@ -27,6 +27,7 @@ const READ_TOOLS = [
   'list_backups',
   'get_backup',
   'validate_backup',
+  'preview_retention',
   'list_history',
   'get_history',
   'list_servers',

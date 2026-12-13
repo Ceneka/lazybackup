@@ -22,6 +22,7 @@ import { LoadingButton } from "@/components/ui/loading-button"
 import { CancelRunButton } from "@/components/history-cancel-button"
 import { QueryState } from "@/components/ui/query-state"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
+import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
 import {
   deliveryErrorFor,
   deriveDeliveryState,
@@ -713,6 +714,15 @@ export default function BackupDetailPage() {
                             versionRetentionPolicyFromConfig(backup)
                           )})`
                         : "Disabled"}
+                    </DetailField>
+                    <DetailField label="Retention preview">
+                      <div className="space-y-1">
+                        <RetentionPreviewButton backupId={backup.id} />
+                        <p className="text-xs text-muted-foreground">
+                          Shows which versions or archives the next successful run would
+                          delete. Reads only.
+                        </p>
+                      </div>
                     </DetailField>
                     <DetailField label="Bandwidth limit">
                       {formatBandwidthLimit(backup.bandwidthLimitKbps)}

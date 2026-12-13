@@ -13,7 +13,7 @@ import {
   RESTORE_TRIGGER_MCP,
   withRestoreRun,
 } from '@/lib/backup/restore-runs'
-import { backupConfigSchema } from '@/lib/backup/schema'
+import { backupConfigSchema, retentionPolicySchema } from '@/lib/backup/schema'
 import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys'
 import { cancelRun } from '@/lib/backup/run-control'
 import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup'
@@ -27,6 +27,11 @@ import {
 } from '@/lib/auth/permissions'
 import { writeAuditLog, type AuditActor } from '@/lib/auth/audit'
 import { attachLastValidation, validateBackupConfig } from '@/lib/backup/validate'
+import {
+  previewRetention,
+  retentionPolicyFromConfig,
+} from '@/lib/backup/retention-preview'
+import { toS3ProfileConfig } from '@/lib/backup/destination-prep'
 import { loadOperatorStatus } from '@/lib/status/load-status'
 import { PeerRecallPendingError, peerRecallWaitingResponse } from '@/lib/peer/recall'
 import { deliveryStateForHistoryRow } from '@/lib/peer/delivery-state'
@@ -905,6 +910,49 @@ export async function validateBackupOp(_ctx: McpOpsContext, id: string) {
 export async function getStatusOp(_ctx: McpOpsContext) {
   const payload = await loadOperatorStatus()
   return jsonResult(payload)
+}
+
+/** What the retention policy would delete; allowed for read_only tokens. */
+export async function previewRetentionOp(
+  _ctx: McpOpsContext,
+  id: string,
+  overrides: Record<string, unknown> = {}
+) {
+  const config = await db.query.backupConfigs.findFirst({
+    where: eq(backupConfigs.id, id),
+    with: {
+      destinationServer: true,
+      destinationS3Profile: true,
+      destinationPeer: true,
+    },
+  })
+  if (!config) return errorResult(`Backup not found: ${id}`)
+
+  const parsed = retentionPolicySchema.safeParse({
+    ...retentionPolicyFromConfig(config),
+    ...overrides,
+  })
+  if (!parsed.success) {
+    const issues = parsed.error.issues
+      .map((issue) => `${issue.path.join('.') || 'policy'}: ${issue.message}`)
+      .join('; ')
+    return errorResult(`Invalid retention policy: ${issues}`)
+  }
+
+  try {
+    const preview = await previewRetention({
+      ...config,
+      ...parsed.data,
+      destinationS3ProfileConfig: config.destinationS3Profile
+        ? toS3ProfileConfig(config.destinationS3Profile)
+        : null,
+    })
+    return jsonResult(preview)
+  } catch (error) {
+    return errorResult(
+      error instanceof Error ? error.message : 'Failed to preview retention'
+    )
+  }
 }
 
 /**

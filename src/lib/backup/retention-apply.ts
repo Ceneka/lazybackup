@@ -27,13 +27,13 @@ import {
 } from './gfs-retention';
 import { getAppTimezone } from '@/lib/settings/timezone';
 import {
-  isBackupArtifactFileName,
   selectFilesToDelete,
   type RetentionAgeUnit,
 } from './file-retention';
 import { buildFileRetentionLog, buildPeerRetentionLog } from './log-format';
 import { normalizeS3Prefix } from './destination';
 import { cleanupRemoteVersionDirs } from './remote-version-dirs';
+import { listLocalArtifactFiles } from './retention-list';
 import {
   cleanupLocalVersionDirs,
   selectVersionDirNamesToDeleteByPolicy,
@@ -104,27 +104,13 @@ async function cleanupOldFiles(
 ): Promise<string[]> {
   try {
     const expandedDir = expandLocalPath(destinationPath);
-
-    if (!(await fs.access(expandedDir).then(() => true).catch(() => false))) {
+    const listing = await listLocalArtifactFiles(destinationPath);
+    if (!listing.exists) {
       console.log(`Directory does not exist, skipping file retention: ${expandedDir}`);
       return [];
     }
 
-    const entries = await fs.readdir(expandedDir, { withFileTypes: true });
-    const files: { name: string; mtimeMs: number }[] = [];
-
-    for (const entry of entries) {
-      if (!entry.isFile()) {
-        continue;
-      }
-      const stat = await fs.stat(path.join(expandedDir, entry.name));
-      files.push({ name: entry.name, mtimeMs: stat.mtimeMs });
-    }
-
-    const toDelete = selectFilesToDelete(
-      files.filter((file) => isBackupArtifactFileName(file.name)),
-      { maxAge, unit, minKeep }
-    );
+    const toDelete = selectFilesToDelete(listing.files, { maxAge, unit, minKeep });
 
     for (const name of toDelete) {
       console.log(`Deleting old backup file (retention): ${name}`);
