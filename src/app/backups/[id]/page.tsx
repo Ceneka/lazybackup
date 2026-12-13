@@ -57,6 +57,7 @@ import {
   RestoreStatusBadge,
   RestoreTargetText,
 } from "@/components/restore-run-display"
+import { useStatus } from "@/lib/hooks/useStatus"
 import {
   backupDeleteDescription,
   friendNamesForPeerDestinations,
@@ -292,6 +293,7 @@ export default function BackupDetailPage() {
     { limit: 5, offset: 0 }
   )
   const peersQuery = usePeers()
+  const statusQuery = useStatus()
   const latestHistoryQuery = useHistoryList(
     { configId: backupId },
     { limit: 1, offset: 0 }
@@ -372,6 +374,8 @@ export default function BackupDetailPage() {
   const runningRows = (runningQuery.data?.history ?? []) as RunningHistoryRow[]
   const runningRun = pickActiveRunningRun(runningRows)
   const isRunning = Boolean(runningRun)
+  const queuedRun =
+    statusQuery.data?.queuedRuns?.find((item) => item.configId === backupId) ?? null
 
   const displayedValidation: ValidateBackupResult | null =
     validateResult ??
@@ -660,6 +664,16 @@ export default function BackupDetailPage() {
                         <Badge variant={backup.enabled ? "success" : "muted"}>
                           {backup.enabled ? "Active" : "Paused"}
                         </Badge>
+                        {queuedRun ? (
+                          <Badge
+                            variant="info"
+                            className="gap-1"
+                            title={`Waiting for a free run slot — ${queuedRun.reason} queued at ${queuedRun.queuedAt}`}
+                          >
+                            <ClockIcon className="h-3 w-3" aria-hidden />
+                            Queued
+                          </Badge>
+                        ) : null}
                         <LoadingButton
                           onClick={() => toggleBackup.mutate(backup.id)}
                           isLoading={toggleBackup.isPending}

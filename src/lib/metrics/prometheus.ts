@@ -30,6 +30,8 @@ export type BackupMetricsInput = {
 export type MetricsSnapshot = {
   version: string
   backups: BackupMetricsInput[]
+  /** Scheduled/catch-up/retry runs waiting for a concurrency slot. */
+  queuedRuns: number
   /** Cached local storage total; null when no walk has finished yet. */
   storageBytes: number | null
   /** Start of the most recent successful restore; null when never restored. */
@@ -112,6 +114,12 @@ export function renderPrometheusMetrics(snapshot: MetricsSnapshot): string {
       'Build information for this LazyBackup instance.',
       'gauge',
       [{ labels: { version: snapshot.version }, value: 1 }]
+    ),
+    family(
+      'lazybackup_queued_runs',
+      'Scheduled, catch-up and retry runs waiting for a concurrency slot.',
+      'gauge',
+      [{ labels: {}, value: snapshot.queuedRuns }]
     ),
     family(
       'lazybackup_backup_enabled',

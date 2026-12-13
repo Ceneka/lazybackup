@@ -4,6 +4,7 @@ import { storageDiskSpace } from '@/lib/maintenance/disk-space'
 import { isBackupOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
 import { backupConfigs, backupHistory, restoreRuns } from '@/lib/db/schema'
+import { getQueuedRunCount } from '@/lib/scheduler/run-queue-service'
 import { getAppTimezone } from '@/lib/settings/timezone'
 import { asc, count, desc, eq, inArray, sql } from 'drizzle-orm'
 import type { BackupMetricsInput, MetricsSnapshot } from './prometheus'
@@ -155,6 +156,7 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
   return {
     version: APP_VERSION,
     backups,
+    queuedRuns: getQueuedRunCount(),
     storageBytes: storage ? storage.totalBytes : null,
     lastRestoreSuccessAtMs: lastRestoreRows[0]
       ? lastRestoreRows[0].startTime.getTime()

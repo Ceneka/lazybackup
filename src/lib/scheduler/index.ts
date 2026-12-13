@@ -3,7 +3,7 @@ import { and, eq, isNull } from 'drizzle-orm';
 import { db } from '../db';
 import { backupConfigs } from '../db/schema';
 import { getAppTimezone } from '../settings/timezone';
-import { runBackupWithFreshConfig } from './fresh-config';
+import { enqueueScheduledRun } from './run-queue-service';
 
 // Map to store active cron jobs
 const activeJobs = new Map<string, CronJob>();
@@ -17,21 +17,6 @@ const backupWithEndpoints = {
   destinationPeer: true,
   sourceGitRepo: true,
 } as const;
-
-/**
- * Reload one runnable config with all endpoint relations. Used by the cron
- * tick so a run sees server/S3/Git edits made after it was scheduled.
- */
-export async function loadRunnableBackupConfig(id: string) {
-  return db.query.backupConfigs.findFirst({
-    where: and(
-      eq(backupConfigs.id, id),
-      eq(backupConfigs.enabled, true),
-      isNull(backupConfigs.copyOfConfigId)
-    ),
-    with: backupWithEndpoints,
-  });
-}
 
 // Initialize the scheduler
 export async function initializeScheduler() {
@@ -113,11 +98,20 @@ export async function scheduleBackup(config: any, timeZone?: string) {
 
   const tz = timeZone ?? (await getAppTimezone());
   
-  // Create a new cron job in the configured app timezone
+  // Create a new cron job in the configured app timezone. Ticks do not run the
+  // backup directly: they wait for a deterministic per-config jitter and then
+  // enqueue it in the global run queue (bounded concurrency, retries).
   try {
     const job = CronJob.from({
       cronTime: config.schedule,
-      onTick: () => runBackup(config),
+      onTick: () => {
+        void enqueueScheduledRun(config, 'schedule').catch((error) => {
+          console.error(
+            `Failed to enqueue scheduled backup for ${config.name} (${config.id}):`,
+            error
+          );
+        });
+      },
       start: true,
       timeZone: tz,
     });
@@ -130,55 +124,5 @@ export async function scheduleBackup(config: any, timeZone?: string) {
     );
   } catch (error) {
     console.error(`Failed to schedule backup job for ${config.name} (${config.id}):`, error);
-  }
-}
-
-// Run a backup: reload the config (endpoints included) then execute it.
-export async function runBackup(config: any) {
-  await runBackupWithFreshConfig(config, {
-    loadConfig: loadRunnableBackupConfig,
-    startRun: startScheduledBackupRun,
-  });
-}
-
-async function startScheduledBackupRun(config: any) {
-  const { assertCanStartBackup, isBackupStartConflictError, withBackupStartLock } =
-    await import('../backup/concurrent-run');
-
-  let historyEntry;
-  try {
-    // Create a backup history record under the same lock as manual runs so two
-    // starts cannot both pass the running check. A parent also waits while a
-    // linked copy is still reading its output.
-    const { createBackupHistoryEntry } = await import('../backup/history');
-    const { assertLinkedCopiesIdle } = await import('../backup/linked-copy-runner');
-    historyEntry = await withBackupStartLock(config.id, async () => {
-      await assertCanStartBackup(config.id);
-      await assertLinkedCopiesIdle(config.id);
-      return createBackupHistoryEntry(config.id, { backupName: config.name });
-    });
-  } catch (error) {
-    if (isBackupStartConflictError(error)) {
-      console.log(
-        `Skipping scheduled run for ${config.name}: already running (${error.historyId})`
-      );
-      return;
-    }
-    throw error;
-  }
-
-  const historyId = historyEntry.id;
-  
-  try {
-    // Import the executeBackup function from the backup module
-    const { executeBackup } = await import('../backup');
-    
-    // Execute the backup using the unified implementation
-    await executeBackup(config, historyId);
-    
-    console.log(`Backup completed successfully for ${config.name}`);
-  } catch (error) {
-    // executeBackup records failure in DB and rethrows; log here for scheduler context
-    console.error(`Backup failed for ${config.name}:`, error);
   }
 }

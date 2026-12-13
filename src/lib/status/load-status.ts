@@ -9,6 +9,8 @@ import { db } from '@/lib/db'
 import { backupHistory, restoreRuns, settings } from '@/lib/db/schema'
 import { gatherDiskSpaceSnapshot } from '@/lib/maintenance/disk-space'
 import { FAILURE_WEBHOOK_URL_KEY } from '@/lib/notify/failure-webhook'
+import { getQueuedRuns } from '@/lib/scheduler/run-queue-service'
+import type { QueuedRunSnapshot } from '@/lib/scheduler/run-queue'
 import { getAppTimezone } from '@/lib/settings/timezone'
 import { getAppUpdateInfo } from '@/lib/version/check-update'
 import { and, desc, eq, gte, inArray } from 'drizzle-orm'
@@ -29,6 +31,8 @@ function daysSince(date: Date | null | undefined): number | null {
 export type OperatorStatusPayload = {
   generatedAt: string
   timezone: string
+  /** Scheduled/catch-up/retry runs waiting for a concurrency slot. */
+  queuedRuns: QueuedRunSnapshot[]
   summary: ReturnType<typeof summarizeStatusChecks>
   auth: {
     authEnabled: boolean
@@ -326,6 +330,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
   return {
     generatedAt: new Date().toISOString(),
     timezone: timeZone,
+    queuedRuns: getQueuedRuns(),
     summary,
     auth: {
       authEnabled,

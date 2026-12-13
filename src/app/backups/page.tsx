@@ -23,6 +23,7 @@ import {
   type Backup,
 } from "@/lib/hooks/useBackups"
 import { usePeers } from "@/lib/hooks/usePeers"
+import { useStatus } from "@/lib/hooks/useStatus"
 import { friendNamesForPeerDestinations } from "@/lib/peer/friend-copy"
 import { useResourceQuickActions } from "@/lib/resource-actions"
 import { cn } from "@/lib/utils"
@@ -30,6 +31,7 @@ import {
   ArrowRightIcon,
   CalendarIcon,
   CheckCircle2Icon,
+  ClockIcon,
   FolderIcon,
   Loader2Icon,
   PlusIcon,
@@ -90,6 +92,12 @@ const STATUS_FILTERS = [
   { value: "failed", label: "Failed" },
 ] as const
 
+const QUEUE_REASON_LABEL = {
+  schedule: "scheduled run",
+  "catch-up": "startup catch-up",
+  retry: "automatic retry",
+} as const
+
 type StatusFilter = (typeof STATUS_FILTERS)[number]["value"]
 
 function parseStatusFilter(value: string | null): StatusFilter {
@@ -108,6 +116,7 @@ function matchesStatusFilter(backup: Backup, filter: StatusFilter): boolean {
 function BackupsPageContent() {
   const query = useBackups()
   const peersQuery = usePeers()
+  const statusQuery = useStatus()
   const peers = peersQuery.data?.peers ?? []
   const actions = useResourceQuickActions()
   const deleteBackup = useDeleteBackup()
@@ -121,6 +130,19 @@ function BackupsPageContent() {
     parseStatusFilter(searchParams.get("status"))
   )
   const searchTrimmed = search.trim()
+
+  // Scheduled/catch-up/retry runs waiting for a free slot (GET /api/status,
+  // refreshed every 60 s and on backup events).
+  const queuedByConfigId = useMemo(() => {
+    const map = new Map<
+      string,
+      { name: string; queuedAt: string; reason: keyof typeof QUEUE_REASON_LABEL }
+    >()
+    for (const item of statusQuery.data?.queuedRuns ?? []) {
+      map.set(item.configId, item)
+    }
+    return map
+  }, [statusQuery.data])
 
   // Follow URL changes (bookmarks, browser back/forward) into local state.
   useEffect(() => {
@@ -301,6 +323,7 @@ function BackupsPageContent() {
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
             {visibleBackups.map((backup) => {
               const duplicateNames = duplicateDestinations.get(backup.id) ?? []
+              const queued = queuedByConfigId.get(backup.id)
 
               return (
                 <ResourceListCard
@@ -314,6 +337,16 @@ function BackupsPageContent() {
                       <Badge variant={backup.enabled ? "success" : "muted"}>
                         {backup.enabled ? "Active" : "Paused"}
                       </Badge>
+                      {queued ? (
+                        <Badge
+                          variant="info"
+                          className="pointer-events-auto gap-1"
+                          title={`Waiting for a free run slot — ${QUEUE_REASON_LABEL[queued.reason]} queued at ${queued.queuedAt}`}
+                        >
+                          <ClockIcon className="h-3 w-3" aria-hidden />
+                          Queued
+                        </Badge>
+                      ) : null}
                       <RunStatusBadge run={backup.latestRun} />
                       {backup.copyOfConfigId ? (
                         <Badge
