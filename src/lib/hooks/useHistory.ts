@@ -41,6 +41,10 @@ export type BackupHistory = {
   /** Contract C4 — composite delivery state for Bro Space destinations. */
   deliveryState?: "stored" | "waiting" | "failed" | null
   deliveryError?: string | null
+  /** Scheduled-run retry lifecycle for failed rows. */
+  retryState?: "pending" | "scheduled" | "recovered" | "exhausted" | null
+  retryAt?: string | null
+  recoveredByHistoryId?: string | null
   /** Contract C5 — restore defaults captured from the run itself. */
   restoreDefaults?: {
     targetPath: string | null
@@ -112,15 +116,22 @@ export function useHistoryList(
     },
     refetchInterval: (query) => {
       const rows = query.state.data?.history as
-        | { status?: string; mailboxPending?: boolean; deliveryState?: string | null }[]
+        | {
+            status?: string
+            mailboxPending?: boolean
+            deliveryState?: string | null
+            retryState?: string | null
+          }[]
         | undefined
-      // Keep waiting Bro Space rows fresh so they flip to "stored" after the
-      // friend's app pulls the artifact (no SSE event for delivery acks).
+      // Keep waiting Bro Space rows and retrying failures fresh so they flip
+      // to "stored" or "recovered/exhausted" without a manual refresh.
       const active = rows?.some(
         (h) =>
           h.status === "running" ||
           h.mailboxPending === true ||
-          h.deliveryState === "waiting"
+          h.deliveryState === "waiting" ||
+          h.retryState === "pending" ||
+          h.retryState === "scheduled"
       )
       return active ? 15_000 : false
     },
@@ -152,10 +163,16 @@ export function useHistoryDetail(id: string) {
             endTime?: string | null
             mailboxPending?: boolean
             deliveryState?: string | null
+            retryState?: string | null
           }
         | undefined
       if (!entry) return false
-      if (entry.mailboxPending === true || entry.deliveryState === "waiting") {
+      if (
+        entry.mailboxPending === true ||
+        entry.deliveryState === "waiting" ||
+        entry.retryState === "pending" ||
+        entry.retryState === "scheduled"
+      ) {
         return 15_000
       }
       return entry.status === "running" && !entry.endTime ? 10_000 : false

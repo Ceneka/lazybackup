@@ -14,7 +14,7 @@ import type { QueuedRunSnapshot } from '@/lib/scheduler/run-queue'
 import { getAppTimezone } from '@/lib/settings/timezone'
 import { getAppUpdateInfo } from '@/lib/version/check-update'
 import type { SecurityAdvisory } from '@/lib/version/advisories'
-import { and, desc, eq, gte, inArray } from 'drizzle-orm'
+import { and, desc, eq, gte, inArray, isNull, ne, or } from 'drizzle-orm'
 import {
   buildStatusChecks,
   summarizeStatusChecks,
@@ -155,7 +155,14 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     db.query.backupHistory.findMany({
       where: and(
         eq(backupHistory.status, 'failed'),
-        gte(backupHistory.startTime, new Date(Date.now() - 24 * 60 * 60 * 1000))
+        gte(backupHistory.startTime, new Date(Date.now() - 24 * 60 * 60 * 1000)),
+        // A failed run recovered by a later successful retry is no longer a
+        // recent failure. Pending/scheduled ones still count (no warning-only
+        // bucket exists in the status snapshot).
+        or(
+          isNull(backupHistory.retryState),
+          ne(backupHistory.retryState, 'recovered')
+        )
       ),
       columns: { id: true },
     }),

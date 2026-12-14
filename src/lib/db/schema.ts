@@ -236,6 +236,18 @@ export const backupHistory = sqliteTable('backup_history', {
   transferMode: text('transfer_mode', { enum: ['direct', 'relay'] }),
   /** Why the relay was used (probe failed, direct rsync failed, fixed type). */
   transferModeReason: text('transfer_mode_reason'),
+  /**
+   * Scheduled-run retry lifecycle for a failed row: `pending` (deferred
+   * failure, controller deciding), `scheduled` (retry due at retryAt),
+   * `recovered` (a later successful run of this config succeeded),
+   * `exhausted` (terminal; alert delivered when no retry remains). Null for
+   * manual runs and non-deferred failures.
+   */
+  retryState: text('retry_state', { enum: ['pending', 'scheduled', 'recovered', 'exhausted'] }),
+  /** When the automatic retry is due (scheduled rows only). */
+  retryAt: integer('retry_at', { mode: 'timestamp' }),
+  /** Successful history row that recovered this failed attempt. */
+  recoveredByHistoryId: text('recovered_by_history_id'),
 });
 
 /**

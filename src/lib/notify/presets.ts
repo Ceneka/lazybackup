@@ -7,6 +7,7 @@ export const WEBHOOK_TAG_KEYS = [
   'historyId',
   'errorMessage',
   'endedAt',
+  'retryAttempts',
 ] as const;
 
 export type WebhookTagKey = (typeof WEBHOOK_TAG_KEYS)[number];

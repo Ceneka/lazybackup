@@ -289,7 +289,12 @@ describe('session error classification', () => {
   async function rejectWith(stderr: string): Promise<Error> {
     const { spawnImpl } = fakeSpawn(() => ({ code: 255, stderr }));
     try {
-      await openSshSession(keyServer(), { spawnImpl, ...identitySeams() });
+      await openSshSession(keyServer(), {
+        spawnImpl,
+        ...identitySeams(),
+        // Transient classifications retry; keep the test instant.
+        connectRetry: { sleep: async () => {} },
+      });
     } catch (error) {
       return error as Error;
     }
@@ -391,5 +396,183 @@ describe('putFile and dispose', () => {
     expect(closeCalls[0]!.args).toContain(`ControlPath=${path.join(controlDir, 'sock')}`);
     await expect(fs.access(controlDir)).rejects.toThrow();
     await expect(fs.access(identityPath)).rejects.toThrow();
+  });
+});
+
+describe('connection retry on transient failures', () => {
+  test('retries only the ControlMaster start and logs the retry line', async () => {
+    let masterAttempts = 0;
+    const retryLines: string[] = [];
+    const sleepCalls: number[] = [];
+    const { spawnImpl, calls } = fakeSpawn((call) => {
+      if (isClose(call)) return { code: 0 };
+      if (isMaster(call)) {
+        masterAttempts += 1;
+        if (masterAttempts === 1) {
+          return {
+            code: 255,
+            stderr: 'ssh: connect to host example.com port 2222: Connection timed out',
+          };
+        }
+        return { code: 0 };
+      }
+      return { code: 0, stdout: 'ok' };
+    });
+
+    const session = await openSshSession(keyServer(), {
+      spawnImpl,
+      ...identitySeams(),
+      onRetry: (message) => retryLines.push(message),
+      connectRetry: {
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+        },
+      },
+    });
+
+    expect(masterAttempts).toBe(2);
+    expect(sleepCalls).toEqual([2000]);
+    expect(retryLines).toEqual([
+      'SSH connection to root@example.com:2222 failed (Connection timed out); retrying in 2s (attempt 2/3)',
+    ]);
+
+    const masters = calls.filter(isMaster);
+    expect(masters).toHaveLength(2);
+    const firstControlPath = controlPathOf(masters[0]!);
+    const secondControlPath = controlPathOf(masters[1]!);
+    expect(secondControlPath).not.toBe(firstControlPath);
+    await expect(fs.access(path.dirname(firstControlPath))).rejects.toThrow();
+    // The same identity material is reused for the retried attempt.
+    expect(masters[1]!.args[masters[1]!.args.indexOf('-i') + 1]).toBe(
+      masters[0]!.args[masters[0]!.args.indexOf('-i') + 1]
+    );
+    // The failed attempt's control dir was closed before the retry.
+    expect(calls.find(isClose)?.args).toContain(`ControlPath=${firstControlPath}`);
+
+    await session.disposeAsync();
+  });
+
+  test('does not retry authentication failures', async () => {
+    let masterAttempts = 0;
+    const retryLines: string[] = [];
+    const sleepCalls: number[] = [];
+    const { spawnImpl, calls } = fakeSpawn((call) => {
+      if (isMaster(call)) {
+        masterAttempts += 1;
+        return {
+          code: 255,
+          stderr: 'root@example.com: Permission denied (publickey,password).',
+        };
+      }
+      return { code: 0 };
+    });
+
+    await expect(
+      openSshSession(passwordServer(), {
+        spawnImpl,
+        ...identitySeams(),
+        onRetry: (message) => retryLines.push(message),
+        connectRetry: {
+          sleep: async (ms) => {
+            sleepCalls.push(ms);
+          },
+        },
+      })
+    ).rejects.toThrow('SSH authentication failed for root@example.com:2222');
+
+    expect(masterAttempts).toBe(1);
+    expect(calls.filter(isMaster)).toHaveLength(1);
+    expect(retryLines).toEqual([]);
+    expect(sleepCalls).toEqual([]);
+  });
+
+  test('preserves the original error after all retries fail', async () => {
+    let masterAttempts = 0;
+    const retryLines: string[] = [];
+    const sleepCalls: number[] = [];
+    const { spawnImpl } = fakeSpawn((call) => {
+      if (isMaster(call)) {
+        masterAttempts += 1;
+        return {
+          code: 255,
+          stderr: 'ssh: connect to host example.com port 2222: Connection refused',
+        };
+      }
+      return { code: 0 };
+    });
+
+    let caught: unknown;
+    try {
+      await openSshSession(keyServer(), {
+        spawnImpl,
+        ...identitySeams(),
+        onRetry: (message) => retryLines.push(message),
+        connectRetry: {
+          sleep: async (ms) => {
+            sleepCalls.push(ms);
+          },
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe(
+      'SSH connection to root@example.com:2222 was refused: ' +
+        'ssh: connect to host example.com port 2222: Connection refused'
+    );
+    expect(masterAttempts).toBe(3);
+    expect(sleepCalls).toEqual([2000, 5000]);
+    expect(retryLines).toHaveLength(2);
+  });
+
+  test('aborts a retry backoff when the run signal aborts', async () => {
+    const reason = new Error('Cancelled by user');
+    const controller = new AbortController();
+    let masterAttempts = 0;
+    let sleepEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      sleepEntered = resolve;
+    });
+    const { spawnImpl } = fakeSpawn((call) => {
+      if (isMaster(call)) {
+        masterAttempts += 1;
+        return {
+          code: 255,
+          stderr: 'ssh: connect to host example.com port 2222: Connection reset by peer',
+        };
+      }
+      return { code: 0 };
+    });
+
+    const pending = openSshSession(keyServer(), {
+      spawnImpl,
+      ...identitySeams(),
+      signal: controller.signal,
+      connectRetry: {
+        sleep: (_ms, signal) => {
+          sleepEntered();
+          return new Promise<void>((_resolve, reject) => {
+            if (signal?.aborted) {
+              reject(signal.reason);
+              return;
+            }
+            signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          });
+        },
+      },
+    });
+
+    await entered;
+    controller.abort(reason);
+    let caught: unknown;
+    try {
+      await pending;
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBe(reason);
+    expect(masterAttempts).toBe(1);
   });
 });

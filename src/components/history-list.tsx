@@ -2,6 +2,7 @@
 
 import { HistoryRestoreButton } from "@/components/history-restore-button"
 import { CancelRunButton } from "@/components/history-cancel-button"
+import { HistoryRetryBadge } from "@/components/history-retry-badge"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -57,6 +58,10 @@ export type HistoryListItem = {
   deliveryState?: string | null
   deliveryError?: string | null
   mailboxError?: string | null
+  /** Scheduled-run retry lifecycle for failed rows. */
+  retryState?: "pending" | "scheduled" | "recovered" | "exhausted" | null
+  retryAt?: string | null
+  recoveredByHistoryId?: string | null
   artifactPath?: string | null
   artifactRemoved?: boolean | null
   /** Server→server only: direct (ephemeral key) or relay (through this host). */
@@ -191,6 +196,11 @@ function statusBadge(item: HistoryListItem, peers: readonly PeerSummary[]) {
   return (
     <div className="flex flex-wrap items-center justify-end gap-1">
       {runStatusBadge(item.status)}
+      <HistoryRetryBadge
+        retryState={item.retryState}
+        retryAt={item.retryAt}
+        recoveredByHistoryId={item.recoveredByHistoryId}
+      />
       {transferModeBadge(item)}
     </div>
   )

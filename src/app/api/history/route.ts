@@ -133,6 +133,9 @@ export async function GET(request: NextRequest) {
           deliveryError,
           // Legacy key the UI still reads; same reason.
           mailboxError: deliveryError,
+          retryState: row.retryState ?? null,
+          retryAt: row.retryAt ?? null,
+          recoveredByHistoryId: row.recoveredByHistoryId ?? null,
         };
       }),
       pagination: {

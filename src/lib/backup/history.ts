@@ -8,8 +8,14 @@ import {
 } from '@/lib/backup/mailbox-reconcile';
 import { eq } from 'drizzle-orm';
 import { parsePeerArtifactPath } from '@/lib/peer/delivery-state';
+import { isCancelledFailure } from '@/lib/scheduler/retry-policy';
 import { buildRestoreSnapshot, type RestoreConfigSnapshot } from './restore-snapshot';
 import { capLogOutput } from './log-cap';
+import { isFailureNotificationDeferred } from './failure-notify-defer';
+import {
+  exhaustOlderRetryFailures,
+  recoverRetryFailuresForSuccess,
+} from './retry-state';
 
 // Re-exported for existing callers/tests (`./history` used to own the cap).
 export { LOG_OUTPUT_MAX_CHARS, capLogOutput } from './log-cap';
@@ -166,6 +172,21 @@ export async function updateBackupHistorySuccess(
     .returning();
 
   const updatedRow = updatedEntry[0];
+  // A successful run resolves any earlier failed-scheduled attempts of this
+  // config whose retries were still pending/scheduled: they were recovered by
+  // this run (no separate alert needed).
+  if (updatedRow?.configId) {
+    try {
+      await recoverRetryFailuresForSuccess({
+        configId: updatedRow.configId,
+        successHistoryId: historyId,
+        successStartTime: new Date(updatedRow.startTime),
+        database: db,
+      });
+    } catch (recoveryError) {
+      console.warn('Failed to mark retried failures as recovered:', recoveryError);
+    }
+  }
   // Non-versioned destinations (database/volume/Git archives, path trees, S3
   // keys) reuse the same artifact path every run. Once this run's success row
   // exists, older rows of this config point at the new bytes: mark them gone
@@ -290,7 +311,16 @@ export async function updateBackupHistoryFailure(
   }
 ) {
   const errorMessage = error instanceof Error ? error.message : String(error);
-  
+
+  // Queued scheduled/catch-up/retry failures are deferred to the retry
+  // controller: write `retry_state='pending'` and let it either schedule a
+  // retry or fire the webhook when the chain stops. Operator cancels (and the
+  // time-limit cancel message) keep their existing immediate behavior.
+  const deferNotification =
+    options?.notify !== false &&
+    !isCancelledFailure(errorMessage) &&
+    isFailureNotificationDeferred(historyId);
+
   // Update the history entry with failure status
   const updatedEntry = await db.update(backupHistory)
     .set({
@@ -300,6 +330,9 @@ export async function updateBackupHistoryFailure(
       // A failed run is not waiting for an ACK anymore; a late ACK must not
       // fire a success ping for it.
       mailboxPending: false,
+      ...(deferNotification
+        ? { retryState: 'pending' as const, retryAt: null }
+        : {}),
       ...(options?.logOutput
         ? { logOutput: capLogOutput(options.logOutput) }
         : {}),
@@ -313,14 +346,35 @@ export async function updateBackupHistoryFailure(
     .where(eq(backupHistory.id, historyId))
     .returning();
 
+  const updatedRow = updatedEntry[0];
+  const rowConfigId = options?.configId ?? updatedRow?.configId;
+
+  if (!deferNotification && updatedRow?.configId) {
+    // A non-deferred failure ends any earlier deferred chain of this config.
+    // When the new failure notifies (manual/time-limit), older rows resolve
+    // silently; when it does not (operator cancel), the newest older deferred
+    // failure still alerts so no alert is lost.
+    try {
+      await exhaustOlderRetryFailures({
+        configId: updatedRow.configId,
+        beforeStartTime: new Date(updatedRow.startTime),
+        notifyLatest: options?.notify === false,
+        backupName: options?.backupName,
+        database: db,
+      });
+    } catch (resolveError) {
+      console.warn('Failed to resolve earlier retry failures:', resolveError);
+    }
+  }
+
   // Fire-and-forget: never block or fail the backup outcome on webhook errors
-  if (options?.notify !== false) {
+  if (options?.notify !== false && !deferNotification) {
     void import('@/lib/notify/failure-webhook')
       .then(({ notifyBackupFailure }) =>
         notifyBackupFailure({
           historyId,
           errorMessage,
-          configId: options?.configId ?? updatedEntry[0]?.configId,
+          configId: rowConfigId,
           backupName: options?.backupName,
         })
       )
@@ -329,12 +383,11 @@ export async function updateBackupHistoryFailure(
       });
   }
 
-  const configId = options?.configId ?? updatedEntry[0]?.configId;
-  if (configId) {
-    const backupName = options?.backupName ?? (await backupNameForConfig(configId));
+  if (rowConfigId) {
+    const backupName = options?.backupName ?? (await backupNameForConfig(rowConfigId));
     emitFinished({
       historyId,
-      configId,
+      configId: rowConfigId,
       backupName,
       status: 'failed',
       errorMessage,
@@ -342,4 +395,4 @@ export async function updateBackupHistoryFailure(
   }
 
   return updatedEntry[0];
-} 
+}

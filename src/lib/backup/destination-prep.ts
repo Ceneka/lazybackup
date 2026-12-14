@@ -1,6 +1,6 @@
 import { db } from '@/lib/db';
 import { backupHistory, type peers, type s3Profiles, type servers } from '@/lib/db/schema';
-import { connectToServer } from '@/lib/ssh';
+import { connectToServer, type ConnectToServerOptions } from '@/lib/ssh';
 import { ensureRemoteDirectory } from '@/lib/ssh/ephemeral';
 import { remotePathShellWord } from '@/lib/ssh/rsync';
 import type { SshSession } from '@/lib/ssh/session';
@@ -99,7 +99,8 @@ export type PreparedDestination = {
  */
 export async function prepareBackupDestination(
   config: DestinationPrepConfig,
-  timestamp: string
+  timestamp: string,
+  options: { connectOptions?: ConnectToServerOptions } = {}
 ): Promise<PreparedDestination> {
   const destinationKind: 'local' | 'server' | 's3' | 'peer' =
     (config.destinationKind as 'local' | 'server' | 's3' | 'peer') || 'local';
@@ -123,7 +124,10 @@ export async function prepareBackupDestination(
       throw new Error('Destination server is missing from backup configuration');
     }
     const baseDestination = config.destinationPath.replace(/\/+$/, '') || '/';
-    destSsh = await connectToServer(normalizeServerRow(config.destinationServer));
+    destSsh = await connectToServer(
+      normalizeServerRow(config.destinationServer),
+      options.connectOptions
+    );
     if (config.enableVersioning) {
       remoteDestination = await createUniqueRemoteVersionDir(destSsh, baseDestination, timestamp);
     } else {

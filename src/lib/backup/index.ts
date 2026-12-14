@@ -47,6 +47,7 @@ import {
   resolvePrivateKeyForServer,
   resolvePrivateKeyForSshKeyId,
   writeTemporarySshIdentityFile,
+  type ConnectToServerOptions,
 } from '@/lib/ssh';
 import {
   cleanupEphemeralCredentials,
@@ -897,13 +898,21 @@ export async function transferServerToServer(
     bandwidthLimitKbps?: number | null;
     /** Abort the relay legs (run cancelled); the direct remote rsync cannot be killed. */
     signal?: AbortSignal;
+    /** Connection options (retry logging + abort signal) for the control sessions. */
+    connectOptions?: ConnectToServerOptions;
   },
   deps: S2sTransferDeps = defaultS2sTransferDeps
 ): Promise<ServerToServerTransferResult> {
   const destHostPort = `${options.destServer.host}:${options.destServer.port}`;
   options.signal?.throwIfAborted();
-  const sourceSsh = await deps.connectToServer(normalizeServer(options.sourceServer));
-  const destSsh = await deps.connectToServer(normalizeServer(options.destServer));
+  const sourceSsh = await deps.connectToServer(
+    normalizeServer(options.sourceServer),
+    options.connectOptions
+  );
+  const destSsh = await deps.connectToServer(
+    normalizeServer(options.destServer),
+    options.connectOptions
+  );
 
   let ephemeralCleanup: (() => Promise<void>) | undefined;
   let marker: string | undefined;
@@ -1154,10 +1163,13 @@ async function prepareLifecycleHookSession(options: {
   sourceKind: 'local' | 'server' | 's3' | 'git';
   sourceSsh: HookSshSession | null;
   signal?: AbortSignal;
+  connectOptions?: ConnectToServerOptions;
 }): Promise<{ execute: LifecycleCommandExecutor; dispose: () => Promise<void> }> {
   if (options.sourceKind === 'server' && options.config.server) {
     const reused = options.sourceSsh;
-    const ssh = reused ?? (await connectToServer(normalizeServer(options.config.server)));
+    const ssh =
+      reused ??
+      (await connectToServer(normalizeServer(options.config.server), options.connectOptions));
     return {
       execute: async (command, { timeoutMs }) => {
         const result = await ssh.execCommand(command, {
@@ -1224,6 +1236,7 @@ async function runConfiguredLifecycleHook(options: {
   errorMessage?: string | null;
   sourceSsh: HookSshSession | null;
   signal?: AbortSignal;
+  connectOptions?: ConnectToServerOptions;
 }): Promise<string> {
   const commandsText = (
     options.kind === 'postBackup'
@@ -1264,6 +1277,7 @@ async function runConfiguredLifecycleHook(options: {
       sourceKind,
       sourceSsh: options.sourceSsh,
       signal: options.signal,
+      connectOptions: options.connectOptions,
     });
     try {
       const run = await runLifecycleCommands({
@@ -1331,6 +1345,15 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     timeoutMinutes: config.runTimeoutMinutes ?? null,
   });
   const signal = runControl.signal;
+  /** Lines emitted when a transient SSH connection failure was retried. */
+  const sshConnectLog: string[] = [];
+  const onSshConnectRetry = (message: string) => {
+    sshConnectLog.push(message);
+  };
+  const sshConnectOptions: ConnectToServerOptions = {
+    signal,
+    onRetry: onSshConnectRetry,
+  };
 
   try {
     console.log(`Starting backup: ${config.name} (${historyId})`);
@@ -1462,7 +1485,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let executePreBackupCommand: (command: string) => Promise<PreBackupCommandResult>;
 
       if (sourceKind === 'server' && config.server) {
-        sourceSsh = await connectToServer(normalizeServer(config.server));
+        sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
         console.log(`Running pre-backup commands for ${config.name}`);
         const ssh = sourceSsh;
         executePreBackupCommand = async (command) => {
@@ -1500,7 +1523,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       s3SourceProfile = toS3ProfileConfig(config.sourceS3Profile);
     }
 
-    const preparedDestination = await prepareBackupDestination(config, timestamp);
+    const preparedDestination = await prepareBackupDestination(config, timestamp, {
+      connectOptions: sshConnectOptions,
+    });
     const localDestination = preparedDestination.localDestination;
     const remoteDestination = preparedDestination.remoteDestination;
     const s3DestinationPrefix = preparedDestination.s3DestinationPrefix;
@@ -1716,7 +1741,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             throw new Error('Source server required for remote database backup');
           }
           if (!sourceSsh) {
-            sourceSsh = await connectToServer(normalizeServer(config.server));
+            sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
           }
           const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
           const { path: keyPath, cleanup: cleanupKeyFile } =
@@ -1885,7 +1910,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             throw new Error('Source server required for docker volume backup');
           }
           if (!sourceSsh) {
-            sourceSsh = await connectToServer(normalizeServer(config.server));
+            sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
           }
 
           const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
@@ -2019,7 +2044,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         localSourceDir = expandLocalPath(config.sourcePath);
       } else if (sourceKind === 'server' && config.server) {
         if (!sourceSsh) {
-          sourceSsh = await connectToServer(normalizeServer(config.server));
+          sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
         }
         const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
         const { path: keyPath, cleanup: cleanupKeyFile } =
@@ -2123,7 +2148,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       artifactPath = localDestination;
     } else if (sourceKind === 'local' && destinationKind === 'server' && config.destinationServer && remoteDestination) {
       if (!destSsh) {
-        destSsh = await connectToServer(normalizeServer(config.destinationServer));
+        destSsh = await connectToServer(
+          normalizeServer(config.destinationServer),
+          sshConnectOptions
+        );
       }
       const destKey = await resolvePrivateKeyForServer(normalizeServer(config.destinationServer));
       const { path: destKeyPath, cleanup: cleanupDestKey } =
@@ -2148,7 +2176,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       artifactPath = remoteDestination;
     } else if (sourceKind === 'server' && destinationKind === 'local' && config.server && localDestination) {
       if (!sourceSsh) {
-        sourceSsh = await connectToServer(normalizeServer(config.server));
+        sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
       }
       const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
       const { path: keyPath, cleanup: cleanupKeyFile } = await writeTemporarySshIdentityFile(privateKey);
@@ -2196,6 +2224,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         linkDest,
         bandwidthLimitKbps,
         signal,
+        connectOptions: sshConnectOptions,
       });
       backupResult = { stdout: transfer.stdout, stderr: transfer.stderr };
       usedMethod = `s2s-${transfer.mode}`;
@@ -2230,7 +2259,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       s3DestinationPrefix != null
     ) {
       if (!sourceSsh) {
-        sourceSsh = await connectToServer(normalizeServer(config.server));
+        sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
       }
       const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
       const { path: keyPath, cleanup: cleanupKeyFile } = await writeTemporarySshIdentityFile(privateKey);
@@ -2299,7 +2328,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           signal,
         });
         if (!destSsh) {
-          destSsh = await connectToServer(normalizeServer(config.destinationServer));
+          destSsh = await connectToServer(
+            normalizeServer(config.destinationServer),
+            sshConnectOptions
+          );
         }
         const destKey = await resolvePrivateKeyForServer(normalizeServer(config.destinationServer));
         const { path: destKeyPath, cleanup: cleanupDestKey } =
@@ -2478,13 +2510,16 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       artifactPath,
       sourceSsh,
       signal,
+      connectOptions: { onRetry: onSshConnectRetry },
     });
 
     await updateBackupHistorySuccess(historyId, {
       ...parsedOutput,
       logOutput: combineBackupLog(
         [linkedCopyLogHeader, preBackupLog].filter(Boolean).join('\n\n'),
-        [bandwidthLog, diskSpaceLog, backupResult.stdout].filter(Boolean).join('\n'),
+        [bandwidthLog, diskSpaceLog, sshConnectLog.join('\n'), backupResult.stdout]
+          .filter(Boolean)
+          .join('\n'),
         transferLogMethod(usedMethod),
         fileRetentionLog,
         backupResult.stderr,
@@ -2561,12 +2596,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             artifactPath: landed ? artifactPath : '',
             errorMessage: failureMessage,
             sourceSsh,
+            connectOptions: { onRetry: onSshConnectRetry },
           });
     const failureLog = [
       linkedCopyLogHeader,
       preBackupLog,
       diskSpaceLog,
       bandwidthLog,
+      sshConnectLog.join('\n'),
       transferLog,
       cancellation?.message ?? '',
       interruptDetail,
@@ -2836,6 +2873,13 @@ async function executeLinkedCopyArchive(
     bandwidthLimitKbps != null
       ? `Bandwidth limit: ${formatBandwidthLimit(bandwidthLimitKbps)}`
       : '';
+  const sshConnectLog: string[] = [];
+  const sshConnectOptions: ConnectToServerOptions = {
+    signal,
+    onRetry: (message) => {
+      sshConnectLog.push(message);
+    },
+  };
 
   let resolvedTempDir: string | null = null;
   const tempPaths: string[] = [];
@@ -2870,7 +2914,9 @@ async function executeLinkedCopyArchive(
     const archiveName = path.basename(resolved.localPath);
 
     const timestamp = formatVersionTimestamp(new Date(), await getAppTimezone());
-    const prepared = await prepareBackupDestination(copyConfig, timestamp);
+    const prepared = await prepareBackupDestination(copyConfig, timestamp, {
+      connectOptions: sshConnectOptions,
+    });
     destSsh = prepared.destSsh;
     failedVersionCleanup = prepared.failedVersionCleanup;
 
@@ -2968,6 +3014,7 @@ async function executeLinkedCopyArchive(
           `Archive: ${materialized.archiveName}`,
           materialized.encrypted ? 'Encryption: age' : '',
           bandwidthLog,
+          sshConnectLog.join('\n'),
           landedArtifact.stdout,
         ]
           .filter(Boolean)
@@ -2998,6 +3045,7 @@ async function executeLinkedCopyArchive(
       logOutput: [
         buildLinkedCopyLogHeader(linkInfo),
         bandwidthLog,
+        sshConnectLog.join('\n'),
         cancellation?.message ?? '',
         interruptDetail,
       ]

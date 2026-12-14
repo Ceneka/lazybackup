@@ -777,6 +777,23 @@ export async function runMigration() {
         ON restore_runs(status, start_time)
     `);
 
+    // --- run-retry-state: defer failure alerts while scheduled retries run ---
+    // Failed scheduled rows carry their retry lifecycle so the UI can show a
+    // "retrying" warning and startup can resolve chains orphaned by a restart.
+    const retryStateInfo = await db.run(sql`PRAGMA table_info(backup_history)`);
+    const retryStateColumns = retryStateInfo.rows.map((row: any) => row.name);
+    if (!retryStateColumns.includes('retry_state')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN retry_state TEXT`);
+    }
+    if (!retryStateColumns.includes('retry_at')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN retry_at INTEGER`);
+    }
+    if (!retryStateColumns.includes('recovered_by_history_id')) {
+      await db.run(
+        sql`ALTER TABLE backup_history ADD COLUMN recovered_by_history_id TEXT`
+      );
+    }
+
     // Record the version that completed this migration pass. A failed or
     // interrupted migration keeps the old marker, so the next boot snapshots
     // again before retrying.
