@@ -2,6 +2,7 @@
 
 import { HistoryDownloadButton } from "@/components/history-download-button"
 import { CancelRunButton } from "@/components/history-cancel-button"
+import { HistoryRetryBadge } from "@/components/history-retry-badge"
 import {
   HistoryRestoreButton,
   type HistoryRestoreResult,
@@ -122,7 +123,15 @@ function runStatusBadge(status: string) {
   return <Badge variant="muted">{status}</Badge>
 }
 
-function statusBadge(status: string, mailboxPending?: boolean) {
+function statusBadge(
+  status: string,
+  mailboxPending?: boolean,
+  retry?: {
+    retryState?: "pending" | "scheduled" | "recovered" | "exhausted" | null
+    retryAt?: string | null
+    recoveredByHistoryId?: string | null
+  }
+) {
   return (
     <div className="flex flex-wrap items-center justify-end gap-1">
       {runStatusBadge(status)}
@@ -132,6 +141,11 @@ function statusBadge(status: string, mailboxPending?: boolean) {
           waiting for bro
         </Badge>
       ) : null}
+      <HistoryRetryBadge
+        retryState={retry?.retryState}
+        retryAt={retry?.retryAt}
+        recoveredByHistoryId={retry?.recoveredByHistoryId}
+      />
     </div>
   )
 }
@@ -160,6 +174,10 @@ export default function HistoryDetailPage() {
 
   const isRunning =
     query.data?.status === "running" && !query.data?.endTime
+  const isRetrying =
+    query.data?.status === "failed" &&
+    (query.data?.retryState === "pending" ||
+      query.data?.retryState === "scheduled")
 
   // Preserve the list's filters/page on Back without needing useSearchParams.
   useEffect(() => {
@@ -308,24 +326,46 @@ export default function HistoryDetailPage() {
           <div className="space-y-6">
             {query.data.status === "failed" && query.data.errorMessage ? (
               <Alert
-                variant="destructive"
-                className="border-destructive/40 bg-destructive/5"
+                variant={isRetrying ? "default" : "destructive"}
+                className={
+                  isRetrying
+                    ? "border-amber-500/40 bg-amber-500/10"
+                    : "border-destructive/40 bg-destructive/5"
+                }
               >
-                <AlertCircleIcon aria-hidden />
+                <AlertCircleIcon
+                  className={
+                    isRetrying
+                      ? "text-amber-600 dark:text-amber-400"
+                      : undefined
+                  }
+                  aria-hidden
+                />
                 <div className="col-start-2 flex flex-wrap items-center justify-between gap-2">
-                  <AlertTitle>Backup failed</AlertTitle>
+                  <AlertTitle>
+                    {query.data.retryState === "recovered"
+                      ? "Backup failed — recovered by retry"
+                      : isRetrying
+                        ? "Backup failed — retrying automatically"
+                        : "Backup failed"}
+                  </AlertTitle>
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
-                    className="h-7 border-destructive/40 px-2 text-xs"
+                    className={cn(
+                      "h-7 px-2 text-xs",
+                      isRetrying
+                        ? "border-amber-500/40"
+                        : "border-destructive/40"
+                    )}
                     onClick={() => void handleCopyError()}
                   >
                     <CopyIcon className="h-3.5 w-3.5" />
                     Copy
                   </Button>
                 </div>
-                <AlertDescription className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded border border-destructive/30 bg-background/60 p-3 font-mono text-xs text-foreground">
+                <AlertDescription className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded border border-current/20 bg-background/60 p-3 font-mono text-xs text-foreground">
                   {query.data.errorMessage}
                 </AlertDescription>
               </Alert>
@@ -407,7 +447,13 @@ export default function HistoryDetailPage() {
                       ) : (
                         statusBadge(
                           query.data.status,
-                          Boolean(query.data.mailboxPending)
+                          Boolean(query.data.mailboxPending),
+                          {
+                            retryState: query.data.retryState,
+                            retryAt: query.data.retryAt,
+                            recoveredByHistoryId:
+                              query.data.recoveredByHistoryId,
+                          }
                         )
                       )}
                     </CardTitle>
@@ -522,7 +568,14 @@ export default function HistoryDetailPage() {
                             friendName={friendName}
                             error={deliveryError}
                           />
-                          {!deliveryState ? statusBadge(query.data.status) : null}
+                          {!deliveryState
+                            ? statusBadge(query.data.status, undefined, {
+                                retryState: query.data.retryState,
+                                retryAt: query.data.retryAt,
+                                recoveredByHistoryId:
+                                  query.data.recoveredByHistoryId,
+                              })
+                            : null}
                           <p className="text-sm text-muted-foreground">
                             {deliveryState === "waiting"
                               ? `Waiting for ${friendName}'s ${friendApp} — saved on this server, not yet on their disk.`

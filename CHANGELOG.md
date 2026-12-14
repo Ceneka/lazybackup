@@ -11,6 +11,32 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Scheduled retries defer failure alerts** — when a scheduled backup fails
+  but automatic retries are still available, History shows an amber **Retrying
+  at HH:MM** badge and the failure webhook waits until the retries are
+  exhausted, the error is non-retryable, or a queued retry can no longer run.
+  If a retry (or any later manual run) succeeds, the earlier failed attempt is
+  marked **Recovered by retry** with a link to the successful run and no alert
+  fires. Recovered failures no longer count as recent/active failures in Status
+  and the dashboard, and failure webhook templates gain a `{{retryAttempts}}`
+  tag. History rows expose `retryState`, `retryAt` and `recoveredByHistoryId`.
+  Retries orphaned by a restart are resolved as exhausted on startup with one
+  alert per backup for failures that ended within 24 hours.
+- **SSH connect retry** — a transient failure while opening an SSH connection
+  (timeout, reset, refused, DNS, banner exchange) is retried up to 3 times
+  (2 s / 5 s backoff) before the run fails, and each retry is logged. Auth and
+  host-key errors are never retried, and remote commands/transfers are never
+  replayed.
+
+### Fixed
+
+- Concurrent runs could fail with `Cannot create a mode-0700 SSH temp
+  directory: ENOENT …`: the temp-dir write probe used a pid-only file name, so
+  parallel runs deleted each other's probe. The probe is now unique and the
+  verified directory is cached.
+
 ## [0.8.0] - 2026-12-13
 
 ### Added

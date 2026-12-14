@@ -44,6 +44,24 @@ export async function registerNode(): Promise<void> {
     );
   }
 
+  // Retry timers live in process memory: a restart orphans pending/scheduled
+  // failures. Resolve them as exhausted and alert once per config (newest
+  // failure < 24 h) so no deferred failure disappears silently.
+  const { reconcileOrphanedRetryFailures } = await import(
+    './lib/backup/retry-state'
+  );
+  const orphanedRetries = await reconcileOrphanedRetryFailures().catch(
+    (error) => {
+      console.error('❌ Failed to reconcile orphaned retry failures:', error);
+      return { marked: 0, notified: 0 };
+    }
+  );
+  if (orphanedRetries.marked > 0) {
+    console.log(
+      `⚠️ Resolved ${orphanedRetries.marked} orphaned retry failure(s) (${orphanedRetries.notified} failure alert(s) sent)`
+    );
+  }
+
   // Restores run in this process too: a restart leaves `running` rows behind.
   const { markInterruptedRestoreRuns } = await import(
     './lib/backup/restore-runs'

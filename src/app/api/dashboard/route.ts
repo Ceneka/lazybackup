@@ -41,6 +41,9 @@ export async function GET(request: NextRequest) {
     }
     const since = zonedDayStart(dayKeys[0], timeZone)
     const windowWhere = gte(backupHistory.startTime, since)
+    // A failed attempt recovered by a later successful retry is not counted
+    // as a failure in dashboard totals/daily rates or the active-failure card.
+    const excludeRecoveredFailures = sql`coalesce(${backupHistory.retryState}, '') <> 'recovered'`
 
     // One round trip for the five table counts; independent reads run together.
     const [
@@ -103,7 +106,7 @@ export async function GET(request: NextRequest) {
           count: sql<number>`count(*)`,
         })
         .from(backupHistory)
-        .where(windowWhere)
+        .where(and(windowWhere, excludeRecoveredFailures))
         .groupBy(backupHistory.status),
       // A peer backup is `success` once staged locally; it is not off-site until
       // the friend ACKs. Keep those out of "delivered" success counts.
@@ -133,7 +136,7 @@ export async function GET(request: NextRequest) {
           startTime: backupHistory.startTime,
         })
         .from(backupHistory)
-        .where(windowWhere)
+        .where(and(windowWhere, excludeRecoveredFailures))
         .orderBy(backupHistory.startTime),
       db.query.backupHistory.findMany({
         orderBy: [desc(backupHistory.startTime)],
@@ -153,7 +156,11 @@ export async function GET(request: NextRequest) {
         },
       }),
       db.query.backupHistory.findFirst({
-        where: and(eq(backupHistory.status, "failed"), windowWhere),
+        where: and(
+          eq(backupHistory.status, "failed"),
+          windowWhere,
+          excludeRecoveredFailures
+        ),
         orderBy: [desc(backupHistory.startTime)],
         columns: {
           id: true,

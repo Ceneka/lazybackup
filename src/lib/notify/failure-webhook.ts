@@ -23,6 +23,8 @@ export type BackupFailedPayload = {
   historyId: string;
   errorMessage: string;
   endedAt: string;
+  /** Retries already performed in the chain before this alert (when deferred). */
+  retryAttempts?: number;
 };
 
 export type FailureWebhookConfig = {
@@ -60,8 +62,9 @@ export function buildBackupFailedPayload(input: {
   configId?: string | null;
   backupName?: string | null;
   endedAt?: Date;
+  retryAttempts?: number;
 }): BackupFailedPayload {
-  return {
+  const payload: BackupFailedPayload = {
     event: 'backup.failed',
     backupName: input.backupName ?? null,
     configId: input.configId ?? null,
@@ -69,6 +72,10 @@ export function buildBackupFailedPayload(input: {
     errorMessage: input.errorMessage,
     endedAt: (input.endedAt ?? new Date()).toISOString(),
   };
+  if (input.retryAttempts !== undefined) {
+    payload.retryAttempts = input.retryAttempts;
+  }
+  return payload;
 }
 
 export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKey, string> {
@@ -79,6 +86,8 @@ export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKe
     historyId: payload.historyId,
     errorMessage: payload.errorMessage,
     endedAt: payload.endedAt,
+    retryAttempts:
+      payload.retryAttempts !== undefined ? String(payload.retryAttempts) : '0',
   };
 }
 
@@ -311,6 +320,7 @@ export async function notifyBackupFailure(input: {
   errorMessage: string;
   configId?: string | null;
   backupName?: string | null;
+  retryAttempts?: number;
 }): Promise<void> {
   try {
     const config = await loadWebhookConfigFromDb();
@@ -350,6 +360,7 @@ export async function notifyBackupFailure(input: {
       errorMessage: input.errorMessage,
       configId,
       backupName,
+      retryAttempts: input.retryAttempts,
     });
 
     const result = await postFailureWebhook(config, payload);

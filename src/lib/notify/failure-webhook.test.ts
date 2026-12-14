@@ -79,6 +79,21 @@ describe('buildBackupFailedPayload', () => {
       endedAt: '2026-08-10T12:00:00.000Z',
     });
   });
+
+  test('includes retryAttempts and exposes it as a template tag', () => {
+    const payload = buildBackupFailedPayload({
+      historyId: 'h1',
+      errorMessage: 'boom',
+      retryAttempts: 2,
+      endedAt: new Date('2026-08-10T12:00:00.000Z'),
+    });
+    expect(payload.retryAttempts).toBe(2);
+    expect(
+      applyWebhookTemplate('{{retryAttempts}} retries', {
+        retryAttempts: String(payload.retryAttempts),
+      })
+    ).toBe('2 retries');
+  });
 });
 
 describe('applyWebhookTemplate', () => {

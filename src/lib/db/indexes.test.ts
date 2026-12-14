@@ -76,6 +76,15 @@ describe('backup_history indexes', () => {
     }
   });
 
+  test('adds the nullable retry_state / retry_at / recovered_by_history_id columns', async () => {
+    const result = await client.execute('PRAGMA table_info(backup_history)');
+    for (const name of ['retry_state', 'retry_at', 'recovered_by_history_id']) {
+      const column = result.rows.find((row) => row.name === name);
+      expect(column).toBeDefined();
+      expect(Number(column?.notnull ?? 1)).toBe(0);
+    }
+  });
+
   test('migrate creates the restore_runs table and indexes', async () => {
     const table = await client.execute('PRAGMA table_info(restore_runs)');
     const columns = table.rows.map((row) => String(row.name));

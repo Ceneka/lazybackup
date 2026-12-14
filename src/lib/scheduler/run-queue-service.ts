@@ -7,6 +7,15 @@
  */
 
 import type { BackupConfigWithEndpoints } from '@/lib/backup'
+import {
+  clearFailureNotificationDeferral,
+  deferFailureNotification,
+} from '@/lib/backup/failure-notify-defer'
+import {
+  finalizeHistoryRetryFailure,
+  lookupHistoryRetryState,
+  markHistoryRetryScheduled,
+} from '@/lib/backup/retry-state'
 import { DEFAULT_STALE_RUNNING_MS } from '@/lib/backup/stale-running'
 import { db } from '@/lib/db'
 import { backupConfigs, backupHistory, settings } from '@/lib/db/schema'
@@ -218,22 +227,29 @@ async function startScheduledBackupRun(
   const historyId = historyEntry.id
   const startedAt = new Date(historyEntry.startTime)
 
+  // If this queued run fails, write retry_state='pending' and let the retry
+  // controller decide between scheduling a retry and firing the webhook.
+  deferFailureNotification(historyId)
   try {
-    const { executeBackup } = await import('@/lib/backup')
-    await executeBackup(config, historyId)
-    await prependRetryLogHeader(item, historyId)
-    console.log(`Backup completed successfully for ${config.name}`)
-    return { status: 'success', historyId }
-  } catch (error) {
-    // executeBackup records the failure in the DB and rethrows; read the
-    // persisted message (it may be more specific than the thrown error).
-    const errorMessage = await storedFailureMessage(
-      historyId,
-      error instanceof Error ? error.message : String(error)
-    )
-    await prependRetryLogHeader(item, historyId)
-    console.error(`Backup failed for ${config.name}:`, error)
-    return { status: 'failed', historyId, errorMessage, startedAt }
+    try {
+      const { executeBackup } = await import('@/lib/backup')
+      await executeBackup(config, historyId)
+      await prependRetryLogHeader(item, historyId)
+      console.log(`Backup completed successfully for ${config.name}`)
+      return { status: 'success', historyId }
+    } catch (error) {
+      // executeBackup records the failure in the DB and rethrows; read the
+      // persisted message (it may be more specific than the thrown error).
+      const errorMessage = await storedFailureMessage(
+        historyId,
+        error instanceof Error ? error.message : String(error)
+      )
+      await prependRetryLogHeader(item, historyId)
+      console.error(`Backup failed for ${config.name}:`, error)
+      return { status: 'failed', historyId, errorMessage, startedAt }
+    }
+  } finally {
+    clearFailureNotificationDeferral(historyId)
   }
 }
 
@@ -252,6 +268,13 @@ function createRetryController(): ScheduledRetryController {
       }),
     hasNewerRun,
     enqueue: (retry) => getQueue().enqueue(retry),
+    markRetryScheduled: async (historyId, retryAt) => {
+      await markHistoryRetryScheduled(historyId, retryAt)
+    },
+    finalizeRetryFailure: async (input) => {
+      await finalizeHistoryRetryFailure(input)
+    },
+    lookupRetryState: (historyId) => lookupHistoryRetryState(historyId),
     log: (line) => console.log(`[retry] ${line}`),
   })
 }
@@ -283,6 +306,31 @@ async function runQueuedItem(item: QueuedRun): Promise<RunQueueOutcome> {
   const config = await loadRunnableBackupConfig(item.configId)
   if (!config) {
     retryController.forget(item.configId)
+    // A retry queued before the config was disabled/skipped must not disappear
+    // without an alert. Deleted configs cascade their rows away (no webhook).
+    if (item.reason === 'retry' && item.retryOfHistoryId) {
+      try {
+        const existing = await db.query.backupConfigs.findFirst({
+          where: eq(backupConfigs.id, item.configId),
+          columns: { id: true },
+        })
+        if (existing) {
+          await finalizeHistoryRetryFailure({
+            historyId: item.retryOfHistoryId,
+            configId: item.configId,
+            backupName: item.name,
+            retryAttempts: Math.max(0, (item.retryAttempt ?? 1) - 1),
+            notify: true,
+            forceExhausted: true,
+          })
+        }
+      } catch (error) {
+        console.warn(
+          `Could not resolve deferred failure for ${item.name}:`,
+          error
+        )
+      }
+    }
     console.log(
       `Skipping queued run for ${item.name}: configuration was deleted, disabled, or became a linked copy`
     )

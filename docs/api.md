@@ -48,6 +48,13 @@ Restore attempts are recorded. `POST /api/history/:id/restore` (and MCP `restore
 `restoreId`; `GET /api/restores?configId=&historyId=&limit=` lists attempts newest first without the
 log, and `GET /api/restores/:id` returns one attempt including its capped `logOutput`.
 
+History rows (`GET /api/history`, `GET /api/history/:id` and the MCP history tools) include the retry
+lifecycle of failed scheduled runs: `retryState` (`pending` / `scheduled` / `recovered` / `exhausted`
+or null), `retryAt` (ISO timestamp when the scheduled retry is due, or null) and
+`recoveredByHistoryId` (the successful run that recovered the failed attempt, or null). The row's
+`status` remains `failed` throughout; scheduling retries defers the failure webhook until the chain
+exhausts or the error is non-retryable.
+
 ## Backup command hooks
 
 `backup_configs` carries three optional shell-command fields, each newline-separated:

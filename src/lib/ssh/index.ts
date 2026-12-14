@@ -1,7 +1,11 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import type { Server } from './identity';
-import { openSshSession, type SshSession } from './session';
+import {
+  openSshSession,
+  type OpenSshSessionOptions,
+  type SshSession,
+} from './session';
 import {
   buildRsyncArgv,
   buildScpArgv,
@@ -25,8 +29,19 @@ export {
   resolveSystemKeyPath,
   writeTemporarySshIdentityFile,
 } from './identity';
-export type { SshCommandResult, SshExecOptions } from './session';
+export type {
+  OpenSshSessionOptions,
+  SshCommandResult,
+  SshExecOptions,
+} from './session';
 export { openSshSession, SshSession } from './session';
+export type { ConnectRetryInfo, ConnectRetrySleep } from './connect-retry';
+export { isTransientSshConnectError, withConnectRetry } from './connect-retry';
+
+export type ConnectToServerOptions = Pick<
+  OpenSshSessionOptions,
+  'signal' | 'onRetry' | 'connectRetry'
+>;
 
 /** True if remote `command -v` found an executable (POSIX; avoids flaky `which` + stderr checks). */
 export function remoteCommandFound(result: {
@@ -90,14 +105,17 @@ export async function getBackupTransportCapabilities(ssh: SshSession): Promise<{
  * Open the multiplexed OpenSSH control session used for Docker/database/SSH
  * helper operations. Transfers still use rsync/scp/streams with an identity file.
  */
-export async function connectToServer(server: Server): Promise<SshSession> {
+export async function connectToServer(
+  server: Server,
+  options: ConnectToServerOptions = {}
+): Promise<SshSession> {
   if (process.env.NEXT_RUNTIME !== 'nodejs') {
     console.error('❌ Not server environment');
     throw new Error('Not server environment');
   }
 
   try {
-    return await openSshSession(server);
+    return await openSshSession(server, options);
   } catch (error) {
     console.error(`Failed to connect to server ${server.name}:`, error);
     throw error;

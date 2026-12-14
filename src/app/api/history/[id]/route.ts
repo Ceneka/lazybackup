@@ -47,6 +47,9 @@ export async function GET(
       deliveryError,
       // Legacy key the UI still reads; same reason.
       mailboxError: deliveryError,
+      retryState: historyEntry.retryState ?? null,
+      retryAt: historyEntry.retryAt ?? null,
+      recoveredByHistoryId: historyEntry.recoveredByHistoryId ?? null,
       restoreDefaults,
     });
   } catch (error) {

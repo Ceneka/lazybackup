@@ -24,6 +24,11 @@ import { tmpdir } from 'os';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import type { Readable, Writable } from 'stream';
+import {
+  isTransientSshConnectError,
+  withConnectRetry,
+  type ConnectRetrySleep,
+} from './connect-retry';
 import { resolvePrivateKeyForServer, writeTemporarySshIdentityFile } from './identity';
 import { ensureKnownHostsFile, knownHostsHostField, sshHostKeyCliOptions } from './known-hosts';
 import {
@@ -121,6 +126,16 @@ export type OpenSshSessionOptions = {
    */
   resolvePrivateKey?: typeof resolvePrivateKeyForServer;
   writeIdentityFile?: typeof writeTemporarySshIdentityFile;
+  /** Abort the connection attempt and any retry backoff (run cancelled/timed out). */
+  signal?: AbortSignal;
+  /** Called with a readable line whenever a transient connection failure is retried. */
+  onRetry?: (message: string) => void;
+  /** Retry seams; tests inject sleep/backoff so they never wait in real time. */
+  connectRetry?: {
+    maxAttempts?: number;
+    backoffMs?: readonly number[];
+    sleep?: ConnectRetrySleep;
+  };
 };
 
 type Collector = { onChunk: (chunk: unknown) => void; value: () => string };
@@ -596,32 +611,47 @@ export class SshSession {
 
   private async cleanup(): Promise<void> {
     this.active = false;
-    try {
-      await runSshProcess({
-        argv: [
-          'ssh',
-          '-p',
-          String(this.port),
-          '-F',
-          '/dev/null',
-          '-o',
-          `ControlPath=${this.controlPath}`,
-          '-O',
-          'exit',
-          this.target,
-        ],
-        spawnImpl: this.spawnImpl,
-        timeoutMs: 5_000,
-        label: 'SSH control close',
-      });
-    } catch {
-      // The master may already be gone (ControlPersist expired, network drop).
-    }
+    await closeControlMaster({
+      spawnImpl: this.spawnImpl,
+      port: this.port,
+      controlPath: this.controlPath,
+      target: this.target,
+    });
     await this.cleanupIdentity?.();
     if (this.passwordFile) {
       await fs.unlink(this.passwordFile).catch(() => {});
     }
     await fs.rm(this.controlDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** Ask an existing master to exit (best-effort); it may already be gone. */
+async function closeControlMaster(options: {
+  spawnImpl: SshSpawn;
+  port: number;
+  controlPath: string;
+  target: string;
+}): Promise<void> {
+  try {
+    await runSshProcess({
+      argv: [
+        'ssh',
+        '-p',
+        String(options.port),
+        '-F',
+        '/dev/null',
+        '-o',
+        `ControlPath=${options.controlPath}`,
+        '-O',
+        'exit',
+        options.target,
+      ],
+      spawnImpl: options.spawnImpl,
+      timeoutMs: 5_000,
+      label: 'SSH control close',
+    });
+  } catch {
+    // The master may already be gone (ControlPersist expired, network drop).
   }
 }
 
@@ -684,39 +714,69 @@ export async function openSshSession(
       throw new Error('Invalid authentication configuration');
     }
 
-    const control = await createControlDirectory(sshTempDir);
-    controlDir = control.dir;
+    const target = sshUserHost(server.username, server.host);
 
-    const argv = [
-      'ssh',
-      ...baseSshOptions({
-        port,
-        knownHostsPath,
-        keyPath: identityPath,
-        password: Boolean(passwordFile),
-      }),
-      ...connectionOptions(control.controlPath, true),
-      sshUserHost(server.username, server.host),
-    ];
+    const control = await withConnectRetry(
+      async () => {
+        // Fresh control socket directory per attempt; a failed attempt's dir
+        // (and any lingering master) is cleaned by the `cleanup` hook below.
+        const attemptControl = await createControlDirectory(sshTempDir);
+        controlDir = attemptControl.dir;
+        const argv = [
+          'ssh',
+          ...baseSshOptions({
+            port,
+            knownHostsPath,
+            keyPath: identityPath,
+            password: Boolean(passwordFile),
+          }),
+          ...connectionOptions(attemptControl.controlPath, true),
+          target,
+        ];
 
-    const result = await runSshProcess({
-      argv,
-      spawnImpl,
-      env,
-      timeoutMs: 60_000,
-      label: 'SSH connection',
-    });
+        const result = await runSshProcess({
+          argv,
+          spawnImpl,
+          env,
+          signal: options.signal,
+          timeoutMs: 60_000,
+          label: 'SSH connection',
+        });
 
-    if (result.code !== 0) {
-      throw new Error(
-        classifyConnectionError({
-          stderr: result.stderr,
-          server,
-          knownHostsPath,
-          askpassScript,
-        })
-      );
-    }
+        if (result.code !== 0) {
+          throw new Error(
+            classifyConnectionError({
+              stderr: result.stderr,
+              server,
+              knownHostsPath,
+              askpassScript,
+            })
+          );
+        }
+        return attemptControl;
+      },
+      {
+        maxAttempts: options.connectRetry?.maxAttempts,
+        backoffMs: options.connectRetry?.backoffMs,
+        sleep: options.connectRetry?.sleep,
+        signal: options.signal,
+        target: targetLabel(server),
+        onRetry: options.onRetry,
+        isRetryable: isTransientSshConnectError,
+        cleanup: async () => {
+          if (!controlDir) return;
+          const failedDir = controlDir;
+          controlDir = null;
+          await closeControlMaster({
+            spawnImpl,
+            port,
+            controlPath: path.join(failedDir, 'sock'),
+            target,
+          });
+          await fs.rm(failedDir, { recursive: true, force: true }).catch(() => {});
+        },
+      }
+    );
 
     return new SshSession({
       server,
