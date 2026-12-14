@@ -506,6 +506,36 @@ export function DownloadPicker() {
         </p>
       </section>
 
+      {/* Code signing */}
+      <section
+        aria-labelledby="signing-heading"
+        className="rounded-2xl border border-white/[0.08] bg-white/[0.02] p-6 md:p-8"
+      >
+        <h2 id="signing-heading" className="text-lg font-medium text-slate-100">
+          Code signing
+        </h2>
+        <p className="mt-2 text-sm leading-relaxed text-slate-400">
+          LazyBro uses the{" "}
+          <a href="https://signpath.org" className={LINK}>
+            SignPath Foundation
+          </a>{" "}
+          for Windows code signing: free code signing provided by{" "}
+          <a href="https://signpath.io" className={LINK}>
+            SignPath.io
+          </a>
+          , certificate by{" "}
+          <a href="https://signpath.org" className={LINK}>
+            SignPath Foundation
+          </a>
+          . Signing is being set up, so current Windows builds are not signed
+          yet. See the{" "}
+          <Link href="/code-signing" className={LINK}>
+            code signing policy
+          </Link>
+          .
+        </p>
+      </section>
+
     </div>
   );
 }
