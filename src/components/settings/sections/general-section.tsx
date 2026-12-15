@@ -19,6 +19,7 @@ import {
   COMMON_TIMEZONES,
   DEFAULT_TIMEZONE,
   formatInTimezone,
+  isValidTimezone,
   listTimezones,
 } from "@/lib/cron/format"
 import { useSettings } from "@/lib/hooks/useSettings"
@@ -49,8 +50,11 @@ export function GeneralSection() {
   const timezoneOptions = useMemo(() => {
     const all = listTimezones()
     const preferredSet = new Set<string>(COMMON_TIMEZONES)
+    // Intl.supportedValuesOf lists only canonical IDs, and Chromium omits
+    // some curated zones (America/Argentina/Buenos_Aires, UTC) that every
+    // runtime still accepts, so keep any common zone Intl can format.
     const preferred = [...COMMON_TIMEZONES].filter(
-      (tz) => all.includes(tz) || tz === "UTC"
+      (tz) => all.includes(tz) || isValidTimezone(tz)
     )
     const rest = all.filter((tz) => !preferredSet.has(tz))
     return { preferred, rest }
@@ -188,9 +192,6 @@ export function GeneralSection() {
             <p className="mt-1 text-sm text-muted-foreground">
               Cron schedules (e.g. <code>0 0 * * *</code> = midnight) use this
               timezone, independent of the host clock.
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              For Argentina choose <code>America/Argentina/Buenos_Aires</code>.
             </p>
             {timePreview ? (
               <p
