@@ -48,7 +48,11 @@ mock.module('@/lib/notify/failure-webhook', () => ({
 }));
 
 const { runMigration } = await import('../db/migrate');
-const history = await import('./history');
+// Bun module mocks are process-wide and a module keeps the bindings it was
+// first loaded with. In a non-isolated run (CI's Alpine image) an earlier file
+// may already have loaded ./history against another DB or webhook stub, so
+// load a fresh copy bound to this file's test DB and notify mock.
+const history = await import(`./history.ts?history-retry=${Date.now()}`);
 const defer = await import('./failure-notify-defer');
 
 async function flush(times = 6): Promise<void> {
