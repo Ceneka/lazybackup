@@ -11,12 +11,25 @@ Servers over SSH, Docker volumes, databases, Git repos and S3, with retention, e
 
 **Why not just rsync + cron?** You get the UI, schedules, retention, restore and encryption without maintaining a pile of scripts. See the [comparison](https://lazy.zic.ar/compare).
 
-![Dashboard](docs/screenshots/dashboard.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mockup-hero-dark.png">
+  <img alt="LazyBackup dashboard in a browser window next to the history page on a phone" src="docs/screenshots/mockup-hero.png">
+</picture>
+
+Works on desktop and phone: the same web UI, installable from your home screen.
 
 <details>
 <summary>More screenshots</summary>
 
+![LazyBackup on a phone: dashboard, a failed run with its real error, and Bro Space](docs/screenshots/mockup-phones.png)
+
+![Dashboard](docs/screenshots/dashboard.png)
+
 ![Backup configurations](docs/screenshots/backups.png)
+
+![History](docs/screenshots/history.png)
+
+![Restore to a new location or in place](docs/screenshots/restore-dialog.png)
 
 ![Age encryption](docs/screenshots/encryption.png)
 

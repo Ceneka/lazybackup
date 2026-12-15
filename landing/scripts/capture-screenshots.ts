@@ -17,6 +17,7 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import {
   SCREENSHOTS,
   SCREENSHOT_VIEWPORT,
+  MOBILE_VIEWPORT,
   type ScreenshotAction,
   type ScreenshotSpec,
   type ScreenshotTheme,
@@ -214,10 +215,28 @@ async function installNetworkMocks(context: BrowserContext): Promise<void> {
   )
 }
 
-async function newContext(browser: Browser, theme: ScreenshotTheme): Promise<BrowserContext> {
+type ContextKey = `${ScreenshotTheme}:${"desktop" | "mobile"}`
+
+function contextKey(spec: ScreenshotSpec): ContextKey {
+  return `${spec.theme ?? "light"}:${spec.mobile ? "mobile" : "desktop"}`
+}
+
+async function newContext(
+  browser: Browser,
+  theme: ScreenshotTheme,
+  mobile = false
+): Promise<BrowserContext> {
   const context = await browser.newContext({
-    viewport: SCREENSHOT_VIEWPORT,
-    deviceScaleFactor: 1,
+    viewport: mobile ? MOBILE_VIEWPORT : SCREENSHOT_VIEWPORT,
+    deviceScaleFactor: mobile ? 3 : 1,
+    isMobile: mobile,
+    hasTouch: mobile,
+    ...(mobile
+      ? {
+          userAgent:
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+        }
+      : {}),
     colorScheme: theme,
     reducedMotion: "reduce",
   })
@@ -329,6 +348,10 @@ async function runAction(page: Page, action: ScreenshotAction, ids: SeedIds): Pr
       await page.evaluate((y) => window.scrollTo({ top: y, behavior: "auto" }), action.y)
       return
     }
+    case "scrollBy": {
+      await page.evaluate((y) => window.scrollBy({ top: y, behavior: "auto" }), action.y)
+      return
+    }
     case "replaceOrigin": {
       // Screenshot-only polish: show the demo host instead of localhost in
       // copyable MCP snippets. The app itself is untouched.
@@ -346,19 +369,23 @@ async function captureShot(
   browser: Browser,
   spec: ScreenshotSpec,
   ids: SeedIds,
-  contexts: Map<ScreenshotTheme, BrowserContext>
+  contexts: Map<ContextKey, BrowserContext>
 ): Promise<void> {
   const theme = spec.theme ?? "light"
-  const context = contexts.get(theme)
-  if (!context) throw new Error(`No browser context for theme ${theme}`)
+  const key = contextKey(spec)
+  let context = contexts.get(key)
+  if (!context) {
+    context = await newContext(browser, theme, Boolean(spec.mobile))
+    contexts.set(key, context)
+  }
 
   const page = await context.newPage()
-  const viewport = spec.viewport ?? SCREENSHOT_VIEWPORT
+  const viewport = spec.viewport ?? (spec.mobile ? MOBILE_VIEWPORT : SCREENSHOT_VIEWPORT)
   await page.setViewportSize(viewport)
   const target = `${BASE_URL}${resolveTemplate(spec.path, ids)}`
 
   try {
-    log(`→ ${spec.file} (${viewport.width}×${viewport.height}, ${theme})`)
+    log(`→ ${spec.file} (${viewport.width}×${viewport.height}${spec.mobile ? " @3x mobile" : ""}, ${theme})`)
     await page.goto(target, { waitUntil: "domcontentloaded", timeout: 120_000 })
     await hideDevIndicators(page)
     await dismissFirstRun(page, 1500)
@@ -464,11 +491,9 @@ async function main(): Promise<void> {
   storageRootToMask = await fetchStorageRoot(cookieHeader)
 
   const browser = await launchBrowser()
-  const contexts = new Map<ScreenshotTheme, BrowserContext>()
+  const contexts = new Map<ContextKey, BrowserContext>()
 
   try {
-    contexts.set("light", await newContext(browser, "light"))
-    contexts.set("dark", await newContext(browser, "dark"))
 
     const failures: string[] = []
     for (const spec of selected) {
