@@ -5,7 +5,7 @@ export const dynamic = 'force-dynamic';
 
 /**
  * POST /api/settings/maintenance — run one history-maintenance pass now
- * (Settings → General → Maintenance). Session or write-scoped API token;
+ * (Settings → Data & maintenance). Session or write-scoped API token;
  * read-only tokens are refused by the middleware like any other mutation.
  */
 export async function POST() {

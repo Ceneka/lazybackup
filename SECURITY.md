@@ -23,7 +23,7 @@ You should get an acknowledgement within a few days. Please give a reasonable wi
 
 Do these before the instance is reachable from anything you do not trust:
 
-- **Close the door first.** Compose publishes port 3000 on all interfaces and a fresh instance has **no password** until you set one. Bind loopback only (`-p 127.0.0.1:3000:3000`) or firewall the port before the first start, then add an app password and/or a passkey in **Settings → General**.
+- **Close the door first.** Compose publishes port 3000 on all interfaces and a fresh instance has **no password** until you set one. Bind loopback only (`-p 127.0.0.1:3000:3000`) or firewall the port before the first start, then add an app password and/or a passkey in **Settings → Sign-in & access**.
 - **Mount only the SSH keys backups need.** Point `SSH_KEYS_PATH` at a dedicated directory (e.g. `./lazybackup-ssh`) instead of `~/.ssh`; the container can read every key in that directory.
 - **The Docker socket is root-equivalent.** Only mount `/var/run/docker.sock` if you run a custom image that also contains the Docker CLI; treat such an instance as having host root. The official image has no Docker CLI, so local Docker-volume packing and local `docker exec` dumps need an SSH server source (the host itself works) or a custom image — see [Docker volumes](./docs/docker-volumes.md).
 - **HTTPS settings only behind HTTPS.** Set `AUTH_COOKIE_SECURE=true` and `ENABLE_HSTS=true` only when every request is HTTPS (HSTS is usually better at the reverse proxy). On plain HTTP they break login or pin browsers to a broken origin.

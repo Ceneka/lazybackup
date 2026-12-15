@@ -23,7 +23,7 @@
 
 See [`.env.example`](../.env.example) for a copy-paste template.
 
-## Maintenance (Settings → General → Maintenance)
+## Maintenance (Settings → Data & maintenance)
 
 These live in SQLite (settings KV), not in the environment:
 

@@ -103,7 +103,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       title: 'Dashboard is unlocked',
       detail:
         'Anyone who can reach this URL can manage backups and secrets. Set an app password or register a passkey.',
-      href: '/settings?tab=general#app-password',
+      href: '/settings?tab=security#app-password',
     })
   } else {
     if (s.auth.hasPassword && s.auth.passkeyCount > 0) {
@@ -112,7 +112,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
         severity: 'ok',
         title: 'Password and passkey protect login',
         detail: `${s.auth.passkeyCount} passkey${s.auth.passkeyCount === 1 ? '' : 's'} registered alongside the app password.`,
-        href: '/settings?tab=general#app-password',
+        href: '/settings?tab=security#app-password',
       })
     } else if (s.auth.passkeyCount > 0) {
       checks.push({
@@ -120,7 +120,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
         severity: 'ok',
         title: 'Passkey login enabled',
         detail: `${s.auth.passkeyCount} passkey${s.auth.passkeyCount === 1 ? '' : 's'} — consider adding a password as a fallback.`,
-        href: '/settings?tab=general#app-password',
+        href: '/settings?tab=security#app-password',
       })
     } else {
       checks.push({
@@ -128,7 +128,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
         severity: 'info',
         title: 'App password protects login',
         detail: 'A passkey adds phishing-resistant unlock on this device.',
-        href: '/settings?tab=general#app-password',
+        href: '/settings?tab=security#app-password',
       })
     }
   }
@@ -140,7 +140,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       title: 'Session cookie is not marked Secure',
       detail:
         'Fine on a trusted LAN. Set AUTH_COOKIE_SECURE=true when serving over HTTPS.',
-      href: '/settings?tab=general#app-password',
+      href: '/settings?tab=security#app-password',
     })
   }
 
@@ -298,7 +298,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       severity: 'info',
       title: 'No failure webhook',
       detail: 'Optional — get notified when a scheduled backup fails.',
-      href: '/settings?tab=general#failure-webhook',
+      href: '/settings?tab=notifications#failure-webhook',
     })
   } else if (s.notifications.failureWebhookConfigured) {
     checks.push({
@@ -306,7 +306,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       severity: 'ok',
       title: 'Failure webhook configured',
       detail: 'Failed backups can notify Discord, Telegram, ntfy, or any HTTP endpoint.',
-      href: '/settings?tab=general#failure-webhook',
+      href: '/settings?tab=notifications#failure-webhook',
       linkLabel: 'Manage notifications',
     })
   }
@@ -408,7 +408,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
           severity: 'critical',
           title: 'Backup storage is almost full',
           detail: `${path} has only ${free} free (${share}). Backups will start failing; free space or lower history retention.`,
-          href: '/settings?tab=general#maintenance',
+          href: '/settings?tab=maintenance#maintenance',
           linkLabel: 'Review maintenance',
         })
       } else if (level === 'warn') {
@@ -417,7 +417,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
           severity: 'warn',
           title: 'Backup storage is running low',
           detail: `${path} has ${free} free (${share}). Clean up old runs or enlarge the volume.`,
-          href: '/settings?tab=general#maintenance',
+          href: '/settings?tab=maintenance#maintenance',
           linkLabel: 'Review maintenance',
         })
       } else {
@@ -426,7 +426,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
           severity: 'ok',
           title: 'Backup storage has room',
           detail: `${free} free on ${path}${total ? ` (${share})` : ''}.`,
-          href: '/settings?tab=general#maintenance',
+          href: '/settings?tab=maintenance#maintenance',
         })
       }
     }
@@ -444,7 +444,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
               ? 'Host temp directory is almost full'
               : 'Host temp directory is running low',
           detail: `${tmp.path} has ${free} free. Volume/database archives and S3/Bro transfers stage here first.`,
-          href: '/settings?tab=general#maintenance',
+          href: '/settings?tab=maintenance#maintenance',
         })
       }
     }
@@ -476,7 +476,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       severity: 'info',
       title: 'API tokens with remote_exec',
       detail: `${s.apiTokens.remoteExecCount} active token${s.apiTokens.remoteExecCount === 1 ? '' : 's'} can run remote shell commands or authorize SSH keys — treat like root SSH.`,
-      href: '/settings?tab=mcp',
+      href: '/settings?tab=api',
     })
   } else if (s.apiTokens.activeCount > 0) {
     checks.push({
@@ -484,7 +484,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       severity: 'ok',
       title: 'API tokens without remote_exec',
       detail: `${s.apiTokens.activeCount} active token${s.apiTokens.activeCount === 1 ? '' : 's'} for MCP/agents.`,
-      href: '/settings?tab=mcp',
+      href: '/settings?tab=api',
     })
   }
 

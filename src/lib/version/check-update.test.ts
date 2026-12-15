@@ -5,7 +5,9 @@ import {
   GITHUB_RELEASES_LATEST_URL,
   isUpdateCheckEnabled,
   peekAppUpdateInfo,
+  refreshAppUpdateInfo,
   UPDATE_CHECK_TTL_MS,
+  UPDATE_REFRESH_MIN_AGE_MS,
   updateFromGithubRelease,
 } from './check-update'
 import { SECURITY_ADVISORIES_URL } from './advisories'
@@ -198,5 +200,50 @@ describe('getAppUpdateInfo', () => {
   test('peek is null until a check has run (metrics never fetch)', () => {
     clearUpdateCheckCache()
     expect(peekAppUpdateInfo()).toBeNull()
+  })
+})
+
+describe('refreshAppUpdateInfo', () => {
+  test('re-checks only when the cached result is old enough', async () => {
+    clearUpdateCheckCache()
+    let releaseCalls = 0
+    const fetcher = mock(async (url: string | URL) => {
+      if (String(url) === GITHUB_RELEASES_LATEST_URL) {
+        releaseCalls++
+        return jsonResponse({
+          ...RELEASE,
+          tag_name: releaseCalls === 1 ? 'v0.8.1' : 'v0.9.0',
+          html_url: `https://github.com/Ceneka/lazybackup/releases/tag/v0.${releaseCalls === 1 ? '8.1' : '9.0'}`,
+        })
+      }
+      return jsonResponse(FEED)
+    })
+
+    const first = await getAppUpdateInfo({
+      fetch: fetcher as typeof fetch,
+      now: 1_000,
+      current: '0.8.0',
+    })
+    expect(first.latest).toBe('0.8.1')
+    expect(fetcher).toHaveBeenCalledTimes(2)
+
+    // Still inside the refresh window: cached result, no new request.
+    const tooSoon = await refreshAppUpdateInfo({
+      fetch: fetcher as typeof fetch,
+      now: 1_000 + UPDATE_REFRESH_MIN_AGE_MS - 1,
+      current: '0.8.0',
+    })
+    expect(tooSoon.latest).toBe('0.8.1')
+    expect(fetcher).toHaveBeenCalledTimes(2)
+
+    // Old enough: cache is cleared and both endpoints are fetched again.
+    const refreshed = await refreshAppUpdateInfo({
+      fetch: fetcher as typeof fetch,
+      now: 1_000 + UPDATE_REFRESH_MIN_AGE_MS,
+      current: '0.8.0',
+    })
+    expect(refreshed.latest).toBe('0.9.0')
+    expect(refreshed.updateAvailable).toBe(true)
+    expect(fetcher).toHaveBeenCalledTimes(4)
   })
 })

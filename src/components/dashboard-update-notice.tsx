@@ -8,11 +8,11 @@ import {
   readDismissedUpdateVersion,
   rememberDismissedUpdateVersion,
 } from "@/lib/version/update-dismiss"
+import { UPGRADE_COMMAND } from "@/lib/version/upgrade-command"
 import { cn } from "@/lib/utils"
 import { ArrowRightIcon, InfoIcon, ShieldAlertIcon, XIcon } from "lucide-react"
+import Link from "next/link"
 import { useEffect, useState } from "react"
-
-const UPGRADE_COMMAND = "docker compose pull && docker compose up -d"
 
 /**
  * Slim dashboard notice: a non-dismissible warning when a security advisory
@@ -77,6 +77,12 @@ export function DashboardUpdateNotice() {
             <ArrowRightIcon aria-hidden="true" className="h-3.5 w-3.5" />
           </a>
         ) : null}
+        <Link
+          href="/settings?tab=about"
+          className="inline-flex items-center gap-1 text-xs font-medium underline underline-offset-2 hover:no-underline"
+        >
+          Details
+        </Link>
       </div>
     )
   }
@@ -115,7 +121,13 @@ export function DashboardUpdateNotice() {
         >
           What&apos;s new
           <ArrowRightIcon aria-hidden="true" className="h-3.5 w-3.5" />
-        </a>
+        </a>{" "}
+        <Link
+          href="/settings?tab=about"
+          className="font-medium text-sky-800 underline underline-offset-2 hover:no-underline dark:text-sky-300"
+        >
+          Details
+        </Link>
       </p>
       <code className="max-w-full overflow-x-auto rounded bg-muted px-2 py-0.5 text-xs text-muted-foreground">
         {UPGRADE_COMMAND}

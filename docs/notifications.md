@@ -2,7 +2,7 @@
 
 ## Failure notifications
 
-Under **Settings → General**, configure a failure webhook:
+Under **Settings → Notifications**, configure a failure webhook:
 
 - **Method** — `GET`, `POST`, or `PUT`
 - **URL / headers / body** — support `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{errorMessage}}`, `{{endedAt}}`, `{{retryAttempts}}`)
@@ -27,7 +27,7 @@ HTTPS is required (`http://` only for localhost/LAN). With `ALLOW_LAN_WEBHOOKS=t
 
 ## Success pings
 
-Also under **Settings → General**, optionally configure a **success ping** (Healthchecks.io / Uptime Kuma style):
+Also under **Settings → Notifications**, optionally configure a **success ping** (Healthchecks.io / Uptime Kuma style):
 
 - Defaults to **GET** (paste your check’s ping URL); `POST` and `PUT` are accepted
 - Same URL rules and optional `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{endedAt}}`)

@@ -320,7 +320,7 @@ export default function StatusPage() {
                         ? "Passkey"
                         : "Password"
                 }
-                href="/settings?tab=general#app-password"
+                href="/settings?tab=security#app-password"
               />
               <StatChip
                 label="Age encryption"
@@ -351,7 +351,7 @@ export default function StatusPage() {
                     ? "Configured"
                     : "Off"
                 }
-                href="/settings?tab=general#failure-webhook"
+                href="/settings?tab=notifications#failure-webhook"
               />
             </div>
 

@@ -8,8 +8,6 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { LoadingButton } from "@/components/ui/loading-button"
-import { APP_VERSION } from "@/lib/app-version"
-import { useAppVersion } from "@/lib/hooks/useAppVersion"
 import { DownloadIcon } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
@@ -77,42 +75,5 @@ export function ConfigExportCard() {
         </LoadingButton>
       </CardContent>
     </Card>
-  )
-}
-
-export function AppVersionFooter() {
-  const query = useAppVersion()
-  const info = query.data
-  const advisories = info?.advisories ?? []
-  const showSecurity = advisories.length > 0
-  const showUpdate =
-    !showSecurity &&
-    Boolean(info?.updateAvailable && info.htmlUrl && info.status === "ok")
-
-  return (
-    <p className="flex flex-wrap items-center justify-center gap-2 pt-2 text-center text-xs text-muted-foreground">
-      <span>LazyBackup v{APP_VERSION}</span>
-      {showSecurity && (
-        <a
-          href={advisories[0]?.url || info?.htmlUrl || undefined}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center rounded-full border border-red-500/40 bg-red-500/10 px-2 py-0.5 text-[10px] font-medium text-red-800 hover:bg-red-500/20 dark:text-red-300"
-        >
-          Security update
-        </a>
-      )}
-      {showUpdate && (
-        <a
-          href={info!.htmlUrl!}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center rounded-full border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-800 hover:bg-sky-500/20 dark:text-sky-300"
-        >
-          Update available
-          {info?.latest ? ` · v${info.latest}` : ""}
-        </a>
-      )}
-    </p>
   )
 }

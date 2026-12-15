@@ -10,10 +10,10 @@ export type AuthPermissionView = {
 }
 
 export const REMOTE_EXEC_DENIED =
-  'API token lacks remote_exec permission. Create a token with “Allow remote command execution” in Settings → API / MCP (or use a browser session).'
+  'API token lacks remote_exec permission. Create a token with “Allow remote command execution” in Settings → API & MCP (or use a browser session).'
 
 export const LOCAL_SOURCE_REMOTE_EXEC_DENIED =
-  'API tokens need the remote_exec permission to back up local paths outside BACKUP_STORAGE_PATH. Create a token with “Allow remote command execution” in Settings → API / MCP (or use a browser session).'
+  'API tokens need the remote_exec permission to back up local paths outside BACKUP_STORAGE_PATH. Create a token with “Allow remote command execution” in Settings → API & MCP (or use a browser session).'
 
 export const READ_ONLY_DOWNLOAD_DENIED =
   'API token is read_only. Downloading backup contents requires a token without read_only (or a browser session).'
@@ -93,7 +93,7 @@ export function authAllowsRemoteExec(auth: AuthPermissionView): boolean {
 }
 
 export const AUTHORIZE_KEYS_DENIED =
-  'API token lacks authorize_keys permission. Create a token with “Allow authorizing SSH keys” in Settings → API / MCP (remote_exec also allows it).'
+  'API token lacks authorize_keys permission. Create a token with “Allow authorizing SSH keys” in Settings → API & MCP (remote_exec also allows it).'
 
 /**
  * Installing a caller's public key on a server (sshya link). It is as strong as
