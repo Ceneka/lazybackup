@@ -176,7 +176,7 @@ export function useSettings() {
     },
   })
 
-  // Run one history-maintenance pass now (Settings → General → Maintenance).
+  // Run one history-maintenance pass now (Settings → Data & maintenance).
   const runMaintenance = useMutation({
     mutationFn: async () => {
       const response = await fetch("/api/settings/maintenance", {

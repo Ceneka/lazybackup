@@ -13,6 +13,9 @@ export const GITHUB_RELEASES_LATEST_URL =
 /** In-memory TTL for GitHub latest + advisories. Shared by the UI, Status and metrics. */
 export const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000
 
+/** Minimum age before an explicit refresh is allowed to hit GitHub again. */
+export const UPDATE_REFRESH_MIN_AGE_MS = 60 * 1000
+
 const FETCH_TIMEOUT_MS = 5_000
 
 export type AppUpdateStatus = 'ok' | 'unknown' | 'disabled'
@@ -212,6 +215,33 @@ export async function getAppUpdateInfo(options?: {
     store.inflight = null
   })
   return store.inflight
+}
+
+/**
+ * Force a fresh check, but only when the cached result is at least `minAgeMs`
+ * old (default 60 s). Younger caches are returned as-is so the "Check now"
+ * button cannot hammer GitHub. Disabled checks never clear the cache.
+ */
+export type RefreshAppUpdateInfoOptions = NonNullable<
+  Parameters<typeof getAppUpdateInfo>[0]
+> & { minAgeMs?: number }
+
+export async function refreshAppUpdateInfo(
+  options?: RefreshAppUpdateInfoOptions
+): Promise<AppUpdateInfo> {
+  const { minAgeMs = UPDATE_REFRESH_MIN_AGE_MS, ...fetchOptions } = options ?? {}
+  const now = fetchOptions.now ?? Date.now()
+  const current = fetchOptions.current ?? APP_VERSION
+  const store = updateCheckStore()
+  if (
+    isUpdateCheckEnabled(fetchOptions.env) &&
+    store.cache &&
+    store.cache.value.current === current &&
+    now - store.cache.at >= minAgeMs
+  ) {
+    store.cache = null
+  }
+  return getAppUpdateInfo(fetchOptions)
 }
 
 /**

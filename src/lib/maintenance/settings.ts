@@ -4,7 +4,7 @@ import { inArray } from 'drizzle-orm';
 import { settings } from '@/lib/db/schema';
 
 /**
- * Settings KV keys for the history janitor (Settings → General → Maintenance).
+ * Settings KV keys for the history janitor (Settings → Data & maintenance).
  *
  * Both defaults are deliberately conservative: `historyRetentionDays = 0`
  * keeps every row forever (existing installs see no change until they opt

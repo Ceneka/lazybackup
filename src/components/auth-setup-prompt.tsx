@@ -35,7 +35,7 @@ export function AuthSetupPrompt() {
 
   const handleSkip = async () => {
     const ok = window.confirm(
-      "Skip protection?\n\nAnyone who can reach this address can see your servers and keys and can set a password before you do. You can enable a password later in Settings → General."
+      "Skip protection?\n\nAnyone who can reach this address can see your servers and keys and can set a password before you do. You can enable a password later in Settings → Sign-in & access."
     )
     if (!ok) return
     try {

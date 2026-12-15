@@ -51,10 +51,10 @@ export function UnprotectedBanner() {
         Anyone who can reach this address can see your servers and keys. Set a
         password or passkey in{" "}
         <Link
-          href="/settings?tab=general#app-password"
+          href="/settings?tab=security#app-password"
           className="underline hover:no-underline"
         >
-          Settings → General → App password
+          Settings → Sign-in & access → App password
         </Link>
         .
       </p>

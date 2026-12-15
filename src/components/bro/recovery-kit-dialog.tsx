@@ -170,7 +170,7 @@ export function RecoveryKitDialog({
 
         {!locked && (
           <div className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm text-amber-950 dark:text-amber-100">
-            Set an app password first (Settings → General). A recovery kit can only
+            Set an app password first (Settings → Sign-in & access). A recovery kit can only
             be made on a password-protected instance.
           </div>
         )}

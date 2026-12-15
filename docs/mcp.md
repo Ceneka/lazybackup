@@ -3,7 +3,7 @@
 Connect Cursor, Claude, VS Code, or other MCP clients to this instance:
 
 1. **Lock the instance** with an app password or passkey. Tokens cannot be minted on an unprotected instance.
-2. Open **Settings → API**, create a token, and copy it immediately (shown once). Creating a token requires a fresh step-up — your **current password** or a **passkey check**.
+2. Open **Settings → API & MCP**, create a token, and copy it immediately (shown once). Creating a token requires a fresh step-up — your **current password** or a **passkey check**.
 3. Use **Add to Cursor** / **Add to VS Code**, or copy `mcp.json` / Claude config / Claude Code CLI.
 
 Example `mcp.json` (replace host and token):
@@ -36,7 +36,7 @@ A **read_only** token can list/inspect, run `validate_backup`, preview a retenti
 
 `GET /api/metrics` exposes backup health in Prometheus text exposition format
 (`text/plain; version=0.0.4`). Create an API token with the **read_only**
-permission (Settings → API): metrics are a `GET`, so the token can scrape them
+permission (Settings → API & MCP): metrics are a `GET`, so the token can scrape them
 without any write access.
 
 ```yaml
