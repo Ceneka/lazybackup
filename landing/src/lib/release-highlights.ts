@@ -26,23 +26,21 @@ export type ReleaseHighlights = {
 };
 
 export const lazybackupHighlights: ReleaseHighlights = {
-  version: "0.8.0",
-  label: "3-2-1 copies · verified archives",
+  version: "0.8.1",
+  label: "redesigned Settings · smarter retries",
   items: [
-    "Linked copies (3-2-1)",
-    "Verified archives",
-    "Daily/weekly/monthly retention",
-    "Cancel runs and time limits",
-    "Prometheus metrics",
-    "Update notice",
+    "Redesigned Settings",
+    "About & updates page",
+    "Retries before alerting",
+    "SSH connect retry",
   ],
   summary:
-    "linked copies for 3-2-1 backups, archives that verify themselves before and after landing, daily/weekly/monthly retention with a preview, cancellable runs with time limits, a scheduled-run queue with automatic retries, post-backup and on-failure commands, and Prometheus metrics",
+    "a reorganised Settings page that works on phones, an About & updates page with on-demand update checks, scheduled retries that hold the failure alert until they run out, and automatic retries for flaky SSH connections",
   post: null,
 };
 
 export const lazybroHighlights: ReleaseHighlights = {
-  version: "0.8.0",
+  version: "0.8.1",
   label: "desktop app · back up your own folders",
   items: [
     "Desktop app with tray",

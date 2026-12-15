@@ -24,6 +24,35 @@ export const changelogEntries: readonly ChangelogEntry[] = [
     "sections": []
   },
   {
+    "id": "0-8-1",
+    "title": "0.8.1",
+    "date": "2026-12-15",
+    "sections": [
+      {
+        "heading": "Added",
+        "items": [
+          "Scheduled retries defer failure alerts — when a scheduled backup fails but automatic retries are still available, History shows an amber Retrying at HH:MM badge and the failure webhook waits until the retries are exhausted, the error is non-retryable, or a queued retry can no longer run. If a retry (or any later manual run) succeeds, the earlier failed attempt is marked Recovered by retry with a link to the successful run and no alert fires. Recovered failures no longer count as recent/active failures in Status and the dashboard, and failure webhook templates gain a {{retryAttempts}} tag. History rows expose retryState, retryAt and recoveredByHistoryId. Retries orphaned by a restart are resolved as exhausted on startup with one alert per backup for failures that ended within 24 hours.",
+          "SSH connect retry — a transient failure while opening an SSH connection (timeout, reset, refused, DNS, banner exchange) is retried up to 3 times (2 s / 5 s backoff) before the run fails, and each retry is logged. Auth and host-key errors are never retried, and remote commands/transfers are never replayed.",
+          "About & updates — a new Settings section shows the running version, whether an update or a security advisory applies, when the last check ran and the upgrade command, plus links to the docs, changelog and issue tracker. Check now re-asks GitHub on demand (at most once a minute). The dashboard update banner links to it."
+        ]
+      },
+      {
+        "heading": "Fixed",
+        "items": [
+          "Concurrent runs could fail with Cannot create a mode-0700 SSH temp directory: ENOENT …: the temp-dir write probe used a pid-only file name, so parallel runs deleted each other's probe. The probe is now unique and the verified directory is cached.",
+          "The timezone picker in Chromium-based browsers was missing America/Argentina/Buenos_Aires and UTC from its Common list; every curated zone is now offered in all browsers."
+        ]
+      },
+      {
+        "heading": "Changed",
+        "items": [
+          "Settings reorganised — Settings is split into nine sections (General, Notifications, Data & maintenance, Sign-in & access, Encryption, SSH keys, API & MCP, Bro Space, About & updates) with a sidebar on desktop and a tap-through list on mobile. SSH defaults now live under SSH keys, history cleanup and config export under Data & maintenance, and the app password with passkeys under Sign-in & access. Old /settings?tab=… links and bookmarks still open the right section.",
+          "Dependency updates: nanoid 6 and, on the landing site, Next.js 16.5.1 and motion 15."
+        ]
+      }
+    ]
+  },
+  {
     "id": "0-8-0",
     "title": "0.8.0",
     "date": "2026-12-13",

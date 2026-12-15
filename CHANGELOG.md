@@ -11,6 +11,8 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-15
+
 ### Added
 
 - **Scheduled retries defer failure alerts** — when a scheduled backup fails
@@ -29,6 +31,11 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   (2 s / 5 s backoff) before the run fails, and each retry is logged. Auth and
   host-key errors are never retried, and remote commands/transfers are never
   replayed.
+- **About & updates** — a new Settings section shows the running version,
+  whether an update or a security advisory applies, when the last check ran
+  and the upgrade command, plus links to the docs, changelog and issue tracker.
+  **Check now** re-asks GitHub on demand (at most once a minute). The dashboard
+  update banner links to it.
 
 ### Fixed
 
@@ -36,6 +43,21 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   directory: ENOENT …`: the temp-dir write probe used a pid-only file name, so
   parallel runs deleted each other's probe. The probe is now unique and the
   verified directory is cached.
+- The timezone picker in Chromium-based browsers was missing
+  `America/Argentina/Buenos_Aires` and `UTC` from its Common list; every
+  curated zone is now offered in all browsers.
+
+### Changed
+
+- **Settings reorganised** — Settings is split into nine sections (General,
+  Notifications, Data & maintenance, Sign-in & access, Encryption, SSH keys,
+  API & MCP, Bro Space, About & updates) with a sidebar on desktop and a
+  tap-through list on mobile. SSH defaults now live under SSH keys, history
+  cleanup and config export under Data & maintenance, and the app password with
+  passkeys under Sign-in & access. Old `/settings?tab=…` links and bookmarks
+  still open the right section.
+- Dependency updates: nanoid 6 and, on the landing site, Next.js 16.5.1 and
+  motion 15.
 
 ## [0.8.0] - 2026-12-13
 
@@ -960,7 +982,7 @@ optional `remote_exec`.
    ignored) and opens a GitHub Release from that changelog section. Landing
    `/changelog` syncs on the next landing build.
 
-[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.8.1...HEAD
 [0.2.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.0
 [0.2.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.1
 [0.2.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.2
@@ -981,3 +1003,4 @@ optional `remote_exec`.
 [0.6.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.6.1
 [0.7.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.7.0
 [0.8.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.8.0
+[0.8.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.8.1
