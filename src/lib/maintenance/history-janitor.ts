@@ -3,6 +3,7 @@ import {
   auditLog,
   backupConfigs,
   backupHistory,
+  restoreRuns,
 } from '@/lib/db/schema';
 import type { LibSQLDatabase } from 'drizzle-orm/libsql';
 import type * as schemaTypes from '@/lib/db/schema';
@@ -44,7 +45,9 @@ export type MaintenancePassResult = {
   retentionDays: number;
   keepPerBackup: number;
   deletedHistoryRows: number;
+  deletedRestoreRuns: number;
   trimmedLogs: number;
+  trimmedRestoreLogs: number;
   deletedAuditRows: number;
   checkpointed: boolean;
   vacuumed: boolean;
@@ -220,36 +223,109 @@ async function pruneHistoryRows(
 }
 
 /**
+ * Old finished restore attempts: prune those older than retention that fall
+ * beyond the newest `keepPerBackup` rows of their config, but always keep the
+ * latest successful restore of every config (Status and Prometheus read it).
+ */
+async function pruneRestoreRuns(
+  database: MaintenanceDatabase,
+  options: { retentionCutoff: Date; keepPerBackup: number }
+): Promise<number> {
+  const latestSuccess = database.$with('maintenance_latest_restore_success').as(
+    database
+      .select({
+        id: restoreRuns.id,
+        rank: sql<number>`row_number() over (
+          partition by ${restoreRuns.configId}
+          order by ${restoreRuns.startTime} desc
+        )`.as('rank'),
+      })
+      .from(restoreRuns)
+      .where(eq(restoreRuns.status, 'success'))
+  );
+  const protectedRows = await database
+    .with(latestSuccess)
+    .select({ id: latestSuccess.id })
+    .from(latestSuccess)
+    .where(eq(latestSuccess.rank, 1));
+  const protectedIds = protectedRows.map((row) => row.id);
+
+  const ranked = database.$with('maintenance_restore_rank').as(
+    database
+      .select({
+        id: restoreRuns.id,
+        status: restoreRuns.status,
+        startTime: restoreRuns.startTime,
+        rank: sql<number>`row_number() over (
+          partition by ${restoreRuns.configId}
+          order by ${restoreRuns.startTime} desc
+        )`.as('rank'),
+      })
+      .from(restoreRuns)
+  );
+
+  let deleted = 0;
+  for (;;) {
+    const candidates = await database
+      .with(ranked)
+      .select({ id: ranked.id })
+      .from(ranked)
+      .where(
+        and(
+          sql`${ranked.rank} > ${options.keepPerBackup}`,
+          lt(ranked.startTime, options.retentionCutoff),
+          ne(ranked.status, 'running'),
+          protectedIds.length > 0
+            ? notInArray(ranked.id, protectedIds)
+            : undefined
+        )
+      )
+      .limit(HISTORY_PRUNE_BATCH_SIZE);
+    if (candidates.length === 0) break;
+
+    const ids = candidates.map((row) => row.id);
+    await database.delete(restoreRuns).where(inArray(restoreRuns.id, ids));
+    deleted += ids.length;
+  }
+
+  return deleted;
+}
+
+/**
  * Keep only the last `LOG_OUTPUT_TRIM_CHARS` of logs older than
  * `LOG_TRIM_AFTER_DAYS`, with the same `…[truncated N characters]` marker the
- * write-time cap uses.
+ * write-time cap uses. Shared by backup_history and restore_runs.
  */
-async function trimOldLogs(database: MaintenanceDatabase, now: Date): Promise<number> {
+async function trimOldLogsInTable(
+  database: MaintenanceDatabase,
+  now: Date,
+  table: typeof backupHistory | typeof restoreRuns
+): Promise<number> {
   const cutoff = new Date(now.getTime() - LOG_TRIM_AFTER_DAYS * DAY_MS);
   const tooLong = LOG_OUTPUT_TRIM_CHARS + LOG_TRIM_MARKER_MARGIN_CHARS;
   let trimmed = 0;
 
   for (;;) {
     const rows = await database
-      .select({ id: backupHistory.id })
-      .from(backupHistory)
+      .select({ id: table.id })
+      .from(table)
       .where(
         and(
-          lt(backupHistory.startTime, cutoff),
-          sql`length(${backupHistory.logOutput}) > ${tooLong}`
+          lt(table.startTime, cutoff),
+          sql`length(${table.logOutput}) > ${tooLong}`
         )
       )
       .limit(HISTORY_PRUNE_BATCH_SIZE);
     if (rows.length === 0) break;
 
     await database
-      .update(backupHistory)
+      .update(table)
       .set({
-        logOutput: sql<string>`'…[truncated ' || (length(${backupHistory.logOutput}) - ${LOG_OUTPUT_TRIM_CHARS}) || ' characters]' || char(10) || substr(${backupHistory.logOutput}, ${-LOG_OUTPUT_TRIM_CHARS})`,
+        logOutput: sql<string>`'…[truncated ' || (length(${table.logOutput}) - ${LOG_OUTPUT_TRIM_CHARS}) || ' characters]' || char(10) || substr(${table.logOutput}, ${-LOG_OUTPUT_TRIM_CHARS})`,
       })
       .where(
         inArray(
-          backupHistory.id,
+          table.id,
           rows.map((row) => row.id)
         )
       );
@@ -295,24 +371,37 @@ export async function runMaintenancePass(
   const retentionDays = options.retention?.retentionDays ?? stored.retentionDays;
   const keepPerBackup = options.retention?.keepPerBackup ?? stored.keepPerBackup;
 
+  const retentionCutoff = new Date(now.getTime() - retentionDays * DAY_MS);
   let deletedHistoryRows = 0;
+  let deletedRestoreRuns = 0;
   if (retentionDays > 0) {
     const protectedIds = await collectProtectedIds(database);
     deletedHistoryRows = await pruneHistoryRows(database, {
-      retentionCutoff: new Date(now.getTime() - retentionDays * DAY_MS),
+      retentionCutoff,
       keepPerBackup,
       protectedIds,
     });
+    deletedRestoreRuns = await pruneRestoreRuns(database, {
+      retentionCutoff,
+      keepPerBackup,
+    });
   }
 
-  const trimmedLogs = await trimOldLogs(database, now);
+  const trimmedLogs = await trimOldLogsInTable(database, now, backupHistory);
+  const trimmedRestoreLogs = await trimOldLogsInTable(database, now, restoreRuns);
   const deletedAuditRows = await pruneAuditLog(database, now);
 
   let checkpointed = false;
   let vacuumed = false;
   let vacuumDurationMs: number | null = null;
 
-  if (deletedHistoryRows > 0 || trimmedLogs > 0 || deletedAuditRows > 0) {
+  if (
+    deletedHistoryRows > 0 ||
+    deletedRestoreRuns > 0 ||
+    trimmedLogs > 0 ||
+    trimmedRestoreLogs > 0 ||
+    deletedAuditRows > 0
+  ) {
     try {
       await database.run(sql.raw('PRAGMA wal_checkpoint(TRUNCATE)'));
       checkpointed = true;
@@ -353,16 +442,24 @@ export async function runMaintenancePass(
     retentionDays,
     keepPerBackup,
     deletedHistoryRows,
+    deletedRestoreRuns,
     trimmedLogs,
+    trimmedRestoreLogs,
     deletedAuditRows,
     checkpointed,
     vacuumed,
     vacuumDurationMs,
   };
 
-  if (deletedHistoryRows > 0 || trimmedLogs > 0 || deletedAuditRows > 0) {
+  if (
+    deletedHistoryRows > 0 ||
+    deletedRestoreRuns > 0 ||
+    trimmedLogs > 0 ||
+    trimmedRestoreLogs > 0 ||
+    deletedAuditRows > 0
+  ) {
     console.log(
-      `🧹 Maintenance: deleted ${deletedHistoryRows} history row(s), trimmed ${trimmedLogs} log(s), deleted ${deletedAuditRows} audit row(s) in ${result.durationMs} ms` +
+      `🧹 Maintenance: deleted ${deletedHistoryRows} history row(s), deleted ${deletedRestoreRuns} restore row(s), trimmed ${trimmedLogs} log(s), trimmed ${trimmedRestoreLogs} restore log(s), deleted ${deletedAuditRows} audit row(s) in ${result.durationMs} ms` +
         (vacuumed ? ` (VACUUM ${vacuumDurationMs} ms)` : '')
     );
   }

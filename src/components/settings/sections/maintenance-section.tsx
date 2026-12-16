@@ -112,7 +112,9 @@ export function MaintenanceSection() {
                 />
                 <p className="mt-1 text-sm text-muted-foreground">
                   0 keeps every run. Only runs whose artifact is already gone
-                  are removed — restorable runs are never touched.
+                  are removed — restorable runs are never touched. Old finished
+                  restore attempts are pruned too, keeping the latest
+                  successful restore per backup.
                 </p>
               </div>
               <div>
@@ -164,10 +166,10 @@ export function MaintenanceSection() {
               </span>
             </div>
             <p className="text-xs text-muted-foreground">
-              Logs older than 30 days keep only their last 16 KB. Each pass also
-              prunes the audit log after 180 days and checkpoints the database,
-              compacting it when the freelist is large enough to make VACUUM
-              worthwhile.
+              Logs older than 30 days keep only their last 16 KB (backup and
+              restore logs). Each pass also prunes the audit log after 180 days
+              and checkpoints the database, compacting it when the freelist is
+              large enough to make VACUUM worthwhile.
             </p>
           </CardContent>
         </Card>
