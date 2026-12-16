@@ -41,7 +41,6 @@ docker run -d \
   -p 127.0.0.1:3000:3000 \
   -v lazybackup_data:/app/data \
   -v ./backups:/backups \
-  -v ~/.ssh:/root/.ssh:ro \
   -e DATABASE_URL=file:/app/data/data.db \
   -e BACKUP_STORAGE_PATH=/backups \
   ghcr.io/ceneka/lazybackup:latest
@@ -50,6 +49,10 @@ docker run -d \
 1. Open [http://localhost:3000](http://localhost:3000) and **set an app password**. After that, drop the `127.0.0.1:` prefix if you want to reach it from your LAN.
 2. **Connections → Servers**: add a server with an SSH key and click *Test connection*.
 3. **Backups → New**: pick From and To, choose what to back up, set a schedule.
+
+**Database or Docker volumes on the same machine?** The image has no Docker CLI and no `pg_dump`/`mysqldump`, so add the host itself as an SSH server in step 2 — its LAN IP or the Docker bridge address (`172.17.0.1`), not `localhost`, which is the container — and back up from that server.
+
+SSH keys can be generated in the app (Connections → Servers). To reuse existing keys, mount a dedicated folder read-only (`-v ./lazybackup-ssh:/root/.ssh:ro`), not your whole `~/.ssh`.
 
 Docker Compose, Unraid, TrueNAS and installing from source are covered in the [install guide](./docs/install.md).
 The image is multi-arch (`amd64`, `arm64`). `:latest` follows the

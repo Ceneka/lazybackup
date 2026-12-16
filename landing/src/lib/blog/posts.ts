@@ -1,3 +1,5 @@
+import { dockerRunCommand } from "@/lib/install-commands";
+
 export type BlogBlock =
   | { type: "p"; text: string }
   | { type: "h2"; text: string }
@@ -866,18 +868,11 @@ If anything failed in the last day, summarize the error from history.`,
       {
         type: "code",
         lang: "bash",
-        code: `docker run -d \\
-  --name lazybackup \\
-  -p 3000:3000 \\
-  -v lazybackup_data:/app/data \\
-  -v ./backups:/backups \\
-  -v ~/.ssh:/root/.ssh:ro \\
-  -e DATABASE_URL=file:/app/data/data.db \\
-  ghcr.io/ceneka/lazybackup:latest`,
+        code: dockerRunCommand,
       },
       {
         type: "callout",
-        text: "Open source (MIT) on GitHub. Optional app password locks the UI—no users table, no SaaS signup.",
+        text: "Open source (MIT) on GitHub. The command listens on localhost only: set the app password first (no users table, no SaaS signup), then drop the 127.0.0.1: prefix to reach it from your LAN.",
       },
       {
         type: "p",

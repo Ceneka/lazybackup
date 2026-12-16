@@ -14,14 +14,27 @@
 docker run -d \
   --name lazybackup \
   --restart unless-stopped \
-  -p 3000:3000 \
+  -p 127.0.0.1:3000:3000 \
   -v lazybackup_data:/app/data \
   -v ./backups:/backups \
-  -v ~/.ssh:/root/.ssh:ro \
   -e DATABASE_URL=file:/app/data/data.db \
   -e BACKUP_STORAGE_PATH=/backups \
   ghcr.io/ceneka/lazybackup:latest
 ```
+
+The panel starts without a password, so the command publishes it on localhost only. Open
+<http://localhost:3000>, set an app password, then drop the `127.0.0.1:` prefix if you want to
+reach it from your LAN. `BACKUP_STORAGE_PATH=/backups` matters: without it backups land in
+`/app/backups` inside the container and are lost when the container is recreated.
+
+SSH keys can be generated in the app (Connections → Servers, or Settings → SSH keys). To reuse
+keys you already have, mount a **dedicated** folder read-only, for example
+`-v ./lazybackup-ssh:/root/.ssh:ro`, rather than your whole `~/.ssh`.
+
+**Same machine as your database or Docker volumes?** The image has no Docker CLI and no
+`pg_dump`/`mysqldump`. Add the host as an SSH server — its LAN IP or the Docker bridge address
+(`172.17.0.1`), not `localhost`, which is the container itself — and choose that server as the
+source.
 
 The image is multi-arch (`linux/amd64` and `linux/arm64`). `:latest` moves on every `v*` release;
 pin a release tag (`ghcr.io/ceneka/lazybackup:vX.Y.Z`, see the
