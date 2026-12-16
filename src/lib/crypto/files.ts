@@ -1,7 +1,8 @@
+import { createHash } from 'crypto';
 import { createReadStream, createWriteStream } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
-import { Readable } from 'stream';
+import { Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import * as age from 'age-encryption';
 import {
@@ -23,7 +24,7 @@ export async function encryptLocalFile(
   recipients: string | string[],
   outPath?: string,
   options?: { signal?: AbortSignal }
-): Promise<{ outPath: string; bytesIn: number; bytesOut: number }> {
+): Promise<{ outPath: string; bytesIn: number; bytesOut: number; sha256: string }> {
   const dest = outPath ?? `${inputPath}.age`;
   const list = Array.isArray(recipients) ? recipients : [recipients];
   const stat = await fs.stat(inputPath);
@@ -40,23 +41,31 @@ export async function encryptLocalFile(
     encrypter.addRecipient(recipient);
   }
   const inputStream = createReadStream(inputPath);
+  const hash = createHash('sha256');
+  let bytesOut = 0;
+  const tee = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      hash.update(chunk);
+      bytesOut += chunk.length;
+      callback(null, chunk);
+    },
+  });
   try {
     const webIn = Readable.toWeb(inputStream) as ReadableStream<Uint8Array>;
     const encryptedStream = await encrypter.encrypt(webIn);
     if (options?.signal) {
-      await pipeline(Readable.fromWeb(encryptedStream as never), createWriteStream(dest), {
+      await pipeline(Readable.fromWeb(encryptedStream as never), tee, createWriteStream(dest), {
         signal: options.signal,
       });
     } else {
-      await pipeline(Readable.fromWeb(encryptedStream as never), createWriteStream(dest));
+      await pipeline(Readable.fromWeb(encryptedStream as never), tee, createWriteStream(dest));
     }
   } catch (error) {
     inputStream.destroy();
     await fs.unlink(dest).catch(() => {});
     throw error;
   }
-  const outStat = await fs.stat(dest);
-  return { outPath: dest, bytesIn: stat.size, bytesOut: outStat.size };
+  return { outPath: dest, bytesIn: stat.size, bytesOut, sha256: hash.digest('hex') };
 }
 
 /**

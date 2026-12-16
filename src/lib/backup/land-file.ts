@@ -37,8 +37,12 @@ function normalizeServer(server: ServerRow): Server {
 export type DirectLocalArtifact = {
   /** Write the streamed bytes here (inside the destination, same filesystem). */
   outputPath: string;
-  /** Rename into place and report exactly like landLocalFileArtifact's local branch. */
-  commit: () => Promise<LandLocalFileArtifactResult>;
+  /**
+   * Rename into place and report exactly like landLocalFileArtifact's local
+   * branch. Pass `sha256` when the producer already hashed the streamed bytes
+   * (skips re-reading the whole partial file).
+   */
+  commit: (options?: { sha256?: string }) => Promise<LandLocalFileArtifactResult>;
   /** Remove the partial file; a no-op once committed. */
   discard: () => Promise<void>;
 };
@@ -65,8 +69,9 @@ export async function prepareDirectLocalArtifact(options: {
   let committed = false;
   return {
     outputPath: partialPath,
-    async commit() {
-      const artifactSha256 = await sha256File(partialPath);
+    async commit(commitOptions?: { sha256?: string }) {
+      const artifactSha256 =
+        commitOptions?.sha256?.trim().toLowerCase() || (await sha256File(partialPath));
       const stats = await fs.stat(partialPath);
       await fs.rename(partialPath, finalPath);
       committed = true;
@@ -138,10 +143,16 @@ export async function landLocalFileArtifact(options: {
   } | null;
   /** Abort the landing (run cancelled); network transfers are cancelled. */
   signal?: AbortSignal;
+  /**
+   * SHA-256 of the bytes at `localFilePath` when the producer/encrypter already
+   * computed it (ciphertext hash when encrypted). Skips re-reading the file.
+   */
+  knownSha256?: string;
 }): Promise<LandLocalFileArtifactResult> {
   const { localFilePath, archiveName, destinationKind } = options;
   options.signal?.throwIfAborted();
-  const artifactSha256 = await sha256File(localFilePath);
+  const artifactSha256 =
+    options.knownSha256?.trim().toLowerCase() || (await sha256File(localFilePath));
   const skipCtx = options.unchangedSkip ?? null;
   const sourceSha256 = skipCtx
     ? skipCtx.sourceSha256 || (skipCtx.encrypted ? undefined : artifactSha256)

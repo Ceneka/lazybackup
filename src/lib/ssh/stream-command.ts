@@ -117,6 +117,8 @@ type StreamingRunOptions = {
   maxBytes?: number;
   /** Short operation label used in error messages. */
   label: string;
+  /** Pass-through transform inserted on the receive side before the output file. */
+  outputTransform?: Transform;
 };
 
 type StreamDirection = 'stdin' | 'stdout';
@@ -309,15 +311,19 @@ async function runStreaming(
           },
         });
       }
+      const stages: Transform[] = [];
+      if (limiter) stages.push(limiter);
+      if (throttle) stages.push(throttle);
+      if (options.outputTransform) stages.push(options.outputTransform);
       let stdoutDone: Promise<void>;
-      if (limiter && throttle) {
-        stdoutDone = pipeline(child.stdout, limiter, throttle, output);
-      } else if (limiter) {
-        stdoutDone = pipeline(child.stdout, limiter, output);
-      } else if (throttle) {
-        stdoutDone = pipeline(child.stdout, throttle, output);
-      } else {
+      if (stages.length === 0) {
         stdoutDone = pipeline(child.stdout, output);
+      } else if (stages.length === 1) {
+        stdoutDone = pipeline(child.stdout, stages[0]!, output);
+      } else if (stages.length === 2) {
+        stdoutDone = pipeline(child.stdout, stages[0]!, stages[1]!, output);
+      } else {
+        stdoutDone = pipeline(child.stdout, stages[0]!, stages[1]!, stages[2]!, output);
       }
       streamTasks.push({ kind: 'stdout', done: stdoutDone });
     } else {
@@ -434,6 +440,8 @@ export async function streamCommandOutputToFile(options: {
   spawnImpl?: StreamSpawn;
   maxBytes?: number;
   label?: string;
+  /** Pass-through transform on the receive side before the output file. */
+  outputTransform?: Transform;
 }): Promise<{ bytes: number; stderr: string }> {
   if (!options.argv.length) {
     throw new Error('Command argv is empty');
@@ -445,6 +453,7 @@ export async function streamCommandOutputToFile(options: {
     spawnImpl: options.spawnImpl,
     maxBytes: options.maxBytes,
     label: options.label || 'Command',
+    outputTransform: options.outputTransform,
   });
 }
 
@@ -486,6 +495,8 @@ export async function streamRemoteCommandToFile(
     bandwidthLimitKbps?: number | null;
     /** Fail and abort the remote command when stdout exceeds this many bytes. */
     maxBytes?: number;
+    /** Pass-through transform on the receive side before the output file. */
+    outputTransform?: Transform;
   }
 ): Promise<{ bytes: number; stderr: string }> {
   const argv = await buildSshCommandArgv(options, options.remoteCommand);
@@ -501,6 +512,7 @@ export async function streamRemoteCommandToFile(
         ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)
         : undefined,
     label: 'SSH command',
+    outputTransform: options.outputTransform,
   });
 }
 

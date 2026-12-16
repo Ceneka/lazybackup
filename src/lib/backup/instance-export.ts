@@ -1,19 +1,17 @@
-import { execFile } from 'child_process';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { promisify } from 'util';
 import { encryptFileWithPassphrase } from '@/lib/crypto/age';
 import { exportVaultSecrets } from '@/lib/crypto/keys';
 import { BunRuntimeUnavailableError, snapshotSqliteLocal } from '@/lib/database';
 import { db } from '@/lib/db';
 import { resolveSqliteFilePath } from '@/lib/db/sqlite-path';
+import type { ArchiveSelfTestResult } from '@/lib/backup/verify-artifact';
 import {
-  verifyArchiveSelfTest,
-  type ArchiveSelfTestResult,
-} from '@/lib/backup/verify-artifact';
-
-const execFileAsync = promisify(execFile);
+  createArtifactInspector,
+  type ArtifactInspection,
+} from '@/lib/backup/artifact-inspect';
+import { streamCommandOutputToFile } from '@/lib/ssh/stream-command';
 
 export { resolveSqliteFilePath } from '@/lib/db/sqlite-path';
 
@@ -27,6 +25,10 @@ export type InstanceExportResult = {
   snapshotFallback: InstanceSnapshotFallback;
   /** Result of the gzip/tar self-test run on the plaintext tarball. */
   selfTest: ArchiveSelfTestResult | null;
+  /** Hash + self-test computed on the streamed tar bytes (single pass). */
+  inspection: ArtifactInspection;
+  /** SHA-256 of the returned `localPath` file (ciphertext when passphrase-wrapped). */
+  artifactSha256: string;
 };
 
 /**
@@ -145,22 +147,25 @@ export async function packLazybackupInstance(options?: {
     const tarName = `${baseName}.tar.gz`;
     const tarPath = path.join(tmpDir, tarName);
 
-    await execFileAsync('tar', ['-czf', tarPath, '-C', staging, '.'], {
-      maxBuffer: 50 * 1024 * 1024,
-      ...(options?.signal ? { signal: options.signal } : {}),
+    const inspector = createArtifactInspector(tarName);
+    await streamCommandOutputToFile({
+      argv: ['tar', '-czf', '-', '-C', staging, '.'],
+      outputPath: tarPath,
+      signal: options?.signal,
+      outputTransform: inspector,
+      label: 'Instance archive pack',
     });
+    const inspection = await inspector.result();
     // Contains the SQLite DB, age identities, and SSH keys: never group/world-readable.
     await fs.chmod(tarPath, 0o600);
-    // The plaintext tarball disappears into the age wrapper below, so test it
-    // here: a passphrase-wrapped archive cannot be self-tested as ciphertext.
-    const selfTest = await verifyArchiveSelfTest(tarPath, tarName);
+    const selfTest = inspection.selfTest;
 
     const passphrase = options?.passphrase?.trim();
     if (passphrase) {
       const encName = `${tarName}.age`;
       const encPath = path.join(tmpDir, encName);
       // Streams the tar through age; a bloated instance DB makes it GBs.
-      await encryptFileWithPassphrase(tarPath, encPath, passphrase);
+      const encrypted = await encryptFileWithPassphrase(tarPath, encPath, passphrase);
       await fs.chmod(encPath, 0o600);
       await fs.unlink(tarPath).catch(() => undefined);
       return {
@@ -170,6 +175,8 @@ export async function packLazybackupInstance(options?: {
         passphraseWrapped: true,
         snapshotFallback,
         selfTest,
+        inspection,
+        artifactSha256: encrypted.sha256,
       };
     }
 
@@ -180,6 +187,8 @@ export async function packLazybackupInstance(options?: {
       passphraseWrapped: false,
       snapshotFallback,
       selfTest,
+      inspection,
+      artifactSha256: inspection.sha256,
     };
   } catch (error) {
     // Never leave a plaintext DB / age vault / SSH keys in /tmp on failure.

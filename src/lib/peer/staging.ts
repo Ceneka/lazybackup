@@ -1,7 +1,9 @@
 import fs from 'fs/promises';
-import { createReadStream, type Dirent } from 'fs';
-import { randomBytes } from 'crypto';
+import { createReadStream, createWriteStream, type Dirent } from 'fs';
+import { createHash, randomBytes } from 'crypto';
 import path from 'path';
+import { Transform } from 'stream';
+import { pipeline } from 'stream/promises';
 import { sha256File } from './digest';
 import { assertDiskHasRoom, type StatfsFn } from './disk';
 
@@ -125,14 +127,24 @@ export async function writeStagedObject(
   const temp = peerStagingTempPath(peerId, objectKey);
   try {
     // Copy + hash under a private temp dir: the object becomes visible to
-    // peers in a single atomic rename only once it is complete.
+    // peers in a single atomic rename only once it is complete. The digest is
+    // computed on the bytes as they are copied, so the staged file is never
+    // re-read.
     await fs.mkdir(path.dirname(temp), { recursive: true });
-    await fs.copyFile(localFilePath, temp);
-    const st = await fs.stat(temp);
-    const sha256 = await sha256File(temp);
+    const hash = createHash('sha256');
+    let size = 0;
+    const tee = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        hash.update(chunk);
+        size += chunk.length;
+        callback(null, chunk);
+      },
+    });
+    await pipeline(createReadStream(localFilePath), tee, createWriteStream(temp));
+    const sha256 = hash.digest('hex');
     await fs.mkdir(path.dirname(dest), { recursive: true });
     await fs.rename(temp, dest);
-    return { size: st.size, sha256 };
+    return { size, sha256 };
   } catch (error) {
     await fs.unlink(temp).catch(() => {});
     throw error;

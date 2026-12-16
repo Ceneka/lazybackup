@@ -10,95 +10,18 @@
  * be buffered in memory (or written to a temp copy).
  */
 import { createReadStream } from 'fs';
-import fs from 'fs/promises';
 import { Writable } from 'stream';
 import { pipeline } from 'stream/promises';
-import { createGunzip } from 'zlib';
-import { extract } from 'tar-stream';
 import { remotePathShellWord, shellSingleQuote } from '@/lib/ssh/rsync';
+import {
+  archiveSelfTestKind,
+  createArtifactInspector,
+  type ArchiveSelfTestKind,
+  type ArchiveSelfTestResult,
+} from './artifact-inspect';
 
-export type ArchiveSelfTestKind = 'gzip' | 'tar.gz';
-
-export type ArchiveSelfTestResult = {
-  kind: ArchiveSelfTestKind;
-  /** Compressed size of the tested file. */
-  bytes: number;
-  /** Tar member count for `.tar.gz`; null for a plain gzip stream. */
-  members: number | null;
-};
-
-/**
- * Which integrity test applies to an archive name. Encrypted archives
- * (`.age`) are skipped: the plaintext is tested before encryption.
- */
-export function archiveSelfTestKind(archiveName: string): ArchiveSelfTestKind | null {
-  const lower = archiveName.trim().toLowerCase().replace(/\.partial$/, '');
-  if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) return 'tar.gz';
-  if (lower.endsWith('.gz')) return 'gzip';
-  return null;
-}
-
-function describeError(error: unknown): string {
-  if (error instanceof Error) return error.message || error.name;
-  return String(error);
-}
-
-/**
- * Stream the whole gzip file through zlib and discard the output. A truncated
- * or corrupt member rejects; the file is never buffered.
- */
-async function gunzipWholeFile(filePath: string): Promise<void> {
-  await pipeline(
-    createReadStream(filePath),
-    createGunzip(),
-    new Writable({
-      write(_chunk, _encoding, callback) {
-        callback();
-      },
-    })
-  );
-}
-
-/**
- * Walk every tar header in streaming (data is discarded) so a tar truncated
- * mid-entry fails instead of looking like a valid archive. No member list is
- * kept: huge volume archives are fine.
- */
-async function walkTarGzMembers(filePath: string): Promise<number> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let members = 0;
-    const source = createReadStream(filePath);
-    const gunzip = createGunzip();
-    const parser = extract();
-
-    const fail = (error: unknown) => {
-      if (settled) return;
-      settled = true;
-      source.destroy();
-      gunzip.destroy();
-      parser.destroy();
-      reject(error instanceof Error ? error : new Error(String(error)));
-    };
-
-    source.on('error', fail);
-    gunzip.on('error', fail);
-    parser.on('error', fail);
-    parser.on('entry', (_header, stream, next) => {
-      members += 1;
-      stream.on('error', fail);
-      stream.on('end', () => next());
-      stream.resume();
-    });
-    parser.on('finish', () => {
-      if (settled) return;
-      settled = true;
-      resolve(members);
-    });
-
-    source.pipe(gunzip).pipe(parser);
-  });
-}
+export type { ArchiveSelfTestKind, ArchiveSelfTestResult };
+export { archiveSelfTestKind };
 
 /**
  * Self-test a packed archive (`gzip` or `tar.gz`). Returns null for names that
@@ -110,19 +33,16 @@ export async function verifyArchiveSelfTest(
   filePath: string,
   archiveName: string
 ): Promise<ArchiveSelfTestResult | null> {
-  const kind = archiveSelfTestKind(archiveName);
-  if (!kind) return null;
-  const { size } = await fs.stat(filePath);
-  try {
-    if (kind === 'tar.gz') {
-      const members = await walkTarGzMembers(filePath);
-      return { kind, bytes: size, members };
-    }
-    await gunzipWholeFile(filePath);
-    return { kind, bytes: size, members: null };
-  } catch (error) {
-    throw new Error(`Archive self-test failed: ${describeError(error)}`);
-  }
+  if (!archiveSelfTestKind(archiveName)) return null;
+  const inspector = createArtifactInspector(archiveName);
+  const discard = new Writable({
+    write(_chunk, _encoding, callback) {
+      callback();
+    },
+  });
+  await pipeline(createReadStream(filePath), inspector, discard);
+  const { selfTest } = await inspector.result();
+  return selfTest;
 }
 
 export function formatArchiveSelfTest(result: ArchiveSelfTestResult): string {

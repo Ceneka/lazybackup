@@ -7,6 +7,12 @@ import {
 } from '@/lib/ssh/stream-command';
 import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
+import {
+  ArchiveSelfTestError,
+  createArtifactInspector,
+  inspectArtifactFile,
+  type ArtifactInspection,
+} from '@/lib/backup/artifact-inspect';
 import { spawn, execFile, type ChildProcess } from 'child_process';
 import { constants as fsConstants, createReadStream, createWriteStream } from 'fs';
 import { promises as fs } from 'fs';
@@ -781,20 +787,29 @@ try {
  */
 export async function packSqliteSnapshotLocal(
   dbPath: string,
-  archiveFilePath: string
-): Promise<{ stdout: string; stderr: string; code: number }> {
+  archiveFilePath: string,
+  options?: { archiveName?: string }
+): Promise<{
+  stdout: string;
+  stderr: string;
+  code: number;
+  inspection: ArtifactInspection;
+}> {
   assertValidSqlitePath(dbPath);
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-sqlite-'));
   const snapshotPath = path.join(tmpDir, 'snapshot.db');
   try {
     const result = await snapshotSqliteLocal(dbPath, snapshotPath);
+    const inspector = createArtifactInspector(options?.archiveName ?? '');
     await pipeline(
       createReadStream(snapshotPath),
       createGzip(),
+      inspector,
       createWriteStream(archiveFilePath, { mode: 0o600 })
     );
+    const inspection = await inspector.result();
     await fs.chmod(archiveFilePath, 0o600).catch(() => undefined);
-    return { ...result, stderr: result.stderr };
+    return { ...result, stderr: result.stderr, inspection };
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -910,6 +925,8 @@ export type PackDatabaseResult = {
   tmpDir: string | null;
   stdout: string;
   stderr: string;
+  /** Hash + self-test computed on the produced archive (single pass when streamed). */
+  inspection: ArtifactInspection;
 };
 
 function collectStd(child: ChildProcess): {
@@ -951,8 +968,14 @@ async function pipeDumpToGzip(
   argv: string[],
   archivePath: string,
   env: NodeJS.ProcessEnv,
-  signal?: AbortSignal
-): Promise<{ stdout: string; stderr: string; code: number }> {
+  signal?: AbortSignal,
+  archiveName?: string
+): Promise<{
+  stdout: string;
+  stderr: string;
+  code: number;
+  inspection?: ArtifactInspection;
+}> {
   const [bin, ...args] = argv;
   const spawnOptions = signal ? { env, signal } : { env };
   const dump = spawn(bin, args, { ...spawnOptions, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -961,8 +984,9 @@ async function pipeDumpToGzip(
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const out = createWriteStream(archivePath, { mode: 0o600 });
+  const inspector = createArtifactInspector(archiveName ?? '');
   dump.stdout.pipe(gzip.stdin);
-  gzip.stdout.pipe(out);
+  gzip.stdout.pipe(inspector).pipe(out);
   // Observe the write stream before waiting on the children: `pipe` ends it as
   // soon as gzip closes stdout, so a 'finish' listener attached afterwards can
   // miss the event and hang the run forever (seen with a fast-failing pg_dump).
@@ -979,7 +1003,10 @@ async function pipeDumpToGzip(
   }`;
   const stdout = `${dumpStd.stdout}${gzipStd.stdout}`;
   const code = dumpCode !== 0 ? dumpCode : gzipCode !== 0 ? gzipCode : writeError ? 1 : 0;
-  return { stdout, stderr, code };
+  // Producer command errors win over a self-test complaint about partial bytes.
+  if (code !== 0 || writeError) return { stdout, stderr, code };
+  const inspection = await inspector.result();
+  return { stdout, stderr, code, inspection };
 }
 
 async function withLocalPasswordFile<T>(
@@ -1113,7 +1140,7 @@ export function formatSqliteFallbackWarning(error: unknown): string {
  */
 export async function packDatabaseDumpLocal(
   conn: DatabaseConnection,
-  options?: { outputPath?: string; signal?: AbortSignal }
+  options?: { outputPath?: string; signal?: AbortSignal; archiveName?: string }
 ): Promise<PackDatabaseResult> {
   const tmpDir = options?.outputPath
     ? null
@@ -1122,15 +1149,18 @@ export async function packDatabaseDumpLocal(
   const archivePath = options?.outputPath ?? path.join(tmpDir!, archiveName);
   try {
     options?.signal?.throwIfAborted();
-    let result: { stdout: string; stderr: string; code: number };
+    let result: { stdout: string; stderr: string; code: number; inspection?: ArtifactInspection };
     if (conn.engine === 'sqlite') {
       if (await localSqlite3Available()) {
         const cmd = buildPackDatabaseCommand(conn, archivePath);
         result = await runArgv(['/bin/sh', '-c', cmd], { ...process.env }, undefined, options?.signal);
       } else {
         try {
-          result = await packSqliteSnapshotLocal(conn.database, archivePath);
+          result = await packSqliteSnapshotLocal(conn.database, archivePath, {
+            archiveName: options?.archiveName,
+          });
         } catch (snapshotError) {
+          if (snapshotError instanceof ArchiveSelfTestError) throw snapshotError;
           // Non-Bun runtime (or an SQLite too old for VACUUM INTO): the shell
           // command warns and copies the live file. Keep that warning in the
           // dump stderr so it reaches the backup log, and say why.
@@ -1161,12 +1191,16 @@ export async function packDatabaseDumpLocal(
         buildDumpArgv(conn),
         archivePath,
         localPasswordEnv(conn),
-        options?.signal
+        options?.signal,
+        options?.archiveName
       );
     }
     if (result.code !== 0) {
       throw new Error((result.stderr || result.stdout).trim() || `exit ${result.code}`);
     }
+    const inspection =
+      result.inspection ??
+      (await inspectArtifactFile(archivePath, options?.archiveName ?? ''));
     // Shell redirects (docker/sqlite paths) create with the process umask; the
     // archive holds full DB contents, so always restrict it to the owner.
     await fs.chmod(archivePath, 0o600).catch(() => undefined);
@@ -1175,6 +1209,7 @@ export async function packDatabaseDumpLocal(
       tmpDir,
       stdout: result.stdout,
       stderr: result.stderr,
+      inspection,
     };
   } catch (error) {
     if (tmpDir) {
@@ -1182,6 +1217,7 @@ export async function packDatabaseDumpLocal(
     } else {
       await fs.rm(archivePath, { force: true }).catch(() => {});
     }
+    if (error instanceof ArchiveSelfTestError) throw error;
     throw new Error(
       `Failed to dump database ${conn.database}: ${
         error instanceof Error ? error.message : 'Command failed'
@@ -1195,6 +1231,8 @@ export type StreamedDatabaseArchive = {
   archivePath: string;
   bytes: number;
   stderr: string;
+  /** Hash + self-test computed on the streamed bytes (single pass). */
+  inspection: ArtifactInspection;
 };
 
 /**
@@ -1215,9 +1253,12 @@ export async function packDatabaseDumpRemote(options: {
   spawnImpl?: StreamSpawn;
   /** Cap the receive rate in KiB/s. Omitted/null = unlimited. */
   bandwidthLimitKbps?: number | null;
+  /** Archive name used by the single-pass self-test (omitted = hash only). */
+  archiveName?: string;
 }): Promise<StreamedDatabaseArchive> {
   const { ssh, conn, outputPath, target } = options;
   try {
+    const inspector = createArtifactInspector(options.archiveName ?? '');
     const streamed =
       conn.engine === 'sqlite'
         ? await streamRemoteCommandToFile({
@@ -1227,6 +1268,7 @@ export async function packDatabaseDumpRemote(options: {
             signal: options.signal,
             spawnImpl: options.spawnImpl,
             bandwidthLimitKbps: options.bandwidthLimitKbps,
+            outputTransform: inspector,
           })
         : await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
             const remoteCommand = buildPackDatabaseStreamCommand(conn, {
@@ -1239,8 +1281,10 @@ export async function packDatabaseDumpRemote(options: {
               signal: options.signal,
               spawnImpl: options.spawnImpl,
               bandwidthLimitKbps: options.bandwidthLimitKbps,
+              outputTransform: inspector,
             });
           });
+    const inspection = await inspector.result();
     // The stream is created with the process umask; the archive holds full DB
     // contents, so always restrict it to the owner.
     await fs.chmod(outputPath, 0o600).catch(() => undefined);
@@ -1248,8 +1292,13 @@ export async function packDatabaseDumpRemote(options: {
       archivePath: outputPath,
       bytes: streamed.bytes,
       stderr: streamed.stderr,
+      inspection,
     };
   } catch (error) {
+    if (error instanceof ArchiveSelfTestError) {
+      await fs.rm(outputPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
     throw new Error(
       `Failed to dump database ${conn.database}: ${
         error instanceof Error ? error.message : 'Command failed'

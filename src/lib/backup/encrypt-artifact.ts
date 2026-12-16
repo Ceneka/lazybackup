@@ -1,20 +1,17 @@
-import { execFile } from 'child_process';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { promisify } from 'util';
 import {
   ageEncryptedFileName,
   encryptLocalFile,
 } from '@/lib/crypto/files';
 import { requireEncryptRecipients } from '@/lib/crypto/keys';
-import { sha256File } from '@/lib/peer/digest';
+import type { ArchiveSelfTestResult } from '@/lib/backup/verify-artifact';
 import {
-  verifyArchiveSelfTest,
-  type ArchiveSelfTestResult,
-} from '@/lib/backup/verify-artifact';
-
-const execFileAsync = promisify(execFile);
+  createArtifactInspector,
+  type ArtifactInspection,
+} from '@/lib/backup/artifact-inspect';
+import { streamCommandOutputToFile } from '@/lib/ssh/stream-command';
 
 /**
  * If encryption is enabled, encrypt a local file and return the `.age` path + name.
@@ -25,12 +22,18 @@ export async function maybeEncryptLocalArtifact(options: {
   localPath: string;
   archiveName: string;
   signal?: AbortSignal;
+  /** Known SHA-256 of the plaintext (returned as `sourceSha256`, never re-read). */
+  knownSourceSha256?: string;
 }): Promise<{
   localPath: string;
   archiveName: string;
   encrypted: boolean;
   /** Temp encrypted file to delete after land (null if not encrypted or in-place sibling kept by caller) */
   cleanupPath: string | null;
+  /** SHA-256 of the plaintext when `knownSourceSha256` was provided. */
+  sourceSha256?: string;
+  /** SHA-256 of the returned `localPath` file (ciphertext when encrypted, hashed while writing). */
+  artifactSha256?: string;
 }> {
   if (!options.enableEncryption) {
     return {
@@ -38,6 +41,8 @@ export async function maybeEncryptLocalArtifact(options: {
       archiveName: options.archiveName,
       encrypted: false,
       cleanupPath: null,
+      sourceSha256: options.knownSourceSha256,
+      artifactSha256: options.knownSourceSha256,
     };
   }
 
@@ -45,7 +50,7 @@ export async function maybeEncryptLocalArtifact(options: {
   const recipients = await requireEncryptRecipients();
   const encName = ageEncryptedFileName(options.archiveName);
   const encPath = path.join(path.dirname(options.localPath), encName);
-  await encryptLocalFile(options.localPath, recipients, encPath, {
+  const encrypted = await encryptLocalFile(options.localPath, recipients, encPath, {
     signal: options.signal,
   });
   return {
@@ -53,6 +58,8 @@ export async function maybeEncryptLocalArtifact(options: {
     archiveName: encName,
     encrypted: true,
     cleanupPath: encPath,
+    sourceSha256: options.knownSourceSha256,
+    artifactSha256: encrypted.sha256,
   };
 }
 
@@ -72,6 +79,10 @@ export async function packLocalPathArchive(options: {
   tmpDir: string;
   sourceSha256?: string;
   selfTest: ArchiveSelfTestResult | null;
+  /** Hash + self-test computed on the streamed tar bytes (single pass). */
+  inspection: ArtifactInspection;
+  /** SHA-256 of the returned `localPath` file (ciphertext when encrypted). */
+  artifactSha256: string;
 }> {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-enc-'));
   const tarName = `${options.archiveBaseName}.tar.gz`;
@@ -89,15 +100,19 @@ export async function packLocalPathArchive(options: {
 
   try {
     options.signal?.throwIfAborted();
-    await execFileAsync(
-      'tar',
-      ['-czf', tarPath, ...excludeArgs, '-C', parent, base],
-      { maxBuffer: 10 * 1024 * 1024, ...(options.signal ? { signal: options.signal } : {}) }
-    );
+    const inspector = createArtifactInspector(tarName);
+    await streamCommandOutputToFile({
+      argv: ['tar', '-czf', '-', ...excludeArgs, '-C', parent, base],
+      outputPath: tarPath,
+      signal: options.signal,
+      outputTransform: inspector,
+      label: 'Path archive pack',
+    });
 
     // Fail here, on the plaintext, rather than landing/encrypting a truncated tar.
-    const selfTest = await verifyArchiveSelfTest(tarPath, tarName);
-    const sourceSha256 = options.hashSource ? await sha256File(tarPath) : undefined;
+    const inspection = await inspector.result();
+    const selfTest = inspection.selfTest;
+    const sourceSha256 = options.hashSource ? inspection.sha256 : undefined;
 
     if (!options.enableEncryption) {
       return {
@@ -107,6 +122,8 @@ export async function packLocalPathArchive(options: {
         tmpDir,
         sourceSha256,
         selfTest,
+        inspection,
+        artifactSha256: inspection.sha256,
       };
     }
 
@@ -115,7 +132,11 @@ export async function packLocalPathArchive(options: {
       localPath: tarPath,
       archiveName: tarName,
       signal: options.signal,
+      knownSourceSha256: inspection.sha256,
     });
+    if (!encrypted.artifactSha256) {
+      throw new Error('Encrypted artifact SHA-256 was not computed');
+    }
 
     return {
       localPath: encrypted.localPath,
@@ -124,6 +145,8 @@ export async function packLocalPathArchive(options: {
       tmpDir,
       sourceSha256,
       selfTest,
+      inspection,
+      artifactSha256: encrypted.artifactSha256,
     };
   } catch (error) {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
