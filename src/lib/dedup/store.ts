@@ -1,11 +1,13 @@
 /**
  * Chunk store abstraction + local filesystem backend.
  *
- * A store is rooted at a destination base (`<base>`). Chunk objects live under
- * `<base>/.lazybackup-chunks/ab/<id>.gz[.age]`; manifests live at the base or in
- * version folders (`<base>/<version>/<archive>.chunks.json`). All relative
- * paths are POSIX.
+ * A store is rooted at a destination base (`<base>`). Chunk blobs are grouped
+ * into pack files under `<base>/.lazybackup-chunks/packs/<packId>.pack` with
+ * one index per pack under `<base>/.lazybackup-chunks/index/<packId>.idx[.age]`;
+ * manifests live at the base or in version folders
+ * (`<base>/<version>/<archive>.chunks.json`). All relative paths are POSIX.
  */
+import { constants as fsConstants } from 'fs';
 import { randomBytes } from 'crypto';
 import fs from 'fs/promises';
 import { homedir } from 'os';
@@ -13,14 +15,25 @@ import path from 'path';
 import {
   CHUNK_STORE_DIR,
   MAX_MANIFEST_BYTES,
-  MAX_STORED_CHUNK_BYTES,
-  assertSafeChunkFileName,
   assertSafeManifestRelPath,
   isChunkManifestName,
-  isSafeChunkFileName,
 } from './manifest';
+import {
+  INDEX_DIR,
+  MAX_INDEX_BYTES,
+  PACKS_DIR,
+  assertPackId,
+  assertPackRanges,
+  assertSafeIndexName,
+  isSafeIndexName,
+  isStoreTempFileName,
+  packFileName,
+  packIdFromPackFileName,
+  type PackRange,
+} from './pack-index';
 
-export type ChunkInfo = {
+export type StoreObjectInfo = {
+  name: string;
   size: number;
   mtimeMs: number;
 };
@@ -28,45 +41,55 @@ export type ChunkInfo = {
 export type ChunkStore = {
   /** Human label for logs, e.g. `local /backups/x` or `s3://bucket/prefix`. */
   readonly label: string;
-  /** Keys are `ab/<id>.gz[.age]` relative chunk names. */
-  listChunks(signal?: AbortSignal): Promise<Map<string, ChunkInfo>>;
-  /** Must never leave a partially visible object under the final name. */
-  putChunk(name: string, bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
-  /** Upload/commit any batched writes (SSH uploads its staging batch here). */
-  flush(signal?: AbortSignal): Promise<void>;
-  readChunk(name: string, signal?: AbortSignal): Promise<Uint8Array>;
-  /**
-   * Optional batch reader (SSH uses one tar stream for several chunks).
-   * Returns bytes keyed by chunk name; missing chunks throw ChunkMissingError.
-   */
-  readChunks?(
-    names: readonly string[],
+  /** Packs in the store; `name` is the pack id. Temp files are never listed. */
+  listPacks(signal?: AbortSignal): Promise<StoreObjectInfo[]>;
+  /** Indexes in the store; `name` is `<packId>.idx` or `<packId>.idx.age`. */
+  listIndexes(signal?: AbortSignal): Promise<StoreObjectInfo[]>;
+  /** Atomically place an existing local file at `packs/<packId>.pack`. */
+  putPack(packId: string, localFilePath: string, signal?: AbortSignal): Promise<void>;
+  /** Atomically write `index/<name>`. */
+  putIndex(name: string, bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
+  /** Read `index/<name>`, capped at MAX_INDEX_BYTES. */
+  readIndex(name: string, signal?: AbortSignal): Promise<Uint8Array>;
+  /** Read exact byte ranges from `packs/<packId>.pack`. */
+  readPackRanges(
+    packId: string,
+    ranges: readonly PackRange[],
     signal?: AbortSignal
-  ): Promise<Map<string, Uint8Array>>;
-  deleteChunks(names: string[], signal?: AbortSignal): Promise<void>;
+  ): Promise<Uint8Array[]>;
+  deletePacks(packIds: string[], signal?: AbortSignal): Promise<void>;
+  deleteIndexes(names: string[], signal?: AbortSignal): Promise<void>;
   /** Atomic write (temp + rename / single PutObject). */
   putManifest(relPath: string, bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
   readManifest(relPath: string, signal?: AbortSignal): Promise<Uint8Array>;
   /** Relative manifest paths at depth 1 and 2, excluding the chunk store dir. */
   listManifests(signal?: AbortSignal): Promise<string[]>;
-  sweepIncoming?(olderThanMs: number, signal?: AbortSignal): Promise<void>;
-  /** Release cached clients / local staging directories. Idempotent. */
-  dispose?(): Promise<void>;
+  /** Remove stale temp objects. Returns the number removed. */
+  sweepTemp(olderThanMs: number, signal?: AbortSignal): Promise<number>;
+  /** Release cached clients / resources. Idempotent. */
+  dispose(): Promise<void>;
 };
 
-/** Missing chunk object; carries the relative chunk name for clear errors. */
+/** Missing pack/index; carries the object name for clear errors. */
 export class ChunkMissingError extends Error {
   readonly code = 'ENOENT';
   readonly chunkName: string;
+  readonly kind: 'pack' | 'index' | 'chunk';
 
-  constructor(chunkName: string, label?: string) {
+  constructor(
+    objectName: string,
+    label?: string,
+    kind: 'pack' | 'index' | 'chunk' = 'pack'
+  ) {
+    const noun = kind === 'index' ? 'Index' : kind === 'chunk' ? 'Chunk' : 'Pack';
     super(
       label
-        ? `Chunk ${chunkName} is missing from ${label}`
-        : `Chunk ${chunkName} is missing`
+        ? `${noun} ${objectName} is missing from ${label}`
+        : `${noun} ${objectName} is missing`
     );
     this.name = 'ChunkMissingError';
-    this.chunkName = chunkName;
+    this.chunkName = objectName;
+    this.kind = kind;
   }
 }
 
@@ -111,6 +134,10 @@ function isNodeMissingError(error: unknown): boolean {
     error !== null &&
     (error as NodeJS.ErrnoException).code === 'ENOENT'
   );
+}
+
+function randomTempName(): string {
+  return `.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
 }
 
 /**
@@ -163,16 +190,25 @@ export class LocalChunkStore implements ChunkStore {
   readonly label: string;
   readonly baseDir: string;
   readonly storeDir: string;
+  readonly packsDir: string;
+  readonly indexDir: string;
 
   constructor(options: LocalChunkStoreOptions) {
     this.baseDir = expandLocalBaseDir(options.baseDir);
     this.storeDir = path.join(this.baseDir, CHUNK_STORE_DIR);
+    this.packsDir = path.join(this.storeDir, PACKS_DIR);
+    this.indexDir = path.join(this.storeDir, INDEX_DIR);
     this.label = options.label ?? `local ${this.baseDir}`;
   }
 
-  private chunkPath(name: string): string {
-    assertSafeChunkFileName(name);
-    return resolveLocalRelative(this.storeDir, name);
+  private packPath(packId: string): string {
+    assertPackId(packId);
+    return resolveLocalRelative(this.packsDir, packFileName(packId));
+  }
+
+  private indexPath(name: string): string {
+    assertSafeIndexName(name);
+    return resolveLocalRelative(this.indexDir, name);
   }
 
   private manifestPath(relPath: string): string {
@@ -180,89 +216,199 @@ export class LocalChunkStore implements ChunkStore {
     return resolveLocalRelative(this.baseDir, relPath);
   }
 
-  async listChunks(signal?: AbortSignal): Promise<Map<string, ChunkInfo>> {
+  async listPacks(signal?: AbortSignal): Promise<StoreObjectInfo[]> {
     signal?.throwIfAborted();
-    const result = new Map<string, ChunkInfo>();
-    let shardEntries: import('fs').Dirent[];
+    const result: StoreObjectInfo[] = [];
+    let entries: import('fs').Dirent[];
     try {
-      shardEntries = await fs.readdir(this.storeDir, { withFileTypes: true });
+      entries = await fs.readdir(this.packsDir, { withFileTypes: true });
     } catch (error) {
       if (isNodeMissingError(error)) return result;
       throw error;
     }
-    for (const shard of shardEntries) {
-      if (!shard.isDirectory() || !/^[0-9a-f]{2}$/.test(shard.name)) continue;
+    for (const entry of entries) {
       signal?.throwIfAborted();
-      const shardDir = path.join(this.storeDir, shard.name);
-      let entries: import('fs').Dirent[];
+      if (!entry.isFile()) continue;
+      const packId = packIdFromPackFileName(entry.name);
+      if (!packId) continue;
       try {
-        entries = await fs.readdir(shardDir, { withFileTypes: true });
+        const stat = await fs.stat(path.join(this.packsDir, entry.name));
+        result.push({ name: packId, size: stat.size, mtimeMs: stat.mtimeMs });
       } catch (error) {
-        if (isNodeMissingError(error)) continue;
-        throw error;
-      }
-      for (const entry of entries) {
-        if (!entry.isFile()) continue;
-        const name = `${shard.name}/${entry.name}`;
-        if (!isSafeChunkFileName(name)) continue;
-        try {
-          const stat = await fs.stat(path.join(shardDir, entry.name));
-          result.set(name, { size: stat.size, mtimeMs: stat.mtimeMs });
-        } catch (error) {
-          if (!isNodeMissingError(error)) throw error;
-        }
+        if (!isNodeMissingError(error)) throw error;
       }
     }
+    result.sort((a, b) => a.name.localeCompare(b.name));
     return result;
   }
 
-  async putChunk(name: string, bytes: Uint8Array, signal?: AbortSignal): Promise<void> {
+  async listIndexes(signal?: AbortSignal): Promise<StoreObjectInfo[]> {
     signal?.throwIfAborted();
-    const finalPath = this.chunkPath(name);
-    const dir = path.dirname(finalPath);
-    await fs.mkdir(dir, { recursive: true });
-    const tempPath = path.join(
-      dir,
-      `.tmp-${process.pid}-${randomBytes(8).toString('hex')}`
-    );
+    const result: StoreObjectInfo[] = [];
+    let entries: import('fs').Dirent[];
+    try {
+      entries = await fs.readdir(this.indexDir, { withFileTypes: true });
+    } catch (error) {
+      if (isNodeMissingError(error)) return result;
+      throw error;
+    }
+    for (const entry of entries) {
+      signal?.throwIfAborted();
+      if (!entry.isFile() || !isSafeIndexName(entry.name)) continue;
+      try {
+        const stat = await fs.stat(path.join(this.indexDir, entry.name));
+        result.push({ name: entry.name, size: stat.size, mtimeMs: stat.mtimeMs });
+      } catch (error) {
+        if (!isNodeMissingError(error)) throw error;
+      }
+    }
+    result.sort((a, b) => a.name.localeCompare(b.name));
+    return result;
+  }
+
+  async putPack(packId: string, localFilePath: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const finalPath = this.packPath(packId);
+    const sourceStat = await fs.stat(localFilePath);
+    if (!sourceStat.isFile()) {
+      throw new Error(`Pack source ${localFilePath} is not a regular file`);
+    }
+    await fs.mkdir(this.packsDir, { recursive: true });
+    const tempPath = path.join(this.packsDir, randomTempName());
+    let tempCreated = false;
     try {
       signal?.throwIfAborted();
-      await fs.writeFile(tempPath, bytes, { flag: 'wx', mode: 0o600 });
+      try {
+        await fs.rename(localFilePath, tempPath);
+        tempCreated = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+        await fs.copyFile(localFilePath, tempPath, fsConstants.COPYFILE_EXCL);
+        tempCreated = true;
+        await fs.unlink(localFilePath).catch(() => {});
+      }
+      signal?.throwIfAborted();
+      // Sync before rename so a crash cannot expose a truncated final pack.
+      const handle = await fs.open(tempPath, 'r+');
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await fs.chmod(tempPath, 0o600).catch(() => {});
       signal?.throwIfAborted();
       await fs.rename(tempPath, finalPath);
+      tempCreated = false;
     } catch (error) {
-      await fs.unlink(tempPath).catch(() => {});
+      if (tempCreated) await fs.unlink(tempPath).catch(() => {});
       throw error;
     }
   }
 
-  async flush(signal?: AbortSignal): Promise<void> {
+  async putIndex(name: string, bytes: Uint8Array, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
+    const finalPath = this.indexPath(name);
+    await fs.mkdir(this.indexDir, { recursive: true });
+    const tempPath = path.join(this.indexDir, randomTempName());
+    let tempCreated = false;
+    try {
+      signal?.throwIfAborted();
+      const handle = await fs.open(tempPath, 'wx', 0o600);
+      tempCreated = true;
+      try {
+        await handle.writeFile(bytes);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      signal?.throwIfAborted();
+      await fs.rename(tempPath, finalPath);
+      tempCreated = false;
+    } catch (error) {
+      if (tempCreated) await fs.unlink(tempPath).catch(() => {});
+      throw error;
+    }
   }
 
-  async readChunk(name: string, signal?: AbortSignal): Promise<Uint8Array> {
+  async readIndex(name: string, signal?: AbortSignal): Promise<Uint8Array> {
     signal?.throwIfAborted();
-    const fullPath = this.chunkPath(name);
+    const fullPath = this.indexPath(name);
     try {
       return await readFileBounded(
         fullPath,
-        MAX_STORED_CHUNK_BYTES,
-        `Stored chunk ${name} in ${this.label}`
+        MAX_INDEX_BYTES,
+        `Chunk index ${name} in ${this.label}`
       );
     } catch (error) {
-      if (isNodeMissingError(error)) throw new ChunkMissingError(name, this.label);
+      if (isNodeMissingError(error)) throw new ChunkMissingError(name, this.label, 'index');
       throw error;
     }
   }
 
-  async deleteChunks(names: string[], signal?: AbortSignal): Promise<void> {
+  async readPackRanges(
+    packId: string,
+    ranges: readonly PackRange[],
+    signal?: AbortSignal
+  ): Promise<Uint8Array[]> {
     signal?.throwIfAborted();
-    for (const name of names) {
-      this.chunkPath(name);
+    assertPackId(packId);
+    assertPackRanges(ranges);
+    const packFile = packFileName(packId);
+    const fullPath = this.packPath(packId);
+    if (ranges.length === 0) return [];
+    let handle: import('fs/promises').FileHandle;
+    try {
+      handle = await fs.open(fullPath, 'r');
+    } catch (error) {
+      if (isNodeMissingError(error)) throw new ChunkMissingError(packFile, this.label, 'pack');
+      throw error;
     }
+    try {
+      const results: Uint8Array[] = [];
+      for (const range of ranges) {
+        signal?.throwIfAborted();
+        const buffer = Buffer.allocUnsafe(range.length);
+        let filled = 0;
+        while (filled < range.length) {
+          const { bytesRead } = await handle.read(
+            buffer,
+            filled,
+            range.length - filled,
+            range.offset + filled
+          );
+          if (bytesRead === 0) break;
+          filled += bytesRead;
+        }
+        if (filled !== range.length) {
+          throw new Error(
+            `Pack ${packFile} range ${range.offset}+${range.length} in ${this.label} integrity check failed: expected exactly ${range.length} bytes, got ${filled}`
+          );
+        }
+        results.push(buffer);
+      }
+      return results;
+    } finally {
+      await handle.close().catch(() => {});
+    }
+  }
+
+  async deletePacks(packIds: string[], signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    for (const packId of packIds) assertPackId(packId);
+    for (const packId of packIds) {
+      signal?.throwIfAborted();
+      await fs.unlink(this.packPath(packId)).catch((error) => {
+        if (!isNodeMissingError(error)) throw error;
+      });
+    }
+  }
+
+  async deleteIndexes(names: string[], signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    for (const name of names) assertSafeIndexName(name);
     for (const name of names) {
       signal?.throwIfAborted();
-      await fs.unlink(this.chunkPath(name)).catch((error) => {
+      await fs.unlink(this.indexPath(name)).catch((error) => {
         if (!isNodeMissingError(error)) throw error;
       });
     }
@@ -277,13 +423,22 @@ export class LocalChunkStore implements ChunkStore {
       dir,
       `.${path.basename(finalPath)}.${randomBytes(6).toString('hex')}.tmp`
     );
+    let tempCreated = false;
     try {
       signal?.throwIfAborted();
-      await fs.writeFile(tempPath, bytes, { flag: 'wx', mode: 0o600 });
+      const handle = await fs.open(tempPath, 'wx', 0o600);
+      tempCreated = true;
+      try {
+        await handle.writeFile(bytes);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
       signal?.throwIfAborted();
       await fs.rename(tempPath, finalPath);
+      tempCreated = false;
     } catch (error) {
-      await fs.unlink(tempPath).catch(() => {});
+      if (tempCreated) await fs.unlink(tempPath).catch(() => {});
       throw error;
     }
   }
@@ -346,10 +501,11 @@ export class LocalChunkStore implements ChunkStore {
     return manifests;
   }
 
-  /** Delete leftover temp files this store creates (older than `olderThanMs`). */
-  async sweepIncoming(olderThanMs: number, signal?: AbortSignal): Promise<void> {
+  /** Remove stale store temp files and manifest write temps. Returns count. */
+  async sweepTemp(olderThanMs: number, signal?: AbortSignal): Promise<number> {
     signal?.throwIfAborted();
     const now = Date.now();
+    let removed = 0;
     const isOld = async (fullPath: string): Promise<boolean> => {
       try {
         const stat = await fs.stat(fullPath);
@@ -362,33 +518,26 @@ export class LocalChunkStore implements ChunkStore {
     const removeIfOld = async (fullPath: string): Promise<void> => {
       signal?.throwIfAborted();
       if (!(await isOld(fullPath))) return;
-      await fs.unlink(fullPath).catch((error) => {
+      try {
+        await fs.unlink(fullPath);
+        removed += 1;
+      } catch (error) {
         if (!isNodeMissingError(error)) throw error;
-      });
+      }
     };
 
-    // Chunk write temps: <storeDir>/<2hex>/.tmp-*
-    let shardEntries: import('fs').Dirent[];
-    try {
-      shardEntries = await fs.readdir(this.storeDir, { withFileTypes: true });
-    } catch (error) {
-      if (!isNodeMissingError(error)) throw error;
-      shardEntries = [];
-    }
-    for (const shard of shardEntries) {
-      if (!shard.isDirectory() || !/^[0-9a-f]{2}$/.test(shard.name)) continue;
-      const shardDir = path.join(this.storeDir, shard.name);
+    // Pack/index write temps: packs/.tmp-* and index/.tmp-*.
+    for (const dir of [this.packsDir, this.indexDir]) {
       let entries: import('fs').Dirent[];
       try {
-        entries = await fs.readdir(shardDir, { withFileTypes: true });
+        entries = await fs.readdir(dir, { withFileTypes: true });
       } catch (error) {
         if (isNodeMissingError(error)) continue;
         throw error;
       }
       for (const entry of entries) {
-        if (entry.isFile() && entry.name.startsWith('.tmp-')) {
-          await removeIfOld(path.join(shardDir, entry.name));
-        }
+        if (!entry.isFile() || !isStoreTempFileName(entry.name)) continue;
+        await removeIfOld(path.join(dir, entry.name));
       }
     }
 
@@ -399,7 +548,7 @@ export class LocalChunkStore implements ChunkStore {
     try {
       rootEntries = await fs.readdir(this.baseDir, { withFileTypes: true });
     } catch (error) {
-      if (isNodeMissingError(error)) return;
+      if (isNodeMissingError(error)) return removed;
       throw error;
     }
     for (const entry of rootEntries) {
@@ -428,6 +577,7 @@ export class LocalChunkStore implements ChunkStore {
         }
       }
     }
+    return removed;
   }
 
   async dispose(): Promise<void> {

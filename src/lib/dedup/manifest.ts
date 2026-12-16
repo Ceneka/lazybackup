@@ -1,15 +1,17 @@
 /**
- * Chunked artifact manifest (format v1) and path helpers.
+ * Chunked artifact manifest (format v2) and path helpers.
  *
  * Layout at a destination base:
- *   <base>/.lazybackup-chunks/ab/<id>.gz[.age]   chunks
- *   <base>/<archive>.chunks.json                 manifest (unversioned destination)
- *   <base>/<version>/<archive>.chunks.json       manifest (versioned destination)
- *   <base>/.lazybackup-chunks/.incoming-<rand>/   SSH upload staging (transient)
+ *   <base>/.lazybackup-chunks/packs/<packId>.pack          packed chunk blobs
+ *   <base>/.lazybackup-chunks/index/<packId>.idx[.age]     pack index JSON
+ *   <base>/<archive>.chunks.json                           manifest (unversioned destination)
+ *   <base>/<version>/<archive>.chunks.json                 manifest (versioned destination)
  *
- * The manifest is strict JSON: unknown fields, unknown versions and unsafe
- * paths are rejected. With age encryption the chunk ids stay in clear (HMAC
- * ids so GC can run without keys) while content hash and raw size are sealed.
+ * Chunk ids in the manifest are resolved to pack ranges through the per-pack
+ * indexes. The manifest is strict JSON: unknown fields, unknown versions and
+ * unsafe paths are rejected. With age encryption the chunk ids stay in clear
+ * as keyed HMACs while content hash and raw size are sealed; the pack indexes
+ * are age-encrypted too because offsets/lengths reveal chunk boundaries.
  */
 import { z } from 'zod';
 import { CHUNKER_V1 } from './chunker';
@@ -19,7 +21,7 @@ export { CHUNK_MANIFEST_SUFFIX, stripChunkManifestSuffix } from './suffix';
 
 export const CHUNK_STORE_DIR = '.lazybackup-chunks';
 export const CHUNK_MANIFEST_FORMAT = 'lazybackup-chunks';
-export const CHUNK_MANIFEST_VERSION = 1 as const;
+export const CHUNK_MANIFEST_VERSION = 2 as const;
 
 /** Hard limits protecting restore/GC from a compromised destination. */
 export const MAX_MANIFEST_BYTES = 512 * 1024 * 1024; // 512 MiB
@@ -30,7 +32,6 @@ export const MAX_STORED_CHUNK_BYTES = 2 * CHUNKER_V1.max;
 export const MAX_SEALED_METADATA_CHARS = 64 * 1024;
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
-const CHUNK_FILE_RE = /^([0-9a-f]{2})\/([0-9a-f]{64})\.gz(\.age)?$/;
 const UNSAFE_NAME_CHARS_RE = /[\0\r\n\\/]/;
 
 function isSafeManifestBaseName(name: string): boolean {
@@ -108,40 +109,11 @@ export function assertSafeManifestRelPath(relPath: string): string {
   return relPath;
 }
 
-/** `ab/<64 hex>.gz` (unencrypted) or `ab/<64 hex>.gz.age` (encrypted). */
-export function chunkFileName(id: string, encrypted: boolean): string {
-  assertChunkId(id);
-  return `${id.slice(0, 2)}/${id}.gz${encrypted ? '.age' : ''}`;
-}
-
 export function assertChunkId(id: string): string {
   if (typeof id !== 'string' || !HEX64_RE.test(id)) {
     throw new Error(`Invalid chunk id: ${JSON.stringify(id)}`);
   }
   return id;
-}
-
-/** Validate a relative chunk object name (`ab/<id>.gz[.age]`). */
-export function assertSafeChunkFileName(name: string): string {
-  const match = CHUNK_FILE_RE.exec(name);
-  if (!match) {
-    throw new Error(`Invalid chunk file name: ${JSON.stringify(name)}`);
-  }
-  const id = match[2]!;
-  if (id.slice(0, 2) !== match[1]) {
-    throw new Error(`Invalid chunk file name (wrong shard): ${JSON.stringify(name)}`);
-  }
-  return name;
-}
-
-export function isSafeChunkFileName(name: string): boolean {
-  const match = CHUNK_FILE_RE.exec(name);
-  return Boolean(match && match[2]!.slice(0, 2) === match[1]);
-}
-
-export function chunkIdFromFileName(name: string): string | null {
-  const match = CHUNK_FILE_RE.exec(name);
-  return match ? match[2]! : null;
 }
 
 /** `store` field for a manifest at `manifestRelPath` (relative to the base). */

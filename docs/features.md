@@ -35,8 +35,10 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 Opt-in per backup. The packed archive of a Docker volume, database dump, Git
 mirror or folder backup (packed as `.tar.gz` instead of an rsync mirror) is cut
 into content-defined chunks (`fastcdc-gear32-v1`, 64 KiB / 128 KiB avg /
-512 KiB) and saved once under `<destination>/.lazybackup-chunks/ab/<id>.gz`
-(or `.gz.age` when encrypted). Each run's artifact is a strict JSON manifest
+512 KiB) and saved once in ~16 MiB packs under
+`<destination>/.lazybackup-chunks/packs/<sha256>.pack` with one index per pack
+under `index/<packId>.idx` (`.idx.age` when encrypted; encrypted blobs are
+individually age-encrypted). Each run's artifact is a strict JSON manifest v2
 `<archive>.chunks.json` listing the ordered chunk ids; restore and download
 reassemble the original `.sql.gz` / `.sqlite.gz` / `.tar.gz` transparently (an
 encrypted download still returns `.age`).
@@ -45,9 +47,10 @@ Not available for Bro Space destinations or `lazybackup_instance` backups. Path
 backups with dedup are no longer browsable mirrors (`deleteExtraneous` and
 `--link-dest` do not apply), and unchanged-upload skipping is bypassed.
 Retention works on manifests as usual; after retention a conservative GC
-removes unreferenced chunks older than 1 hour (skipping the whole destination if
-any manifest is unreadable). The v1 layout, manifest fields and chunker
-parameters are frozen.
+removes fully dead packs, orphan packs and stale indexes/temps older than 1 hour
+(skipping the whole destination if any manifest/index is unreadable or a live
+chunk has no usable pack). The v2 layout, pack/index format, manifest fields
+and chunker parameters are frozen.
 
 - **Manual recovery without LazyBackup:** download the manifest and the chunks
   it lists, then concatenate them — `jq -r '.chunks[]' <manifest> | while read

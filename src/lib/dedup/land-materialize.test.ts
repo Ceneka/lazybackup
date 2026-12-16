@@ -10,16 +10,26 @@ import { deriveChunkKey } from './chunk-id';
 import { assertArchiveChunkCount, landChunkedArtifact } from './land';
 import { materializeChunkedArtifact } from './materialize';
 import {
+  CHUNK_MANIFEST_VERSION,
   CHUNK_STORE_DIR,
   MAX_MANIFEST_BYTES,
   MAX_MANIFEST_CHUNKS,
-  MAX_STORED_CHUNK_BYTES,
   assertManifestChunkCount,
-  chunkFileName,
   chunkManifestName,
   parseChunkManifest,
   serializeChunkManifest,
+  type ChunkManifest,
 } from './manifest';
+import {
+  PACK_INDEX_FORMAT,
+  PACK_INDEX_VERSION,
+  indexFileName,
+  packFileName,
+  packIdFromIndexName,
+  parseChunkIndex,
+  serializeChunkIndex,
+  type ChunkIndex,
+} from './pack-index';
 import {
   createLocalChunkStore,
   type ChunkStore,
@@ -39,6 +49,10 @@ afterEach(async () => {
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+function sha256(input: Uint8Array): string {
+  return createHash('sha256').update(input).digest('hex');
+}
 
 /** Deterministic data mixing compressible text/zeros with varying bytes. */
 function makeCompressibleData(size = 6 * 1024 * 1024): Buffer {
@@ -88,6 +102,76 @@ async function readGzipDecompressed(filePath: string): Promise<Buffer> {
   return gunzipSync(await fs.readFile(filePath));
 }
 
+async function writeManualPack(
+  store: LocalChunkStore,
+  dir: string,
+  blobs: Array<{ id: string; bytes: Buffer }>
+): Promise<{ packId: string; packBytes: Buffer }> {
+  const packBytes = Buffer.concat(blobs.map((blob) => blob.bytes));
+  const packId = sha256(packBytes);
+  const tempPath = path.join(dir, `manual-pack-${packId}.tmp`);
+  await fs.writeFile(tempPath, packBytes, { mode: 0o600 });
+  await store.putPack(packId, tempPath);
+  let offset = 0;
+  const chunks = blobs.map((blob) => {
+    const entry: [string, number, number] = [blob.id, offset, blob.bytes.length];
+    offset += blob.bytes.length;
+    return entry;
+  });
+  const index: ChunkIndex = {
+    format: PACK_INDEX_FORMAT,
+    version: PACK_INDEX_VERSION,
+    pack: packId,
+    packSize: packBytes.length,
+    encryption: 'none',
+    chunks,
+  };
+  await store.putIndex(indexFileName(packId, false), serializeChunkIndex(index));
+  return { packId, packBytes };
+}
+
+async function findPlainPackForChunk(
+  store: LocalChunkStore,
+  chunkId: string
+): Promise<string | null> {
+  for (const info of await store.listIndexes()) {
+    if (!info.name.endsWith('.idx')) continue;
+    const packId = packIdFromIndexName(info.name)!;
+    const index = parseChunkIndex(await store.readIndex(info.name), {
+      packId,
+      encryption: 'none',
+    });
+    if (index.chunks.some(([id]) => id === chunkId)) return index.pack;
+  }
+  return null;
+}
+
+function manualManifest(
+  chunks: string[],
+  rawSize: number,
+  contentSha256: string,
+  archive = 'bomb.gz'
+): ChunkManifest {
+  return {
+    format: 'lazybackup-chunks',
+    version: 2,
+    createdAt: new Date().toISOString(),
+    archive,
+    encoding: 'gzip-members',
+    encryption: null,
+    chunker: {
+      algorithm: 'fastcdc-gear32-v1',
+      min: 65536,
+      avg: 131072,
+      max: 524288,
+    },
+    store: '.lazybackup-chunks',
+    chunks,
+    rawSize,
+    contentSha256,
+  };
+}
+
 describe('local chunk store round-trip', () => {
   test('land, materialize and verify a multi-MB gzip artifact', async () => {
     const dir = await tempDir();
@@ -108,6 +192,7 @@ describe('local chunk store round-trip', () => {
     expect(landed.stats.newChunks).toBeGreaterThan(0);
     expect(landed.stats.reusedChunks).toBe(0);
     expect(landed.stats.rawBytes).toBe(data.length);
+    expect(landed.stats.packsWritten).toBeGreaterThan(0);
     expect(landed.log).toContain('Deduplicated storage:');
     expect(landed.log).toContain('mydb.sql.gz.chunks.json');
     expect(landed.manifestSha256).toBe(
@@ -118,6 +203,8 @@ describe('local chunk store round-trip', () => {
     const storedManifestBytes = await fs.readFile(manifestPath);
     expect(storedManifestBytes.equals(landed.manifestBytes)).toBe(true);
     const manifest = parseChunkManifest(storedManifestBytes);
+    expect(manifest.version).toBe(2);
+    expect(CHUNK_MANIFEST_VERSION).toBe(2);
     expect(manifest.archive).toBe('mydb.sql.gz');
     expect(manifest.encryption).toBeNull();
     expect(manifest.rawSize).toBe(data.length);
@@ -125,14 +212,28 @@ describe('local chunk store round-trip', () => {
     expect(manifest.store).toBe('.lazybackup-chunks');
     expect(manifest.chunks).toHaveLength(landed.stats.chunks);
 
-    const chunks = await store.listChunks();
-    expect(chunks.size).toBe(landed.stats.uniqueChunks);
-    for (const id of manifest.chunks) {
-      expect(chunks.has(chunkFileName(id, false))).toBe(true);
-      const chunkPath = path.join(baseDir, CHUNK_STORE_DIR, chunkFileName(id, false));
-      const stats = await fs.stat(chunkPath);
-      expect(stats.size).toBeGreaterThan(0);
+    const packs = await store.listPacks();
+    const indexes = await store.listIndexes();
+    expect(packs).toHaveLength(landed.stats.packsWritten);
+    expect(indexes).toHaveLength(landed.stats.packsWritten);
+    const indexedIds = new Set<string>();
+    for (const info of indexes) {
+      const packId = packIdFromIndexName(info.name)!;
+      expect(info.name).toBe(indexFileName(packId, false));
+      const index = parseChunkIndex(await store.readIndex(info.name), {
+        packId,
+        encryption: 'none',
+      });
+      const pack = packs.find((p) => p.name === packId);
+      expect(pack).toBeTruthy();
+      expect(index.packSize).toBe(pack!.size);
+      for (const [id] of index.chunks) indexedIds.add(id);
+      expect(
+        (await fs.stat(path.join(baseDir, CHUNK_STORE_DIR, 'packs', packFileName(packId))))
+          .size
+      ).toBe(pack!.size);
     }
+    for (const id of manifest.chunks) expect(indexedIds.has(id)).toBe(true);
 
     const outDir = path.join(dir, 'out');
     const materialized = await materializeChunkedArtifact({
@@ -145,9 +246,20 @@ describe('local chunk store round-trip', () => {
     expect(materialized.localPath).toBe(path.join(outDir, 'mydb.sql.gz'));
     expect(await gzipTest(materialized.localPath)).toBe(true);
     expect((await readGzipDecompressed(materialized.localPath)).equals(data)).toBe(true);
+
+    // Materialization is deterministic; its gzip content matches the source.
+    const second = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: 'mydb.sql.gz.chunks.json',
+      expectedManifestSha256: landed.manifestSha256,
+      outputDir: path.join(dir, 'out-2'),
+    });
+    expect(
+      (await fs.readFile(second.localPath)).equals(await fs.readFile(materialized.localPath))
+    ).toBe(true);
   });
 
-  test('same input lands zero new chunks; a small middle insertion adds few chunks', async () => {
+  test('same input lands zero new chunks; a small middle insertion adds few chunks and one pack', async () => {
     const dir = await tempDir();
     const store = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });
     const data = makeCompressibleData();
@@ -162,6 +274,7 @@ describe('local chunk store round-trip', () => {
     });
     expect(first.stats.newChunks).toBeGreaterThan(0);
     expect(first.stats.reusedChunks).toBe(0);
+    expect(first.stats.packsWritten).toBeGreaterThan(0);
 
     const second = await landChunkedArtifact({
       localFilePath: firstInput,
@@ -171,6 +284,7 @@ describe('local chunk store round-trip', () => {
       encryption: null,
     });
     expect(second.stats.newChunks).toBe(0);
+    expect(second.stats.packsWritten).toBe(0);
     expect(second.stats.chunks).toBe(first.stats.chunks);
     expect(second.stats.uniqueChunks).toBe(first.stats.uniqueChunks);
     expect(second.stats.reusedChunks).toBe(first.stats.uniqueChunks);
@@ -190,6 +304,7 @@ describe('local chunk store round-trip', () => {
     expect(third.stats.newChunks).toBeGreaterThan(0);
     expect(third.stats.newChunks).toBeLessThan(third.stats.chunks * 0.1);
     expect(third.stats.reusedChunks).toBeGreaterThan(0);
+    expect(third.stats.packsWritten).toBe(1);
 
     const outDir = path.join(dir, 'out-modified');
     const restored = await materializeChunkedArtifact({
@@ -198,6 +313,32 @@ describe('local chunk store round-trip', () => {
       outputDir: outDir,
     });
     expect((await readGzipDecompressed(restored.localPath)).equals(modified)).toBe(true);
+  });
+
+  test('small packTargetBytes forces several packs and still materializes correctly', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const data = makeCompressibleData(1500 * 1024);
+    const input = await gzipToFile(data, dir, 'multi.tar.gz');
+    const landed = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'multi.tar.gz',
+      store,
+      manifestRelPath: chunkManifestName('multi.tar.gz'),
+      encryption: null,
+      packTargetBytes: 2048,
+    });
+    expect(landed.stats.packsWritten).toBeGreaterThan(1);
+    expect((await store.listPacks())).toHaveLength(landed.stats.packsWritten);
+    expect((await store.listIndexes())).toHaveLength(landed.stats.packsWritten);
+    const materialized = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: 'multi.tar.gz.chunks.json',
+      expectedManifestSha256: landed.manifestSha256,
+      outputDir: path.join(dir, 'out-multi'),
+    });
+    expect((await readGzipDecompressed(materialized.localPath)).equals(data)).toBe(true);
   });
 
   test('version-folder manifest records ../.lazybackup-chunks and lists at depth 2', async () => {
@@ -243,37 +384,23 @@ describe('local chunk store round-trip', () => {
       })
     ).rejects.toThrow(/not a gzip file/i);
     expect(await store.listManifests()).toEqual([]);
+    expect(await store.listPacks()).toEqual([]);
+    expect(await store.listIndexes()).toEqual([]);
   });
 
-  test('A1 limits: oversized manifest/chunk rejected and manifest chunk cap enforced', async () => {
+  test('A1 limits: oversized manifest rejected and manifest chunk cap enforced', async () => {
     const dir = await tempDir();
     const baseDir = path.join(dir, 'dest');
     const store = createLocalChunkStore({ baseDir });
     const data = makeCompressibleData(200 * 1024);
     const input = await gzipToFile(data, dir, 'mydb.sql.gz');
-    const landed = await landChunkedArtifact({
+    await landChunkedArtifact({
       localFilePath: input,
       archiveName: 'mydb.sql.gz',
       store,
       manifestRelPath: chunkManifestName('mydb.sql.gz'),
       encryption: null,
     });
-    const manifest = parseChunkManifest(landed.manifestBytes);
-    const chunkName = chunkFileName(manifest.chunks[0]!, false);
-    const chunkPath = path.join(baseDir, CHUNK_STORE_DIR, chunkName);
-    await fs.truncate(chunkPath, MAX_STORED_CHUNK_BYTES + 1);
-
-    await expect(store.readChunk(chunkName)).rejects.toThrow(/too large|exceeds/i);
-    const chunkError = await materializeChunkedArtifact({
-      store,
-      manifestRelPath: 'mydb.sql.gz.chunks.json',
-      outputDir: path.join(dir, 'out-big-chunk'),
-    }).catch((error: unknown) => error);
-    expect(chunkError).toBeInstanceOf(Error);
-    expect((chunkError as Error).message).toMatch(/too large|exceeds/i);
-    await expect(
-      fs.stat(path.join(dir, 'out-big-chunk', 'mydb.sql.gz'))
-    ).rejects.toThrow();
 
     const bigManifestPath = path.join(baseDir, 'big.chunks.json');
     await fs.writeFile(bigManifestPath, '');
@@ -299,28 +426,16 @@ describe('local chunk store round-trip', () => {
     // A raw piece bigger than CHUNKER_V1.max that still compresses small.
     const raw = Buffer.alloc(600 * 1024, 0x41);
     const id = createHash('sha256').update(raw).digest('hex');
-    await store.putChunk(chunkFileName(id, false), gzipSync(raw));
-    const manifest = {
-      format: 'lazybackup-chunks',
-      version: 1,
-      createdAt: new Date().toISOString(),
-      archive: 'bomb.gz',
-      encoding: 'gzip-members',
-      encryption: null,
-      chunker: {
-        algorithm: 'fastcdc-gear32-v1',
-        min: 65536,
-        avg: 131072,
-        max: 524288,
-      },
-      store: '.lazybackup-chunks',
-      chunks: [id],
-      rawSize: raw.length,
-      contentSha256: createHash('sha256').update(raw).digest('hex'),
-    } as const;
+    const blob = gzipSync(raw);
+    await writeManualPack(store, dir, [{ id, bytes: blob }]);
+    const manifest = manualManifest(
+      [id],
+      raw.length,
+      createHash('sha256').update(raw).digest('hex')
+    );
     await fs.writeFile(
       path.join(baseDir, chunkManifestName('bomb.gz')),
-      serializeChunkManifest(manifest as Parameters<typeof serializeChunkManifest>[0])
+      serializeChunkManifest(manifest)
     );
     const error = await materializeChunkedArtifact({
       store,
@@ -350,11 +465,16 @@ describe('local chunk store round-trip', () => {
     let manifestReads = 0;
     const counting: ChunkStore = {
       label: store.label,
-      listChunks: (signal) => store.listChunks(signal),
-      putChunk: (name, bytes, signal) => store.putChunk(name, bytes, signal),
-      flush: (signal) => store.flush(signal),
-      readChunk: (name, signal) => store.readChunk(name, signal),
-      deleteChunks: (names, signal) => store.deleteChunks(names, signal),
+      listPacks: (signal) => store.listPacks(signal),
+      listIndexes: (signal) => store.listIndexes(signal),
+      putPack: (packId, localFilePath, signal) =>
+        store.putPack(packId, localFilePath, signal),
+      putIndex: (name, bytes, signal) => store.putIndex(name, bytes, signal),
+      readIndex: (name, signal) => store.readIndex(name, signal),
+      readPackRanges: (packId, ranges, signal) =>
+        store.readPackRanges(packId, ranges, signal),
+      deletePacks: (packIds, signal) => store.deletePacks(packIds, signal),
+      deleteIndexes: (names, signal) => store.deleteIndexes(names, signal),
       putManifest: (relPath, bytes, signal) =>
         store.putManifest(relPath, bytes, signal),
       readManifest: (relPath, signal) => {
@@ -362,7 +482,7 @@ describe('local chunk store round-trip', () => {
         return store.readManifest(relPath, signal);
       },
       listManifests: (signal) => store.listManifests(signal),
-      sweepIncoming: (olderThanMs, signal) => store.sweepIncoming(olderThanMs, signal),
+      sweepTemp: (olderThanMs, signal) => store.sweepTemp(olderThanMs, signal),
       dispose: () => store.dispose(),
     };
     const materialized = await materializeChunkedArtifact({
@@ -401,7 +521,7 @@ describe('local chunk store round-trip', () => {
     expect((error as Error).message).not.toContain('Invalid chunk manifest');
   });
 
-  test('missing chunk, corrupt chunk and bad manifest sha fail with clear errors', async () => {
+  test('missing chunk, corrupt pack and bad manifest sha fail with clear errors', async () => {
     const dir = await tempDir();
     const baseDir = path.join(dir, 'dest');
     const store = createLocalChunkStore({ baseDir });
@@ -427,11 +547,14 @@ describe('local chunk store round-trip', () => {
     await expect(fs.stat(path.join(dir, 'out-bad-sha', 'db.sql.gz'))).rejects.toThrow();
 
     const chunkId = manifest.chunks[0]!;
-    const chunkName = chunkFileName(chunkId, false);
-    const chunkPath = path.join(baseDir, CHUNK_STORE_DIR, chunkName);
-    const originalBytes = await fs.readFile(chunkPath);
+    const packId = await findPlainPackForChunk(store, chunkId);
+    expect(packId).not.toBeNull();
+    const packPath = path.join(baseDir, CHUNK_STORE_DIR, 'packs', packFileName(packId!));
+    const originalBytes = await fs.readFile(packPath);
 
-    await fs.writeFile(chunkPath, Buffer.concat([Buffer.from([0x00, 0x01]), originalBytes.subarray(2)]));
+    const corrupted = Buffer.from(originalBytes);
+    corrupted[corrupted.length - 1] = corrupted[corrupted.length - 1]! ^ 0xff;
+    await fs.writeFile(packPath, corrupted);
     const corruptError = await materializeChunkedArtifact({
       store,
       manifestRelPath: 'db.sql.gz.chunks.json',
@@ -441,21 +564,142 @@ describe('local chunk store round-trip', () => {
     expect((corruptError as Error).message).toMatch(/integrity/i);
     await expect(fs.stat(path.join(dir, 'out-corrupt', 'db.sql.gz'))).rejects.toThrow();
 
-    await fs.rm(chunkPath);
+    await fs.writeFile(packPath, originalBytes);
+    await fs.rm(packPath);
     const missingError = await materializeChunkedArtifact({
       store,
       manifestRelPath: 'db.sql.gz.chunks.json',
       outputDir: path.join(dir, 'out-missing'),
     }).catch((error: unknown) => error);
     expect(missingError).toBeInstanceOf(Error);
-    expect((missingError as Error).message).toBe(
+    expect((missingError as Error).message).toContain(
       `Chunk ${chunkId} referenced by db.sql.gz.chunks.json is missing from ${store.label}`
     );
+    expect((missingError as Error).message).toMatch(/unreadable chunk index/i);
+  });
+
+  test('plain and encrypted runs in the same store never reuse each other', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const { identity, recipient } = await generateAgeKeyPair();
+    const chunkKey = deriveChunkKey(identity, 'config-mixed', [recipient]);
+    const data = makeCompressibleData(900 * 1024);
+    const input = await gzipToFile(data, dir, 'mixed.sql.gz');
+
+    const plainFirst = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'mixed.sql.gz',
+      store,
+      manifestRelPath: chunkManifestName('mixed.sql.gz'),
+      encryption: null,
+    });
+    expect(plainFirst.stats.newChunks).toBeGreaterThan(0);
+
+    const encrypted = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'mixed.sql.gz',
+      store,
+      manifestRelPath: 'encrypted/mixed.sql.gz.chunks.json',
+      encryption: { recipients: [recipient], chunkKey },
+      identities: [identity],
+    });
+    expect(encrypted.stats.newChunks).toBe(encrypted.stats.uniqueChunks);
+    expect(encrypted.stats.reusedChunks).toBe(0);
+    expect(encrypted.stats.packsWritten).toBeGreaterThan(0);
+
+    const plainAgain = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'mixed.sql.gz',
+      store,
+      manifestRelPath: chunkManifestName('mixed.sql.gz'),
+      encryption: null,
+    });
+    expect(plainAgain.stats.newChunks).toBe(0);
+    expect(plainAgain.stats.packsWritten).toBe(0);
+
+    const plainOut = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: 'mixed.sql.gz.chunks.json',
+      outputDir: path.join(dir, 'out-plain'),
+    });
+    expect((await readGzipDecompressed(plainOut.localPath)).equals(data)).toBe(true);
+    const encOut = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: 'encrypted/mixed.sql.gz.chunks.json',
+      identities: [identity],
+      outputDir: path.join(dir, 'out-enc'),
+    });
+    expect((await readGzipDecompressed(encOut.localPath)).equals(data)).toBe(true);
+  });
+
+  test('a run aborted after uploading a pack leaves no index and the next run succeeds', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const baseStore = createLocalChunkStore({ baseDir });
+    const controller = new AbortController();
+    const abortingStore: ChunkStore = {
+      label: baseStore.label,
+      listPacks: (signal) => baseStore.listPacks(signal),
+      listIndexes: (signal) => baseStore.listIndexes(signal),
+      putPack: async (packId, localFilePath, signal) => {
+        await baseStore.putPack(packId, localFilePath, signal);
+        controller.abort(new Error('aborted after pack upload'));
+      },
+      putIndex: (name, bytes, signal) => baseStore.putIndex(name, bytes, signal),
+      readIndex: (name, signal) => baseStore.readIndex(name, signal),
+      readPackRanges: (packId, ranges, signal) =>
+        baseStore.readPackRanges(packId, ranges, signal),
+      deletePacks: (packIds, signal) => baseStore.deletePacks(packIds, signal),
+      deleteIndexes: (names, signal) => baseStore.deleteIndexes(names, signal),
+      putManifest: (relPath, bytes, signal) =>
+        baseStore.putManifest(relPath, bytes, signal),
+      readManifest: (relPath, signal) => baseStore.readManifest(relPath, signal),
+      listManifests: (signal) => baseStore.listManifests(signal),
+      sweepTemp: (olderThanMs, signal) => baseStore.sweepTemp(olderThanMs, signal),
+      dispose: () => baseStore.dispose(),
+    };
+    const data = makeCompressibleData(600 * 1024);
+    const input = await gzipToFile(data, dir, 'abort.sql.gz');
+
+    const error = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'abort.sql.gz',
+      store: abortingStore,
+      manifestRelPath: chunkManifestName('abort.sql.gz'),
+      encryption: null,
+      packTargetBytes: 2048,
+      signal: controller.signal,
+    }).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/aborted after pack upload/);
+
+    const orphanPacks = await baseStore.listPacks();
+    expect(orphanPacks.length).toBeGreaterThan(0);
+    expect(await baseStore.listIndexes()).toEqual([]);
+    expect(await baseStore.listManifests()).toEqual([]);
+
+    const next = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'abort.sql.gz',
+      store: baseStore,
+      manifestRelPath: chunkManifestName('abort.sql.gz'),
+      encryption: null,
+      packTargetBytes: 4096,
+    });
+    expect(next.stats.newChunks).toBe(next.stats.uniqueChunks);
+    const materialized = await materializeChunkedArtifact({
+      store: baseStore,
+      manifestRelPath: 'abort.sql.gz.chunks.json',
+      expectedManifestSha256: next.manifestSha256,
+      outputDir: path.join(dir, 'out-next'),
+    });
+    expect((await readGzipDecompressed(materialized.localPath)).equals(data)).toBe(true);
   });
 });
 
 describe('encrypted chunk store round-trip', () => {
-  test('lands age-encrypted chunks without plaintext, materializes and reencrypts', async () => {
+  test('lands age-encrypted packs and indexes, materializes and reencrypts', async () => {
     const dir = await tempDir();
     const baseDir = path.join(dir, 'dest');
     const store = createLocalChunkStore({ baseDir });
@@ -471,19 +715,32 @@ describe('encrypted chunk store round-trip', () => {
       store,
       manifestRelPath: chunkManifestName('secret.sql.gz'),
       encryption: { recipients: [recipient], chunkKey },
+      identities: [identity],
     });
     const manifest = parseChunkManifest(landed.manifestBytes);
+    expect(manifest.version).toBe(2);
     expect(manifest.encryption).toBe('age');
     expect(manifest.rawSize).toBeUndefined();
     expect(manifest.contentSha256).toBeUndefined();
     expect(typeof manifest.sealed).toBe('string');
     expect(manifest.store).toBe('.lazybackup-chunks');
 
-    const chunkFiles = await store.listChunks();
-    expect(chunkFiles.size).toBe(landed.stats.uniqueChunks);
-    for (const name of chunkFiles.keys()) {
-      expect(name.endsWith('.gz.age')).toBe(true);
-      const stored = await fs.readFile(path.join(baseDir, CHUNK_STORE_DIR, name));
+    const packs = await store.listPacks();
+    const indexes = await store.listIndexes();
+    expect(packs).toHaveLength(landed.stats.packsWritten);
+    expect(indexes).toHaveLength(landed.stats.packsWritten);
+    for (const info of indexes) {
+      expect(info.name.endsWith('.idx.age')).toBe(true);
+      const stored = await fs.readFile(
+        path.join(baseDir, CHUNK_STORE_DIR, 'index', info.name)
+      );
+      expect(stored.subarray(0, 2).equals(Buffer.from([0x1f, 0x8b]))).toBe(false);
+      expect(stored.toString('utf8').startsWith('age-encryption.org/v1')).toBe(true);
+    }
+    for (const info of packs) {
+      const stored = await fs.readFile(
+        path.join(baseDir, CHUNK_STORE_DIR, 'packs', packFileName(info.name))
+      );
       expect(stored.subarray(0, 2).equals(Buffer.from([0x1f, 0x8b]))).toBe(false);
       expect(stored.toString('utf8').startsWith('age-encryption.org/v1')).toBe(true);
     }
@@ -551,6 +808,7 @@ describe('encrypted chunk store round-trip', () => {
       store,
       manifestRelPath: chunkManifestName('recovery.sql.gz'),
       encryption: { recipients: [keyA.recipient], chunkKey: keyAOnly },
+      identities: [keyA.identity],
     });
     const manifest1 = parseChunkManifest(first.manifestBytes);
     expect(first.stats.newChunks).toBeGreaterThan(0);
@@ -564,6 +822,7 @@ describe('encrypted chunk store round-trip', () => {
         recipients: [keyA.recipient, keyB.recipient],
         chunkKey: keyAB,
       },
+      identities: [keyA.identity, keyB.identity],
     });
     const manifest2 = parseChunkManifest(second.manifestBytes);
     expect(second.stats.newChunks).toBe(second.stats.uniqueChunks);
@@ -584,7 +843,38 @@ describe('encrypted chunk store round-trip', () => {
     expect((await readGzipDecompressed(materialized.localPath)).equals(data)).toBe(true);
   });
 
-  test('encrypted chunk corruption fails integrity', async () => {
+  test('encrypted multi-pack landing with small packTargetBytes roundtrips', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const { identity, recipient } = await generateAgeKeyPair();
+    const chunkKey = deriveChunkKey(identity, 'config-multi', [recipient]);
+    const data = makeCompressibleData(700 * 1024);
+    const input = await gzipToFile(data, dir, 'multi-secret.sql.gz');
+    const landed = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'multi-secret.sql.gz',
+      store,
+      manifestRelPath: chunkManifestName('multi-secret.sql.gz'),
+      encryption: { recipients: [recipient], chunkKey },
+      identities: [identity],
+      packTargetBytes: 2048,
+    });
+    expect(landed.stats.packsWritten).toBeGreaterThan(1);
+    const indexes = await store.listIndexes();
+    expect(indexes).toHaveLength(landed.stats.packsWritten);
+    for (const info of indexes) expect(info.name.endsWith('.idx.age')).toBe(true);
+    const materialized = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: 'multi-secret.sql.gz.chunks.json',
+      expectedManifestSha256: landed.manifestSha256,
+      identities: [identity],
+      outputDir: path.join(dir, 'out-multi-secret'),
+    });
+    expect((await readGzipDecompressed(materialized.localPath)).equals(data)).toBe(true);
+  });
+
+  test('encrypted pack corruption fails integrity', async () => {
     const dir = await tempDir();
     const baseDir = path.join(dir, 'dest');
     const store = createLocalChunkStore({ baseDir });
@@ -592,22 +882,25 @@ describe('encrypted chunk store round-trip', () => {
     const chunkKey = deriveChunkKey(identity, 'config-2', [recipient]);
     const data = makeCompressibleData(1100 * 1024);
     const input = await gzipToFile(data, dir, 'secret.gz');
-    const landed = await landChunkedArtifact({
+    await landChunkedArtifact({
       localFilePath: input,
       archiveName: 'secret.gz',
       store,
       manifestRelPath: chunkManifestName('secret.gz'),
       encryption: { recipients: [recipient], chunkKey },
+      identities: [identity],
     });
-    const manifest = parseChunkManifest(landed.manifestBytes);
-    const chunkPath = path.join(
+    const packs = await store.listPacks();
+    expect(packs.length).toBeGreaterThan(0);
+    const packPath = path.join(
       baseDir,
       CHUNK_STORE_DIR,
-      chunkFileName(manifest.chunks[0]!, true)
+      'packs',
+      packFileName(packs[0]!.name)
     );
-    const bytes = await fs.readFile(chunkPath);
+    const bytes = await fs.readFile(packPath);
     bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 0xff;
-    await fs.writeFile(chunkPath, bytes);
+    await fs.writeFile(packPath, bytes);
     const error = await materializeChunkedArtifact({
       store,
       manifestRelPath: 'secret.gz.chunks.json',

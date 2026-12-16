@@ -107,6 +107,8 @@ type StreamingRunOptions = {
   argv: string[];
   outputPath?: string;
   inputPath?: string;
+  /** Small stdin payload (mutually exclusive with `inputPath`). */
+  stdinData?: string | Buffer;
   signal?: AbortSignal;
   spawnImpl?: StreamSpawn;
   /** Pace bytes received on stdout at this rate (bytes per second). */
@@ -177,11 +179,13 @@ async function runStreaming(
     }
   }
 
+  const wantsStdin =
+    Boolean(options.inputPath) || options.stdinData !== undefined;
   let child: StreamChildProcess;
   try {
     child = spawnImpl(options.argv[0]!, options.argv.slice(1), {
       stdio: [
-        options.inputPath ? 'pipe' : 'ignore',
+        wantsStdin ? 'pipe' : 'ignore',
         options.outputPath ? 'pipe' : 'ignore',
         'pipe',
       ],
@@ -250,7 +254,7 @@ async function runStreaming(
     : Promise.resolve();
 
   const structuralError =
-    options.inputPath && !child.stdin
+    wantsStdin && !child.stdin
       ? new Error('the spawned process has no stdin stream')
       : options.outputPath && !child.stdout
         ? new Error('the spawned process has no stdout stream')
@@ -264,6 +268,16 @@ async function runStreaming(
     } else {
       input.destroy();
     }
+  } else if (options.stdinData !== undefined && child.stdin) {
+    const stdin = child.stdin;
+    stdin.on('error', (error) => {
+      // The remote may exit before reading all input; its exit status is the
+      // real error. Ignore closed-pipe errors here.
+      if (!isPipeClosedError(error) && !inputReadError) {
+        inputReadError = error as Error;
+      }
+    });
+    stdin.end(options.stdinData);
   }
   if (output) {
     if (child.stdout) {
@@ -464,6 +478,8 @@ export async function streamRemoteCommandToFile(
   options: SshCommandTarget & {
     remoteCommand: string;
     outputPath: string;
+    /** Optional small stdin payload for the remote command. */
+    stdin?: string | Buffer;
     signal?: AbortSignal;
     spawnImpl?: StreamSpawn;
     /** Cap the receive rate in KiB/s (rsync --bwlimit unit). Omitted/null = unlimited. */
@@ -476,6 +492,7 @@ export async function streamRemoteCommandToFile(
   return runStreaming({
     argv,
     outputPath: options.outputPath,
+    stdinData: options.stdin,
     signal: options.signal,
     spawnImpl: options.spawnImpl,
     maxBytes: options.maxBytes,

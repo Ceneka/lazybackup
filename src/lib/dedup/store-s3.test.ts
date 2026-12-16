@@ -13,14 +13,19 @@ import os from 'os';
 import path from 'path';
 import { gzipSync, gunzipSync } from 'zlib';
 import { landChunkedArtifact } from './land';
+import { deriveS3ManifestLocation } from './location';
 import { materializeChunkedArtifact } from './materialize';
 import {
-  MAX_MANIFEST_BYTES,
+  MAX_INDEX_BYTES,
+  MAX_PACK_BYTES,
+  indexFileName,
+  packFileName,
+} from './pack-index';
+import {
   MAX_STORED_CHUNK_BYTES,
   chunkManifestName,
   parseChunkManifest,
 } from './manifest';
-import { deriveS3ManifestLocation } from './location';
 import { ChunkMissingError, isChunkMissingError } from './store';
 import { createS3ChunkStore, readBoundedS3Body } from './store-s3';
 
@@ -38,6 +43,10 @@ afterEach(async () => {
   }
 });
 
+function sha256(input: Uint8Array): string {
+  return createHash('sha256').update(input).digest('hex');
+}
+
 type StoredObject = { body: Buffer; lastModified: Date; contentLength?: number };
 
 class FakeS3Client {
@@ -49,6 +58,7 @@ class FakeS3Client {
   headCalls = 0;
   destroyCalls = 0;
   calls: string[] = [];
+  getRanges: Array<string | undefined> = [];
 
   destroy(): void {
     this.destroyCalls += 1;
@@ -58,9 +68,25 @@ class FakeS3Client {
     if (command instanceof PutObjectCommand) {
       this.calls.push('PutObject');
       const input = command.input;
-      const body = Buffer.isBuffer(input.Body)
-        ? Buffer.from(input.Body)
-        : Buffer.from(input.Body as Uint8Array);
+      let body: Buffer;
+      const rawBody = input.Body;
+      if (Buffer.isBuffer(rawBody)) {
+        body = Buffer.from(rawBody);
+      } else if (rawBody instanceof Uint8Array) {
+        body = Buffer.from(rawBody);
+      } else if (rawBody && typeof rawBody[Symbol.asyncIterator] === 'function') {
+        const chunks: Buffer[] = [];
+        for await (const piece of rawBody as AsyncIterable<unknown>) {
+          chunks.push(
+            Buffer.isBuffer(piece)
+              ? Buffer.from(piece)
+              : Buffer.from(piece as Uint8Array)
+          );
+        }
+        body = Buffer.concat(chunks);
+      } else {
+        throw new Error('Unsupported PutObject Body in fake S3 client');
+      }
       if (input.ContentLength !== undefined && input.ContentLength !== body.length) {
         throw new Error('ContentLength mismatch');
       }
@@ -87,6 +113,7 @@ class FakeS3Client {
     if (command instanceof GetObjectCommand) {
       this.calls.push('GetObject');
       const key = command.input.Key;
+      this.getRanges.push(command.input.Range);
       const obj = this.objects.get(key);
       if (!obj) {
         throw Object.assign(new Error('NoSuchKey'), {
@@ -94,9 +121,19 @@ class FakeS3Client {
           $metadata: { httpStatusCode: 404 },
         });
       }
-      const body = new Uint8Array(obj.body);
+      let bodyBytes = obj.body;
+      let contentLength = obj.contentLength ?? obj.body.length;
+      if (command.input.Range) {
+        const match = /^bytes=(\d+)-(\d+)$/.exec(command.input.Range);
+        if (!match) throw new Error(`Invalid Range header: ${command.input.Range}`);
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        bodyBytes = obj.body.subarray(start, Math.min(end + 1, obj.body.length));
+        contentLength = bodyBytes.length;
+      }
+      const body = new Uint8Array(bodyBytes);
       return {
-        ContentLength: obj.contentLength ?? body.byteLength,
+        ContentLength: contentLength,
         Body: {
           transformToByteArray: async () => new Uint8Array(body),
           transformToWebStream: () =>
@@ -196,59 +233,132 @@ function makeStore(fake: FakeS3Client, prefix = 'backups/job1') {
   return { store, factoryCalls: () => factoryCalls };
 }
 
+async function writePackFile(dir: string, name: string, bytes: Buffer): Promise<string> {
+  const filePath = path.join(dir, name);
+  await fs.writeFile(filePath, bytes, { mode: 0o600 });
+  return filePath;
+}
+
 describe('S3ChunkStore with in-memory fake client', () => {
-  test('put/list/get/delete, no HEAD, paginated listing and remembered checksum fallback', async () => {
+  test('put/list/read/delete packs and indexes, checksum fallback, pagination, no HEAD', async () => {
+    const dir = await tempDir();
     const fake = new FakeS3Client();
     fake.pageSize = 2;
     fake.rejectChecksums = true;
     const { store, factoryCalls } = makeStore(fake);
     expect(store.label).toBe('s3://mybucket/backups/job1');
 
-    const chunkA = Buffer.from('chunk-a');
-    const chunkB = Buffer.from('chunk-b');
-    const chunkC = Buffer.from('chunk-c');
-    const nameA = `aa/${'a'.repeat(64)}.gz`;
-    const nameB = `bb/${'b'.repeat(64)}.gz`;
-    const nameC = `cc/${'c'.repeat(64)}.gz`;
+    const bytesA = Buffer.from('pack-a-bytes');
+    const bytesB = Buffer.from('pack-b-bytes-longer');
+    const bytesC = Buffer.from('pack-c');
+    const idA = sha256(bytesA);
+    const idB = sha256(bytesB);
+    const idC = sha256(bytesC);
 
-    await store.putChunk(nameA, chunkA);
+    await store.putPack(idA, await writePackFile(dir, 'a.pack', bytesA));
     // First put was rejected for its checksum header and retried without it.
     expect(fake.checksumRejections).toBe(1);
     expect(fake.checksumHeaderAttempts).toBe(1);
-    expect(fake.objects.get(`backups/job1/.lazybackup-chunks/${nameA}`)?.body.equals(chunkA)).toBe(
-      true
-    );
+    expect(
+      fake.objects
+        .get(`backups/job1/.lazybackup-chunks/packs/${packFileName(idA)}`)
+        ?.body.equals(bytesA)
+    ).toBe(true);
 
-    await store.putChunk(nameB, chunkB);
-    await store.putChunk(nameC, chunkC);
+    await store.putPack(idB, await writePackFile(dir, 'b.pack', bytesB));
+    await store.putPack(idC, await writePackFile(dir, 'c.pack', bytesC));
     // Decision remembered: no further checksum attempts.
     expect(fake.checksumHeaderAttempts).toBe(1);
     expect(fake.headCalls).toBe(0);
 
-    const listed = await store.listChunks();
-    expect([...listed.keys()].sort()).toEqual([nameA, nameB, nameC].sort());
-    for (const [name, info] of listed) {
-      const expectedSize = name === nameA ? chunkA.length : name === nameB ? chunkB.length : chunkC.length;
-      expect(info.size).toBe(expectedSize);
+    const indexABytes = Buffer.from('{"index":"a"}');
+    const indexBBytes = Buffer.from('{"index":"b"}');
+    const nameA = indexFileName(idA, false);
+    const nameB = indexFileName(idB, false);
+    const nameC = indexFileName(idC, true);
+    await store.putIndex(nameA, indexABytes);
+    await store.putIndex(nameB, indexBBytes);
+    await store.putIndex(nameC, Buffer.from('age-index'));
+
+    const listedPacks = await store.listPacks();
+    expect(listedPacks.map((p) => p.name).sort()).toEqual([idA, idB, idC].sort());
+    for (const info of listedPacks) {
+      expect(info.size).toBe(
+        info.name === idA ? bytesA.length : info.name === idB ? bytesB.length : bytesC.length
+      );
       expect(info.mtimeMs).toBeGreaterThan(0);
     }
+    const listedIndexes = await store.listIndexes();
+    expect(listedIndexes.map((i) => i.name).sort()).toEqual([nameA, nameB, nameC].sort());
 
-    expect(Buffer.from(await store.readChunk(nameB)).equals(chunkB)).toBe(true);
+    expect(Buffer.from(await store.readIndex(nameB)).equals(indexBBytes)).toBe(true);
 
-    await store.deleteChunks([nameA, nameC]);
+    const ranges = await store.readPackRanges(idB, [
+      { offset: 0, length: 4 },
+      { offset: 5, length: 7 },
+    ]);
+    expect(Buffer.from(ranges[0]!).toString()).toBe('pack');
+    expect(Buffer.from(ranges[1]!).toString()).toBe('b-bytes');
+    expect(fake.getRanges.slice(-2)).toEqual([
+      'bytes=0-3',
+      'bytes=5-11',
+    ]);
+    expect(await store.readPackRanges(idB, [])).toEqual([]);
+
+    await store.deleteIndexes([nameA, nameC]);
     expect([...fake.objects.keys()].some((key) => key.includes(nameA))).toBe(false);
-    expect([...fake.objects.keys()].some((key) => key.includes(nameC))).toBe(false);
-    expect(fake.objects.has(`backups/job1/.lazybackup-chunks/${nameB}`)).toBe(true);
+    expect(fake.objects.has(`backups/job1/.lazybackup-chunks/index/${nameB}`)).toBe(true);
+    await store.deletePacks([idA, idC]);
+    expect([...fake.objects.keys()].some((key) => key.includes(idA))).toBe(false);
+    expect(fake.objects.has(`backups/job1/.lazybackup-chunks/packs/${packFileName(idB)}`)).toBe(
+      true
+    );
 
-    // Missing chunk / manifest errors.
-    const missing = await store.readChunk(nameA).catch((error: unknown) => error);
-    expect(missing).toBeInstanceOf(ChunkMissingError);
-    expect(isChunkMissingError(missing)).toBe(true);
+    // Missing pack / index / manifest errors.
+    const missingPack = await store
+      .readPackRanges(idA, [{ offset: 0, length: 1 }])
+      .catch((error: unknown) => error);
+    expect(missingPack).toBeInstanceOf(ChunkMissingError);
+    expect(isChunkMissingError(missingPack)).toBe(true);
+    expect((missingPack as ChunkMissingError).kind).toBe('pack');
+    expect((missingPack as Error).message).toContain(packFileName(idA));
+
+    const missingIndex = await store
+      .readIndex(nameA)
+      .catch((error: unknown) => error);
+    expect(missingIndex).toBeInstanceOf(ChunkMissingError);
+    expect((missingIndex as ChunkMissingError).kind).toBe('index');
+    expect((missingIndex as Error).message).toContain(nameA);
+
     const missingManifest = await store
       .readManifest('missing.chunks.json')
       .catch((error: unknown) => error);
     expect((missingManifest as NodeJS.ErrnoException).code).toBe('ENOENT');
     expect(factoryCalls()).toBe(1);
+  });
+
+  test('name validation rejects unsafe names before touching the client', async () => {
+    const dir = await tempDir();
+    const fake = new FakeS3Client();
+    const { store, factoryCalls } = makeStore(fake, 'validate');
+    const badPack = '../evil';
+    await expect(store.putPack(badPack, path.join(dir, 'x'))).rejects.toThrow(
+      /Invalid pack id/
+    );
+    await expect(store.putIndex('../evil.idx', Buffer.from('x'))).rejects.toThrow(
+      /Invalid chunk index name/
+    );
+    await expect(store.readIndex('../evil.idx')).rejects.toThrow(
+      /Invalid chunk index name/
+    );
+    await expect(
+      store.readPackRanges('bad', [{ offset: 0, length: 1 }])
+    ).rejects.toThrow(/Invalid pack id/);
+    await expect(store.deletePacks(['bad'])).rejects.toThrow(/Invalid pack id/);
+    await expect(store.deleteIndexes(['bad.idx'])).rejects.toThrow(
+      /Invalid chunk index name/
+    );
+    expect(factoryCalls()).toBe(0);
   });
 
   test('manifests at base and depth-2, excluding the chunk store dir', async () => {
@@ -264,7 +374,9 @@ describe('S3ChunkStore with in-memory fake client', () => {
     await store.putManifest('2026-12-16_03-00-00/a.gz.chunks.json', versionManifest);
     await store.putManifest('nested/inner/a.gz.chunks.json', depth2Manifest);
     await store.putManifest('.lazybackup-chunks/fake.chunks.json', Buffer.from('{}'));
-    await store.putChunk(`aa/${'a'.repeat(64)}.gz`, Buffer.from('x'));
+    const packBytes = Buffer.from('x');
+    const packId = sha256(packBytes);
+    await store.putPack(packId, await writePackFile(await tempDir(), 'x.pack', packBytes));
 
     expect((await store.listManifests()).sort()).toEqual(
       ['2026-12-16_03-00-00/a.gz.chunks.json', 'a.gz.chunks.json'].sort()
@@ -278,12 +390,32 @@ describe('S3ChunkStore with in-memory fake client', () => {
     expect(fake.objects.has('tenant/a/2026-12-16_03-00-00/a.gz.chunks.json')).toBe(true);
   });
 
-  test('A1 S3 store rejects stored chunks/manifests above the byte caps', async () => {
+  test('reads reject oversized indexes/manifests, truncated ranges and oversized uploads', async () => {
+    const dir = await tempDir();
     const fake = new FakeS3Client();
     const { store } = makeStore(fake, 'caps');
-    const chunkName = `aa/${'a'.repeat(64)}.gz`;
-    await store.putChunk(chunkName, Buffer.alloc(MAX_STORED_CHUNK_BYTES + 1, 1));
-    await expect(store.readChunk(chunkName)).rejects.toThrow(/too large|exceeds/i);
+    const packBytes = Buffer.from('short-pack');
+    const packId = sha256(packBytes);
+    await store.putPack(packId, await writePackFile(dir, 'short.pack', packBytes));
+
+    await expect(
+      store.readPackRanges(packId, [{ offset: 5, length: 20 }])
+    ).rejects.toThrow(/integrity/i);
+    await expect(
+      store.readPackRanges(packId, [{ offset: 0, length: MAX_PACK_BYTES + 1 }])
+    ).rejects.toThrow(/exceeds maximum/);
+    await expect(
+      store.readPackRanges(packId, [
+        { offset: 0, length: MAX_PACK_BYTES / 2 + 1 },
+        { offset: 0, length: MAX_PACK_BYTES / 2 + 1 },
+      ])
+    ).rejects.toThrow(/batch exceeds maximum/);
+
+    const oversizedFile = await writePackFile(dir, 'big.pack', Buffer.from('x'));
+    await fs.truncate(oversizedFile, MAX_PACK_BYTES + 1);
+    await expect(store.putPack(sha256(Buffer.from('big')), oversizedFile)).rejects.toThrow(
+      /exceeds maximum size/
+    );
 
     // Bounded streaming read rejects even when ContentLength is absent.
     const stream = new ReadableStream<Uint8Array>({
@@ -300,14 +432,56 @@ describe('S3ChunkStore with in-memory fake client', () => {
       )
     ).rejects.toThrow(/exceeds maximum size/i);
 
+    const indexName = indexFileName(packId, false);
+    await store.putIndex(indexName, Buffer.from('{}'));
+    const indexKey = `caps/.lazybackup-chunks/index/${indexName}`;
+    const saved = fake.objects.get(indexKey)!;
+    fake.objects.set(indexKey, { ...saved, contentLength: MAX_INDEX_BYTES + 1 });
+    await expect(store.readIndex(indexName)).rejects.toThrow(/exceeds maximum size/i);
+
     fake.objects.set('caps/big.chunks.json', {
       body: Buffer.from('{}'),
       lastModified: new Date(),
-      contentLength: MAX_MANIFEST_BYTES + 1,
+      contentLength: MAX_INDEX_BYTES * 100 + 1,
     });
     await expect(store.readManifest('big.chunks.json')).rejects.toThrow(
       /exceeds maximum size/i
     );
+  });
+
+  test('sweepTemp removes old pack/index temps and keeps fresh or unrelated objects', async () => {
+    const fake = new FakeS3Client();
+    const { store } = makeStore(fake, 'sweep2');
+    const prefix = 'sweep2/.lazybackup-chunks';
+    const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const freshTime = new Date();
+    fake.objects.set(`${prefix}/packs/.tmp-old-pack`, {
+      body: Buffer.from('old'),
+      lastModified: oldTime,
+    });
+    fake.objects.set(`${prefix}/packs/.tmp-fresh-pack`, {
+      body: Buffer.from('fresh'),
+      lastModified: freshTime,
+    });
+    fake.objects.set(`${prefix}/index/.tmp-old-index`, {
+      body: Buffer.from('old'),
+      lastModified: oldTime,
+    });
+    fake.objects.set(`${prefix}/index/.tmp-fresh-index`, {
+      body: Buffer.from('fresh'),
+      lastModified: freshTime,
+    });
+    fake.objects.set(`${prefix}/packs/not-hex.tmp`, {
+      body: Buffer.from('keep'),
+      lastModified: oldTime,
+    });
+
+    expect(await store.sweepTemp(60 * 60 * 1000)).toBe(2);
+    expect(fake.objects.has(`${prefix}/packs/.tmp-old-pack`)).toBe(false);
+    expect(fake.objects.has(`${prefix}/index/.tmp-old-index`)).toBe(false);
+    expect(fake.objects.has(`${prefix}/packs/.tmp-fresh-pack`)).toBe(true);
+    expect(fake.objects.has(`${prefix}/index/.tmp-fresh-index`)).toBe(true);
+    expect(fake.objects.has(`${prefix}/packs/not-hex.tmp`)).toBe(true);
   });
 
   test('A3 land→materialize round-trip for base and version manifests via string derivation', async () => {
@@ -394,7 +568,7 @@ describe('S3ChunkStore with in-memory fake client', () => {
   test('B5 S3 store dispose destroys the cached client once', async () => {
     const fake = new FakeS3Client();
     const { store } = makeStore(fake, 'dispose');
-    await store.putChunk(`aa/${'a'.repeat(64)}.gz`, Buffer.from('x'));
+    await store.putIndex(indexFileName('a'.repeat(64), false), Buffer.from('x'));
     expect(fake.destroyCalls).toBe(0);
     await store.dispose();
     expect(fake.destroyCalls).toBe(1);
@@ -424,6 +598,9 @@ describe('S3ChunkStore with in-memory fake client', () => {
     const manifest = parseChunkManifest(landed.manifestBytes);
     expect(manifest.store).toBe('.lazybackup-chunks');
     expect(manifest.rawSize).toBe(data.length);
+    expect(await store.listPacks().then((packs) => packs.length)).toBe(
+      landed.stats.packsWritten
+    );
 
     const outDir = path.join(dir, 'out');
     const materialized = await materializeChunkedArtifact({

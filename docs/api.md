@@ -67,7 +67,7 @@ other merged field (`null` resets to `false`).
 
 With dedup on, the run's `artifactPath` (history) is a
 `<archive>.chunks.json` manifest — local path, `s3://bucket/key`, or an SSH path
-— and chunks live under `<destination base>/.lazybackup-chunks/`. Restore and
+— and chunks live in packs plus per-pack indexes under `<destination base>/.lazybackup-chunks/`. Restore and
 `GET /api/history/:id/download` are transparent: they materialize the original
 `.tar.gz` / `.sql.gz` / `.sqlite.gz` from the chunks (a download of an encrypted
 backup returns `<archive>.age`). The `artifactSha256` in history is the SHA-256

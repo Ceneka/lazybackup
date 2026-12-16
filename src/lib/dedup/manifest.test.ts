@@ -8,11 +8,9 @@ import {
   CHUNK_MANIFEST_SUFFIX,
   CHUNK_STORE_DIR,
   archiveNameFromManifestName,
-  chunkFileName,
   chunkManifestName,
   chunkStoreRelPathForManifest,
   isChunkManifestName,
-  isSafeChunkFileName,
   isSafeChunkStoreRelPath,
   manifestStoreResolvesToStore,
   parseChunkManifest,
@@ -28,7 +26,7 @@ const SHA = 'c'.repeat(64);
 function plainManifest(overrides: Partial<ChunkManifest> = {}): ChunkManifest {
   return {
     format: 'lazybackup-chunks',
-    version: 1,
+    version: 2,
     createdAt: '2026-12-16T03:00:00.000Z',
     archive: 'mydb.sql.gz',
     encoding: 'gzip-members',
@@ -62,15 +60,6 @@ describe('manifest names and layout helpers', () => {
     expect(stripChunkManifestSuffix('web.tar.gz.chunks.json')).toBe('web.tar.gz');
     expect(stripChunkManifestSuffix('mydb.sql.gz')).toBe('mydb.sql.gz');
     expect(stripChunkManifestSuffix('mydb.sql.gz.age')).toBe('mydb.sql.gz.age');
-  });
-
-  test('chunk file names', () => {
-    expect(chunkFileName(ID_A, false)).toBe(`aa/${ID_A}.gz`);
-    expect(chunkFileName(ID_A, true)).toBe(`aa/${ID_A}.gz.age`);
-    expect(isSafeChunkFileName(`aa/${ID_A}.gz`)).toBe(true);
-    expect(isSafeChunkFileName(`ab/${ID_A}.gz`)).toBe(false);
-    expect(isSafeChunkFileName(`aa/${ID_A}.txt`)).toBe(false);
-    expect(() => chunkFileName('not-hex', false)).toThrow();
   });
 
   test('store path field and manifest location resolution', () => {
@@ -216,7 +205,10 @@ describe('manifest parse/serialize', () => {
     };
 
     rejects((v) => {
-      v.version = 2;
+      v.version = 1;
+    });
+    rejects((v) => {
+      v.version = 3;
     });
     rejects((v) => {
       v.format = 'other';

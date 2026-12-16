@@ -6,16 +6,17 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { pipeline } from 'stream/promises';
-import { pack } from 'tar-stream';
 import { gzipSync, gunzipSync } from 'zlib';
 import { landChunkedArtifact } from './land';
 import { deriveRemoteManifestLocation } from './location';
 import { materializeChunkedArtifact } from './materialize';
 import {
-  MAX_STORED_CHUNK_BYTES,
-  chunkManifestName,
-  parseChunkManifest,
-} from './manifest';
+  MAX_INDEX_BYTES,
+  MAX_PACK_BYTES,
+  indexFileName,
+  packFileName,
+} from './pack-index';
+import { chunkManifestName, parseChunkManifest } from './manifest';
 import { ChunkMissingError } from './store';
 import {
   createSshChunkStore,
@@ -38,13 +39,23 @@ afterEach(async () => {
   }
 });
 
+function sha256(input: Uint8Array): string {
+  return createHash('sha256').update(input).digest('hex');
+}
+
 /** Minimal remote host fake: runs every command with `sh -c` in a temp HOME. */
 function createFakeRemote(homeDir: string): {
   session: ChunkSshSession;
   streamFile: SshChunkStreamFile;
   commands: string[];
+  streamCalls: Array<{ remoteCommand: string; maxBytes?: number; stdin?: string | Buffer }>;
 } {
   const commands: string[] = [];
+  const streamCalls: Array<{
+    remoteCommand: string;
+    maxBytes?: number;
+    stdin?: string | Buffer;
+  }> = [];
   const env = { ...process.env, HOME: homeDir };
 
   const session: ChunkSshSession = {
@@ -63,7 +74,7 @@ function createFakeRemote(homeDir: string): {
         child.stdin?.on('error', () => {});
         if (options?.stdinPath) {
           const input = createReadStream(options.stdinPath);
-          input.on('error', (error) => child.kill('SIGTERM'));
+          input.on('error', () => child.kill('SIGTERM'));
           input.pipe(child.stdin!);
         } else if (options?.stdin !== undefined) {
           child.stdin?.end(options.stdin);
@@ -88,15 +99,25 @@ function createFakeRemote(homeDir: string): {
     },
   };
 
-  const streamFile: SshChunkStreamFile = async ({ remoteCommand, outputPath, signal }) => {
+  const streamFile: SshChunkStreamFile = async ({
+    remoteCommand,
+    outputPath,
+    signal,
+    maxBytes,
+    stdin,
+  }) => {
     commands.push(remoteCommand);
+    streamCalls.push({ remoteCommand, maxBytes, stdin });
     await fs.mkdir(path.dirname(outputPath), { recursive: true });
+    const wantsStdin = stdin !== undefined;
     const child = spawn('sh', ['-c', remoteCommand], {
       env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [wantsStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
     const stderr: Buffer[] = [];
     child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
+    child.stdin?.on('error', () => {});
+    if (wantsStdin) child.stdin?.end(stdin);
     const exited = new Promise<{ code: number | null; signal: string | null }>(
       (resolve, reject) => {
         child.on('error', reject);
@@ -117,13 +138,17 @@ function createFakeRemote(homeDir: string): {
         );
       }
       const stat = await fs.stat(outputPath);
+      if (maxBytes !== undefined && stat.size > maxBytes) {
+        await fs.rm(outputPath, { force: true }).catch(() => {});
+        throw new Error(`remote output exceeds maximum size of ${maxBytes} bytes`);
+      }
       return { bytes: stat.size, stderr: Buffer.concat(stderr).toString('utf8') };
     } finally {
       signal?.removeEventListener('abort', onAbort);
     }
   };
 
-  return { session, streamFile, commands };
+  return { session, streamFile, commands, streamCalls };
 }
 
 const TARGET = {
@@ -133,60 +158,25 @@ const TARGET = {
   identityKeyPath: '/tmp/fake-identity',
 };
 
-function chunkName(index: number): { name: string; id: string } {
-  const id = createHash('sha256').update(`ssh-test-chunk-${index}`).digest('hex');
-  return { name: `${id.slice(0, 2)}/${id}.gz`, id };
+function makePack(index: number, size = 64): { bytes: Buffer; packId: string } {
+  const bytes = Buffer.allocUnsafe(size);
+  for (let i = 0; i < size; i += 1) bytes[i] = (i * 37 + index * 13) & 0xff;
+  return { bytes, packId: sha256(bytes) };
 }
 
-async function countStagedFiles(root: string): Promise<number> {
-  let total = 0;
-  let entries: import('fs').Dirent[];
-  try {
-    entries = await fs.readdir(root, { withFileTypes: true });
-  } catch {
-    return 0;
-  }
-  for (const entry of entries) {
-    const full = path.join(root, entry.name);
-    if (entry.isDirectory()) total += await countStagedFiles(full);
-    else if (entry.isFile()) total += 1;
-  }
-  return total;
+async function writePackSource(dir: string, name: string, bytes: Buffer): Promise<string> {
+  const filePath = path.join(dir, name);
+  await fs.writeFile(filePath, bytes, { mode: 0o600 });
+  return filePath;
 }
 
-async function writeTarEntries(
-  filePath: string,
-  entries: Array<{ name: string; type?: string; body?: Buffer }>
-): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await new Promise<void>((resolve, reject) => {
-    const archive = pack();
-    const output = createWriteStream(filePath);
-    output.on('finish', () => resolve());
-    output.on('error', reject);
-    archive.on('error', reject);
-    archive.pipe(output);
-    for (const entry of entries) {
-      const type = entry.type ?? 'file';
-      const body = entry.body ?? Buffer.alloc(0);
-      archive.entry(
-        {
-          name: entry.name,
-          type,
-          size: type === 'file' ? body.length : 0,
-        },
-        body,
-        (error) => {
-          if (error) reject(error);
-        }
-      );
-    }
-    archive.finalize();
-  });
+async function listTmpFiles(dir: string): Promise<string[]> {
+  const entries = await fs.readdir(dir).catch(() => []);
+  return entries.filter((name) => name.startsWith('.tmp-'));
 }
 
-describe('SshChunkStore with a real sh/tar fake remote', () => {
-  test('list, atomic flush, read, delete, manifests and incoming sweep', async () => {
+describe('SshChunkStore with a real sh fake remote', () => {
+  test('putPack/putIndex atomic, listings, range reads, deletes, manifests and sweepTemp', async () => {
     const dir = await tempDir();
     const homeDir = path.join(dir, 'home');
     await fs.mkdir(homeDir, { recursive: true });
@@ -198,56 +188,78 @@ describe('SshChunkStore with a real sh/tar fake remote', () => {
       streamFile,
     });
     expect(store.label).toBe('ssh backup@example.test:~/backups dir');
-    expect(await store.listChunks()).toEqual(new Map());
+    expect(await store.listPacks()).toEqual([]);
+    expect(await store.listIndexes()).toEqual([]);
 
-    const chunkA = chunkName(0);
-    const chunkB = chunkName(1);
-    const chunkC = chunkName(2);
-    const bytesA = Buffer.from('bytes-a');
-    const bytesB = Buffer.from('bytes-b');
-    const bytesC = Buffer.from('bytes-c');
+    const packA = makePack(1, 40);
+    const packB = makePack(2, 52);
+    const indexAName = indexFileName(packA.packId, false);
+    const indexBName = indexFileName(packB.packId, true);
+    const indexABytes = Buffer.from('{"format":"lazybackup-chunk-index"}');
+    const indexBBytes = Buffer.from('{"format":"lazybackup-chunk-index","enc":true}');
 
-    await store.putChunk(chunkA.name, bytesA);
-    await store.putChunk(chunkB.name, bytesB);
-    await store.putChunk(chunkC.name, bytesC);
-    // Nothing is visible at the destination until flush commits the batch.
-    await expect(fs.stat(path.join(homeDir, 'backups dir'))).rejects.toThrow();
+    await store.putPack(packA.packId, await writePackSource(dir, 'a.tmp', packA.bytes));
+    await store.putPack(packB.packId, await writePackSource(dir, 'b.tmp', packB.bytes));
+    await store.putIndex(indexAName, indexABytes);
+    await store.putIndex(indexBName, indexBBytes);
 
-    await store.flush();
     const baseDir = path.join(homeDir, 'backups dir');
     const storeDir = path.join(baseDir, '.lazybackup-chunks');
-    for (const [name, bytes] of [
-      [chunkA.name, bytesA],
-      [chunkB.name, bytesB],
-      [chunkC.name, bytesC],
-    ] as const) {
-      const stat = await fs.stat(path.join(storeDir, name));
-      expect(stat.size).toBe(bytes.length);
-    }
-    expect((await fs.readdir(storeDir)).filter((name) => name.startsWith('.incoming-'))).toEqual(
-      []
+    const packsDir = path.join(storeDir, 'packs');
+    const indexDir = path.join(storeDir, 'index');
+    await expect(fs.stat(path.join(packsDir, packFileName(packA.packId)))).resolves.toBeTruthy();
+    await expect(fs.stat(path.join(indexDir, indexAName))).resolves.toBeTruthy();
+    expect(await listTmpFiles(packsDir)).toEqual([]);
+    expect(await listTmpFiles(indexDir)).toEqual([]);
+
+    const listedPacks = await store.listPacks();
+    expect(listedPacks.map((p) => p.name).sort()).toEqual(
+      [packA.packId, packB.packId].sort()
     );
+    expect(listedPacks.find((p) => p.name === packA.packId)?.size).toBe(packA.bytes.length);
+    expect(listedPacks.find((p) => p.name === packA.packId)?.mtimeMs).toBeGreaterThan(0);
+    const listedIndexes = await store.listIndexes();
+    expect(listedIndexes.map((i) => i.name).sort()).toEqual([indexAName, indexBName].sort());
 
-    const listed = await store.listChunks();
-    expect([...listed.keys()].sort()).toEqual([chunkA.name, chunkB.name, chunkC.name].sort());
-    expect(listed.get(chunkA.name)?.size).toBe(bytesA.length);
-    expect(listed.get(chunkA.name)?.mtimeMs).toBeGreaterThan(0);
+    expect(Buffer.from(await store.readIndex(indexAName)).equals(indexABytes)).toBe(true);
+    const slices = await store.readPackRanges(packA.packId, [
+      { offset: 0, length: 4 },
+      { offset: 10, length: 6 },
+    ]);
+    expect(Buffer.from(slices[0]!).equals(packA.bytes.subarray(0, 4))).toBe(true);
+    expect(Buffer.from(slices[1]!).equals(packA.bytes.subarray(10, 16))).toBe(true);
+    const rangeCommand = commands[commands.length - 1]!;
+    expect(rangeCommand).toContain('while read -r p o l');
+    expect(rangeCommand).toContain('tail -c +$((o+1)) "packs/$p.pack" | head -c "$l"');
+    expect(rangeCommand.length).toBeLessThan(2000);
 
-    expect(Buffer.from(await store.readChunk(chunkB.name)).equals(bytesB)).toBe(true);
-    const batch = await store.readChunks([chunkC.name, chunkA.name, chunkC.name]);
-    expect(Buffer.from(batch.get(chunkA.name)!).equals(bytesA)).toBe(true);
-    expect(Buffer.from(batch.get(chunkC.name)!).equals(bytesC)).toBe(true);
+    const missingPack = await store
+      .readPackRanges('f'.repeat(64), [{ offset: 0, length: 1 }])
+      .catch((error: unknown) => error);
+    expect(missingPack).toBeInstanceOf(ChunkMissingError);
+    const freshStore = createSshChunkStore({
+      session,
+      basePath: path.join(dir, 'never-created'),
+      commandTarget: TARGET,
+      streamFile,
+    });
+    const freshMissing = await freshStore
+      .readPackRanges('f'.repeat(64), [{ offset: 0, length: 1 }])
+      .catch((error: unknown) => error);
+    expect(freshMissing).toBeInstanceOf(ChunkMissingError);
+    expect((freshMissing as ChunkMissingError).kind).toBe('pack');
+    expect((missingPack as ChunkMissingError).kind).toBe('pack');
+    expect((missingPack as Error).message).toContain(`${'f'.repeat(64)}.pack`);
 
-    const missing = await store.readChunk(chunkName(99).name).catch((error: unknown) => error);
-    expect(missing).toBeInstanceOf(ChunkMissingError);
-    expect((missing as ChunkMissingError).chunkName).toBe(chunkName(99).name);
+    const missingIndex = await store
+      .readIndex(indexFileName('e'.repeat(64), false))
+      .catch((error: unknown) => error);
+    expect(missingIndex).toBeInstanceOf(ChunkMissingError);
+    expect((missingIndex as ChunkMissingError).kind).toBe('index');
 
     const manifestBytes = Buffer.from('{"format":"lazybackup-chunks"}\n');
     await store.putManifest(chunkManifestName('db.sql.gz'), manifestBytes);
-    await store.putManifest(
-      `2026-12-16_03-00-00/${chunkManifestName('db.sql.gz')}`,
-      Buffer.from('{"versioned":true}')
-    );
+    await store.putManifest(`2026-12-16_03-00-00/${chunkManifestName('db.sql.gz')}`, Buffer.from('{"versioned":true}'));
     expect((await store.listManifests()).sort()).toEqual(
       ['2026-12-16_03-00-00/db.sql.gz.chunks.json', 'db.sql.gz.chunks.json'].sort()
     );
@@ -260,58 +272,220 @@ describe('SshChunkStore with a real sh/tar fake remote', () => {
     expect((missingManifest as NodeJS.ErrnoException).code).toBe('ENOENT');
     expect((missingManifest as Error).message).toContain('missing.chunks.json');
 
-    await store.deleteChunks([chunkA.name]);
-    const afterDelete = await store.listChunks();
-    expect(afterDelete.has(chunkA.name)).toBe(false);
-    expect(afterDelete.has(chunkB.name)).toBe(true);
+    await store.deleteIndexes([indexAName]);
+    expect((await store.listIndexes()).map((i) => i.name)).toEqual([indexBName]);
+    await store.deletePacks([packA.packId]);
+    expect((await store.listPacks()).map((p) => p.name)).toEqual([packB.packId]);
 
-    // Second batch after a flush still works.
-    const chunkD = chunkName(3);
-    const bytesD = Buffer.from('bytes-d');
-    await store.putChunk(chunkD.name, bytesD);
-    await store.flush();
-    expect((await store.listChunks()).has(chunkD.name)).toBe(true);
-    expect(Buffer.from(await store.readChunk(chunkD.name)).equals(bytesD)).toBe(true);
-
-    // Incoming staging sweep: old dir removed, fresh dir kept.
-    const oldIncoming = path.join(storeDir, '.incoming-old');
-    const freshIncoming = path.join(storeDir, '.incoming-fresh');
-    await fs.mkdir(oldIncoming, { recursive: true });
-    await fs.mkdir(freshIncoming, { recursive: true });
-    await fs.writeFile(path.join(oldIncoming, 'partial'), 'partial');
     const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000);
-    await fs.utimes(oldIncoming, oldTime, oldTime);
-    await store.sweepIncoming(60 * 60 * 1000);
-    await expect(fs.stat(oldIncoming)).rejects.toThrow();
-    await expect(fs.stat(freshIncoming)).resolves.toBeTruthy();
-    expect(commands.length).toBeGreaterThan(0);
+    const oldPackTmp = path.join(packsDir, '.tmp-old-pack');
+    const freshPackTmp = path.join(packsDir, '.tmp-fresh-pack');
+    const oldIndexTmp = path.join(indexDir, '.tmp-old-index');
+    const freshIndexTmp = path.join(indexDir, '.tmp-fresh-index');
+    await fs.writeFile(oldPackTmp, 'old');
+    await fs.utimes(oldPackTmp, oldTime, oldTime);
+    await fs.writeFile(freshPackTmp, 'fresh');
+    await fs.writeFile(oldIndexTmp, 'old');
+    await fs.utimes(oldIndexTmp, oldTime, oldTime);
+    await fs.writeFile(freshIndexTmp, 'fresh');
+    await fs.writeFile(path.join(packsDir, 'unrelated.tmp'), 'keep');
+    expect(await store.sweepTemp(60 * 60 * 1000)).toBe(2);
+    await expect(fs.stat(oldPackTmp)).rejects.toThrow();
+    await expect(fs.stat(oldIndexTmp)).rejects.toThrow();
+    await expect(fs.stat(freshPackTmp)).resolves.toBeTruthy();
+    await expect(fs.stat(freshIndexTmp)).resolves.toBeTruthy();
+    await expect(fs.stat(path.join(packsDir, 'unrelated.tmp'))).resolves.toBeTruthy();
   });
 
-  test('readChunks splits requests into <=32-file tar batches', async () => {
+  test('readPackRanges batches constant-size scripts with stdin lines; caps and integrity errors', async () => {
     const dir = await tempDir();
     const homeDir = path.join(dir, 'home');
     await fs.mkdir(homeDir, { recursive: true });
-    const { session, streamFile } = createFakeRemote(homeDir);
+    const raw = createFakeRemote(homeDir);
+    const observed: Array<{ maxBytes?: number; stdin?: string | Buffer }> = [];
+    const streamFile: SshChunkStreamFile = async (options) => {
+      observed.push({ maxBytes: options.maxBytes, stdin: options.stdin });
+      return raw.streamFile(options);
+    };
     const store = createSshChunkStore({
-      session,
+      session: raw.session,
       basePath: path.join(homeDir, 'backups'),
       streamFile,
     });
-    const names: string[] = [];
-    for (let i = 0; i < 35; i += 1) {
-      const { name } = chunkName(i);
-      names.push(name);
-      await store.putChunk(name, Buffer.from(`chunk-value-${i}`));
+    const packBytes = Buffer.allocUnsafe(300);
+    for (let i = 0; i < packBytes.length; i += 1) packBytes[i] = i & 0xff;
+    const packId = sha256(packBytes);
+    await store.putPack(packId, await writePackSource(dir, 'many.tmp', packBytes));
+    const callsBefore = raw.commands.length;
+    const ranges = Array.from({ length: 300 }, (_, i) => ({ offset: i, length: 1 }));
+    const slices = await store.readPackRanges(packId, ranges);
+    expect(slices).toHaveLength(300);
+    expect(slices[0]![0]).toBe(0);
+    expect(slices[299]![0]).toBe(299 & 0xff);
+    // 300 ranges are split into batches of up to 128, one command per batch.
+    expect(raw.commands.length - callsBefore).toBe(3);
+    expect(observed.map((entry) => entry.maxBytes)).toEqual([128, 128, 44]);
+    expect(
+      observed.map((entry) => String(entry.stdin).trim().split('\n').length)
+    ).toEqual([128, 128, 44]);
+    for (const command of raw.commands.slice(-3)) {
+      expect(command.length).toBeLessThan(1000);
+      expect(command).toContain('while read -r p o l');
     }
-    await store.flush();
-    const loaded = await store.readChunks(names);
-    expect(loaded.size).toBe(35);
-    for (let i = 0; i < 35; i += 1) {
-      expect(Buffer.from(loaded.get(names[i]!)!).toString('utf8')).toBe(`chunk-value-${i}`);
-    }
+
+    await expect(
+      store.readPackRanges(packId, [{ offset: 290, length: 20 }])
+    ).rejects.toThrow(/integrity/i);
+    await expect(
+      store.readPackRanges(packId, [{ offset: 0, length: MAX_PACK_BYTES + 1 }])
+    ).rejects.toThrow(/exceeds maximum/);
+    await expect(
+      store.readPackRanges(packId, [
+        { offset: 0, length: MAX_PACK_BYTES / 2 + 1 },
+        { offset: 0, length: MAX_PACK_BYTES / 2 + 1 },
+      ])
+    ).rejects.toThrow(/batch exceeds maximum/);
+
+    const extraStore = createSshChunkStore({
+      session: raw.session,
+      basePath: path.join(homeDir, 'backups'),
+      streamFile: async ({ outputPath }) => {
+        await fs.mkdir(path.dirname(outputPath), { recursive: true });
+        await fs.writeFile(outputPath, Buffer.alloc(10, 1));
+        return { bytes: 10 };
+      },
+    });
+    await expect(
+      extraStore.readPackRanges(packId, [{ offset: 0, length: 5 }])
+    ).rejects.toThrow(/integrity|exceeds/i);
   });
 
-  test('land + materialize round-trip and missing chunk error over SSH', async () => {
+  test('readIndex/manifest reads are capped, name validation rejects unsafe values, failed writes leave no temp', async () => {
+    const dir = await tempDir();
+    const homeDir = path.join(dir, 'home');
+    await fs.mkdir(homeDir, { recursive: true });
+    const raw = createFakeRemote(homeDir);
+    const observed: Array<{ maxBytes?: number }> = [];
+    const streamFile: SshChunkStreamFile = async (options) => {
+      observed.push({ maxBytes: options.maxBytes });
+      return raw.streamFile(options);
+    };
+    const basePath = path.join(homeDir, 'caps');
+    const store = createSshChunkStore({
+      session: raw.session,
+      basePath,
+      streamFile,
+    });
+    const indexName = indexFileName('a'.repeat(64), false);
+    await store.putIndex(indexName, Buffer.from('{}'));
+    const indexPath = path.join(basePath, '.lazybackup-chunks', 'index', indexName);
+    await fs.truncate(indexPath, MAX_INDEX_BYTES + 1);
+    await expect(store.readIndex(indexName)).rejects.toThrow(/exceed/i);
+    expect(observed[observed.length - 1]!.maxBytes).toBe(MAX_INDEX_BYTES);
+
+    const commandsBefore = raw.commands.length;
+    await expect(store.putPack('bad', path.join(dir, 'nope'))).rejects.toThrow(
+      /Invalid pack id/
+    );
+    await expect(store.putIndex('../evil.idx', Buffer.from('x'))).rejects.toThrow(
+      /Invalid chunk index name/
+    );
+    await expect(store.readIndex('../evil.idx')).rejects.toThrow(
+      /Invalid chunk index name/
+    );
+    await expect(
+      store.readPackRanges('bad', [{ offset: 0, length: 1 }])
+    ).rejects.toThrow(/Invalid pack id/);
+    await expect(store.deletePacks(['bad'])).rejects.toThrow(/Invalid pack id/);
+    await expect(store.deleteIndexes(['bad.idx'])).rejects.toThrow(
+      /Invalid chunk index name/
+    );
+    expect(raw.commands.length).toBe(commandsBefore);
+
+    // Failed putPack: a regular file blocks creating the packs directory.
+    const failBase = path.join(homeDir, 'fail-pack');
+    const failStoreDir = path.join(failBase, '.lazybackup-chunks');
+    await fs.mkdir(failStoreDir, { recursive: true });
+    await fs.writeFile(path.join(failStoreDir, 'packs'), 'blocker');
+    const failPackStore = createSshChunkStore({
+      session: raw.session,
+      basePath: failBase,
+      streamFile,
+    });
+    const packBytes = Buffer.from('will-fail');
+    const packId = sha256(packBytes);
+    await expect(
+      failPackStore.putPack(packId, await writePackSource(dir, 'fail.tmp', packBytes))
+    ).rejects.toThrow(/Failed to upload pack/);
+    await expect(
+      fs.stat(path.join(failStoreDir, 'packs', packFileName(packId)))
+    ).rejects.toThrow();
+    const failEntries = await fs.readdir(failStoreDir).catch(() => []);
+    expect(failEntries.filter((name) => name.startsWith('.tmp-'))).toEqual([]);
+
+    // Failed putIndex: a regular file blocks creating the index directory.
+    const failIndexBase = path.join(homeDir, 'fail-index');
+    const failIndexStoreDir = path.join(failIndexBase, '.lazybackup-chunks');
+    await fs.mkdir(failIndexStoreDir, { recursive: true });
+    await fs.writeFile(path.join(failIndexStoreDir, 'index'), 'blocker');
+    const failIndexStore = createSshChunkStore({
+      session: raw.session,
+      basePath: failIndexBase,
+      streamFile,
+    });
+    await expect(
+      failIndexStore.putIndex(indexName, Buffer.from('{}'))
+    ).rejects.toThrow(/Failed to write chunk index/);
+  });
+
+  test('remote writes use umask 077 and 0600 modes for packs/indexes/manifests', async () => {
+    const dir = await tempDir();
+    const homeDir = path.join(dir, 'home');
+    await fs.mkdir(homeDir, { recursive: true });
+    const raw = createFakeRemote(homeDir);
+    const store = createSshChunkStore({
+      session: raw.session,
+      basePath: path.join(homeDir, 'modes'),
+      streamFile: raw.streamFile,
+    });
+    const packBytes = Buffer.from('private-pack');
+    const packId = sha256(packBytes);
+    await store.putPack(packId, await writePackSource(dir, 'private.tmp', packBytes));
+    const indexName = indexFileName(packId, false);
+    await store.putIndex(indexName, Buffer.from('{"private":true}'));
+    const manifestName = chunkManifestName('private.sql.gz');
+    await store.putManifest(manifestName, Buffer.from('{"manifest":true}'));
+
+    expect(
+      raw.commands.some(
+        (command) => command.includes('umask 077') && command.includes('packs/.tmp-')
+      )
+    ).toBe(true);
+    expect(
+      raw.commands.some(
+        (command) => command.includes('umask 077') && command.includes('index/.tmp-')
+      )
+    ).toBe(true);
+    expect(
+      raw.commands.some(
+        (command) => command.includes('umask 077') && command.includes('cat > "$tmp"')
+      )
+    ).toBe(true);
+
+    const baseDir = path.join(homeDir, 'modes');
+    const storeDir = path.join(baseDir, '.lazybackup-chunks');
+    expect(
+      (await fs.stat(path.join(storeDir, 'packs', packFileName(packId)))).mode & 0o777
+    ).toBe(0o600);
+    expect((await fs.stat(path.join(storeDir, 'index', indexName))).mode & 0o777).toBe(
+      0o600
+    );
+    expect((await fs.stat(path.join(baseDir, manifestName))).mode & 0o777).toBe(0o600);
+    await store.dispose();
+    await store.dispose();
+  });
+
+  test('land + materialize round-trip and missing pack error over SSH', async () => {
     const dir = await tempDir();
     const homeDir = path.join(dir, 'home');
     await fs.mkdir(homeDir, { recursive: true });
@@ -339,6 +513,7 @@ describe('SshChunkStore with a real sh/tar fake remote', () => {
     const manifest = parseChunkManifest(landed.manifestBytes);
     expect(manifest.store).toBe('.lazybackup-chunks');
     expect(landed.stats.chunks).toBeGreaterThan(1);
+    expect(landed.stats.packsWritten).toBeGreaterThan(0);
 
     const baseDir = path.join(homeDir, 'backups');
     const outDir = path.join(dir, 'out');
@@ -351,13 +526,20 @@ describe('SshChunkStore with a real sh/tar fake remote', () => {
     expect(gunzipSync(await fs.readFile(materialized.localPath)).equals(data)).toBe(true);
 
     const firstId = manifest.chunks[0]!;
-    const firstChunkPath = path.join(
-      baseDir,
-      '.lazybackup-chunks',
-      firstId.slice(0, 2),
-      `${firstId}.gz`
+    const indexDir = path.join(baseDir, '.lazybackup-chunks', 'index');
+    const indexFiles = (await fs.readdir(indexDir)).filter((name) => name.endsWith('.idx'));
+    let firstPackId: string | null = null;
+    for (const name of indexFiles) {
+      const index = JSON.parse(await fs.readFile(path.join(indexDir, name), 'utf8'));
+      if (index.chunks.some((entry: [string, number, number]) => entry[0] === firstId)) {
+        firstPackId = index.pack as string;
+        break;
+      }
+    }
+    expect(firstPackId).not.toBeNull();
+    await fs.rm(
+      path.join(baseDir, '.lazybackup-chunks', 'packs', packFileName(firstPackId!))
     );
-    await fs.rm(firstChunkPath);
     const error = await materializeChunkedArtifact({
       store,
       manifestRelPath: 'vol.tar.gz.chunks.json',
@@ -365,223 +547,10 @@ describe('SshChunkStore with a real sh/tar fake remote', () => {
       outputDir: path.join(dir, 'out-missing'),
     }).catch((err: unknown) => err);
     expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe(
+    expect((error as Error).message).toContain(
       `Chunk ${firstId} referenced by vol.tar.gz.chunks.json is missing from ${store.label}`
     );
-  });
-
-  test(
-    'flushes >= 3000 small chunks with constant-size remote commands',
-    async () => {
-      const dir = await tempDir();
-      const homeDir = path.join(dir, 'home');
-      await fs.mkdir(homeDir, { recursive: true });
-      const { session, streamFile, commands } = createFakeRemote(homeDir);
-      const store = createSshChunkStore({
-        session,
-        basePath: path.join(homeDir, 'many'),
-        streamFile,
-        stagingRoot: path.join(dir, 'staging'),
-        // Keep all 3000 chunks in one flush (the old per-chunk `mv` script
-        // exceeded Linux's 128 KiB single-argument limit here).
-        autoFlushChunks: 10_000,
-        autoFlushBytes: 1024 * 1024 * 1024,
-      });
-      const count = 3000;
-      const names: string[] = [];
-      for (let i = 0; i < count; i += 1) {
-        const { name } = chunkName(10_000 + i);
-        names.push(name);
-        await store.putChunk(name, Buffer.from(`stress-${i}`));
-      }
-      await store.flush();
-      const maxCommandBytes = Math.max(
-        ...commands.map((command) => Buffer.byteLength(command, 'utf8'))
-      );
-      expect(maxCommandBytes).toBeLessThan(100 * 1024);
-      const listed = await store.listChunks();
-      expect(listed.size).toBe(count);
-      for (const index of [0, 1234, count - 1]) {
-        const loaded = await store.readChunk(names[index]!);
-        expect(Buffer.from(loaded).toString('utf8')).toBe(`stress-${index}`);
-      }
-      const storeDir = path.join(homeDir, 'many', '.lazybackup-chunks');
-      expect((await fs.readdir(storeDir)).filter((name) => name.startsWith('.incoming-'))).toEqual(
-        []
-      );
-    },
-    30_000
-  );
-
-  test('auto-flush threshold uploads batches and keeps local staging bounded', async () => {
-    const dir = await tempDir();
-    const homeDir = path.join(dir, 'home');
-    await fs.mkdir(homeDir, { recursive: true });
-    const { session, streamFile, commands } = createFakeRemote(homeDir);
-    const stagingRoot = path.join(dir, 'staging');
-    const store = createSshChunkStore({
-      session,
-      basePath: path.join(homeDir, 'auto'),
-      streamFile,
-      stagingRoot,
-      autoFlushChunks: 4,
-      autoFlushBytes: 1024 * 1024,
-    });
-    let maxStaged = 0;
-    for (let i = 0; i < 12; i += 1) {
-      const { name } = chunkName(20_000 + i);
-      await store.putChunk(name, Buffer.from(`auto-${i}`));
-      maxStaged = Math.max(maxStaged, await countStagedFiles(stagingRoot));
-      if (i === 7) {
-        // Two full batches have already been uploaded without an explicit flush.
-        expect((await store.listChunks()).size).toBe(8);
-      }
-    }
-    expect(maxStaged).toBeLessThanOrEqual(4);
-    expect((await store.listChunks()).size).toBe(12);
-    expect(await countStagedFiles(stagingRoot)).toBe(0);
-    expect(commands.filter((command) => command.includes('.incoming-')).length).toBeGreaterThanOrEqual(
-      3
-    );
-  });
-
-  test('a failed auto-flush propagates and leaves no chunk at its final name', async () => {
-    const dir = await tempDir();
-    const homeDir = path.join(dir, 'home');
-    await fs.mkdir(homeDir, { recursive: true });
-    const { session, streamFile } = createFakeRemote(homeDir);
-    const stagingRoot = path.join(dir, 'staging');
-    const baseDir = path.join(homeDir, 'fail');
-    const storeDir = path.join(baseDir, '.lazybackup-chunks');
-    await fs.mkdir(storeDir, { recursive: true });
-    // A regular file where the shard directory must be created makes the
-    // remote move loop fail after extraction, before any chunk is moved.
-    await fs.writeFile(path.join(storeDir, 'ab'), 'blocker');
-    const store = createSshChunkStore({
-      session,
-      basePath: baseDir,
-      streamFile,
-      stagingRoot,
-      autoFlushChunks: 2,
-      autoFlushBytes: 1024 * 1024,
-    });
-    const nameA = `ab/ab${'0'.repeat(62)}.gz`;
-    const nameB = `ab/ab${'1'.repeat(62)}.gz`;
-    await store.putChunk(nameA, Buffer.from('first'));
-    await expect(store.putChunk(nameB, Buffer.from('second'))).rejects.toThrow(
-      /Failed to upload chunk batch/
-    );
-    await expect(store.putChunk(nameA, Buffer.from('again'))).rejects.toThrow(
-      /Failed to upload chunk batch/
-    );
-    await expect(store.flush()).rejects.toThrow(/Failed to upload chunk batch/);
-    await expect(fs.stat(path.join(storeDir, nameA))).rejects.toThrow();
-    await expect(fs.stat(path.join(storeDir, nameB))).rejects.toThrow();
-    expect((await fs.readdir(storeDir)).filter((name) => name.startsWith('.incoming-'))).toEqual(
-      []
-    );
-    expect(await countStagedFiles(stagingRoot)).toBe(0);
-  });
-
-  test('A2 SSH reads reject oversized chunks and cap batch stream bytes', async () => {
-    const dir = await tempDir();
-    const homeDir = path.join(dir, 'home');
-    const baseDir = path.join(homeDir, 'backups');
-    await fs.mkdir(baseDir, { recursive: true });
-    const { name } = chunkName(40_001);
-    const chunkPath = path.join(baseDir, '.lazybackup-chunks', name);
-    await fs.mkdir(path.dirname(chunkPath), { recursive: true });
-    await fs.writeFile(chunkPath, '');
-    await fs.truncate(chunkPath, MAX_STORED_CHUNK_BYTES + 1);
-    const raw = createFakeRemote(homeDir);
-    let observedMaxBytes: number | undefined;
-    const streamFile: SshChunkStreamFile = async (options) => {
-      observedMaxBytes = options.maxBytes;
-      return raw.streamFile(options);
-    };
-    const store = createSshChunkStore({
-      session: raw.session,
-      basePath: baseDir,
-      streamFile,
-    });
-    await expect(store.readChunk(name)).rejects.toThrow(/too large/i);
-    expect(observedMaxBytes).toBeGreaterThanOrEqual(MAX_STORED_CHUNK_BYTES);
-
-    const expectedName = chunkName(40_002).name;
-    const extraStore = createSshChunkStore({
-      session: raw.session,
-      basePath: baseDir,
-      streamFile: async ({ outputPath }) => {
-        await writeTarEntries(outputPath, [
-          { name: expectedName, body: Buffer.from('expected') },
-          { name: chunkName(40_003).name, body: Buffer.from('extra') },
-        ]);
-        return { bytes: (await fs.stat(outputPath)).size };
-      },
-    });
-    await expect(extraStore.readChunks([expectedName])).rejects.toThrow(
-      /Unexpected tar entry/
-    );
-
-    const directoryStore = createSshChunkStore({
-      session: raw.session,
-      basePath: baseDir,
-      streamFile: async ({ outputPath }) => {
-        await writeTarEntries(outputPath, [
-          { name: expectedName, type: 'directory' },
-        ]);
-        return { bytes: (await fs.stat(outputPath)).size };
-      },
-    });
-    await expect(directoryStore.readChunks([expectedName])).rejects.toThrow(
-      /Unexpected tar entry type/
-    );
-  });
-
-  test('A5 SSH staging tar is 0600 in a 0700 dir and remote writes use umask 077', async () => {
-    const dir = await tempDir();
-    const homeDir = path.join(dir, 'home');
-    await fs.mkdir(homeDir, { recursive: true });
-    const raw = createFakeRemote(homeDir);
-    let tarMode: number | undefined;
-    let tarDirMode: number | undefined;
-    const session: ChunkSshSession = {
-      execCommand: async (command, options) => {
-        if (options?.stdinPath) {
-          tarMode = (await fs.stat(options.stdinPath)).mode & 0o777;
-          tarDirMode = (await fs.stat(path.dirname(options.stdinPath))).mode & 0o777;
-        }
-        return raw.session.execCommand(command, options);
-      },
-    };
-    const store = createSshChunkStore({
-      session,
-      basePath: path.join(homeDir, 'backups'),
-      streamFile: raw.streamFile,
-    });
-    const { name } = chunkName(40_010);
-    await store.putChunk(name, Buffer.from('private-chunk'));
-    await store.flush();
-    expect(tarMode).toBe(0o600);
-    expect(tarDirMode).toBe(0o700);
-    expect(
-      raw.commands.some(
-        (command) => command.includes('umask 077') && command.includes('.incoming-')
-      )
-    ).toBe(true);
-    const manifestName = chunkManifestName('private.sql.gz');
-    await store.putManifest(manifestName, Buffer.from('{"manifest":true}'));
-    expect(
-      raw.commands.some(
-        (command) => command.includes('umask 077') && command.includes('cat > "$tmp"')
-      )
-    ).toBe(true);
-    const chunkStat = await fs.stat(
-      path.join(homeDir, 'backups', '.lazybackup-chunks', name)
-    );
-    expect(chunkStat.mode & 0o777).toBe(0o600);
-    const manifestStat = await fs.stat(path.join(homeDir, 'backups', manifestName));
-    expect(manifestStat.mode & 0o777).toBe(0o600);
+    expect((error as Error).message).toMatch(/unreadable chunk index/i);
   });
 
   test('A3 land→materialize round-trip for base and version manifests via string derivation', async () => {
@@ -668,66 +637,5 @@ describe('SshChunkStore with a real sh/tar fake remote', () => {
     expect(
       gunzipSync(await fs.readFile(versionOut.localPath)).equals(versionData)
     ).toBe(true);
-  });
-
-  test('B5 SSH store dispose removes its staging dir and active batch', async () => {
-    const dir = await tempDir();
-    const homeDir = path.join(dir, 'home');
-    await fs.mkdir(homeDir, { recursive: true });
-    const stagingRoot = path.join(dir, 'staging');
-    const { session, streamFile } = createFakeRemote(homeDir);
-    const store = createSshChunkStore({
-      session,
-      basePath: path.join(homeDir, 'backups'),
-      streamFile,
-      stagingRoot,
-    });
-    const { name } = chunkName(40_020);
-    await store.putChunk(name, Buffer.from('staged-bytes'));
-    expect((await fs.readdir(stagingRoot)).length).toBeGreaterThan(0);
-    await store.dispose();
-    expect(await fs.readdir(stagingRoot)).toEqual([]);
-  });
-
-  test('concurrent putChunks serialize flushes and apply backpressure', async () => {
-    const dir = await tempDir();
-    const homeDir = path.join(dir, 'home');
-    await fs.mkdir(homeDir, { recursive: true });
-    const raw = createFakeRemote(homeDir);
-    let activeFlushes = 0;
-    let maxActiveFlushes = 0;
-    const session: ChunkSshSession = {
-      async execCommand(command, options) {
-        const isFlush = command.includes('.incoming-');
-        if (isFlush) {
-          activeFlushes += 1;
-          maxActiveFlushes = Math.max(maxActiveFlushes, activeFlushes);
-        }
-        try {
-          return await raw.session.execCommand(command, options);
-        } finally {
-          if (isFlush) activeFlushes -= 1;
-        }
-      },
-    };
-    const stagingRoot = path.join(dir, 'staging');
-    const store = createSshChunkStore({
-      session,
-      basePath: path.join(homeDir, 'concurrent'),
-      streamFile: raw.streamFile,
-      stagingRoot,
-      autoFlushChunks: 4,
-      autoFlushBytes: 1024 * 1024,
-    });
-    await Promise.all(
-      Array.from({ length: 20 }, async (_, i) => {
-        const { name } = chunkName(30_000 + i);
-        await store.putChunk(name, Buffer.from(`concurrent-${i}`));
-      })
-    );
-    await store.flush();
-    expect(maxActiveFlushes).toBe(1);
-    expect((await store.listChunks()).size).toBe(20);
-    expect(await countStagedFiles(stagingRoot)).toBe(0);
   });
 });

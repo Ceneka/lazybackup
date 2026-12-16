@@ -24,7 +24,7 @@ const { db } = await import('@/lib/db');
 const { backupConfigs, backupHistory, ageKeys } = await import('@/lib/db/schema');
 const { generateAgeKeyPair } = await import('@/lib/crypto/age');
 const { decryptLocalFile } = await import('@/lib/crypto/files');
-const { CHUNK_STORE_DIR, chunkFileName, parseChunkManifest } = await import(
+const { CHUNK_STORE_DIR, parseChunkManifest } = await import(
   '@/lib/dedup'
 );
 const { buildRestoreSnapshot } = await import('./restore-snapshot');
@@ -171,35 +171,45 @@ async function runBackup(config: BackupConfigWithEndpoints, historyId: string) {
   return readHistory(historyId);
 }
 
-async function chunkFilesUnder(baseDir: string): Promise<string[]> {
+async function storeFilesUnder(baseDir: string): Promise<string[]> {
   const storeDir = path.join(baseDir, CHUNK_STORE_DIR);
   const out: string[] = [];
-  const shards = await fs.readdir(storeDir, { withFileTypes: true }).catch(() => []);
-  for (const shard of shards) {
-    if (!shard.isDirectory()) continue;
-    const files = await fs.readdir(path.join(storeDir, shard.name), {
-      withFileTypes: true,
-    });
-    for (const file of files) {
-      if (file.isFile()) out.push(`${shard.name}/${file.name}`);
+  const walk = async (dir: string, rel: string): Promise<void> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) await walk(path.join(dir, entry.name), entryRel);
+      else if (entry.isFile()) out.push(entryRel);
     }
-  }
+  };
+  await walk(storeDir, '');
   return out.sort();
 }
 
 async function backdateChunkStore(baseDir: string, olderThanMs: number) {
   const storeDir = path.join(baseDir, CHUNK_STORE_DIR);
   const old = new Date(Date.now() - olderThanMs);
-  const shards = await fs.readdir(storeDir, { withFileTypes: true });
-  for (const shard of shards) {
-    if (!shard.isDirectory()) continue;
-    const shardDir = path.join(storeDir, shard.name);
-    const files = await fs.readdir(shardDir, { withFileTypes: true });
-    for (const file of files) {
-      if (!file.isFile()) continue;
-      await fs.utimes(path.join(shardDir, file.name), old, old);
+  const walk = async (dir: string): Promise<void> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) await walk(fullPath);
+      else if (entry.isFile()) await fs.utimes(fullPath, old, old);
     }
+  };
+  await walk(storeDir);
+}
+
+function makeIncompressibleData(seed: number, size: number): Buffer {
+  const out = Buffer.allocUnsafe(size);
+  let state = (seed * 2654435761) >>> 0 || 1;
+  for (let i = 0; i < size; i += 1) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    out[i] = state & 0xff;
   }
+  return out;
 }
 
 describe('dedup path backups', () => {
@@ -238,8 +248,14 @@ describe('dedup path backups', () => {
     );
     expect(manifest1.archive).toBe('path-dedup.tar.gz');
     expect(manifest1.encryption).toBeNull();
-    const chunks1 = await chunkFilesUnder(destDir);
-    expect(chunks1.length).toBe(manifest1.chunks.length);
+    const files1 = await storeFilesUnder(destDir);
+    expect(files1.some((name) => name.startsWith('packs/') && name.endsWith('.pack'))).toBe(
+      true
+    );
+    expect(files1.some((name) => name.startsWith('index/') && name.endsWith('.idx'))).toBe(
+      true
+    );
+    expect(manifest1.version).toBe(2);
 
     // Small change at the end of the archive → mostly reused chunks.
     await fs.writeFile(path.join(sourceDir, 'z-small.txt'), 'version two\n');
@@ -371,12 +387,20 @@ describe('dedup path backups', () => {
     expect(manifest.encryption).toBe('age');
     expect(manifest.archive).toBe('encrypted-dedup.tar.gz');
     expect(manifest.rawSize).toBeUndefined();
-    const chunks = await chunkFilesUnder(destDir);
-    expect(chunks.length).toBeGreaterThan(0);
-    for (const name of chunks) {
-      expect(name.endsWith('.gz.age')).toBe(true);
+    const files = await storeFilesUnder(destDir);
+    const packFiles = files.filter((name) => name.startsWith('packs/'));
+    const indexFiles = files.filter((name) => name.startsWith('index/'));
+    expect(packFiles.length).toBeGreaterThan(0);
+    expect(indexFiles.length).toBe(packFiles.length);
+    for (const name of packFiles) {
+      expect(name.endsWith('.pack')).toBe(true);
       const bytes = await fs.readFile(path.join(destDir, CHUNK_STORE_DIR, name));
       expect(bytes.subarray(0, 2).equals(Buffer.from([0x1f, 0x8b]))).toBe(false);
+      expect(bytes.toString('utf8').startsWith('age-encryption.org/v1')).toBe(true);
+    }
+    for (const name of indexFiles) {
+      expect(name.endsWith('.idx.age')).toBe(true);
+      const bytes = await fs.readFile(path.join(destDir, CHUNK_STORE_DIR, name));
       expect(bytes.toString('utf8').startsWith('age-encryption.org/v1')).toBe(true);
     }
     const topLevel = (await fs.readdir(destDir)).sort();
@@ -436,12 +460,12 @@ describe('dedup path backups', () => {
     });
     await insertConfig(config);
 
-    const manifestsByVersion: Record<string, ReturnType<typeof parseChunkManifest>> = {};
     const versionDirs: string[] = [];
+    let filesAfterV1: string[] = [];
     for (let i = 1; i <= 3; i += 1) {
-      await fs.writeFile(dataFile, makeData(100 + i, 900 * 1024));
+      await fs.writeFile(dataFile, makeIncompressibleData(100 + i, 900 * 1024));
       if (i === 3) {
-        // Old chunks may be GC'd only after the default 1 h grace period.
+        // Old packs/indexes may be GC'd only after the default 1 h grace period.
         await backdateChunkStore(destDir, 2 * 60 * 60 * 1000);
       }
       const historyId = `hist-ret-dedup-${i}`;
@@ -456,6 +480,8 @@ describe('dedup path backups', () => {
       if (i === 1) {
         expect(versions).toHaveLength(1);
         versionDirs.push(versions[0]!);
+        filesAfterV1 = await storeFilesUnder(destDir);
+        expect(filesAfterV1.length).toBeGreaterThan(0);
       } else if (i === 2) {
         expect(versions).toHaveLength(2);
         versionDirs.push(versions.find((name) => name !== versionDirs[0])!);
@@ -473,9 +499,7 @@ describe('dedup path backups', () => {
         currentVersion,
         'retention-dedup.tar.gz.chunks.json'
       );
-      manifestsByVersion[String(i)] = parseChunkManifest(
-        await fs.readFile(manifestFile)
-      );
+      parseChunkManifest(await fs.readFile(manifestFile));
     }
 
     const versionsAfter = (
@@ -487,25 +511,17 @@ describe('dedup path backups', () => {
     expect(versionsAfter).toHaveLength(2);
     expect(versionsAfter).not.toContain(versionDirs[0]);
 
-    const namesFor = (manifest: { chunks: string[] }) =>
-      manifest.chunks.map((id) => chunkFileName(id, false));
-    const referencedAfter = new Set([
-      ...namesFor(manifestsByVersion['2']!),
-      ...namesFor(manifestsByVersion['3']!),
-    ]);
-    const uniqueToV1 = namesFor(manifestsByVersion['1']!).filter(
-      (name) => !referencedAfter.has(name)
-    );
-    expect(uniqueToV1.length).toBeGreaterThan(0);
-    for (const name of uniqueToV1) {
+    // Version 1's data is disjoint from versions 2 and 3, so its packs/indexes
+    // became fully dead when its manifest was pruned and GC removed them.
+    for (const name of filesAfterV1) {
       await expect(
         fs.stat(path.join(destDir, CHUNK_STORE_DIR, name))
       ).rejects.toThrow();
     }
-    for (const name of referencedAfter) {
-      await expect(
-        fs.stat(path.join(destDir, CHUNK_STORE_DIR, name))
-      ).resolves.toBeTruthy();
+    const remainingFiles = await storeFilesUnder(destDir);
+    expect(remainingFiles.length).toBeGreaterThan(0);
+    for (const name of remainingFiles) {
+      expect(name.startsWith('packs/') || name.startsWith('index/')).toBe(true);
     }
 
     const firstHistory = await readHistory('hist-ret-dedup-1');
@@ -513,7 +529,7 @@ describe('dedup path backups', () => {
     const thirdHistory = await readHistory('hist-ret-dedup-3');
     expect(thirdHistory.status).toBe('success');
     expect(thirdHistory.logOutput).toContain('Chunk GC: removed');
-    expect(thirdHistory.logOutput).toContain('unreferenced chunks');
+    expect(thirdHistory.logOutput).toContain('pack');
   });
 });
 
@@ -725,8 +741,7 @@ describe('dedup hardening (A4/B2/B3/B6/B7)', () => {
     await fs.mkdir(sourceDir, { recursive: true });
     await fs.writeFile(path.join(sourceDir, 'note.txt'), 'plain\n');
     const orphanId = createHash('sha256').update('never-dedup-orphan').digest('hex');
-    const orphanName = chunkFileName(orphanId, false);
-    const orphanPath = path.join(destDir, CHUNK_STORE_DIR, orphanName);
+    const orphanPath = path.join(destDir, CHUNK_STORE_DIR, 'packs', `${orphanId}.pack`);
     await fs.mkdir(path.dirname(orphanPath), { recursive: true });
     await fs.writeFile(orphanPath, 'orphan');
     const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
@@ -761,8 +776,7 @@ describe('dedup hardening (A4/B2/B3/B6/B7)', () => {
     expect(first.status).toBe('success');
 
     const orphanId = createHash('sha256').update('switch-orphan').digest('hex');
-    const orphanName = chunkFileName(orphanId, false);
-    const orphanPath = path.join(destDir, CHUNK_STORE_DIR, orphanName);
+    const orphanPath = path.join(destDir, CHUNK_STORE_DIR, 'packs', `${orphanId}.pack`);
     await fs.mkdir(path.dirname(orphanPath), { recursive: true });
     await fs.writeFile(orphanPath, 'orphan');
     const old = new Date(Date.now() - 2 * 60 * 60 * 1000);

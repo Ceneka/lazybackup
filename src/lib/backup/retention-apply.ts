@@ -12,7 +12,9 @@ import {
   createS3ChunkStore,
   createSshChunkStore,
   gcChunkStore,
+  type GcChunkStoreOptions,
 } from '@/lib/dedup';
+import { requireDecryptIdentities } from '@/lib/crypto/keys';
 import {
   connectToServer,
   resolvePrivateKeyForServer,
@@ -158,8 +160,17 @@ function formatChunkGcLine(result: Awaited<ReturnType<typeof gcChunkStore>>): st
     return `Chunk GC: skipped — ${result.reason ?? 'unknown reason'}`;
   }
   // Quiet when there was nothing to collect: a line on every run is noise.
-  if (result.deleted === 0) return '';
-  return `Chunk GC: removed ${result.deleted} unreferenced chunks (${formatGcBytes(result.deletedBytes)})`;
+  if (result.deletedPacks === 0 && result.deletedIndexes === 0) return '';
+  return `Chunk GC: removed ${result.deletedPacks} pack(s) and ${result.deletedIndexes} index(es) (${formatGcBytes(result.deletedBytes)})`;
+}
+
+/** GC options shared by local/server/S3: identities are resolved lazily only when `.idx.age` exists. */
+function chunkStoreGcOptions(store: GcChunkStoreOptions['store']): GcChunkStoreOptions {
+  return {
+    store,
+    minAgeMs: CHUNK_GC_MIN_AGE_MS,
+    identities: () => requireDecryptIdentities(),
+  };
 }
 
 /**
@@ -185,7 +196,7 @@ async function runDestinationChunkGc(options: {
       const baseDir = expandLocalPath(config.destinationPath);
       const store = createLocalChunkStore({ baseDir });
       try {
-        const result = await gcChunkStore({ store, minAgeMs: CHUNK_GC_MIN_AGE_MS });
+        const result = await gcChunkStore(chunkStoreGcOptions(store));
         return { log: formatChunkGcLine(result), destSsh };
       } finally {
         await store.dispose().catch(() => {});
@@ -218,7 +229,7 @@ async function runDestinationChunkGc(options: {
         },
       });
       try {
-        const result = await gcChunkStore({ store, minAgeMs: CHUNK_GC_MIN_AGE_MS });
+        const result = await gcChunkStore(chunkStoreGcOptions(store));
         return { log: formatChunkGcLine(result), destSsh };
       } finally {
         await store.dispose().catch(() => {});
@@ -236,7 +247,7 @@ async function runDestinationChunkGc(options: {
       const basePrefix = normalizeS3Prefix(config.destinationPath);
       const store = createS3ChunkStore({ profile, prefix: basePrefix });
       try {
-        const result = await gcChunkStore({ store, minAgeMs: CHUNK_GC_MIN_AGE_MS });
+        const result = await gcChunkStore(chunkStoreGcOptions(store));
         return { log: formatChunkGcLine(result), destSsh };
       } finally {
         await store.dispose().catch(() => {});

@@ -16,7 +16,11 @@ import {
   type Server,
 } from '@/lib/ssh';
 import type { SshSession } from '@/lib/ssh/session';
-import { getActiveAgeKey, requireEncryptRecipients } from '@/lib/crypto/keys';
+import {
+  getActiveAgeKey,
+  requireDecryptIdentities,
+  requireEncryptRecipients,
+} from '@/lib/crypto/keys';
 import {
   chunkManifestName,
   createLocalChunkStore,
@@ -197,6 +201,7 @@ export async function landDedupArtifact(options: {
     }
 
     let encryption: { recipients: string[]; chunkKey: Buffer } | null = null;
+    let decryptIdentities: string[] | undefined;
     if (options.encrypt) {
       const recipients = await requireEncryptRecipients();
       const active = await getActiveAgeKey();
@@ -209,6 +214,7 @@ export async function landDedupArtifact(options: {
         recipients,
         chunkKey: deriveChunkKey(active.identity, options.configId, recipients),
       };
+      decryptIdentities = await requireDecryptIdentities();
     }
 
     const landed = await landChunkedArtifact({
@@ -217,6 +223,7 @@ export async function landDedupArtifact(options: {
       store: store!,
       manifestRelPath,
       encryption,
+      identities: decryptIdentities,
       bandwidthLimitKbps: options.bandwidthLimitKbps ?? null,
       signal: options.signal,
     });
