@@ -190,6 +190,11 @@ export const backupHistory = sqliteTable('backup_history', {
   fileCount: integer('file_count'),
   totalSize: integer('total_size'), // In bytes
   transferredSize: integer('transferred_size'), // In bytes
+  /**
+   * Bytes the run's artifact occupies at the destination (ciphertext if
+   * encrypted; manifest + new packs for dedup). Null for path trees/legacy rows.
+   */
+  artifactSize: integer('artifact_size'), // In bytes
   errorMessage: text('error_message'),
   logOutput: text('log_output'),
   /** Local/remote/S3 path to artifact (.tar.gz / .sql.gz for volume|database, directory for path) */

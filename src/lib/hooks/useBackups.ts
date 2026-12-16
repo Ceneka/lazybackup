@@ -146,6 +146,10 @@ export interface BackupDestinationSummary {
   exists: boolean
   remote?: boolean
   remoteServerName?: string | null
+  source?: 'walk' | 'history'
+  estimated?: boolean
+  warning?: string
+  skippedReason?: string
   totalBytes: number
   totalSize: string
   fileCount: number
@@ -159,6 +163,12 @@ export interface BackupDestinationSummary {
     versions: BackupDestinationEntry[]
   }
   topLevel: BackupDestinationEntry[]
+  dedup?: {
+    uniqueBytes: number | null
+    logicalBytes: number
+    ratio: number | null
+    packCount: number | null
+  }
 }
 
 // Query keys

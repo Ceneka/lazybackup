@@ -338,6 +338,16 @@ export async function DELETE(
     // Delete the backup configuration
     await db.delete(backupConfigs).where(eq(backupConfigs.id, id));
 
+    try {
+      const { markBackupDestinationSummaryDirty } = await import(
+        '@/lib/backup/storage-stats'
+      );
+      markBackupDestinationSummaryDirty(id);
+      for (const copy of copies) markBackupDestinationSummaryDirty(copy.id);
+    } catch (dirtyError) {
+      console.warn('Failed to mark destination summary dirty:', dirtyError);
+    }
+
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('Failed to delete backup configuration:', error);

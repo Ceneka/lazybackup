@@ -292,6 +292,7 @@ export async function landDedupArtifact(options: {
       destSsh,
       cleanupDestIdentity,
       artifactSha256: landed.manifestSha256,
+      size: landed.manifestBytes.byteLength + landed.stats.newStoredBytes,
       stats: landed.stats,
       packedSize,
       manifestRelPath: landed.manifestRelPath,

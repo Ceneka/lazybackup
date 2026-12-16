@@ -78,7 +78,7 @@ import {
   type ValidateBackupResult,
 } from "@/lib/hooks/useBackups"
 import { flashClassName } from "@/lib/resource-actions"
-import { cn } from "@/lib/utils"
+import { cn, formatBytes } from "@/lib/utils"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import {
   AlertTriangleIcon,
@@ -1110,11 +1110,11 @@ export default function BackupDetailPage() {
                     </h2>
                     <p className="mt-1 text-sm text-muted-foreground">
                       {destinationKindOf(backup) === "server"
-                        ? "Destination is on a remote server — local disk listing is unavailable."
+                        ? "Destination is on a remote server — totals come from the run history, not a disk walk."
                         : destinationKindOf(backup) === "s3"
-                          ? "Destination is an S3 prefix — object listing is not shown here."
+                          ? "Destination is an S3 prefix — totals come from the run history, not an object listing."
                           : destinationKindOf(backup) === "peer"
-                            ? `Destination is on ${friendName}'s computer — their app stores the files, so a local disk listing is unavailable.`
+                            ? `Destination is on ${friendName}'s computer — totals come from the run history.`
                             : "Summary of files stored at this destination on the LazyBackup host."}
                     </p>
                   </div>
@@ -1143,50 +1143,76 @@ export default function BackupDetailPage() {
                   emptyMessage="No storage summary available"
                   isDataEmpty={(data) => !data}
                 >
-                  {storage && storage.remote ? (
-                    <div className="space-y-2 text-sm">
-                      <p>
-                        {destinationKindOf(backup) === "peer"
-                          ? `Folder on ${friendName}'s computer — their app stores and lists these files.`
-                          : `Remote destination${
-                              storage.remoteServerName
-                                ? ` on ${storage.remoteServerName}`
-                                : ""
-                            }`}
-                      </p>
-                      <p
-                        className="break-all font-mono text-xs text-muted-foreground"
-                        title={storage.path}
-                      >
-                        {storage.path}
-                      </p>
-                    </div>
-                  ) : (
-                    storage && (
-                      <div className="space-y-5">
-                        {!storage.exists ? (
-                          <p className="text-sm text-muted-foreground">
-                            Destination path not found yet. It is created when the
-                            first backup runs.
-                          </p>
-                        ) : (
-                          <>
-                            <div>
+                  {storage && (
+                    <div className="space-y-5">
+                      {!storage.exists ? (
+                        <p className="text-sm text-muted-foreground">
+                          Destination path not found yet. It is created when the
+                          first backup runs.
+                        </p>
+                      ) : (
+                        <>
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
                               <div className="text-3xl font-bold">
                                 {storage.totalSize}
                               </div>
-                              <div className="text-sm text-muted-foreground">
-                                Total on disk
-                              </div>
-                              <p
-                                className="mt-1 break-all font-mono text-xs text-muted-foreground"
-                                title={storage.path}
-                              >
-                                {storage.path}
-                              </p>
+                              {storage.source === "history" ? (
+                                <Badge variant="muted">Estimated from history</Badge>
+                              ) : null}
                             </div>
+                            <div className="text-sm text-muted-foreground">
+                              {storage.source === "history"
+                                ? "Total from run history"
+                                : "Total on disk"}
+                              {storage.estimated
+                                ? " · some sizes fall back to logical run totals"
+                                : ""}
+                            </div>
+                            <p
+                              className="mt-1 break-all font-mono text-xs text-muted-foreground"
+                              title={storage.path}
+                            >
+                              {storage.path}
+                            </p>
+                            {storage.remote && storage.remoteServerName ? (
+                              <p className="mt-1 text-xs text-muted-foreground">
+                                {storage.remoteServerName}
+                              </p>
+                            ) : null}
+                            {storage.warning ? (
+                              <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">
+                                {storage.warning}
+                              </p>
+                            ) : null}
+                          </div>
 
-                            <dl className="grid grid-cols-2 gap-3 text-sm md:grid-cols-4">
+                          {storage.dedup ? (
+                            <div className="rounded-md bg-muted/40 p-3 text-sm">
+                              <span className="text-muted-foreground">
+                                Deduplicated:{" "}
+                              </span>
+                              <span className="font-medium">
+                                {storage.dedup.uniqueBytes != null
+                                  ? formatBytes(storage.dedup.uniqueBytes)
+                                  : "unknown"}{" "}
+                                unique / {formatBytes(storage.dedup.logicalBytes)}{" "}
+                                logical
+                                {storage.dedup.ratio != null
+                                  ? ` (${storage.dedup.ratio.toFixed(1)}×)`
+                                  : ""}
+                              </span>
+                              {storage.dedup.packCount != null ? (
+                                <span className="text-muted-foreground">
+                                  {" "}
+                                  · {storage.dedup.packCount} pack
+                                  {storage.dedup.packCount === 1 ? "" : "s"}
+                                </span>
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          <dl className="grid grid-cols-2 gap-3 text-sm md:grid-cols-4">
                               <div className="rounded-md bg-muted/40 p-3">
                                 <dt className="text-muted-foreground">Files</dt>
                                 <dd className="text-lg font-semibold">
@@ -1242,9 +1268,8 @@ export default function BackupDetailPage() {
                               ) : null}
                             </div>
                           </>
-                        )}
-                      </div>
-                    )
+                      )}
+                    </div>
                   )}
                 </QueryState>
               </div>

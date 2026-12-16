@@ -129,6 +129,8 @@ export async function updateBackupHistorySuccess(
     logOutput?: string;
     artifactPath?: string;
     artifactSha256?: string | null;
+    /** Bytes the landed artifact occupies at the destination (null for trees). */
+    artifactSize?: number | null;
     mailboxPending?: boolean;
     sourceSha256?: string;
     uploadSkipped?: boolean;
@@ -145,6 +147,7 @@ export async function updateBackupHistorySuccess(
     logOutput,
     artifactPath,
     artifactSha256,
+    artifactSize,
     mailboxPending,
     sourceSha256,
     uploadSkipped,
@@ -166,6 +169,7 @@ export async function updateBackupHistorySuccess(
       deliveryError: null,
       ...(artifactPath !== undefined ? { artifactPath } : {}),
       ...(artifactSha256 !== undefined ? { artifactSha256 } : {}),
+      ...(artifactSize !== undefined ? { artifactSize } : {}),
       ...(mailboxPending !== undefined ? { mailboxPending } : {}),
       ...(sourceSha256 !== undefined ? { sourceSha256 } : {}),
       ...(uploadSkipped !== undefined ? { uploadSkipped } : {}),

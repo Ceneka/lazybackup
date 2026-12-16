@@ -93,7 +93,7 @@ export async function DELETE(
     // dropping the row, so the friend's storage is freed on the next sync.
     const existing = await db.query.backupHistory.findFirst({
       where: eq(backupHistory.id, id),
-      columns: { id: true, artifactPath: true, artifactRemoved: true },
+      columns: { id: true, configId: true, artifactPath: true, artifactRemoved: true },
     });
     if (existing) {
       try {
@@ -115,6 +115,19 @@ export async function DELETE(
         { error: 'Backup history entry not found' },
         { status: 404 }
       );
+    }
+
+    const deletedConfigId =
+      existing?.configId ?? deletedHistoryEntry[0]?.configId ?? null;
+    if (deletedConfigId) {
+      try {
+        const { markBackupDestinationSummaryDirty } = await import(
+          '@/lib/backup/storage-stats'
+        );
+        markBackupDestinationSummaryDirty(deletedConfigId);
+      } catch (dirtyError) {
+        console.warn('Failed to mark destination summary dirty:', dirtyError);
+      }
     }
     
     return NextResponse.json(

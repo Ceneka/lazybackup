@@ -439,6 +439,15 @@ export async function deleteBackupOp(
       console.warn('Failed to queue peer deletes for backup config:', peerError)
     }
     await db.delete(backupConfigs).where(eq(backupConfigs.id, id))
+    try {
+      const { markBackupDestinationSummaryDirty } = await import(
+        '@/lib/backup/storage-stats'
+      )
+      markBackupDestinationSummaryDirty(id)
+      for (const copy of copies) markBackupDestinationSummaryDirty(copy.id)
+    } catch (dirtyError) {
+      console.warn('Failed to mark destination summary dirty:', dirtyError)
+    }
     return jsonResult({ deleted: true, id, name: existing.name, copiesDeleted: copies.length })
   }).catch((error) =>
     errorResult(error instanceof Error ? error.message : 'Failed to delete backup')

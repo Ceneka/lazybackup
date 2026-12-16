@@ -48,6 +48,7 @@ describe('success ping timing for peer deliveries', () => {
         file_count INTEGER,
         total_size INTEGER,
         transferred_size INTEGER,
+        artifact_size INTEGER,
         error_message TEXT,
         log_output TEXT,
         artifact_path TEXT,

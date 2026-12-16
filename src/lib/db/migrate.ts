@@ -828,6 +828,14 @@ export async function runMigration() {
       );
     }
 
+    // --- remote-destination-storage: per-run artifact bytes at the destination ---
+    // Lets server/S3/peer storage summaries come from history instead of a walk.
+    const artifactSizeInfo = await db.run(sql`PRAGMA table_info(backup_history)`);
+    const artifactSizeColumns = artifactSizeInfo.rows.map((row: any) => row.name);
+    if (!artifactSizeColumns.includes('artifact_size')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN artifact_size INTEGER`);
+    }
+
     // Record the version that completed this migration pass. A failed or
     // interrupted migration keeps the old marker, so the next boot snapshots
     // again before retrying.
