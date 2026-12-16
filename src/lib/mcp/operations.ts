@@ -779,7 +779,8 @@ export async function restoreHistoryOp(
       throw error
     }
 
-    if (!wait) {
+    // No restore_runs row (recording failed): nothing to poll, so wait.
+    if (!wait && job.restoreId) {
       return jsonResult({ restoreId: job.restoreId, status: 'running' })
     }
 

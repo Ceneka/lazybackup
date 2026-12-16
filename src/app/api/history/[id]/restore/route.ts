@@ -334,7 +334,9 @@ export async function POST(
       throw error;
     }
 
-    if (!wait) {
+    // Without a restore_runs row (recording failed) there is nothing to poll or
+    // cancel, so fall back to the synchronous response.
+    if (!wait && job.restoreId) {
       return NextResponse.json(
         { restoreId: job.restoreId, status: 'running' },
         { status: 202 }
