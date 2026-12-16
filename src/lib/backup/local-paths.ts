@@ -261,7 +261,7 @@ export function assertRestorableRemoteTarget(dest: string): string {
   return normalized;
 }
 
-function instanceDataDir(): string | null {
+export function instanceDataDir(): string | null {
   const raw = (process.env.DATABASE_URL || '').trim();
   if (!raw.startsWith('file:')) return null;
   const dbFile = raw.slice('file:'.length).trim();

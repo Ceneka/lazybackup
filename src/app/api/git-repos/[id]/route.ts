@@ -1,6 +1,7 @@
 import { redactGitRepo } from '@/lib/api/redact';
 import { db } from '@/lib/db';
 import { backupConfigs, gitRepos, sshKeys } from '@/lib/db/schema';
+import { removeGitMirrorCache } from '@/lib/git/mirror';
 import { gitRepoSchema } from '@/lib/git/schema';
 import { validateSshKeyMaterial } from '@/lib/ssh/key-validate';
 import { claimSshKey } from '@/lib/ssh/provisional-keys';
@@ -102,6 +103,12 @@ export async function PUT(
       })
       .where(eq(gitRepos.id, id));
 
+    if (existing.url.trim() !== validatedData.url) {
+      await removeGitMirrorCache(existing.url).catch((error) => {
+        console.error('Failed to remove cached Git mirror:', error);
+      });
+    }
+
     // A key picked in the form is now really used; stop the provisional sweep.
     await claimSshKey(validatedData.sshKeyId);
 
@@ -158,6 +165,9 @@ export async function DELETE(
     }
 
     await db.delete(gitRepos).where(eq(gitRepos.id, id));
+    await removeGitMirrorCache(existing.url).catch((error) => {
+      console.error('Failed to remove cached Git mirror:', error);
+    });
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('Failed to delete Git repo:', error);
