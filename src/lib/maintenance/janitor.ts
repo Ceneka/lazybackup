@@ -9,6 +9,8 @@ export const MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 type JanitorTimers = {
   timeout: ReturnType<typeof setTimeout> | null;
   interval: ReturnType<typeof setInterval> | null;
+  /** Peer usage drift-correction pass overlap guard. */
+  usageInFlight?: boolean;
 };
 
 type GlobalWithJanitor = typeof globalThis & {
@@ -26,14 +28,32 @@ function unrefTimer(timer: { unref?: () => void }): void {
 }
 
 function runPassSafely(): void {
-  void runMaintenancePass().catch((error) => {
-    console.error('❌ History maintenance pass failed:', error);
-  });
+  void (async () => {
+    try {
+      await runMaintenancePass();
+    } catch (error) {
+      console.error('❌ History maintenance pass failed:', error);
+    }
+    // Re-walk every peer's opaque store once so incremental usage counters
+    // self-correct after crashes or out-of-band changes.
+    const state = janitorState();
+    if (!state.usageInFlight) {
+      state.usageInFlight = true;
+      try {
+        const { runPeerUsageRecalcPass } = await import('./peer-usage-recalc');
+        await runPeerUsageRecalcPass();
+      } catch (error) {
+        console.error('❌ Peer usage recalculation pass failed:', error);
+      } finally {
+        state.usageInFlight = false;
+      }
+    }
+  })();
 }
 
 /**
- * Daily history janitor: first pass ~5 min after boot, then every 24 h.
- * Timers are unref'd so they never hold the process open.
+ * Daily history janitor + peer usage drift correction: first pass ~5 min after
+ * boot, then every 24 h. Timers are unref'd so they never hold the process open.
  */
 export function startMaintenanceJanitor(options?: {
   firstDelayMs?: number;

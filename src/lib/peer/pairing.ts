@@ -44,6 +44,7 @@ import path from 'path';
 import { peerRecallDir } from './recall';
 import { peerDataDir } from './storage';
 import { listStagedObjects, peerStagingDir, peerStagingTempDir } from './staging';
+import { invalidatePeerUsage } from './usage-cache';
 
 /** Uniform public error for invite not found / bad secret / quota / already used. */
 export const PAIRING_FAILED_MESSAGE = 'Pairing failed';
@@ -339,6 +340,7 @@ async function notifyRemoteDisconnect(remoteBaseUrl: string, token: string): Pro
 async function purgeRemovedRow(peerId: string): Promise<number> {
   const freed = await dirBytes(peerDataDir(peerId));
   await fs.rm(peerDataDir(peerId), { recursive: true, force: true }).catch(() => {});
+  invalidatePeerUsage(peerId);
   await db.delete(peerRecalls).where(eq(peerRecalls.peerId, peerId));
   await db.delete(peerDeletes).where(eq(peerDeletes.peerId, peerId));
   await db
@@ -417,6 +419,7 @@ export async function removePeer(
   if (!keepStored) {
     freedBytes += storedBytes;
     await fs.rm(peerDataDir(peerId), { recursive: true, force: true }).catch(() => {});
+    invalidatePeerUsage(peerId);
   }
 
   // Artifacts of a removed peer can never be recalled again: mark their history
@@ -695,6 +698,7 @@ export async function acceptInvite(options: {
   }
 
   await fs.mkdir(peerDataDir(peerId), { recursive: true });
+  invalidatePeerUsage(peerId);
 
   const row = await db.query.peers.findFirst({ where: eq(peers.id, peerId) });
   if (!row) throw new Error('Failed to create peer');
@@ -842,6 +846,7 @@ export async function completePairFromAcceptor(body: {
   });
 
   await fs.mkdir(peerDataDir(ourPeerId), { recursive: true });
+  invalidatePeerUsage(ourPeerId);
 
   return {
     peerId: ourPeerId,

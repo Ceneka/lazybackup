@@ -46,6 +46,7 @@ const {
   verifyPeerBearer,
 } = await import('./pairing');
 const { peerDataDir } = await import('./storage');
+const { clearPeerUsageCache, getPeerUsage } = await import('./usage-cache');
 const { PEER_REMOVED_GRACE_MS } = await import('./types');
 
 const PEER_COLUMNS = `
@@ -265,6 +266,8 @@ describe('removePeer grace period', () => {
   test('deleteNow removes the friend copy and the row immediately', async () => {
     await insertPeer();
     const stored = await writeStored('peer_a', 7);
+    clearPeerUsageCache();
+    expect((await getPeerUsage('peer_a')).bytes).toBe(7);
 
     const result = await removePeer('peer_a', { deleteNow: true });
 
@@ -277,6 +280,8 @@ describe('removePeer grace period', () => {
     });
     expect(await testDb.query.peers.findFirst()).toBeUndefined();
     expect(await exists(stored)).toBe(false);
+    // Namespace removal invalidated the cache; the next read re-walks.
+    expect(await getPeerUsage('peer_a')).toEqual({ bytes: 0, files: 0, dirs: 0 });
   });
 
   test('an empty friend folder is deleted without a grace period', async () => {
