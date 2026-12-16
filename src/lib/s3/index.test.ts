@@ -43,4 +43,39 @@ describe('listLocalFilesForS3Upload', () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  test('applies rsync-style excludePatterns and prunes excluded directories', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-s3-exclude-'));
+    try {
+      const write = async (rel: string) => {
+        const full = path.join(root, rel);
+        await fs.mkdir(path.dirname(full), { recursive: true });
+        await fs.writeFile(full, rel);
+      };
+      await write('keep.txt');
+      await write('root.log');
+      await write('node_modules/pkg/index.js');
+      await write('nested/node_modules/index.js');
+      await write('nested/nested.log');
+      await write('build/out.bin');
+      await write('nested/build/keep.bin');
+      await write('nested/sub/keep.js');
+      await fs.mkdir(path.join(root, 'skip-me'), { recursive: true });
+      await fs.writeFile(path.join(root, 'skip-me', 'inside.txt'), 'x');
+      await fs.symlink('/etc/passwd', path.join(root, 'skip-me', 'leak'));
+
+      const { files, skippedSymlinks } = await listLocalFilesForS3Upload(root, {
+        excludePatterns: ['node_modules', '*.log', '/build/', 'skip-me'],
+      });
+      const rel = files.map((file) => path.relative(root, file).split(path.sep).join('/'));
+
+      expect(rel.sort()).toEqual(
+        ['keep.txt', 'nested/build/keep.bin', 'nested/sub/keep.js'].sort()
+      );
+      // A symlink inside an excluded directory is never visited/reported.
+      expect(skippedSymlinks).toEqual([]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });

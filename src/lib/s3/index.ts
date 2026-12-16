@@ -24,6 +24,7 @@ import {
   type RetentionAgeUnit,
 } from '@/lib/backup/file-retention';
 import { confineRelativePath } from '@/lib/backup/local-paths';
+import { createExcludeMatcher } from '@/lib/backup/exclude-patterns';
 import {
   assertS3EndpointAllowed,
   type S3EndpointPolicy,
@@ -436,21 +437,30 @@ export type S3UploadDirectoryResult = {
 /**
  * Collect regular files under `rootDir` for an S3 upload. Symlinks are not
  * followed: they are reported instead of silently disappearing from the
- * backup (an S3 path backup cannot preserve them).
+ * backup (an S3 path backup cannot preserve them). `excludePatterns` uses the
+ * same rsync-style syntax as path transfers; excluded directories are not
+ * descended into.
  */
-export async function listLocalFilesForS3Upload(rootDir: string): Promise<{
+export async function listLocalFilesForS3Upload(
+  rootDir: string,
+  options?: { excludePatterns?: string[] }
+): Promise<{
   files: string[];
   skippedSymlinks: string[];
 }> {
   const results: string[] = [];
   const skippedSymlinks: string[] = [];
+  const isExcluded = createExcludeMatcher(options?.excludePatterns ?? []);
   async function walk(current: string) {
     const entries = await fs.readdir(current, { withFileTypes: true });
     for (const entry of entries) {
       const full = path.join(current, entry.name);
+      const rel = path.relative(rootDir, full).split(path.sep).join('/');
+      const isDirectory = entry.isDirectory();
+      if (isExcluded(rel, isDirectory)) continue;
       if (entry.isSymbolicLink()) {
-        skippedSymlinks.push(path.relative(rootDir, full).split(path.sep).join('/'));
-      } else if (entry.isDirectory()) {
+        skippedSymlinks.push(rel);
+      } else if (isDirectory) {
         await walk(full);
       } else if (entry.isFile()) {
         results.push(full);
@@ -465,9 +475,15 @@ export async function uploadDirectory(
   profile: S3ProfileConfig,
   localDir: string,
   prefix: string,
-  options?: { bandwidthLimitKbps?: number | null; signal?: AbortSignal }
+  options?: {
+    bandwidthLimitKbps?: number | null;
+    signal?: AbortSignal;
+    excludePatterns?: string[];
+  }
 ): Promise<S3UploadDirectoryResult> {
-  const { files, skippedSymlinks } = await listLocalFilesForS3Upload(localDir);
+  const { files, skippedSymlinks } = await listLocalFilesForS3Upload(localDir, {
+    excludePatterns: options?.excludePatterns,
+  });
   const basePrefix = normalizeS3Prefix(prefix);
   let totalSize = 0;
   for (const file of files) {

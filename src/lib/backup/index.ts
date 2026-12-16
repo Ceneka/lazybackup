@@ -2388,6 +2388,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const uploaded = await uploadDirectory(s3DestProfile, localSource, s3DestinationPrefix, {
         bandwidthLimitKbps,
         signal,
+        excludePatterns,
       });
       usedMethod = 'local-s3';
       artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
@@ -2532,6 +2533,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         const uploaded = await uploadDirectory(s3DestProfile, relayDir, s3DestinationPrefix, {
           bandwidthLimitKbps,
           signal,
+          excludePatterns,
         });
         usedMethod = 's3-s3';
         artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
