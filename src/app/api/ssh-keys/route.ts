@@ -145,7 +145,7 @@ export async function POST(request: NextRequest) {
 
     // Validate the material the OpenSSH client will use so a bad key is not stored.
     if (privateKeyContent) {
-      const result = validatePrivateKeyMaterial(privateKeyContent);
+      const result = await validatePrivateKeyMaterial(privateKeyContent);
       if (!result.ok) {
         return fieldError('privateKeyContent', result.message);
       }

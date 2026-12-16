@@ -157,6 +157,42 @@ describe('restore locks', () => {
   test('conflict helper recognises both backup-start conflicts', () => {
     expect(isBackupStartConflictError(new RestoreRunningForBackupError('h'))).toBe(true);
   });
+
+  test('locks are shared across cache-busted module copies via globalThis', async () => {
+    const copy = await import(`./concurrent-run?copy=${Date.now()}`);
+    const release = await beginRestore({ historyId: 'h-shared', configId: 'cfg-shared' });
+    try {
+      // Error classes come from the copy's module instance; assert shape/fields.
+      await expect(copy.assertCanStartBackup('cfg-shared')).rejects.toMatchObject({
+        name: 'RestoreRunningForBackupError',
+        statusCode: 409,
+        historyId: 'h-shared',
+      });
+      await expect(
+        copy.beginRestore({ historyId: 'h-shared-2', configId: 'cfg-shared' })
+      ).rejects.toMatchObject({
+        name: 'RestoreAlreadyRunningError',
+        statusCode: 409,
+        historyId: 'h-shared',
+      });
+    } finally {
+      release();
+    }
+
+    await expect(copy.assertCanStartBackup('cfg-shared')).resolves.toBeUndefined();
+
+    const events: string[] = [];
+    const first = withBackupStartLock('cfg-cross-copy', async () => {
+      events.push('first:start');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      events.push('first:end');
+    });
+    const second = copy.withBackupStartLock('cfg-cross-copy', async () => {
+      events.push('second');
+    });
+    await Promise.all([first, second]);
+    expect(events).toEqual(['first:start', 'first:end', 'second']);
+  });
 });
 
 describe('withBackupStartLock', () => {

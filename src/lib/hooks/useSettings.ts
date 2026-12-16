@@ -188,7 +188,9 @@ export function useSettings() {
       }
       return (await response.json()) as {
         deletedHistoryRows: number
+        deletedRestoreRuns: number
         trimmedLogs: number
+        trimmedRestoreLogs: number
         deletedAuditRows: number
         vacuumed: boolean
         durationMs: number
@@ -197,7 +199,8 @@ export function useSettings() {
     onSuccess: (data) => {
       const parts = [
         `${data.deletedHistoryRows} history row${data.deletedHistoryRows === 1 ? "" : "s"} deleted`,
-        `${data.trimmedLogs} log${data.trimmedLogs === 1 ? "" : "s"} trimmed`,
+        `${data.deletedRestoreRuns} restore run${data.deletedRestoreRuns === 1 ? "" : "s"} deleted`,
+        `${data.trimmedLogs + data.trimmedRestoreLogs} log${data.trimmedLogs + data.trimmedRestoreLogs === 1 ? "" : "s"} trimmed`,
         `${data.deletedAuditRows} audit row${data.deletedAuditRows === 1 ? "" : "s"} pruned`,
       ]
       toast.success(`Maintenance finished in ${Math.round(data.durationMs / 1000)}s`, {

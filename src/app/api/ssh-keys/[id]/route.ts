@@ -114,7 +114,7 @@ export async function PUT(
     } = {};
 
     if (privateKeyContent) {
-      const result = validatePrivateKeyMaterial(privateKeyContent);
+      const result = await validatePrivateKeyMaterial(privateKeyContent);
       if (!result.ok) {
         return fieldError('privateKeyContent', result.message);
       }

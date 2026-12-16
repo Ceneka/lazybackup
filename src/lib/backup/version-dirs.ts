@@ -270,31 +270,26 @@ export async function cleanupLocalVersionDirs(
   retention: VersionRetentionInput,
   options: VersionDirRetentionOptions = {}
 ): Promise<string[]> {
-  try {
-    const expandedBaseDir = path.resolve(expandHome(baseDir));
-    const listing = await listLocalVersionDirs(expandedBaseDir);
-    if (!listing.exists) {
-      console.log(`Directory does not exist, skipping cleanup: ${expandedBaseDir}`);
-      return [];
-    }
-
-    const toDelete = selectVersionDirNamesToDeleteByPolicy(
-      listing.names,
-      retention,
-      options
-    );
-    const deleted: string[] = [];
-
-    for (const dir of toDelete) {
-      const fullPath = path.join(expandedBaseDir, dir);
-      console.log(`Deleting old backup version: ${dir}`);
-      await fs.rm(fullPath, { recursive: true, force: true });
-      deleted.push(fullPath);
-    }
-
-    return deleted;
-  } catch (error) {
-    console.error(`Error cleaning up old backup versions: ${error}`);
+  const expandedBaseDir = path.resolve(expandHome(baseDir));
+  const listing = await listLocalVersionDirs(expandedBaseDir);
+  if (!listing.exists) {
+    console.log(`Directory does not exist, skipping cleanup: ${expandedBaseDir}`);
     return [];
   }
+
+  const toDelete = selectVersionDirNamesToDeleteByPolicy(
+    listing.names,
+    retention,
+    options
+  );
+  const deleted: string[] = [];
+
+  for (const dir of toDelete) {
+    const fullPath = path.join(expandedBaseDir, dir);
+    console.log(`Deleting old backup version: ${dir}`);
+    await fs.rm(fullPath, { recursive: true, force: true });
+    deleted.push(fullPath);
+  }
+
+  return deleted;
 }

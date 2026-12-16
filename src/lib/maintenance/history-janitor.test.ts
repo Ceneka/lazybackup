@@ -5,7 +5,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import * as schema from '@/lib/db/schema';
-import { backupHistory } from '@/lib/db/schema';
+import { backupHistory, restoreRuns } from '@/lib/db/schema';
 import { sql } from 'drizzle-orm';
 import { runMaintenancePass, type MaintenanceDatabase } from './history-janitor';
 import { LOG_OUTPUT_TRIM_CHARS } from './plan';
@@ -52,6 +52,19 @@ async function makeDb(): Promise<TestDb> {
     CREATE TABLE audit_log (
       id TEXT PRIMARY KEY NOT NULL,
       created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+    CREATE TABLE restore_runs (
+      id TEXT PRIMARY KEY NOT NULL,
+      history_id TEXT,
+      config_id TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      target_summary TEXT,
+      start_time INTEGER NOT NULL,
+      end_time INTEGER,
+      status TEXT NOT NULL,
+      error_message TEXT,
+      log_output TEXT,
+      triggered_by TEXT
     );
   `);
   const database = drizzle(client, { schema }) as MaintenanceDatabase;
@@ -108,8 +121,36 @@ async function insertHistory(
   `)
 }
 
+async function insertRestoreRun(
+  database: MaintenanceDatabase,
+  values: {
+    id: string;
+    configId: string;
+    status?: 'running' | 'success' | 'failed';
+    daysOld?: number;
+    logOutput?: string | null;
+  }
+) {
+  const startTime = daysAgo(values.daysOld ?? 60);
+  const startSeconds = Math.floor(startTime.getTime() / 1000);
+  const endSeconds = values.status === 'running' ? null : startSeconds + 60;
+  await database.run(sql`
+    insert into restore_runs (
+      id, config_id, source_type, start_time, end_time, status, log_output
+    ) values (
+      ${values.id}, ${values.configId}, ${'path'}, ${startSeconds}, ${endSeconds},
+      ${values.status ?? 'failed'}, ${values.logOutput ?? null}
+    )
+  `)
+}
+
 async function remainingIds(database: MaintenanceDatabase): Promise<string[]> {
   const rows = await database.select({ id: backupHistory.id }).from(backupHistory);
+  return rows.map((row) => row.id).sort();
+}
+
+async function remainingRestoreIds(database: MaintenanceDatabase): Promise<string[]> {
+  const rows = await database.select({ id: restoreRuns.id }).from(restoreRuns);
   return rows.map((row) => row.id).sort();
 }
 
@@ -332,6 +373,111 @@ describe('runMaintenancePass - log trimming', () => {
 
     const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
     expect(result.trimmedLogs).toBe(0);
+  });
+});
+
+describe('runMaintenancePass - restore runs', () => {
+  test('prunes old finished restore runs beyond the keep floor', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    await insertRestoreRun(database, { id: 'old-failed-1', configId: 'cfg-1', daysOld: 120 });
+    await insertRestoreRun(database, { id: 'old-failed-2', configId: 'cfg-1', daysOld: 90 });
+    await insertRestoreRun(database, { id: 'old-failed-3', configId: 'cfg-1', daysOld: 80 });
+    await insertRestoreRun(database, { id: 'fresh-failed', configId: 'cfg-1', daysOld: 2 });
+
+    const result = await pass(database, { retentionDays: 30, keepPerBackup: 2 });
+
+    expect(result.deletedRestoreRuns).toBe(2);
+    expect(result.checkpointed).toBe(true);
+    // newest two (fresh-failed, old-failed-3) survive by rank
+    expect(await remainingRestoreIds(database)).toEqual(
+      ['fresh-failed', 'old-failed-3'].sort()
+    );
+  });
+
+  test('never deletes running restores or the latest successful restore per config', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    await insertConfig(database, 'cfg-2');
+    await insertRestoreRun(database, {
+      id: 'success-older',
+      configId: 'cfg-1',
+      status: 'success',
+      daysOld: 150,
+    });
+    await insertRestoreRun(database, {
+      id: 'success-latest',
+      configId: 'cfg-1',
+      status: 'success',
+      daysOld: 120,
+    });
+    await insertRestoreRun(database, { id: 'later-failed', configId: 'cfg-1', daysOld: 100 });
+    await insertRestoreRun(database, {
+      id: 'cfg2-success-latest',
+      configId: 'cfg-2',
+      status: 'success',
+      daysOld: 130,
+    });
+    await insertRestoreRun(database, {
+      id: 'running-old',
+      configId: 'cfg-2',
+      status: 'running',
+      daysOld: 200,
+    });
+
+    const result = await pass(database, { retentionDays: 30, keepPerBackup: 0 });
+
+    expect(result.deletedRestoreRuns).toBe(2);
+    expect(await remainingRestoreIds(database)).toEqual(
+      ['cfg2-success-latest', 'success-latest', 'running-old'].sort()
+    );
+  });
+
+  test('retention 0 keeps every restore row', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    await insertRestoreRun(database, { id: 'old', configId: 'cfg-1', daysOld: 400 });
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+
+    expect(result.deletedRestoreRuns).toBe(0);
+    expect(await remainingRestoreIds(database)).toEqual(['old']);
+  });
+});
+
+describe('runMaintenancePass - restore log trimming', () => {
+  test('keeps the last 16K of restore logs older than 30 days', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    const tail = 'r'.repeat(LOG_OUTPUT_TRIM_CHARS);
+    await insertRestoreRun(database, {
+      id: 'old-restore',
+      configId: 'cfg-1',
+      status: 'success',
+      daysOld: 60,
+      logOutput: `head\n${'b'.repeat(5000)}${tail}`,
+    });
+    await insertRestoreRun(database, {
+      id: 'fresh-restore',
+      configId: 'cfg-1',
+      status: 'failed',
+      daysOld: 1,
+      logOutput: 'a'.repeat(LOG_OUTPUT_TRIM_CHARS + 500),
+    });
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+
+    expect(result.trimmedRestoreLogs).toBe(1);
+    const rows = await database
+      .select({ id: restoreRuns.id, logOutput: restoreRuns.logOutput })
+      .from(restoreRuns);
+    const byId = new Map(rows.map((row) => [row.id, row.logOutput]));
+    const trimmed = byId.get('old-restore');
+    expect(trimmed?.startsWith('…[truncated ')).toBe(true);
+    expect(trimmed?.endsWith(tail)).toBe(true);
+    expect(trimmed?.length).toBeGreaterThan(LOG_OUTPUT_TRIM_CHARS);
+    expect(trimmed?.length).toBeLessThan(LOG_OUTPUT_TRIM_CHARS + 128);
+    expect(byId.get('fresh-restore')?.length).toBe(LOG_OUTPUT_TRIM_CHARS + 500);
   });
 });
 

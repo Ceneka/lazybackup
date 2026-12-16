@@ -1513,7 +1513,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         console.log(`Running pre-backup commands for ${config.name}`);
         const ssh = sourceSsh;
         executePreBackupCommand = async (command) => {
-          const result = await ssh.execCommand(command);
+          const result = await ssh.execCommand(command, { signal });
           return { stdout: result.stdout || '', stderr: result.stderr || '', code: result.code };
         };
       } else {
@@ -2416,6 +2416,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const uploaded = await uploadDirectory(s3DestProfile, localSource, s3DestinationPrefix, {
         bandwidthLimitKbps,
         signal,
+        excludePatterns,
       });
       usedMethod = 'local-s3';
       artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
@@ -2560,6 +2561,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         const uploaded = await uploadDirectory(s3DestProfile, relayDir, s3DestinationPrefix, {
           bandwidthLimitKbps,
           signal,
+          excludePatterns,
         });
         usedMethod = 's3-s3';
         artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);

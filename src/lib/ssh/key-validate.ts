@@ -1,9 +1,12 @@
-import { execFileSync } from 'child_process';
-import { promises as fs, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { execFile } from 'child_process';
+import { promises as fs } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
+import { promisify } from 'util';
 import { z } from 'zod';
 import { resolveSystemKeyPath } from '@/lib/ssh';
+
+const execFileAsync = promisify(execFile);
 
 /**
  * Write-time validation for SSH credential material.
@@ -87,7 +90,9 @@ function looksLikePublicKey(text: string): boolean {
  * disk for longer than the check: `ssh-keygen -y -f` accepts the key only when
  * it can derive the public key (no passphrase prompt; encrypted keys fail).
  */
-export function validatePrivateKeyMaterial(content: string): KeyValidationResult {
+export async function validatePrivateKeyMaterial(
+  content: string
+): Promise<KeyValidationResult> {
   const text = normalizeKeyText(content);
   if (!text) {
     return { ok: false, message: 'Private key is empty' };
@@ -146,7 +151,7 @@ export async function validatePrivateKeyPath(
     };
   }
 
-  const result = validatePrivateKeyMaterial(content);
+  const result = await validatePrivateKeyMaterial(content);
   if (!result.ok) {
     return { ok: false, message: `Private key file ${target}: ${result.message}` };
   }
@@ -159,7 +164,7 @@ export async function validateSshKeyMaterial(key: {
   privateKeyPath?: string | null;
 }): Promise<KeyValidationResult> {
   if (key.privateKeyContent?.trim()) {
-    return validatePrivateKeyMaterial(key.privateKeyContent);
+    return await validatePrivateKeyMaterial(key.privateKeyContent);
   }
   if (key.privateKeyPath?.trim()) {
     return validatePrivateKeyPath(key.privateKeyPath);
@@ -207,7 +212,7 @@ export async function validateServerCredentials(input: {
   }
 
   if (privateKey) {
-    const result = validatePrivateKeyMaterial(privateKey);
+    const result = await validatePrivateKeyMaterial(privateKey);
     if (!result.ok) {
       return { ok: false, field: 'privateKey', message: result.message };
     }
@@ -227,16 +232,15 @@ export async function validateServerCredentials(input: {
  * `ssh-keygen -y -f` accepts the key only when it can derive the public key
  * (no passphrase prompt — stdin is ignored, so encrypted keys fail fast).
  */
-function validateWithSshKeygen(text: string): KeyValidationResult {
-  const dir = mkdtempSync(path.join(tmpdir(), 'lazybackup-key-check-'));
+async function validateWithSshKeygen(text: string): Promise<KeyValidationResult> {
+  const dir = await fs.mkdtemp(path.join(tmpdir(), 'lazybackup-key-check-'));
   const keyPath = path.join(dir, 'key');
   try {
-    writeFileSync(keyPath, `${text}\n`, { mode: 0o600 });
+    await fs.writeFile(keyPath, `${text}\n`, { mode: 0o600 });
     // `-P ''` makes ssh-keygen fail immediately on an encrypted key instead of
     // prompting for a passphrase (which can block on /dev/tty).
-    execFileSync('ssh-keygen', ['-y', '-f', keyPath, '-P', ''], {
+    await execFileAsync('ssh-keygen', ['-y', '-f', keyPath, '-P', ''], {
       timeout: SSH_KEYGEN_TIMEOUT_MS,
-      stdio: ['ignore', 'pipe', 'pipe'],
     });
     return { ok: true };
   } catch (error) {
@@ -260,6 +264,6 @@ function validateWithSshKeygen(text: string): KeyValidationResult {
       message: 'Private key is not valid: ssh-keygen could not read it',
     };
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }

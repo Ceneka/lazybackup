@@ -84,12 +84,15 @@ Long-running instances stay small without losing anything restorable:
   whose files were removed by version/file retention. A run with a live
   artifact, a `running` run, a Bro Space delivery still waiting for its ACK, the
   latest successful run of each backup, and a linked copy's parent run are
-  never deleted.
+  never deleted. Old finished restore attempts are pruned with the same age and
+  keep floor, always keeping the latest successful restore per backup.
 - **Log trimming**: logs older than 30 days keep only their last 16 KB (same
-  truncation marker as the 512 KB per-run cap).
+  truncation marker as the 512 KB per-run cap), for both backup history and
+  restore attempts.
 - **Clean up now** runs a pass immediately and reports how many history rows,
-  logs and audit rows it handled. Each pass also prunes the audit log after 180
-  days, checkpoints the WAL, and runs `VACUUM` when the freelist is worth it.
+  restore runs, logs and audit rows it handled. Each pass also prunes the audit
+  log after 180 days, checkpoints the WAL, and runs `VACUUM` when the freelist
+  is worth it.
 - **Crash leftovers** are swept at startup: plaintext temps in the host temp
   directory and aborted `.partial` archives under `BACKUP_STORAGE_PATH`, only
   when older than an hour and never following symlinks.

@@ -52,7 +52,7 @@ export async function GET(
 
     // A row saved before write-time validation may hold junk; report it as a
     // client error instead of letting ssh-keygen throw a 500.
-    const keyCheck = validatePrivateKeyMaterial(privateKey);
+    const keyCheck = await validatePrivateKeyMaterial(privateKey);
     if (!keyCheck.ok) {
       return NextResponse.json(
         {

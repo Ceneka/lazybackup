@@ -45,32 +45,32 @@ function generateKey(options: { passphrase?: string } = {}): GeneratedKey {
 const runKeygenTest = sshKeygenAvailable ? test : test.skip;
 
 describe('validatePrivateKeyMaterial', () => {
-  runKeygenTest('accepts a real ed25519 private key', () => {
+  runKeygenTest('accepts a real ed25519 private key', async () => {
     const key = generateKey();
     try {
       const content = readFileSync(key.privateKeyPath, 'utf8');
-      expect(validatePrivateKeyMaterial(content)).toEqual({ ok: true });
+      expect(await validatePrivateKeyMaterial(content)).toEqual({ ok: true });
     } finally {
       rmSync(key.dir, { recursive: true, force: true });
     }
   });
 
-  runKeygenTest('accepts literal \\n escapes as stored by JSON clients', () => {
+  runKeygenTest('accepts literal \\n escapes as stored by JSON clients', async () => {
     const key = generateKey();
     try {
       const content = readFileSync(key.privateKeyPath, 'utf8');
       const escaped = content.trim().replace(/\n/g, '\\n');
-      expect(validatePrivateKeyMaterial(escaped)).toEqual({ ok: true });
+      expect(await validatePrivateKeyMaterial(escaped)).toEqual({ ok: true });
     } finally {
       rmSync(key.dir, { recursive: true, force: true });
     }
   });
 
-  runKeygenTest('rejects a public key in the private key field', () => {
+  runKeygenTest('rejects a public key in the private key field', async () => {
     const key = generateKey();
     try {
       const publicKey = readFileSync(key.publicKeyPath, 'utf8');
-      const result = validatePrivateKeyMaterial(publicKey);
+      const result = await validatePrivateKeyMaterial(publicKey);
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.message).toMatch(/public key/i);
@@ -80,11 +80,11 @@ describe('validatePrivateKeyMaterial', () => {
     }
   });
 
-  runKeygenTest('rejects a passphrase-protected key with a clear message', () => {
+  runKeygenTest('rejects a passphrase-protected key with a clear message', async () => {
     const key = generateKey({ passphrase: 'correct horse battery staple' });
     try {
       const content = readFileSync(key.privateKeyPath, 'utf8');
-      const result = validatePrivateKeyMaterial(content);
+      const result = await validatePrivateKeyMaterial(content);
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.message).toMatch(/passphrase/i);
@@ -94,38 +94,38 @@ describe('validatePrivateKeyMaterial', () => {
     }
   });
 
-  test('rejects empty content', () => {
-    expect(validatePrivateKeyMaterial('')).toEqual({
+  test('rejects empty content', async () => {
+    expect(await validatePrivateKeyMaterial('')).toEqual({
       ok: false,
       message: 'Private key is empty',
     });
-    expect(validatePrivateKeyMaterial('   \n\t ').ok).toBe(false);
+    expect((await validatePrivateKeyMaterial('   \n\t ')).ok).toBe(false);
   });
 
-  test('rejects arbitrary text', () => {
-    const result = validatePrivateKeyMaterial('not a key');
+  test('rejects arbitrary text', async () => {
+    const result = await validatePrivateKeyMaterial('not a key');
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.message).toMatch(/not valid/i);
     }
   });
 
-  test('rejects a truncated PEM block', () => {
+  test('rejects a truncated PEM block', async () => {
     const truncated = [
       '-----BEGIN OPENSSH PRIVATE KEY-----',
       'AAAA',
       '-----END OPENSSH PRIVATE KEY-----',
     ].join('\n');
-    expect(validatePrivateKeyMaterial(truncated).ok).toBe(false);
+    expect((await validatePrivateKeyMaterial(truncated)).ok).toBe(false);
   });
 
-  test('rejects a truncated RSA PEM header without a body', () => {
+  test('rejects a truncated RSA PEM header without a body', async () => {
     const truncated = [
       '-----BEGIN RSA PRIVATE KEY-----',
       'MIIEowIBAAKCAQEA',
       '-----END RSA PRIVATE KEY-----',
     ].join('\n');
-    expect(validatePrivateKeyMaterial(truncated).ok).toBe(false);
+    expect((await validatePrivateKeyMaterial(truncated)).ok).toBe(false);
   });
 });
 
