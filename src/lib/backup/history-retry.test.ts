@@ -104,6 +104,7 @@ async function getRow(id: string) {
       status: true,
       retryState: true,
       retryAt: true,
+      retryAttempt: true,
       recoveredByHistoryId: true,
     },
   });
@@ -128,6 +129,22 @@ afterAll(async () => {
   else process.env.DATABASE_URL = previousDatabaseUrl;
   client.close();
   await fs.rm(dir, { recursive: true, force: true });
+});
+
+describe('createBackupHistoryEntry retry attempt', () => {
+  test('persists the retry number on retry runs and leaves it null otherwise', async () => {
+    const configId = await createConfig();
+    const retryRow = await history.createBackupHistoryEntry(configId, {
+      backupName: 'Nightly',
+      retryAttempt: 2,
+    });
+    const originalRow = await history.createBackupHistoryEntry(configId, {
+      backupName: 'Nightly',
+    });
+
+    expect((await getRow(retryRow.id))?.retryAttempt).toBe(2);
+    expect((await getRow(originalRow.id))?.retryAttempt).toBeNull();
+  });
 });
 
 describe('updateBackupHistoryFailure retry deferral', () => {

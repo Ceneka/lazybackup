@@ -816,6 +816,11 @@ export async function runMigration() {
         sql`ALTER TABLE backup_history ADD COLUMN recovered_by_history_id TEXT`
       );
     }
+    if (!retryStateColumns.includes('retry_attempt')) {
+      await db.run(
+        sql`ALTER TABLE backup_history ADD COLUMN retry_attempt INTEGER`
+      );
+    }
 
     // --- dedup: content-defined chunk deduplication at the destination ---
     // Destination-side flag; peer and instance destinations are rejected by

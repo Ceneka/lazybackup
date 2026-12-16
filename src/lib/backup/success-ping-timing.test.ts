@@ -65,6 +65,7 @@ describe('success ping timing for peer deliveries', () => {
         transfer_mode_reason TEXT,
         retry_state TEXT,
         retry_at INTEGER,
+        retry_attempt INTEGER,
         recovered_by_history_id TEXT
       )
     `);

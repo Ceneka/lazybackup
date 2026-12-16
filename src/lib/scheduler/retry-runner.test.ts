@@ -1,8 +1,13 @@
 import { describe, expect, test } from 'bun:test'
-import type { LookupRetryState } from '@/lib/backup/retry-state'
+import type {
+  LookupRetryState,
+  PersistedActiveRetryFailure,
+} from '@/lib/backup/retry-state'
 import { SCHEDULED_RETRY_BACKOFF_MS } from './retry-policy'
 import {
   ScheduledRetryController,
+  STARTUP_RETRY_STAGGER_MS,
+  STARTUP_RETRY_START_DELAY_MS,
   type FailedRunOutcome,
   type RetryConfigRow,
   type RetryEnqueueInput,
@@ -20,17 +25,23 @@ type Timer = { fn: () => void; ms: number }
 function harness(over: {
   retries?: number
   configs?: Map<string, RetryConfigRow | null>
-  newerRuns?: boolean | (() => boolean)
+  newerRuns?:
+    | boolean
+    | ((configId?: string, after?: Date) => boolean)
   retryStates?: Map<string, LookupRetryState>
   enqueueAllowed?: boolean
+  persisted?: PersistedActiveRetryFailure[]
+  queued?: boolean | (() => boolean)
+  now?: Date
 } = {}) {
   const timers: Timer[] = []
   const enqueued: RetryEnqueueInput[] = []
   const logs: string[] = []
   const scheduled: Array<{ historyId: string; retryAt: Date }> = []
   const finalized: RetryFinalizeInput[] = []
+  const exhaustedRows: string[] = []
   const retryStates = over.retryStates ?? new Map<string, LookupRetryState>()
-  const now = new Date('2026-12-12T10:05:00.000Z')
+  const now = over.now ?? new Date('2026-12-12T10:05:00.000Z')
   const configs =
     over.configs ??
     new Map<string, RetryConfigRow | null>([
@@ -40,9 +51,9 @@ function harness(over: {
   const controller = new ScheduledRetryController({
     loadRetriesAllowed: async () => over.retries ?? 3,
     loadConfig: async (id) => configs.get(id),
-    hasNewerRun: async () =>
+    hasNewerRun: async (configId, after) =>
       typeof over.newerRuns === 'function'
-        ? over.newerRuns()
+        ? over.newerRuns(configId, after)
         : (over.newerRuns ?? false),
     enqueue: (item) => {
       if (over.enqueueAllowed === false) return false
@@ -56,6 +67,12 @@ function harness(over: {
       finalized.push(input)
     },
     lookupRetryState: async (historyId) => retryStates.get(historyId) ?? 'pending',
+    loadPersistedRetryFailures: async () => over.persisted ?? [],
+    exhaustRetryRows: async (historyIds) => {
+      exhaustedRows.push(...historyIds)
+    },
+    isQueuedOrRunning: () =>
+      typeof over.queued === 'function' ? over.queued() : (over.queued ?? false),
     now: () => now,
     setTimer: (fn, ms) => {
       const timer: Timer = {
@@ -84,8 +101,26 @@ function harness(over: {
     configs,
     scheduled,
     finalized,
+    exhaustedRows,
     retryStates,
     now,
+  }
+}
+
+function persisted(
+  historyId: string,
+  over: Partial<PersistedActiveRetryFailure> = {}
+): PersistedActiveRetryFailure {
+  return {
+    historyId,
+    configId: 'cfg-1',
+    startedAt: new Date('2026-12-12T10:00:00.000Z'),
+    endedAt: new Date('2026-12-12T10:00:05.000Z'),
+    errorMessage: 'ssh: connection timed out',
+    retryState: 'pending',
+    retryAt: null,
+    retryAttempts: 0,
+    ...over,
   }
 }
 
@@ -586,5 +621,261 @@ describe('ScheduledRetryController', () => {
       notify: true,
       forceExhausted: true,
     })
+  })
+})
+
+describe('ScheduledRetryController startup resume', () => {
+  test('re-arms a future scheduled retry_at for the remaining delay and resumes the chain attempt', async () => {
+    const now = new Date('2026-12-12T10:05:00.000Z')
+    const retryAt = new Date('2026-12-12T10:15:00.000Z')
+    const { controller, timers, enqueued, scheduled, finalized } = harness({
+      now,
+      persisted: [
+        persisted('h2', {
+          retryState: 'scheduled',
+          retryAt,
+          retryAttempts: 1,
+          startedAt: new Date('2026-12-12T10:01:00.000Z'),
+        }),
+      ],
+    })
+
+    const summary = await controller.resumePersistedRetries()
+    expect(summary).toEqual({ resumed: 1, finalized: 0, exhaustedOlder: 0 })
+    expect(timers.map((timer) => timer.ms)).toEqual([
+      retryAt.getTime() - now.getTime(),
+    ])
+    expect(scheduled).toHaveLength(0)
+    expect(finalized).toHaveLength(0)
+    expect(enqueued).toHaveLength(0)
+
+    timers[0]!.fn()
+    await flush()
+    expect(enqueued).toEqual([
+      {
+        configId: 'cfg-1',
+        name: 'Nightly',
+        reason: 'retry',
+        retryAttempt: 2,
+        retryTotal: 3,
+        retryOfHistoryId: 'h2',
+      },
+    ])
+  })
+
+  test('queues overdue scheduled and pending retries soon with a per-config stagger', async () => {
+    const now = new Date('2026-12-12T10:05:00.000Z')
+    const configs = new Map<string, RetryConfigRow | null>([
+      ['cfg-1', { id: 'cfg-1', name: 'One', enabled: true }],
+      ['cfg-2', { id: 'cfg-2', name: 'Two', enabled: true }],
+    ])
+    const { controller, timers, scheduled, finalized, enqueued } = harness({
+      now,
+      configs,
+      persisted: [
+        persisted('old', {
+          configId: 'cfg-1',
+          retryState: 'scheduled',
+          retryAt: new Date('2026-12-12T10:02:00.000Z'),
+          startedAt: new Date('2026-12-12T09:50:00.000Z'),
+        }),
+        persisted('pending', {
+          configId: 'cfg-2',
+          retryState: 'pending',
+          startedAt: new Date('2026-12-12T10:00:00.000Z'),
+        }),
+      ],
+    })
+
+    const summary = await controller.resumePersistedRetries()
+    expect(summary).toEqual({ resumed: 2, finalized: 0, exhaustedOlder: 0 })
+    expect(timers.map((timer) => timer.ms)).toEqual([
+      STARTUP_RETRY_START_DELAY_MS,
+      STARTUP_RETRY_START_DELAY_MS + STARTUP_RETRY_STAGGER_MS,
+    ])
+    expect(scheduled).toEqual([
+      {
+        historyId: 'old',
+        retryAt: new Date(now.getTime() + STARTUP_RETRY_START_DELAY_MS),
+      },
+      {
+        historyId: 'pending',
+        retryAt: new Date(
+          now.getTime() +
+            STARTUP_RETRY_START_DELAY_MS +
+            STARTUP_RETRY_STAGGER_MS
+        ),
+      },
+    ])
+    expect(finalized).toHaveLength(0)
+
+    timers[0]!.fn()
+    await flush()
+    expect(enqueued.map((item) => item.retryOfHistoryId)).toEqual(['old'])
+    timers[0]!.fn()
+    await flush()
+    expect(enqueued.map((item) => item.retryOfHistoryId)).toEqual([
+      'old',
+      'pending',
+    ])
+  })
+
+  test('resolves disabled, deleted, newer-run, exhausted, expired and non-retryable rows exhausted with one alert each', async () => {
+    const now = new Date('2026-12-12T10:05:00.000Z')
+    const configs = new Map<string, RetryConfigRow | null>([
+      ['disabled', { id: 'disabled', name: 'Off', enabled: false }],
+      ['deleted', null],
+      ['older-run', { id: 'older-run', name: 'Newer', enabled: true }],
+      ['exhausted', { id: 'exhausted', name: 'Spent', enabled: true }],
+      ['expired', { id: 'expired', name: 'Old', enabled: true }],
+      ['fatal', { id: 'fatal', name: 'Fatal', enabled: true }],
+      ['cancelled', { id: 'cancelled', name: 'Cancelled', enabled: true }],
+    ])
+    const { controller, timers, finalized, logs } = harness({
+      now,
+      retries: 3,
+      configs,
+      newerRuns: (configId) => configId === 'older-run',
+      persisted: [
+        persisted('h-disabled', { configId: 'disabled' }),
+        persisted('h-deleted', { configId: 'deleted' }),
+        persisted('h-newer', {
+          configId: 'older-run',
+          startedAt: new Date('2026-12-12T09:00:00.000Z'),
+        }),
+        persisted('h-spent', {
+          configId: 'exhausted',
+          retryAttempts: 3,
+        }),
+        persisted('h-old', {
+          configId: 'expired',
+          startedAt: new Date('2026-12-10T10:00:00.000Z'),
+          endedAt: new Date('2026-12-10T10:01:00.000Z'),
+          retryAttempts: 1,
+        }),
+        persisted('h-fatal', {
+          configId: 'fatal',
+          errorMessage: 'Password-only SSH server cannot transfer',
+        }),
+        persisted('h-cancelled', {
+          configId: 'cancelled',
+          errorMessage: 'Cancelled by user',
+        }),
+      ],
+    })
+
+    const first = await controller.resumePersistedRetries()
+    expect(first.finalized).toBe(7)
+    expect(timers).toHaveLength(0)
+    expect(finalized).toHaveLength(7)
+    expect(finalized.map((item) => item.historyId).sort()).toEqual([
+      'h-cancelled',
+      'h-deleted',
+      'h-disabled',
+      'h-fatal',
+      'h-newer',
+      'h-old',
+      'h-spent',
+    ])
+    for (const item of finalized) {
+      expect(item.notify).toBe(true)
+      expect(item.forceExhausted).toBe(true)
+    }
+    expect(finalized.find((item) => item.historyId === 'h-spent')?.retryAttempts).toBe(3)
+    expect(finalized.find((item) => item.historyId === 'h-old')?.retryAttempts).toBe(1)
+    expect(logs.some((line) => line.includes('expired'))).toBe(true)
+
+    // Idempotent: a second call neither re-arms timers nor alerts again.
+    const second = await controller.resumePersistedRetries()
+    expect(second).toEqual({ resumed: 0, finalized: 0, exhaustedOlder: 0 })
+    expect(timers).toHaveLength(0)
+    expect(finalized).toHaveLength(7)
+  })
+
+  test('newer-run resolution is silent when the row was already recovered', async () => {
+    const retryStates = new Map<string, LookupRetryState>([
+      ['h1', 'recovered'],
+    ])
+    const { controller, finalized } = harness({
+      newerRuns: true,
+      retryStates,
+      persisted: [persisted('h1')],
+    })
+
+    await controller.resumePersistedRetries()
+    expect(finalized).toHaveLength(0)
+  })
+
+  test('only the newest active row per config resumes; older active rows are exhausted silently', async () => {
+    const configs = new Map<string, RetryConfigRow | null>([
+      ['cfg-1', { id: 'cfg-1', name: 'Nightly', enabled: true }],
+    ])
+    const { controller, timers, finalized, exhaustedRows, scheduled } = harness({
+      configs,
+      persisted: [
+        persisted('h-old', {
+          startedAt: new Date('2026-12-12T09:00:00.000Z'),
+          retryState: 'scheduled',
+          retryAt: new Date('2026-12-12T10:10:00.000Z'),
+        }),
+        persisted('h-new', {
+          startedAt: new Date('2026-12-12T10:00:00.000Z'),
+          retryAttempts: 1,
+        }),
+      ],
+    })
+
+    const summary = await controller.resumePersistedRetries()
+    expect(summary).toEqual({
+      resumed: 1,
+      finalized: 0,
+      exhaustedOlder: 1,
+    })
+    expect(exhaustedRows).toEqual(['h-old'])
+    expect(finalized).toHaveLength(0)
+    expect(scheduled).toEqual([
+      {
+        historyId: 'h-new',
+        retryAt: new Date(
+          new Date('2026-12-12T10:05:00.000Z').getTime() +
+            STARTUP_RETRY_START_DELAY_MS
+        ),
+      },
+    ])
+    expect(timers).toHaveLength(1)
+  })
+
+  test('resuming twice does not duplicate timers, enqueues or webhooks', async () => {
+    const { controller, timers, finalized, scheduled, enqueued } = harness({
+      persisted: [persisted('h1')],
+    })
+
+    await controller.resumePersistedRetries()
+    await controller.resumePersistedRetries()
+    expect(timers).toHaveLength(1)
+    expect(scheduled).toHaveLength(1)
+    expect(finalized).toHaveLength(0)
+
+    timers[0]!.fn()
+    await flush()
+    expect(enqueued).toHaveLength(1)
+  })
+
+  test('a retry that loses to a queued catch-up/scheduled run yields without alerting', async () => {
+    const { controller, timers, finalized, enqueued, logs } = harness({
+      queued: true,
+      enqueueAllowed: false,
+      persisted: [persisted('h1')],
+    })
+
+    await controller.resumePersistedRetries()
+    timers[0]!.fn()
+    await flush()
+
+    expect(enqueued).toHaveLength(0)
+    expect(finalized).toHaveLength(0)
+    expect(
+      logs.some((line) => line.includes('leaving resolution to that run'))
+    ).toBe(true)
   })
 })

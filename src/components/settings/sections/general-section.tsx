@@ -283,7 +283,7 @@ export function GeneralSection() {
               </p>
               <p className="mt-1 text-xs text-muted-foreground">
                 Cancelled runs, disabled backups and configuration errors are
-                not retried. Pending retries are lost on restart.
+                not retried. Pending retries resume after a restart.
               </p>
             </div>
           </div>

@@ -255,6 +255,12 @@ export const backupHistory = sqliteTable('backup_history', {
   retryState: text('retry_state', { enum: ['pending', 'scheduled', 'recovered', 'exhausted'] }),
   /** When the automatic retry is due (scheduled rows only). */
   retryAt: integer('retry_at', { mode: 'timestamp' }),
+  /**
+   * Automatic retry number of this run (1-based) for retry rows: 1 for the
+   * first retry, 2 for the second, etc. Null for scheduled/catch-up/manual
+   * rows. Lets a restarted process resume the chain at the right attempt.
+   */
+  retryAttempt: integer('retry_attempt'),
   /** Successful history row that recovered this failed attempt. */
   recoveredByHistoryId: text('recovered_by_history_id'),
 });

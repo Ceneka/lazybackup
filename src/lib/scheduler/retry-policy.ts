@@ -17,6 +17,12 @@ export const SCHEDULED_RETRY_BACKOFF_MS = [
   45 * 60_000,
 ] as const
 
+/**
+ * A failure older than this is not retried after a restart: a long outage
+ * should not resurrect ancient retry chains (resolve as exhausted + alert).
+ */
+export const MAX_SCHEDULED_RETRY_AGE_MS = 24 * 60 * 60 * 1000
+
 export type ScheduledRunReason = Extract<
   RunQueueReason,
   'schedule' | 'catch-up' | 'retry'
@@ -29,6 +35,7 @@ export type RetryBlockReason =
   | 'disabled'
   | 'deleted'
   | 'newer-run'
+  | 'expired'
   | 'non-retryable'
 
 export type RetryDecision =
@@ -46,6 +53,10 @@ export type RetryDecisionInput = {
   configState?: RetryConfigState
   /** Another run of this config already started after the failed one. */
   newerRunStarted?: boolean
+  /** Age of the failed attempt (used when resuming persisted chains). */
+  failureAgeMs?: number
+  /** Maximum age allowed for a resumed retry (default 24 h). */
+  maxRetryAgeMs?: number
 }
 
 /**
@@ -117,6 +128,14 @@ export function decideScheduledRetry(input: RetryDecisionInput): RetryDecision {
     return { retry: false, reason: 'cancelled' }
   }
   if (input.newerRunStarted) return { retry: false, reason: 'newer-run' }
+  const maxAge = input.maxRetryAgeMs ?? MAX_SCHEDULED_RETRY_AGE_MS
+  if (
+    input.failureAgeMs !== undefined &&
+    Number.isFinite(input.failureAgeMs) &&
+    input.failureAgeMs > maxAge
+  ) {
+    return { retry: false, reason: 'expired' }
+  }
   if (isNonRetryableFailure(input.errorMessage)) {
     return { retry: false, reason: 'non-retryable' }
   }

@@ -64,24 +64,6 @@ export async function registerNode(): Promise<void> {
     );
   }
 
-  // Retry timers live in process memory: a restart orphans pending/scheduled
-  // failures. Resolve them as exhausted and alert once per config (newest
-  // failure < 24 h) so no deferred failure disappears silently.
-  const { reconcileOrphanedRetryFailures } = await import(
-    './lib/backup/retry-state'
-  );
-  const orphanedRetries = await reconcileOrphanedRetryFailures().catch(
-    (error) => {
-      console.error('❌ Failed to reconcile orphaned retry failures:', error);
-      return { marked: 0, notified: 0 };
-    }
-  );
-  if (orphanedRetries.marked > 0) {
-    console.log(
-      `⚠️ Resolved ${orphanedRetries.marked} orphaned retry failure(s) (${orphanedRetries.notified} failure alert(s) sent)`
-    );
-  }
-
   // Restores run in this process too: a restart leaves `running` rows behind.
   const { markInterruptedRestoreRuns } = await import(
     './lib/backup/restore-runs'
@@ -119,6 +101,27 @@ export async function registerNode(): Promise<void> {
     console.log(`🧹 Removed ${swept} stale peer upload temp dir(s)`);
   }
   await initializeScheduler();
+  // Retry timers live in process memory: resume pending/scheduled chains
+  // persisted in backup_history before catch-up starts. Future retries re-arm;
+  // overdue/pending ones retry soon through the same run queue.
+  const { resumeScheduledRetriesAtStartup } = await import(
+    './lib/scheduler/run-queue-service'
+  );
+  const resumedRetries = await resumeScheduledRetriesAtStartup().catch(
+    (error) => {
+      console.error('❌ Failed to resume persisted retries:', error);
+      return { resumed: 0, finalized: 0, exhaustedOlder: 0 };
+    }
+  );
+  if (
+    resumedRetries.resumed > 0 ||
+    resumedRetries.finalized > 0 ||
+    resumedRetries.exhaustedOlder > 0
+  ) {
+    console.log(
+      `🔁 Retry resume: ${resumedRetries.resumed} resumed, ${resumedRetries.finalized} resolved${resumedRetries.exhaustedOlder > 0 ? `, ${resumedRetries.exhaustedOlder} older row(s) exhausted` : ''}`
+    );
+  }
   // Daily history janitor: retention for old finished runs, log trimming,
   // WAL checkpoint and an occasional VACUUM. First pass ~5 min after boot.
   const { startMaintenanceJanitor } = await import('./lib/maintenance/janitor');

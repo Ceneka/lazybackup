@@ -93,6 +93,14 @@ export class RunQueue {
     return true
   }
 
+  /** True when this config is waiting in the queue or running from it. */
+  has(configId: string): boolean {
+    return (
+      this.active.has(configId) ||
+      this.queue.some((item) => item.configId === configId)
+    )
+  }
+
   /** Configs waiting for a slot, oldest first. */
   snapshot(): QueuedRunSnapshot[] {
     return this.queue.map((item) => ({
