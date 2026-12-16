@@ -1,0 +1,363 @@
+# Deduplicated storage
+
+Opt-in per backup with **Deduplicate storage** (API field `enableDedup`). Instead
+of writing a fresh copy of the archive on every run, LazyBackup splits the
+packed archive into content-defined chunks and stores each chunk once under
+`<destination>/.lazybackup-chunks/`. A run writes only the chunks that are not
+already at the destination — grouped into pack files with a small per-pack
+index — plus a small `<archive>.chunks.json` manifest, which becomes the run's
+artifact. Repeated trees, volume tarballs and database dumps with small row
+changes shrink a lot; workloads with scattered random changes in previously
+untouched blocks see little or no gain (the chunk store behaves like a normal
+archive there).
+
+Restore and download rebuild the original `.sql.gz`/`.sqlite.gz`/`.tar.gz`
+archive transparently, so the rest of LazyBackup (restore targets, retargeting,
+versioning, history) works unchanged.
+
+## Scope
+
+- **Destinations:** this host (local), SSH servers, S3 and Bro Space peers.
+  **Not** LazyBackup instance backups. Bro Space destinations are always
+  encrypted; their packs, indexes and manifest are staged/uploaded as separate
+  peer objects with sender-side delivery tracking, whole-pack recall restore
+  and tombstone-based chunk GC (see [Bro Space destinations](#bro-space-destinations)).
+- **Sources:** Docker volumes, database dumps, Git mirrors and path backups. A
+  path backup with dedup is packed as a single `.tar.gz` archive before
+  chunking, so it is no longer a browsable/rsync mirror at the destination
+  (`deleteExtraneous`, `--link-dest` and the unchanged-upload skip do not apply).
+  For folder backups to local or SSH destinations, the standard mirror
+  (hard-linked versions via `--link-dest`) is usually better: each version is
+  browsable and unchanged files are deduplicated per file.
+- **Encryption:** compatible. Each chunk blob is age-encrypted with the active
+  vault key and recovery recipients, and each pack index is age-encrypted to the
+  same recipients (offsets/lengths reveal chunk boundaries). Restore decrypts
+  transparently; a download of an encrypted deduplicated backup returns an
+  `<archive>.age` file, like any other encrypted backup.
+- **Linked copies:** a copy has its own `enableDedup` destination setting and
+  can deduplicate its copy independently.
+- **Server → server:** deduplicated runs always relay through this host.
+- **Key rotation / recipients:** with encryption, chunk ids are derived from
+  the active age identity, the backup config id and the recipient set (active
+  key + recovery recipients). Changing the active vault key or the recovery
+  recipients produces new ids, so deduplication restarts once (old chunks
+  become unreferenced and are collected by GC); older backups stay restorable
+  as long as their key(s) remain in the vault (retired/compromised keys are
+  kept). Adding a recovery recipient re-encrypts new chunks to the full new
+  set, so the recovery key alone can restore new runs.
+- **Limits and paths:** an archive is capped at 4,194,304 chunks, about
+  512 GiB of uncompressed archive content at the 128 KiB average chunk size
+  (landing refuses larger archives; manifests are capped at 512 MiB, each
+  stored chunk blob at 1 MiB, pack indexes at 8 MiB and 65,536 entries, and
+  pack files at 64 MiB). New blobs are grouped into ~16 MiB pack files (sealed
+  at 16 MiB or at the end of the run, so a pack is at most the target plus one
+  blob). With dedup, a server, S3 or peer `destinationPath` must be
+  normalized: no empty, `.` or `..` segments (a leading `/` or `~/` and
+  trailing slashes are fine). Restore derives the store base from the manifest
+  path, so other paths are rejected at save/run time.
+
+## Layout
+
+`<base>` is the backup's destination path (or S3 prefix). Chunks always live at
+the base; the manifest sits where the archive would have landed:
+
+```
+<base>/.lazybackup-chunks/packs/<packId>.pack    # concatenated chunk blobs
+<base>/.lazybackup-chunks/index/<packId>.idx     # plain pack index JSON
+<base>/.lazybackup-chunks/index/<packId>.idx.age # encrypted pack index JSON
+<base>/<archive>.chunks.json                     # manifest (versioning off)
+<base>/<version>/<archive>.chunks.json           # manifest (versioning on)
+```
+
+- `<packId>` is the lowercase SHA-256 of the whole pack file. A pack is the
+  blobs of one landing run concatenated back to back: each plain blob is one
+  complete gzip member of the raw chunk (what a loose `.gz` chunk would be),
+  each encrypted blob is one complete binary age file whose plaintext is that
+  gzip member. Extracting `length` bytes at `offset` yields one blob, and
+  concatenating blobs (decrypted if needed) in manifest order is a valid
+  multi-member `.gz` stream.
+- Each pack has one strict JSON index mapping chunk ids to `[offset, length]`
+  ranges (`index/<packId>.idx` for plain stores, `index/<packId>.idx.age` for
+  encrypted stores: the whole index JSON is age-encrypted to the same
+  recipients as the blobs):
+  `{"format":"lazybackup-chunk-index","version":1,"pack":"<packId>","packSize":123456,"encryption":"none","chunks":[["<id>",0,40123],["<id>",40123,39811]]}`.
+  Offsets are contiguous starting at 0, the last end equals `packSize`, ids are
+  unique within an index, and the index encryption matches its suffix (`none`
+  for `.idx`, `age` for `.idx.age`).
+- Temp files use `packs/.tmp-<rand>` / `index/.tmp-<rand>` and are never
+  listed; GC sweeps stale temps.
+- **Object budget:** each pack costs two objects (`packs/<packId>.pack` and
+  `index/<packId>.idx[.age]`). A typical daily run that adds one pack writes
+  those two plus its small manifest — about 3 objects per run — instead of one
+  object per chunk.
+- Each chunk is the gzip-compressed content-defined piece of the raw archive
+  stream (FastCDC `fastcdc-gear32-v1`, 64 KiB min / 128 KiB average / 512 KiB
+  max). Unencrypted chunk ids are the SHA-256 of the raw chunk bytes;
+  encrypted chunk ids are HMAC-SHA256 with a per-config key derived from the
+  active age identity, so names and ids reveal nothing to the storage provider.
+
+## Manifest format (v2)
+
+The manifest is strict JSON. Only version 2 is accepted; unknown fields, other
+versions or unsafe paths are rejected and make the backup non-restorable.
+
+```json
+{
+  "format": "lazybackup-chunks",
+  "version": 2,
+  "createdAt": "2026-12-16T03:00:00.000Z",
+  "archive": "web.sql.gz",
+  "encoding": "gzip-members",
+  "encryption": null,
+  "chunker": {
+    "algorithm": "fastcdc-gear32-v1",
+    "min": 65536,
+    "avg": 131072,
+    "max": 524288
+  },
+  "store": ".lazybackup-chunks",
+  "packs": ["<packId>", "…"],
+  "chunks": ["ab12cd…", "ef34ab…"],
+  "rawSize": 123456789,
+  "contentSha256": "9f86d0…"
+}
+```
+
+- `archive` — original archive file name; `encoding` is always `gzip-members`.
+- `store` — chunk directory relative to the manifest's folder:
+  `.lazybackup-chunks` for a manifest at the base, `../.lazybackup-chunks` for a
+  manifest inside a version folder.
+- `packs` — **required** sorted, unique pack ids that held the manifest's
+  chunks when it was written (reused chunks: the pack where landing found them;
+  new chunks: their new pack). The parser enforces lowercase hex ids, ascending
+  sorted order, no duplicates, at most 4,194,304 entries and no more entries
+  than `chunks`. It is a hint only: materialize and GC still resolve chunk ids
+  through the pack indexes, so the list may become stale after a repack. It
+  exists so a Bro Space restore can find the indexes/packs it needs when the
+  sender's local catalog is gone.
+- `chunks` — ordered chunk ids; concatenating them in this order reconstructs
+  the archive. Chunk ids are resolved to pack ranges through the store's pack
+  indexes.
+- Unencrypted manifests include `rawSize` (bytes of the raw archive stream
+  before chunk-level gzip) and `contentSha256` (SHA-256 of the raw stream,
+  verified on restore).
+- Encrypted manifests (`"encryption": "age"`) omit `rawSize` and
+  `contentSha256` and carry `sealed` instead: base64 of an age-encrypted JSON
+  payload `{ "contentSha256": …, "rawSize": … }` addressed to the vault
+  recipients. Chunk ids stay in the clear (as keyed HMACs) so GC can find the
+  indexes and check live references, while the pack indexes are encrypted with
+  the same recipients.
+
+The v2 format, pack/index layout, `fastcdc-gear32-v1` parameters and the chunk
+id derivation are permanent: changing the chunker or manifest schema requires a
+new algorithm id or manifest version, not an edit to existing data. Never
+modify files inside `.lazybackup-chunks/` by hand.
+
+## Retention and garbage collection
+
+Version and file retention work on manifests like any other archive (they are
+listed/deleted as files in version folders). After retention, each run runs a
+best-effort, conservative pack GC on the destination only when dedup is
+enabled or the config still has history runs whose snapshot enabled dedup
+(e.g. after switching dedup off). A destination that never used dedup is never
+touched:
+
+- It reads every manifest at the base and in version folders (`depth 1–2`). If
+  **any** manifest cannot be read or parsed, GC skips the whole destination and
+  deletes nothing (an unreadable manifest may reference chunks).
+- It reads and parses every pack index (decrypting `.idx.age` with vault
+  identities resolved only when encrypted indexes exist). If any index cannot
+  be read/decrypted/parsed, if encrypted indexes exist without identities (or
+  the vault key is missing), or if an index's pack size does not match the
+  listed pack, GC skips the destination and deletes nothing. If a manifest
+  references a chunk with no usable location in an index whose pack exists with
+  the right size, GC also skips.
+- A live chunk with duplicate locations (the same id in two packs) uses the
+  lexicographically smallest pack id as its canonical location.
+- Only objects older than **1 hour** are deleted: packs with an index and zero
+  live bytes (their index is deleted first, then the pack), packs without any
+  index (orphans of a cancelled run), indexes whose pack is missing, and stale
+  temp files. A pack with any live chunk is kept (unreferenced chunks sharing
+  that pack stay until a future repack). Deletions are logged as
+  `Chunk GC: removed N pack(s) and M index(es) (size)`. GC errors are warnings,
+  not run failures.
+
+After the deletion pass (only when GC was not skipped), GC may repack or
+consolidate packs:
+
+- **Candidates:** live packs older than the GC minimum age (1 hour for a run)
+  that are more than 50% dead bytes (`packSize - liveBytes > packSize / 2`), or
+  small packs (`packSize < packTargetBytes / 4`) when at least 8 such small
+  packs of the same encryption mode exist. Plain and age-encrypted blobs are
+  never mixed in one pack.
+- **Repack:** canonical live blobs are read with range reads (contiguous ranges
+  merged) and copied as-is into new packs — an encrypted blob is already a
+  self-contained age file, so there is no decrypt/re-encrypt — using the same
+  pack builder, target (16 MiB) and naming as landing. New indexes are
+  age-encrypted to the current vault recipients for encrypted stores. At most
+  `repackMaxReadBytes` (default 256 MiB) of pack data is read/re-written per GC
+  run; `repack: false` disables repack and consolidation entirely. Recipients
+  are resolved lazily only when encrypted repack candidates exist; if that
+  fails or returns none, only repack is skipped (`repackSkippedReason`) and
+  deletions still apply.
+- **Order and crash safety:** all new packs and then their indexes are uploaded
+  before any old index or pack is deleted; old indexes are deleted before the
+  old packs. A crash after a new index is uploaded but before the old pack is
+  deleted leaves the same chunk id in two packs; the canonical rule keeps one
+  copy (smallest pack id) and the next GC removes the other. The GC line reports
+  `repacked N pack(s) into M (size)` alongside deletions and stays quiet when
+  nothing happened (`repackedPacks`, `repackWrittenPacks`, `repackedBytes` in
+  the result).
+
+Because the store lives at the destination base, deleting the whole destination
+path (or changing it) leaves old packs behind; remove
+`<base>/.lazybackup-chunks` manually only after all manifests under that base
+are gone.
+
+## Bro Space destinations
+
+Deduplicated storage works on Bro Space peers with the normal mailbox/direct
+protocols and no receiver changes: each run stages (mailbox) or uploads
+(direct) its packs, one index per pack and the manifest as separate objects
+under `<destinationPath>/.lazybackup-chunks/` and the version folder. A typical
+daily run adds about 3 objects (one pack, its index, the manifest).
+
+- **Catalog:** the sender keeps `<BACKUP_STORAGE_PATH>/peers-dedup/<peerId>/<sha256(base)[0..16]>/`
+  with copies of every index and manifest uploaded to that peer destination
+  (never pack data). Pack indexes/manifests are read from there for landing,
+  restore and GC; the catalog is removed with the peer and a removed manifest's
+  copy is dropped with its version/history/config deletion.
+- **Delivery:** every staged/uploaded object is recorded in `peer_run_objects` for
+  the run. A mailbox run stays `mailboxPending` (delivery state `waiting`) and
+  fires the success ping only once every pack, index and manifest has been
+  verified and ACKed (in any order). History detail exposes
+  `deliveryProgress: { delivered, total }` while waiting, and `GET /api/peers`
+  counts pending runs (one dedup run is one pending backup, however many
+  objects it has). Direct uploads are ACKed as they are stored.
+- **Restore and download:** the manifest is read from the catalog and verified
+  against `artifactSha256` before parsing (or, after a disaster/reinstall, fetched
+  from the friend via staging → mailbox recall → direct GET and saved back to
+  the catalog). Chunk locations come from the catalog's indexes; if any manifest
+  chunk has no location there, each missing index listed by the manifest's
+  `packs` hint (`index/<packId>.idx.age`) is fetched the same way, validated by
+  age authentication + the strict parser (`index.pack === packId`) and saved to
+  the catalog, then locations are resolved again.
+  Whole needed packs are then read from a still-staged copy, downloaded
+  directly (SHA-256 verified against the pack id), or recalled from the friend
+  via one `peer_recalls` row per pack (`expected_sha256 = packId`; large packs
+  upload in 4 MiB chunks). If any needed pack is not ready, restore/download
+  returns HTTP 202 with `Waiting for <friend> to send X of Y packs`; ready
+  spools are consumed only once every pack is ready, then a small local temp
+  store materializes the archive exactly like local/S3/SSH destinations
+  (verifying the manifest, chunk hashes and content hash). `decrypt: false`
+  downloads re-encrypt to `<archive>.age`; temp files and consumed spools are
+  removed on success and failure.
+- **Peer GC:** after the normal history-driven peer retention, when the config
+  uses dedup or has dedup history, `gcChunkStore` runs on the peer chunk store
+  with `repack: false` (repacking would mean recalling packs) and the usual 1 h
+  grace. Live manifests are the config's successful, non-removed dedup history
+  rows (excluding manifest keys queued for or ACKed as deleted) plus the
+  current run's manifest, which is in the catalog before its success row is
+  written. Dead packs/indexes are deleted through the peer transport (mailbox
+  tombstones or direct DELETE), never while an open recall references the pack
+  or its index; staged copies are removed and catalog indexes dropped. Removing
+  a dedup manifest (retention or History/config delete) also drops its catalog
+  copy and the run's tracking rows. Peer stores never repack, so live packs
+  with some dead chunks are kept until future runs or manual cleanup.
+
+## Operational notes
+
+- **Single writer:** only one LazyBackup instance may own a destination base
+  (the same rule as every other backup). Two instances sharing a base can
+  delete each other's packs during GC.
+- **Integrity at rest:** a blob corrupted or swapped at the destination is
+  detected when a restore reads that chunk, not when a later backup reuses its
+  id. Schedule periodic test restores (Status warns when the last successful
+  restore is older than 90 days).
+
+## Recovering a backup without LazyBackup
+
+A deduplicated backup is a manifest JSON plus pack files and their indexes, so
+it can be reassembled with standard tools (`bash`, `jq`, `tail`/`head`, `gzip`,
+and `age` when encrypted). Download the manifest `web.sql.gz.chunks.json`, the
+`.lazybackup-chunks/index/` files and the referenced
+`.lazybackup-chunks/packs/` files (keeping the directory layout), or work on the
+destination. The manifest's sorted `packs` array names the pack ids that held
+its chunks when it was written (a useful checklist when copying objects off a
+Bro Space friend; stale after repack, the indexes stay authoritative). `store`
+tells you where the chunk directory is relative to the manifest's folder
+(`.lazybackup-chunks`, or `../.lazybackup-chunks` for a versioned manifest).
+
+Each blob is a complete gzip member (when encrypted, a complete age file whose
+plaintext is one gzip member). The recipes build an `id → pack offset length`
+table from every pack index, walk the manifest's `.chunks[]` in order, slice
+each blob with `tail -c +$((off+1))` and `head -c <len>` (piping encrypted blobs
+through `age -d -i key.txt`), and append to `restored.gz`. Concatenating blobs
+in manifest order yields a valid multi-member gzip stream that decompresses to
+the original archive; `gzip -t` verifies it, then use `tar xzf` for tarballs or
+`gunzip`/`psql` for dumps. The recipes avoid starting a process per lookup by
+joining the indexes once into a bash associative array.
+
+### Unencrypted
+
+Run from the folder containing the manifest. Requires `bash`, `jq` and `gzip`.
+
+<!-- recovery-plain:start -->
+```bash
+set -eu
+manifest="web.sql.gz.chunks.json"
+store="$(dirname "$manifest")/$(jq -r '.store' "$manifest")"
+declare -A where=()
+for idx in "$store"/index/*.idx; do
+  pack="$(basename "$idx" .idx)"
+  while IFS=$'\t' read -r id off len; do
+    where["$id"]="$pack $off $len"
+  done < <(jq -r '.chunks[] | @tsv' "$idx")
+done
+: > restored.gz
+while IFS= read -r id; do
+  info="${where[$id]:?missing chunk $id}"
+  read -r pack off len <<< "$info"
+  tail -c +$((off + 1)) "$store/packs/$pack.pack" | head -c "$len" >> restored.gz
+done < <(jq -r '.chunks[]' "$manifest")
+gzip -t restored.gz
+# tar xzf restored.gz          (for tarballs)
+# gunzip -c restored.gz > web.sql   (for dumps)
+```
+<!-- recovery-plain:end -->
+
+### Encrypted
+
+Encrypted stores have `.idx.age` indexes and age-encrypted blobs; export an age
+identity from Settings → Encryption to `key.txt`. Requires `bash`, `jq`, `age`
+and `gzip`. Run from the folder containing the manifest.
+
+<!-- recovery-encrypted:start -->
+```bash
+set -eu
+manifest="web.sql.gz.chunks.json"
+key="key.txt"
+store="$(dirname "$manifest")/$(jq -r '.store' "$manifest")"
+declare -A where=()
+for idx in "$store"/index/*.idx.age; do
+  [ -e "$idx" ] || continue
+  pack="$(basename "$idx" .idx.age)"
+  while IFS=$'\t' read -r id off len; do
+    where["$id"]="$pack $off $len"
+  done < <(age -d -i "$key" "$idx" | jq -r '.chunks[] | @tsv')
+done
+: > restored.gz
+while IFS= read -r id; do
+  info="${where[$id]:?missing chunk $id}"
+  read -r pack off len <<< "$info"
+  tail -c +$((off + 1)) "$store/packs/$pack.pack" | head -c "$len" | age -d -i "$key" >> restored.gz
+done < <(jq -r '.chunks[]' "$manifest")
+gzip -t restored.gz
+# tar xzf restored.gz          (for tarballs)
+# gunzip -c restored.gz > web.sql   (for dumps)
+```
+<!-- recovery-encrypted:end -->
+
+The download button in History performs the same reassembly and wraps the
+result as `<archive>.age` for encrypted backups; these recipes give you the plain
+archive directly.

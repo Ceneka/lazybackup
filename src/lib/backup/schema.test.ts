@@ -275,6 +275,130 @@ describe('backupConfigSchema', () => {
     expect(parsed.sourcePath).toBe('same');
   });
 
+  test('enableDedup defaults false, accepts peer destinations and still rejects instance', () => {
+    const parsed = backupConfigSchema.parse({ ...base, sourcePath: '/data' });
+    expect(parsed.enableDedup).toBe(false);
+
+    const peer = backupConfigSchema.safeParse({
+      ...base,
+      sourcePath: '/data',
+      destinationKind: 'peer',
+      destinationPeerId: 'peer-1',
+      destinationPath: 'files/web',
+      enableDedup: true,
+    });
+    expect(peer.success).toBe(true);
+    if (peer.success) {
+      expect(peer.data.enableDedup).toBe(true);
+      // Bro Space destinations remain always age-encrypted.
+      expect(peer.data.enableEncryption).toBe(true);
+    }
+    const badPeerPath = backupConfigSchema.safeParse({
+      ...base,
+      sourcePath: '/data',
+      destinationKind: 'peer',
+      destinationPeerId: 'peer-1',
+      destinationPath: 'files/./web',
+      enableDedup: true,
+    });
+    expect(badPeerPath.success).toBe(false);
+
+    const instance = backupConfigSchema.safeParse({
+      sourceKind: 'local',
+      serverId: null,
+      destinationKind: 'local',
+      name: 'Instance',
+      sourceType: 'lazybackup_instance',
+      sourcePath: 'lazybackup-instance',
+      destinationPath: '/backups/instance',
+      schedule: '0 0 * * *',
+      instanceBackupPassphrase: 'passphrase-1234',
+      enableDedup: true,
+    });
+    expect(instance.success).toBe(false);
+    if (!instance.success) {
+      expect(
+        instance.error.issues.some(
+          (issue) =>
+            issue.path.join('.') === 'enableDedup' && /instance/i.test(issue.message)
+        )
+      ).toBe(true);
+    }
+  });
+
+  test('B2 rejects non-normalized server/S3 destination paths when dedup is enabled', () => {
+    const serverConfig = (destinationPath: string, enableDedup = true) => ({
+      ...base,
+      sourcePath: '/var/www',
+      destinationKind: 'server',
+      destinationServerId: 'srv1',
+      destinationPath,
+      enableDedup,
+    });
+    for (const bad of ['/backups//web', '/backups/./web', '~/x/../web']) {
+      const result = backupConfigSchema.safeParse(serverConfig(bad));
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(
+          result.error.issues.some(
+            (issue) =>
+              issue.path.join('.') === 'destinationPath' &&
+              /normalized destination path/i.test(issue.message)
+          )
+        ).toBe(true);
+      }
+    }
+    for (const good of ['/backups/web', '/backups/web/', '~/backups/web', 'backups/web/']) {
+      expect(backupConfigSchema.safeParse(serverConfig(good)).success).toBe(true);
+    }
+    // Non-dedup configs keep the legacy permissive path behavior.
+    expect(
+      backupConfigSchema.safeParse(serverConfig('/backups//web', false)).success
+    ).toBe(true);
+
+    const s3Config = (destinationPath: string, enableDedup = true) => ({
+      ...base,
+      sourcePath: '/var/www',
+      destinationKind: 's3',
+      destinationS3ProfileId: 's3p1',
+      destinationPath,
+      enableDedup,
+    });
+    for (const bad of ['prod//db', 'prod/./db', 'prod/../db']) {
+      const result = backupConfigSchema.safeParse(s3Config(bad));
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(
+          result.error.issues.some(
+            (issue) =>
+              issue.path.join('.') === 'destinationPath' &&
+              /normalized destination path/i.test(issue.message)
+          )
+        ).toBe(true);
+      }
+    }
+    for (const good of ['prod/db', '/prod/db/', 'prod/db/']) {
+      expect(backupConfigSchema.safeParse(s3Config(good)).success).toBe(true);
+    }
+  });
+
+  test('linked copies keep their own enableDedup destination field', () => {
+    const parsed = backupConfigSchema.parse({
+      name: 'Dedup copy',
+      copyOfConfigId: 'parent-1',
+      destinationKind: 'local',
+      destinationPath: '/backups/copy',
+      enableEncryption: false,
+      enableDedup: true,
+      deleteExtraneous: false,
+      enabled: true,
+      enableVersioning: false,
+      enableFileRetention: false,
+    });
+    expect(parsed.enableDedup).toBe(true);
+    expect(parsed.copyOfConfigId).toBe('parent-1');
+  });
+
   test('rejects versioning with file retention', () => {
     const result = backupConfigSchema.safeParse({
       ...base,
@@ -507,6 +631,19 @@ describe('backupConfigSchema', () => {
       enableEncryption: true,
       deleteExtraneous: true,
     });
+    expect(parsed.deleteExtraneous).toBe(false);
+  });
+
+  test('B4 forces deleteExtraneous off when dedup is enabled', () => {
+    const parsed = backupConfigSchema.parse({
+      ...base,
+      sourceKind: 'local',
+      serverId: null,
+      sourcePath: '/var/www',
+      enableDedup: true,
+      deleteExtraneous: true,
+    });
+    expect(parsed.enableDedup).toBe(true);
     expect(parsed.deleteExtraneous).toBe(false);
   });
 

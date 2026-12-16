@@ -315,6 +315,7 @@ export function buildLinkedCopySnapshot(options: {
     destinationPath: copyRestore.destinationPath,
     enableEncryption:
       copyRestore.enableEncryption || copyRestore.destinationKind === 'peer',
+    enableDedup: copyRestore.enableDedup,
     enableVersioning: copyRestore.enableVersioning,
     copyOfConfigId: options.copyOfConfigId,
     parentHistoryId: options.parentHistoryId,

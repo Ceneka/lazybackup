@@ -6,6 +6,7 @@
  * No secrets are stored: credentials/profile keys stay in their own tables and
  * are looked up by the snapshotted ids.
  */
+import { CHUNK_MANIFEST_SUFFIX } from '@/lib/dedup/suffix';
 
 export type RestoreSnapshotSourceKind = 'local' | 'server' | 's3' | 'git';
 export type RestoreSnapshotDestinationKind = 'local' | 'server' | 's3' | 'peer';
@@ -45,6 +46,8 @@ export type RestoreConfigSnapshot = {
   destinationPeerId: string | null;
   destinationPath: string;
   enableEncryption: boolean;
+  /** Destination-side chunk deduplication (the copy's own flag for copy runs). */
+  enableDedup: boolean;
   enableVersioning: boolean;
   /** Recorded for the history view only; restores are never bandwidth-limited. */
   bandwidthLimitKbps?: number | null;
@@ -75,6 +78,7 @@ export type RestoreSnapshotConfigLike = {
   destinationPeerId?: string | null;
   destinationPath: string;
   enableEncryption?: boolean | null;
+  enableDedup?: boolean | null;
   enableVersioning?: boolean | null;
   bandwidthLimitKbps?: number | null;
 };
@@ -132,6 +136,7 @@ export function buildRestoreSnapshot(
     destinationPeerId: idOrNull(config.destinationPeerId),
     destinationPath: config.destinationPath ?? '',
     enableEncryption: Boolean(config.enableEncryption),
+    enableDedup: Boolean(config.enableDedup),
     enableVersioning: Boolean(config.enableVersioning),
     bandwidthLimitKbps: config.bandwidthLimitKbps ?? null,
   };
@@ -187,6 +192,7 @@ export function parseRestoreSnapshot(value: unknown): RestoreConfigSnapshot | nu
     destinationPeerId: asStringOrNull(obj.destinationPeerId),
     destinationPath: obj.destinationPath,
     enableEncryption: obj.enableEncryption === true,
+    enableDedup: obj.enableDedup === true,
     enableVersioning: obj.enableVersioning === true,
     bandwidthLimitKbps:
       typeof obj.bandwidthLimitKbps === 'number' ? obj.bandwidthLimitKbps : null,
@@ -222,6 +228,7 @@ export type EffectiveRestoreConfig = {
   destinationPeerId: string | null;
   destinationPath: string;
   enableEncryption: boolean;
+  enableDedup: boolean;
   enableVersioning: boolean;
 };
 
@@ -258,6 +265,7 @@ export function effectiveRestoreConfig(
     destinationPeerId: source.destinationPeerId,
     destinationPath: source.destinationPath,
     enableEncryption: source.enableEncryption,
+    enableDedup: source.enableDedup,
     enableVersioning: source.enableVersioning,
   };
 }
@@ -319,6 +327,7 @@ export function snapshotDiffersFromConfig(
       snapshot.destinationPeerId !== live.destinationPeerId ||
       snapshot.destinationPath !== live.destinationPath ||
       snapshot.enableEncryption !== live.enableEncryption ||
+      snapshot.enableDedup !== live.enableDedup ||
       snapshot.enableVersioning !== live.enableVersioning
     );
   }
@@ -346,8 +355,25 @@ export function snapshotDiffersFromConfig(
     snapshot.destinationPeerId !== live.destinationPeerId ||
     snapshot.destinationPath !== live.destinationPath ||
     snapshot.enableEncryption !== live.enableEncryption ||
+    snapshot.enableDedup !== live.enableDedup ||
     snapshot.enableVersioning !== live.enableVersioning
   );
+}
+
+/**
+ * Whether the run's artifact is encrypted for download/display purposes: a
+ * `.age` artifact, or a deduplicated manifest whose run snapshot had
+ * encryption enabled (the download returns a re-encrypted `.age` file).
+ */
+export function historyArtifactIsEncrypted(entry: {
+  artifactPath?: string | null;
+  configSnapshot?: unknown;
+}): boolean {
+  const artifactPath = entry.artifactPath ?? '';
+  if (artifactPath.toLowerCase().endsWith('.age')) return true;
+  if (!artifactPath.endsWith(CHUNK_MANIFEST_SUFFIX)) return false;
+  const snapshot = parseRestoreSnapshot(entry.configSnapshot);
+  return snapshot?.enableDedup === true && snapshot.enableEncryption === true;
 }
 
 /** Contract C5: defaults for the restore form, derived from the run snapshot. */

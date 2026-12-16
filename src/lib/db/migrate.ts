@@ -526,6 +526,13 @@ export async function runMigration() {
         consumed_at INTEGER
       );
     `);
+    // Deduplicated Bro Space recalls: expected sha256 per object (pack id)
+    // instead of the history artifact digest, since one run recalls many packs.
+    const recallColsInfo = await db.run(sql`PRAGMA table_info(peer_recalls)`);
+    const recallCols = recallColsInfo.rows.map((row: any) => row.name as string);
+    if (!recallCols.includes('expected_sha256')) {
+      await db.run(sql`ALTER TABLE peer_recalls ADD COLUMN expected_sha256 TEXT`);
+    }
 
     await db.run(sql`
       CREATE TABLE IF NOT EXISTS peer_deletes (
@@ -546,6 +553,22 @@ export async function runMigration() {
         mtime INTEGER NOT NULL,
         reported_at INTEGER NOT NULL
       );
+    `);
+    // Deduplicated Bro Space runs: one row per staged/uploaded object so a run
+    // counts as delivered only after every pack/index/manifest is ACKed.
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS peer_run_objects (
+        history_id TEXT NOT NULL REFERENCES backup_history(id) ON DELETE CASCADE,
+        peer_id TEXT NOT NULL,
+        object_key TEXT NOT NULL,
+        acked INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(history_id, object_key)
+      );
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_peer_run_objects_peer_key
+        ON peer_run_objects(peer_id, object_key)
     `);
     await db.run(sql`
       CREATE UNIQUE INDEX IF NOT EXISTS peer_inventory_peer_key_uq
@@ -791,6 +814,17 @@ export async function runMigration() {
     if (!retryStateColumns.includes('recovered_by_history_id')) {
       await db.run(
         sql`ALTER TABLE backup_history ADD COLUMN recovered_by_history_id TEXT`
+      );
+    }
+
+    // --- dedup: content-defined chunk deduplication at the destination ---
+    // Destination-side flag; peer and instance destinations are rejected by
+    // the config schema. Idempotent like the other column migrations.
+    const dedupInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const dedupColumns = dedupInfo.rows.map((row: any) => row.name);
+    if (!dedupColumns.includes('enable_dedup')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN enable_dedup INTEGER NOT NULL DEFAULT 0`
       );
     }
 

@@ -30,6 +30,7 @@ function makeFormData(overrides: Partial<BackupFormData> = {}): BackupFormData {
     instanceBackupPassphrase: '',
     enabled: true,
     enableEncryption: false,
+    enableDedup: false,
     deleteExtraneous: false,
     bandwidthLimitMbps: '',
     runTimeoutMinutes: '',
@@ -278,6 +279,89 @@ describe('formDataToPayload other fields', () => {
     expect(payload.serverId).toBeNull();
     expect(payload.destinationServerId).toBeNull();
     expect(payload.dbEngine).toBeNull();
+  });
+});
+
+describe('formDataToPayload enableDedup', () => {
+  test('sends the flag for local, server and S3 destinations', () => {
+    expect(formDataToPayload(makeFormData({ enableDedup: true })).enableDedup).toBe(true);
+    expect(
+      formDataToPayload(
+        makeFormData({
+          destinationKind: 'server',
+          destinationServerId: 'srv1',
+          enableDedup: true,
+        })
+      ).enableDedup
+    ).toBe(true);
+    expect(
+      formDataToPayload(
+        makeFormData({
+          destinationKind: 's3',
+          destinationS3ProfileId: 's3p1',
+          enableDedup: true,
+        })
+      ).enableDedup
+    ).toBe(true);
+  });
+
+  test('is kept for Bro Space destinations and forced off for LazyBackup instance backups', () => {
+    expect(
+      formDataToPayload(
+        makeFormData({
+          destinationKind: 'peer',
+          destinationPeerId: 'peer1',
+          destinationPath: 'files',
+          enableDedup: true,
+        })
+      ).enableDedup
+    ).toBe(true);
+    expect(
+      formDataToPayload(
+        makeFormData({
+          sourceType: 'lazybackup_instance',
+          sourcePath: 'lazybackup-instance',
+          enableDedup: true,
+        })
+      ).enableDedup
+    ).toBe(false);
+  });
+
+  test('turns deleteExtraneous off (no effect on chunks)', () => {
+    const payload = formDataToPayload(
+      makeFormData({ enableDedup: true, deleteExtraneous: true })
+    );
+    expect(payload.deleteExtraneous).toBe(false);
+  });
+
+  test('linked copies carry their own flag, including for a Bro peer destination', () => {
+    expect(
+      formDataToPayload(makeFormData({ enableDedup: true }), 'parent-1').enableDedup
+    ).toBe(true);
+    expect(
+      formDataToPayload(
+        makeFormData({
+          destinationKind: 'peer',
+          destinationPeerId: 'peer1',
+          destinationPath: 'files',
+          enableDedup: true,
+        }),
+        'parent-1'
+      ).enableDedup
+    ).toBe(true);
+    expect(
+      formDataToPayload(
+        makeFormData({
+          sourceType: 'lazybackup_instance',
+          sourcePath: 'lazybackup-instance',
+          destinationKind: 'peer',
+          destinationPeerId: 'peer1',
+          destinationPath: 'files',
+          enableDedup: true,
+        }),
+        'parent-1'
+      ).enableDedup
+    ).toBe(false);
   });
 });
 

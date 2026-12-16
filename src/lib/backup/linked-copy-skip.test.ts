@@ -6,10 +6,12 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import * as realDb from '@/lib/db';
-import * as realHistory from './history';
 import * as schema from '@/lib/db/schema';
 import { backupConfigs, backupHistory } from '@/lib/db/schema';
 import { buildRestoreSnapshot } from './restore-snapshot';
+// Snapshot before mocking: Bun patches a mocked module's namespace in place,
+// so restoring the imported namespace would keep the mock for later files.
+const realHistory = { ...(await import('./history')) };
 
 // Throwaway SQLite file, isolated from the repo ./data.db (same pattern as
 // src/lib/db/indexes.test.ts).

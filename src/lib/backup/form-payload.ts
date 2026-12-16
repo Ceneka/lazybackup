@@ -43,6 +43,7 @@ export type BackupFormData = {
   hasInstanceBackupPassphrase?: boolean
   enabled: boolean
   enableEncryption: boolean
+  enableDedup: boolean
   deleteExtraneous: boolean
   /** Optional cap in MB/s (decimal); empty = unlimited. Stored as KiB/s. */
   bandwidthLimitMbps: string
@@ -103,6 +104,8 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       enabled: data.enabled,
       enableEncryption:
         data.destinationKind === "peer" ? true : data.enableEncryption,
+      enableDedup:
+        data.sourceType === "lazybackup_instance" ? false : data.enableDedup,
       deleteExtraneous: false,
       bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
       runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
@@ -193,6 +196,8 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
         : data.destinationKind === "peer"
           ? true
           : data.enableEncryption,
+    enableDedup:
+      data.sourceType === "lazybackup_instance" ? false : data.enableDedup,
     deleteExtraneous:
       data.sourceType === "path" &&
       data.sourceKind !== "s3" &&
@@ -200,6 +205,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       data.destinationKind !== "s3" &&
       data.destinationKind !== "peer" &&
       !data.enableEncryption &&
+      !data.enableDedup &&
       data.deleteExtraneous,
     bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
     runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),

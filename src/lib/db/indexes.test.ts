@@ -35,6 +35,7 @@ const EXPECTED_INDEXES: Record<string, string[]> = {
   idx_backup_history_status_start: ['status', 'start_time'],
   idx_peer_deletes_peer_key_status: ['peer_id', 'object_key', 'status'],
   idx_peer_recalls_peer_status: ['peer_id', 'status'],
+  idx_peer_run_objects_peer_key: ['peer_id', 'object_key'],
 };
 
 async function indexColumns(name: string): Promise<string[]> {

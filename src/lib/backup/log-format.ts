@@ -202,7 +202,8 @@ export function isArchiveTransferMethod(method: string): boolean {
     method.startsWith('database') ||
     method.startsWith('lazybackup-instance') ||
     method.startsWith('git-mirror') ||
-    (method.startsWith('path-') && method.endsWith('-age'))
+    (method.startsWith('path-') &&
+      (method.endsWith('-age') || method.includes('-dedup-')))
   );
 }
 

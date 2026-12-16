@@ -1,4 +1,4 @@
-import { clearMailboxPendingForArtifact } from '@/lib/backup/history';
+import { completePeerMailboxAck } from '@/lib/backup/history';
 import {
   CappedJsonError,
   PEER_PAIR_JSON_LIMIT,
@@ -119,7 +119,9 @@ export async function POST(request: NextRequest) {
       // Clear first: if the DB write fails the staged file must survive so the
       // peer can retry the ACK. The reverse order loses the only retry path
       // (staging gone, pending still true) and the success ping is never sent.
-      await clearMailboxPendingForArtifact(`peer://${peer.id}/${key}`);
+      // This marks dedup object tracking rows acked and only delivers a dedup
+      // run once every pack/index/manifest has been ACKed.
+      await completePeerMailboxAck(peer.id, key);
       await deleteStagedObject(peer.id, key);
       return { kind: 'ok' as const, staged };
     });

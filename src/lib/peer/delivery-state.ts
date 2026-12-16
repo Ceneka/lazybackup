@@ -30,6 +30,8 @@ export function deriveDeliveryState(input: {
   artifactRemoved?: boolean | null;
   /** Persisted failure reason for THIS artifact (outranks the peer's last error). */
   deliveryError?: string | null;
+  /** Tracked dedup objects (packs/indexes/manifest) for this run. */
+  trackedObjectKeys?: string[] | null;
   /** Peer row for the destination; only the reported error is used. */
   peer?: { remoteLastError?: string | null } | null;
 }): DeliveryState {
@@ -51,8 +53,16 @@ export function deriveDeliveryState(input: {
   // The peer's last report names the object it failed on (quota exceeded,
   // corrupt/mismatched pull, rejected ACK). Transport errors and "friend is
   // offline" do not name a key, so they stay `waiting` rather than `failed`.
+  // A deduplicated run's report may name any tracked pack/index/manifest key.
   const lastError = input.peer?.remoteLastError ?? null;
-  if (lastError && lastError.includes(ref.objectKey)) return 'failed';
+  const tracked = input.trackedObjectKeys ?? [];
+  if (
+    lastError &&
+    (lastError.includes(ref.objectKey) ||
+      tracked.some((key) => key && lastError.includes(key)))
+  ) {
+    return 'failed';
+  }
   return 'waiting';
 }
 
@@ -63,6 +73,8 @@ export function deliveryStateForHistoryRow(row: {
   artifactPath?: string | null;
   artifactRemoved?: boolean | null;
   deliveryError?: string | null;
+  /** Tracked dedup objects (packs/indexes/manifest) for this run. */
+  trackedObjectKeys?: string[] | null;
   backupConfig?: {
     destinationKind?: string | null;
     destinationPeer?: { remoteLastError?: string | null } | null;
@@ -80,6 +92,7 @@ export function deliveryStateForHistoryRow(row: {
     artifactPath: row.artifactPath,
     artifactRemoved: row.artifactRemoved,
     deliveryError: row.deliveryError,
+    trackedObjectKeys: row.trackedObjectKeys,
     peer: row.backupConfig?.destinationPeer,
   });
 }

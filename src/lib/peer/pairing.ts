@@ -8,6 +8,7 @@ import {
   peerDeletes,
   peerInvites,
   peerRecalls,
+  peerRunObjects,
   peers,
   settings,
 } from '@/lib/db/schema';
@@ -44,6 +45,8 @@ import path from 'path';
 import { peerRecallDir } from './recall';
 import { peerDataDir } from './storage';
 import { listStagedObjects, peerStagingDir, peerStagingTempDir } from './staging';
+import { peerDedupDir, removePeerDedupCatalog } from './dedup-catalog';
+import { invalidatePeerUsage } from './usage-cache';
 
 /** Uniform public error for invite not found / bad secret / quota / already used. */
 export const PAIRING_FAILED_MESSAGE = 'Pairing failed';
@@ -120,35 +123,119 @@ export async function listPeers(): Promise<PeerPublic[]> {
     if (bucket) bucket.push(history);
     else pendingByPeer.set(ref.peerId, [history]);
   }
+  // Deduplicated runs stage many objects for one history row (packs, indexes,
+  // manifest): group by run so pendingSyncCount counts pending backups, not
+  // files. A missing/already-removed tracking table degrades gracefully.
+  const trackedByPeer = new Map<string, Map<string, string[]>>();
+  try {
+    const trackedRows = await db
+      .select({
+        peerId: peerRunObjects.peerId,
+        historyId: peerRunObjects.historyId,
+        objectKey: peerRunObjects.objectKey,
+      })
+      .from(peerRunObjects);
+    for (const tracked of trackedRows) {
+      let byHistory = trackedByPeer.get(tracked.peerId);
+      if (!byHistory) {
+        byHistory = new Map();
+        trackedByPeer.set(tracked.peerId, byHistory);
+      }
+      const keys = byHistory.get(tracked.historyId);
+      if (keys) keys.push(tracked.objectKey);
+      else byHistory.set(tracked.historyId, [tracked.objectKey]);
+    }
+  } catch {
+    // Slim test mocks / unavailable tracking table: fall back to file counts.
+  }
   const out: PeerPublic[] = [];
   for (const row of rows) {
-    const pending = new Map<string, { size: number; at: string }>();
+    const staged = new Map<string, { size: number; at: string }>();
     if (row.transport !== 'direct') {
       try {
-        for (const staged of await listStagedObjects(row.id)) {
-          pending.set(staged.key, { size: staged.size, at: staged.mtime });
+        for (const object of await listStagedObjects(row.id)) {
+          staged.set(object.key, { size: object.size, at: object.mtime });
         }
       } catch {
         // Missing staging dir = nothing waiting.
       }
     }
     const prefix = `peer://${row.id}/`;
+    const covered = new Set<string>();
+    const extraPending = new Map<string, { size: number; at: string }>();
+    const pendingRunKeys = new Set<string>();
+    const isDedupManifestKey = (key: string) =>
+      key.endsWith('.chunks.json') && key.length > '.chunks.json'.length;
     for (const history of pendingByPeer.get(row.id) ?? []) {
       const artifactPath = history.artifactPath;
       if (!artifactPath?.startsWith(prefix)) continue;
       const key = artifactPath.slice(prefix.length);
-      if (!key || pending.has(key)) continue;
-      pending.set(key, {
-        size: history.totalSize ?? history.transferredSize ?? 0,
-        at: new Date(history.startTime).toISOString(),
-      });
+      if (!key) continue;
+      pendingRunKeys.add(key);
+      const trackedKeys =
+        trackedByPeer.get(row.id)?.get(history.id) ?? [];
+      if (staged.has(key)) covered.add(key);
+      for (const trackedKey of trackedKeys) {
+        if (staged.has(trackedKey)) covered.add(trackedKey);
+      }
+      const manifestLike = isDedupManifestKey(key);
+      if (manifestLike) {
+        // A deduplicated run stages its packs/indexes under the manifest's
+        // base `.lazybackup-chunks/`; cover them even without tracking rows
+        // (manifest depth 1 or 2 relative to the base).
+        const segments = key.split('/');
+        const candidateBases = new Set<string>();
+        candidateBases.add(segments.slice(0, -1).join('/'));
+        if (segments.length >= 3) {
+          candidateBases.add(segments.slice(0, -2).join('/'));
+        }
+        for (const base of candidateBases) {
+          const chunkPrefix = base
+            ? `${base}/.lazybackup-chunks/`
+            : '.lazybackup-chunks/';
+          for (const stagedKey of staged.keys()) {
+            if (stagedKey.startsWith(chunkPrefix)) covered.add(stagedKey);
+          }
+        }
+      }
+      if (
+        !staged.has(key) &&
+        trackedKeys.length === 0 &&
+        !manifestLike
+      ) {
+        extraPending.set(key, {
+          size: history.totalSize ?? history.transferredSize ?? 0,
+          at: new Date(history.startTime).toISOString(),
+        });
+      }
+      if (
+        (trackedKeys.length > 0 || manifestLike) &&
+        !staged.has(key) &&
+        !trackedKeys.some((trackedKey) => staged.has(trackedKey))
+      ) {
+        // Waiting deduplicated run with no staged object yet (race/reconcile).
+        extraPending.set(`run:${history.id}`, {
+          size: 0,
+          at: new Date(history.startTime).toISOString(),
+        });
+      }
     }
-    const pendingBytes = [...pending.values()].reduce((sum, item) => sum + item.size, 0);
+    const untrackedStaged = [...staged.keys()].filter(
+      (key) => !covered.has(key)
+    );
+    const pendingSyncCount = pendingRunKeys.size + untrackedStaged.length;
+    const pendingBytes =
+      [...staged.values(), ...extraPending.values()].reduce(
+        (sum, item) => sum + item.size,
+        0
+      );
     const oldestPendingAt =
-      [...pending.values()].map((item) => item.at).sort()[0] ?? null;
+      [...staged.values(), ...extraPending.values()]
+        .map((item) => item.at)
+        .sort()[0] ?? null;
     out.push(
       redactPeer(row, {
-        pendingSyncCount: pending.size,
+        pendingSyncCount,
         pendingBytes,
         oldestPendingAt,
       })
@@ -339,8 +426,11 @@ async function notifyRemoteDisconnect(remoteBaseUrl: string, token: string): Pro
 async function purgeRemovedRow(peerId: string): Promise<number> {
   const freed = await dirBytes(peerDataDir(peerId));
   await fs.rm(peerDataDir(peerId), { recursive: true, force: true }).catch(() => {});
+  invalidatePeerUsage(peerId);
+  await removePeerDedupCatalog(peerId);
   await db.delete(peerRecalls).where(eq(peerRecalls.peerId, peerId));
   await db.delete(peerDeletes).where(eq(peerDeletes.peerId, peerId));
+  await db.delete(peerRunObjects).where(eq(peerRunObjects.peerId, peerId));
   await db
     .update(peerInvites)
     .set({ peerId: null })
@@ -404,8 +494,14 @@ export async function removePeer(
       .where(eq(backupConfigs.destinationPeerId, peerId));
   }
 
-  // Our own staging / recall data is never kept: it can't be served after removal.
-  const dirs = [peerStagingDir(peerId), peerStagingTempDir(peerId), peerRecallDir(peerId)];
+  // Our own staging / recall / dedup catalog data is never kept: it can't be
+  // served after removal.
+  const dirs = [
+    peerStagingDir(peerId),
+    peerStagingTempDir(peerId),
+    peerRecallDir(peerId),
+    peerDedupDir(peerId),
+  ];
   let freedBytes = 0;
   for (const dir of dirs) {
     freedBytes += await dirBytes(dir);
@@ -417,6 +513,7 @@ export async function removePeer(
   if (!keepStored) {
     freedBytes += storedBytes;
     await fs.rm(peerDataDir(peerId), { recursive: true, force: true }).catch(() => {});
+    invalidatePeerUsage(peerId);
   }
 
   // Artifacts of a removed peer can never be recalled again: mark their history
@@ -445,6 +542,7 @@ export async function removePeer(
 
   await db.delete(peerRecalls).where(eq(peerRecalls.peerId, peerId));
   await db.delete(peerDeletes).where(eq(peerDeletes.peerId, peerId));
+  await db.delete(peerRunObjects).where(eq(peerRunObjects.peerId, peerId));
   await db
     .update(peerInvites)
     .set({ peerId: null })
@@ -695,6 +793,7 @@ export async function acceptInvite(options: {
   }
 
   await fs.mkdir(peerDataDir(peerId), { recursive: true });
+  invalidatePeerUsage(peerId);
 
   const row = await db.query.peers.findFirst({ where: eq(peers.id, peerId) });
   if (!row) throw new Error('Failed to create peer');
@@ -842,6 +941,7 @@ export async function completePairFromAcceptor(body: {
   });
 
   await fs.mkdir(peerDataDir(ourPeerId), { recursive: true });
+  invalidatePeerUsage(ourPeerId);
 
   return {
     peerId: ourPeerId,

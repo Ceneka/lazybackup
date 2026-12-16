@@ -5,14 +5,14 @@ import { drizzle } from 'drizzle-orm/libsql';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { backupHistory } from '@/lib/db/schema';
+import { backupHistory, peerRunObjects } from '@/lib/db/schema';
 import {
   clearPendingForArtifact,
   reconcileDeliveryAfterSuccess,
 } from './mailbox-reconcile';
 
 const client = createClient({ url: ':memory:' });
-const testDb = drizzle(client, { schema: { backupHistory } });
+const testDb = drizzle(client, { schema: { backupHistory, peerRunObjects } });
 const pings: string[] = [];
 
 const ARTIFACT = 'peer://peer1/backups/a.age';
@@ -67,6 +67,17 @@ describe('success ping timing for peer deliveries', () => {
         recovered_by_history_id TEXT
       )
     `);
+    await client.execute(`
+      CREATE TABLE IF NOT EXISTS peer_run_objects (
+        history_id TEXT NOT NULL,
+        peer_id TEXT NOT NULL,
+        object_key TEXT NOT NULL,
+        acked INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(history_id, object_key)
+      )
+    `);
+    await client.execute(`DELETE FROM peer_run_objects`);
     await client.execute(`DELETE FROM backup_history`);
     await client.execute(
       `INSERT INTO backup_history (id, config_id, start_time, status, mailbox_pending)

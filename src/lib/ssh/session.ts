@@ -68,6 +68,8 @@ export type SshCommandResult = {
 
 export type SshExecOptions = {
   stdin?: string | Buffer;
+  /** Stream a local file into the remote command's stdin (no memory buffer). */
+  stdinPath?: string;
   signal?: AbortSignal;
 };
 

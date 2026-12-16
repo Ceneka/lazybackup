@@ -1,7 +1,9 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { NextRequest } from 'next/server';
-import * as realPairing from '@/lib/peer/pairing';
-import * as realReports from '@/lib/peer/reports';
+// Snapshot before mocking: Bun patches a mocked module's namespace in place,
+// so restoring the imported namespace would keep the mock for later files.
+const realReports = { ...(await import('@/lib/peer/reports')) };
+const realPairing = { ...(await import('@/lib/peer/pairing')) };
 
 process.env.NEXT_RUNTIME = 'nodejs';
 

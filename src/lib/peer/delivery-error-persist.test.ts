@@ -40,6 +40,16 @@ await client.execute(`
     artifact_removed INTEGER NOT NULL DEFAULT 0
   )
 `);
+await client.execute(`
+  CREATE TABLE peer_run_objects (
+    history_id TEXT NOT NULL,
+    peer_id TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    acked INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(history_id, object_key)
+  )
+`);
 
 const { deliveryErrorForHistoryRow, setDeliveryErrorForArtifact } = await import(
   '@/lib/backup/history'
@@ -72,6 +82,7 @@ async function deliveryErrorFor(id: string): Promise<string | null> {
 
 beforeEach(async () => {
   await client.execute('DELETE FROM peers');
+  await client.execute('DELETE FROM peer_run_objects');
   await client.execute('DELETE FROM backup_history');
 });
 
@@ -94,6 +105,32 @@ describe('persist Bro delivery failures', () => {
     expect(await deliveryErrorFor('h2')).toBeNull();
     // Same object key under a different peer is not this report's failure.
     expect(await deliveryErrorFor('p2')).toBeNull();
+  });
+
+  test('a report naming a tracked pack key marks the dedup run and the read fallback matches it', async () => {
+    const manifest = 'peer://peer_bro/backups/cfg/web.tar.gz.chunks.json';
+    const packKey = 'backups/cfg/.lazybackup-chunks/packs/' + 'a'.repeat(64) + '.pack';
+    await insertHistory('h-dedup', manifest);
+    await client.execute({
+      sql: `INSERT INTO peer_run_objects (history_id, peer_id, object_key, acked, created_at)
+            VALUES ('h-dedup', ?, ?, 0, unixepoch())`,
+      args: [PEER, packKey],
+    });
+    const error = `Pull ${packKey}: Quota exceeded`;
+
+    expect(await syncDeliveryErrorsFromReport(PEER, error, testDb)).toBe(1);
+    expect(await deliveryErrorFor('h-dedup')).toBe(error);
+
+    const read = deliveryErrorForHistoryRow(
+      {
+        deliveryError: null,
+        artifactPath: manifest,
+        trackedObjectKeys: [packKey],
+        backupConfig: { destinationPeer: { remoteLastError: error } },
+      },
+      'failed'
+    );
+    expect(read).toBe(error);
   });
 
   test('a later successful report clears the persisted reason', async () => {

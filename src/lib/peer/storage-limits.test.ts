@@ -6,6 +6,13 @@ import { Readable } from 'stream';
 import * as realDb from '@/lib/db';
 import { PeerDiskFullError } from './disk';
 import { PEER_UPLOAD_TEMP_PREFIX } from './capped-body';
+import { dirStats } from './namespace';
+import {
+  clearPeerUsageCache,
+  getPeerUsage,
+  getPeerUsageWalkCount,
+  invalidatePeerUsage,
+} from './usage-cache';
 
 mock.module('@/lib/db', () => ({
   db: {
@@ -218,5 +225,103 @@ describe('ingest key limits', () => {
       })
     ).rejects.toThrow(/Invalid object key/);
     expect(await fs.stat(storage.peerDataDir(PEER)).then(() => true, () => false)).toBe(false);
+  });
+});
+
+describe('incremental peer usage cache', () => {
+  test('200 sequential writes and deletes walk the namespace exactly once', async () => {
+    clearPeerUsageCache();
+    const peer = 'peer_usage_bulk';
+    const keys = Array.from({ length: 200 }, (_, i) => `d/obj-${i}.bin`);
+    for (const key of keys) {
+      await storage.writePeerObject(peer, key, Buffer.alloc(2, 1), QUOTA);
+    }
+    for (const key of keys.slice(0, 50)) {
+      await storage.deletePeerObjectFile(peer, key);
+    }
+    const batch = await storage.deletePeerObjectFiles(peer, keys.slice(50));
+    expect(batch.deleted).toBe(150);
+    expect(getPeerUsageWalkCount()).toBe(1);
+    const cached = await getPeerUsage(peer);
+    expect(cached).toEqual(await dirStats(storage.peerDataDir(peer)));
+    expect(cached).toEqual({ bytes: 0, files: 0, dirs: 0 });
+  });
+
+  test('mixed writes, overwrites, single and batch deletes keep cached totals exact', async () => {
+    clearPeerUsageCache();
+    const peer = 'peer_usage_mix';
+    await storage.writePeerObject(peer, 'a/b/one.bin', Buffer.alloc(5, 1), QUOTA);
+    await storage.writePeerObject(peer, 'a/b/two.bin', Buffer.alloc(3, 2), QUOTA);
+    await storage.writePeerObject(peer, 'a/b/one.bin', Buffer.alloc(7, 3), QUOTA);
+    await storage.writePeerObject(peer, 'a/c/deep/three.bin', Buffer.alloc(4, 4), QUOTA);
+    await storage.deletePeerObjectFile(peer, 'a/c/deep/three.bin');
+    expect(
+      (await storage.deletePeerObjectFiles(peer, ['a/b/one.bin', 'z/missing.bin'])).deleted
+    ).toBe(1);
+    await storage.writePeerObject(peer, 'keep/sub/four.bin', Buffer.alloc(6, 5), QUOTA);
+    expect(
+      (await storage.deletePeerObjectFiles(peer, ['a/b/two.bin', 'y/missing.bin'])).deleted
+    ).toBe(1);
+
+    expect(getPeerUsageWalkCount()).toBe(1);
+    const cached = await getPeerUsage(peer);
+    const fresh = await dirStats(storage.peerDataDir(peer));
+    expect(fresh).toEqual({ bytes: 6, files: 1, dirs: 2 });
+    expect(cached).toEqual(fresh);
+  });
+
+  test('object limit and byte quota still reject with the same messages from cached totals', async () => {
+    clearPeerUsageCache();
+    const peer = 'peer_usage_limits';
+    await storage.writePeerObject(peer, 'a/b/c/file.bin', Buffer.alloc(1, 1), QUOTA);
+    expect(getPeerUsageWalkCount()).toBe(1);
+
+    await expect(
+      storage.assertPeerQuota(peer, QUOTA, 1, 'top.bin', undefined, 4)
+    ).rejects.toThrow(
+      'Peer object limit reached (4 files and folders); delete old objects first'
+    );
+    await expect(
+      storage.assertPeerQuota(peer, 5, 5, 'new.bin', undefined, 100)
+    ).rejects.toThrow('Peer quota exceeded: need 5 bytes, only 4 bytes remaining of 5');
+    await storage.assertPeerQuota(peer, QUOTA, 1, 'a/b/c/file.bin', undefined, 4);
+    expect(getPeerUsageWalkCount()).toBe(1);
+  });
+
+  test('purge and namespace removal invalidate the cache and the next read re-walks', async () => {
+    clearPeerUsageCache();
+    const peer = 'peer_usage_purge';
+    await storage.writePeerObject(peer, `v1/k/${FOLDER}.age`, Buffer.alloc(5, 1), QUOTA);
+    expect(getPeerUsageWalkCount()).toBe(1);
+    expect((await storage.purgePeerStoredBackups(peer)).usedBytes).toBe(0);
+    expect(getPeerUsageWalkCount()).toBe(2);
+    expect(await getPeerUsage(peer)).toEqual({ bytes: 0, files: 0, dirs: 0 });
+    expect(getPeerUsageWalkCount()).toBe(2);
+
+    await storage.writePeerObject(peer, 'x/y.bin', Buffer.alloc(3, 1), QUOTA);
+    expect(getPeerUsageWalkCount()).toBe(2);
+    await fs.rm(storage.peerDataDir(peer), { recursive: true, force: true });
+    invalidatePeerUsage(peer);
+    const after = await getPeerUsage(peer);
+    expect(getPeerUsageWalkCount()).toBe(3);
+    expect(after).toEqual({ bytes: 0, files: 0, dirs: 0 });
+  });
+
+  test('recalculatePeerUsedBytes refreshes the cache after an out-of-band file change', async () => {
+    clearPeerUsageCache();
+    const peer = 'peer_usage_recalc';
+    await storage.writePeerObject(peer, 'a/one.bin', Buffer.alloc(4, 1), QUOTA);
+    expect(getPeerUsageWalkCount()).toBe(1);
+    expect((await getPeerUsage(peer)).bytes).toBe(4);
+
+    await fs.writeFile(storage.peerObjectPath(peer, 'a/raw.bin'), Buffer.alloc(6, 2));
+    expect(await storage.peerStorageBytes(peer)).toBe(4);
+    expect(getPeerUsageWalkCount()).toBe(1);
+
+    expect(await storage.recalculatePeerUsedBytes(peer)).toBe(10);
+    expect(getPeerUsageWalkCount()).toBe(2);
+    expect(await getPeerUsage(peer)).toEqual({ bytes: 10, files: 2, dirs: 1 });
+    expect(await storage.peerStorageBytes(peer)).toBe(10);
+    expect(getPeerUsageWalkCount()).toBe(2);
   });
 });

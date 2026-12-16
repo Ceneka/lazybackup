@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -16,6 +16,13 @@ const updateFailure = mock(
   ) => ({ id: _historyId })
 );
 
+// Restore the real module afterwards: without --isolate (the Alpine CI job)
+// later files run executeBackup against the real history writes.
+const realHistory = { ...(await import('./history')) };
+afterAll(() => {
+  mock.module('@/lib/backup/history', () => realHistory);
+  mock.module('./history', () => realHistory);
+});
 mock.module('@/lib/backup/history', () => ({
   createBackupHistoryEntry: mock(async (configId: string) => ({
     id: 'hist-created',

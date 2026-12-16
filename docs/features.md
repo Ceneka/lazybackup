@@ -24,10 +24,43 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Optional app password** — Single-operator lock (set on first run or later in Settings); session cookie lasts 30 days
 - **MCP / API tokens** — Let Cursor, Claude, or other agents manage backups via Streamable HTTP MCP at `/mcp` (Settings → API & MCP)
 - **Encryption** — Age vault (active / retired / compromised keys), recovery recipients, passphrase-wrapped export (Settings → Encryption); works with local, server, and S3 destinations. Bro Space destinations are always age-encrypted, except LazyBackup instance archives, which are only passphrase-wrapped
+- **Deduplicated storage** — Optional per-backup **Deduplicate storage** (`enableDedup`): packed archives (Docker volumes, database dumps, Git mirrors, and folder backups packed as `.tar.gz`) are split into content-defined chunks stored once in `<destination>/.lazybackup-chunks/`, and each run writes only new chunks plus a `<archive>.chunks.json` manifest. Works with age encryption (chunks encrypted individually) and local, SSH, S3 or Bro Space destinations (Bro Space always encrypts and confirms delivery only after every pack/index/manifest object is ACKed); not for LazyBackup instance backups. Restore and download rebuild the original archive transparently for local/SSH/S3. See [Deduplicated storage](./dedup.md)
 - **Instance backup** — Back up LazyBackup itself (SQLite + age vault + SSH key rows) as a schedulable job; the archive passphrase is required at save time for any non-local destination (and for a local destination outside `BACKUP_STORAGE_PATH`). Restore is manual; download the passphrase-wrapped archive from History.
 - **Passkeys** — WebAuthn login alongside or instead of the app password (Settings → Sign-in & access)
 - **Bro Space** — Share encrypted backup space with a friend (Settings → Bro Space). Invite them to install **LazyBro**, or pair with another LazyBackup.
 - **Update check** — Settings → About & updates, the dashboard and Status compare the running version with the latest GitHub release (one cached check per ~24 h; **Check now** forces a refresh at most once every 60 s; `DISABLE_UPDATE_CHECK=true` opts out). The dashboard shows a slim, dismissible upgrade banner once per release with the `docker compose pull && docker compose up -d` hint. A maintainer-curated advisory feed (`security/advisories.json`, same fetch) flags affected versions: the banner becomes a non-dismissible warning, Status raises a critical (high/critical) or warning (low/medium) check, and Prometheus exports `lazybackup_update_available` and `lazybackup_security_advisories_affecting` from the cache.
+
+## Deduplicated storage
+
+Opt-in per backup. The packed archive of a Docker volume, database dump, Git
+mirror or folder backup (packed as `.tar.gz` instead of an rsync mirror) is cut
+into content-defined chunks (`fastcdc-gear32-v1`, 64 KiB / 128 KiB avg /
+512 KiB) and saved once in ~16 MiB packs under
+`<destination>/.lazybackup-chunks/packs/<sha256>.pack` with one index per pack
+under `index/<packId>.idx` (`.idx.age` when encrypted; encrypted blobs are
+individually age-encrypted). Each run's artifact is a strict JSON manifest v2
+`<archive>.chunks.json` listing the ordered chunk ids; restore and download
+reassemble the original `.sql.gz` / `.sqlite.gz` / `.tar.gz` transparently (an
+encrypted download still returns `.age`).
+
+Not available for `lazybackup_instance` backups. Path
+backups with dedup are no longer browsable mirrors (`deleteExtraneous` and
+`--link-dest` do not apply), and unchanged-upload skipping is bypassed.
+Retention works on manifests as usual; after retention a conservative GC
+removes fully dead packs, orphan packs and stale indexes/temps older than 1 hour
+(skipping the whole destination if any manifest/index is unreadable or a live
+chunk has no usable pack). It also repacks live packs more than 50% dead (and
+consolidates groups of at least 8 small packs per encryption mode), copying
+blobs as-is into new packs and uploading every new pack/index before deleting
+old indexes then old packs (bounded per run). The v2 layout (including the
+manifest's sorted `packs` hint), pack/index format, manifest fields and chunker
+parameters are frozen.
+
+- **Manual recovery without LazyBackup:** download the manifest, the pack
+  indexes and the packs (keeping the `packs/` and `index/` layout), then use the
+  bash + `jq` + `tail`/`head` (+ `age` when encrypted) recipes that build an
+  `id → pack offset length` table and slice blobs back into `restored.gz`.
+  Full recipes and manifest schema: [Deduplicated storage](./dedup.md).
 
 ## Integrity checks
 

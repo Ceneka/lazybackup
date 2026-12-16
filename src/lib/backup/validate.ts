@@ -1,4 +1,5 @@
 import { normalizeS3Prefix } from '@/lib/backup/destination';
+import { dedupDestinationPathIssue } from '@/lib/dedup/destination-path';
 import {
   INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
   instanceBackupNeedsPassphrase,
@@ -379,6 +380,13 @@ async function validateLinkedCopyConfig(
     await validateDestination(config, deps, checks);
   }
 
+  if (config.enableDedup) {
+    const dedupPathIssue = dedupDestinationPathIssue(destinationKind, config.destinationPath);
+    if (dedupPathIssue) {
+      push(checks, 'config-dedup', 'Deduplicated storage', 'fail', dedupPathIssue);
+    }
+  }
+
   if (config.enableEncryption || destinationKind === 'peer') {
     const { getEncryptionKeyStatus } = await import('@/lib/crypto/keys');
     const enc = await getEncryptionKeyStatus();
@@ -445,6 +453,22 @@ export async function validateBackupConfig(
         'pass',
         `Destination kind: ${destinationKind}`
       );
+    }
+
+    if (config.enableDedup && sourceType === 'lazybackup_instance') {
+      push(
+        checks,
+        'config-dedup',
+        'Deduplicated storage',
+        'fail',
+        'Deduplicated storage is not supported for LazyBackup instance backups'
+      );
+    }
+    if (config.enableDedup) {
+      const dedupPathIssue = dedupDestinationPathIssue(destinationKind, config.destinationPath);
+      if (dedupPathIssue) {
+        push(checks, 'config-dedup', 'Deduplicated storage', 'fail', dedupPathIssue);
+      }
     }
 
     // Instance archives are wrapped with their passphrase, never the age vault.
@@ -711,7 +735,9 @@ export async function validateBackupConfig(
     const hostPort = `${dest.host}:${dest.port}`;
     let reason: string | null = null;
 
-    if (config.enableEncryption) {
+    if (config.enableDedup) {
+      reason = 'Deduplicated backups are relayed through this host';
+    } else if (config.enableEncryption) {
       reason = 'Encrypted backups are relayed through this host';
     } else if (sourceType === 'docker_volume') {
       reason = 'Docker volume archives are relayed through this host';

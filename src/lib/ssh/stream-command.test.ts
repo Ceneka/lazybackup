@@ -137,6 +137,50 @@ describe('streamCommandOutputToFile', () => {
   });
 });
 
+describe('maxBytes output cap', () => {
+  test('fails and removes partial output when unsupported size is exceeded', async () => {
+    const outputPath = await tempOutputPath();
+    const { spawnImpl } = fakeDownloadSpawn({ chunks: ['12345', '67890'] });
+    const error = await streamCommandOutputToFile({
+      argv: ['fake-cat'],
+      outputPath,
+      spawnImpl,
+      maxBytes: 8,
+    }).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/exceeded maximum of 8 bytes/i);
+    expect(await fs.stat(outputPath).catch(() => null)).toBeNull();
+  });
+
+  test('allows output exactly at the limit and caps remote streams', async () => {
+    const exactPath = await tempOutputPath('exact.bin');
+    const exact = fakeDownloadSpawn({ chunks: ['1234', '5678'] });
+    const result = await streamCommandOutputToFile({
+      argv: ['fake-cat'],
+      outputPath: exactPath,
+      spawnImpl: exact.spawnImpl,
+      maxBytes: 8,
+    });
+    expect(result.bytes).toBe(8);
+
+    const remotePath = await tempOutputPath('remote.bin');
+    const remote = fakeDownloadSpawn({ chunks: ['123456'] });
+    await expect(
+      streamRemoteCommandToFile({
+        username: 'deploy',
+        host: '10.0.0.5',
+        port: 22,
+        identityKeyPath: '/tmp/lazybackup-ssh/id-test',
+        remoteCommand: 'cat file',
+        outputPath: remotePath,
+        spawnImpl: remote.spawnImpl,
+        maxBytes: 5,
+      })
+    ).rejects.toThrow(/exceeded maximum of 5 bytes/i);
+    expect(await fs.stat(remotePath).catch(() => null)).toBeNull();
+  });
+});
+
 describe('streamFileToCommandInput', () => {
   test('streams the file into stdin and waits for a zero exit', async () => {
     const inputPath = await tempOutputPath('in.tar.gz');

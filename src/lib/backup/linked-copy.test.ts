@@ -408,6 +408,7 @@ describe('buildLinkedCopySnapshot', () => {
     expect(snapshot.destinationPath).toBe('offsite/db');
     expect(snapshot.copyOfConfigId).toBe('cfg-parent');
     expect(snapshot.parentHistoryId).toBe('hist-parent');
+    expect(snapshot.enableDedup).toBe(false);
 
     const parentEffective = effectiveRestoreConfig(parentSnapshot, parentDatabaseConfig);
     const copyEffective = effectiveRestoreConfig(snapshot, copyDatabaseConfig);
@@ -490,6 +491,50 @@ describe('buildLinkedCopySnapshot', () => {
     expect(snapshot.sourceType).toBe('docker_volume');
     expect(snapshot.volumeName).toBe('app_data');
     expect(snapshot.serverId).toBe('srv-app');
+  });
+
+  test('copy enableDedup is the copy destination flag, not the parent one', () => {
+    const snapshot = buildLinkedCopySnapshot({
+      parentSnapshot: null,
+      parentConfig: { ...parentDatabaseConfig, enableDedup: true },
+      copyConfig: { ...copyDatabaseConfig, enableDedup: false },
+      parentHistoryId: 'hist-5',
+      copyOfConfigId: 'cfg-5',
+    });
+    expect(snapshot.enableDedup).toBe(false);
+
+    const snapshotCopyTrue = buildLinkedCopySnapshot({
+      parentSnapshot: null,
+      parentConfig: { ...parentDatabaseConfig, enableDedup: false },
+      copyConfig: { ...copyDatabaseConfig, enableDedup: true },
+      parentHistoryId: 'hist-6',
+      copyOfConfigId: 'cfg-6',
+    });
+    expect(snapshotCopyTrue.enableDedup).toBe(true);
+
+    // B3: encryption is a destination property too, so the copy's flag wins.
+    const plainCopy = buildLinkedCopySnapshot({
+      parentSnapshot: buildRestoreSnapshot({
+        ...parentDatabaseConfig,
+        enableEncryption: true,
+      }),
+      parentConfig: { ...parentDatabaseConfig, enableEncryption: true },
+      copyConfig: { ...copyDatabaseConfig, enableEncryption: false },
+      parentHistoryId: 'hist-7',
+      copyOfConfigId: 'cfg-7',
+    });
+    expect(plainCopy.enableEncryption).toBe(false);
+    const encryptedCopy = buildLinkedCopySnapshot({
+      parentSnapshot: buildRestoreSnapshot({
+        ...parentDatabaseConfig,
+        enableEncryption: false,
+      }),
+      parentConfig: { ...parentDatabaseConfig, enableEncryption: false },
+      copyConfig: { ...copyDatabaseConfig, enableEncryption: true },
+      parentHistoryId: 'hist-8',
+      copyOfConfigId: 'cfg-8',
+    });
+    expect(encryptedCopy.enableEncryption).toBe(true);
   });
 
   test('peer copy destinations force encryption in the snapshot', () => {

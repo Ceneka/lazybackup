@@ -76,6 +76,7 @@ const NON_RETRYABLE_PATTERNS: RegExp[] = [
   /local destination must be under BACKUP_STORAGE_PATH/i,
   /local destination path traversal is not allowed/i,
   // Config shape errors that only an edit can fix.
+  /normalized destination path/i,
   /requires? an archive passphrase/i,
   /git repository is missing from backup configuration/i,
   /git repository backups require a git source/i,

@@ -11,6 +11,7 @@ import { getNextCronDate } from '@/lib/cron/next';
 import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { assertValidSqlitePath } from '@/lib/database';
 import { LINKED_COPY_SCHEDULE, LINKED_COPY_SOURCE_PATH } from './linked-copy';
+import { dedupDestinationPathIssue } from '@/lib/dedup/destination-path';
 import { z } from 'zod';
 
 /** Database name: alphanumeric start, then alnum / _ $ - */
@@ -86,6 +87,8 @@ const backupConfigFields = {
   instanceBackupPassphrase: z.string().nullable().optional(),
   enabled: z.boolean(),
   enableEncryption: z.boolean(),
+  /** Content-defined chunk deduplication at the destination (not instance). */
+  enableDedup: z.boolean(),
   /** rsync --delete for unencrypted path transfers (ignored for S3/peer/archives) */
   deleteExtraneous: z.boolean(),
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null/omitted = unlimited */
@@ -192,6 +195,7 @@ const backupConfigObjectSchema = z.object({
   sourcePath: backupConfigFields.sourcePath.default(''),
   enabled: backupConfigFields.enabled.default(true),
   enableEncryption: backupConfigFields.enableEncryption.default(false),
+  enableDedup: backupConfigFields.enableDedup.default(false),
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
   bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
   runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
@@ -303,6 +307,28 @@ export const backupConfigSchema = backupConfigObjectSchema
           code: z.ZodIssueCode.custom,
           message: 'Bro peer is required',
           path: ['destinationPeerId'],
+        });
+      }
+    }
+
+    if (data.enableDedup && data.sourceType === 'lazybackup_instance') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Deduplicated storage is not supported for LazyBackup instance backups',
+        path: ['enableDedup'],
+      });
+    }
+
+    if (data.enableDedup) {
+      const pathIssue = dedupDestinationPathIssue(
+        data.destinationKind,
+        data.destinationPath
+      );
+      if (pathIssue) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: pathIssue,
+          path: ['destinationPath'],
         });
       }
     }
@@ -480,6 +506,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       data.destinationKind !== 's3' &&
       data.destinationKind !== 'peer' &&
       !enableEncryption &&
+      !data.enableDedup &&
       Boolean(data.deleteExtraneous);
     if (isCopy) {
       // Ignore every source field: the runner derives the transfer source from
@@ -594,6 +621,7 @@ export const backupConfigUpdateSchema = z
     ...backupConfigFields,
     enabled: z.boolean().nullable(),
     enableEncryption: z.boolean().nullable(),
+    enableDedup: z.boolean().nullable(),
     deleteExtraneous: z.boolean().nullable(),
     enableVersioning: z.boolean().nullable(),
     enableFileRetention: z.boolean().nullable(),

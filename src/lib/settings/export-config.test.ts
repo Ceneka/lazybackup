@@ -70,6 +70,7 @@ function fakeExport() {
         excludePatterns: '["tmp"]',
         bandwidthLimitKbps: 2048,
         enableEncryption: true,
+        enableDedup: true,
         deleteExtraneous: false,
         enableVersioning: true,
         versionsToKeep: 5,
@@ -153,6 +154,7 @@ describe('buildConfigExport', () => {
       hasDbPassword: true,
       hasInstanceBackupPassphrase: true,
       bandwidthLimitKbps: 2048,
+      enableDedup: true,
       copyOfConfigId: null,
     })
   })

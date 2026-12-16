@@ -102,6 +102,59 @@ describe('validateBackupConfig', () => {
     }
   });
 
+  test('accepts enableDedup with a peer destination and still checks its normalized path', async () => {
+    const peer = {
+      id: 'peer-1',
+      name: 'bro',
+      status: 'active',
+      outboundToken: 'tok',
+      quotaBytes: 1024,
+      usedBytes: 0,
+    } as never;
+    const result = await validateBackupConfig(
+      baseConfig({
+        sourcePath: process.cwd(),
+        destinationKind: 'peer',
+        destinationPath: 'folders/web',
+        destinationPeer: peer,
+        enableDedup: true,
+      })
+    );
+    expect(
+      result.checks.some((c) => c.id === 'config-dedup' && c.status === 'fail')
+    ).toBe(false);
+    expect(result.checks.some((c) => c.id === 'dest-peer' && c.status === 'pass')).toBe(
+      true
+    );
+
+    const badPath = await validateBackupConfig(
+      baseConfig({
+        sourcePath: process.cwd(),
+        destinationKind: 'peer',
+        destinationPath: 'folders/./web',
+        destinationPeer: peer,
+        enableDedup: true,
+      })
+    );
+    expect(
+      badPath.checks.some((c) => c.id === 'config-dedup' && c.status === 'fail')
+    ).toBe(true);
+  });
+
+  test('fails when enableDedup is combined with a LazyBackup instance source', async () => {
+    const result = await validateBackupConfig(
+      baseConfig({
+        sourceType: 'lazybackup_instance',
+        sourcePath: 'lazybackup-instance',
+        destinationPath: '/tmp/dedup-instance',
+        enableDedup: true,
+      })
+    );
+    expect(
+      result.checks.some((c) => c.id === 'config-dedup' && c.status === 'fail')
+    ).toBe(true);
+  });
+
   test('fails when source server is missing', async () => {
     const result = await validateBackupConfig(
       baseConfig({

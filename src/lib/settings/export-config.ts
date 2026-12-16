@@ -96,6 +96,7 @@ export type ExportBackupRow = {
   /** Linked copy: parent backup id (the copy has no source of its own). */
   copyOfConfigId?: string | null
   enableEncryption: boolean
+  enableDedup?: boolean
   deleteExtraneous: boolean
   enableVersioning: boolean
   versionsToKeep?: number | null
@@ -194,6 +195,7 @@ export type ConfigExportSnapshot = {
     runTimeoutMinutes: number | null
     copyOfConfigId: string | null
     enableEncryption: boolean
+    enableDedup: boolean
     deleteExtraneous: boolean
     enableVersioning: boolean
     versionsToKeep: number | null
@@ -366,6 +368,7 @@ function exportBackup(row: ExportBackupRow) {
     runTimeoutMinutes: row.runTimeoutMinutes ?? null,
     copyOfConfigId: row.copyOfConfigId ?? null,
     enableEncryption: Boolean(row.enableEncryption),
+    enableDedup: Boolean(row.enableDedup),
     deleteExtraneous: Boolean(row.deleteExtraneous),
     enableVersioning: Boolean(row.enableVersioning),
     versionsToKeep: row.versionsToKeep ?? null,

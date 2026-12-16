@@ -2,8 +2,10 @@ import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'b
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import * as realPinned from '@/lib/net/pinned-fetch';
 import type { PeerRow } from './types';
+// Snapshot before mocking: Bun patches a mocked module's namespace in place,
+// so restoring the imported namespace would keep the mock for later files.
+const realPinned = { ...(await import('@/lib/net/pinned-fetch')) };
 
 type Call = { url: string; method: string };
 let calls: Call[] = [];

@@ -1,6 +1,8 @@
 import { afterAll, describe, expect, mock, test } from 'bun:test';
 import * as realDb from '@/lib/db';
-import * as realStaging from './staging';
+// Snapshot before mocking: Bun patches a mocked module's namespace in place,
+// so restoring the imported namespace would keep the mock for later files.
+const realStaging = { ...(await import('./staging')) };
 
 type PeerFixture = Record<string, unknown>;
 type StagedFixture = Array<{ key: string; size: number; mtime: string }>;
