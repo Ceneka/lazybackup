@@ -1315,13 +1315,19 @@ export async function restoreDatabaseLocal(
  * dependency of local database restores; if the binary is missing, skip the
  * pre-check (the streamed remote command still propagates decompressor errors).
  */
-async function assertLocalGzipArchive(filePath: string): Promise<void> {
+async function assertLocalGzipArchive(
+  filePath: string,
+  signal?: AbortSignal
+): Promise<void> {
+  signal?.throwIfAborted();
   try {
-    await execFileAsync('gzip', ['-t', filePath]);
+    await execFileAsync('gzip', ['-t', filePath], signal ? { signal } : undefined);
   } catch (error) {
+    signal?.throwIfAborted();
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw new Error('archive failed the gzip integrity check');
   }
+  signal?.throwIfAborted();
 }
 
 /**
@@ -1345,8 +1351,10 @@ export async function restoreDatabaseRemote(options: {
 }): Promise<{ stderr: string }> {
   const { ssh, conn, inputPath, target } = options;
   try {
+    options.signal?.throwIfAborted();
     if (conn.engine !== 'sqlite') {
-      await assertLocalGzipArchive(inputPath);
+      await assertLocalGzipArchive(inputPath, options.signal);
+      options.signal?.throwIfAborted();
     }
     const streamed =
       conn.engine === 'sqlite'

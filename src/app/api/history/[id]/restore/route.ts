@@ -327,7 +327,7 @@ export async function POST(
           });
           return { body: { targetPath: restored.targetPath }, log: restored.log };
         },
-        { onFinally: releaseRestoreLock }
+        { onFinally: releaseRestoreLock, rememberPending: !wait }
       );
     } catch (error) {
       releaseRestoreLock();

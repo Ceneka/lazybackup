@@ -168,26 +168,41 @@ function validateStreamedHeader(header: Header): void {
  * path and link-target rules as {@link validateTarMembers} one member at a
  * time: no member list and no count limit, only a per-member path cap.
  */
-export async function assertSafeTarGzArchiveStreaming(archivePath: string): Promise<void> {
+export async function assertSafeTarGzArchiveStreaming(
+  archivePath: string,
+  options?: { signal?: AbortSignal }
+): Promise<void> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     let settled = false;
     const source = createReadStream(archivePath);
     const gunzip = createGunzip();
     const parser = extract();
 
+    let onAbort: (() => void) | undefined;
+    const cleanup = () => {
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
+    };
     const fail = (error: unknown) => {
       if (settled) return;
       settled = true;
+      cleanup();
       source.destroy();
       gunzip.destroy();
       parser.destroy();
       reject(error instanceof Error ? error : new Error(String(error)));
     };
+    onAbort = () => {
+      fail(signal?.reason ?? new Error('Aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     source.on('error', fail);
     gunzip.on('error', fail);
     parser.on('error', fail);
     parser.on('entry', (header, stream, next) => {
+      if (settled) return;
       try {
         validateStreamedHeader(header);
       } catch (error) {
@@ -203,6 +218,7 @@ export async function assertSafeTarGzArchiveStreaming(archivePath: string): Prom
     parser.on('finish', () => {
       if (settled) return;
       settled = true;
+      cleanup();
       resolve();
     });
 
@@ -210,7 +226,12 @@ export async function assertSafeTarGzArchiveStreaming(archivePath: string): Prom
   });
 }
 
-export async function readTarGzMembers(archivePath: string): Promise<TarMember[]> {
+export async function readTarGzMembers(
+  archivePath: string,
+  options?: { signal?: AbortSignal }
+): Promise<TarMember[]> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const members: TarMember[] = [];
     let metadataBytes = 0;
@@ -219,19 +240,29 @@ export async function readTarGzMembers(archivePath: string): Promise<TarMember[]
     const gunzip = createGunzip();
     const parser = extract();
 
+    let onAbort: (() => void) | undefined;
+    const cleanup = () => {
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
+    };
     const fail = (error: unknown) => {
       if (settled) return;
       settled = true;
+      cleanup();
       source.destroy();
       gunzip.destroy();
       parser.destroy();
       reject(error instanceof Error ? error : new Error(String(error)));
     };
+    onAbort = () => {
+      fail(signal?.reason ?? new Error('Aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     source.on('error', fail);
     gunzip.on('error', fail);
     parser.on('error', fail);
     parser.on('entry', (header, stream, next) => {
+      if (settled) return;
       const member: TarMember = {
         type: tarMemberType(header.type),
         name: header.name,
@@ -257,6 +288,7 @@ export async function readTarGzMembers(archivePath: string): Promise<TarMember[]
     parser.on('finish', () => {
       if (settled) return;
       settled = true;
+      cleanup();
       resolve(members);
     });
 
@@ -266,14 +298,17 @@ export async function readTarGzMembers(archivePath: string): Promise<TarMember[]
 
 export async function assertSafeTarGzArchive(
   archivePath: string,
-  options?: { allowExternalSymlinks?: boolean }
+  options?: { allowExternalSymlinks?: boolean; signal?: AbortSignal }
 ): Promise<TarMember[]> {
+  options?.signal?.throwIfAborted();
   let members: TarMember[];
   try {
-    members = await readTarGzMembers(archivePath);
+    members = await readTarGzMembers(archivePath, { signal: options?.signal });
   } catch (error) {
+    if (options?.signal?.aborted) throw error;
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`Unable to safely inspect tar archive: ${message}`);
   }
+  options?.signal?.throwIfAborted();
   return validateTarMembers(members, options);
 }

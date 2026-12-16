@@ -241,11 +241,13 @@ async function preparePeerDedupStore(
       historyId: fetchOptions.historyId ?? null,
       expectedSha256: fetchOptions.expectedSha256 ?? null,
     });
+    signal?.throwIfAborted();
     if (recall.status === 'ready') {
       await peerRecall.consumeRecallArtifact(recall.id, peerId, destPath);
       return;
     }
     if (peer.status !== 'active') throw revokedError();
+    signal?.throwIfAborted();
     throw new PeerRecallPendingError(recall.id, fetchOptions.pendingMessage);
   };
 
@@ -452,7 +454,9 @@ async function preparePeerDedupStore(
     const missingId = manifest.chunks.find((id) => !locations.has(id));
     if (missingId) {
       if (pendingIndexRecalls.length > 0) {
+        signal?.throwIfAborted();
         if (peer.status !== 'active') throw revokedError();
+        signal?.throwIfAborted();
         throw new PeerRecallPendingError(
           pendingIndexRecalls[0]!.recallId,
           `Waiting for ${peer.name} to send ${pendingIndexRecalls.length} of ${Math.max(
@@ -517,7 +521,9 @@ async function preparePeerDedupStore(
       }
       const notReady = recallActions.filter((action) => action.status !== 'ready');
       if (notReady.length > 0) {
+        signal?.throwIfAborted();
         if (peer.status !== 'active') throw revokedError();
+        signal?.throwIfAborted();
         throw new PeerRecallPendingError(
           notReady[0]!.recallId,
           `Waiting for ${peer.name} to send ${notReady.length} of ${recallActions.length} packs`

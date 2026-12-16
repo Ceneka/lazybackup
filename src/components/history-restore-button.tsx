@@ -57,9 +57,11 @@ import {
   friendIsOnline,
   formatElapsed,
   RECALL_CLOSE_HINT_AFTER_MS,
+  recallWaitClock,
   resolveFriendName,
   resolvePeer,
   restorePreflightCopy,
+  restoreRecallPollPayload,
   restoreStages,
   restoreWaitingCopy,
   shouldStopRecallPolling,
@@ -152,6 +154,7 @@ type RestoreRequestPayload = {
   targetPath?: string
   volumeName?: string
   retry?: boolean
+  wait?: boolean
 }
 
 type HistoryRestoreButtonProps = {
@@ -216,6 +219,8 @@ export function HistoryRestoreButton({
   const [overwriteAcknowledged, setOverwriteAcknowledged] = useState(false)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const inFlightRef = useRef(false)
+  const waitingForBroRef = useRef(false)
+  const recallStartedAtRef = useRef<number | null>(null)
   const defaultsAppliedFor = useRef<string | null>(null)
 
   const sourceKind = entry.backupConfig?.sourceKind || "server"
@@ -308,6 +313,12 @@ export function HistoryRestoreButton({
     }
   }, [])
 
+  const endWaitingForBro = useCallback(() => {
+    waitingForBroRef.current = false
+    recallStartedAtRef.current = null
+    setWaitingForBro(false)
+  }, [])
+
   useEffect(() => {
     return () => stopPolling()
   }, [stopPolling])
@@ -320,14 +331,14 @@ export function HistoryRestoreButton({
       setElapsedMs(elapsed)
       if (shouldStopRecallPolling(elapsed)) {
         stopPolling()
-        setWaitingForBro(false)
+        endWaitingForBro()
         setTimedOut(true)
       }
     }
     tick()
     const handle = setInterval(tick, 1000)
     return () => clearInterval(handle)
-  }, [waitingForBro, recallStartedAt, stopPolling])
+  }, [waitingForBro, recallStartedAt, stopPolling, endWaitingForBro])
 
   const label = isDatabase
     ? "Restore DB"
@@ -355,7 +366,7 @@ export function HistoryRestoreButton({
 
   const finishRestore = (data: RestoreMutationData) => {
     stopPolling()
-    setWaitingForBro(false)
+    endWaitingForBro()
     setTimedOut(false)
     setRestoreError(null)
     const target = data.targetPath || data.database || data.volumeName || targetName.trim()
@@ -376,13 +387,21 @@ export function HistoryRestoreButton({
 
   const failRestore = (message: string) => {
     stopPolling()
-    setWaitingForBro(false)
+    endWaitingForBro()
     setRestoreError(message)
     onRestored?.({ status: "failed", message })
   }
 
   const beginWaitingForBro = () => {
-    setRecallStartedAt(Date.now())
+    const clock = recallWaitClock({
+      waiting: waitingForBroRef.current,
+      startedAt: recallStartedAtRef.current,
+      now: Date.now(),
+    })
+    if (!clock.reset) return
+    waitingForBroRef.current = true
+    recallStartedAtRef.current = clock.startedAt
+    setRecallStartedAt(clock.startedAt)
     setElapsedMs(0)
     setWaitingForBro(true)
     if (!pollRef.current) {
@@ -391,12 +410,13 @@ export function HistoryRestoreButton({
         const currentPayload = payloadRef.current
         if (!currentPayload) return
         inFlightRef.current = true
-        restoreMutation.mutate(currentPayload, {
+        // Synchronous retry: 202 waiting keeps polling, 200/error finishes.
+        restoreMutation.mutate(restoreRecallPollPayload(currentPayload), {
           onSuccess: (again) => {
             if (again.status === "waiting") return
             if (again.status === "running") {
               stopPolling()
-              setWaitingForBro(false)
+              endWaitingForBro()
               if (again.restoreId) {
                 setActiveRestoreId(again.restoreId)
               } else {
@@ -489,7 +509,7 @@ export function HistoryRestoreButton({
     setOverwriteAcknowledged(false)
     setRestoreError(null)
     setRestoredTarget(null)
-    setWaitingForBro(false)
+    endWaitingForBro()
     setTimedOut(false)
     inFlightRef.current = false
   }
@@ -551,7 +571,7 @@ export function HistoryRestoreButton({
         }
         if (data.status === "running") {
           stopPolling()
-          setWaitingForBro(false)
+          endWaitingForBro()
           if (data.restoreId) {
             setActiveRestoreId(data.restoreId)
           } else {
@@ -613,7 +633,7 @@ export function HistoryRestoreButton({
           resetForm()
         } else {
           stopPolling()
-          setWaitingForBro(false)
+          endWaitingForBro()
           setTimedOut(false)
           setRestoreError(null)
           setRestoredTarget(null)

@@ -40,11 +40,13 @@ mock.module('@/lib/db', () => ({
 }));
 
 const commands: string[] = [];
+const commandOptions: unknown[] = [];
 const pushedPaths: string[] = [];
 
 const fakeSsh = {
-  execCommand: async (command: string) => {
+  execCommand: async (command: string, options?: unknown) => {
     commands.push(command);
+    commandOptions.push(options);
     if (command.includes('mktemp -d')) {
       return { code: 0, stdout: '/tmp/lazybackup-git-TEST\n', stderr: '' };
     }
@@ -113,11 +115,13 @@ describe('remote Git restore', () => {
     };
 
     try {
+      const controller = new AbortController();
       const result = await restoreGitRepoBackup('h-git-remote', {
         confirm: true,
         targetPath: '/srv/restore',
         targetServerId: 's2',
         allowRetarget: true,
+        signal: controller.signal,
       });
 
       expect(result.targetPath).toBe('/srv/restore');
@@ -135,6 +139,14 @@ describe('remote Git restore', () => {
       expect(
         commands.some((command) => command.includes("rm -rf '/tmp/lazybackup-git-TEST'"))
       ).toBe(true);
+      const mktempIndex = commands.findIndex((command) => command.includes('mktemp -d'));
+      const extractIndex = commands.findIndex((command) =>
+        command.includes("tar -xzf '/tmp/lazybackup-git-TEST/git-mirror.tar.gz'")
+      );
+      expect(mktempIndex).toBeGreaterThanOrEqual(0);
+      expect(extractIndex).toBeGreaterThanOrEqual(0);
+      expect(commandOptions[mktempIndex]).toEqual({ signal: controller.signal });
+      expect(commandOptions[extractIndex]).toEqual({ signal: controller.signal });
     } finally {
       await fs.promises.rm(root, { recursive: true, force: true });
     }

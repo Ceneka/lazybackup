@@ -58,7 +58,15 @@ function getBus(): EventEmitter {
 }
 
 export function emitBackupEvent(event: LazyBackupEvent): void {
-  getBus().emit(EVENT_NAME, event);
+  // Isolate subscribers: one broken SSE listener must never stop delivery to
+  // the others or make the run's own bookkeeping throw.
+  for (const listener of getBus().listeners(EVENT_NAME)) {
+    try {
+      (listener as (event: LazyBackupEvent) => void)(event);
+    } catch (error) {
+      console.error('Backup event listener failed:', error);
+    }
+  }
 }
 
 export function emitRestoreEvent(event: RestoreEvent): void {

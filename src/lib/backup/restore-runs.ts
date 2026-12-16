@@ -138,6 +138,9 @@ export type PendingRestoreResult = {
 
 export const PENDING_RESTORE_RESULT_TTL_MS = 60 * 60 * 1000;
 
+/** Hard cap for the in-memory pending recall cache (oldest entries evicted). */
+export const PENDING_RESTORE_RESULT_MAX_ENTRIES = 500;
+
 type PendingEntry = { result: PendingRestoreResult; expiresAt: number };
 
 type PendingGlobal = typeof globalThis & {
@@ -163,10 +166,22 @@ export function rememberPendingRestoreResult(
 ): void {
   const now = options.now ?? new Date();
   const ttlMs = options.ttlMs ?? PENDING_RESTORE_RESULT_TTL_MS;
-  pendingStore().set(restoreId, {
+  const nowMs = now.getTime();
+  const store = pendingStore();
+  for (const [id, entry] of store) {
+    if (entry.expiresAt <= nowMs) store.delete(id);
+  }
+  // Re-insert so refreshing an existing id moves it to the newest slot.
+  store.delete(restoreId);
+  store.set(restoreId, {
     result,
-    expiresAt: now.getTime() + ttlMs,
+    expiresAt: nowMs + ttlMs,
   });
+  while (store.size > PENDING_RESTORE_RESULT_MAX_ENTRIES) {
+    const oldest = store.keys().next().value;
+    if (oldest === undefined) break;
+    store.delete(oldest);
+  }
 }
 
 export function getPendingRestoreResult(
@@ -185,6 +200,11 @@ export function getPendingRestoreResult(
 
 export function resetPendingRestoreResultsForTests(): void {
   pendingStore().clear();
+}
+
+/** Test helper: current number of remembered pending restore results. */
+export function pendingRestoreResultCountForTests(): number {
+  return pendingStore().size;
 }
 
 export type RestoreRunnerContext = {
@@ -220,9 +240,18 @@ function appendCollected(current: string, text: string): string {
 export async function startRestoreJob<T extends { log?: string | null }>(
   input: StartRestoreRunInput,
   runner: (context: RestoreRunnerContext) => Promise<T>,
-  options: { onFinally?: () => void | Promise<void> } = {}
+  options: {
+    onFinally?: () => void | Promise<void>;
+    /**
+     * Remember a pending Bro recall result in memory so `GET /restores/:id`
+     * can report it after the row was dropped. Synchronous callers (wait)
+     * never expose the restoreId to poll, so they can skip it.
+     */
+    rememberPending?: boolean;
+  } = {}
 ): Promise<RestoreJobHandle<T>> {
   const database = input.database;
+  const rememberPending = options.rememberPending !== false;
   let restoreId: string | null = null;
   await recordQuietly(async () => {
     restoreId = await startRestoreRun(input);
@@ -247,21 +276,24 @@ export async function startRestoreJob<T extends { log?: string | null }>(
     if (id) setLivePhase('restore', id, phase, input.configId);
   };
 
-  if (id) {
-    beginLiveRun('restore', id, input.configId);
-    emitRestoreEvent({
-      type: 'restore.started',
-      restoreId: id,
-      historyId: input.historyId,
-      configId: input.configId,
-      status: 'running',
-      at: new Date().toISOString(),
-    });
-    setLivePhase('restore', id, 'starting', input.configId);
-  }
-
   const done = (async (): Promise<T> => {
     try {
+      // Setup runs inside try/catch/finally so a failing listener or hook
+      // still fails the row, clears the live buffer, releases the controller
+      // and calls `onFinally`.
+      if (id) {
+        beginLiveRun('restore', id, input.configId);
+        emitRestoreEvent({
+          type: 'restore.started',
+          restoreId: id,
+          historyId: input.historyId,
+          configId: input.configId,
+          status: 'running',
+          at: new Date().toISOString(),
+        });
+        setLivePhase('restore', id, 'starting', input.configId);
+      }
+
       const result = await runner({
         restoreId: id,
         signal: control.signal,
@@ -296,26 +328,31 @@ export async function startRestoreJob<T extends { log?: string | null }>(
       }
       return result;
     } catch (error) {
-      if (error instanceof PeerRecallPendingError) {
+      const cancellation = cancellationErrorFromSignal(control.signal);
+      // A cancelled job is a failure even if it surfaced as a pending recall
+      // (the user stopped it before the next recall wait).
+      if (!cancellation && error instanceof PeerRecallPendingError) {
         if (id) {
           await recordQuietly(
             () => discardRestoreRun(id, { database }),
             'pending recall'
           );
-          rememberPendingRestoreResult(id, {
-            id,
-            historyId: input.historyId,
-            configId: input.configId,
-            sourceType: input.sourceType,
-            target: input.target,
-            startTime: input.now ?? new Date(),
-            endTime: new Date(),
-            status: 'waiting',
-            errorMessage: null,
-            triggeredBy: input.triggeredBy ?? null,
-            recallId: error.recallId,
-            message: error.message,
-          });
+          if (rememberPending) {
+            rememberPendingRestoreResult(id, {
+              id,
+              historyId: input.historyId,
+              configId: input.configId,
+              sourceType: input.sourceType,
+              target: input.target,
+              startTime: input.now ?? new Date(),
+              endTime: new Date(),
+              status: 'waiting',
+              errorMessage: null,
+              triggeredBy: input.triggeredBy ?? null,
+              recallId: error.recallId,
+              message: error.message,
+            });
+          }
           finishLiveRun('restore', id);
           emitRestoreEvent({
             type: 'restore.finished',
@@ -331,7 +368,6 @@ export async function startRestoreJob<T extends { log?: string | null }>(
         throw error;
       }
 
-      const cancellation = cancellationErrorFromSignal(control.signal);
       const failureMessage =
         cancellation?.message ??
         (error instanceof Error ? error.message : String(error));
@@ -367,6 +403,7 @@ export async function startRestoreJob<T extends { log?: string | null }>(
       }
       throw cancellation ?? error;
     } finally {
+      if (id) finishLiveRun('restore', id);
       control.finish();
       if (options.onFinally) {
         try {
@@ -391,7 +428,9 @@ export async function withRestoreRun<T extends { log?: string | null }>(
   input: StartRestoreRunInput,
   operation: () => Promise<T>
 ): Promise<{ restoreId: string | null; result: T }> {
-  const job = await startRestoreJob(input, () => operation());
+  const job = await startRestoreJob(input, () => operation(), {
+    rememberPending: false,
+  });
   const result = await job.done;
   return { restoreId: job.restoreId, result };
 }

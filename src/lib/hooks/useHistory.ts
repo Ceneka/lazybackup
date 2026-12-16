@@ -277,6 +277,7 @@ export function useRestoreBackupHistory() {
       allowRetarget,
       targetServerId,
       retry,
+      wait,
     }: {
       id: string
       volumeName?: string
@@ -286,6 +287,8 @@ export function useRestoreBackupHistory() {
       targetServerId?: string | null
       /** Forget a failed friend recall and ask again (server: `retry: true`). */
       retry?: boolean
+      /** Await the restore result synchronously (server: `wait: true`). */
+      wait?: boolean
     }) => {
       const res = await fetch(`/api/history/${id}/restore`, {
         method: "POST",
@@ -298,6 +301,7 @@ export function useRestoreBackupHistory() {
           allowRetarget,
           targetServerId,
           ...(retry ? { retry: true } : {}),
+          ...(wait ? { wait: true } : {}),
         }),
       })
 

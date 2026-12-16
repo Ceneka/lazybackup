@@ -3517,7 +3517,10 @@ export async function resolveLocalRestoreArtifact(options: {
     options.signal?.throwIfAborted();
     const localStat = await fs.stat(localPath).catch(() => null);
     if (localStat?.isFile()) {
-      await assertFileSha256(localPath, options.expectedSha256, 'restore artifact');
+      options.signal?.throwIfAborted();
+      await assertFileSha256(localPath, options.expectedSha256, 'restore artifact', {
+        signal: options.signal,
+      });
       options.signal?.throwIfAborted();
     }
 
@@ -3571,9 +3574,12 @@ async function extractTarGzArchive(
   signal?.throwIfAborted();
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-path-extract-'));
   try {
+    signal?.throwIfAborted();
     const externalSymlinks = await assertSafeTarGzArchive(archivePath, {
       allowExternalSymlinks: true,
+      signal,
     });
+    signal?.throwIfAborted();
     await execFileAsync(
       'tar',
       ['-xzf', archivePath, '-C', tempDir],
@@ -3720,7 +3726,10 @@ export async function resolveLocalPathRestoreTree(options: {
       if (options.expectedSha256) {
         const st = await fs.stat(localPath);
         if (st.isFile()) {
-          await assertFileSha256(localPath, options.expectedSha256, 'restore artifact');
+          options.signal?.throwIfAborted();
+          await assertFileSha256(localPath, options.expectedSha256, 'restore artifact', {
+            signal: options.signal,
+          });
           options.signal?.throwIfAborted();
         }
       }
@@ -4502,7 +4511,8 @@ async function restorePathBackupUnlocked(
       const prefix = normalizeS3Prefix(targetPath);
       livePhase('restoring path');
       liveLog(`Restoring path to s3://${profile.bucket}/${prefix}…`);
-      const uploaded = await uploadDirectory(profile, treePath, prefix);
+      signal?.throwIfAborted();
+      const uploaded = await uploadDirectory(profile, treePath, prefix, { signal });
       signal?.throwIfAborted();
       transferLines.push(
         `S3 restore: ${treePath} → ${formatS3ArtifactPath(profile.bucket, prefix)}`,
@@ -4665,7 +4675,8 @@ async function restoreGitRepoBackupUnlocked(
 
     // The mirror archive is extracted as root on this host or an SSH target.
     // Apply the same member checks as path restores before any extraction.
-    await assertSafeTarGzArchive(localPath);
+    signal?.throwIfAborted();
+    await assertSafeTarGzArchive(localPath, { signal });
     signal?.throwIfAborted();
 
     if (host.kind === 'local') {
@@ -4703,7 +4714,8 @@ async function restoreGitRepoBackupUnlocked(
         signal?.throwIfAborted();
 
         const mktemp = await ssh.execCommand(
-          'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" mktemp -d /tmp/lazybackup-git-XXXXXX'
+          'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" mktemp -d /tmp/lazybackup-git-XXXXXX',
+          signal ? { signal } : undefined
         );
         if (
           (mktemp.code !== 0 && mktemp.code !== null && mktemp.code !== undefined) ||
@@ -4733,7 +4745,8 @@ async function restoreGitRepoBackupUnlocked(
         signal?.throwIfAborted();
         livePhase('extracting Git mirror');
         const extract = await ssh.execCommand(
-          `tar -xzf ${shellSingleQuote(remoteTar)} -C ${remotePathShellWord(serverTargetPath)}`
+          `tar -xzf ${shellSingleQuote(remoteTar)} -C ${remotePathShellWord(serverTargetPath)}`,
+          signal ? { signal } : undefined
         );
         if (
           extract.signal ||
