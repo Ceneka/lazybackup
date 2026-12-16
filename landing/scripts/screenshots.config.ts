@@ -28,6 +28,7 @@ export type ScreenshotAction =
   | { type: "waitForText"; text: string; timeoutMs?: number }
   | { type: "waitForSelector"; selector: string; timeoutMs?: number }
   | { type: "scrollToY"; y: number }
+  | { type: "scrollBy"; y: number }
   | { type: "replaceOrigin"; value: string }
   | { type: "wait"; ms: number }
 
@@ -40,6 +41,11 @@ export type ScreenshotSpec = {
   theme?: ScreenshotTheme
   /** Defaults to 1440×900. */
   viewport?: ScreenshotViewport
+  /**
+   * Phone emulation: touch + mobile UA, rendered at 3× so the PNG stays sharp
+   * inside a device frame. Defaults the viewport to 390×844 (iPhone 15).
+   */
+  mobile?: boolean
   /** Visible text that proves the page (not a spinner) is ready. */
   waitFor?: string
   /** CSS selector to wait for instead of / in addition to text. */
@@ -57,12 +63,14 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
     file: "dashboard.png",
     path: "/",
     waitFor: "Backup status",
+    waitForSelector: "dd.text-lg.font-semibold",
   },
   {
     file: "dashboard-dark.png",
     path: "/",
     theme: "dark",
     waitFor: "Backup status",
+    waitForSelector: "dd.text-lg.font-semibold",
   },
   {
     file: "status.png",
@@ -127,6 +135,7 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
     file: "history.png",
     path: "/history",
     waitFor: "Backup History",
+    actions: [{ type: "waitForSelector", selector: "table tbody tr", timeoutMs: 30_000 }],
   },
   {
     file: "history-detail.png",
@@ -160,14 +169,15 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
   {
     file: "settings.png",
     path: "/settings?tab=general",
-    waitFor: "General Settings",
+    waitFor: "Time & schedule",
   },
   {
     file: "encryption.png",
     path: "/settings?tab=encryption",
     waitFor: "Primary 2026",
     actions: [
-      { type: "scrollToY", y: 300 },
+      { type: "scrollTo", text: "Create new key", block: "start" },
+      { type: "scrollBy", y: -140 },
     ],
   },
   {
@@ -224,6 +234,108 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
       { type: "scrollTo", text: "Incremental: unchanged files hard-linked", block: "center" },
     ],
   },
+  // Phone shots (390×844 @3x) for device mockups on the landing.
+  {
+    file: "mobile-dashboard.png",
+    path: "/",
+    mobile: true,
+    waitFor: "Backup status",
+    waitForSelector: "dd.text-lg.font-semibold",
+  },
+  {
+    file: "mobile-dashboard-dark.png",
+    path: "/",
+    mobile: true,
+    theme: "dark",
+    waitFor: "Backup status",
+    waitForSelector: "dd.text-lg.font-semibold",
+  },
+  {
+    file: "mobile-backups.png",
+    path: "/backups",
+    mobile: true,
+    waitFor: "Backup Configurations",
+  },
+  {
+    file: "mobile-backup-detail.png",
+    path: "/backups/{backups.wordpress}",
+    mobile: true,
+    waitFor: "Running since",
+  },
+  {
+    file: "mobile-history.png",
+    path: "/history",
+    mobile: true,
+    waitFor: "Backup History",
+    actions: [{ type: "waitForText", text: "Nginx configs", timeoutMs: 30_000 }],
+  },
+  {
+    file: "mobile-history-detail.png",
+    path: "/history/{history.nginx-failed}",
+    mobile: true,
+    theme: "dark",
+    waitFor: "Backup failed",
+  },
+  {
+    file: "mobile-status.png",
+    path: "/status",
+    mobile: true,
+    waitFor: "Checklist",
+  },
+  {
+    file: "mobile-restore-dialog.png",
+    path: "/history/{history.wordpress-success}",
+    mobile: true,
+    waitFor: "Backup Details",
+    actions: [
+      { type: "click", text: "Restore path" },
+      { type: "waitForText", text: "Restore path tree?" },
+    ],
+  },
+  {
+    file: "mobile-bro-space.png",
+    path: "/settings?tab=bro",
+    mobile: true,
+    waitFor: "Basement NAS · bro",
+  },
+  {
+    file: "mobile-nav.png",
+    path: "/",
+    mobile: true,
+    theme: "dark",
+    waitFor: "Backup status",
+    actions: [
+      { type: "click", selector: 'button:has-text("Toggle menu")' },
+      { type: "waitForSelector", selector: '[role="dialog"]' },
+      { type: "wait", ms: 400 },
+    ],
+  },
+  {
+    file: "mobile-backup-form.png",
+    path: "/backups/new?recipe=server-path-local",
+    mobile: true,
+    waitFor: "Transfer",
+    actions: [
+      { type: "fill", selector: "#name", value: "WordPress site" },
+      {
+        type: "select",
+        selector: "#from-server-select",
+        value: "{servers.production}",
+      },
+      { type: "fill", selector: "#from-path", value: "/var/www/html" },
+      { type: "click", selector: "#to-s3" },
+      {
+        type: "waitForSelector",
+        selector: '#to-s3-select option[value]:not([value=""])',
+        timeoutMs: 10_000,
+      },
+      { type: "select", selector: "#to-s3-select", value: "{s3.minio}" },
+      { type: "fill", selector: "#to-path", value: "prod/wordpress/" },
+      { type: "scrollTo", selector: "#from-path", block: "start" },
+      { type: "scrollBy", y: -470 },
+    ],
+  },
 ]
 
 export const SCREENSHOT_VIEWPORT = DESKTOP
+export const MOBILE_VIEWPORT: ScreenshotViewport = { width: 390, height: 844 }
