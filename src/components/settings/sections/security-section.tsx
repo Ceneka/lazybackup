@@ -3,6 +3,7 @@
 import { useState } from "react"
 import { toast } from "sonner"
 import { LockIcon } from "lucide-react"
+import { AuditLogPanel } from "@/components/audit-log-panel"
 import { ConfirmActionDialog } from "@/components/settings/confirm-action-dialog"
 import { PasskeySettingsPanel } from "@/components/passkey-settings-panel"
 import { Button } from "@/components/ui/button"
@@ -261,6 +262,8 @@ export function SecuritySection() {
       </Card>
 
       <PasskeySettingsPanel />
+
+      <AuditLogPanel />
     </div>
   )
 }

@@ -126,6 +126,11 @@ export async function registerNode(): Promise<void> {
   // WAL checkpoint and an occasional VACUUM. First pass ~5 min after boot.
   const { startMaintenanceJanitor } = await import('./lib/maintenance/janitor');
   startMaintenanceJanitor();
+  // Silent missed schedules never produce a failed run: the overdue checker
+  // sends backup.overdue through the failure webhook once per overdue stretch.
+  // First pass ~5 min after boot so startup catch-up can run, then every 10 min.
+  const { startOverdueAlertChecker } = await import('./lib/notify/overdue-alert');
+  startOverdueAlertChecker();
   // Opt-in: replay runs missed while the app was down, strictly one at a time.
   // Fire-and-forget so a long catch-up does not block startup.
   const { runMissedBackups } = await import('./lib/scheduler/catch-up');

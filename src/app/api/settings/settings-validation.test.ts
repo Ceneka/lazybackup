@@ -140,6 +140,24 @@ describe('POST /api/settings webhook validation', () => {
     expect(writes).toHaveLength(2)
   })
 
+  test('accepts only true/false for the overdue alert toggle', async () => {
+    for (const value of ['yes', '1', 'on', '']) {
+      const response = await POST(
+        request({ key: 'overdueAlertsEnabled', value })
+      )
+      expect(response.status).toBe(400)
+    }
+    expect(writes).toHaveLength(0)
+
+    for (const value of ['true', 'false']) {
+      const response = await POST(
+        request({ key: 'overdueAlertsEnabled', value })
+      )
+      expect(response.status).toBe(201)
+    }
+    expect(writes).toHaveLength(2)
+  })
+
   test('validates the history retention settings', async () => {
     for (const [key, value] of [
       ['historyRetentionDays', '-1'],

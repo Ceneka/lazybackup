@@ -27,6 +27,7 @@ const SETTING_LABELS: Record<string, string> = {
   failureWebhookMethod: "Failure webhook method",
   failureWebhookHeaders: "Failure webhook headers",
   failureWebhookBody: "Failure webhook body",
+  overdueAlertsEnabled: "Overdue backup alerts",
   successPingUrl: "Success ping URL",
   successPingMethod: "Success ping method",
   successPingHeaders: "Success ping headers",

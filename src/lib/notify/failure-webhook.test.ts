@@ -3,8 +3,10 @@ import {
   applyWebhookTemplate,
   applyWebhookUrlTemplate,
   buildBackupFailedPayload,
+  buildBackupOverduePayload,
   parseWebhookHeaders,
   parseWebhookMethod,
+  payloadToTags,
   postFailureWebhook,
   validateFailureWebhookUrl,
 } from './failure-webhook';
@@ -96,6 +98,55 @@ describe('buildBackupFailedPayload', () => {
   });
 });
 
+describe('buildBackupOverduePayload', () => {
+  test('builds a backup.overdue payload with optional history id', () => {
+    const payload = buildBackupOverduePayload({
+      errorMessage: 'Backup is overdue: no completed run since yesterday',
+      configId: 'c1',
+      backupName: 'Daily',
+      endedAt: new Date('2026-08-10T12:00:00.000Z'),
+    });
+    expect(payload).toEqual({
+      event: 'backup.overdue',
+      backupName: 'Daily',
+      configId: 'c1',
+      historyId: '',
+      errorMessage: 'Backup is overdue: no completed run since yesterday',
+      endedAt: '2026-08-10T12:00:00.000Z',
+    });
+  });
+
+  test('exposes backup.overdue as the event tag in templates', () => {
+    const payload = buildBackupOverduePayload({
+      historyId: 'h1',
+      errorMessage: 'Backup is overdue',
+      configId: 'c1',
+      backupName: 'Daily',
+      endedAt: new Date('2026-08-10T12:00:00.000Z'),
+    });
+    const tags = payloadToTags(payload);
+    expect(tags.event).toBe('backup.overdue');
+    expect(tags.historyId).toBe('h1');
+    expect(
+      applyWebhookTemplate('{{event}} {{backupName}}: {{errorMessage}}', tags)
+    ).toBe('backup.overdue Daily: Backup is overdue');
+  });
+
+  test('title tag names the event so presets do not say "failed" for overdue', () => {
+    const overdue = payloadToTags(
+      buildBackupOverduePayload({ errorMessage: 'late', backupName: 'Daily' })
+    );
+    const failed = payloadToTags(
+      buildBackupFailedPayload({ historyId: 'h1', errorMessage: 'boom' })
+    );
+    expect(overdue.title).toBe('Backup overdue');
+    expect(failed.title).toBe('Backup failed');
+    for (const preset of WEBHOOK_PRESETS) {
+      expect(`${preset.headers}\n${preset.body}`).not.toContain('Backup failed');
+    }
+  });
+});
+
 describe('applyWebhookTemplate', () => {
   test('replaces known tags', () => {
     expect(
@@ -176,6 +227,32 @@ describe('postFailureWebhook', () => {
     expect(JSON.parse(String(calls[0].init?.body))).toMatchObject({
       event: 'backup.failed',
       historyId: 'h1',
+    });
+  });
+
+  test('POSTs backup.overdue payloads in the default JSON body', async () => {
+    const calls: { url: string; init?: RequestInit }[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), init });
+      return new Response('ok', { status: 200 });
+    };
+
+    const result = await postFailureWebhook(
+      'https://hooks.example.com/overdue',
+      buildBackupOverduePayload({
+        errorMessage: 'Backup is overdue',
+        configId: 'c1',
+        backupName: 'Daily',
+        endedAt: new Date('2026-08-10T12:00:00.000Z'),
+      }),
+      { fetchImpl }
+    );
+    expect(result.ok).toBe(true);
+    expect(JSON.parse(String(calls[0].init?.body))).toMatchObject({
+      event: 'backup.overdue',
+      configId: 'c1',
+      historyId: '',
+      errorMessage: 'Backup is overdue',
     });
   });
 

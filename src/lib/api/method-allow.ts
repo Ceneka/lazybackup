@@ -29,6 +29,7 @@ function orderedMethods(methods: readonly string[]): string[] {
 
 export const API_METHOD_ALLOW: Record<string, readonly string[]> = {
   '/api/api-tokens': ['GET', 'HEAD', 'POST'],
+  '/api/audit': ['GET', 'HEAD'],
   '/api/auth/login': ['POST'],
   '/api/auth/logout': ['POST'],
   '/api/auth/password': ['POST'],

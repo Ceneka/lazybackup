@@ -69,7 +69,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
   {
     id: "security",
     label: "Sign-in & access",
-    description: "App password and passkeys.",
+    description: "App password, passkeys, and audit log.",
     group: "security",
     icon: LockIcon,
   },

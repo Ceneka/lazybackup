@@ -5,7 +5,7 @@
 Under **Settings → Notifications**, configure a failure webhook:
 
 - **Method** — `GET`, `POST`, or `PUT`
-- **URL / headers / body** — support `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{errorMessage}}`, `{{endedAt}}`, `{{retryAttempts}}`)
+- **URL / headers / body** — support `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{errorMessage}}`, `{{endedAt}}`, `{{retryAttempts}}`, `{{title}}` — `Backup failed` or `Backup overdue`)
 - **Presets** — Default JSON, Discord, Telegram, Gotify, Uptime Kuma (push), ntfy, Slack
 
 Empty body (POST/PUT) sends the built-in JSON:
@@ -24,6 +24,17 @@ Empty body (POST/PUT) sends the built-in JSON:
 HTTPS is required (`http://` only for localhost/LAN). With `ALLOW_LAN_WEBHOOKS=true` (the default), plain LAN hostnames such as `http://ntfy:80`, `http://homeassistant:8123/hook` or `http://nas.lan/…` are accepted and checked after DNS: a private/CGNAT answer is allowed, a public one is refused. Set `ALLOW_LAN_WEBHOOKS=false` to require public HTTPS. Empty URL disables notifications. Use **Send test notification** to verify.
 
 **Scheduled retries defer alerts:** when a scheduled/catch-up/retry run fails and automatic retries are still available, the run record stays `failed` with a "retrying" warning and no webhook fires yet. The alert is sent once retries are exhausted, the error is not retryable, the config is disabled, or a retry can no longer be queued; `{{retryAttempts}}` reports how many retries ran. A later successful run (automatic retry or manual) marks the failed attempt **Recovered by retry** and sends no failure webhook. Retry chains survive a restart: if LazyBackup restarts while a retry is pending, startup re-arms future retries and queues overdue/pending ones shortly after boot through the same run queue with a small per-backup stagger; chains whose failure ended more than 24 hours ago (or whose config was disabled/deleted, a newer run already started, retries were exhausted, or the error is no longer retryable) resolve as exhausted and send one failure webhook per chain with `{{retryAttempts}}` unless another run already resolved the row. Manual runs, linked copies and restores notify immediately as before; operator cancels stay silent and time-limit cancels still notify immediately.
+
+## Overdue backup alerts
+
+A cron schedule that silently stops running never produces a failed run, so the same failure webhook can also notify when a backup becomes **overdue**:
+
+- Toggle **Alert when a backup is overdue** under **Settings → Notifications** (setting `overdueAlertsEnabled`, default `true`) next to the failure webhook.
+- Uses the same rule as the dashboard/Status/metrics overdue badge: an enabled, non-copy backup whose latest finished run (or creation time, if it never ran) is older than one cron interval plus a 2-hour grace period, with no run currently in progress.
+- The checker runs in-process ~5 minutes after startup (after missed-run catch-up has had a chance) and every 10 minutes after that.
+- The webhook fires **once per overdue stretch**; the dedupe reference (last finished run's end time, or `createdAt`) is stored in the `overdueAlertState` settings entry. A newer finished run changes the reference and resets the cycle, so a later overdue stretch alerts again.
+- Payload: `event: "backup.overdue"`, `backupName`, `configId`, `historyId` (id of the last run, or `""` when it never ran), `errorMessage` (for example `Backup is overdue: no completed run since <date in the app timezone> (expected about every 1 day)`), and `endedAt` (when the alert was generated). The same `{{tags}}` apply, so `{{event}}` is `backup.overdue` and presets that show `{{errorMessage}}` work as-is.
+- If no webhook URL is configured nothing is sent and nothing is marked as alerted, so configuring the webhook later still alerts currently-overdue backups. If the webhook request fails, the config stays unmarked and the next check retries.
 
 ## Success pings
 

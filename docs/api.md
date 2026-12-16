@@ -76,6 +76,10 @@ or null), `retryAt` (ISO timestamp when the scheduled retry is due, or null) and
 `status` remains `failed` throughout; scheduling retries defers the failure webhook until the chain
 exhausts or the error is non-retryable.
 
+## Audit log
+
+`GET /api/audit` lists audit trail entries newest first. It is **browser-session only** — a Bearer API token (including `read_only`) gets `403`. Query parameters: `cursor` (opaque cursor from the previous page), `limit` 1–200 (default 50), and optional exact filters `action` and `tokenId`. Response: `{ entries, nextCursor, actions }`, where each entry is `{ id, tokenId, tokenName, action, detail, ok, createdAt }`, `nextCursor` is `null` on the last page, and `actions` is the distinct action list for filtering. Pagination orders by `(createdAt desc, id desc)`. Entries older than 180 days are pruned by the maintenance janitor.
+
 ## Deduplicated storage
 
 Backup configs carry a boolean `enableDedup` (default `false`) in

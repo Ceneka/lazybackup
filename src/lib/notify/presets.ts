@@ -8,6 +8,7 @@ export const WEBHOOK_TAG_KEYS = [
   'errorMessage',
   'endedAt',
   'retryAttempts',
+  'title',
 ] as const;
 
 export type WebhookTagKey = (typeof WEBHOOK_TAG_KEYS)[number];
@@ -43,7 +44,7 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
     body: JSON.stringify(
       {
         content:
-          '**Backup failed:** {{backupName}}\n```{{errorMessage}}```\n_History:_ `{{historyId}}` · {{endedAt}}',
+          '**{{title}}:** {{backupName}}\n```{{errorMessage}}```\n_History:_ `{{historyId}}` · {{endedAt}}',
       },
       null,
       2
@@ -59,7 +60,7 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
     body: JSON.stringify(
       {
         chat_id: 'CHAT_ID',
-        text: 'Backup failed: {{backupName}}\n{{errorMessage}}\n({{endedAt}})',
+        text: '{{title}}: {{backupName}}\n{{errorMessage}}\n({{endedAt}})',
         disable_web_page_preview: true,
       },
       null,
@@ -81,7 +82,7 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
     description: 'Simple topic publish (optional auth header).',
     method: 'POST',
     url: 'https://ntfy.sh/your-topic',
-    headers: 'Title: LazyBackup failure\nPriority: high\nTags: warning,backup',
+    headers: 'Title: LazyBackup: {{title}}\nPriority: high\nTags: warning,backup',
     body: '{{backupName}}: {{errorMessage}}',
   },
   {
@@ -93,7 +94,7 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
     headers: 'Content-Type: application/json\nX-Gotify-Key: YOUR_APP_TOKEN',
     body: JSON.stringify(
       {
-        title: 'LazyBackup failure',
+        title: 'LazyBackup: {{title}}',
         message: '{{backupName}}: {{errorMessage}}',
         priority: 5,
       },
@@ -110,7 +111,7 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
     headers: 'Content-Type: application/json',
     body: JSON.stringify(
       {
-        text: 'Backup failed: *{{backupName}}*\n```{{errorMessage}}```',
+        text: '{{title}}: *{{backupName}}*\n```{{errorMessage}}```',
       },
       null,
       2

@@ -16,8 +16,10 @@ export const FAILURE_WEBHOOK_BODY_KEY = 'failureWebhookBody';
 
 export const WEBHOOK_TIMEOUT_MS = 5_000;
 
+export type BackupWebhookEvent = 'backup.failed' | 'backup.overdue';
+
 export type BackupFailedPayload = {
-  event: 'backup.failed';
+  event: BackupWebhookEvent;
   backupName: string | null;
   configId: string | null;
   historyId: string;
@@ -78,6 +80,23 @@ export function buildBackupFailedPayload(input: {
   return payload;
 }
 
+export function buildBackupOverduePayload(input: {
+  historyId?: string | null;
+  errorMessage: string;
+  configId?: string | null;
+  backupName?: string | null;
+  endedAt?: Date;
+}): BackupFailedPayload {
+  return {
+    event: 'backup.overdue',
+    backupName: input.backupName ?? null,
+    configId: input.configId ?? null,
+    historyId: input.historyId ?? '',
+    errorMessage: input.errorMessage,
+    endedAt: (input.endedAt ?? new Date()).toISOString(),
+  };
+}
+
 export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKey, string> {
   return {
     event: payload.event,
@@ -88,6 +107,7 @@ export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKe
     endedAt: payload.endedAt,
     retryAttempts:
       payload.retryAttempts !== undefined ? String(payload.retryAttempts) : '0',
+    title: payload.event === 'backup.overdue' ? 'Backup overdue' : 'Backup failed',
   };
 }
 
@@ -286,7 +306,7 @@ export async function postFailureWebhook(
   }
 }
 
-async function loadWebhookConfigFromDb(): Promise<FailureWebhookConfig | null> {
+export async function loadFailureWebhookConfig(): Promise<FailureWebhookConfig | null> {
   const { db } = await import('@/lib/db');
   const { settings } = await import('@/lib/db/schema');
   const { inArray } = await import('drizzle-orm');
@@ -323,7 +343,7 @@ export async function notifyBackupFailure(input: {
   retryAttempts?: number;
 }): Promise<void> {
   try {
-    const config = await loadWebhookConfigFromDb();
+    const config = await loadFailureWebhookConfig();
     if (!config) return;
 
     const { db } = await import('@/lib/db');

@@ -13,6 +13,7 @@ import {
   FAILURE_WEBHOOK_METHOD_KEY,
   FAILURE_WEBHOOK_URL_KEY,
 } from '@/lib/notify/failure-webhook';
+import { OVERDUE_ALERTS_ENABLED_KEY } from '@/lib/notify/overdue-alert';
 import {
   SUCCESS_PING_METHOD_KEY,
   SUCCESS_PING_URL_KEY,
@@ -73,7 +74,10 @@ function validateSettingValue(key: string, value: string | undefined): string | 
       : null;
   }
 
-  if (key === RUN_MISSED_BACKUPS_SETTING_KEY) {
+  if (
+    key === RUN_MISSED_BACKUPS_SETTING_KEY ||
+    key === OVERDUE_ALERTS_ENABLED_KEY
+  ) {
     const normalized = value.trim().toLowerCase();
     return normalized === 'true' || normalized === 'false'
       ? null

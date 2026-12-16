@@ -31,6 +31,21 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   [Deduplicated storage](./docs/dedup.md)). Unreferenced chunks are
   garbage-collected after retention. Not available for Bro Space destinations
   or LazyBackup instance backups.
+- **Overdue backup alerts** — the failure webhook can now also send a
+  `backup.overdue` alert when a scheduled backup stops running and becomes
+  overdue (same rule as the dashboard/Status/metrics badge). The in-process
+  checker runs ~5 minutes after startup and every 10 minutes, alerts once per
+  overdue stretch (deduped across restarts), and stays silent without a
+  webhook URL configured. Toggle **Alert when a backup is overdue** under
+  Settings → Notifications (`overdueAlertsEnabled`, on by default); templates
+  keep working and report `{{event}}` as `backup.overdue` with a readable
+  `{{errorMessage}}`.
+- **Audit log viewer** — Settings → Security now shows the audit trail table
+  (when, actor, action, ok/failed badge, truncated detail) with an action
+  filter, **Load more** cursor pagination, and a note that entries are pruned
+  after 180 days. Backed by a new browser-session-only `GET /api/audit`
+  (Bearer tokens get 403) with `action`/`tokenId` filters and `{ entries,
+  nextCursor, actions }` responses.
 
 ### Changed
 
