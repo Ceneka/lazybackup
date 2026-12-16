@@ -11,7 +11,6 @@
  * paths are rejected. With age encryption the chunk ids stay in clear (HMAC
  * ids so GC can run without keys) while content hash and raw size are sealed.
  */
-import path from 'path';
 import { z } from 'zod';
 import { CHUNKER_V1 } from './chunker';
 import { CHUNK_MANIFEST_SUFFIX } from './suffix';
@@ -21,6 +20,14 @@ export { CHUNK_MANIFEST_SUFFIX, stripChunkManifestSuffix } from './suffix';
 export const CHUNK_STORE_DIR = '.lazybackup-chunks';
 export const CHUNK_MANIFEST_FORMAT = 'lazybackup-chunks';
 export const CHUNK_MANIFEST_VERSION = 1 as const;
+
+/** Hard limits protecting restore/GC from a compromised destination. */
+export const MAX_MANIFEST_BYTES = 512 * 1024 * 1024; // 512 MiB
+export const MAX_MANIFEST_CHUNKS = 4_194_304;
+/** Compressed/encrypted stored chunk cap (a 512 KiB raw chunk is far below). */
+export const MAX_STORED_CHUNK_BYTES = 2 * CHUNKER_V1.max;
+/** Age sealed metadata is a tiny JSON blob; keep a generous but finite cap. */
+export const MAX_SEALED_METADATA_CHARS = 64 * 1024;
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const CHUNK_FILE_RE = /^([0-9a-f]{2})\/([0-9a-f]{64})\.gz(\.age)?$/;
@@ -69,11 +76,11 @@ export function assertSafeArchiveName(archiveName: string): string {
 }
 
 /**
- * Store path relative to the manifest's directory. Only `..` segments followed
- * by `.lazybackup-chunks` are accepted; e.g. `../.lazybackup-chunks`.
+ * Store path relative to the manifest's directory. Manifests live at the base
+ * (`.lazybackup-chunks`) or in one version folder (`../.lazybackup-chunks`).
  */
 export function isSafeChunkStoreRelPath(store: string): boolean {
-  return /^(?:\.\.\/)*\.lazybackup-chunks$/.test(store);
+  return store === CHUNK_STORE_DIR || store === `../${CHUNK_STORE_DIR}`;
 }
 
 /**
@@ -141,13 +148,18 @@ export function chunkIdFromFileName(name: string): string | null {
 export function chunkStoreRelPathForManifest(manifestRelPath: string): string {
   assertSafeManifestRelPath(manifestRelPath);
   const depth = manifestRelPath.split('/').length - 1;
-  return `${'../'.repeat(depth)}${CHUNK_STORE_DIR}`;
+  if (depth > 1) {
+    throw new Error(
+      `Unsupported chunk manifest location: ${JSON.stringify(manifestRelPath)}`
+    );
+  }
+  return depth === 0 ? CHUNK_STORE_DIR : `../${CHUNK_STORE_DIR}`;
 }
 
 /**
- * True when a manifest's `store` field resolves (from the manifest folder) to
- * this destination's chunk directory. GC uses it to ignore manifests that
- * point somewhere else.
+ * True when a manifest at `manifestRelPath` has the matching `store` field:
+ * a base manifest (1 path segment) must use `.lazybackup-chunks` and a
+ * version-folder manifest (2 segments) must use `../.lazybackup-chunks`.
  */
 export function manifestStoreResolvesToStore(
   manifestRelPath: string,
@@ -162,10 +174,25 @@ export function manifestStoreResolvesToStore(
   ) {
     return false;
   }
-  const resolved = path.posix.normalize(
-    path.posix.join(path.posix.dirname(manifestRelPath), storeField)
-  );
-  return resolved === CHUNK_STORE_DIR;
+  const segments = manifestRelPath.split('/');
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..')) {
+    return false;
+  }
+  if (segments.length === 1) return storeField === CHUNK_STORE_DIR;
+  if (segments.length === 2) return storeField === `../${CHUNK_STORE_DIR}`;
+  return false;
+}
+
+/** Reject manifests with more chunks than restore is allowed to reference. */
+export function assertManifestChunkCount(count: number): void {
+  if (!Number.isInteger(count) || count < 0) {
+    throw new Error(`Invalid chunk manifest chunk count: ${count}`);
+  }
+  if (count > MAX_MANIFEST_CHUNKS) {
+    throw new Error(
+      `Invalid chunk manifest: too many chunks (${count}; limit ${MAX_MANIFEST_CHUNKS})`
+    );
+  }
 }
 
 const hex64Schema = z.string().regex(HEX64_RE, 'Expected a lowercase 64-character hex id');
@@ -195,7 +222,7 @@ const baseManifestShape = {
   store: z
     .string()
     .refine(isSafeChunkStoreRelPath, 'Unsafe chunk store path'),
-  chunks: z.array(hex64Schema).min(1),
+  chunks: z.array(hex64Schema).min(1).max(MAX_MANIFEST_CHUNKS),
 };
 
 export const chunkManifestSchema = z
@@ -203,7 +230,7 @@ export const chunkManifestSchema = z
     ...baseManifestShape,
     rawSize: z.number().int().nonnegative().optional(),
     contentSha256: hex64Schema.optional(),
-    sealed: z.string().min(1).optional(),
+    sealed: z.string().min(1).max(MAX_SEALED_METADATA_CHARS).optional(),
   })
   .superRefine((manifest, ctx) => {
     if (manifest.encryption === 'age') {
@@ -255,6 +282,13 @@ function isBase64(value: string): boolean {
 }
 
 export function parseChunkManifest(input: Uint8Array | string): ChunkManifest {
+  const byteLength =
+    typeof input === 'string' ? Buffer.byteLength(input, 'utf8') : input.byteLength;
+  if (byteLength > MAX_MANIFEST_BYTES) {
+    throw new Error(
+      `Invalid chunk manifest: exceeds maximum size of ${MAX_MANIFEST_BYTES} bytes`
+    );
+  }
   let raw: unknown;
   const text =
     typeof input === 'string'
@@ -266,6 +300,9 @@ export function parseChunkManifest(input: Uint8Array | string): ChunkManifest {
     throw new Error(
       `Invalid chunk manifest JSON: ${error instanceof Error ? error.message : String(error)}`
     );
+  }
+  if (raw && typeof raw === 'object' && Array.isArray((raw as { chunks?: unknown }).chunks)) {
+    assertManifestChunkCount((raw as { chunks: unknown[] }).chunks.length);
   }
   const result = chunkManifestSchema.safeParse(raw);
   if (!result.success) {

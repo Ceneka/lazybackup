@@ -9,13 +9,18 @@ import { landChunkedArtifact } from './land';
 import { materializeChunkedArtifact } from './materialize';
 import {
   CHUNK_STORE_DIR,
+  MAX_MANIFEST_BYTES,
   chunkFileName,
   chunkManifestName,
   parseChunkManifest,
   serializeChunkManifest,
   type ChunkManifest,
 } from './manifest';
-import { createLocalChunkStore, type LocalChunkStore } from './store';
+import {
+  createLocalChunkStore,
+  type ChunkStore,
+  type LocalChunkStore,
+} from './store';
 
 const tempDirs: string[] = [];
 
@@ -192,6 +197,68 @@ describe('gcChunkStore', () => {
     const resultZero = await gcChunkStore({ store, minAgeMs: 0 });
     expect(resultZero.deleted).toBe(1);
     expect((await store.listChunks()).has(freshName)).toBe(false);
+  });
+
+  test('A4 oversize manifest skips GC conservatively', async () => {
+    const dir = await tempDir();
+    const baseStore = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });
+    const orphanId = createHash('sha256').update('oversize-orphan').digest('hex');
+    const orphanName = chunkFileName(orphanId, false);
+    await baseStore.putChunk(orphanName, Buffer.from('orphan'));
+    const store = {
+      label: baseStore.label,
+      listManifests: async () => ['big.chunks.json'],
+      readManifest: async () =>
+        ({ byteLength: MAX_MANIFEST_BYTES + 1 }) as unknown as Uint8Array,
+      listChunks: (signal?: AbortSignal) => baseStore.listChunks(signal),
+      deleteChunks: (names: string[], signal?: AbortSignal) =>
+        baseStore.deleteChunks(names, signal),
+    } as unknown as ChunkStore;
+    const result = await gcChunkStore({ store, minAgeMs: 0 });
+    expect(result.skipped).toBe(true);
+    expect(result.reason).toContain('big.chunks.json');
+    expect(result.reason).toMatch(/exceeds maximum size/i);
+    expect((await baseStore.listChunks()).has(orphanName)).toBe(true);
+  });
+
+  test('B5 local GC sweeps its own stale chunk/manifest temp files only', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const shardDir = path.join(baseDir, CHUNK_STORE_DIR, 'ab');
+    const versionDir = path.join(baseDir, '2026-12-16_03-00-00');
+    await fs.mkdir(shardDir, { recursive: true });
+    await fs.mkdir(versionDir, { recursive: true });
+    const oldFiles = [
+      path.join(shardDir, '.tmp-123-abcdef'),
+      path.join(baseDir, '.web.sql.gz.chunks.json.abc123.tmp'),
+      path.join(versionDir, '.web.sql.gz.chunks.json.def456.tmp'),
+    ];
+    const freshFiles = [
+      path.join(shardDir, '.tmp-456-abcdef'),
+      path.join(baseDir, '.web.sql.gz.chunks.json.fresh1.tmp'),
+      path.join(versionDir, '.web.sql.gz.chunks.json.fresh2.tmp'),
+    ];
+    const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    for (const file of oldFiles) {
+      await fs.writeFile(file, 'old-temp');
+      await fs.utimes(file, oldTime, oldTime);
+    }
+    for (const file of freshFiles) {
+      await fs.writeFile(file, 'fresh-temp');
+    }
+    await fs.writeFile(path.join(baseDir, 'unrelated.tmp'), 'keep me');
+    await fs.utimes(path.join(baseDir, 'unrelated.tmp'), oldTime, oldTime);
+
+    const result = await gcChunkStore({ store, minAgeMs: 60 * 60 * 1000 });
+    expect(result.skipped).toBe(false);
+    for (const file of oldFiles) {
+      await expect(fs.stat(file)).rejects.toThrow();
+    }
+    for (const file of freshFiles) {
+      await expect(fs.stat(file)).resolves.toBeTruthy();
+    }
+    await expect(fs.stat(path.join(baseDir, 'unrelated.tmp'))).resolves.toBeTruthy();
   });
 
   test('ignores manifests whose store field points outside this store', async () => {

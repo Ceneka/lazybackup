@@ -12,6 +12,8 @@ import { homedir } from 'os';
 import path from 'path';
 import {
   CHUNK_STORE_DIR,
+  MAX_MANIFEST_BYTES,
+  MAX_STORED_CHUNK_BYTES,
   assertSafeChunkFileName,
   assertSafeManifestRelPath,
   isChunkManifestName,
@@ -48,6 +50,8 @@ export type ChunkStore = {
   /** Relative manifest paths at depth 1 and 2, excluding the chunk store dir. */
   listManifests(signal?: AbortSignal): Promise<string[]>;
   sweepIncoming?(olderThanMs: number, signal?: AbortSignal): Promise<void>;
+  /** Release cached clients / local staging directories. Idempotent. */
+  dispose?(): Promise<void>;
 };
 
 /** Missing chunk object; carries the relative chunk name for clear errors. */
@@ -107,6 +111,45 @@ function isNodeMissingError(error: unknown): boolean {
     error !== null &&
     (error as NodeJS.ErrnoException).code === 'ENOENT'
   );
+}
+
+/**
+ * Read a local file with a hard byte cap (stat check + bounded read loop) so a
+ * compromised destination cannot make restore buffer an unbounded file.
+ */
+export async function readFileBounded(
+  fullPath: string,
+  maxBytes: number,
+  description: string
+): Promise<Buffer> {
+  const handle = await fs.open(fullPath, 'r');
+  try {
+    const stat = await handle.stat();
+    if (stat.size > maxBytes) {
+      throw new Error(
+        `${description} exceeds maximum size of ${maxBytes} bytes (${stat.size} bytes)`
+      );
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const room = maxBytes - total;
+      const toRead = Math.min(64 * 1024, room + 1);
+      const buffer = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buffer, 0, toRead, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new Error(
+          `${description} exceeds maximum size of ${maxBytes} bytes`
+        );
+      }
+      chunks.push(buffer.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    await handle.close().catch(() => {});
+  }
 }
 
 export type LocalChunkStoreOptions = {
@@ -201,7 +244,11 @@ export class LocalChunkStore implements ChunkStore {
     signal?.throwIfAborted();
     const fullPath = this.chunkPath(name);
     try {
-      return await fs.readFile(fullPath);
+      return await readFileBounded(
+        fullPath,
+        MAX_STORED_CHUNK_BYTES,
+        `Stored chunk ${name} in ${this.label}`
+      );
     } catch (error) {
       if (isNodeMissingError(error)) throw new ChunkMissingError(name, this.label);
       throw error;
@@ -245,7 +292,11 @@ export class LocalChunkStore implements ChunkStore {
     signal?.throwIfAborted();
     const fullPath = this.manifestPath(relPath);
     try {
-      return await fs.readFile(fullPath);
+      return await readFileBounded(
+        fullPath,
+        MAX_MANIFEST_BYTES,
+        `Chunk manifest ${relPath} in ${this.label}`
+      );
     } catch (error) {
       if (isNodeMissingError(error)) {
         const missing = new Error(
@@ -293,6 +344,94 @@ export class LocalChunkStore implements ChunkStore {
     }
     manifests.sort();
     return manifests;
+  }
+
+  /** Delete leftover temp files this store creates (older than `olderThanMs`). */
+  async sweepIncoming(olderThanMs: number, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const now = Date.now();
+    const isOld = async (fullPath: string): Promise<boolean> => {
+      try {
+        const stat = await fs.stat(fullPath);
+        return now - stat.mtimeMs >= olderThanMs;
+      } catch (error) {
+        if (isNodeMissingError(error)) return false;
+        throw error;
+      }
+    };
+    const removeIfOld = async (fullPath: string): Promise<void> => {
+      signal?.throwIfAborted();
+      if (!(await isOld(fullPath))) return;
+      await fs.unlink(fullPath).catch((error) => {
+        if (!isNodeMissingError(error)) throw error;
+      });
+    };
+
+    // Chunk write temps: <storeDir>/<2hex>/.tmp-*
+    let shardEntries: import('fs').Dirent[];
+    try {
+      shardEntries = await fs.readdir(this.storeDir, { withFileTypes: true });
+    } catch (error) {
+      if (!isNodeMissingError(error)) throw error;
+      shardEntries = [];
+    }
+    for (const shard of shardEntries) {
+      if (!shard.isDirectory() || !/^[0-9a-f]{2}$/.test(shard.name)) continue;
+      const shardDir = path.join(this.storeDir, shard.name);
+      let entries: import('fs').Dirent[];
+      try {
+        entries = await fs.readdir(shardDir, { withFileTypes: true });
+      } catch (error) {
+        if (isNodeMissingError(error)) continue;
+        throw error;
+      }
+      for (const entry of entries) {
+        if (entry.isFile() && entry.name.startsWith('.tmp-')) {
+          await removeIfOld(path.join(shardDir, entry.name));
+        }
+      }
+    }
+
+    // Manifest write temps: .<manifest>.chunks.json.<hex>.tmp at base or a
+    // version folder.
+    const manifestTempRe = /^\..+\.chunks\.json\.[0-9a-f]+\.tmp$/;
+    let rootEntries: import('fs').Dirent[];
+    try {
+      rootEntries = await fs.readdir(this.baseDir, { withFileTypes: true });
+    } catch (error) {
+      if (isNodeMissingError(error)) return;
+      throw error;
+    }
+    for (const entry of rootEntries) {
+      if (entry.isFile() && manifestTempRe.test(entry.name)) {
+        await removeIfOld(path.join(this.baseDir, entry.name));
+        continue;
+      }
+      if (
+        !entry.isDirectory() ||
+        entry.name === CHUNK_STORE_DIR ||
+        entry.name.startsWith('.')
+      ) {
+        continue;
+      }
+      const childDir = path.join(this.baseDir, entry.name);
+      let children: import('fs').Dirent[];
+      try {
+        children = await fs.readdir(childDir, { withFileTypes: true });
+      } catch (error) {
+        if (isNodeMissingError(error)) continue;
+        throw error;
+      }
+      for (const child of children) {
+        if (child.isFile() && manifestTempRe.test(child.name)) {
+          await removeIfOld(path.join(childDir, child.name));
+        }
+      }
+    }
+  }
+
+  async dispose(): Promise<void> {
+    // Local filesystem store has no cached handle/temp dir to release.
   }
 }
 

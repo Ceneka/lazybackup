@@ -7,6 +7,7 @@
  * kept so an in-flight landing (manifest not written yet) is not raided.
  */
 import {
+  MAX_MANIFEST_BYTES,
   chunkFileName,
   isSafeChunkFileName,
   manifestStoreResolvesToStore,
@@ -68,6 +69,11 @@ export async function gcChunkStore(
     signal?.throwIfAborted();
     try {
       const bytes = await store.readManifest(relPath, signal);
+      if (bytes.byteLength > MAX_MANIFEST_BYTES) {
+        throw new Error(
+          `Chunk manifest ${relPath} exceeds maximum size of ${MAX_MANIFEST_BYTES} bytes`
+        );
+      }
       const manifest = parseChunkManifest(bytes);
       manifests.push({ relPath, manifest });
     } catch (error) {

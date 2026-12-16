@@ -33,6 +33,8 @@ import {
 } from '@/lib/ssh/stream-command';
 import {
   CHUNK_STORE_DIR,
+  MAX_MANIFEST_BYTES,
+  MAX_STORED_CHUNK_BYTES,
   assertSafeChunkFileName,
   assertSafeManifestRelPath,
   isChunkManifestName,
@@ -40,6 +42,7 @@ import {
 } from './manifest';
 import {
   ChunkMissingError,
+  readFileBounded,
   type ChunkInfo,
   type ChunkStore,
 } from './store';
@@ -50,6 +53,7 @@ const REMOTE_STANDARD_PATH =
   'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH";';
 
 const READ_BATCH_SIZE = 32;
+const READ_TAR_OVERHEAD_BYTES = 64 * 1024;
 const DELETE_BATCH_SIZE = 500;
 const AUTO_FLUSH_BYTES = 64 * 1024 * 1024;
 const AUTO_FLUSH_CHUNKS = 1024;
@@ -91,6 +95,7 @@ export type SshChunkStreamFile = (options: {
   remoteCommand: string;
   outputPath: string;
   signal?: AbortSignal;
+  maxBytes?: number;
 }) => Promise<{ bytes: number; stderr?: string }>;
 
 export type SshChunkStoreOptions = {
@@ -132,7 +137,10 @@ function describeResult(result: ChunkSshCommandResult): string {
   return detail || `exit ${result.code ?? 'unknown'}`;
 }
 
-async function extractTarFile(filePath: string): Promise<Map<string, Buffer>> {
+async function extractTarFile(
+  filePath: string,
+  expectedNames: ReadonlySet<string>
+): Promise<Map<string, Buffer>> {
   return new Promise((resolve, reject) => {
     const source = createReadStream(filePath);
     const parser = extract();
@@ -150,16 +158,70 @@ async function extractTarFile(filePath: string): Promise<Map<string, Buffer>> {
     source.on('error', fail);
     parser.on('error', fail);
     parser.on('entry', (header, stream, next) => {
+      if (settled) {
+        stream.resume();
+        return;
+      }
       const name = header.name.replace(/^\.\//, '');
+      if (header.type !== 'file') {
+        fail(
+          new Error(
+            `Unexpected tar entry type ${String(header.type)} for ${name}`
+          )
+        );
+        return;
+      }
+      if (!expectedNames.has(name)) {
+        fail(new Error(`Unexpected tar entry ${name}`));
+        return;
+      }
+      if (entries.has(name)) {
+        fail(new Error(`Duplicate tar entry ${name}`));
+        return;
+      }
+      if (
+        typeof header.size !== 'number' ||
+        header.size < 0 ||
+        header.size > MAX_STORED_CHUNK_BYTES
+      ) {
+        fail(
+          new Error(
+            `Tar entry ${name} is too large (${header.size} bytes; limit ${MAX_STORED_CHUNK_BYTES})`
+          )
+        );
+        return;
+      }
       const chunks: Buffer[] = [];
+      let received = 0;
       stream.on('data', (chunk: unknown) => {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+        if (settled) return;
+        const bytes = Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(chunk as Uint8Array);
+        received += bytes.byteLength;
+        if (received > MAX_STORED_CHUNK_BYTES) {
+          fail(
+            new Error(
+              `Tar entry ${name} exceeds maximum size of ${MAX_STORED_CHUNK_BYTES} bytes`
+            )
+          );
+          stream.destroy();
+          return;
+        }
+        chunks.push(bytes);
       });
       stream.on('error', fail);
       stream.on('end', () => {
-        if (header.type === 'file') {
-          entries.set(name, Buffer.concat(chunks));
+        if (settled) return;
+        if (received > header.size) {
+          fail(
+            new Error(
+              `Tar entry ${name} exceeds its declared size (${received} > ${header.size})`
+            )
+          );
+          return;
         }
+        entries.set(name, Buffer.concat(chunks, received));
         next();
       });
     });
@@ -184,6 +246,8 @@ export class SshChunkStore implements ChunkStore {
   private readonly autoFlushChunks: number;
   private activeBatch: StagingBatch | null = null;
   private activeBatchPromise: Promise<StagingBatch> | null = null;
+  private stagingDir: string | null = null;
+  private stagingDirPromise: Promise<string> | null = null;
   private flushChain: Promise<void> = Promise.resolve();
   private flushError: { error: unknown } | null = null;
 
@@ -216,7 +280,12 @@ export class SshChunkStore implements ChunkStore {
     } else {
       const target = this.commandTarget;
       const spawnImpl = options.spawnImpl;
-      this.streamFile = async ({ remoteCommand, outputPath, signal }) => {
+      this.streamFile = async ({
+        remoteCommand,
+        outputPath,
+        signal,
+        maxBytes,
+      }) => {
         if (!target) {
           throw new Error(
             `SSH chunk store ${this.label} requires an SSH key target (commandTarget) for binary reads`
@@ -227,6 +296,7 @@ export class SshChunkStore implements ChunkStore {
           remoteCommand,
           outputPath,
           signal,
+          maxBytes,
           spawnImpl,
         });
       };
@@ -297,12 +367,31 @@ export class SshChunkStore implements ChunkStore {
     return chunks;
   }
 
+  private ensureStagingDir(): Promise<string> {
+    if (!this.stagingDirPromise) {
+      const promise = (async () => {
+        await fs.mkdir(this.stagingRoot, { recursive: true });
+        const dir = await fs.mkdtemp(
+          path.join(this.stagingRoot, 'lazybackup-chunks-ssh-')
+        );
+        await fs.chmod(dir, 0o700);
+        this.stagingDir = dir;
+        return dir;
+      })();
+      this.stagingDirPromise = promise;
+      void promise.catch(() => {
+        if (this.stagingDirPromise === promise) this.stagingDirPromise = null;
+      });
+    }
+    return this.stagingDirPromise;
+  }
+
   private ensureActiveBatch(): Promise<StagingBatch> {
     if (this.activeBatch) return Promise.resolve(this.activeBatch);
     if (!this.activeBatchPromise) {
       const promise = (async () => {
-        await fs.mkdir(this.stagingRoot, { recursive: true });
-        const dir = await fs.mkdtemp(path.join(this.stagingRoot, 'lazybackup-chunks-ssh-'));
+        const root = await this.ensureStagingDir();
+        const dir = await fs.mkdtemp(path.join(root, 'batch-'));
         await fs.chmod(dir, 0o700);
         const batch: StagingBatch = {
           dir,
@@ -374,6 +463,7 @@ export class SshChunkStore implements ChunkStore {
   }
 
   private async uploadBatch(batch: StagingBatch, signal?: AbortSignal): Promise<void> {
+    let tarDir: string | null = null;
     let tarPath: string | null = null;
     try {
       // Writes registered before detaching may still be finishing.
@@ -382,10 +472,17 @@ export class SshChunkStore implements ChunkStore {
       }
       signal?.throwIfAborted();
       if (batch.names.size === 0) return;
-      const tarPathResolved = path.join(
-        this.stagingRoot,
-        `lazybackup-chunks-ssh-flush-${process.pid}-${randomBytes(6).toString('hex')}.tar`
-      );
+      const stagingRootDir = await this.ensureStagingDir();
+      tarDir = await fs.mkdtemp(path.join(stagingRootDir, 'flush-'));
+      await fs.chmod(tarDir, 0o700);
+      const tarPathResolved = path.join(tarDir, 'batch.tar');
+      // Create the tar file 0600 inside the 0700 dir before tar writes it, so
+      // the staging archive holding decrypted chunks is never world-readable.
+      await fs.writeFile(tarPathResolved, Buffer.alloc(0), {
+        flag: 'wx',
+        mode: 0o600,
+      });
+      await fs.chmod(tarPathResolved, 0o600);
       tarPath = tarPathResolved;
       // No file names on argv: tar the batch-only staging directory. The tar
       // lives outside it so it does not archive itself.
@@ -401,6 +498,7 @@ export class SshChunkStore implements ChunkStore {
       // stale incoming dir behind.
       const lines = [
         'set -e',
+        'umask 077',
         `store=${storeWord}`,
         `inc="$store/${incomingName}"`,
         'trap \'rm -rf "$inc"\' 0',
@@ -433,7 +531,8 @@ export class SshChunkStore implements ChunkStore {
         );
       }
     } finally {
-      if (tarPath) await fs.rm(tarPath, { force: true }).catch(() => {});
+      if (tarDir) await fs.rm(tarDir, { recursive: true, force: true }).catch(() => {});
+      else if (tarPath) await fs.rm(tarPath, { force: true }).catch(() => {});
       await fs.rm(batch.dir, { recursive: true, force: true }).catch(() => {});
     }
   }
@@ -548,16 +647,22 @@ export class SshChunkStore implements ChunkStore {
 
     const tempDir = await fs.mkdtemp(path.join(tmpdir(), 'lazybackup-chunks-read-'));
     const tarPath = path.join(tempDir, 'batch.tar');
+    const maxBytes = names.length * MAX_STORED_CHUNK_BYTES + READ_TAR_OVERHEAD_BYTES;
     try {
       try {
-        await this.streamFile({ remoteCommand, outputPath: tarPath, signal });
+        await this.streamFile({
+          remoteCommand,
+          outputPath: tarPath,
+          signal,
+          maxBytes,
+        });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const missing = /MISSING ([0-9a-f]{2}\/[0-9a-f]{64}\.gz(?:\.age)?)/.exec(message);
         if (missing) throw new ChunkMissingError(missing[1]!, this.label);
         throw error;
       }
-      const entries = await extractTarFile(tarPath);
+      const entries = await extractTarFile(tarPath, new Set(names));
       const result = new Map<string, Uint8Array>();
       if (entries.size < names.length) {
         const absent = names.find((name) => !entries.has(name));
@@ -610,6 +715,7 @@ export class SshChunkStore implements ChunkStore {
     );
     const command = [
       'set -e',
+      'umask 077',
       `tmp=${remotePathShellWord(tmpRemote)}`,
       `final=${remotePathShellWord(finalRemote)}`,
       `trap 'rm -f "$tmp"' 0`,
@@ -627,6 +733,8 @@ export class SshChunkStore implements ChunkStore {
 
   private async readRemoteBytes(
     remotePath: string,
+    maxBytes: number,
+    description: string,
     signal?: AbortSignal
   ): Promise<Uint8Array> {
     const tempDir = await fs.mkdtemp(path.join(tmpdir(), 'lazybackup-chunks-read-'));
@@ -636,8 +744,9 @@ export class SshChunkStore implements ChunkStore {
         remoteCommand: `cat ${remotePathShellWord(remotePath)}`,
         outputPath,
         signal,
+        maxBytes,
       });
-      return await fs.readFile(outputPath);
+      return await readFileBounded(outputPath, maxBytes, description);
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -648,7 +757,12 @@ export class SshChunkStore implements ChunkStore {
     assertSafeManifestRelPath(relPath);
     const remotePath = joinRemotePath(this.basePath, relPath);
     try {
-      return await this.readRemoteBytes(remotePath, signal);
+      return await this.readRemoteBytes(
+        remotePath,
+        MAX_MANIFEST_BYTES,
+        `Chunk manifest ${relPath} in ${this.label}`,
+        signal
+      );
     } catch (error) {
       if (error instanceof ChunkMissingError) {
         const missing = new Error(
@@ -751,6 +865,27 @@ export class SshChunkStore implements ChunkStore {
           `Failed to remove stale incoming staging dir ${name} in ${this.label}: ${describeResult(removed)}`
         );
       }
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.activeBatchPromise) {
+      await this.activeBatchPromise.catch(() => {});
+    }
+    if (this.activeBatch) {
+      const batch = this.takeActiveBatch();
+      if (batch) {
+        await fs.rm(batch.dir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+    if (this.stagingDirPromise) {
+      await this.stagingDirPromise.catch(() => {});
+      this.stagingDirPromise = null;
+    }
+    const stagingDir = this.stagingDir;
+    this.stagingDir = null;
+    if (stagingDir) {
+      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 }

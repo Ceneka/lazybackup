@@ -21,6 +21,8 @@ import { normalizeS3ProfileFields } from '@/lib/s3/normalize';
 import { joinS3Key } from '@/lib/s3';
 import {
   CHUNK_STORE_DIR,
+  MAX_MANIFEST_BYTES,
+  MAX_STORED_CHUNK_BYTES,
   assertSafeChunkFileName,
   assertSafeManifestRelPath,
   isChunkManifestName,
@@ -43,6 +45,79 @@ export type S3ChunkStoreOptions = {
 };
 
 type ListedObject = { key: string; size: number; lastModifiedMs: number };
+
+type BoundedBody = {
+  transformToWebStream?: () => ReadableStream<Uint8Array>;
+  transformToByteArray?: () => Promise<Uint8Array>;
+  [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
+};
+
+/**
+ * Read an S3 response body with a hard byte cap, cancelling the stream as
+ * soon as the limit is exceeded (never buffer an unbounded object).
+ */
+export async function readBoundedS3Body(
+  body: unknown,
+  maxBytes: number,
+  description: string
+): Promise<Uint8Array> {
+  const value = body as BoundedBody;
+  const tooLarge = () =>
+    new Error(`${description} exceeds maximum size of ${maxBytes} bytes`);
+  if (typeof value.transformToWebStream === 'function') {
+    const reader = value.transformToWebStream().getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let done = false;
+    try {
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) {
+          done = true;
+          break;
+        }
+        if (!next.value) continue;
+        const bytes = Buffer.from(next.value);
+        total += bytes.byteLength;
+        if (total > maxBytes) throw tooLarge();
+        chunks.push(bytes);
+      }
+    } catch (error) {
+      if (!done) await reader.cancel().catch(() => {});
+      throw error;
+    }
+    return Buffer.concat(chunks, total);
+  }
+  if (typeof value[Symbol.asyncIterator] === 'function') {
+    const iterator = value[Symbol.asyncIterator]!();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const next = await iterator.next();
+        if (next.done) break;
+        const piece = next.value;
+        const bytes =
+          typeof piece === 'string'
+            ? Buffer.from(piece)
+            : Buffer.from(piece as Uint8Array);
+        total += bytes.byteLength;
+        if (total > maxBytes) throw tooLarge();
+        chunks.push(bytes);
+      }
+    } catch (error) {
+      await iterator.return?.().catch(() => {});
+      throw error;
+    }
+    return Buffer.concat(chunks, total);
+  }
+  if (typeof value.transformToByteArray === 'function') {
+    const bytes = await value.transformToByteArray();
+    if (bytes.byteLength > maxBytes) throw tooLarge();
+    return bytes;
+  }
+  throw new Error(`${description}: S3 response body is not readable`);
+}
 
 export class S3ChunkStore implements ChunkStore {
   readonly label: string;
@@ -199,7 +274,19 @@ export class S3ChunkStore implements ChunkStore {
       if (!result.Body) {
         throw new ChunkMissingError(name, this.label);
       }
-      return await result.Body.transformToByteArray();
+      if (
+        typeof result.ContentLength === 'number' &&
+        result.ContentLength > MAX_STORED_CHUNK_BYTES
+      ) {
+        throw new Error(
+          `Stored chunk ${name} in ${this.label} is too large (${result.ContentLength} bytes; limit ${MAX_STORED_CHUNK_BYTES})`
+        );
+      }
+      return await readBoundedS3Body(
+        result.Body,
+        MAX_STORED_CHUNK_BYTES,
+        `Stored chunk ${name} in ${this.label}`
+      );
     } catch (error) {
       if (error instanceof ChunkMissingError) throw error;
       if (isChunkMissingError(error)) throw new ChunkMissingError(name, this.label);
@@ -255,7 +342,19 @@ export class S3ChunkStore implements ChunkStore {
       if (!result.Body) {
         throw new Error(`Empty body for s3://${this.profile.bucket}/${key}`);
       }
-      return await result.Body.transformToByteArray();
+      if (
+        typeof result.ContentLength === 'number' &&
+        result.ContentLength > MAX_MANIFEST_BYTES
+      ) {
+        throw new Error(
+          `Chunk manifest ${relPath} in ${this.label} exceeds maximum size of ${MAX_MANIFEST_BYTES} bytes (${result.ContentLength} bytes)`
+        );
+      }
+      return await readBoundedS3Body(
+        result.Body,
+        MAX_MANIFEST_BYTES,
+        `Chunk manifest ${relPath} in ${this.label}`
+      );
     } catch (error) {
       if (isChunkMissingError(error)) {
         const missing = new Error(
@@ -298,6 +397,18 @@ export class S3ChunkStore implements ChunkStore {
       }
     }
     return [...manifests].sort();
+  }
+
+  async dispose(): Promise<void> {
+    const promise = this.clientPromise;
+    this.clientPromise = null;
+    if (!promise) return;
+    try {
+      const client = await promise;
+      client.destroy();
+    } catch {
+      // Client creation failed or was already torn down.
+    }
   }
 }
 

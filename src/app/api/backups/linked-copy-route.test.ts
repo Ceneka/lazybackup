@@ -237,6 +237,36 @@ describe('PUT /api/backups/:id linked copies', () => {
     expect(updated.enableDedup).toBe(true);
   });
 
+  test('B4 PUT enableDedup forces deleteExtraneous off and disabling keeps it off', async () => {
+    const parentId = await insertParent({
+      deleteExtraneous: true,
+      enableDedup: false,
+    });
+    const enabledResponse = await PUT(
+      putRequest(parentId, { enableDedup: true }),
+      { params: Promise.resolve({ id: parentId }) }
+    );
+    expect(enabledResponse.status).toBe(200);
+    const enabled = (await enabledResponse.json()) as {
+      enableDedup?: boolean;
+      deleteExtraneous?: boolean;
+    };
+    expect(enabled.enableDedup).toBe(true);
+    expect(enabled.deleteExtraneous).toBe(false);
+
+    const disabledResponse = await PUT(
+      putRequest(parentId, { enableDedup: false }),
+      { params: Promise.resolve({ id: parentId }) }
+    );
+    expect(disabledResponse.status).toBe(200);
+    const disabled = (await disabledResponse.json()) as {
+      enableDedup?: boolean;
+      deleteExtraneous?: boolean;
+    };
+    expect(disabled.enableDedup).toBe(false);
+    expect(disabled.deleteExtraneous).toBe(false);
+  });
+
   test('a parent with copies cannot move to a Bro Space destination', async () => {
     const parentId = await insertParent();
     const created = await POST(postRequest(copyBody(parentId)));

@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { createHash } from 'crypto';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -26,6 +27,8 @@ const { decryptLocalFile } = await import('@/lib/crypto/files');
 const { CHUNK_STORE_DIR, chunkFileName, parseChunkManifest } = await import(
   '@/lib/dedup'
 );
+const { buildRestoreSnapshot } = await import('./restore-snapshot');
+const { landDedupArtifact } = await import('./dedup-landing');
 const {
   executeBackup,
   executeLinkedCopy,
@@ -130,12 +133,19 @@ async function insertConfig(config: BackupConfigWithEndpoints) {
   });
 }
 
-async function insertHistory(id: string, configId: string) {
+async function insertHistory(
+  id: string,
+  configId: string,
+  snapshotSource?: BackupConfigWithEndpoints
+) {
   await db.insert(backupHistory).values({
     id,
     configId,
     startTime: new Date(),
     status: 'running',
+    ...(snapshotSource
+      ? { configSnapshot: JSON.stringify(buildRestoreSnapshot(snapshotSource)) }
+      : {}),
   });
 }
 
@@ -156,7 +166,7 @@ async function runBackup(config: BackupConfigWithEndpoints, historyId: string) {
     where: (rows, { eq }) => eq(rows.id, config.id),
   });
   if (!existing) await insertConfig(config);
-  await insertHistory(historyId, config.id);
+  await insertHistory(historyId, config.id, config);
   await executeBackup(config, historyId);
   return readHistory(historyId);
 }
@@ -264,6 +274,7 @@ describe('dedup path backups', () => {
     const downloaded = await resolveLocalRestoreArtifact({
       artifactPath: history2.artifactPath!,
       destinationKind: 'local',
+      enableDedup: true,
       expectedSha256: history2.artifactSha256,
       decrypt: false,
     });
@@ -389,6 +400,7 @@ describe('dedup path backups', () => {
     const downloaded = await resolveLocalRestoreArtifact({
       artifactPath: history.artifactPath!,
       destinationKind: 'local',
+      enableDedup: true,
       expectedSha256: history.artifactSha256,
       decrypt: false,
     });
@@ -540,7 +552,7 @@ describe('linked copies with dedup', () => {
     await insertHistory('hist-copy-plain', plainCopy.id);
     await executeLinkedCopy(plainCopy, 'hist-copy-plain', {
       parentConfig: parent,
-      parentSnapshot: null,
+      parentSnapshot: buildRestoreSnapshot(parent),
       parentRun: {
         id: parentHistory.id,
         artifactPath: parentHistory.artifactPath!,
@@ -570,7 +582,7 @@ describe('linked copies with dedup', () => {
     await insertHistory('hist-copy-dedup', dedupCopy.id);
     await executeLinkedCopy(dedupCopy, 'hist-copy-dedup', {
       parentConfig: parent,
-      parentSnapshot: null,
+      parentSnapshot: buildRestoreSnapshot(parent),
       parentRun: {
         id: parentHistory.id,
         artifactPath: parentHistory.artifactPath!,
@@ -592,6 +604,7 @@ describe('linked copies with dedup', () => {
     const tree = await resolveLocalPathRestoreTree({
       artifactPath: dedupHistory.artifactPath!,
       destinationKind: 'local',
+      enableDedup: true,
       expectedSha256: dedupHistory.artifactSha256,
     });
     try {
@@ -603,5 +616,189 @@ describe('linked copies with dedup', () => {
         await fs.rm(tree.tempDir, { recursive: true, force: true });
       }
     }
+  });
+});
+
+describe('dedup hardening (A4/B2/B3/B6/B7)', () => {
+  test('B2 landDedupArtifact rejects non-normalized server/S3 paths as a config error', async () => {
+    const serverError = await landDedupArtifact({
+      localFilePath: path.join(root, 'unused.sql.gz'),
+      archiveName: 'unused.sql.gz',
+      destinationKind: 'server',
+      destinationPath: '/backups//web',
+      destinationServer: null,
+      configId: 'cfg-b2',
+      encrypt: false,
+    }).catch((error: unknown) => error);
+    expect(serverError).toBeInstanceOf(Error);
+    expect((serverError as Error).message).toMatch(/normalized destination path/i);
+
+    const s3Error = await landDedupArtifact({
+      localFilePath: path.join(root, 'unused.sql.gz'),
+      archiveName: 'unused.sql.gz',
+      destinationKind: 's3',
+      destinationPath: 'prod/./db',
+      configId: 'cfg-b2',
+      encrypt: false,
+    }).catch((error: unknown) => error);
+    expect(s3Error).toBeInstanceOf(Error);
+    expect((s3Error as Error).message).toMatch(/normalized destination path/i);
+  });
+
+  test('A4 local dedup restore checks manifest sha before parsing JSON', async () => {
+    const badPath = path.join(root, 'bad-restore.chunks.json');
+    await fs.writeFile(badPath, '{not json');
+    const error = await resolveLocalRestoreArtifact({
+      artifactPath: badPath,
+      destinationKind: 'local',
+      enableDedup: true,
+      expectedSha256: '0'.repeat(64),
+    }).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/integrity check failed/i);
+    expect((error as Error).message).not.toMatch(/Invalid chunk manifest/i);
+  });
+
+  test('B3 a non-dedup path artifact named *.chunks.json restores and copies as a tree', async () => {
+    const sourceDir = path.join(root, 'suffix-src');
+    const destDir = path.join(storageRoot, 'suffix-dest.chunks.json');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'hello.txt'), 'plain tree\n');
+    const config = baseConfig({
+      id: 'cfg-suffix-plain',
+      name: 'Suffix plain',
+      sourcePath: sourceDir,
+      destinationPath: destDir,
+      enableDedup: false,
+    });
+    const history = await runBackup(config, 'hist-suffix-plain');
+    expect(history.status).toBe('success');
+    expect(history.artifactPath?.endsWith('.chunks.json')).toBe(true);
+
+    const restoreTarget = path.join(root, 'suffix-restore');
+    await restorePathBackup(history.id, {
+      confirm: true,
+      targetPath: restoreTarget,
+      allowRetarget: true,
+    });
+    expect(await fs.readFile(path.join(restoreTarget, 'hello.txt'), 'utf8')).toBe(
+      'plain tree\n'
+    );
+
+    const plainFile = path.join(root, 'plain-file.chunks.json');
+    await fs.writeFile(plainFile, 'not a manifest');
+    const resolved = await resolveLocalRestoreArtifact({
+      artifactPath: plainFile,
+      destinationKind: 'local',
+    });
+    expect(resolved.localPath).toBe(plainFile);
+    expect(resolved.tempDir).toBeNull();
+
+    const copyDest = path.join(storageRoot, 'suffix-copy-dest');
+    const copy = baseConfig({
+      id: 'cfg-suffix-plain-copy',
+      name: 'Suffix plain copy',
+      copyOfConfigId: config.id,
+      sourcePath: 'linked-copy',
+      destinationPath: copyDest,
+      enableDedup: false,
+    });
+    await insertConfig(copy);
+    await insertHistory('hist-suffix-plain-copy', copy.id);
+    await executeLinkedCopy(copy, 'hist-suffix-plain-copy', {
+      parentConfig: config,
+      parentSnapshot: buildRestoreSnapshot(config),
+      parentRun: {
+        id: history.id,
+        artifactPath: history.artifactPath!,
+        artifactSha256: history.artifactSha256,
+      },
+    });
+    const copyHistory = await readHistory('hist-suffix-plain-copy');
+    expect(copyHistory.status).toBe('success');
+    expect(copyHistory.logOutput || '').not.toContain('Skipped:');
+  });
+
+  test('B6 a destination that never used dedup is not probed or GCed', async () => {
+    const sourceDir = path.join(root, 'gc-never-src');
+    const destDir = path.join(storageRoot, 'gc-never-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'note.txt'), 'plain\n');
+    const orphanId = createHash('sha256').update('never-dedup-orphan').digest('hex');
+    const orphanName = chunkFileName(orphanId, false);
+    const orphanPath = path.join(destDir, CHUNK_STORE_DIR, orphanName);
+    await fs.mkdir(path.dirname(orphanPath), { recursive: true });
+    await fs.writeFile(orphanPath, 'orphan');
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await fs.utimes(orphanPath, old, old);
+
+    const config = baseConfig({
+      id: 'cfg-gc-never',
+      name: 'GC never',
+      sourcePath: sourceDir,
+      destinationPath: destDir,
+      enableDedup: false,
+    });
+    const history = await runBackup(config, 'hist-gc-never');
+    expect(history.status).toBe('success');
+    expect(history.logOutput || '').not.toContain('Chunk GC');
+    expect((await fs.stat(orphanPath)).isFile()).toBe(true);
+  });
+
+  test('B6 GC still runs after dedup is switched off while a dedup history run exists', async () => {
+    const sourceDir = path.join(root, 'gc-switch-src');
+    const destDir = path.join(storageRoot, 'gc-switch-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'data.bin'), makeData(77, 300 * 1024));
+    const dedupConfig = baseConfig({
+      id: 'cfg-gc-switch',
+      name: 'GC switch',
+      sourcePath: sourceDir,
+      destinationPath: destDir,
+      enableDedup: true,
+    });
+    const first = await runBackup(dedupConfig, 'hist-gc-switch-1');
+    expect(first.status).toBe('success');
+
+    const orphanId = createHash('sha256').update('switch-orphan').digest('hex');
+    const orphanName = chunkFileName(orphanId, false);
+    const orphanPath = path.join(destDir, CHUNK_STORE_DIR, orphanName);
+    await fs.mkdir(path.dirname(orphanPath), { recursive: true });
+    await fs.writeFile(orphanPath, 'orphan');
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await fs.utimes(orphanPath, old, old);
+
+    const plainConfig = { ...dedupConfig, enableDedup: false };
+    const second = await runBackup(plainConfig, 'hist-gc-switch-2');
+    expect(second.status).toBe('success');
+    expect(second.logOutput || '').toContain('Chunk GC: removed');
+    await expect(fs.stat(orphanPath)).rejects.toThrow();
+  });
+
+  test('B7 resolveLocalRestoreArtifact propagates abort signal into dedup materialization', async () => {
+    const sourceDir = path.join(root, 'abort-src');
+    const destDir = path.join(storageRoot, 'abort-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'data.bin'), makeData(88, 200 * 1024));
+    const config = baseConfig({
+      id: 'cfg-abort-dedup',
+      name: 'Abort dedup',
+      sourcePath: sourceDir,
+      destinationPath: destDir,
+      enableDedup: true,
+    });
+    const history = await runBackup(config, 'hist-abort-dedup');
+    expect(history.status).toBe('success');
+    const controller = new AbortController();
+    controller.abort();
+    const error = await resolveLocalRestoreArtifact({
+      artifactPath: history.artifactPath!,
+      destinationKind: 'local',
+      enableDedup: true,
+      expectedSha256: history.artifactSha256,
+      signal: controller.signal,
+    }).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/abort/i);
   });
 });

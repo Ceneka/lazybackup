@@ -188,9 +188,11 @@ export async function GET(
       destinationS3Profile: endpoints.destinationS3Profile,
       destinationPeer: endpoints.destinationPeer,
       destinationServer: endpoints.destinationServer,
+      enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
       decrypt: false,
+      signal: request.signal,
     });
     if (resolved.tempDir) cleanupPaths.push(resolved.tempDir);
 

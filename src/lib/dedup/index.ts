@@ -14,8 +14,13 @@ export {
   CHUNK_MANIFEST_SUFFIX,
   CHUNK_MANIFEST_VERSION,
   CHUNK_STORE_DIR,
+  MAX_MANIFEST_BYTES,
+  MAX_MANIFEST_CHUNKS,
+  MAX_SEALED_METADATA_CHARS,
+  MAX_STORED_CHUNK_BYTES,
   archiveNameFromManifestName,
   assertChunkId,
+  assertManifestChunkCount,
   assertSafeArchiveName,
   assertSafeChunkFileName,
   assertSafeManifestRelPath,
@@ -38,6 +43,17 @@ export {
   type SealedChunkMetadata,
 } from './manifest';
 export {
+  deriveLocalManifestLocation,
+  deriveRemoteManifestLocation,
+  deriveS3ManifestLocation,
+  type DerivedStoreLocation,
+} from './location';
+export {
+  DEDUP_NON_NORMALIZED_DESTINATION_PATH_MESSAGE,
+  dedupDestinationPathIssue,
+  isNormalizedDedupDestinationPath,
+} from './destination-path';
+export {
   ChunkMissingError,
   LocalChunkStore,
   createLocalChunkStore,
@@ -50,6 +66,7 @@ export {
 export {
   S3ChunkStore,
   createS3ChunkStore,
+  readBoundedS3Body,
   type S3ChunkStoreOptions,
 } from './store-s3';
 export {
@@ -61,6 +78,7 @@ export {
   type SshChunkStreamFile,
 } from './store-ssh';
 export {
+  assertArchiveChunkCount,
   landChunkedArtifact,
   type LandChunkedArtifactEncryption,
   type LandChunkedArtifactOptions,

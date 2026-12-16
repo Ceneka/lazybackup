@@ -7,15 +7,24 @@ import { gzipSync, gunzipSync } from 'zlib';
 import { generateAgeKeyPair } from '@/lib/crypto/age';
 import { decryptLocalFile } from '@/lib/crypto/files';
 import { deriveChunkKey } from './chunk-id';
-import { landChunkedArtifact } from './land';
+import { assertArchiveChunkCount, landChunkedArtifact } from './land';
 import { materializeChunkedArtifact } from './materialize';
 import {
   CHUNK_STORE_DIR,
+  MAX_MANIFEST_BYTES,
+  MAX_MANIFEST_CHUNKS,
+  MAX_STORED_CHUNK_BYTES,
+  assertManifestChunkCount,
   chunkFileName,
   chunkManifestName,
   parseChunkManifest,
+  serializeChunkManifest,
 } from './manifest';
-import { createLocalChunkStore, type LocalChunkStore } from './store';
+import {
+  createLocalChunkStore,
+  type ChunkStore,
+  type LocalChunkStore,
+} from './store';
 
 const tempDirs: string[] = [];
 
@@ -236,6 +245,162 @@ describe('local chunk store round-trip', () => {
     expect(await store.listManifests()).toEqual([]);
   });
 
+  test('A1 limits: oversized manifest/chunk rejected and manifest chunk cap enforced', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const data = makeCompressibleData(200 * 1024);
+    const input = await gzipToFile(data, dir, 'mydb.sql.gz');
+    const landed = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'mydb.sql.gz',
+      store,
+      manifestRelPath: chunkManifestName('mydb.sql.gz'),
+      encryption: null,
+    });
+    const manifest = parseChunkManifest(landed.manifestBytes);
+    const chunkName = chunkFileName(manifest.chunks[0]!, false);
+    const chunkPath = path.join(baseDir, CHUNK_STORE_DIR, chunkName);
+    await fs.truncate(chunkPath, MAX_STORED_CHUNK_BYTES + 1);
+
+    await expect(store.readChunk(chunkName)).rejects.toThrow(/too large|exceeds/i);
+    const chunkError = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: 'mydb.sql.gz.chunks.json',
+      outputDir: path.join(dir, 'out-big-chunk'),
+    }).catch((error: unknown) => error);
+    expect(chunkError).toBeInstanceOf(Error);
+    expect((chunkError as Error).message).toMatch(/too large|exceeds/i);
+    await expect(
+      fs.stat(path.join(dir, 'out-big-chunk', 'mydb.sql.gz'))
+    ).rejects.toThrow();
+
+    const bigManifestPath = path.join(baseDir, 'big.chunks.json');
+    await fs.writeFile(bigManifestPath, '');
+    await fs.truncate(bigManifestPath, MAX_MANIFEST_BYTES + 1);
+    await expect(store.readManifest('big.chunks.json')).rejects.toThrow(
+      /exceeds maximum size/i
+    );
+
+    expect(() => assertManifestChunkCount(MAX_MANIFEST_CHUNKS)).not.toThrow();
+    expect(() => assertManifestChunkCount(MAX_MANIFEST_CHUNKS + 1)).toThrow(
+      /too many chunks/i
+    );
+    expect(() => assertArchiveChunkCount(MAX_MANIFEST_CHUNKS)).not.toThrow();
+    expect(() => assertArchiveChunkCount(MAX_MANIFEST_CHUNKS + 1)).toThrow(
+      /too large for deduplicated storage/i
+    );
+  });
+
+  test('A1 materialize bounds decompressed chunk output before appending', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    // A raw piece bigger than CHUNKER_V1.max that still compresses small.
+    const raw = Buffer.alloc(600 * 1024, 0x41);
+    const id = createHash('sha256').update(raw).digest('hex');
+    await store.putChunk(chunkFileName(id, false), gzipSync(raw));
+    const manifest = {
+      format: 'lazybackup-chunks',
+      version: 1,
+      createdAt: new Date().toISOString(),
+      archive: 'bomb.gz',
+      encoding: 'gzip-members',
+      encryption: null,
+      chunker: {
+        algorithm: 'fastcdc-gear32-v1',
+        min: 65536,
+        avg: 131072,
+        max: 524288,
+      },
+      store: '.lazybackup-chunks',
+      chunks: [id],
+      rawSize: raw.length,
+      contentSha256: createHash('sha256').update(raw).digest('hex'),
+    } as const;
+    await fs.writeFile(
+      path.join(baseDir, chunkManifestName('bomb.gz')),
+      serializeChunkManifest(manifest as Parameters<typeof serializeChunkManifest>[0])
+    );
+    const error = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: chunkManifestName('bomb.gz'),
+      outputDir: path.join(dir, 'out-bomb'),
+    }).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/integrity/i);
+    expect(
+      await fs.stat(path.join(dir, 'out-bomb', 'bomb.gz')).catch(() => null)
+    ).toBeNull();
+  });
+
+  test('materialize uses provided manifestBytes without re-reading the manifest', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const data = makeCompressibleData(300 * 1024);
+    const input = await gzipToFile(data, dir, 'once.gz');
+    const landed = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'once.gz',
+      store,
+      manifestRelPath: chunkManifestName('once.gz'),
+      encryption: null,
+    });
+    let manifestReads = 0;
+    const counting: ChunkStore = {
+      label: store.label,
+      listChunks: (signal) => store.listChunks(signal),
+      putChunk: (name, bytes, signal) => store.putChunk(name, bytes, signal),
+      flush: (signal) => store.flush(signal),
+      readChunk: (name, signal) => store.readChunk(name, signal),
+      deleteChunks: (names, signal) => store.deleteChunks(names, signal),
+      putManifest: (relPath, bytes, signal) =>
+        store.putManifest(relPath, bytes, signal),
+      readManifest: (relPath, signal) => {
+        manifestReads += 1;
+        return store.readManifest(relPath, signal);
+      },
+      listManifests: (signal) => store.listManifests(signal),
+      sweepIncoming: (olderThanMs, signal) => store.sweepIncoming(olderThanMs, signal),
+      dispose: () => store.dispose(),
+    };
+    const materialized = await materializeChunkedArtifact({
+      store: counting,
+      manifestRelPath: 'once.gz.chunks.json',
+      expectedManifestSha256: landed.manifestSha256,
+      manifestBytes: landed.manifestBytes,
+      outputDir: path.join(dir, 'out-provided'),
+    });
+    expect(manifestReads).toBe(0);
+    expect((await readGzipDecompressed(materialized.localPath)).equals(data)).toBe(true);
+
+    await materializeChunkedArtifact({
+      store: counting,
+      manifestRelPath: 'once.gz.chunks.json',
+      expectedManifestSha256: landed.manifestSha256,
+      outputDir: path.join(dir, 'out-read'),
+    });
+    expect(manifestReads).toBe(1);
+  });
+
+  test('materialize verifies the manifest sha before parsing JSON', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    await fs.mkdir(baseDir, { recursive: true });
+    const store = createLocalChunkStore({ baseDir });
+    await fs.writeFile(path.join(baseDir, 'bad.chunks.json'), '{not json');
+    const error = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: 'bad.chunks.json',
+      expectedManifestSha256: '0'.repeat(64),
+      outputDir: path.join(dir, 'out-bad-json'),
+    }).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('integrity check failed');
+    expect((error as Error).message).not.toContain('Invalid chunk manifest');
+  });
+
   test('missing chunk, corrupt chunk and bad manifest sha fail with clear errors', async () => {
     const dir = await tempDir();
     const baseDir = path.join(dir, 'dest');
@@ -296,7 +461,7 @@ describe('encrypted chunk store round-trip', () => {
     const store = createLocalChunkStore({ baseDir });
     const { identity, recipient } = await generateAgeKeyPair();
     const reencrypt = await generateAgeKeyPair();
-    const chunkKey = deriveChunkKey(identity, 'config-1');
+    const chunkKey = deriveChunkKey(identity, 'config-1', [recipient]);
     const data = makeCompressibleData(2 * 1024 * 1024);
     const input = await gzipToFile(data, dir, 'secret.sql.gz');
 
@@ -365,12 +530,66 @@ describe('encrypted chunk store round-trip', () => {
     );
   });
 
+  test('B1: adding a recovery recipient restarts dedup and the new set alone restores', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const keyA = await generateAgeKeyPair();
+    const keyB = await generateAgeKeyPair();
+    const data = makeCompressibleData(1200 * 1024);
+    const input = await gzipToFile(data, dir, 'recovery.sql.gz');
+    const keyAOnly = deriveChunkKey(keyA.identity, 'config-recovery', [keyA.recipient]);
+    const keyAB = deriveChunkKey(keyA.identity, 'config-recovery', [
+      keyA.recipient,
+      keyB.recipient,
+    ]);
+    expect(keyAOnly.equals(keyAB)).toBe(false);
+
+    const first = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'recovery.sql.gz',
+      store,
+      manifestRelPath: chunkManifestName('recovery.sql.gz'),
+      encryption: { recipients: [keyA.recipient], chunkKey: keyAOnly },
+    });
+    const manifest1 = parseChunkManifest(first.manifestBytes);
+    expect(first.stats.newChunks).toBeGreaterThan(0);
+
+    const second = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'recovery.sql.gz',
+      store,
+      manifestRelPath: chunkManifestName('recovery.sql.gz'),
+      encryption: {
+        recipients: [keyA.recipient, keyB.recipient],
+        chunkKey: keyAB,
+      },
+    });
+    const manifest2 = parseChunkManifest(second.manifestBytes);
+    expect(second.stats.newChunks).toBe(second.stats.uniqueChunks);
+    expect(second.stats.newChunks).toBeGreaterThan(0);
+    expect(second.stats.reusedChunks).toBe(0);
+    const oldIds = new Set(manifest1.chunks);
+    expect(manifest2.chunks.some((id) => oldIds.has(id))).toBe(false);
+
+    // Only identity B (the added recovery recipient) is needed to restore.
+    const materialized = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: 'recovery.sql.gz.chunks.json',
+      expectedManifestSha256: second.manifestSha256,
+      identities: [keyB.identity],
+      outputDir: path.join(dir, 'out-recovery'),
+    });
+    expect(await gzipTest(materialized.localPath)).toBe(true);
+    expect((await readGzipDecompressed(materialized.localPath)).equals(data)).toBe(true);
+  });
+
   test('encrypted chunk corruption fails integrity', async () => {
     const dir = await tempDir();
     const baseDir = path.join(dir, 'dest');
     const store = createLocalChunkStore({ baseDir });
     const { identity, recipient } = await generateAgeKeyPair();
-    const chunkKey = deriveChunkKey(identity, 'config-2');
+    const chunkKey = deriveChunkKey(identity, 'config-2', [recipient]);
     const data = makeCompressibleData(1100 * 1024);
     const input = await gzipToFile(data, dir, 'secret.gz');
     const landed = await landChunkedArtifact({

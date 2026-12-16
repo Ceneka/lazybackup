@@ -14,9 +14,15 @@ import path from 'path';
 import { gzipSync, gunzipSync } from 'zlib';
 import { landChunkedArtifact } from './land';
 import { materializeChunkedArtifact } from './materialize';
-import { chunkManifestName, parseChunkManifest } from './manifest';
+import {
+  MAX_MANIFEST_BYTES,
+  MAX_STORED_CHUNK_BYTES,
+  chunkManifestName,
+  parseChunkManifest,
+} from './manifest';
+import { deriveS3ManifestLocation } from './location';
 import { ChunkMissingError, isChunkMissingError } from './store';
-import { createS3ChunkStore } from './store-s3';
+import { createS3ChunkStore, readBoundedS3Body } from './store-s3';
 
 const tempDirs: string[] = [];
 
@@ -32,7 +38,7 @@ afterEach(async () => {
   }
 });
 
-type StoredObject = { body: Buffer; lastModified: Date };
+type StoredObject = { body: Buffer; lastModified: Date; contentLength?: number };
 
 class FakeS3Client {
   readonly objects = new Map<string, StoredObject>();
@@ -41,7 +47,12 @@ class FakeS3Client {
   checksumRejections = 0;
   checksumHeaderAttempts = 0;
   headCalls = 0;
+  destroyCalls = 0;
   calls: string[] = [];
+
+  destroy(): void {
+    this.destroyCalls += 1;
+  }
 
   async send(command: any, _options?: { abortSignal?: AbortSignal }): Promise<any> {
     if (command instanceof PutObjectCommand) {
@@ -83,9 +94,18 @@ class FakeS3Client {
           $metadata: { httpStatusCode: 404 },
         });
       }
+      const body = new Uint8Array(obj.body);
       return {
+        ContentLength: obj.contentLength ?? body.byteLength,
         Body: {
-          transformToByteArray: async () => new Uint8Array(obj.body),
+          transformToByteArray: async () => new Uint8Array(body),
+          transformToWebStream: () =>
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(body);
+                controller.close();
+              },
+            }),
         },
       };
     }
@@ -256,6 +276,130 @@ describe('S3ChunkStore with in-memory fake client', () => {
     ).toBe(true);
     expect(fake.objects.has('tenant/a/a.gz.chunks.json')).toBe(true);
     expect(fake.objects.has('tenant/a/2026-12-16_03-00-00/a.gz.chunks.json')).toBe(true);
+  });
+
+  test('A1 S3 store rejects stored chunks/manifests above the byte caps', async () => {
+    const fake = new FakeS3Client();
+    const { store } = makeStore(fake, 'caps');
+    const chunkName = `aa/${'a'.repeat(64)}.gz`;
+    await store.putChunk(chunkName, Buffer.alloc(MAX_STORED_CHUNK_BYTES + 1, 1));
+    await expect(store.readChunk(chunkName)).rejects.toThrow(/too large|exceeds/i);
+
+    // Bounded streaming read rejects even when ContentLength is absent.
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(MAX_STORED_CHUNK_BYTES + 1));
+        controller.close();
+      },
+    });
+    await expect(
+      readBoundedS3Body(
+        { transformToWebStream: () => stream },
+        MAX_STORED_CHUNK_BYTES,
+        'Stored chunk'
+      )
+    ).rejects.toThrow(/exceeds maximum size/i);
+
+    fake.objects.set('caps/big.chunks.json', {
+      body: Buffer.from('{}'),
+      lastModified: new Date(),
+      contentLength: MAX_MANIFEST_BYTES + 1,
+    });
+    await expect(store.readManifest('big.chunks.json')).rejects.toThrow(
+      /exceeds maximum size/i
+    );
+  });
+
+  test('A3 land→materialize round-trip for base and version manifests via string derivation', async () => {
+    const dir = await tempDir();
+    const fake = new FakeS3Client();
+    const basePrefix = 'tenant/a';
+    const baseStore = createS3ChunkStore({
+      profile: PROFILE,
+      prefix: basePrefix,
+      createClient: async () => fake as unknown as S3Client,
+    });
+    const baseData = Buffer.from(
+      Array.from({ length: 5000 }, (_, i) => `base line ${i} payload\n`).join('')
+    );
+    const baseInput = path.join(dir, 'db.sql.gz');
+    await fs.writeFile(baseInput, gzipSync(baseData, { level: 6 }));
+    const landedBase = await landChunkedArtifact({
+      localFilePath: baseInput,
+      archiveName: 'db.sql.gz',
+      store: baseStore,
+      manifestRelPath: chunkManifestName('db.sql.gz'),
+      encryption: null,
+    });
+    const baseManifest = parseChunkManifest(landedBase.manifestBytes);
+    const baseKey = `${basePrefix}/${chunkManifestName('db.sql.gz')}`;
+    const baseLocation = deriveS3ManifestLocation(baseKey, baseManifest.store);
+    expect(baseLocation).toEqual({
+      base: basePrefix,
+      manifestRelPath: 'db.sql.gz.chunks.json',
+    });
+    const baseReadStore = createS3ChunkStore({
+      profile: PROFILE,
+      prefix: baseLocation!.base,
+      createClient: async () => fake as unknown as S3Client,
+    });
+    const baseOut = await materializeChunkedArtifact({
+      store: baseReadStore,
+      manifestRelPath: baseLocation!.manifestRelPath,
+      expectedManifestSha256: landedBase.manifestSha256,
+      manifestBytes: landedBase.manifestBytes,
+      outputDir: path.join(dir, 'out-base'),
+    });
+    expect(gunzipSync(await fs.readFile(baseOut.localPath)).equals(baseData)).toBe(true);
+
+    const version = '2026-12-16_03-00-00';
+    const versionData = Buffer.concat([baseData, Buffer.from('tail change\n')]);
+    const versionInput = path.join(dir, 'db-version.sql.gz');
+    await fs.writeFile(versionInput, gzipSync(versionData, { level: 6 }));
+    const versionRelPath = `${version}/${chunkManifestName('db.sql.gz')}`;
+    const landedVersion = await landChunkedArtifact({
+      localFilePath: versionInput,
+      archiveName: 'db.sql.gz',
+      store: baseStore,
+      manifestRelPath: versionRelPath,
+      encryption: null,
+    });
+    const versionManifest = parseChunkManifest(landedVersion.manifestBytes);
+    expect(versionManifest.store).toBe('../.lazybackup-chunks');
+    const versionLocation = deriveS3ManifestLocation(
+      `${basePrefix}/${versionRelPath}`,
+      versionManifest.store
+    );
+    expect(versionLocation).toEqual({
+      base: basePrefix,
+      manifestRelPath: versionRelPath,
+    });
+    const versionReadStore = createS3ChunkStore({
+      profile: PROFILE,
+      prefix: versionLocation!.base,
+      createClient: async () => fake as unknown as S3Client,
+    });
+    const versionOut = await materializeChunkedArtifact({
+      store: versionReadStore,
+      manifestRelPath: versionLocation!.manifestRelPath,
+      expectedManifestSha256: landedVersion.manifestSha256,
+      manifestBytes: landedVersion.manifestBytes,
+      outputDir: path.join(dir, 'out-version'),
+    });
+    expect(
+      gunzipSync(await fs.readFile(versionOut.localPath)).equals(versionData)
+    ).toBe(true);
+  });
+
+  test('B5 S3 store dispose destroys the cached client once', async () => {
+    const fake = new FakeS3Client();
+    const { store } = makeStore(fake, 'dispose');
+    await store.putChunk(`aa/${'a'.repeat(64)}.gz`, Buffer.from('x'));
+    expect(fake.destroyCalls).toBe(0);
+    await store.dispose();
+    expect(fake.destroyCalls).toBe(1);
+    await store.dispose();
+    expect(fake.destroyCalls).toBe(1);
   });
 
   test('land + materialize round-trip through the fake S3 store', async () => {

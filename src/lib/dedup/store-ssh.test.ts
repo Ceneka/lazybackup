@@ -6,10 +6,16 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { pipeline } from 'stream/promises';
+import { pack } from 'tar-stream';
 import { gzipSync, gunzipSync } from 'zlib';
 import { landChunkedArtifact } from './land';
+import { deriveRemoteManifestLocation } from './location';
 import { materializeChunkedArtifact } from './materialize';
-import { chunkManifestName, parseChunkManifest } from './manifest';
+import {
+  MAX_STORED_CHUNK_BYTES,
+  chunkManifestName,
+  parseChunkManifest,
+} from './manifest';
 import { ChunkMissingError } from './store';
 import {
   createSshChunkStore,
@@ -146,6 +152,37 @@ async function countStagedFiles(root: string): Promise<number> {
     else if (entry.isFile()) total += 1;
   }
   return total;
+}
+
+async function writeTarEntries(
+  filePath: string,
+  entries: Array<{ name: string; type?: string; body?: Buffer }>
+): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await new Promise<void>((resolve, reject) => {
+    const archive = pack();
+    const output = createWriteStream(filePath);
+    output.on('finish', () => resolve());
+    output.on('error', reject);
+    archive.on('error', reject);
+    archive.pipe(output);
+    for (const entry of entries) {
+      const type = entry.type ?? 'file';
+      const body = entry.body ?? Buffer.alloc(0);
+      archive.entry(
+        {
+          name: entry.name,
+          type,
+          size: type === 'file' ? body.length : 0,
+        },
+        body,
+        (error) => {
+          if (error) reject(error);
+        }
+      );
+    }
+    archive.finalize();
+  });
 }
 
 describe('SshChunkStore with a real sh/tar fake remote', () => {
@@ -444,6 +481,212 @@ describe('SshChunkStore with a real sh/tar fake remote', () => {
       []
     );
     expect(await countStagedFiles(stagingRoot)).toBe(0);
+  });
+
+  test('A2 SSH reads reject oversized chunks and cap batch stream bytes', async () => {
+    const dir = await tempDir();
+    const homeDir = path.join(dir, 'home');
+    const baseDir = path.join(homeDir, 'backups');
+    await fs.mkdir(baseDir, { recursive: true });
+    const { name } = chunkName(40_001);
+    const chunkPath = path.join(baseDir, '.lazybackup-chunks', name);
+    await fs.mkdir(path.dirname(chunkPath), { recursive: true });
+    await fs.writeFile(chunkPath, '');
+    await fs.truncate(chunkPath, MAX_STORED_CHUNK_BYTES + 1);
+    const raw = createFakeRemote(homeDir);
+    let observedMaxBytes: number | undefined;
+    const streamFile: SshChunkStreamFile = async (options) => {
+      observedMaxBytes = options.maxBytes;
+      return raw.streamFile(options);
+    };
+    const store = createSshChunkStore({
+      session: raw.session,
+      basePath: baseDir,
+      streamFile,
+    });
+    await expect(store.readChunk(name)).rejects.toThrow(/too large/i);
+    expect(observedMaxBytes).toBeGreaterThanOrEqual(MAX_STORED_CHUNK_BYTES);
+
+    const expectedName = chunkName(40_002).name;
+    const extraStore = createSshChunkStore({
+      session: raw.session,
+      basePath: baseDir,
+      streamFile: async ({ outputPath }) => {
+        await writeTarEntries(outputPath, [
+          { name: expectedName, body: Buffer.from('expected') },
+          { name: chunkName(40_003).name, body: Buffer.from('extra') },
+        ]);
+        return { bytes: (await fs.stat(outputPath)).size };
+      },
+    });
+    await expect(extraStore.readChunks([expectedName])).rejects.toThrow(
+      /Unexpected tar entry/
+    );
+
+    const directoryStore = createSshChunkStore({
+      session: raw.session,
+      basePath: baseDir,
+      streamFile: async ({ outputPath }) => {
+        await writeTarEntries(outputPath, [
+          { name: expectedName, type: 'directory' },
+        ]);
+        return { bytes: (await fs.stat(outputPath)).size };
+      },
+    });
+    await expect(directoryStore.readChunks([expectedName])).rejects.toThrow(
+      /Unexpected tar entry type/
+    );
+  });
+
+  test('A5 SSH staging tar is 0600 in a 0700 dir and remote writes use umask 077', async () => {
+    const dir = await tempDir();
+    const homeDir = path.join(dir, 'home');
+    await fs.mkdir(homeDir, { recursive: true });
+    const raw = createFakeRemote(homeDir);
+    let tarMode: number | undefined;
+    let tarDirMode: number | undefined;
+    const session: ChunkSshSession = {
+      execCommand: async (command, options) => {
+        if (options?.stdinPath) {
+          tarMode = (await fs.stat(options.stdinPath)).mode & 0o777;
+          tarDirMode = (await fs.stat(path.dirname(options.stdinPath))).mode & 0o777;
+        }
+        return raw.session.execCommand(command, options);
+      },
+    };
+    const store = createSshChunkStore({
+      session,
+      basePath: path.join(homeDir, 'backups'),
+      streamFile: raw.streamFile,
+    });
+    const { name } = chunkName(40_010);
+    await store.putChunk(name, Buffer.from('private-chunk'));
+    await store.flush();
+    expect(tarMode).toBe(0o600);
+    expect(tarDirMode).toBe(0o700);
+    expect(
+      raw.commands.some(
+        (command) => command.includes('umask 077') && command.includes('.incoming-')
+      )
+    ).toBe(true);
+    const manifestName = chunkManifestName('private.sql.gz');
+    await store.putManifest(manifestName, Buffer.from('{"manifest":true}'));
+    expect(
+      raw.commands.some(
+        (command) => command.includes('umask 077') && command.includes('cat > "$tmp"')
+      )
+    ).toBe(true);
+    const chunkStat = await fs.stat(
+      path.join(homeDir, 'backups', '.lazybackup-chunks', name)
+    );
+    expect(chunkStat.mode & 0o777).toBe(0o600);
+    const manifestStat = await fs.stat(path.join(homeDir, 'backups', manifestName));
+    expect(manifestStat.mode & 0o777).toBe(0o600);
+  });
+
+  test('A3 land→materialize round-trip for base and version manifests via string derivation', async () => {
+    const dir = await tempDir();
+    const homeDir = path.join(dir, 'home');
+    await fs.mkdir(homeDir, { recursive: true });
+    const { session, streamFile } = createFakeRemote(homeDir);
+    const basePath = '~/backups';
+    const baseStore = createSshChunkStore({
+      session,
+      basePath,
+      commandTarget: TARGET,
+      streamFile,
+    });
+    const data = Buffer.from(
+      Array.from({ length: 9000 }, (_, i) => `ssh derive line ${i}\n`).join('')
+    );
+    const input = path.join(dir, 'vol.tar.gz');
+    await fs.writeFile(input, gzipSync(data, { level: 6 }));
+    const landed = await landChunkedArtifact({
+      localFilePath: input,
+      archiveName: 'vol.tar.gz',
+      store: baseStore,
+      manifestRelPath: chunkManifestName('vol.tar.gz'),
+      encryption: null,
+    });
+    const manifest = parseChunkManifest(landed.manifestBytes);
+    const artifactPath = `${basePath}/${chunkManifestName('vol.tar.gz')}`;
+    const location = deriveRemoteManifestLocation(artifactPath, manifest.store);
+    expect(location).toEqual({
+      base: basePath,
+      manifestRelPath: 'vol.tar.gz.chunks.json',
+    });
+    const readStore = createSshChunkStore({
+      session,
+      basePath: location!.base,
+      commandTarget: TARGET,
+      streamFile,
+    });
+    const out = await materializeChunkedArtifact({
+      store: readStore,
+      manifestRelPath: location!.manifestRelPath,
+      expectedManifestSha256: landed.manifestSha256,
+      manifestBytes: landed.manifestBytes,
+      outputDir: path.join(dir, 'out-base'),
+    });
+    expect(gunzipSync(await fs.readFile(out.localPath)).equals(data)).toBe(true);
+
+    const version = '2026-12-16_03-00-00';
+    const versionRel = `${version}/${chunkManifestName('vol.tar.gz')}`;
+    const versionData = Buffer.concat([data, Buffer.from('tail\n')]);
+    const versionInput = path.join(dir, 'vol-version.tar.gz');
+    await fs.writeFile(versionInput, gzipSync(versionData, { level: 6 }));
+    const landedVersion = await landChunkedArtifact({
+      localFilePath: versionInput,
+      archiveName: 'vol.tar.gz',
+      store: baseStore,
+      manifestRelPath: versionRel,
+      encryption: null,
+    });
+    const versionManifest = parseChunkManifest(landedVersion.manifestBytes);
+    expect(versionManifest.store).toBe('../.lazybackup-chunks');
+    const versionLocation = deriveRemoteManifestLocation(
+      `${basePath}/${versionRel}`,
+      versionManifest.store
+    );
+    expect(versionLocation).toEqual({
+      base: basePath,
+      manifestRelPath: versionRel,
+    });
+    const versionReadStore = createSshChunkStore({
+      session,
+      basePath: versionLocation!.base,
+      commandTarget: TARGET,
+      streamFile,
+    });
+    const versionOut = await materializeChunkedArtifact({
+      store: versionReadStore,
+      manifestRelPath: versionLocation!.manifestRelPath,
+      expectedManifestSha256: landedVersion.manifestSha256,
+      manifestBytes: landedVersion.manifestBytes,
+      outputDir: path.join(dir, 'out-version'),
+    });
+    expect(
+      gunzipSync(await fs.readFile(versionOut.localPath)).equals(versionData)
+    ).toBe(true);
+  });
+
+  test('B5 SSH store dispose removes its staging dir and active batch', async () => {
+    const dir = await tempDir();
+    const homeDir = path.join(dir, 'home');
+    await fs.mkdir(homeDir, { recursive: true });
+    const stagingRoot = path.join(dir, 'staging');
+    const { session, streamFile } = createFakeRemote(homeDir);
+    const store = createSshChunkStore({
+      session,
+      basePath: path.join(homeDir, 'backups'),
+      streamFile,
+      stagingRoot,
+    });
+    const { name } = chunkName(40_020);
+    await store.putChunk(name, Buffer.from('staged-bytes'));
+    expect((await fs.readdir(stagingRoot)).length).toBeGreaterThan(0);
+    await store.dispose();
+    expect(await fs.readdir(stagingRoot)).toEqual([]);
   });
 
   test('concurrent putChunks serialize flushes and apply backpressure', async () => {

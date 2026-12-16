@@ -19,27 +19,47 @@ export function plainChunkId(buf: Uint8Array): string {
 /**
  * Derive the 32-byte HMAC key used for keyed chunk ids.
  *
- * `identity` is the active age vault secret (`AGE-SECRET-KEY-1…`) and `scope`
- * is the backup config id. Both are used verbatim as UTF-8.
+ * `identity` is the active age vault secret (`AGE-SECRET-KEY-1…`), `scope` is
+ * the backup config id and `recipients` is the age recipient set (active +
+ * recovery) chunks are encrypted to. The HKDF info folds a canonical
+ * fingerprint of the sorted, de-duplicated recipients into the scope, so a
+ * manifest written for a new recipient set never reuses chunks that are only
+ * encrypted to the old set (a recovery-key-only restore must still work).
  *
- * Rotating the active age key changes the derived key, so new chunk ids no
- * longer match the previous store objects and dedup restarts once (old chunks
- * become unreferenced and are swept by GC). That is expected and safe: the old
- * ids remain resumable as long as the old identity stays in the vault for
- * decryption.
+ * Changing the active age key or the recipient set changes the derived key,
+ * so new chunk ids no longer match the previous store objects and dedup
+ * restarts once (old chunks become unreferenced and are swept by GC). That is
+ * expected and safe: the old ids remain restorable as long as the old
+ * identity stays in the vault for decryption.
  */
-export function deriveChunkKey(identity: string, scope: string): Buffer {
+export function deriveChunkKey(
+  identity: string,
+  scope: string,
+  recipients: readonly string[]
+): Buffer {
   if (!identity) {
     throw new Error('Chunk key identity is required');
   }
   if (!scope) {
     throw new Error('Chunk key scope is required');
   }
+  if (!Array.isArray(recipients) || recipients.length === 0) {
+    throw new Error('Chunk key recipients are required');
+  }
+  for (const recipient of recipients) {
+    if (typeof recipient !== 'string' || !recipient.trim()) {
+      throw new Error('Chunk key recipients must be non-empty strings');
+    }
+  }
+  const canonical = [...new Set(recipients)].sort().join('\n');
+  const recipientFingerprint = createHash('sha256')
+    .update(canonical, 'utf8')
+    .digest('hex');
   const derived = hkdfSync(
     'sha256',
     Buffer.from(identity, 'utf8'),
     Buffer.from(CHUNK_KEY_SALT, 'utf8'),
-    Buffer.from(scope, 'utf8'),
+    Buffer.from(`${scope}\n${recipientFingerprint}`, 'utf8'),
     32
   );
   return Buffer.from(derived);

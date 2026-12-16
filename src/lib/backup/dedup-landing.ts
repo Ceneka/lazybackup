@@ -22,8 +22,10 @@ import {
   createLocalChunkStore,
   createS3ChunkStore,
   createSshChunkStore,
+  dedupDestinationPathIssue,
   deriveChunkKey,
   landChunkedArtifact,
+  type ChunkStore,
   type LandChunkedArtifactStats,
 } from '@/lib/dedup';
 import * as fs from 'fs/promises';
@@ -126,70 +128,74 @@ export async function landDedupArtifact(options: {
   if (destinationKind === 'peer') {
     throw new Error('Deduplicated storage is not supported for Bro Space destinations');
   }
+  const pathIssue = dedupDestinationPathIssue(destinationKind, options.destinationPath);
+  if (pathIssue) {
+    throw new Error(pathIssue);
+  }
 
   const manifestName = chunkManifestName(archiveName);
-  let manifestRelPath: string;
-  let store: ReturnType<typeof createLocalChunkStore> | ReturnType<typeof createS3ChunkStore> | ReturnType<typeof createSshChunkStore>;
-  let artifactPath: string;
-  let usedMethod: string;
+  let manifestRelPath = '';
+  let store: ChunkStore | null = null;
+  let artifactPath = '';
+  let usedMethod = '';
   let destSsh = options.destSsh ?? null;
   let cleanupDestIdentity: (() => Promise<void>) | undefined;
   let openedSession: SshSession | null = null;
 
-  if (destinationKind === 'local') {
-    const baseDir = assertLocalDestinationPath(options.destinationPath);
-    if (!options.localDestination) {
-      throw new Error('Local destination path is required');
-    }
-    const relDir = localVersionRelDir(baseDir, options.localDestination);
-    manifestRelPath = relDir ? `${relDir}/${manifestName}` : manifestName;
-    store = createLocalChunkStore({ baseDir });
-    artifactPath = path.join(path.resolve(options.localDestination), manifestName);
-    usedMethod = 'dedup-local';
-  } else if (destinationKind === 'server') {
-    if (!options.destinationServer || !options.remoteDestination) {
-      throw new Error('Destination server is required');
-    }
-    const basePath = options.destinationPath.replace(/\/+$/, '') || '/';
-    const relDir = remoteVersionRelDir(basePath, options.remoteDestination);
-    manifestRelPath = relDir ? `${relDir}/${manifestName}` : manifestName;
-    const server = normalizeServer(options.destinationServer);
-    if (!destSsh) {
-      destSsh = await connectToServer(server);
-      openedSession = destSsh;
-    }
-    const destKey = await resolvePrivateKeyForServer(server);
-    const identity = await writeTemporarySshIdentityFile(destKey);
-    cleanupDestIdentity = identity.cleanup;
-    store = createSshChunkStore({
-      session: destSsh,
-      basePath,
-      commandTarget: {
-        username: server.username,
-        host: server.host,
-        port: server.port,
-        identityKeyPath: identity.path,
-      },
-    });
-    const dest = options.remoteDestination.replace(/\/+$/, '') || '/';
-    artifactPath = dest === '/' ? `/${manifestName}` : `${dest}/${manifestName}`;
-    usedMethod = 'dedup-push';
-  } else if (destinationKind === 's3') {
-    if (!options.s3DestProfile || options.s3DestinationPrefix == null) {
-      throw new Error('S3 destination is required');
-    }
-    const basePrefix = normalizeS3Prefix(options.destinationPath);
-    const relDir = s3VersionRelDir(basePrefix, options.s3DestinationPrefix);
-    manifestRelPath = relDir ? `${relDir}/${manifestName}` : manifestName;
-    store = createS3ChunkStore({ profile: options.s3DestProfile, prefix: basePrefix });
-    const key = joinS3Key(options.s3DestinationPrefix, manifestName);
-    artifactPath = formatS3ArtifactPath(options.s3DestProfile.bucket, key);
-    usedMethod = 'dedup-s3';
-  } else {
-    throw new Error(`Unsupported destination kind: ${destinationKind}`);
-  }
-
   try {
+    if (destinationKind === 'local') {
+      const baseDir = assertLocalDestinationPath(options.destinationPath);
+      if (!options.localDestination) {
+        throw new Error('Local destination path is required');
+      }
+      const relDir = localVersionRelDir(baseDir, options.localDestination);
+      manifestRelPath = relDir ? `${relDir}/${manifestName}` : manifestName;
+      store = createLocalChunkStore({ baseDir });
+      artifactPath = path.join(path.resolve(options.localDestination), manifestName);
+      usedMethod = 'dedup-local';
+    } else if (destinationKind === 'server') {
+      if (!options.destinationServer || !options.remoteDestination) {
+        throw new Error('Destination server is required');
+      }
+      const basePath = options.destinationPath.replace(/\/+$/, '') || '/';
+      const relDir = remoteVersionRelDir(basePath, options.remoteDestination);
+      manifestRelPath = relDir ? `${relDir}/${manifestName}` : manifestName;
+      const server = normalizeServer(options.destinationServer);
+      if (!destSsh) {
+        destSsh = await connectToServer(server);
+        openedSession = destSsh;
+      }
+      const destKey = await resolvePrivateKeyForServer(server);
+      const identity = await writeTemporarySshIdentityFile(destKey);
+      cleanupDestIdentity = identity.cleanup;
+      store = createSshChunkStore({
+        session: destSsh,
+        basePath,
+        commandTarget: {
+          username: server.username,
+          host: server.host,
+          port: server.port,
+          identityKeyPath: identity.path,
+        },
+      });
+      const dest = options.remoteDestination.replace(/\/+$/, '') || '/';
+      artifactPath = dest === '/' ? `/${manifestName}` : `${dest}/${manifestName}`;
+      usedMethod = 'dedup-push';
+    } else if (destinationKind === 's3') {
+      if (!options.s3DestProfile || options.s3DestinationPrefix == null) {
+        throw new Error('S3 destination is required');
+      }
+      const basePrefix = normalizeS3Prefix(options.destinationPath);
+      const relDir = s3VersionRelDir(basePrefix, options.s3DestinationPrefix);
+      manifestRelPath = relDir ? `${relDir}/${manifestName}` : manifestName;
+      store = createS3ChunkStore({ profile: options.s3DestProfile, prefix: basePrefix });
+      const key = joinS3Key(options.s3DestinationPrefix, manifestName);
+      artifactPath = formatS3ArtifactPath(options.s3DestProfile.bucket, key);
+      usedMethod = 'dedup-s3';
+    } else {
+      throw new Error(`Unsupported destination kind: ${destinationKind}`);
+    }
+
     let encryption: { recipients: string[]; chunkKey: Buffer } | null = null;
     if (options.encrypt) {
       const recipients = await requireEncryptRecipients();
@@ -201,14 +207,14 @@ export async function landDedupArtifact(options: {
       }
       encryption = {
         recipients,
-        chunkKey: deriveChunkKey(active.identity, options.configId),
+        chunkKey: deriveChunkKey(active.identity, options.configId, recipients),
       };
     }
 
     const landed = await landChunkedArtifact({
       localFilePath: options.localFilePath,
       archiveName,
-      store,
+      store: store!,
       manifestRelPath,
       encryption,
       bandwidthLimitKbps: options.bandwidthLimitKbps ?? null,
@@ -238,7 +244,10 @@ export async function landDedupArtifact(options: {
     if (openedSession) {
       openedSession.dispose();
       destSsh = options.destSsh ?? null;
+      openedSession = null;
     }
     throw error;
+  } finally {
+    await store?.dispose?.().catch(() => {});
   }
 }

@@ -13,7 +13,10 @@ import fs from 'fs/promises';
 import path from 'path';
 import { gunzipSync } from 'zlib';
 import { encryptLocalFile } from '@/lib/crypto/files';
+import { CHUNKER_V1 } from './chunker';
 import {
+  MAX_MANIFEST_BYTES,
+  MAX_STORED_CHUNK_BYTES,
   assertSafeManifestRelPath,
   chunkFileName,
   chunkIdFromFileName,
@@ -35,6 +38,8 @@ export type MaterializeChunkedArtifactOptions = {
   manifestRelPath: string;
   expectedManifestSha256?: string | null;
   outputDir: string;
+  /** Already-read manifest bytes (verified by the caller); avoids a second read. */
+  manifestBytes?: Uint8Array;
   /** Age identities needed to decrypt chunks/sealed metadata (encrypted manifests). */
   identities?: string[];
   /** Encrypted manifests: also encrypt the materialized `.gz` to `<archive>.age`. */
@@ -102,7 +107,14 @@ export async function materializeChunkedArtifact(
   options.signal?.throwIfAborted();
   assertSafeManifestRelPath(manifestRelPath);
 
-  const manifestBytes = await store.readManifest(manifestRelPath, options.signal);
+  const manifestBytes =
+    options.manifestBytes ??
+    (await store.readManifest(manifestRelPath, options.signal));
+  if (manifestBytes.byteLength > MAX_MANIFEST_BYTES) {
+    throw new Error(
+      `Chunk manifest ${manifestRelPath} exceeds maximum size of ${MAX_MANIFEST_BYTES} bytes`
+    );
+  }
   const actualManifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
   if (expectedManifestSha256 != null) {
     const expected = expectedManifestSha256.trim().toLowerCase();
@@ -165,6 +177,11 @@ export async function materializeChunkedArtifact(
 
   const processChunk = async (id: string, bytes: Uint8Array): Promise<void> => {
     options.signal?.throwIfAborted();
+    if (bytes.byteLength > MAX_STORED_CHUNK_BYTES) {
+      throw new Error(
+        `Chunk integrity check failed: stored chunk ${id} in ${manifestRelPath} is too large (${bytes.byteLength} bytes; limit ${MAX_STORED_CHUNK_BYTES})`
+      );
+    }
     let gzipBytes: Buffer;
     if (encrypted) {
       try {
@@ -178,12 +195,19 @@ export async function materializeChunkedArtifact(
       gzipBytes = Buffer.from(bytes);
     }
 
+    const remainingRaw = expectedRawSize - totalRawBytes;
+    if (remainingRaw <= 0) {
+      throw new Error(
+        `Chunked artifact integrity check failed for ${manifestRelPath}: chunk ${id} exceeds expected raw size ${expectedRawSize}`
+      );
+    }
+    const maxOutputLength = Math.min(CHUNKER_V1.max, remainingRaw);
     let rawBytes: Buffer;
     try {
-      rawBytes = gunzipSync(gzipBytes);
+      rawBytes = gunzipSync(gzipBytes, { maxOutputLength });
     } catch (error) {
       throw new Error(
-        `Chunk integrity check failed: chunk ${id} in ${manifestRelPath} is not a valid gzip member: ${describeError(error)}`
+        `Chunk integrity check failed: chunk ${id} in ${manifestRelPath} is not a valid gzip member within the size limit: ${describeError(error)}`
       );
     }
 
@@ -197,6 +221,11 @@ export async function materializeChunkedArtifact(
     }
 
     const chunkLength = rawBytes.length;
+    if (totalRawBytes + chunkLength > expectedRawSize) {
+      throw new Error(
+        `Chunked artifact integrity check failed for ${manifestRelPath}: chunk ${id} exceeds expected raw size ${expectedRawSize}`
+      );
+    }
     contentHash.update(rawBytes);
     totalRawBytes += chunkLength;
     options.signal?.throwIfAborted();

@@ -75,6 +75,8 @@ export type HistoryRestoreEntry = {
   totalSize?: number | null
   status?: string | null
   artifactPath?: string | null
+  /** Raw run snapshot JSON (no secrets); used to detect encrypted dedup runs. */
+  configSnapshot?: string | null
   artifactRemoved?: boolean | null
   artifactRemovedReason?: string | null
   mailboxPending?: boolean | null

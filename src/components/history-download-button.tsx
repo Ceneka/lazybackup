@@ -8,6 +8,7 @@ import {
   restoreEligibilityFromHistory,
 } from "@/lib/backup/restore-eligibility"
 import { deriveDeliveryState, peerIdForHistoryRow } from "@/lib/backup/delivery-state"
+import { historyArtifactIsEncrypted } from "@/lib/backup/restore-snapshot"
 import { usePeers } from "@/lib/hooks/usePeers"
 import {
   friendAppKind,
@@ -104,7 +105,7 @@ export function HistoryDownloadButton({
   }
 
   const href = `/api/history/${entry.id}/download`
-  const encrypted = Boolean(entry.artifactPath?.toLowerCase().endsWith(".age"))
+  const encrypted = historyArtifactIsEncrypted(entry)
   const sizeLabel = entry.totalSize != null ? formatBytes(entry.totalSize) : null
   const label = encrypted ? "Download encrypted (.age)" : "Download"
   const inlineLabel = encrypted ? "Download encrypted" : "Download"

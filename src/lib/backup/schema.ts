@@ -11,6 +11,7 @@ import { getNextCronDate } from '@/lib/cron/next';
 import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { assertValidSqlitePath } from '@/lib/database';
 import { LINKED_COPY_SCHEDULE, LINKED_COPY_SOURCE_PATH } from './linked-copy';
+import { dedupDestinationPathIssue } from '@/lib/dedup/destination-path';
 import { z } from 'zod';
 
 /** Database name: alphanumeric start, then alnum / _ $ - */
@@ -325,6 +326,20 @@ export const backupConfigSchema = backupConfigObjectSchema
       });
     }
 
+    if (data.enableDedup) {
+      const pathIssue = dedupDestinationPathIssue(
+        data.destinationKind,
+        data.destinationPath
+      );
+      if (pathIssue) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: pathIssue,
+          path: ['destinationPath'],
+        });
+      }
+    }
+
     if (!isCopy && data.sourceType === 'docker_volume' && data.sourceKind !== 'server' && data.sourceKind !== 'local') {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -498,6 +513,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       data.destinationKind !== 's3' &&
       data.destinationKind !== 'peer' &&
       !enableEncryption &&
+      !data.enableDedup &&
       Boolean(data.deleteExtraneous);
     if (isCopy) {
       // Ignore every source field: the runner derives the transfer source from

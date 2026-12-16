@@ -1,4 +1,5 @@
 import { normalizeS3Prefix } from '@/lib/backup/destination';
+import { dedupDestinationPathIssue } from '@/lib/dedup/destination-path';
 import {
   INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
   instanceBackupNeedsPassphrase,
@@ -388,6 +389,12 @@ async function validateLinkedCopyConfig(
       'Deduplicated storage is not supported for Bro Space destinations'
     );
   }
+  if (config.enableDedup) {
+    const dedupPathIssue = dedupDestinationPathIssue(destinationKind, config.destinationPath);
+    if (dedupPathIssue) {
+      push(checks, 'config-dedup', 'Deduplicated storage', 'fail', dedupPathIssue);
+    }
+  }
 
   if (config.enableEncryption || destinationKind === 'peer') {
     const { getEncryptionKeyStatus } = await import('@/lib/crypto/keys');
@@ -474,6 +481,12 @@ export async function validateBackupConfig(
         'fail',
         'Deduplicated storage is not supported for LazyBackup instance backups'
       );
+    }
+    if (config.enableDedup) {
+      const dedupPathIssue = dedupDestinationPathIssue(destinationKind, config.destinationPath);
+      if (dedupPathIssue) {
+        push(checks, 'config-dedup', 'Deduplicated storage', 'fail', dedupPathIssue);
+      }
     }
 
     // Instance archives are wrapped with their passphrase, never the age vault.

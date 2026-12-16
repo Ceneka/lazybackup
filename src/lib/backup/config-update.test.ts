@@ -191,6 +191,61 @@ describe('buildBackupConfigUpdate explicit fields', () => {
     expect(update(existing, { enableDedup: false }).update.enableDedup).toBe(false);
   });
 
+  test('B4 enabling dedup forces deleteExtraneous off and disabling keeps it off', () => {
+    const existing = makeExisting({
+      sourceKind: 'local',
+      serverId: null,
+      deleteExtraneous: true,
+      enableDedup: false,
+    });
+    const enabled = update(existing, { enableDedup: true });
+    expect(enabled.update.enableDedup).toBe(true);
+    expect(enabled.update.deleteExtraneous).toBe(false);
+    expect(enabled.candidate.deleteExtraneous).toBe(false);
+
+    const stored = { ...existing, enableDedup: true, deleteExtraneous: false };
+    const disabled = update(stored, { enableDedup: false });
+    expect(disabled.update.enableDedup).toBe(false);
+    expect(disabled.update.deleteExtraneous).toBe(false);
+    expect(disabled.candidate.deleteExtraneous).toBe(false);
+  });
+
+  test('B2 merged PUT validates server/S3 dedup paths against the merged config', () => {
+    const serverExisting = makeExisting({
+      destinationKind: 'server',
+      destinationServerId: 'srv1',
+      destinationPath: '/backups//web',
+      enableDedup: false,
+    });
+    expect(() => update(serverExisting, { enableDedup: true })).toThrow(
+      /normalized destination path/i
+    );
+
+    const dedupServer = makeExisting({
+      destinationKind: 'server',
+      destinationServerId: 'srv1',
+      destinationPath: '/backups/web/',
+      enableDedup: true,
+    });
+    expect(() =>
+      update(dedupServer, { destinationPath: '/backups/./web' })
+    ).toThrow(/normalized destination path/i);
+    expect(
+      update(dedupServer, { destinationPath: '/backups/web2' }).candidate
+        .destinationPath
+    ).toBe('/backups/web2');
+
+    const s3Existing = makeExisting({
+      destinationKind: 's3',
+      destinationS3ProfileId: 's3p1',
+      destinationPath: 'prod/./db',
+      enableDedup: false,
+    });
+    expect(() => update(s3Existing, { enableDedup: true })).toThrow(
+      /normalized destination path/i
+    );
+  });
+
   test('values are written', () => {
     const existing = makeExisting({ enabled: true });
 

@@ -6,6 +6,7 @@
  * No secrets are stored: credentials/profile keys stay in their own tables and
  * are looked up by the snapshotted ids.
  */
+import { CHUNK_MANIFEST_SUFFIX } from '@/lib/dedup/suffix';
 
 export type RestoreSnapshotSourceKind = 'local' | 'server' | 's3' | 'git';
 export type RestoreSnapshotDestinationKind = 'local' | 'server' | 's3' | 'peer';
@@ -357,6 +358,22 @@ export function snapshotDiffersFromConfig(
     snapshot.enableDedup !== live.enableDedup ||
     snapshot.enableVersioning !== live.enableVersioning
   );
+}
+
+/**
+ * Whether the run's artifact is encrypted for download/display purposes: a
+ * `.age` artifact, or a deduplicated manifest whose run snapshot had
+ * encryption enabled (the download returns a re-encrypted `.age` file).
+ */
+export function historyArtifactIsEncrypted(entry: {
+  artifactPath?: string | null;
+  configSnapshot?: unknown;
+}): boolean {
+  const artifactPath = entry.artifactPath ?? '';
+  if (artifactPath.toLowerCase().endsWith('.age')) return true;
+  if (!artifactPath.endsWith(CHUNK_MANIFEST_SUFFIX)) return false;
+  const snapshot = parseRestoreSnapshot(entry.configSnapshot);
+  return snapshot?.enableDedup === true && snapshot.enableEncryption === true;
 }
 
 /** Contract C5: defaults for the restore form, derived from the run snapshot. */

@@ -29,11 +29,21 @@ versioning, history) works unchanged.
 - **Linked copies:** a copy has its own `enableDedup` destination setting and
   can deduplicate its copy independently.
 - **Server → server:** deduplicated runs always relay through this host.
-- **Key rotation:** with encryption, chunk ids are derived from the active age
-  identity and the backup config id. Rotating the active vault key produces new
-  ids, so deduplication restarts once (old chunks become unreferenced and are
-  collected by GC); older backups stay restorable as long as their key remains
-  in the vault (retired/compromised keys are kept).
+- **Key rotation / recipients:** with encryption, chunk ids are derived from
+  the active age identity, the backup config id and the recipient set (active
+  key + recovery recipients). Changing the active vault key or the recovery
+  recipients produces new ids, so deduplication restarts once (old chunks
+  become unreferenced and are collected by GC); older backups stay restorable
+  as long as their key(s) remain in the vault (retired/compromised keys are
+  kept). Adding a recovery recipient re-encrypts new chunks to the full new
+  set, so the recovery key alone can restore new runs.
+- **Limits and paths:** an archive is capped at 4,194,304 chunks, about
+  512 GiB of uncompressed archive content at the 128 KiB average chunk size
+  (landing refuses larger archives; manifests are capped at 512 MiB and each
+  stored chunk at 1 MiB). With dedup, a server or S3 `destinationPath`
+  must be normalized: no empty, `.` or `..` segments (a leading `/` or `~/` and
+  trailing slashes are fine). Restore derives the store base from the manifest
+  path, so other paths are rejected at save/run time.
 
 ## Layout
 
@@ -105,8 +115,10 @@ hand.
 
 Version and file retention work on manifests like any other archive (they are
 listed/deleted as files in version folders). After retention, each run runs a
-best-effort, conservative chunk GC on the destination (also when dedup was
-switched off later but the destination still has a chunk store):
+best-effort, conservative chunk GC on the destination only when dedup is
+enabled or the config still has history runs whose snapshot enabled dedup
+(e.g. after switching dedup off). A destination that never used dedup is never
+touched:
 
 - It reads every manifest at the base and in version folders (`depth 1–2`).
   If **any** manifest cannot be read or parsed, GC skips the whole destination
@@ -121,6 +133,16 @@ switched off later but the destination still has a chunk store):
 Because the store lives at the destination base, deleting the whole destination
 path (or changing it) leaves old chunks behind; remove `<base>/.lazybackup-chunks`
 manually only after all manifests under that base are gone.
+
+## Operational notes
+
+- **Single writer:** only one LazyBackup instance may own a destination base
+  (the same rule as every other backup). Two instances sharing a base can
+  delete each other's chunks during GC.
+- **Integrity at rest:** a chunk corrupted or swapped at the destination is
+  detected when a restore reads that chunk, not when a later backup reuses its
+  name. Schedule periodic test restores (Status warns when the last successful
+  restore is older than 90 days).
 
 ## Recovering a backup without LazyBackup
 

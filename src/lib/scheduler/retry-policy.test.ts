@@ -127,6 +127,14 @@ describe('helpers', () => {
     expect(isNonRetryableFailure('')).toBe(false)
   })
 
+  test('B2 non-normalized dedup destination path is not retried', () => {
+    expect(
+      isNonRetryableFailure(
+        'Deduplicated storage requires a normalized destination path for server/S3 destinations (no empty, "." or ".." segments)'
+      )
+    ).toBe(true)
+  })
+
   test('normalizeRetryCount clamps to 0..3', () => {
     expect(normalizeRetryCount(-2)).toBe(0)
     expect(normalizeRetryCount(2.9)).toBe(2)

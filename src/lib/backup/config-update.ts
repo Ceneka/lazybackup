@@ -139,7 +139,8 @@ export function buildBackupConfigUpdate(
     sourceTypeTouched ||
     sourceKindTouched ||
     destinationKindTouched ||
-    input.enableEncryption !== undefined
+    input.enableEncryption !== undefined ||
+    input.enableDedup !== undefined
   ) {
     update.enableEncryption = candidate.enableEncryption;
     update.deleteExtraneous = candidate.deleteExtraneous;

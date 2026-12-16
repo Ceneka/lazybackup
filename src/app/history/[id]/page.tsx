@@ -50,6 +50,7 @@ import {
   peerIdForHistoryRow,
 } from "@/lib/backup/delivery-state"
 import { splitBackupLog } from "@/lib/backup/log-format"
+import { historyArtifactIsEncrypted } from "@/lib/backup/restore-snapshot"
 import {
   canRestoreBackup,
   restoreBlockedReason,
@@ -248,7 +249,7 @@ export default function HistoryDetailPage() {
           : "—"
       : "—"
   const isEncrypted = Boolean(
-    query.data?.artifactPath?.toLowerCase().endsWith(".age")
+    query.data && historyArtifactIsEncrypted(query.data)
   )
   const sourcePathText = config ? sourcePathLabel(config) : ""
 

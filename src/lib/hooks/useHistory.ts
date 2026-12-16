@@ -32,6 +32,8 @@ export type BackupHistory = {
   logOutput?: string | null
   artifactPath?: string | null
   artifactSha256?: string | null
+  /** Raw run snapshot JSON (no secrets); used to detect encrypted dedup runs. */
+  configSnapshot?: string | null
   mailboxPending?: boolean
   artifactRemoved?: boolean
   artifactRemovedReason?: string | null

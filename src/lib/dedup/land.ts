@@ -18,6 +18,7 @@ import { keyedChunkId, plainChunkId } from './chunk-id';
 import {
   CHUNK_MANIFEST_FORMAT,
   CHUNK_MANIFEST_VERSION,
+  MAX_MANIFEST_CHUNKS,
   assertSafeArchiveName,
   assertSafeManifestRelPath,
   chunkFileName,
@@ -32,9 +33,18 @@ import type { ChunkStore } from './store';
 export type LandChunkedArtifactEncryption = {
   /** Age recipients (active + recovery) used for chunks and the sealed metadata. */
   recipients: string[];
-  /** 32-byte key from deriveChunkKey(activeIdentity, scope) for HMAC ids. */
+  /** 32-byte key from deriveChunkKey(activeIdentity, configId, recipients) for HMAC ids. */
   chunkKey: Buffer;
 };
+
+/** Fail before writing a manifest that restore would refuse to read. */
+export function assertArchiveChunkCount(count: number): void {
+  if (count > MAX_MANIFEST_CHUNKS) {
+    throw new Error(
+      `Archive too large for deduplicated storage (>${MAX_MANIFEST_CHUNKS} chunks); disable dedup for this backup`
+    );
+  }
+}
 
 export type LandChunkedArtifactOptions = {
   localFilePath: string;
@@ -259,6 +269,7 @@ export async function landChunkedArtifact(
         : plainChunkId(chunk);
       const name = chunkFileName(id, encrypted);
       chunkIds.push(id);
+      assertArchiveChunkCount(chunkIds.length);
       seenAll.add(name);
 
       if (existing.has(name) || seenNew.has(name)) continue;

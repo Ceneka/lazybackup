@@ -8,6 +8,7 @@ import {
   type LandLocalFileArtifactResult,
 } from '@/lib/backup/land-file';
 import { landDedupArtifact } from '@/lib/backup/dedup-landing';
+import { configHasDedupHistory } from '@/lib/backup/dedup-history';
 import {
   isChunkManifestArtifactPath,
   materializeDedupArtifact,
@@ -2596,6 +2597,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       destSsh,
       artifactPath,
       uploadSkipped: landProvenance.uploadSkipped,
+      dedupHistoryUsed:
+        Boolean(config.enableDedup) || (await configHasDedupHistory(config.id)),
     });
     destSsh = retention.destSsh;
     const fileRetentionLog = retention.fileRetentionLog;
@@ -2933,7 +2936,10 @@ async function executeLinkedCopyWithSignal(
   const parentArtifactIsArchive =
     parentSourceType === 'path' &&
     (Boolean(parent.parentSnapshot?.enableEncryption) ||
-      isChunkManifestArtifactPath(parentArtifactPath) ||
+      isChunkManifestArtifactPath(
+        parentArtifactPath,
+        parent.parentSnapshot?.enableDedup
+      ) ||
       looksLikePathArchiveName(parentArtifactPath));
 
   if (
@@ -3061,6 +3067,8 @@ async function executeLinkedCopyArchive(
       destinationServer: parentEndpoints.destinationServer,
       expectedSha256: parent.parentRun.artifactSha256,
       historyId: parent.parentRun.id,
+      enableDedup: parent.parentSnapshot?.enableDedup === true,
+      signal,
     });
     resolvedTempDir = resolved.tempDir;
     const archiveName = path.basename(resolved.localPath);
@@ -3159,6 +3167,8 @@ async function executeLinkedCopyArchive(
       destSsh,
       artifactPath: landedArtifact.artifactPath,
       uploadSkipped: landedArtifact.uploadSkipped,
+      dedupHistoryUsed:
+        Boolean(copyConfig.enableDedup) || (await configHasDedupHistory(copyConfig.id)),
     });
     destSsh = retention.destSsh;
 
@@ -3269,10 +3279,13 @@ export async function resolveLocalRestoreArtifact(options: {
   destinationS3Profile?: S3ProfileRow | null;
   destinationPeer?: PeerRow | null;
   destinationServer?: ServerRow | null;
+  /** The run's snapshot enableDedup: a `.chunks.json` artifact is a manifest only when true. */
+  enableDedup?: boolean | null;
   /** When true (default), decrypt `.age` artifacts with the instance identity */
   decrypt?: boolean;
   expectedSha256?: string | null;
   historyId?: string | null;
+  signal?: AbortSignal;
   /**
    * Mailbox peer: never block 15 minutes. If the object is not staged and the
    * recall is not ready, throw PeerRecallPendingError (HTTP 202).
@@ -3283,7 +3296,7 @@ export async function resolveLocalRestoreArtifact(options: {
   let tempDir: string | null = null;
 
   try {
-    if (isChunkManifestArtifactPath(options.artifactPath)) {
+    if (isChunkManifestArtifactPath(options.artifactPath, options.enableDedup)) {
       // Deduplicated artifact: materialize the manifest's chunks into a plain
       // .gz (or a re-encrypted .age for encrypted downloads). The helper
       // verifies the manifest SHA and the reconstructed content itself.
@@ -3295,6 +3308,8 @@ export async function resolveLocalRestoreArtifact(options: {
         destinationServer: options.destinationServer,
         expectedSha256: options.expectedSha256 ?? null,
         decrypt: options.decrypt !== false,
+        enableDedup: options.enableDedup,
+        signal: options.signal,
       });
       return { localPath: materialized.localPath, tempDir: materialized.tempDir };
     }
@@ -3505,8 +3520,11 @@ export async function resolveLocalPathRestoreTree(options: {
   destinationS3Profile?: S3ProfileRow | null;
   destinationPeer?: PeerRow | null;
   destinationServer?: ServerRow | null;
+  /** The run's snapshot enableDedup: a `.chunks.json` artifact is a manifest only when true. */
+  enableDedup?: boolean | null;
   expectedSha256?: string | null;
   historyId?: string | null;
+  signal?: AbortSignal;
 }): Promise<{ treePath: string; tempDir: string | null }> {
   const kind = options.destinationKind || 'local';
   let tempDir: string | null = null;
@@ -3514,7 +3532,7 @@ export async function resolveLocalPathRestoreTree(options: {
   let manifestMaterialized = false;
 
   try {
-    if (isChunkManifestArtifactPath(options.artifactPath)) {
+    if (isChunkManifestArtifactPath(options.artifactPath, options.enableDedup)) {
       const materialized = await materializeDedupArtifact({
         artifactPath: options.artifactPath,
         destinationKind: kind,
@@ -3523,6 +3541,8 @@ export async function resolveLocalPathRestoreTree(options: {
         destinationServer: options.destinationServer,
         expectedSha256: options.expectedSha256 ?? null,
         decrypt: true,
+        enableDedup: options.enableDedup,
+        signal: options.signal,
       });
       localPath = materialized.localPath;
       tempDir = materialized.tempDir;
@@ -3769,6 +3789,7 @@ async function restoreDockerVolumeBackupUnlocked(
     destinationS3Profile: endpoints.destinationS3Profile,
     destinationPeer: endpoints.destinationPeer,
     destinationServer: endpoints.destinationServer,
+    enableDedup: effective.enableDedup,
     expectedSha256: historyEntry.artifactSha256,
     historyId: historyEntry.id,
   });
@@ -3994,6 +4015,7 @@ async function restoreDatabaseBackupUnlocked(
       destinationS3Profile: endpoints.destinationS3Profile,
       destinationPeer: endpoints.destinationPeer,
       destinationServer: endpoints.destinationServer,
+      enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
     });
@@ -4203,6 +4225,7 @@ async function restorePathBackupUnlocked(
       destinationS3Profile: endpoints.destinationS3Profile,
       destinationPeer: endpoints.destinationPeer,
       destinationServer: endpoints.destinationServer,
+      enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
     });
@@ -4396,6 +4419,7 @@ async function restoreGitRepoBackupUnlocked(
       destinationS3Profile: endpoints.destinationS3Profile,
       destinationPeer: endpoints.destinationPeer,
       destinationServer: endpoints.destinationServer,
+      enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
     });

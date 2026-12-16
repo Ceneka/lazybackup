@@ -21,7 +21,7 @@ import { spawn } from 'child_process';
 import { createReadStream, createWriteStream } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
-import type { Readable, Writable } from 'stream';
+import { Transform, type Readable, type Writable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
 import { createThrottleTransform } from '@/lib/net/throttle';
@@ -111,6 +111,8 @@ type StreamingRunOptions = {
   spawnImpl?: StreamSpawn;
   /** Pace bytes received on stdout at this rate (bytes per second). */
   bandwidthBytesPerSecond?: number;
+  /** Abort and fail when stdout exceeds this many bytes (optional cap). */
+  maxBytes?: number;
   /** Short operation label used in error messages. */
   label: string;
 };
@@ -255,6 +257,7 @@ async function runStreaming(
         : null;
 
   const streamTasks: StreamTask[] = [];
+  let byteLimitError: Error | null = null;
   if (input) {
     if (child.stdin) {
       streamTasks.push({ kind: 'stdin', done: pipeline(input, child.stdin) });
@@ -271,12 +274,38 @@ async function runStreaming(
         options.bandwidthBytesPerSecond && options.bandwidthBytesPerSecond > 0
           ? createThrottleTransform(options.bandwidthBytesPerSecond)
           : null;
-      streamTasks.push({
-        kind: 'stdout',
-        done: throttle
-          ? pipeline(child.stdout, throttle, output)
-          : pipeline(child.stdout, output),
-      });
+      const maxBytes = options.maxBytes;
+      let limiter: Transform | null = null;
+      if (maxBytes !== undefined) {
+        let received = 0;
+        limiter = new Transform({
+          transform(chunk: Buffer | Uint8Array | string, _encoding, callback) {
+            const length =
+              typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength;
+            received += length;
+            if (received > maxBytes) {
+              const error = new Error(
+                `remote output exceeded maximum of ${maxBytes} bytes`
+              );
+              byteLimitError = error;
+              callback(error);
+              return;
+            }
+            callback(null, chunk);
+          },
+        });
+      }
+      let stdoutDone: Promise<void>;
+      if (limiter && throttle) {
+        stdoutDone = pipeline(child.stdout, limiter, throttle, output);
+      } else if (limiter) {
+        stdoutDone = pipeline(child.stdout, limiter, output);
+      } else if (throttle) {
+        stdoutDone = pipeline(child.stdout, throttle, output);
+      } else {
+        stdoutDone = pipeline(child.stdout, output);
+      }
+      streamTasks.push({ kind: 'stdout', done: stdoutDone });
     } else {
       output.destroy();
     }
@@ -335,6 +364,7 @@ async function runStreaming(
   if (spawnError) return fail(errorMessage(spawnError));
   if (structuralError) return fail(structuralError.message);
   // Local causes first: our own kill would otherwise mask them with SIGTERM.
+  if (byteLimitError) return fail(errorMessage(byteLimitError));
   if (inputReadError) {
     return fail(`cannot read ${options.inputPath}: ${errorMessage(inputReadError)}`);
   }
@@ -388,6 +418,7 @@ export async function streamCommandOutputToFile(options: {
   outputPath: string;
   signal?: AbortSignal;
   spawnImpl?: StreamSpawn;
+  maxBytes?: number;
   label?: string;
 }): Promise<{ bytes: number; stderr: string }> {
   if (!options.argv.length) {
@@ -398,6 +429,7 @@ export async function streamCommandOutputToFile(options: {
     outputPath: options.outputPath,
     signal: options.signal,
     spawnImpl: options.spawnImpl,
+    maxBytes: options.maxBytes,
     label: options.label || 'Command',
   });
 }
@@ -436,6 +468,8 @@ export async function streamRemoteCommandToFile(
     spawnImpl?: StreamSpawn;
     /** Cap the receive rate in KiB/s (rsync --bwlimit unit). Omitted/null = unlimited. */
     bandwidthLimitKbps?: number | null;
+    /** Fail and abort the remote command when stdout exceeds this many bytes. */
+    maxBytes?: number;
   }
 ): Promise<{ bytes: number; stderr: string }> {
   const argv = await buildSshCommandArgv(options, options.remoteCommand);
@@ -444,6 +478,7 @@ export async function streamRemoteCommandToFile(
     outputPath: options.outputPath,
     signal: options.signal,
     spawnImpl: options.spawnImpl,
+    maxBytes: options.maxBytes,
     bandwidthBytesPerSecond:
       options.bandwidthLimitKbps != null
         ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)

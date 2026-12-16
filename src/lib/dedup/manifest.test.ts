@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  deriveLocalManifestLocation,
+  deriveRemoteManifestLocation,
+  deriveS3ManifestLocation,
+} from './location';
+import {
   CHUNK_MANIFEST_SUFFIX,
   CHUNK_STORE_DIR,
   archiveNameFromManifestName,
@@ -71,7 +76,7 @@ describe('manifest names and layout helpers', () => {
   test('store path field and manifest location resolution', () => {
     expect(isSafeChunkStoreRelPath('.lazybackup-chunks')).toBe(true);
     expect(isSafeChunkStoreRelPath('../.lazybackup-chunks')).toBe(true);
-    expect(isSafeChunkStoreRelPath('../../.lazybackup-chunks')).toBe(true);
+    expect(isSafeChunkStoreRelPath('../../.lazybackup-chunks')).toBe(false);
     expect(isSafeChunkStoreRelPath('../other')).toBe(false);
     expect(isSafeChunkStoreRelPath('/.lazybackup-chunks')).toBe(false);
     expect(isSafeChunkStoreRelPath('./.lazybackup-chunks')).toBe(false);
@@ -81,9 +86,9 @@ describe('manifest names and layout helpers', () => {
     expect(chunkStoreRelPathForManifest('2026-12-16_03-00-00/mydb.sql.gz.chunks.json')).toBe(
       '../.lazybackup-chunks'
     );
-    expect(
+    expect(() =>
       chunkStoreRelPathForManifest('outer/2026-12-16_03-00-00/mydb.sql.gz.chunks.json')
-    ).toBe('../../.lazybackup-chunks');
+    ).toThrow(/Unsupported chunk manifest location/);
 
     expect(manifestStoreResolvesToStore('mydb.sql.gz.chunks.json', '.lazybackup-chunks')).toBe(
       true
@@ -97,6 +102,88 @@ describe('manifest names and layout helpers', () => {
     expect(manifestStoreResolvesToStore('mydb.sql.gz.chunks.json', '../.lazybackup-chunks')).toBe(
       false
     );
+    expect(
+      manifestStoreResolvesToStore(
+        'outer/2026-12-16_03-00-00/mydb.sql.gz.chunks.json',
+        '../.lazybackup-chunks'
+      )
+    ).toBe(false);
+    expect(manifestStoreResolvesToStore('mydb.sql.gz.chunks.json', '../../.lazybackup-chunks')).toBe(
+      false
+    );
+  });
+});
+
+describe('A3 string-based store location derivation', () => {
+  test('derives S3/remote/local bases by dropping the manifest depth only', () => {
+    expect(
+      deriveS3ManifestLocation('tenant/a/db.sql.gz.chunks.json', '.lazybackup-chunks')
+    ).toEqual({ base: 'tenant/a', manifestRelPath: 'db.sql.gz.chunks.json' });
+    expect(
+      deriveS3ManifestLocation(
+        'tenant/a/2026-12-16_03-00-00/db.sql.gz.chunks.json',
+        '../.lazybackup-chunks'
+      )
+    ).toEqual({
+      base: 'tenant/a',
+      manifestRelPath: '2026-12-16_03-00-00/db.sql.gz.chunks.json',
+    });
+    expect(
+      deriveS3ManifestLocation('db.sql.gz.chunks.json', '.lazybackup-chunks')
+    ).toEqual({ base: '', manifestRelPath: 'db.sql.gz.chunks.json' });
+    expect(
+      deriveS3ManifestLocation('a/../db.sql.gz.chunks.json', '.lazybackup-chunks')
+    ).toBeNull();
+    expect(
+      deriveS3ManifestLocation('db.sql.gz.chunks.json', '../.lazybackup-chunks')
+    ).toBeNull();
+
+    expect(
+      deriveRemoteManifestLocation('/backups/web/db.sql.gz.chunks.json', '.lazybackup-chunks')
+    ).toEqual({ base: '/backups/web', manifestRelPath: 'db.sql.gz.chunks.json' });
+    expect(
+      deriveRemoteManifestLocation(
+        '/backups/web/2026-12-16_03-00-00/db.sql.gz.chunks.json',
+        '../.lazybackup-chunks'
+      )
+    ).toEqual({
+      base: '/backups/web',
+      manifestRelPath: '2026-12-16_03-00-00/db.sql.gz.chunks.json',
+    });
+    expect(
+      deriveRemoteManifestLocation('~/backups/web/db.sql.gz.chunks.json', '.lazybackup-chunks')
+    ).toEqual({ base: '~/backups/web', manifestRelPath: 'db.sql.gz.chunks.json' });
+    expect(
+      deriveRemoteManifestLocation('/db.sql.gz.chunks.json', '.lazybackup-chunks')
+    ).toEqual({ base: '/', manifestRelPath: 'db.sql.gz.chunks.json' });
+    expect(
+      deriveRemoteManifestLocation('/backups//web/db.sql.gz.chunks.json', '.lazybackup-chunks')
+    ).toBeNull();
+    expect(
+      deriveRemoteManifestLocation('/backups/../db.sql.gz.chunks.json', '.lazybackup-chunks')
+    ).toBeNull();
+    expect(
+      deriveRemoteManifestLocation('db.sql.gz.chunks.json', '.lazybackup-chunks')
+    ).toBeNull();
+    expect(
+      deriveRemoteManifestLocation('~/db.sql.gz.chunks.json', '../.lazybackup-chunks')
+    ).toBeNull();
+
+    expect(
+      deriveLocalManifestLocation('/backups/web/db.sql.gz.chunks.json', '.lazybackup-chunks')
+    ).toEqual({ base: '/backups/web', manifestRelPath: 'db.sql.gz.chunks.json' });
+    expect(
+      deriveLocalManifestLocation(
+        '/backups/web/2026-12-16_03-00-00/db.sql.gz.chunks.json',
+        '../.lazybackup-chunks'
+      )
+    ).toEqual({
+      base: '/backups/web',
+      manifestRelPath: '2026-12-16_03-00-00/db.sql.gz.chunks.json',
+    });
+    expect(
+      deriveLocalManifestLocation('/db.sql.gz.chunks.json', '../.lazybackup-chunks')
+    ).toBeNull();
   });
 });
 
@@ -151,6 +238,9 @@ describe('manifest parse/serialize', () => {
     });
     rejects((v) => {
       v.store = './.lazybackup-chunks';
+    });
+    rejects((v) => {
+      v.store = '../../.lazybackup-chunks';
     });
     rejects((v) => {
       v.archive = '../escape.gz';

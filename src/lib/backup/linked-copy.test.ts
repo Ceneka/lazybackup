@@ -511,6 +511,30 @@ describe('buildLinkedCopySnapshot', () => {
       copyOfConfigId: 'cfg-6',
     });
     expect(snapshotCopyTrue.enableDedup).toBe(true);
+
+    // B3: encryption is a destination property too, so the copy's flag wins.
+    const plainCopy = buildLinkedCopySnapshot({
+      parentSnapshot: buildRestoreSnapshot({
+        ...parentDatabaseConfig,
+        enableEncryption: true,
+      }),
+      parentConfig: { ...parentDatabaseConfig, enableEncryption: true },
+      copyConfig: { ...copyDatabaseConfig, enableEncryption: false },
+      parentHistoryId: 'hist-7',
+      copyOfConfigId: 'cfg-7',
+    });
+    expect(plainCopy.enableEncryption).toBe(false);
+    const encryptedCopy = buildLinkedCopySnapshot({
+      parentSnapshot: buildRestoreSnapshot({
+        ...parentDatabaseConfig,
+        enableEncryption: false,
+      }),
+      parentConfig: { ...parentDatabaseConfig, enableEncryption: false },
+      copyConfig: { ...copyDatabaseConfig, enableEncryption: true },
+      parentHistoryId: 'hist-8',
+      copyOfConfigId: 'cfg-8',
+    });
+    expect(encryptedCopy.enableEncryption).toBe(true);
   });
 
   test('peer copy destinations force encryption in the snapshot', () => {

@@ -867,7 +867,7 @@ async function caseS3Encrypted(ctx: RealBackendsContext): Promise<string> {
   const keys = await generateAgeKeyPair();
   const encryption = {
     recipients: [keys.recipient],
-    chunkKey: deriveChunkKey(keys.identity, `real-backend-${TAG}`),
+    chunkKey: deriveChunkKey(keys.identity, `real-backend-${TAG}`, [keys.recipient]),
   };
   const raw = makeDeterministicData(6 * 1024 * 1024, 202, 32 * 1024);
   const gzPath = path.join(dir, 'secret.tar.gz');
@@ -1453,6 +1453,7 @@ async function caseS3EncryptedExecuteBackupRestore(
     artifactPath: row.artifactPath!,
     destinationKind: 's3',
     destinationS3Profile: profileRow,
+    enableDedup: true,
     expectedSha256: row.artifactSha256,
     decrypt: false,
   });
@@ -1499,6 +1500,7 @@ async function caseSshBigLandMaterialize(
   await fs.mkdir(dir, { recursive: true });
   const stagingRoot = path.join(ctx.tmpRoot, 'ssh-big-staging');
   const stack = await makeOpenSshStack(ctx);
+  let store: ReturnType<typeof createSshChunkStore> | null = null;
 
   try {
     // Confirm we are really talking to BusyBox (remote command portability).
@@ -1511,7 +1513,7 @@ async function caseSshBigLandMaterialize(
     );
 
     const basePath = `~/backups dir ${TAG}`;
-    const store = createSshChunkStore({
+    store = createSshChunkStore({
       session: stack.session,
       basePath,
       commandTarget: sshCommandTarget(ctx, stack.identityPath),
@@ -1571,11 +1573,6 @@ async function caseSshBigLandMaterialize(
       incomingLeftovers.code === 0 && incomingLeftovers.stdout.trim() === '',
       `incoming staging dirs left behind: ${incomingLeftovers.stdout}`
     );
-    const staged = await fs.readdir(stagingRoot).catch(() => []);
-    assert(
-      staged.length === 0,
-      `local SSH staging root not cleaned: ${JSON.stringify(staged)}`
-    );
 
     const listed = await store.listChunks();
     assert(
@@ -1605,9 +1602,16 @@ async function caseSshBigLandMaterialize(
       digest.sha256 === rawDigest && digest.size === rawSize,
       `materialized content mismatch: got size=${digest.size} sha=${digest.sha256}`
     );
+    await store.dispose();
+    const staged = await fs.readdir(stagingRoot).catch(() => []);
+    assert(
+      staged.length === 0,
+      `local SSH staging root not cleaned: ${JSON.stringify(staged)}`
+    );
 
     return `chunks=${manifest.chunks.length} uploadBatches=${uploadCommands} gz=${(gzSize / 1024 / 1024).toFixed(1)}MB listed=${listed.size}`;
   } finally {
+    await store?.dispose().catch(() => {});
     await stack.cleanupIdentity().catch(() => {});
     await stack.realSession.disposeAsync().catch(() => {});
   }
@@ -1629,10 +1633,11 @@ async function caseSshGcSweepPaths(
   const dir = path.join(ctx.tmpRoot, 'ssh-gc');
   await fs.mkdir(dir, { recursive: true });
   const stack = await makeOpenSshStack(ctx);
+  let store: ReturnType<typeof createSshChunkStore> | null = null;
 
   try {
     const basePath = `~/backups with spaces ${TAG}`;
-    const store = createSshChunkStore({
+    store = createSshChunkStore({
       session: stack.session,
       basePath,
       commandTarget: sshCommandTarget(ctx, stack.identityPath),
@@ -1787,6 +1792,7 @@ async function caseSshGcSweepPaths(
 
     return `deleted=${collected.deleted} remaining=${after.size} manifests=${manifests.length} sweep=ok`;
   } finally {
+    await store?.dispose().catch(() => {});
     await stack.cleanupIdentity().catch(() => {});
     await stack.realSession.disposeAsync().catch(() => {});
   }
