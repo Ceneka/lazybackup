@@ -31,6 +31,13 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 - **Dashboard loading** no longer loads every history row in the window or full
   server/S3 rows: daily totals are grouped in SQL and upcoming backups select
   only the schedule and source server name, keeping credentials out of memory.
+### Fixed
+
+- **Bro Space peer usage** — peer-store writes/deletes keep incremental usage
+  counters and `/api/peers` polls reuse the cached `storedBy` summary (invalidated
+  by writes instead of a 15 s TTL), so hot requests no longer walk the peer
+  namespace; cached usage still re-walks in the background after 6 hours and logs
+  drift.
 
 ## [0.8.1] - 2026-12-15
 

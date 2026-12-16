@@ -22,7 +22,7 @@ const testDb = drizzle(client, { schema });
 
 mock.module('@/lib/db', () => ({ db: testDb }));
 const { runMigration } = await import('@/lib/db/migrate');
-const { POST } = await import('@/app/api/peers/route');
+const { GET, POST } = await import('@/app/api/peers/route');
 const storage = await import('@/lib/peer/storage');
 const { peers } = schema;
 
@@ -66,6 +66,36 @@ afterAll(async () => {
   if (previousStoragePath === undefined) delete process.env.BACKUP_STORAGE_PATH;
   else process.env.BACKUP_STORAGE_PATH = previousStoragePath;
   await fs.rm(dir, { recursive: true, force: true });
+});
+
+function get(): NextRequest {
+  return new NextRequest('http://127.0.0.1/api/peers');
+}
+
+describe('GET /api/peers storedBy cache', () => {
+  test('reuses the cached storedBy summary between polls instead of walking v1/ again', async () => {
+    const firstRes = await GET(get());
+    expect(firstRes.status).toBe(200);
+    const firstBody = (await firstRes.json()) as {
+      peers: Array<{ id: string; storedBy: { bytes: number; versions: number } }>;
+    };
+    const first = firstBody.peers.find((p) => p.id === PEER_ID);
+    expect(first?.storedBy.versions).toBe(1);
+
+    const outOfBandDir = path.join(storage.peerDataDir(PEER_ID), 'v1', 'k');
+    const outOfBand = path.join(outOfBandDir, 'poll-extra.age');
+    await fs.mkdir(outOfBandDir, { recursive: true });
+    await fs.writeFile(outOfBand, Buffer.alloc(7, 1));
+    try {
+      const secondRes = await GET(get());
+      expect(secondRes.status).toBe(200);
+      const secondBody = (await secondRes.json()) as typeof firstBody;
+      const second = secondBody.peers.find((p) => p.id === PEER_ID);
+      expect(second?.storedBy.bytes).toBe(first?.storedBy.bytes);
+    } finally {
+      await fs.rm(outOfBandDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('POST /api/peers purgeStoredBackups', () => {

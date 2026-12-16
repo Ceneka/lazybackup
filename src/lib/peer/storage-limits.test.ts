@@ -8,10 +8,12 @@ import { PeerDiskFullError } from './disk';
 import { PEER_UPLOAD_TEMP_PREFIX } from './capped-body';
 import { dirStats } from './namespace';
 import {
+  PEER_USAGE_RECALC_AFTER_MS,
   clearPeerUsageCache,
   getPeerUsage,
   getPeerUsageWalkCount,
   invalidatePeerUsage,
+  waitForPeerUsageWalksForTests,
 } from './usage-cache';
 
 mock.module('@/lib/db', () => ({
@@ -322,6 +324,90 @@ describe('incremental peer usage cache', () => {
     expect(getPeerUsageWalkCount()).toBe(2);
     expect(await getPeerUsage(peer)).toEqual({ bytes: 10, files: 2, dirs: 1 });
     expect(await storage.peerStorageBytes(peer)).toBe(10);
+    expect(getPeerUsageWalkCount()).toBe(2);
+  });
+
+  test('an old cache entry is served and refreshed in the background with drift logged', async () => {
+    clearPeerUsageCache();
+    const peer = 'peer_usage_stale';
+    await storage.writePeerObject(peer, 'a/one.bin', Buffer.alloc(4, 1), QUOTA);
+    clearPeerUsageCache();
+    const t = 1_000_000;
+    const first = await getPeerUsage(peer, t);
+    expect(first).toEqual({ bytes: 4, files: 1, dirs: 1 });
+    expect(getPeerUsageWalkCount()).toBe(1);
+
+    await fs.writeFile(storage.peerObjectPath(peer, 'a/raw.bin'), Buffer.alloc(6, 2));
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '));
+    };
+    try {
+      const staleNow = t + PEER_USAGE_RECALC_AFTER_MS + 1;
+      const staleRead = await getPeerUsage(peer, staleNow);
+      expect(staleRead).toEqual(first);
+      expect(getPeerUsageWalkCount()).toBe(2);
+      await waitForPeerUsageWalksForTests();
+      expect(getPeerUsageWalkCount()).toBe(2);
+
+      const refreshed = await getPeerUsage(peer, staleNow + 1);
+      expect(refreshed).toEqual({ bytes: 10, files: 2, dirs: 1 });
+      expect(refreshed).toEqual(await dirStats(storage.peerDataDir(peer)));
+      expect(getPeerUsageWalkCount()).toBe(2);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('drift');
+      expect(warnings[0]).toContain(peer);
+      expect(warnings[0]).toContain('delta bytes=6 files=1 dirs=0');
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('a fresh cache entry does not walk the namespace', async () => {
+    clearPeerUsageCache();
+    const peer = 'peer_usage_fresh';
+    await storage.writePeerObject(peer, 'a/one.bin', Buffer.alloc(4, 1), QUOTA);
+    clearPeerUsageCache();
+    const t = 2_000_000;
+    const first = await getPeerUsage(peer, t);
+    expect(getPeerUsageWalkCount()).toBe(1);
+
+    await fs.writeFile(storage.peerObjectPath(peer, 'a/raw.bin'), Buffer.alloc(6, 2));
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '));
+    };
+    try {
+      const cached = await getPeerUsage(peer, t + PEER_USAGE_RECALC_AFTER_MS - 1);
+      expect(cached).toEqual(first);
+      await waitForPeerUsageWalksForTests();
+      expect(getPeerUsageWalkCount()).toBe(1);
+      expect(warnings).toEqual([]);
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  test('concurrent stale reads coalesce into one background walk', async () => {
+    clearPeerUsageCache();
+    const peer = 'peer_usage_stale_coalesce';
+    await storage.writePeerObject(peer, 'a/one.bin', Buffer.alloc(4, 1), QUOTA);
+    clearPeerUsageCache();
+    const t = 3_000_000;
+    await getPeerUsage(peer, t);
+    expect(getPeerUsageWalkCount()).toBe(1);
+
+    const staleNow = t + PEER_USAGE_RECALC_AFTER_MS + 1;
+    const reads = await Promise.all([
+      getPeerUsage(peer, staleNow),
+      getPeerUsage(peer, staleNow),
+      getPeerUsage(peer, staleNow),
+    ]);
+    expect(reads[0]).toEqual({ bytes: 4, files: 1, dirs: 1 });
+    expect(getPeerUsageWalkCount()).toBe(2);
+    await waitForPeerUsageWalksForTests();
     expect(getPeerUsageWalkCount()).toBe(2);
   });
 });
