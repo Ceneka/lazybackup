@@ -7,10 +7,11 @@ import path from 'path';
 import * as schema from '@/lib/db/schema';
 import {
   exhaustOlderRetryFailures,
+  exhaustRetryFailuresByIds,
   finalizeHistoryRetryFailure,
+  loadActiveRetryFailures,
   lookupHistoryRetryState,
   markHistoryRetryScheduled,
-  reconcileOrphanedRetryFailures,
   recoverRetryFailuresForSuccess,
 } from './retry-state';
 
@@ -30,6 +31,7 @@ beforeAll(async () => {
       error_message text,
       retry_state text,
       retry_at integer,
+      retry_attempt integer,
       recovered_by_history_id text
     )
   `);
@@ -53,13 +55,14 @@ async function insertRow(options: {
   errorMessage?: string | null;
   retryState?: string | null;
   retryAt?: number | null;
+  retryAttempt?: number | null;
   recoveredByHistoryId?: string | null;
 }): Promise<void> {
   await client.execute({
     sql: `INSERT INTO backup_history
       (id, config_id, start_time, end_time, status, error_message,
-       retry_state, retry_at, recovered_by_history_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       retry_state, retry_at, retry_attempt, recovered_by_history_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       options.id,
       options.configId ?? 'cfg',
@@ -69,6 +72,7 @@ async function insertRow(options: {
       options.errorMessage ?? 'ssh timeout',
       options.retryState ?? null,
       options.retryAt ?? null,
+      options.retryAttempt ?? null,
       options.recoveredByHistoryId ?? null,
     ],
   });
@@ -241,101 +245,70 @@ describe('retry state helpers', () => {
   });
 });
 
-describe('reconcileOrphanedRetryFailures', () => {
-  test('marks active rows exhausted, alerting once per config within 24h, idempotently', async () => {
+describe('startup retry helpers', () => {
+  test('loadActiveRetryFailures returns only pending/scheduled rows newest first with attempt counts', async () => {
     const now = new Date('2026-12-12T12:00:00.000Z');
     const nowSeconds = Math.floor(now.getTime() / 1000);
-    const hour = 3600;
-
-    // cfg-a chain: two deferred failures, newest ended 1h ago → one alert.
     await insertRow({
-      id: 'a1',
+      id: 'old',
       configId: 'cfg-a',
-      startTime: nowSeconds - 4 * hour,
-      endTime: nowSeconds - 4 * hour + 10,
-      errorMessage: 'first',
+      startTime: nowSeconds - 600,
       retryState: 'scheduled',
-      retryAt: nowSeconds - 3 * hour,
+      retryAt: nowSeconds + 300,
+      retryAttempt: 1,
+      errorMessage: 'timeout',
     });
     await insertRow({
-      id: 'a2',
+      id: 'new',
       configId: 'cfg-a',
-      startTime: nowSeconds - 2 * hour,
-      endTime: nowSeconds - hour,
-      errorMessage: 'second',
-      retryState: 'scheduled',
-      retryAt: nowSeconds - 30 * 60,
-    });
-    // cfg-b: ended 48h ago → exhausted but no alert.
-    await insertRow({
-      id: 'b1',
-      configId: 'cfg-b',
-      startTime: nowSeconds - 50 * hour,
-      endTime: nowSeconds - 48 * hour,
+      startTime: nowSeconds - 300,
       retryState: 'pending',
+      retryAttempt: 2,
     });
-    // Non-active rows are untouched.
     await insertRow({
       id: 'rec',
-      configId: 'cfg-c',
-      startTime: nowSeconds - hour,
-      endTime: nowSeconds - hour + 5,
+      configId: 'cfg-b',
+      startTime: nowSeconds - 100,
       retryState: 'recovered',
-      recoveredByHistoryId: 'ok',
     });
     await insertRow({
       id: 'plain',
-      configId: 'cfg-d',
-      startTime: nowSeconds - hour,
-      endTime: nowSeconds - hour + 5,
+      configId: 'cfg-c',
+      startTime: nowSeconds - 50,
       retryState: null,
     });
 
-    const notified: Array<{
-      historyId: string;
-      configId?: string | null;
-      errorMessage: string;
-      retryAttempts?: number;
-    }> = [];
-    const notifyFailure = async (input: {
-      historyId: string;
-      configId?: string | null;
-      errorMessage: string;
-      retryAttempts?: number;
-    }) => {
-      notified.push(input);
-    };
-
-    const first = await reconcileOrphanedRetryFailures({
-      database: db,
-      now,
-      notifyFailure,
+    const rows = await loadActiveRetryFailures({ database: db });
+    expect(rows.map((row) => row.historyId)).toEqual(['new', 'old']);
+    expect(rows[0]).toMatchObject({
+      configId: 'cfg-a',
+      retryState: 'pending',
+      retryAttempts: 2,
+      retryAt: null,
+      errorMessage: 'ssh timeout',
     });
-    expect(first).toEqual({ marked: 3, notified: 1 });
-    expect(notified).toEqual([
-      {
-        historyId: 'a2',
-        configId: 'cfg-a',
-        errorMessage: 'second',
-        retryAttempts: 1,
-      },
-    ]);
-
-    for (const id of ['a1', 'a2', 'b1']) {
-      const r = await row(id);
-      expect(r?.retry_state).toBe('exhausted');
-      expect(r?.retry_at).toBeNull();
-    }
-    expect((await row('rec'))?.retry_state).toBe('recovered');
-    expect((await row('rec'))?.recovered_by_history_id).toBe('ok');
-    expect((await row('plain'))?.retry_state).toBeNull();
-
-    const second = await reconcileOrphanedRetryFailures({
-      database: db,
-      now,
-      notifyFailure,
+    expect(rows[1]).toMatchObject({
+      retryState: 'scheduled',
+      retryAttempts: 1,
+      errorMessage: 'timeout',
     });
-    expect(second).toEqual({ marked: 0, notified: 0 });
-    expect(notified).toHaveLength(1);
+    expect(rows[1]?.retryAt?.getTime()).toBe((nowSeconds + 300) * 1000);
+    expect(rows[0]?.startedAt.getTime()).toBe((nowSeconds - 300) * 1000);
+  });
+
+  test('exhaustRetryFailuresByIds marks only active selected rows without notifying', async () => {
+    await insertRow({ id: 'a1', startTime: 100, retryState: 'scheduled' });
+    await insertRow({ id: 'a2', startTime: 200, retryState: 'pending' });
+    await insertRow({ id: 'keep', startTime: 300, retryState: 'pending' });
+    await insertRow({ id: 'done', startTime: 400, retryState: 'recovered' });
+
+    expect(
+      await exhaustRetryFailuresByIds(['a1', 'a2', 'done'], { database: db })
+    ).toBe(2);
+    expect((await row('a1'))?.retry_state).toBe('exhausted');
+    expect((await row('a1'))?.retry_at).toBeNull();
+    expect((await row('a2'))?.retry_state).toBe('exhausted');
+    expect((await row('keep'))?.retry_state).toBe('pending');
+    expect((await row('done'))?.retry_state).toBe('recovered');
   });
 });

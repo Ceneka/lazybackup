@@ -79,14 +79,17 @@ describe('RunQueue', () => {
 
     expect(queue.enqueue(item('a'))).toBe(true)
     expect(queue.enqueue(item('a'))).toBe(false)
+    expect(queue.has('a')).toBe(true)
     await flush()
     expect(started).toEqual(['a'])
 
     // Still running: enqueueing it again is a no-op.
     expect(queue.enqueue(item('a'))).toBe(false)
+    expect(queue.has('a')).toBe(true)
 
     gates.get('a')?.()
     await flush()
+    expect(queue.has('a')).toBe(false)
   })
 
   test('counts external/manual runs against the limit without blocking them', async () => {

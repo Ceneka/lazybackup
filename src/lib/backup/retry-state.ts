@@ -246,25 +246,38 @@ export async function lookupHistoryRetryState(
   return row.retryState ?? null;
 }
 
-const ORPHANED_RETRY_NOTIFY_WINDOW_MS = 24 * 60 * 60 * 1000;
+export type PersistedActiveRetryFailure = {
+  historyId: string;
+  configId: string;
+  startedAt: Date;
+  endedAt: Date | null;
+  errorMessage: string | null;
+  retryState: 'pending' | 'scheduled';
+  retryAt: Date | null;
+  /** Automatic retries already performed in this row's chain (0 = original). */
+  retryAttempts: number;
+};
+
+function asDate(value: Date | number | string | null | undefined): Date | null {
+  if (value == null) return null;
+  if (value instanceof Date) return value;
+  if (typeof value === 'number') {
+    // Timestamp columns are stored in seconds.
+    return new Date(value < 1e12 ? value * 1000 : value);
+  }
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
 
 /**
- * Startup reconciliation: retry timers live in process memory, so a restart
- * leaves deferred failures pending/scheduled with nobody to decide them. Mark
- * every leftover active row exhausted and fire one failure webhook per config
- * for its newest row when that failure ended within the last 24 hours.
- * Idempotent: rows are only selected/marked while still active.
+ * Active (pending/scheduled) failed rows left in the DB, newest first. The
+ * startup retry resume uses this to re-arm timers or resolve chains after a
+ * restart.
  */
-export async function reconcileOrphanedRetryFailures(
-  options: {
-    database?: RuntimeDb;
-    now?: Date;
-    notifyFailure?: FailureNotifier;
-  } = {}
-): Promise<{ marked: number; notified: number }> {
-  const database = await resolveDatabase(options.database);
-  const now = options.now ?? new Date();
-
+export async function loadActiveRetryFailures(options?: {
+  database?: RuntimeDb;
+}): Promise<PersistedActiveRetryFailure[]> {
+  const database = await resolveDatabase(options?.database);
   const rows = await database
     .select({
       id: backupHistory.id,
@@ -272,53 +285,54 @@ export async function reconcileOrphanedRetryFailures(
       startTime: backupHistory.startTime,
       endTime: backupHistory.endTime,
       errorMessage: backupHistory.errorMessage,
+      retryState: backupHistory.retryState,
+      retryAt: backupHistory.retryAt,
+      retryAttempt: backupHistory.retryAttempt,
     })
     .from(backupHistory)
     .where(inArray(backupHistory.retryState, ACTIVE_RETRY_STATES))
     .orderBy(desc(backupHistory.startTime));
 
-  if (rows.length === 0) return { marked: 0, notified: 0 };
+  return rows.flatMap((row) => {
+    if (row.retryState !== 'pending' && row.retryState !== 'scheduled') {
+      return [];
+    }
+    const startedAt = asDate(row.startTime);
+    if (!startedAt) return [];
+    return [
+      {
+        historyId: row.id,
+        configId: row.configId,
+        startedAt,
+        endedAt: asDate(row.endTime),
+        errorMessage: row.errorMessage ?? null,
+        retryState: row.retryState,
+        retryAt: asDate(row.retryAt),
+        retryAttempts: Math.max(0, Math.trunc(row.retryAttempt ?? 0)),
+      },
+    ];
+  });
+}
 
-  const groups = new Map<string, typeof rows>();
-  for (const row of rows) {
-    const list = groups.get(row.configId);
-    if (list) list.push(row);
-    else groups.set(row.configId, [row]);
-  }
-
-  let marked = 0;
-  let notified = 0;
-
-  for (const [configId, group] of groups) {
-    const ids = group.map((row) => row.id);
-    const updated = await database
-      .update(backupHistory)
-      .set({ retryState: 'exhausted', retryAt: null })
-      .where(
-        and(
-          inArray(backupHistory.id, ids),
-          inArray(backupHistory.retryState, ACTIVE_RETRY_STATES)
-        )
+/**
+ * Mark specific active retry rows exhausted without notifying (older rows of
+ * a chain superseded by the newest active failure at startup).
+ */
+export async function exhaustRetryFailuresByIds(
+  historyIds: readonly string[],
+  options?: { database?: RuntimeDb }
+): Promise<number> {
+  if (historyIds.length === 0) return 0;
+  const database = await resolveDatabase(options?.database);
+  const updated = await database
+    .update(backupHistory)
+    .set({ retryState: 'exhausted', retryAt: null })
+    .where(
+      and(
+        inArray(backupHistory.id, [...historyIds]),
+        inArray(backupHistory.retryState, ACTIVE_RETRY_STATES)
       )
-      .returning({ id: backupHistory.id });
-    marked += updated.length;
-    if (updated.length === 0) continue;
-
-    const latest = group[0]!;
-    const endedAt = latest.endTime ? new Date(latest.endTime) : null;
-    const withinWindow =
-      endedAt != null &&
-      now.getTime() - endedAt.getTime() < ORPHANED_RETRY_NOTIFY_WINDOW_MS;
-    if (!withinWindow) continue;
-
-    await dispatchFailureNotification(options.notifyFailure, {
-      historyId: latest.id,
-      errorMessage: latest.errorMessage ?? '',
-      configId,
-      retryAttempts: Math.max(0, group.length - 1),
-    });
-    notified += 1;
-  }
-
-  return { marked, notified };
+    )
+    .returning({ id: backupHistory.id });
+  return updated.length;
 }

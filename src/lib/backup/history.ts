@@ -69,7 +69,12 @@ function emitFinished(options: {
  */
 export async function createBackupHistoryEntry(
   configId: string,
-  options?: { backupName?: string; configSnapshot?: RestoreConfigSnapshot | string }
+  options?: {
+    backupName?: string;
+    configSnapshot?: RestoreConfigSnapshot | string;
+    /** 1-based automatic retry number when this run is a scheduled retry. */
+    retryAttempt?: number;
+  }
 ) {
   const id = crypto.randomUUID();
   const config = await db.query.backupConfigs.findFirst({
@@ -96,6 +101,9 @@ export async function createBackupHistoryEntry(
       startTime: new Date(),
       status: 'running',
       configSnapshot,
+      ...(options?.retryAttempt !== undefined
+        ? { retryAttempt: options.retryAttempt }
+        : {}),
     })
     .returning();
 

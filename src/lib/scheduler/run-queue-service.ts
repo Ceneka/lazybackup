@@ -12,7 +12,9 @@ import {
   deferFailureNotification,
 } from '@/lib/backup/failure-notify-defer'
 import {
+  exhaustRetryFailuresByIds,
   finalizeHistoryRetryFailure,
+  loadActiveRetryFailures,
   lookupHistoryRetryState,
   markHistoryRetryScheduled,
 } from '@/lib/backup/retry-state'
@@ -204,7 +206,12 @@ async function startScheduledBackupRun(
     historyEntry = await withBackupStartLock(config.id, async () => {
       await assertCanStartBackup(config.id)
       await assertLinkedCopiesIdle(config.id)
-      return createBackupHistoryEntry(config.id, { backupName: config.name })
+      return createBackupHistoryEntry(config.id, {
+        backupName: config.name,
+        ...(item.reason === 'retry' && item.retryAttempt !== undefined
+          ? { retryAttempt: item.retryAttempt }
+          : {}),
+      })
     })
   } catch (error) {
     if (isBackupStartConflictError(error)) {
@@ -275,6 +282,11 @@ function createRetryController(): ScheduledRetryController {
       await finalizeHistoryRetryFailure(input)
     },
     lookupRetryState: (historyId) => lookupHistoryRetryState(historyId),
+    loadPersistedRetryFailures: () => loadActiveRetryFailures(),
+    exhaustRetryRows: async (historyIds) => {
+      await exhaustRetryFailuresByIds(historyIds)
+    },
+    isQueuedOrRunning: (configId) => getQueue().has(configId),
     log: (line) => console.log(`[retry] ${line}`),
   })
 }
@@ -381,6 +393,15 @@ function getQueue(): RunQueue {
     ensureQueueWakeups()
   }
   return state.queue
+}
+
+/**
+ * Startup: resume retry chains persisted in `backup_history` (future
+ * `retry_at` re-arms its timer, overdue/pending rows retry soon with a small
+ * stagger through the run queue). Idempotent per process.
+ */
+export async function resumeScheduledRetriesAtStartup() {
+  return retryController.resumePersistedRetries()
 }
 
 /** Queued configs for `GET /api/status` and the Backups badges. */

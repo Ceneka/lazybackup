@@ -85,6 +85,18 @@ describe('decideScheduledRetry', () => {
     })
   })
 
+  test('does not retry failures older than the maximum retry age', () => {
+    expect(
+      decide({ failureAgeMs: 24 * 60 * 60 * 1000 + 1 })
+    ).toEqual({ retry: false, reason: 'expired' })
+    expect(
+      decide({ failureAgeMs: 24 * 60 * 60 * 1000 - 1 }).retry
+    ).toBe(true)
+    expect(
+      decide({ failureAgeMs: 2_000, maxRetryAgeMs: 1_000 })
+    ).toEqual({ retry: false, reason: 'expired' })
+  })
+
   test('does not retry configuration errors that need an edit', () => {
     const messages = [
       'Server "prod" is password-only; path transfers need an SSH key',

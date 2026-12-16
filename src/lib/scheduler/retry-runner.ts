@@ -1,17 +1,44 @@
 /**
- * In-memory retry chains for failed scheduled runs.
+ * Retry chains for failed scheduled runs.
  *
- * The retry timer and attempt counters live in process memory: a restart
- * forgets pending retries (scheduled ticks and the opt-in startup catch-up
- * cover downtime). The queue still dedupes runs and the per-config start lock
- * prevents overlapping attempts.
+ * Retry timers and attempt counters live in process memory for the running
+ * process, but the failed row persists `retry_state`, `retry_at` and the retry
+ * number (`retry_attempt`) so a restart can resume pending/scheduled chains
+ * instead of abandoning them. `resumePersistedRetries` re-arms future timers
+ * and queues overdue/pending retries with a small stagger through the same run
+ * queue. The queue still dedupes runs and the per-config start lock prevents
+ * overlapping attempts.
  *
- * Pure module with injected timers/DB reads, so backoff timing is testable.
+ * Pure module with injected timers/DB reads, so backoff and startup timing are
+ * testable.
  */
 
-import type { LookupRetryState } from '@/lib/backup/retry-state'
-import { decideScheduledRetry } from './retry-policy'
+import type {
+  LookupRetryState,
+  PersistedActiveRetryFailure,
+} from '@/lib/backup/retry-state'
+import {
+  MAX_SCHEDULED_RETRY_AGE_MS,
+  decideScheduledRetry,
+} from './retry-policy'
 import type { RunQueueOutcome, RunQueueReason } from './run-queue'
+
+/** Let the app finish booting before resuming overdue/pending retries. */
+export const STARTUP_RETRY_START_DELAY_MS = 30_000
+/** Spread overdue/pending retries across configs so they do not burst. */
+export const STARTUP_RETRY_STAGGER_MS = 5_000
+
+export type ResumePersistedRetriesOptions = {
+  startDelayMs?: number
+  staggerMs?: number
+  maxAgeMs?: number
+}
+
+export type ResumePersistedRetriesSummary = {
+  resumed: number
+  finalized: number
+  exhaustedOlder: number
+}
 
 export type FailedRunOutcome = Extract<RunQueueOutcome, { status: 'failed' }>
 
@@ -64,6 +91,12 @@ export type ScheduledRetryDeps = {
   finalizeRetryFailure?: (input: RetryFinalizeInput) => Promise<void>
   /** Current retry_state of a failed row (newer-run resolution checks). */
   lookupRetryState?: (historyId: string) => Promise<LookupRetryState>
+  /** Active pending/scheduled rows loaded from the DB at startup. */
+  loadPersistedRetryFailures?: () => Promise<PersistedActiveRetryFailure[]>
+  /** Mark older active rows of a config exhausted without a webhook. */
+  exhaustRetryRows?: (historyIds: string[]) => Promise<void>
+  /** True when the run queue already holds or runs this config. */
+  isQueuedOrRunning?: (configId: string) => boolean
   now?: () => Date
   setTimer?: (fn: () => void, ms: number) => unknown
   clearTimer?: (timer: unknown) => void
@@ -85,8 +118,265 @@ export class ScheduledRetryController {
   private readonly retriesUsed = new Map<string, number>()
   /** Pending retry timers, per config. */
   private readonly timers = new Map<string, unknown>()
+  /** Persisted rows already handled by startup resume (idempotency). */
+  private readonly handledPersistedRetries = new Set<string>()
+  private resumePromise: Promise<ResumePersistedRetriesSummary> | null = null
 
   constructor(private readonly deps: ScheduledRetryDeps) {}
+
+  /**
+   * Re-attach pending/scheduled retry chains after a restart.
+   *
+   * For each config only its newest active row is resumed; older active rows
+   * are exhausted silently. Future `retry_at` timers are re-armed for the
+   * remaining delay; overdue scheduled rows and `pending` rows (the process
+   * died before scheduling) are queued soon with a per-config stagger through
+   * the shared run queue. Policy rejections (disabled/deleted config, newer
+   * run, exhausted chain, non-retryable error, too old) resolve exhausted with
+   * one webhook unless another run already resolved the row.
+   *
+   * Idempotent: re-invoking skips already handled rows/timers.
+   */
+  async resumePersistedRetries(
+    options: ResumePersistedRetriesOptions = {}
+  ): Promise<ResumePersistedRetriesSummary> {
+    const summary: ResumePersistedRetriesSummary = {
+      resumed: 0,
+      finalized: 0,
+      exhaustedOlder: 0,
+    }
+    if (!this.deps.loadPersistedRetryFailures) return summary
+    if (this.resumePromise) return this.resumePromise
+
+    this.resumePromise = this.doResumePersistedRetries(options, summary)
+    try {
+      return await this.resumePromise
+    } finally {
+      this.resumePromise = null
+    }
+  }
+
+  private async doResumePersistedRetries(
+    options: ResumePersistedRetriesOptions,
+    summary: ResumePersistedRetriesSummary
+  ): Promise<ResumePersistedRetriesSummary> {
+    let rows: PersistedActiveRetryFailure[]
+    try {
+      rows = await this.deps.loadPersistedRetryFailures!()
+    } catch (error) {
+      this.deps.log?.(
+        `Could not load persisted retries: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      )
+      return summary
+    }
+
+    const unhandled = rows
+      .filter(
+        (row) =>
+          !this.handledPersistedRetries.has(row.historyId) &&
+          (row.retryState === 'pending' || row.retryState === 'scheduled')
+      )
+      .slice()
+      .sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime())
+    if (unhandled.length === 0) return summary
+
+    const groups = new Map<string, PersistedActiveRetryFailure[]>()
+    for (const row of unhandled) {
+      const list = groups.get(row.configId)
+      if (list) list.push(row)
+      else groups.set(row.configId, [row])
+    }
+
+    // Oldest active failure first so overdue chains resume in age order.
+    const ordered = [...groups.entries()].sort((a, b) => {
+      const diff =
+        a[1][0]!.startedAt.getTime() - b[1][0]!.startedAt.getTime()
+      return diff !== 0 ? diff : a[0].localeCompare(b[0])
+    })
+
+    const now = this.deps.now?.() ?? new Date()
+    const startDelayMs = Math.max(
+      0,
+      options.startDelayMs ?? STARTUP_RETRY_START_DELAY_MS
+    )
+    const staggerMs = Math.max(
+      0,
+      options.staggerMs ?? STARTUP_RETRY_STAGGER_MS
+    )
+    const maxAgeMs = options.maxAgeMs ?? MAX_SCHEDULED_RETRY_AGE_MS
+    let dueIndex = 0
+
+    for (const [configId, group] of ordered) {
+      const newest = group[0]!
+      const olderIds = group.slice(1).map((row) => row.historyId)
+      this.handledPersistedRetries.add(newest.historyId)
+      for (const id of olderIds) this.handledPersistedRetries.add(id)
+
+      if (olderIds.length > 0) {
+        this.deps.log?.(
+          `Exhausting ${olderIds.length} older active retry failure(s) for config ${configId}`
+        )
+        summary.exhaustedOlder += olderIds.length
+        if (this.deps.exhaustRetryRows) {
+          try {
+            await this.deps.exhaustRetryRows(olderIds)
+          } catch (error) {
+            this.deps.log?.(
+              `Could not exhaust older retry failures for config ${configId}: ${
+                error instanceof Error ? error.message : String(error)
+              }`
+            )
+          }
+        }
+      }
+
+      if (this.timers.has(configId)) {
+        this.deps.log?.(
+          `Retry for config ${configId} is already armed; skipping duplicate resume`
+        )
+        continue
+      }
+
+      try {
+        const result = await this.resumePersistedRetry({
+          configId,
+          row: newest,
+          now,
+          startDelayMs,
+          staggerMs,
+          maxAgeMs,
+          dueIndex,
+        })
+        if (result.resumed) summary.resumed += 1
+        if (result.finalized) summary.finalized += 1
+        if (result.usedDueSlot) dueIndex += 1
+      } catch (error) {
+        this.deps.log?.(
+          `Could not resume retry for config ${configId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`
+        )
+      }
+    }
+
+    return summary
+  }
+
+  private async resumePersistedRetry(input: {
+    configId: string
+    row: PersistedActiveRetryFailure
+    now: Date
+    startDelayMs: number
+    staggerMs: number
+    maxAgeMs: number
+    dueIndex: number
+  }): Promise<{
+    resumed: boolean
+    finalized: boolean
+    usedDueSlot: boolean
+  }> {
+    const { configId, row, now } = input
+    const [retriesAllowed, config] = await Promise.all([
+      this.deps.loadRetriesAllowed(),
+      this.deps.loadConfig(configId),
+    ])
+
+    const configState = !config
+      ? 'deleted'
+      : config.enabled === false || config.copyOfConfigId
+        ? 'disabled'
+        : 'runnable'
+    const newerRunStarted =
+      configState === 'runnable'
+        ? await this.deps.hasNewerRun(configId, row.startedAt)
+        : false
+    const failureAt = row.endedAt ?? row.startedAt
+    const decision = decideScheduledRetry({
+      retriesAllowed,
+      retriesUsed: row.retryAttempts,
+      errorMessage: row.errorMessage,
+      configState,
+      newerRunStarted,
+      failureAgeMs: now.getTime() - failureAt.getTime(),
+      maxRetryAgeMs: input.maxAgeMs,
+    })
+    const displayName = config?.name ?? configId
+
+    if (!decision.retry) {
+      this.forget(configId)
+      this.deps.log?.(`Retry skipped for ${displayName}: ${decision.reason}`)
+
+      if (decision.reason === 'newer-run') {
+        if (await this.isResolved(row.historyId)) {
+          this.deps.log?.(
+            `Failed run ${row.historyId} was resolved by a newer run`
+          )
+          return { resumed: false, finalized: false, usedDueSlot: false }
+        }
+      }
+
+      await this.finalizeFailure({
+        historyId: row.historyId,
+        configId,
+        backupName: config?.name,
+        errorMessage: row.errorMessage,
+        retryAttempts: row.retryAttempts,
+        notify: true,
+        forceExhausted: true,
+      })
+      return { resumed: false, finalized: true, usedDueSlot: false }
+    }
+
+    this.retriesUsed.set(configId, decision.attempt)
+    const nowMs = now.getTime()
+    const scheduledAt =
+      row.retryState === 'scheduled' &&
+      row.retryAt != null &&
+      row.retryAt.getTime() > nowMs
+        ? row.retryAt
+        : null
+
+    let delayMs: number
+    let usedDueSlot = false
+    if (scheduledAt) {
+      delayMs = scheduledAt.getTime() - nowMs
+    } else {
+      delayMs = input.startDelayMs + input.dueIndex * input.staggerMs
+      usedDueSlot = true
+      await this.scheduleRetryState(
+        row.historyId,
+        new Date(nowMs + delayMs)
+      )
+    }
+
+    const attempt = decision.attempt
+    const total = retriesAllowed
+    const failedHistoryId = row.historyId
+    const failedStartedAt = row.startedAt
+    const errorMessage = row.errorMessage
+    const timer = (this.deps.setTimer ?? defaultSetTimer)(() => {
+      this.timers.delete(configId)
+      void this.fireRetry({
+        configId,
+        name: displayName,
+        attempt,
+        total,
+        failedHistoryId,
+        failedStartedAt,
+        errorMessage,
+      })
+    }, delayMs)
+    this.timers.set(configId, timer)
+
+    this.deps.log?.(
+      `Resuming retry ${attempt}/${total} for ${displayName} in ${Math.round(
+        delayMs / 1000
+      )} s (after failed run ${failedHistoryId})`
+    )
+    return { resumed: true, finalized: false, usedDueSlot }
+  }
 
   /**
    * A run is about to execute. A fresh scheduled/catch-up run starts a new
@@ -342,6 +632,14 @@ export class ScheduledRetryController {
 
       if (!queued) {
         this.forget(input.configId)
+        if (this.deps.isQueuedOrRunning?.(input.configId)) {
+          // Another run (catch-up/schedule/retry) already owns this config in
+          // the queue. Let it resolve the chain instead of alerting early.
+          this.deps.log?.(
+            `Retry ${input.attempt}/${input.total} for ${input.name} skipped: already queued or running (leaving resolution to that run)`
+          )
+          return
+        }
         this.deps.log?.(
           `Retry ${input.attempt}/${input.total} for ${input.name} skipped: already queued or running`
         )
