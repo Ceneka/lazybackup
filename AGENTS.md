@@ -166,11 +166,19 @@ CI publishes GHCR on `v*` tags only (`:latest` + `:vX.Y.Z`; amd64 and arm64 nati
 - Match surrounding style; small diffs; one solid approach.
 - Prefer extending existing hooks over ad-hoc `fetch`.
 - ESLint ignored during builds (`next.config.ts`).
-- Tests: `bun test --isolate` matches CI. The pre-push hook runs
-  `bun test --randomize --isolate` plus `bun run build`. Bun module mocks are
+- Tests: `bun test --isolate` matches CI's `test` job. The pre-push hook runs
+  `bun test --randomize --isolate` plus `bun run build`. CI's `docker-alpine`
+  job (push to `main` only, skipped on PRs) runs plain `bun test` **without**
+  `--isolate`, so also run `bun test` (or `bun run test:docker`) before merging
+  test changes. Bun module mocks are
   process-wide, so never `mock.module('child_process')` or mock `@/lib/db` in a
   file other tests rely on — prefer the injected executor/parameter seams or a
-  cache-busted import, and verify with `--randomize --isolate`.
+  cache-busted import, and verify with `--randomize --isolate`. Real-DB tests
+  open their own libsql client and mock `@/lib/db` with it (the shared
+  singleton may be another file's or closed). To undo a module mock, restore a
+  copy taken **before** mocking (`const real = { ...(await import('m')) }`):
+  Bun patches the imported namespace in place, so `() => realNamespace` keeps
+  the mock, and `mock.restore()` does not undo `mock.module()`.
 
 ## External communication
 
