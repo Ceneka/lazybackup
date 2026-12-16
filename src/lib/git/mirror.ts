@@ -1,15 +1,14 @@
 import { execFile } from 'child_process';
+import { createHash, randomBytes } from 'crypto';
 import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
+import { expandLocalPath, instanceDataDir } from '@/lib/backup/local-paths';
 import { writeTemporarySshIdentityFile } from '@/lib/ssh';
-import {
-  createArtifactInspector,
-  type ArtifactInspection,
-} from '@/lib/backup/artifact-inspect';
-import { streamCommandOutputToFile } from '@/lib/ssh/stream-command';
-import { sshGitEnv } from './ssh-env';
+import type { ArtifactInspection } from '@/lib/backup/artifact-inspect';
+import { packGitMirrorTar } from './mirror-tar';
+import { sshGitEnv, withoutRepoGitEnv } from './ssh-env';
 
 const execFileAsync = promisify(execFile);
 
@@ -142,12 +141,24 @@ function gitMissingError(error: unknown): Error {
 }
 
 function gitCommandLabel(args: string[]): string {
-  return args[0] === '--git-dir' ? 'git show-ref' : `git ${args[0]}`;
+  if (args[0] === '--git-dir') {
+    if (args[2] === 'remote' && args[3]) return `git remote ${args[3]}`;
+    return `git ${args[2] || 'show-ref'}`;
+  }
+  return `git ${args[0]}`;
 }
 
 /** Timeout used for each kind of git call; keeps the wiring testable without module mocks. */
-export function gitCallTimeout(kind: 'ls-remote' | 'clone'): number {
+export function gitCallTimeout(kind: 'ls-remote' | 'clone' | 'fetch'): number {
   return kind === 'ls-remote' ? GIT_LS_REMOTE_TIMEOUT_MS : GIT_CLONE_TIMEOUT_MS;
+}
+
+function isGitTimeoutError(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === 'object' &&
+      (error as { gitTimedOut?: boolean }).gitTimedOut === true
+  );
 }
 
 /** execFile kills the child on timeout but only reports a signal — explain it. */
@@ -164,8 +175,9 @@ export function describeGitRunError(
     err?.killed === true || err?.code === 'ETIMEDOUT' || err?.signal === 'SIGTERM';
   if (timedOut) {
     const seconds = Math.max(1, Math.round(timeoutMs / 1000));
-    return new Error(
-      `${gitCommandLabel(args)} timed out after ${seconds}s — host unreachable?`
+    return Object.assign(
+      new Error(`${gitCommandLabel(args)} timed out after ${seconds}s — host unreachable?`),
+      { gitTimedOut: true }
     );
   }
   return error instanceof Error ? error : new Error(String(error));
@@ -180,12 +192,12 @@ async function runGit(
     cwd?: string;
     timeoutMs?: number;
     signal?: AbortSignal;
-  }
+  } = {}
 ): Promise<{ stdout: string; stderr: string }> {
   const timeoutMs = options.timeoutMs ?? GIT_DEFAULT_TIMEOUT_MS;
   try {
     const { stdout, stderr } = await execFileAsync('git', args, {
-      env: options.env,
+      env: withoutRepoGitEnv(options.env ?? process.env),
       cwd: options.cwd,
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
@@ -229,22 +241,350 @@ export type GitMirrorPackResult = {
   refCount: number;
   /** Hash + self-test computed on the streamed tar bytes (single pass). */
   inspection: ArtifactInspection;
+  /** True when an existing persistent mirror was reused (incremental fetch). */
+  mirrorReused?: boolean;
+  /** One-line run-log summary (incremental fetch vs fresh clone + reason). */
+  mirrorLog?: string;
 };
+
+/** Repack incremental fetch packs once the mirror has more than this many. */
+export const GIT_MIRROR_REPACK_PACK_THRESHOLD = 16;
+const MIRROR_INCOMPLETE_MARKER = '.incomplete';
+
+/**
+ * Stable cache key input: canonicalize scheme/host casing and drop fragments
+ * and trailing slashes. The cache is keyed by the remote URL (hashed) rather
+ * than the git_repos row id: two backups of the same repository share one
+ * mirror, and renaming a repo never invalidates its cache. The API removes the
+ * key directory on delete or URL change.
+ */
+export function normalizeGitMirrorUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^(https?|ssh):\/\//i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed);
+      url.hash = '';
+      url.pathname = url.pathname.replace(/\/+$/, '') || '/';
+      return url.toString();
+    } catch {
+      // Fall back to the raw string below.
+    }
+  }
+  return trimmed.replace(/\/+$/, '');
+}
+
+export function gitMirrorCacheKey(url: string): string {
+  return createHash('sha256').update(normalizeGitMirrorUrl(url), 'utf8').digest('hex');
+}
+
+/** `<instanceDataDir>/cache/git-mirrors`, or `GIT_MIRROR_CACHE_DIR`; null disables caching. */
+export function gitMirrorCacheRootFromEnv(
+  env: NodeJS.ProcessEnv = process.env
+): string | null {
+  const raw = env.GIT_MIRROR_CACHE_DIR?.trim();
+  if (raw) return expandLocalPath(raw);
+  const dataDir = instanceDataDir();
+  return dataDir ? path.join(dataDir, 'cache', 'git-mirrors') : null;
+}
+
+function resolveMirrorCacheRoot(override: string | null | undefined): string | null {
+  if (override !== undefined) {
+    return override === null ? null : expandLocalPath(override);
+  }
+  return gitMirrorCacheRootFromEnv();
+}
+
+type GlobalWithGitMirrorLocks = typeof globalThis & {
+  __lazybackupGitMirrorLocks?: Map<string, Promise<void>>;
+};
+
+function gitMirrorLocks(): Map<string, Promise<void>> {
+  const g = globalThis as GlobalWithGitMirrorLocks;
+  g.__lazybackupGitMirrorLocks ??= new Map();
+  return g.__lazybackupGitMirrorLocks;
+}
+
+/**
+ * Serialize fetch + show-ref + tar (and cache removal) per repository key so
+ * two backups of the same repo never touch the same mirror at once.
+ */
+export async function withGitMirrorLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const locks = gitMirrorLocks();
+  const previous = locks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.catch(() => {}).then(() => current);
+  locks.set(key, tail);
+  await previous.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (locks.get(key) === tail) locks.delete(key);
+  }
+}
+
+/**
+ * Drop the cached mirror for a Git URL (API repo delete / URL change).
+ * Best-effort callers decide how to report errors.
+ */
+export async function removeGitMirrorCache(
+  url: string,
+  options: { mirrorCacheDir?: string | null } = {}
+): Promise<boolean> {
+  const root = resolveMirrorCacheRoot(options.mirrorCacheDir);
+  if (!root) return false;
+  const key = gitMirrorCacheKey(url);
+  await withGitMirrorLock(key, async () => {
+    await fs.rm(path.join(root, key), { recursive: true, force: true });
+  });
+  return true;
+}
+
+async function countRefs(
+  mirrorDir: string,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal
+): Promise<number> {
+  const refs = await runGit(['--git-dir', mirrorDir, 'show-ref'], { env, signal });
+  return refs.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean).length;
+}
+
+type MirrorEntryKind = 'missing' | 'file' | 'dir' | 'other';
+
+async function entryKind(target: string): Promise<MirrorEntryKind> {
+  try {
+    const stat = await fs.lstat(target);
+    if (stat.isSymbolicLink()) return 'other';
+    if (stat.isDirectory()) return 'dir';
+    if (stat.isFile()) return 'file';
+    return 'other';
+  } catch {
+    return 'missing';
+  }
+}
+
+type MirrorState = 'ok' | 'missing' | 'dirty' | 'url-changed' | 'invalid';
+
+const MIRROR_STATE_REASON: Record<Exclude<MirrorState, 'ok'>, string> = {
+  missing: 'first run',
+  dirty: 'previous run interrupted',
+  'url-changed': 'URL changed',
+  invalid: 'mirror invalid',
+};
+
+async function inspectMirror(
+  mirrorDir: string,
+  url: string,
+  markerPath: string
+): Promise<MirrorState> {
+  if ((await entryKind(markerPath)) !== 'missing') return 'dirty';
+  if ((await entryKind(mirrorDir)) === 'missing') return 'missing';
+  if ((await entryKind(mirrorDir)) !== 'dir') return 'invalid';
+  if ((await entryKind(path.join(mirrorDir, 'HEAD'))) !== 'file') return 'invalid';
+  if ((await entryKind(path.join(mirrorDir, 'objects'))) !== 'dir') return 'invalid';
+  try {
+    const storedUrl = await runGit([
+      '--git-dir',
+      mirrorDir,
+      'config',
+      '--get',
+      'remote.origin.url',
+    ]);
+    if (storedUrl.stdout.trim() !== url) return 'url-changed';
+    const bare = await runGit([
+      '--git-dir',
+      mirrorDir,
+      'rev-parse',
+      '--is-bare-repository',
+    ]);
+    return bare.stdout.trim() === 'true' ? 'ok' : 'invalid';
+  } catch {
+    return 'invalid';
+  }
+}
+
+async function cleanupMirrorTempDirs(keyDir: string): Promise<void> {
+  let entries: string[] = [];
+  try {
+    entries = await fs.readdir(keyDir);
+  } catch {
+    return;
+  }
+  await Promise.all(
+    entries
+      .filter((name) => name.startsWith('mirror.git.tmp-'))
+      .map((name) =>
+        fs.rm(path.join(keyDir, name), { recursive: true, force: true }).catch(() => {})
+      )
+  );
+}
+
+/**
+ * Clone into a sibling temp directory and rename it into place atomically.
+ * The marker stays around while work is in flight so a crash/cancel that
+ * leaves a partial mirror is detected and re-cloned by the next run.
+ */
+async function clonePersistentMirror(options: {
+  keyDir: string;
+  mirrorDir: string;
+  markerPath: string;
+  url: string;
+  env: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { keyDir, mirrorDir, markerPath, url, env, signal } = options;
+  await fs.mkdir(keyDir, { recursive: true });
+  await cleanupMirrorTempDirs(keyDir);
+  await fs.writeFile(markerPath, 'incomplete\n');
+  const tmpMirror = path.join(
+    keyDir,
+    `mirror.git.tmp-${randomBytes(6).toString('hex')}`
+  );
+  try {
+    // Clone first: a failed clone (network/auth down) must not throw away a
+    // previous mirror, whose stable packs are the dedup baseline.
+    await runGit(['clone', '--mirror', '--quiet', url, tmpMirror], {
+      env,
+      timeoutMs: gitCallTimeout('clone'),
+      signal,
+    });
+    await runGit(['--git-dir', tmpMirror, 'config', 'gc.auto', '0'], { env });
+    await fs.rm(mirrorDir, { recursive: true, force: true });
+    await fs.rename(tmpMirror, mirrorDir);
+    await fs.rm(markerPath, { force: true });
+  } catch (error) {
+    await fs.rm(tmpMirror, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(markerPath, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function countPacks(mirrorDir: string): Promise<number> {
+  try {
+    const entries = await fs.readdir(path.join(mirrorDir, 'objects', 'pack'));
+    return entries.filter((name) => name.endsWith('.pack')).length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * `gc.auto=0` keeps regular fetches from rewriting the whole pack set.
+ * Geometric repack merges only small packs into a geometric progression and
+ * leaves the big pack untouched, so unchanged bytes keep stable chunk hashes.
+ */
+async function maybeGeometricRepack(
+  mirrorDir: string,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal
+): Promise<void> {
+  if ((await countPacks(mirrorDir)) <= GIT_MIRROR_REPACK_PACK_THRESHOLD) return;
+  signal?.throwIfAborted();
+  try {
+    await runGit(['--git-dir', mirrorDir, 'repack', '--geometric=2', '-d', '--quiet'], {
+      env,
+      timeoutMs: gitCallTimeout('fetch'),
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    // Best effort: an older git without --geometric must not fail the backup.
+  }
+}
+
+async function syncPersistentMirror(options: {
+  mirrorDir: string;
+  keyDir: string;
+  markerPath: string;
+  url: string;
+  env: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}): Promise<{ refCount: number; mirrorReused: boolean; mirrorLog: string }> {
+  const { mirrorDir, keyDir, markerPath, url, env, signal } = options;
+  await fs.mkdir(keyDir, { recursive: true });
+  await cleanupMirrorTempDirs(keyDir);
+
+  const state = await inspectMirror(mirrorDir, url, markerPath);
+  if (state !== 'ok') {
+    await clonePersistentMirror({ keyDir, mirrorDir, markerPath, url, env, signal });
+    const refCount = await countRefs(mirrorDir, env, signal);
+    return {
+      refCount,
+      mirrorReused: false,
+      mirrorLog: `Git mirror: fresh clone (${MIRROR_STATE_REASON[state]})`,
+    };
+  }
+
+  // No marker here: fetch and repack are crash-safe in git (objects first,
+  // refs/old packs updated last), so an interrupted fetch leaves a usable
+  // mirror and the next run just fetches again instead of re-cloning.
+  let fetchError: unknown;
+  try {
+    await runGit(['--git-dir', mirrorDir, 'config', 'gc.auto', '0'], { env });
+    await runGit(['--git-dir', mirrorDir, 'remote', 'update', '--prune'], {
+      env,
+      timeoutMs: gitCallTimeout('fetch'),
+      signal,
+    });
+    const refCount = await countRefs(mirrorDir, env, signal);
+    await maybeGeometricRepack(mirrorDir, env, signal);
+    return {
+      refCount,
+      mirrorReused: true,
+      mirrorLog: 'Git mirror: incremental fetch (cache hit)',
+    };
+  } catch (error) {
+    fetchError = error;
+    if (signal?.aborted || isGitTimeoutError(error)) throw error;
+  }
+
+  // Corrupt mirror or failed fetch: try one clean clone. If the remote itself
+  // is unreachable/auth fails, keep both errors readable (fetch error first).
+  let cloneError: unknown;
+  try {
+    await clonePersistentMirror({ keyDir, mirrorDir, markerPath, url, env, signal });
+  } catch (error) {
+    cloneError = error;
+  }
+  if (cloneError !== undefined) {
+    if (signal?.aborted) throw cloneError;
+    const fetchMessage = fetchError instanceof Error ? fetchError.message : String(fetchError);
+    const cloneMessage = cloneError instanceof Error ? cloneError.message : String(cloneError);
+    throw new Error(
+      `Git mirror update failed: ${fetchMessage}; fresh clone also failed: ${cloneMessage}`
+    );
+  }
+  const refCount = await countRefs(mirrorDir, env, signal);
+  return {
+    refCount,
+    mirrorReused: false,
+    mirrorLog: 'Git mirror: fresh clone (incremental fetch failed)',
+  };
+}
 
 export async function packGitMirror(options: {
   url: string;
   keyContent?: string | null;
   archiveBaseName: string;
-  /** Abort the clone/tar (run cancelled). */
+  /** Abort the clone/fetch/tar (run cancelled). */
   signal?: AbortSignal;
+  /** Override the cache root (tests): undefined = env/data dir, null = no cache. */
+  mirrorCacheDir?: string | null;
+  /** Test seam for local-path remotes; defaults to parseGitUrl. */
+  parseUrl?: (url: string) => ParsedGitUrl;
 }): Promise<GitMirrorPackResult> {
-  const parsed = parseGitUrl(options.url);
+  const parsed = (options.parseUrl ?? parseGitUrl)(options.url);
   if (parsed.scheme === 'ssh' && !options.keyContent?.trim()) {
     throw new Error('This Git URL needs an SSH key from Settings → SSH keys');
   }
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-git-'));
-  const mirrorDir = path.join(tmpDir, 'mirror.git');
   const archiveName = `${options.archiveBaseName.replace(/\.tar\.gz$/i, '')}.tar.gz`;
   const localPath = path.join(tmpDir, archiveName);
 
@@ -252,34 +592,66 @@ export async function packGitMirror(options: {
 
   try {
     options.signal?.throwIfAborted();
-    await runGit(['clone', '--mirror', '--quiet', parsed.url, mirrorDir], {
-      env,
-      timeoutMs: gitCallTimeout('clone'),
-      signal: options.signal,
+    const cacheRoot = resolveMirrorCacheRoot(options.mirrorCacheDir);
+
+    if (!cacheRoot) {
+      const mirrorDir = path.join(tmpDir, 'mirror.git');
+      await runGit(['clone', '--mirror', '--quiet', parsed.url, mirrorDir], {
+        env,
+        timeoutMs: gitCallTimeout('clone'),
+        signal: options.signal,
+      });
+      const refCount = await countRefs(mirrorDir, env, options.signal);
+      options.signal?.throwIfAborted();
+      const inspection = await packGitMirrorTar({
+        mirrorDir,
+        outputPath: localPath,
+        archiveName,
+        signal: options.signal,
+      });
+      return {
+        localPath,
+        archiveName,
+        tmpDir,
+        refCount,
+        inspection,
+        mirrorReused: false,
+        mirrorLog: 'Git mirror: fresh clone (no persistent cache)',
+      };
+    }
+
+    const key = gitMirrorCacheKey(parsed.url);
+    const keyDir = path.join(cacheRoot, key);
+    const mirrorDir = path.join(keyDir, 'mirror.git');
+    const markerPath = path.join(keyDir, MIRROR_INCOMPLETE_MARKER);
+    const synced = await withGitMirrorLock(key, async () => {
+      const result = await syncPersistentMirror({
+        mirrorDir,
+        keyDir,
+        markerPath,
+        url: parsed.url,
+        env,
+        signal: options.signal,
+      });
+      options.signal?.throwIfAborted();
+      const inspection = await packGitMirrorTar({
+        mirrorDir,
+        outputPath: localPath,
+        archiveName,
+        signal: options.signal,
+      });
+      return { ...result, inspection };
     });
 
-    const refs = await runGit(['--git-dir', mirrorDir, 'show-ref'], { env });
-    const refCount = refs.stdout
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean).length;
-
-    options.signal?.throwIfAborted();
-    const inspector = createArtifactInspector(archiveName);
-    try {
-      await streamCommandOutputToFile({
-        argv: ['tar', '-czf', '-', '-C', tmpDir, 'mirror.git'],
-        outputPath: localPath,
-        signal: options.signal,
-        outputTransform: inspector,
-        label: 'Git mirror pack',
-      });
-    } catch (error) {
-      throw error instanceof Error ? error : new Error(String(error));
-    }
-    const inspection = await inspector.result();
-
-    return { localPath, archiveName, tmpDir, refCount, inspection };
+    return {
+      localPath,
+      archiveName,
+      tmpDir,
+      refCount: synced.refCount,
+      inspection: synced.inspection,
+      mirrorReused: synced.mirrorReused,
+      mirrorLog: synced.mirrorLog,
+    };
   } catch (error) {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     throw error instanceof Error ? error : new Error(String(error));

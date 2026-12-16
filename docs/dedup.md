@@ -56,6 +56,34 @@ versioning, history) works unchanged.
   trailing slashes are fine). Restore derives the store base from the manifest
   path, so other paths are rejected at save/run time.
 
+## Git sources
+
+Git backups keep one persistent bare mirror per normalized repository URL under
+`<instanceDataDir>/cache/git-mirrors/<sha256(url)>/mirror.git` (override with
+`GIT_MIRROR_CACHE_DIR`; without a file `DATABASE_URL` each run clones to a
+temporary directory as before). Each run fetches incrementally
+(`git remote update --prune`) under a per-repo in-process lock, then builds the
+same `mirror.git/`-rooted archive from the mirror; GNU tar is invoked with
+`--sort=name` when available (BusyBox tar in the Alpine image lacks it and
+falls back silently). `gc.auto=0` disables automatic full repacks; once a mirror
+has more than 16 packs, a `git repack --geometric=2 -d` folds small packs into
+a geometric progression instead of a full `git gc` repack. Deleting a Git
+repository or changing its URL removes the cached mirror; manually deleting
+the cache directory is always safe (the next run re-clones).
+
+Dedup matters here because the chunker sees the uncompressed tar stream, whose
+bytes include the pack files: rewriting a pack changes many chunks. Benchmark
+(`scripts/bench-git-mirror-dedup.ts`, real LazyBackup history, 11 consecutive
+backups) shows a fresh clone per run or a forced `git gc` every run re-packs
+everything and reaches only ~0–25% cumulative dedup, while a persistent mirror
+with incremental fetches reaches ~59–71% (new chunks ~1–2 MiB per incremental
+run vs ~2–4 MiB, and fetch ~1.4–1.7× faster than a fresh clone). Running
+`repack --geometric=2 -d` after every fetch keeps the mirror's tar smaller
+(~10.5 MiB vs ~14.2 MiB in the benchmark) but the pack rewrites drop dedup to
+~31–54%; gating it behind the >16-pack threshold keeps the cost occasional
+while bounding mirror growth. Prefer the persistent mirror (default when
+`DATABASE_URL` is a file) for Git backups with dedup enabled.
+
 ## Layout
 
 `<base>` is the backup's destination path (or S3 prefix). Chunks always live at

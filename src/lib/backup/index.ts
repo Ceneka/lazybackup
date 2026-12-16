@@ -1757,6 +1757,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         stdout: [
           `Git: ${repo.url}`,
           `Refs: ${packed.refCount}`,
+          packed.mirrorLog || null,
           encrypted ? 'Encryption: age' : '',
           selfTestLine || null,
           landed.stdout,
