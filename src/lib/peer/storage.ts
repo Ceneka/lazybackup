@@ -551,14 +551,19 @@ export type PeerStoredBySummary = {
   lastUploadAt: string | null;
 };
 
-const STORED_BY_TTL_MS = 15_000;
+/**
+ * Long ceiling for the cached `storedBy` summary: every write to the peer
+ * namespace bumps the generation below, so polling (15 s, 3 s during pairing)
+ * must not re-walk `v1/` on its own. The TTL only bounds out-of-band changes.
+ */
+export const STORED_BY_TTL_MS = 6 * 60 * 60 * 1000;
 const storedByCache = new Map<
   string,
   { at: number; generation: number; value: PeerStoredBySummary }
 >();
 
 /**
- * What a LazyBro friend stores here, from one walk of `v1/` (cached briefly and
+ * What a LazyBro friend stores here, from one walk of `v1/` (cached and
  * invalidated by every write to this peer's namespace).
  */
 export async function peerStoredBySummary(

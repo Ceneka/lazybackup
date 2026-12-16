@@ -334,6 +334,34 @@ describe('peer store: what a LazyBro friend stores here', () => {
     expect(after.versions).toBe(1);
   });
 
+  test('cached summary survives polls within the long TTL and refreshes after it', async () => {
+    const peer = 'peer_by_ttl';
+    await putObject(peer, `v1/f/${FOLDER}/${V1}/manifest.age`, Buffer.from('m'));
+    const t = Date.now();
+    const first = await storage.peerStoredBySummary(peer, t);
+    expect(first.bytes).toBe(1);
+
+    // Out-of-band write without a generation bump: polls within the TTL must
+    // reuse the cached summary instead of re-walking v1/ every 15 s.
+    const outOfBand = path.join(storage.peerDataDir(peer), 'v1', 'k', 'extra.age');
+    await fs.mkdir(path.dirname(outOfBand), { recursive: true });
+    await fs.writeFile(outOfBand, Buffer.alloc(5, 1));
+    try {
+      const polled = await storage.peerStoredBySummary(peer, t + 60_000);
+      expect(polled.bytes).toBe(1);
+      const refreshed = await storage.peerStoredBySummary(
+        peer,
+        t + storage.STORED_BY_TTL_MS + 1
+      );
+      expect(refreshed.bytes).toBe(6);
+    } finally {
+      await fs.rm(path.join(storage.peerDataDir(peer), 'v1', 'k'), {
+        recursive: true,
+        force: true,
+      });
+    }
+  });
+
   test('owner purge removes only v1 and reports the new usage', async () => {
     const peer = 'peer_purge';
     await putObject(peer, `v1/f/${FOLDER}/${V1}/manifest.age`, Buffer.alloc(7, 1));
