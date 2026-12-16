@@ -1072,13 +1072,15 @@ type LandProvenance = {
   sourceSha256?: string;
   uploadSkipped?: boolean;
   artifactUploadedAt?: Date;
+  artifactSize?: number;
 };
 
-function landProvenanceOf(landed: LandProvenance): LandProvenance {
+function landProvenanceOf(landed: LandLocalFileArtifactResult): LandProvenance {
   return {
     sourceSha256: landed.sourceSha256,
     uploadSkipped: landed.uploadSkipped ?? false,
     artifactUploadedAt: landed.artifactUploadedAt,
+    ...(landed.size !== undefined ? { artifactSize: landed.size } : {}),
   };
 }
 

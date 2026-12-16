@@ -81,6 +81,7 @@ export async function prepareDirectLocalArtifact(options: {
         stdout: `Archive: ${options.archiveName}\nLocal path: ${finalPath}\nSize: ${stats.size} bytes`,
         destSsh: null,
         artifactSha256,
+        size: stats.size,
       };
     },
     async discard() {
@@ -98,6 +99,8 @@ export type LandLocalFileArtifactResult = {
   cleanupDestIdentity?: () => Promise<void>;
   mailboxPending?: boolean;
   artifactSha256?: string;
+  /** Bytes the artifact occupies at the destination (landed archive/ciphertext or reused object). */
+  size?: number;
   /** Pre-encryption hash, recorded so the next run can detect "unchanged". */
   sourceSha256?: string;
   uploadSkipped?: boolean;
@@ -151,6 +154,7 @@ export async function landLocalFileArtifact(options: {
 }): Promise<LandLocalFileArtifactResult> {
   const { localFilePath, archiveName, destinationKind } = options;
   options.signal?.throwIfAborted();
+  const localSize = (await fs.stat(localFilePath)).size;
   const artifactSha256 =
     options.knownSha256?.trim().toLowerCase() || (await sha256File(localFilePath));
   const skipCtx = options.unchangedSkip ?? null;
@@ -175,18 +179,18 @@ export async function landLocalFileArtifact(options: {
     reused: NonNullable<Awaited<ReturnType<typeof reusable>>>,
     usedMethod: string
   ) {
-    const { size } = await fs.stat(localFilePath);
     return {
       artifactPath: reused.artifactPath,
       usedMethod,
       stdout: [
         `Archive: ${archiveName}`,
         `Unchanged since the last upload (${reused.artifactUploadedAt.toISOString()}): upload skipped`,
-        `Size: ${size} bytes`,
+        `Size: ${localSize} bytes`,
         `Source SHA-256: ${sourceSha256}`,
       ].join('\n'),
       destSsh: options.destSsh ?? null,
       artifactSha256: reused.artifactSha256,
+      size: localSize,
       sourceSha256,
       uploadSkipped: true,
       artifactUploadedAt: reused.artifactUploadedAt,
@@ -208,6 +212,7 @@ export async function landLocalFileArtifact(options: {
       stdout: `Archive: ${archiveName}\nLocal path: ${localArchivePath}\nSize: ${stats.size} bytes`,
       destSsh: options.destSsh ?? null,
       artifactSha256,
+      size: stats.size,
     };
   }
 
@@ -260,6 +265,7 @@ export async function landLocalFileArtifact(options: {
       destSsh,
       cleanupDestIdentity,
       artifactSha256,
+      size: localSize,
     };
   }
 
@@ -293,6 +299,7 @@ export async function landLocalFileArtifact(options: {
       ].join('\n'),
       destSsh: options.destSsh ?? null,
       artifactSha256,
+      size: uploaded.size,
       ...provenance,
     };
   }
@@ -338,6 +345,7 @@ export async function landLocalFileArtifact(options: {
         ].join('\n'),
         destSsh: options.destSsh ?? null,
         artifactSha256,
+        size: uploaded.size,
         ...provenance,
       };
     }
@@ -367,6 +375,7 @@ export async function landLocalFileArtifact(options: {
       usedMethod: 'file-peer-mailbox',
       mailboxPending: true,
       artifactSha256: staged.sha256,
+      size: staged.size,
       ...provenance,
       stdout: [
         `Archive: ${archiveName}`,
