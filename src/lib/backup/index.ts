@@ -95,10 +95,8 @@ import {
   LINKED_COPY_INSTANCE_PARENT_MESSAGE,
   type LinkedCopyLogInfo,
 } from '@/lib/backup/linked-copy';
-import {
-  formatArchiveSelfTest,
-  verifyArchiveSelfTest,
-} from '@/lib/backup/verify-artifact';
+import { formatArchiveSelfTest } from '@/lib/backup/verify-artifact';
+import type { ArtifactInspection } from '@/lib/backup/artifact-inspect';
 import {
   assertLocalDestinationPath,
   assertLocalSourcePath,
@@ -1609,7 +1607,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         signal,
       });
       encryptTmpPaths.push(packed.tmpDir);
-      const selfTestLine = packed.selfTest ? formatArchiveSelfTest(packed.selfTest) : '';
+      const selfTestLine = packed.inspection.selfTest
+        ? formatArchiveSelfTest(packed.inspection.selfTest)
+        : '';
 
       signal.throwIfAborted();
       const landed = await landLocalFileArtifact({
@@ -1626,6 +1626,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         peerPrefix: peerPrefix || '',
         clearStalePeerDeletes: true,
         bandwidthLimitKbps,
+        knownSha256: packed.artifactSha256,
         signal,
       });
       if (landed.cleanupDestIdentity) {
@@ -1665,7 +1666,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         signal,
       });
       encryptTmpPaths.push(packed.tmpDir);
-      const gitSelfTest = await verifyArchiveSelfTest(packed.localPath, packed.archiveName);
+      const gitSelfTest = packed.inspection.selfTest;
       const selfTestLine = gitSelfTest ? formatArchiveSelfTest(gitSelfTest) : '';
 
       let landed: LandLocalFileArtifactResult;
@@ -1701,12 +1702,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         let landPath = packed.localPath;
         let landName = packed.archiveName;
         let landSourceSha256: string | undefined;
+        let landKnownSha256: string | undefined = packed.inspection.sha256;
         if (useEncryptedLand) {
           const materialized = await materializeLocalArtifact({
             hashSource: unchangedSkipEnabled,
             enableEncryption: true,
             archiveName: packed.archiveName,
             localPath: packed.localPath,
+            knownSourceSha256: packed.inspection.sha256,
             signal,
           });
           encryptTmpPaths.push(...materialized.tmpPaths);
@@ -1714,6 +1717,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           landName = materialized.archiveName;
           encrypted = materialized.encrypted;
           landSourceSha256 = materialized.sourceSha256;
+          landKnownSha256 = materialized.artifactSha256;
         }
 
         signal.throwIfAborted();
@@ -1732,6 +1736,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           clearStalePeerDeletes: true,
           bandwidthLimitKbps,
           unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+          knownSha256: landKnownSha256,
           signal,
         });
       }
@@ -1776,6 +1781,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           : null;
 
       let packedLocalPath: string;
+      let packInspection!: ArtifactInspection;
       let packBytes = 0;
       let packStdout = '';
       let packStderr = '';
@@ -1788,10 +1794,12 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         if (sourceKind === 'local') {
           const packed = await packDatabaseDumpLocal(dbConn, {
             outputPath: directLanding?.outputPath,
+            archiveName,
             signal,
           });
           localDbTmpDir = packed.tmpDir;
           packedLocalPath = packed.archivePath;
+          packInspection = packed.inspection;
           packBytes = (await fs.stat(packed.archivePath)).size;
           packStdout = packed.stdout;
           packStderr = packed.stderr;
@@ -1821,6 +1829,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             ssh: sourceSsh,
             conn: dbConn,
             outputPath: directLanding?.outputPath ?? path.join(dumpTmpDir!, archiveName),
+            archiveName,
             target: {
               username: config.server.username,
               host: config.server.host,
@@ -1831,14 +1840,16 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             signal,
           });
           packedLocalPath = packed.archivePath;
+          packInspection = packed.inspection;
           packBytes = packed.bytes;
           packStderr = packed.stderr;
           packLog = `Streaming database dump from ${hostLabel} over SSH (no temp archive on the source)`;
         }
 
-        // A direct local landing is still a `.partial` file here: test before
-        // the rename, so a broken dump never appears under the final name.
-        const dbSelfTest = await verifyArchiveSelfTest(packedLocalPath, archiveName);
+        // A direct local landing is still a `.partial` file here: the producer
+        // already self-tested it before the rename below, so a broken dump
+        // never appears under the final name.
+        const dbSelfTest = packInspection.selfTest;
         selfTestLine = dbSelfTest ? formatArchiveSelfTest(dbSelfTest) : '';
         signal.throwIfAborted();
 
@@ -1876,12 +1887,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           let landName = archiveName;
           let encrypted = false;
           let landSourceSha256: string | undefined;
+          let landKnownSha256: string | undefined = packInspection.sha256;
           if (useEncryptedLand) {
             const materialized = await materializeLocalArtifact({
               hashSource: unchangedSkipEnabled,
               enableEncryption: true,
               archiveName,
               localPath: packedLocalPath,
+              knownSourceSha256: packInspection.sha256,
               signal,
             });
             encryptTmpPaths.push(...materialized.tmpPaths);
@@ -1889,10 +1902,11 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             landName = materialized.archiveName;
             encrypted = materialized.encrypted;
             landSourceSha256 = materialized.sourceSha256;
+            landKnownSha256 = materialized.artifactSha256;
           }
           signal.throwIfAborted();
           landed = directLanding
-            ? await directLanding.commit()
+            ? await directLanding.commit({ sha256: packInspection.sha256 })
             : await landLocalFileArtifact({
                 localFilePath: landPath,
                 archiveName: landName,
@@ -1908,6 +1922,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
                 clearStalePeerDeletes: true,
                 bandwidthLimitKbps,
                 unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+                knownSha256: landKnownSha256,
                 signal,
               });
           landedEncrypted = encrypted;
@@ -1976,6 +1991,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           : null;
 
       let packedLocalPath: string;
+      let packInspection!: ArtifactInspection;
       let packBytes = 0;
       let packStderr = '';
       let packLog: string;
@@ -1990,10 +2006,11 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             config.sourcePath,
             excludePatterns,
             undefined,
-            { outputPath: directLanding?.outputPath, signal }
+            { outputPath: directLanding?.outputPath, archiveName, signal }
           );
           localDockerTmpDir = packed.localTmpDir;
           packedLocalPath = packed.localArchivePath;
+          packInspection = packed.inspection;
           packBytes = packed.bytes;
           packStderr = packed.stderr;
           packLog = `Streaming docker volume ${config.sourcePath} from this host's Docker socket`;
@@ -2022,6 +2039,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             ssh: sourceSsh,
             volumeName: config.sourcePath,
             outputPath: directLanding?.outputPath ?? path.join(packTmpDir!, archiveName),
+            archiveName,
             target: {
               username: config.server.username,
               host: config.server.host,
@@ -2034,14 +2052,16 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             signal,
           });
           packedLocalPath = packed.localArchivePath;
+          packInspection = packed.inspection;
           packBytes = packed.bytes;
           packStderr = packed.stderr;
           packLog = `Streaming docker volume ${config.sourcePath} from ${volumeHostLabel} over SSH (no temp space used on the source)`;
         }
 
-        // Test the plaintext (the `.partial` file for a direct local landing)
-        // before encryption/rename, so a truncated volume tar fails the run.
-        const volumeSelfTest = await verifyArchiveSelfTest(packedLocalPath, archiveName);
+        // The producer already self-tested the plaintext stream (including the
+        // `.partial` file for a direct local landing) before encryption/rename,
+        // so a truncated volume tar fails the run.
+        const volumeSelfTest = packInspection.selfTest;
         selfTestLine = volumeSelfTest ? formatArchiveSelfTest(volumeSelfTest) : '';
         signal.throwIfAborted();
 
@@ -2077,12 +2097,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           let landName = archiveName;
           let encrypted = false;
           let landSourceSha256: string | undefined;
+          let landKnownSha256: string | undefined = packInspection.sha256;
           if (useEncryptedLand) {
             const materialized = await materializeLocalArtifact({
               hashSource: unchangedSkipEnabled,
               enableEncryption: true,
               archiveName,
               localPath: packedLocalPath,
+              knownSourceSha256: packInspection.sha256,
               signal,
             });
             encryptTmpPaths.push(...materialized.tmpPaths);
@@ -2090,10 +2112,11 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             landName = materialized.archiveName;
             encrypted = materialized.encrypted;
             landSourceSha256 = materialized.sourceSha256;
+            landKnownSha256 = materialized.artifactSha256;
           }
           signal.throwIfAborted();
           landed = directLanding
-            ? await directLanding.commit()
+            ? await directLanding.commit({ sha256: packInspection.sha256 })
             : await landLocalFileArtifact({
                 localFilePath: landPath,
                 archiveName: landName,
@@ -2109,6 +2132,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
                 clearStalePeerDeletes: true,
                 bandwidthLimitKbps,
                 unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+                knownSha256: landKnownSha256,
                 signal,
               });
           landedEncrypted = encrypted;
@@ -2250,6 +2274,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           clearStalePeerDeletes: true,
           bandwidthLimitKbps,
           unchangedSkip: unchangedSkipFor(packed.encrypted, packed.sourceSha256),
+          knownSha256: packed.artifactSha256,
           signal,
         });
       }
@@ -3162,6 +3187,7 @@ async function executeLinkedCopyArchive(
         peerPrefix: prepared.peerPrefix || '',
         clearStalePeerDeletes: true,
         bandwidthLimitKbps,
+        knownSha256: materialized.artifactSha256,
         unchangedSkip: unchangedSkipEnabled
           ? {
               configId: copyConfig.id,

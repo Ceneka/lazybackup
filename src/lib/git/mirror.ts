@@ -4,6 +4,11 @@ import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import { writeTemporarySshIdentityFile } from '@/lib/ssh';
+import {
+  createArtifactInspector,
+  type ArtifactInspection,
+} from '@/lib/backup/artifact-inspect';
+import { streamCommandOutputToFile } from '@/lib/ssh/stream-command';
 import { sshGitEnv } from './ssh-env';
 
 const execFileAsync = promisify(execFile);
@@ -222,6 +227,8 @@ export type GitMirrorPackResult = {
   archiveName: string;
   tmpDir: string;
   refCount: number;
+  /** Hash + self-test computed on the streamed tar bytes (single pass). */
+  inspection: ArtifactInspection;
 };
 
 export async function packGitMirror(options: {
@@ -258,15 +265,21 @@ export async function packGitMirror(options: {
       .filter(Boolean).length;
 
     options.signal?.throwIfAborted();
+    const inspector = createArtifactInspector(archiveName);
     try {
-      await execFileAsync('tar', ['-czf', localPath, '-C', tmpDir, 'mirror.git'], {
-        ...(options.signal ? { signal: options.signal } : {}),
+      await streamCommandOutputToFile({
+        argv: ['tar', '-czf', '-', '-C', tmpDir, 'mirror.git'],
+        outputPath: localPath,
+        signal: options.signal,
+        outputTransform: inspector,
+        label: 'Git mirror pack',
       });
     } catch (error) {
       throw error instanceof Error ? error : new Error(String(error));
     }
+    const inspection = await inspector.result();
 
-    return { localPath, archiveName, tmpDir, refCount };
+    return { localPath, archiveName, tmpDir, refCount, inspection };
   } catch (error) {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     throw error instanceof Error ? error : new Error(String(error));

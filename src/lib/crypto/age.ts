@@ -1,7 +1,8 @@
 import * as age from 'age-encryption';
+import { createHash } from 'crypto';
 import { createReadStream, createWriteStream } from 'fs';
 import fs from 'fs/promises';
-import { Readable } from 'stream';
+import { Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 
 export type AgeKeyPair = {
@@ -87,12 +88,16 @@ export async function encryptFileToPath(
   inputPath: string,
   outPath: string,
   recipients: string | string[]
-): Promise<{ bytesIn: number; bytesOut: number }> {
+): Promise<{ bytesIn: number; bytesOut: number; sha256: string }> {
   const input = await fs.readFile(inputPath);
   const encrypter = makeEncrypter(normalizeRecipients(recipients));
   const ciphertext = await encrypter.encrypt(input);
   await fs.writeFile(outPath, ciphertext);
-  return { bytesIn: input.byteLength, bytesOut: ciphertext.byteLength };
+  return {
+    bytesIn: input.byteLength,
+    bytesOut: ciphertext.byteLength,
+    sha256: createHash('sha256').update(ciphertext).digest('hex'),
+  };
 }
 
 /**
@@ -154,16 +159,26 @@ export async function encryptFileWithPassphrase(
   inputPath: string,
   outPath: string,
   passphrase: string
-): Promise<{ bytesIn: number; bytesOut: number }> {
+): Promise<{ bytesIn: number; bytesOut: number; sha256: string }> {
   const bytesIn = (await fs.stat(inputPath)).size;
   const encrypter = new age.Encrypter();
   encrypter.setPassphrase(passphrase);
   const inputStream = createReadStream(inputPath);
+  const hash = createHash('sha256');
+  let bytesOut = 0;
+  const tee = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      hash.update(chunk);
+      bytesOut += chunk.length;
+      callback(null, chunk);
+    },
+  });
   try {
     const inputWeb = Readable.toWeb(inputStream) as ReadableStream<Uint8Array>;
     const cipherWeb = await encrypter.encrypt(inputWeb);
     await pipeline(
       Readable.fromWeb(cipherWeb as never),
+      tee,
       createWriteStream(outPath, { mode: 0o600 })
     );
     await fs.chmod(outPath, 0o600);
@@ -173,8 +188,7 @@ export async function encryptFileWithPassphrase(
     await fs.unlink(outPath).catch(() => {});
     throw error;
   }
-  const bytesOut = (await fs.stat(outPath)).size;
-  return { bytesIn, bytesOut };
+  return { bytesIn, bytesOut, sha256: hash.digest('hex') };
 }
 
 /**

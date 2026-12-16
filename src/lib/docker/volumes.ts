@@ -4,6 +4,11 @@ import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import { assertSafeTarGzArchiveStreaming } from '@/lib/backup/archive-safety';
+import {
+  ArchiveSelfTestError,
+  createArtifactInspector,
+  type ArtifactInspection,
+} from '@/lib/backup/artifact-inspect';
 import { shellSingleQuote } from '@/lib/ssh/rsync';
 import {
   streamCommandOutputToFile,
@@ -183,6 +188,8 @@ export type PackDockerVolumeResult = {
   localArchivePath: string;
   bytes: number;
   stderr: string;
+  /** Hash + self-test computed on the streamed bytes (single pass). */
+  inspection: ArtifactInspection;
 };
 
 /**
@@ -201,6 +208,8 @@ export async function packDockerVolume(options: {
   spawnImpl?: StreamSpawn;
   /** Cap the receive rate in KiB/s. Omitted/null = unlimited. */
   bandwidthLimitKbps?: number | null;
+  /** Archive name used by the single-pass self-test (omitted = hash only). */
+  archiveName?: string;
 }): Promise<PackDockerVolumeResult> {
   const { ssh, volumeName, outputPath, target } = options;
   assertValidDockerVolumeName(volumeName);
@@ -212,6 +221,7 @@ export async function packDockerVolume(options: {
   );
 
   try {
+    const inspector = createArtifactInspector(options.archiveName ?? '');
     const streamed = await streamRemoteCommandToFile({
       ...target,
       remoteCommand: buildPackDockerVolumeCommand(
@@ -222,13 +232,20 @@ export async function packDockerVolume(options: {
       signal: options.signal,
       spawnImpl: options.spawnImpl,
       bandwidthLimitKbps: options.bandwidthLimitKbps,
+      outputTransform: inspector,
     });
+    const inspection = await inspector.result();
     return {
       localArchivePath: outputPath,
       bytes: streamed.bytes,
       stderr: streamed.stderr,
+      inspection,
     };
   } catch (error) {
+    if (error instanceof ArchiveSelfTestError) {
+      await fs.rm(outputPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to pack Docker volume ${volumeName}: ${detail}`);
   }
@@ -444,6 +461,8 @@ export type PackLocalDockerVolumeResult = {
   localTmpDir: string | null;
   bytes: number;
   stderr: string;
+  /** Hash + self-test computed on the streamed bytes (single pass). */
+  inspection: ArtifactInspection;
 };
 
 /**
@@ -459,7 +478,13 @@ export async function packDockerVolumeLocal(
   volumeName: string,
   excludePatterns: string[] = [],
   runShell: DockerShellRunner = execLocalSh,
-  options?: { signal?: AbortSignal; spawnImpl?: StreamSpawn; outputPath?: string }
+  options?: {
+    signal?: AbortSignal;
+    spawnImpl?: StreamSpawn;
+    outputPath?: string;
+    /** Archive name used by the single-pass self-test (omitted = hash only). */
+    archiveName?: string;
+  }
 ): Promise<PackLocalDockerVolumeResult> {
   assertValidDockerVolumeName(volumeName);
   await assertLocalDockerAvailable(runShell);
@@ -471,18 +496,22 @@ export async function packDockerVolumeLocal(
   const localArchivePath =
     options?.outputPath ?? path.join(localTmpDir!, `${volumeName}.tar.gz`);
   try {
+    const inspector = createArtifactInspector(options?.archiveName ?? '');
     const streamed = await streamCommandOutputToFile({
       argv: ['sh', '-c', buildPackDockerVolumeCommand(volumeName, excludePatterns)],
       outputPath: localArchivePath,
       signal: options?.signal,
       spawnImpl: options?.spawnImpl,
       label: 'Docker volume pack',
+      outputTransform: inspector,
     });
+    const inspection = await inspector.result();
     return {
       localArchivePath,
       localTmpDir,
       bytes: streamed.bytes,
       stderr: streamed.stderr,
+      inspection,
     };
   } catch (error) {
     if (localTmpDir) {
@@ -490,6 +519,7 @@ export async function packDockerVolumeLocal(
     } else {
       await fs.rm(localArchivePath, { force: true }).catch(() => {});
     }
+    if (error instanceof ArchiveSelfTestError) throw error;
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to pack Docker volume ${volumeName}: ${detail}`);
   }
