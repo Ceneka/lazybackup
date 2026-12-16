@@ -2,6 +2,7 @@ import { redactS3ForAudience } from '@/lib/api/redact';
 import { resolveAuth } from '@/lib/auth';
 import { db } from '@/lib/db';
 import { backupConfigs, s3Profiles } from '@/lib/db/schema';
+import { invalidateS3ClientProfile } from '@/lib/s3';
 import {
   validateS3ProfileForWrite,
   type S3ProfileWriteIssue,
@@ -124,6 +125,7 @@ export async function PUT(
         updatedAt: new Date(),
       })
       .where(eq(s3Profiles.id, id));
+    await invalidateS3ClientProfile(existing);
 
     const updated = await db.query.s3Profiles.findFirst({
       where: eq(s3Profiles.id, id),
@@ -187,6 +189,7 @@ export async function DELETE(
     }
 
     await db.delete(s3Profiles).where(eq(s3Profiles.id, id));
+    await invalidateS3ClientProfile(existing);
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('Failed to delete S3 profile:', error);

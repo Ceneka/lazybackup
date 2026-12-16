@@ -1,9 +1,10 @@
 /**
  * S3-compatible chunk store backend.
  *
- * One S3 client per store, lazy: private-endpoint policy still goes through
- * `createS3Client` unless a test injects a fake client factory. Packs are
- * streamed with a single PutObject (`ContentLength` + `ChecksumSHA256` from the
+ * One S3 client per store, lazy: the default leases the shared per-profile
+ * client cache (`acquireS3Client`) and releases it on dispose; a test can
+ * inject a fake client factory instead (that client is destroyed on dispose).
+ * Packs are streamed with a single PutObject (`ContentLength` + `ChecksumSHA256` from the
  * pack id); indexes and manifests are small PutObject calls with checksums.
  * Providers that reject checksum headers are retried once without them and the
  * decision is remembered for the rest of the store's lifetime. Pack reads use
@@ -21,7 +22,7 @@ import { createReadStream } from 'fs';
 import fs from 'fs/promises';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
 import {
-  createS3Client,
+  acquireS3Client,
   sha256HexToBase64,
   isChecksumUnsupportedError,
   type S3ProfileConfig,
@@ -59,7 +60,7 @@ export type S3ChunkStoreOptions = {
   profile: S3ProfileConfig;
   /** Base prefix where manifests live; chunks go under `<prefix>/.lazybackup-chunks`. */
   prefix?: string | null;
-  /** Injectable client factory for tests (defaults to `createS3Client`). */
+  /** Injectable client factory for tests (defaults to the shared client cache). */
   createClient?: (profile: S3ProfileConfig) => Promise<S3Client>;
   label?: string;
 };
@@ -148,15 +149,15 @@ export class S3ChunkStore implements ChunkStore {
   readonly basePrefix: string;
   readonly storePrefix: string;
   private readonly profile: S3ProfileConfig;
-  private readonly createClientFactory: (profile: S3ProfileConfig) => Promise<S3Client>;
-  private clientPromise: Promise<S3Client> | null = null;
+  private readonly createClientFactory?: (profile: S3ProfileConfig) => Promise<S3Client>;
+  private clientPromise: Promise<{ client: S3Client; release: () => void }> | null = null;
   private checksumDisabled = false;
 
   constructor(options: S3ChunkStoreOptions) {
     this.profile = normalizeS3ProfileFields(options.profile);
     this.basePrefix = normalizeS3Prefix(options.prefix ?? '');
     this.storePrefix = joinS3Key(this.basePrefix, CHUNK_STORE_DIR);
-    this.createClientFactory = options.createClient ?? ((profile) => createS3Client(profile));
+    this.createClientFactory = options.createClient;
     this.label =
       options.label ??
       (this.basePrefix
@@ -164,10 +165,25 @@ export class S3ChunkStore implements ChunkStore {
         : `s3://${this.profile.bucket}`);
   }
 
-  private getClient(): Promise<S3Client> {
+  private getClient(): Promise<{ client: S3Client; release: () => void }> {
     if (!this.clientPromise) {
       this.clientPromise = Promise.resolve()
-        .then(() => this.createClientFactory(this.profile))
+        .then(async () => {
+          if (this.createClientFactory) {
+            const client = await this.createClientFactory(this.profile);
+            return {
+              client,
+              release: () => {
+                try {
+                  client.destroy();
+                } catch {
+                  // A failed destroy must not break dispose.
+                }
+              },
+            };
+          }
+          return acquireS3Client(this.profile);
+        })
         .catch((error) => {
           this.clientPromise = null;
           throw error;
@@ -197,7 +213,7 @@ export class S3ChunkStore implements ChunkStore {
     signal?: AbortSignal
   ): Promise<void> {
     signal?.throwIfAborted();
-    const client = await this.getClient();
+    const { client } = await this.getClient();
     const withChecksum = !this.checksumDisabled;
     const baseInput = {
       Bucket: this.profile.bucket,
@@ -247,7 +263,7 @@ export class S3ChunkStore implements ChunkStore {
         `Pack ${packName} exceeds maximum size of ${MAX_PACK_BYTES} bytes (${stat.size} bytes)`
       );
     }
-    const client = await this.getClient();
+    const { client } = await this.getClient();
     const withChecksum = !this.checksumDisabled;
 
     const send = (checksum: boolean) => {
@@ -292,7 +308,7 @@ export class S3ChunkStore implements ChunkStore {
     delimiter: string | undefined,
     signal?: AbortSignal
   ): Promise<{ objects: ListedObject[]; commonPrefixes: string[] }> {
-    const client = await this.getClient();
+    const { client } = await this.getClient();
     const objects: ListedObject[] = [];
     const commonPrefixes: string[] = [];
     let continuationToken: string | undefined;
@@ -369,7 +385,7 @@ export class S3ChunkStore implements ChunkStore {
   async readIndex(name: string, signal?: AbortSignal): Promise<Uint8Array> {
     signal?.throwIfAborted();
     const key = this.indexKey(name);
-    const client = await this.getClient();
+    const { client } = await this.getClient();
     try {
       const result = await client.send(
         new GetObjectCommand({ Bucket: this.profile.bucket, Key: key }),
@@ -409,7 +425,7 @@ export class S3ChunkStore implements ChunkStore {
     if (ranges.length === 0) return [];
     const key = this.packKey(packId);
     const packName = packFileName(packId);
-    const client = await this.getClient();
+    const { client } = await this.getClient();
     const results: Uint8Array[] = [];
     for (const range of ranges) {
       signal?.throwIfAborted();
@@ -460,7 +476,7 @@ export class S3ChunkStore implements ChunkStore {
   ): Promise<void> {
     signal?.throwIfAborted();
     if (keys.length === 0) return;
-    const client = await this.getClient();
+    const { client } = await this.getClient();
     for (let i = 0; i < keys.length; i += 1000) {
       signal?.throwIfAborted();
       const batch = keys.slice(i, i + 1000);
@@ -509,7 +525,7 @@ export class S3ChunkStore implements ChunkStore {
   async readManifest(relPath: string, signal?: AbortSignal): Promise<Uint8Array> {
     signal?.throwIfAborted();
     const key = this.manifestKey(relPath);
-    const client = await this.getClient();
+    const { client } = await this.getClient();
     try {
       const result = await client.send(
         new GetObjectCommand({ Bucket: this.profile.bucket, Key: key }),
@@ -599,8 +615,8 @@ export class S3ChunkStore implements ChunkStore {
     this.clientPromise = null;
     if (!promise) return;
     try {
-      const client = await promise;
-      client.destroy();
+      const { release } = await promise;
+      release();
     } catch {
       // Client creation failed or was already torn down.
     }
