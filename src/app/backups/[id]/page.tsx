@@ -289,6 +289,17 @@ export default function BackupDetailPage() {
 
   const query = useBackup(backupId)
   const storageQuery = useBackupStorage(backupId)
+  const [storageRefreshing, setStorageRefreshing] = useState(false)
+  const refreshStorage = async () => {
+    setStorageRefreshing(true)
+    try {
+      await storageQuery.refresh()
+    } catch {
+      await storageQuery.refetch()
+    } finally {
+      setStorageRefreshing(false)
+    }
+  }
   const runningQuery = useHistoryList(
     { configId: backupId, status: "running" },
     { limit: 5, offset: 0 }
@@ -1120,13 +1131,13 @@ export default function BackupDetailPage() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => storageQuery.refetch()}
-                    disabled={storageQuery.isFetching}
+                    onClick={() => void refreshStorage()}
+                    disabled={storageQuery.isFetching || storageRefreshing}
                     className="inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm transition-colors hover:bg-accent disabled:opacity-50"
                   >
                     <RefreshCwIcon
                       className={`h-4 w-4 ${
-                        storageQuery.isFetching ? "animate-spin" : ""
+                        storageQuery.isFetching || storageRefreshing ? "animate-spin" : ""
                       }`}
                     />
                     Refresh

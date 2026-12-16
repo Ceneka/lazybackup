@@ -427,6 +427,11 @@ export type DestinationSummaryDependencies = {
 export type HistoryDestinationSummary = {
   summary: BackupDestinationSummary
   hasLiveDedupRuns: boolean
+  /**
+   * Sum of the dedup runs' recorded artifact sizes (manifest + packs new in
+   * that run). GC/repack makes it drift, so a measured pack total replaces it.
+   */
+  dedupArtifactBytes: number
 }
 
 function historyTimeMs(value: Date | number | string | null | undefined): number {
@@ -526,6 +531,7 @@ export function summarizeDestinationFromHistory(
     versionName: string | null
   }> = []
   let dedupLogicalBytes = 0
+  let dedupArtifactBytes = 0
   let hasLiveDedupRuns = false
 
   for (const row of sorted) {
@@ -554,6 +560,7 @@ export function summarizeDestinationFromHistory(
     if (isDedupRun) {
       hasLiveDedupRuns = true
       dedupLogicalBytes += row.totalSize ?? 0
+      dedupArtifactBytes += bytes
     }
   }
 
@@ -664,7 +671,7 @@ export function summarizeDestinationFromHistory(
       : {}),
   }
 
-  return { summary, hasLiveDedupRuns }
+  return { summary, hasLiveDedupRuns, dedupArtifactBytes }
 }
 
 async function loadDestinationHistoryRows(
@@ -861,7 +868,9 @@ async function measureDedupPacksOnDestination(
 async function finalizeDedupSummary(
   summary: BackupDestinationSummary,
   options: BackupDestinationSummaryOptions,
-  deps: DestinationSummaryDependencies
+  deps: DestinationSummaryDependencies,
+  /** History-derived dedup bytes to swap for the measured pack total (remote only). */
+  replaceHistoryDedupBytes?: number
 ): Promise<BackupDestinationSummary> {
   if (!summary.dedup) return summary
   const timeoutMs = deps.timeoutMs ?? DEDUP_MEASURE_TIMEOUT_MS
@@ -878,6 +887,13 @@ async function finalizeDedupSummary(
       summary.warning =
         "Deduplicated storage pack sizes are not available for this destination."
       return summary
+    }
+    if (replaceHistoryDedupBytes !== undefined) {
+      summary.totalBytes = Math.max(
+        0,
+        summary.totalBytes - replaceHistoryDedupBytes + measured.bytes
+      )
+      summary.totalSize = formatBytes(summary.totalBytes)
     }
     summary.dedup = {
       uniqueBytes: measured.bytes,
@@ -1065,7 +1081,7 @@ export async function getBackupDestinationSummary(
 
   if (kind === "server" || kind === "s3" || kind === "peer") {
     const built = summarizeDestinationFromHistory(historyRows, options)
-    return finalizeDedupSummary(built.summary, options, deps)
+    return finalizeDedupSummary(built.summary, options, deps, built.dedupArtifactBytes)
   }
 
   const local = await buildLocalDestinationSummary(options)

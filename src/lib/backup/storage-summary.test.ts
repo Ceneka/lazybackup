@@ -217,7 +217,8 @@ describe("getBackupDestinationSummary remote history + dedup", () => {
 
     expect(measuredWith?.destinationKind).toBe("server")
     expect(measuredWith?.destinationPath).toBe("/srv/backups/app")
-    expect(summary.totalBytes).toBe(650)
+    // Measured packs replace the per-run dedup sizes (GC/repack make those drift).
+    expect(summary.totalBytes).toBe(300)
     expect(summary.dedup).toEqual({
       uniqueBytes: 300,
       logicalBytes: 3000,
@@ -280,6 +281,57 @@ describe("getBackupDestinationSummary remote history + dedup", () => {
     expect(summary.dedup?.uniqueBytes).toBeNull()
     expect(summary.dedup?.logicalBytes).toBe(800)
     expect(summary.warning).toBeDefined()
+  })
+})
+
+describe("getBackupDestinationSummary remote dedup totals", () => {
+  test("measured pack bytes replace the per-run dedup sizes in the total", async () => {
+    const rows: DestinationHistoryRow[] = [
+      {
+        id: "d1",
+        status: "success",
+        startTime: new Date("2026-08-01T10:00:00Z"),
+        endTime: new Date("2026-08-01T10:01:00Z"),
+        artifactPath: "s3://bucket/app/2026-08-01_10-00-00/app.tar.gz.chunks.json",
+        artifactSize: 400,
+        totalSize: 1000,
+        configSnapshot: DEDUP_SNAPSHOT,
+      },
+      {
+        id: "d2",
+        status: "success",
+        startTime: new Date("2026-08-02T10:00:00Z"),
+        endTime: new Date("2026-08-02T10:01:00Z"),
+        artifactPath: "s3://bucket/app/2026-08-02_10-00-00/app.tar.gz.chunks.json",
+        artifactSize: 50,
+        totalSize: 1000,
+        configSnapshot: DEDUP_SNAPSHOT,
+      },
+      {
+        id: "plain",
+        status: "success",
+        startTime: new Date("2026-07-01T10:00:00Z"),
+        endTime: new Date("2026-07-01T10:01:00Z"),
+        artifactPath: "s3://bucket/app/2026-07-01_10-00-00/app.tar.gz",
+        artifactSize: 70,
+        totalSize: 70,
+      },
+    ]
+    const summary = await getBackupDestinationSummary(
+      {
+        configId: "cfg-s3-dedup",
+        destinationPath: "app",
+        destinationKind: "s3",
+        destinationS3ProfileId: "s3-1",
+      },
+      {
+        loadHistoryRows: async () => rows,
+        measureDedupPacks: async () => ({ bytes: 300, packCount: 1 }),
+      }
+    )
+    expect(summary.totalBytes).toBe(370)
+    expect(summary.dedup?.uniqueBytes).toBe(300)
+    expect(summary.dedup?.logicalBytes).toBe(2000)
   })
 })
 

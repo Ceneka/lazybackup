@@ -355,7 +355,8 @@ export async function runBackupUntilDone(id: string): Promise<BackupRunOutcome> 
 
 // Summarize on-disk files at the backup destination
 export function useBackupStorage(id: string) {
-  return useQuery({
+  const queryClient = useQueryClient()
+  const query = useQuery({
     queryKey: backupKeys.storage(id),
     queryFn: async () => {
       const response = await fetch(`/api/backups/${id}/storage`)
@@ -371,6 +372,15 @@ export function useBackupStorage(id: string) {
     },
     enabled: !!id,
   })
+  /** Re-measure on the server (`?refresh=1`; honoured when the cache is ≥60 s old). */
+  const refresh = async () => {
+    const response = await fetch(`/api/backups/${id}/storage?refresh=1`)
+    if (!response.ok) throw new Error("Failed to refresh backup storage summary")
+    const summary = (await response.json()) as BackupDestinationSummary
+    queryClient.setQueryData(backupKeys.storage(id), summary)
+    return summary
+  }
+  return Object.assign(query, { refresh })
 }
 
 // Pause / resume a backup without opening the edit form
