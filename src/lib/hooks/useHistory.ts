@@ -43,6 +43,11 @@ export type BackupHistory = {
   /** Contract C4 — composite delivery state for Bro Space destinations. */
   deliveryState?: "stored" | "waiting" | "failed" | null
   deliveryError?: string | null
+  /** Deduplicated Bro Space run: tracked objects delivered out of total. */
+  deliveryProgress?: {
+    delivered: number
+    total: number
+  } | null
   /** Scheduled-run retry lifecycle for failed rows. */
   retryState?: "pending" | "scheduled" | "recovered" | "exhausted" | null
   retryAt?: string | null

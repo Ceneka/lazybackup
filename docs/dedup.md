@@ -20,8 +20,8 @@ versioning, history) works unchanged.
 - **Destinations:** this host (local), SSH servers, S3 and Bro Space peers.
   **Not** LazyBackup instance backups. Bro Space destinations are always
   encrypted; their packs, indexes and manifest are staged/uploaded as separate
-  peer objects and a run counts as delivered only when all of them are ACKed
-  (restore from Bro Space and peer GC are not implemented yet).
+  peer objects with sender-side delivery tracking, whole-pack recall restore
+  and tombstone-based chunk GC (see [Bro Space destinations](#bro-space-destinations)).
 - **Sources:** Docker volumes, database dumps, Git mirrors and path backups. A
   path backup with dedup is packed as a single `.tar.gz` archive before
   chunking, so it is no longer a browsable/rsync mirror at the destination
@@ -214,6 +214,57 @@ path (or changing it) leaves old packs behind; remove
 `<base>/.lazybackup-chunks` manually only after all manifests under that base
 are gone.
 
+## Bro Space destinations
+
+Deduplicated storage works on Bro Space peers with the normal mailbox/direct
+protocols and no receiver changes: each run stages (mailbox) or uploads
+(direct) its packs, one index per pack and the manifest as separate objects
+under `<destinationPath>/.lazybackup-chunks/` and the version folder. A typical
+daily run adds about 3 objects (one pack, its index, the manifest).
+
+- **Catalog:** the sender keeps `<BACKUP_STORAGE_PATH>/peers-dedup/<peerId>/<sha256(base)[0..16]>/`
+  with copies of every index and manifest uploaded to that peer destination
+  (never pack data). Pack indexes/manifests are read from there for landing,
+  restore and GC; the catalog is removed with the peer and a removed manifest's
+  copy is dropped with its version/history/config deletion.
+- **Delivery:** every staged/uploaded object is recorded in `peer_run_objects` for
+  the run. A mailbox run stays `mailboxPending` (delivery state `waiting`) and
+  fires the success ping only once every pack, index and manifest has been
+  verified and ACKed (in any order). History detail exposes
+  `deliveryProgress: { delivered, total }` while waiting, and `GET /api/peers`
+  counts pending runs (one dedup run is one pending backup, however many
+  objects it has). Direct uploads are ACKed as they are stored.
+- **Restore and download:** the manifest is read from the catalog and verified
+  against `artifactSha256` before parsing (or, after a disaster/reinstall, fetched
+  from the friend via staging → mailbox recall → direct GET and saved back to
+  the catalog). Chunk locations come from the catalog's indexes; if any manifest
+  chunk has no location there, each missing index listed by the manifest's
+  `packs` hint (`index/<packId>.idx.age`) is fetched the same way, validated by
+  age authentication + the strict parser (`index.pack === packId`) and saved to
+  the catalog, then locations are resolved again.
+  Whole needed packs are then read from a still-staged copy, downloaded
+  directly (SHA-256 verified against the pack id), or recalled from the friend
+  via one `peer_recalls` row per pack (`expected_sha256 = packId`; large packs
+  upload in 4 MiB chunks). If any needed pack is not ready, restore/download
+  returns HTTP 202 with `Waiting for <friend> to send X of Y packs`; ready
+  spools are consumed only once every pack is ready, then a small local temp
+  store materializes the archive exactly like local/S3/SSH destinations
+  (verifying the manifest, chunk hashes and content hash). `decrypt: false`
+  downloads re-encrypt to `<archive>.age`; temp files and consumed spools are
+  removed on success and failure.
+- **Peer GC:** after the normal history-driven peer retention, when the config
+  uses dedup or has dedup history, `gcChunkStore` runs on the peer chunk store
+  with `repack: false` (repacking would mean recalling packs) and the usual 1 h
+  grace. Live manifests are the config's successful, non-removed dedup history
+  rows (excluding manifest keys queued for or ACKed as deleted) plus the
+  current run's manifest, which is in the catalog before its success row is
+  written. Dead packs/indexes are deleted through the peer transport (mailbox
+  tombstones or direct DELETE), never while an open recall references the pack
+  or its index; staged copies are removed and catalog indexes dropped. Removing
+  a dedup manifest (retention or History/config delete) also drops its catalog
+  copy and the run's tracking rows. Peer stores never repack, so live packs
+  with some dead chunks are kept until future runs or manual cleanup.
+
 ## Operational notes
 
 - **Single writer:** only one LazyBackup instance may own a destination base
@@ -231,9 +282,11 @@ it can be reassembled with standard tools (`bash`, `jq`, `tail`/`head`, `gzip`,
 and `age` when encrypted). Download the manifest `web.sql.gz.chunks.json`, the
 `.lazybackup-chunks/index/` files and the referenced
 `.lazybackup-chunks/packs/` files (keeping the directory layout), or work on the
-destination. `store` tells you where the chunk directory is relative to the
-manifest's folder (`.lazybackup-chunks`, or `../.lazybackup-chunks` for a
-versioned manifest).
+destination. The manifest's sorted `packs` array names the pack ids that held
+its chunks when it was written (a useful checklist when copying objects off a
+Bro Space friend; stale after repack, the indexes stay authoritative). `store`
+tells you where the chunk directory is relative to the manifest's folder
+(`.lazybackup-chunks`, or `../.lazybackup-chunks` for a versioned manifest).
 
 Each blob is a complete gzip member (when encrypted, a complete age file whose
 plaintext is one gzip member). The recipes build an `id → pack offset length`

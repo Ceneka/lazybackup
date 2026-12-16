@@ -23,6 +23,7 @@ await client.execute(`
     peer_id TEXT NOT NULL,
     object_key TEXT NOT NULL,
     history_id TEXT,
+    expected_sha256 TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     error TEXT,
     expires_at INTEGER NOT NULL,

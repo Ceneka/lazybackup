@@ -13,12 +13,13 @@ import os from 'os';
 import path from 'path';
 import { and, eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
-import { backupHistory, peers } from '@/lib/db/schema';
+import { backupHistory, peerDeletes, peers } from '@/lib/db/schema';
 import {
   CHUNK_STORE_DIR,
   assertPackId,
   assertSafeIndexName,
   assertSafeManifestRelPath,
+  createLocalChunkStore,
   isEncryptedIndexName,
   isSafeIndexName,
   parseChunkIndex,
@@ -29,8 +30,10 @@ import {
 import { ChunkMissingError } from '@/lib/dedup/store';
 import {
   deletePeerObject,
+  downloadPeerObject,
   uploadPeerObject,
 } from '@/lib/peer/client';
+import { sha256File } from '@/lib/peer/digest';
 import {
   deleteCatalogIndex,
   listCatalogIndexes,
@@ -51,6 +54,7 @@ type PeerRow = typeof peers.$inferSelect;
 export type PeerChunkStoreClient = {
   uploadPeerObject: typeof uploadPeerObject;
   deletePeerObject: typeof deletePeerObject;
+  downloadPeerObject: typeof downloadPeerObject;
 };
 
 export type PeerChunkStoreOptions = {
@@ -68,7 +72,11 @@ export type PeerChunkStoreOptions = {
   extraManifests?: string[];
 };
 
-const DEFAULT_CLIENT: PeerChunkStoreClient = { uploadPeerObject, deletePeerObject };
+const DEFAULT_CLIENT: PeerChunkStoreClient = {
+  uploadPeerObject,
+  deletePeerObject,
+  downloadPeerObject,
+};
 
 function joinKey(...parts: string[]): string {
   return parts
@@ -238,6 +246,11 @@ export class PeerChunkStore implements ChunkStore {
     return joinKey(this.storePrefix, 'index', name);
   }
 
+  private async openRecallKeys(): Promise<Set<string>> {
+    const { listObjectKeysWithOpenRecalls } = await import('@/lib/peer/recall');
+    return listObjectKeysWithOpenRecalls(this.peer.id);
+  }
+
   private manifestKey(relPath: string): string {
     assertSafeManifestRelPath(relPath);
     return joinKey(this.base, relPath);
@@ -388,20 +401,115 @@ export class PeerChunkStore implements ChunkStore {
   }
 
   async readPackRanges(
-    _packId: string,
-    _ranges: readonly PackRange[],
+    packId: string,
+    ranges: readonly PackRange[],
     signal?: AbortSignal
   ): Promise<Uint8Array[]> {
     signal?.throwIfAborted();
-    throw new Error(
-      'Restore from Bro Space for deduplicated runs is not implemented yet'
-    );
+    assertPackId(packId);
+    if (ranges.length === 0) return [];
+    const key = this.packKey(packId);
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-peer-pack-'));
+    await fs.chmod(tempRoot, 0o700).catch(() => {});
+    try {
+      const baseDir = path.join(tempRoot, 'store');
+      const packsDir = path.join(baseDir, CHUNK_STORE_DIR, 'packs');
+      await fs.mkdir(packsDir, { recursive: true, mode: 0o700 });
+      const dest = path.join(packsDir, `${packId}.pack`);
+      if (this.peer.transport === 'direct') {
+        if (this.peer.status !== 'active') {
+          throw new Error(
+            `Peer "${this.peer.name}" is ${this.peer.status}; re-pair before restoring from it`
+          );
+        }
+        await this.client.downloadPeerObject(this.peer, key, dest, { signal });
+      } else {
+        const { stagedObjectExists, peerStagingObjectPath } = await import(
+          '@/lib/peer/staging'
+        );
+        if (await stagedObjectExists(this.peer.id, key)) {
+          await fs.copyFile(peerStagingObjectPath(this.peer.id, key), dest);
+        } else {
+          const { ensureRecall, consumeRecallArtifact } = await import(
+            '@/lib/peer/recall'
+          );
+          const { PeerRecallPendingError } = await import(
+            '@/lib/peer/recall-pending'
+          );
+          const recall = await ensureRecall({
+            peerId: this.peer.id,
+            objectKey: key,
+            historyId: this.historyId || null,
+            expectedSha256: packId,
+          });
+          if (recall.status === 'ready') {
+            await consumeRecallArtifact(recall.id, this.peer.id, dest);
+          } else if (this.peer.status !== 'active') {
+            throw new Error(
+              `Peer "${this.peer.name}" is ${this.peer.status}; re-pair before restoring from it`
+            );
+          } else {
+            throw new PeerRecallPendingError(
+              recall.id,
+              `Waiting for ${this.peer.name} to send the pack`
+            );
+          }
+        }
+      }
+      const actual = await sha256File(dest);
+      if (actual !== packId) {
+        throw new Error(
+          `Chunk pack ${packId} integrity check failed: expected sha256 ${packId}, got ${actual}`
+        );
+      }
+      const local = createLocalChunkStore({ baseDir });
+      return await local.readPackRanges(packId, ranges, signal);
+    } finally {
+      await fs.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async filterDeletablePackIds(
+    packIds: string[],
+    signal?: AbortSignal
+  ): Promise<string[]> {
+    signal?.throwIfAborted();
+    const openRecalls = await this.openRecallKeys();
+    return packIds.filter((packId) => {
+      assertPackId(packId);
+      const packKey = this.packKey(packId);
+      // A restore recall may still need the pack or its index: skipping the
+      // whole pack pair keeps the catalog index and the remote pack in sync.
+      return !(
+        openRecalls.has(packKey) ||
+        openRecalls.has(this.indexKey(`${packId}.idx`)) ||
+        openRecalls.has(this.indexKey(`${packId}.idx.age`))
+      );
+    });
+  }
+
+  async filterDeletableIndexNames(
+    names: string[],
+    signal?: AbortSignal
+  ): Promise<string[]> {
+    signal?.throwIfAborted();
+    const openRecalls = await this.openRecallKeys();
+    return names.filter((name) => {
+      assertSafeIndexName(name);
+      const packId = name.replace(/\.idx(?:\.age)?$/, '');
+      const key = this.indexKey(name);
+      // Never drop the catalog index while its pack (or the index itself) is
+      // still under an open recall.
+      return !(openRecalls.has(key) || openRecalls.has(this.packKey(packId)));
+    });
   }
 
   async deletePacks(packIds: string[], signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     for (const packId of packIds) assertPackId(packId);
-    const keys = packIds.map((packId) => this.packKey(packId));
+    const deletable = await this.filterDeletablePackIds(packIds, signal);
+    if (deletable.length === 0) return;
+    const keys = deletable.map((packId) => this.packKey(packId));
     const outcome = await deletePeerObjectKeys({
       peer: this.peer,
       keys,
@@ -418,13 +526,15 @@ export class PeerChunkStore implements ChunkStore {
   async deleteIndexes(names: string[], signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     for (const name of names) assertSafeIndexName(name);
+    const deletable = await this.filterDeletableIndexNames(names, signal);
     const keyToNames = new Map<string, string[]>();
-    for (const name of names) {
+    for (const name of deletable) {
       const key = this.indexKey(name);
       const list = keyToNames.get(key);
       if (list) list.push(name);
       else keyToNames.set(key, [name]);
     }
+    if (keyToNames.size === 0) return;
     const outcome = await deletePeerObjectKeys({
       peer: this.peer,
       keys: [...keyToNames.keys()],
@@ -493,6 +603,12 @@ export class PeerChunkStore implements ChunkStore {
       );
     const manifests = new Set<string>();
     const prefix = this.base ? `${this.base}/` : '';
+    const deletedRows = await db
+      .select({ objectKey: peerDeletes.objectKey })
+      .from(peerDeletes)
+      .where(eq(peerDeletes.peerId, this.peer.id))
+      .catch(() => [] as Array<{ objectKey: string }>);
+    const deletedKeys = new Set(deletedRows.map((row) => row.objectKey));
     for (const row of rows) {
       signal?.throwIfAborted();
       if (!row.artifactPath) continue;
@@ -509,6 +625,9 @@ export class PeerChunkStore implements ChunkStore {
       const ref = parsePeerArtifactPath(row.artifactPath);
       if (!ref || ref.peerId !== this.peer.id) continue;
       if (!ref.objectKey.startsWith(prefix)) continue;
+      // Retention queued this manifest for deletion: it is no longer live
+      // even though the history row is only marked removed after the ACK.
+      if (deletedKeys.has(ref.objectKey)) continue;
       const relPath = ref.objectKey.slice(prefix.length);
       if (!relPath || relPath.split('/').length > 2) continue;
       try {

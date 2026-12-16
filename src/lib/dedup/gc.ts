@@ -400,14 +400,46 @@ export async function gcChunkStore(
     if (isOld(entry.info)) indexesToDelete.set(entry.name, entry);
   }
 
-  if (indexesToDelete.size > 0) {
+  let indexesToDeleteArray = [...indexesToDelete.values()];
+  let packsToDeleteArray = packsToDelete;
+  if (store.filterDeletableIndexNames) {
     signal?.throwIfAborted();
-    await store.deleteIndexes([...indexesToDelete.keys()], signal);
+    const allowedNames = new Set(
+      await store.filterDeletableIndexNames(
+        indexesToDeleteArray.map((entry) => entry.name),
+        signal
+      )
+    );
+    indexesToDeleteArray = indexesToDeleteArray.filter((entry) =>
+      allowedNames.has(entry.name)
+    );
   }
-  if (packsToDelete.length > 0) {
+  if (store.filterDeletablePackIds) {
+    signal?.throwIfAborted();
+    const allowedPackIds = new Set(
+      await store.filterDeletablePackIds(
+        packsToDeleteArray.map((pack) => pack.name),
+        signal
+      )
+    );
+    packsToDeleteArray = packsToDeleteArray.filter((pack) =>
+      allowedPackIds.has(pack.name)
+    );
+  }
+  const deletedIndexNames = new Set(indexesToDeleteArray.map((entry) => entry.name));
+  const deletedPackNames = new Set(packsToDeleteArray.map((pack) => pack.name));
+  const deletedBytes = packsToDeleteArray.reduce((sum, pack) => sum + pack.size, 0);
+  if (indexesToDeleteArray.length > 0) {
+    signal?.throwIfAborted();
+    await store.deleteIndexes(
+      indexesToDeleteArray.map((entry) => entry.name),
+      signal
+    );
+  }
+  if (packsToDeleteArray.length > 0) {
     signal?.throwIfAborted();
     await store.deletePacks(
-      packsToDelete.map((pack) => pack.name),
+      packsToDeleteArray.map((pack) => pack.name),
       signal
     );
   }
@@ -417,9 +449,8 @@ export async function gcChunkStore(
   let livePacks = 0;
   let liveBytes = 0;
   let deadBytes = 0;
-  const deletedPackIds = new Set(packsToDelete.map((pack) => pack.name));
   for (const pack of packs) {
-    if (deletedPackIds.has(pack.name)) continue;
+    if (deletedPackNames.has(pack.name)) continue;
     const live = packLiveBytes.get(pack.name) ?? 0;
     if (live > 0) {
       livePacks += 1;
@@ -428,10 +459,9 @@ export async function gcChunkStore(
     deadBytes += Math.max(0, pack.size - live);
   }
 
-  const deletedBytes = packsToDelete.reduce((sum, pack) => sum + pack.size, 0);
   const result = emptyResult({
-    deletedPacks: packsToDelete.length,
-    deletedIndexes: indexesToDelete.size,
+    deletedPacks: deletedPackNames.size,
+    deletedIndexes: deletedIndexNames.size,
     deletedBytes,
     livePacks,
     liveBytes,
@@ -459,7 +489,7 @@ export async function gcChunkStore(
       const deadByMode = new Map<boolean, RepackCandidate[]>();
       const smallByMode = new Map<boolean, RepackCandidate[]>();
       for (const pack of packs) {
-        if (deletedPackIds.has(pack.name)) continue;
+        if (deletedPackNames.has(pack.name)) continue;
         const live = packLiveBytes.get(pack.name) ?? 0;
         if (live <= 0 || !isOld(pack)) continue;
         const packIndexes = indexesByPack.get(pack.name) ?? [];

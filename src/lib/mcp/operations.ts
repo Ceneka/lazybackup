@@ -731,7 +731,7 @@ export async function restoreHistoryOp(
     })
   }).catch((error) => {
     if (error instanceof PeerRecallPendingError) {
-      return jsonResult(peerRecallWaitingResponse(error.recallId))
+      return jsonResult(peerRecallWaitingResponse(error.recallId, error.message))
     }
     return errorResult(error instanceof Error ? error.message : 'Failed to restore')
   })

@@ -8,12 +8,14 @@ import {
   type S3ProfileConfig,
 } from '@/lib/s3';
 import {
+  assertSafeManifestRelPath,
   createLocalChunkStore,
   createS3ChunkStore,
   createSshChunkStore,
   gcChunkStore,
   type GcChunkStoreOptions,
 } from '@/lib/dedup';
+import { createPeerChunkStore } from './dedup-peer-store';
 import { requireDecryptIdentities, requireEncryptRecipients } from '@/lib/crypto/keys';
 import {
   connectToServer,
@@ -200,6 +202,9 @@ async function runDestinationChunkGc(options: {
   destSsh: SshSession | null;
   s3DestProfile?: S3ProfileConfig | null;
   dedupHistoryUsed?: boolean;
+  historyId?: string | null;
+  /** Current run's manifest (not yet in history when retention runs). */
+  peerExtraManifests?: string[];
 }): Promise<{ log: string; destSsh: SshSession | null }> {
   const { config, destinationKind } = options;
   let destSsh = options.destSsh;
@@ -269,6 +274,37 @@ async function runDestinationChunkGc(options: {
       }
     }
 
+    if (destinationKind === 'peer') {
+      const peer = config.destinationPeer;
+      if (!peer) {
+        return {
+          log: 'Chunk GC: skipped — destination peer is missing',
+          destSsh,
+        };
+      }
+      const base = normalizeS3Prefix(config.destinationPath);
+      const identities = await requireDecryptIdentities();
+      const store = createPeerChunkStore({
+        peer,
+        base,
+        historyId: options.historyId ?? '',
+        configId: config.id,
+        identities,
+        extraManifests: options.peerExtraManifests ?? [],
+      });
+      try {
+        // Repacking would require recalling old packs from the friend; peer
+        // GC only deletes dead packs/indexes.
+        const result = await gcChunkStore({
+          ...chunkStoreGcOptions(store),
+          repack: false,
+        });
+        return { log: formatChunkGcLine(result), destSsh };
+      } finally {
+        await store.dispose().catch(() => {});
+      }
+    }
+
     return { log: '', destSsh };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -295,6 +331,8 @@ export async function applyDestinationRetention(options: {
   uploadSkipped?: boolean;
   /** The config has at least one history run whose snapshot enabled dedup. */
   dedupHistoryUsed?: boolean;
+  /** Current run history id (peer GC store context). */
+  historyId?: string | null;
 }): Promise<RetentionResult> {
   const { config } = options;
   const destinationKind = config.destinationKind || 'local';
@@ -463,10 +501,31 @@ export async function applyDestinationRetention(options: {
     }
   }
 
+  let peerExtraManifests: string[] | undefined;
+  if (destinationKind === 'peer' && config.destinationPeer) {
+    const base = normalizeS3Prefix(config.destinationPath);
+    const parsed = /^peer:\/\/([^/]+)\/(.+)$/.exec(options.artifactPath);
+    if (parsed?.[1] === config.destinationPeer.id && parsed[2]) {
+      const prefix = base ? `${base}/` : '';
+      if (parsed[2].startsWith(prefix)) {
+        const relPath = parsed[2].slice(prefix.length);
+        if (relPath && relPath.split('/').length <= 2) {
+          try {
+            assertSafeManifestRelPath(relPath);
+            peerExtraManifests = [relPath];
+          } catch {
+            // Current artifact is not a chunk manifest.
+          }
+        }
+      }
+    }
+  }
+
   if (
     destinationKind === 'local' ||
     destinationKind === 'server' ||
-    destinationKind === 's3'
+    destinationKind === 's3' ||
+    destinationKind === 'peer'
   ) {
     const gc = await runDestinationChunkGc({
       config,
@@ -474,6 +533,8 @@ export async function applyDestinationRetention(options: {
       destSsh,
       s3DestProfile: options.s3DestProfile,
       dedupHistoryUsed: options.dedupHistoryUsed,
+      historyId: options.historyId,
+      peerExtraManifests,
     });
     destSsh = gc.destSsh;
     if (gc.log) {

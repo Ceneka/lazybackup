@@ -426,6 +426,8 @@ export const peerRecalls = sqliteTable('peer_recalls', {
     .references(() => peers.id, { onDelete: 'cascade' }),
   objectKey: text('object_key').notNull(),
   historyId: text('history_id'),
+  /** Deduplicated Bro Space packs: expected sha256 (pack id) verified on finalization. */
+  expectedSha256: text('expected_sha256'),
   status: text('status', {
     enum: ['pending', 'uploading', 'ready', 'consumed', 'failed', 'expired'],
   })

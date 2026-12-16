@@ -587,6 +587,14 @@ export default function HistoryDetailPage() {
                                   ? `Stored on ${friendName}'s ${friendApp}.`
                                   : "This run did not finish — no off-site copy was recorded."}
                           </p>
+                          {deliveryState === "waiting" &&
+                          query.data.deliveryProgress &&
+                          query.data.deliveryProgress.total > 0 ? (
+                            <p className="text-sm text-muted-foreground">
+                              {query.data.deliveryProgress.delivered} of{" "}
+                              {query.data.deliveryProgress.total} files delivered
+                            </p>
+                          ) : null}
                           <details className="text-xs text-muted-foreground">
                             <summary className="cursor-pointer select-none">
                               Technical details

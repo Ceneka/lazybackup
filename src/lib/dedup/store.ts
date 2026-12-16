@@ -59,6 +59,16 @@ export type ChunkStore = {
   ): Promise<Uint8Array[]>;
   deletePacks(packIds: string[], signal?: AbortSignal): Promise<void>;
   deleteIndexes(names: string[], signal?: AbortSignal): Promise<void>;
+  /** Optional pre-filter: drop packs that must not be deleted right now (e.g. open recall). */
+  filterDeletablePackIds?(
+    packIds: string[],
+    signal?: AbortSignal
+  ): Promise<string[]>;
+  /** Optional pre-filter: drop indexes that must not be deleted right now. */
+  filterDeletableIndexNames?(
+    names: string[],
+    signal?: AbortSignal
+  ): Promise<string[]>;
   /** Atomic write (temp + rename / single PutObject). */
   putManifest(relPath: string, bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
   readManifest(relPath: string, signal?: AbortSignal): Promise<Uint8Array>;

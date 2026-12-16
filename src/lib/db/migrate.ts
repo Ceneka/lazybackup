@@ -526,6 +526,13 @@ export async function runMigration() {
         consumed_at INTEGER
       );
     `);
+    // Deduplicated Bro Space recalls: expected sha256 per object (pack id)
+    // instead of the history artifact digest, since one run recalls many packs.
+    const recallColsInfo = await db.run(sql`PRAGMA table_info(peer_recalls)`);
+    const recallCols = recallColsInfo.rows.map((row: any) => row.name as string);
+    if (!recallCols.includes('expected_sha256')) {
+      await db.run(sql`ALTER TABLE peer_recalls ADD COLUMN expected_sha256 TEXT`);
+    }
 
     await db.run(sql`
       CREATE TABLE IF NOT EXISTS peer_deletes (

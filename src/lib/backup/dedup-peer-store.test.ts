@@ -237,9 +237,10 @@ describe('PeerChunkStore', () => {
     );
     expect(await store.listManifests()).toEqual([manifestRel]);
 
-    await expect(
-      store.readPackRanges(packId, [{ offset: 0, length: 1 }])
-    ).rejects.toThrow(/restore from Bro Space for deduplicated runs is not implemented yet/i);
+    const [firstByte] = await store.readPackRanges(packId, [
+      { offset: 0, length: 1 },
+    ]);
+    expect(Buffer.from(firstByte!)).toEqual(packBytes.subarray(0, 1));
     await expect(store.readIndex('f'.repeat(64) + '.idx')).rejects.toThrow(/missing/i);
     await expect(store.readManifest('missing.chunks.json')).rejects.toThrow(/not found/i);
 

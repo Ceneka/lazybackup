@@ -2608,6 +2608,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       uploadSkipped: landProvenance.uploadSkipped,
       dedupHistoryUsed:
         Boolean(config.enableDedup) || (await configHasDedupHistory(config.id)),
+      historyId,
     });
     destSsh = retention.destSsh;
     const fileRetentionLog = retention.fileRetentionLog;
@@ -3191,6 +3192,7 @@ async function executeLinkedCopyArchive(
       uploadSkipped: landedArtifact.uploadSkipped,
       dedupHistoryUsed:
         Boolean(copyConfig.enableDedup) || (await configHasDedupHistory(copyConfig.id)),
+      historyId,
     });
     destSsh = retention.destSsh;
 
@@ -3344,6 +3346,7 @@ export async function resolveLocalRestoreArtifact(options: {
         expectedSha256: options.expectedSha256 ?? null,
         decrypt: options.decrypt !== false,
         enableDedup: options.enableDedup,
+        historyId: options.historyId ?? null,
         signal: options.signal,
       });
       return { localPath: materialized.localPath, tempDir: materialized.tempDir };
@@ -3577,6 +3580,7 @@ export async function resolveLocalPathRestoreTree(options: {
         expectedSha256: options.expectedSha256 ?? null,
         decrypt: true,
         enableDedup: options.enableDedup,
+        historyId: options.historyId ?? null,
         signal: options.signal,
       });
       localPath = materialized.localPath;

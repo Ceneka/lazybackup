@@ -8,7 +8,7 @@ import {
 import { db } from '@/lib/db';
 import { backupHistory } from '@/lib/db/schema';
 import { deliveryStateForHistoryRow, parsePeerArtifactPath } from '@/lib/peer/delivery-state';
-import { listPeerRunObjectKeysByHistory } from '@/lib/peer/run-objects';
+import { listPeerRunObjectKeysByHistory, getPeerRunObjectStats } from '@/lib/peer/run-objects';
 import { eq } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 
@@ -50,11 +50,21 @@ export async function GET(
     };
     const deliveryState = deliveryStateForHistoryRow(deliveryRow);
     const deliveryError = deliveryErrorForHistoryRow(deliveryRow, deliveryState);
+    const deliveryProgress = parsePeerArtifactPath(historyEntry.artifactPath)
+      ? await getPeerRunObjectStats(historyEntry.id)
+          .then((stats) =>
+            stats.total > 0
+              ? { delivered: stats.acked, total: stats.total }
+              : null
+          )
+          .catch(() => null)
+      : null;
 
     return NextResponse.json({
       ...redactHistoryEntry(historyEntry as unknown as Record<string, unknown>),
       deliveryState,
       deliveryError,
+      deliveryProgress,
       // Legacy key the UI still reads; same reason.
       mailboxError: deliveryError,
       retryState: historyEntry.retryState ?? null,

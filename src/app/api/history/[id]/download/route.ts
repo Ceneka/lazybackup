@@ -218,7 +218,7 @@ export async function GET(
   } catch (error) {
     await cleanup();
     if (error instanceof PeerRecallPendingError) {
-      return NextResponse.json(peerRecallWaitingResponse(error.recallId), {
+      return NextResponse.json(peerRecallWaitingResponse(error.recallId, error.message), {
         status: 202,
       });
     }
