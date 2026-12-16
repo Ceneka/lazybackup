@@ -26,6 +26,12 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   garbage-collected after retention. Not available for Bro Space destinations
   or LazyBackup instance backups.
 
+### Changed
+
+- **Dashboard loading** no longer loads every history row in the window or full
+  server/S3 rows: daily totals are grouped in SQL and upcoming backups select
+  only the schedule and source server name, keeping credentials out of memory.
+
 ## [0.8.1] - 2026-12-15
 
 ### Added
