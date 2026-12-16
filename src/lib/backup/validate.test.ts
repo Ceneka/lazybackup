@@ -102,6 +102,28 @@ describe('validateBackupConfig', () => {
     }
   });
 
+  test('fails when enableDedup is combined with a peer destination', async () => {
+    const result = await validateBackupConfig(
+      baseConfig({
+        sourcePath: process.cwd(),
+        destinationKind: 'peer',
+        destinationPath: 'folders/web',
+        destinationPeer: {
+          id: 'peer-1',
+          name: 'bro',
+          status: 'active',
+          outboundToken: 'tok',
+          quotaBytes: 1024,
+          usedBytes: 0,
+        } as never,
+        enableDedup: true,
+      })
+    );
+    expect(
+      result.checks.some((c) => c.id === 'config-dedup' && c.status === 'fail')
+    ).toBe(true);
+  });
+
   test('fails when source server is missing', async () => {
     const result = await validateBackupConfig(
       baseConfig({

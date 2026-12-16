@@ -73,6 +73,13 @@ describe('database command builders', () => {
     );
   });
 
+  test('databaseArtifactEngine recognizes dedup manifests', () => {
+    expect(databaseArtifactEngine('/backups/app.sql.gz.chunks.json')).toBe('server');
+    expect(databaseArtifactEngine('/backups/app.sqlite.gz.chunks.json')).toBe('sqlite');
+    expect(databaseArtifactEngine('s3://bucket/app.sql.gz.age.chunks.json')).toBe('server');
+    expect(databaseArtifactEngine('/backups/tree')).toBeNull();
+  });
+
   test('native postgres dump args include quoting and flags', () => {
     const args = buildDumpArgs(basePostgres);
     expect(args).toContain('pg_dump');

@@ -794,6 +794,17 @@ export async function runMigration() {
       );
     }
 
+    // --- dedup: content-defined chunk deduplication at the destination ---
+    // Destination-side flag; peer and instance destinations are rejected by
+    // the config schema. Idempotent like the other column migrations.
+    const dedupInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const dedupColumns = dedupInfo.rows.map((row: any) => row.name);
+    if (!dedupColumns.includes('enable_dedup')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN enable_dedup INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+
     // Record the version that completed this migration pass. A failed or
     // interrupted migration keeps the old marker, so the next boot snapshots
     // again before retrying.

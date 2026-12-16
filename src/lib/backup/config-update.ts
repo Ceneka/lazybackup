@@ -42,6 +42,7 @@ export type BackupConfigUpdatePatch = Partial<
 const NOT_NULL_DEFAULTS = {
   enabled: true,
   enableEncryption: false,
+  enableDedup: false,
   deleteExtraneous: false,
   enableVersioning: false,
   enableFileRetention: false,

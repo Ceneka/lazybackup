@@ -275,6 +275,67 @@ describe('backupConfigSchema', () => {
     expect(parsed.sourcePath).toBe('same');
   });
 
+  test('enableDedup defaults false and rejects peer / instance destinations', () => {
+    const parsed = backupConfigSchema.parse({ ...base, sourcePath: '/data' });
+    expect(parsed.enableDedup).toBe(false);
+
+    const peer = backupConfigSchema.safeParse({
+      ...base,
+      sourcePath: '/data',
+      destinationKind: 'peer',
+      destinationPeerId: 'peer-1',
+      enableDedup: true,
+    });
+    expect(peer.success).toBe(false);
+    if (!peer.success) {
+      expect(
+        peer.error.issues.some(
+          (issue) =>
+            issue.path.join('.') === 'enableDedup' && /Bro Space/i.test(issue.message)
+        )
+      ).toBe(true);
+    }
+
+    const instance = backupConfigSchema.safeParse({
+      sourceKind: 'local',
+      serverId: null,
+      destinationKind: 'local',
+      name: 'Instance',
+      sourceType: 'lazybackup_instance',
+      sourcePath: 'lazybackup-instance',
+      destinationPath: '/backups/instance',
+      schedule: '0 0 * * *',
+      instanceBackupPassphrase: 'passphrase-1234',
+      enableDedup: true,
+    });
+    expect(instance.success).toBe(false);
+    if (!instance.success) {
+      expect(
+        instance.error.issues.some(
+          (issue) =>
+            issue.path.join('.') === 'enableDedup' && /instance/i.test(issue.message)
+        )
+      ).toBe(true);
+    }
+  });
+
+  test('linked copies keep their own enableDedup destination field', () => {
+    const parsed = backupConfigSchema.parse({
+      name: 'Dedup copy',
+      copyOfConfigId: 'parent-1',
+      destinationKind: 'local',
+      destinationPath: '/backups/copy',
+      enableEncryption: false,
+      enableDedup: true,
+      deleteExtraneous: false,
+      enabled: true,
+      enableVersioning: false,
+      enableFileRetention: false,
+    });
+    expect(parsed.enableDedup).toBe(true);
+    expect(parsed.copyOfConfigId).toBe('parent-1');
+  });
+
   test('rejects versioning with file retention', () => {
     const result = backupConfigSchema.safeParse({
       ...base,

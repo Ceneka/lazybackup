@@ -33,6 +33,7 @@ export {
   sealedChunkMetadataSchema,
   serializeChunkManifest,
   serializeSealedChunkMetadata,
+  stripChunkManifestSuffix,
   type ChunkManifest,
   type SealedChunkMetadata,
 } from './manifest';

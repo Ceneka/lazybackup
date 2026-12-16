@@ -14,9 +14,11 @@
 import path from 'path';
 import { z } from 'zod';
 import { CHUNKER_V1 } from './chunker';
+import { CHUNK_MANIFEST_SUFFIX } from './suffix';
+
+export { CHUNK_MANIFEST_SUFFIX, stripChunkManifestSuffix } from './suffix';
 
 export const CHUNK_STORE_DIR = '.lazybackup-chunks';
-export const CHUNK_MANIFEST_SUFFIX = '.chunks.json';
 export const CHUNK_MANIFEST_FORMAT = 'lazybackup-chunks';
 export const CHUNK_MANIFEST_VERSION = 1 as const;
 

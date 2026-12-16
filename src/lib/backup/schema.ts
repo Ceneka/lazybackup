@@ -86,6 +86,8 @@ const backupConfigFields = {
   instanceBackupPassphrase: z.string().nullable().optional(),
   enabled: z.boolean(),
   enableEncryption: z.boolean(),
+  /** Content-defined chunk deduplication at the destination (not peer/instance). */
+  enableDedup: z.boolean(),
   /** rsync --delete for unencrypted path transfers (ignored for S3/peer/archives) */
   deleteExtraneous: z.boolean(),
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null/omitted = unlimited */
@@ -192,6 +194,7 @@ const backupConfigObjectSchema = z.object({
   sourcePath: backupConfigFields.sourcePath.default(''),
   enabled: backupConfigFields.enabled.default(true),
   enableEncryption: backupConfigFields.enableEncryption.default(false),
+  enableDedup: backupConfigFields.enableDedup.default(false),
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
   bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
   runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
@@ -305,6 +308,21 @@ export const backupConfigSchema = backupConfigObjectSchema
           path: ['destinationPeerId'],
         });
       }
+      if (data.enableDedup) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Deduplicated storage is not supported for Bro Space destinations',
+          path: ['enableDedup'],
+        });
+      }
+    }
+
+    if (data.enableDedup && data.sourceType === 'lazybackup_instance') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Deduplicated storage is not supported for LazyBackup instance backups',
+        path: ['enableDedup'],
+      });
     }
 
     if (!isCopy && data.sourceType === 'docker_volume' && data.sourceKind !== 'server' && data.sourceKind !== 'local') {
@@ -594,6 +612,7 @@ export const backupConfigUpdateSchema = z
     ...backupConfigFields,
     enabled: z.boolean().nullable(),
     enableEncryption: z.boolean().nullable(),
+    enableDedup: z.boolean().nullable(),
     deleteExtraneous: z.boolean().nullable(),
     enableVersioning: z.boolean().nullable(),
     enableFileRetention: z.boolean().nullable(),

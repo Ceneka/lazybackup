@@ -12,6 +12,7 @@ import {
   manifestStoreResolvesToStore,
   parseChunkManifest,
   serializeChunkManifest,
+  stripChunkManifestSuffix,
   type ChunkManifest,
 } from './manifest';
 
@@ -52,6 +53,10 @@ describe('manifest names and layout helpers', () => {
     expect(archiveNameFromManifestName('mydb.sql.gz.chunks.json')).toBe('mydb.sql.gz');
     expect(() => archiveNameFromManifestName('nope')).toThrow();
     expect(() => chunkManifestName('../evil')).toThrow();
+    expect(stripChunkManifestSuffix('mydb.sql.gz.chunks.json')).toBe('mydb.sql.gz');
+    expect(stripChunkManifestSuffix('web.tar.gz.chunks.json')).toBe('web.tar.gz');
+    expect(stripChunkManifestSuffix('mydb.sql.gz')).toBe('mydb.sql.gz');
+    expect(stripChunkManifestSuffix('mydb.sql.gz.age')).toBe('mydb.sql.gz.age');
   });
 
   test('chunk file names', () => {

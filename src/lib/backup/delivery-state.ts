@@ -13,6 +13,7 @@ import {
   peerIdFromArtifactPath,
   type FriendAppKind,
 } from '@/lib/peer/friend-copy'
+import { stripChunkManifestSuffix } from '@/lib/dedup/suffix'
 import { parseArchiveTransferStats } from './log-format'
 
 export type DeliveryState = 'stored' | 'waiting' | 'failed' | null
@@ -169,7 +170,7 @@ export type HistoryStats = {
 
 function looksLikeArchiveArtifact(artifactPath: string | null | undefined): boolean {
   if (!artifactPath) return false
-  const path = artifactPath.toLowerCase()
+  const path = stripChunkManifestSuffix(artifactPath).toLowerCase()
   return (
     path.endsWith('.tar.gz') ||
     path.endsWith('.tgz') ||

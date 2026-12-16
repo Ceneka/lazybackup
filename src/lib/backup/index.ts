@@ -2,7 +2,17 @@ import { db } from '@/lib/db';
 import { backupConfigs, backupHistory, gitRepos, peers, s3Profiles, servers } from '@/lib/db/schema';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
 import { prepareBackupDestination } from '@/lib/backup/destination-prep';
-import { landLocalFileArtifact, prepareDirectLocalArtifact } from '@/lib/backup/land-file';
+import {
+  landLocalFileArtifact,
+  prepareDirectLocalArtifact,
+  type LandLocalFileArtifactResult,
+} from '@/lib/backup/land-file';
+import { landDedupArtifact } from '@/lib/backup/dedup-landing';
+import {
+  isChunkManifestArtifactPath,
+  materializeDedupArtifact,
+} from '@/lib/backup/dedup-restore';
+import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
 import { packLazybackupInstance } from '@/lib/backup/instance-export';
@@ -202,6 +212,8 @@ export type BackupConfigWithEndpoints = {
   instanceBackupPassphrase?: string | null;
   enabled: boolean;
   enableEncryption?: boolean | null;
+  /** Destination-side content-defined chunk deduplication. */
+  enableDedup?: boolean | null;
   deleteExtraneous?: boolean | null;
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null = unlimited. */
   bandwidthLimitKbps?: number | null;
@@ -885,6 +897,7 @@ function transferModeSummary(mode: ServerToServerMode, reason?: string): string 
 const S2S_RELAY_REASON_DATABASE = 'database dumps are relayed through this host';
 const S2S_RELAY_REASON_VOLUME = 'Docker volume archives are relayed through this host';
 const S2S_RELAY_REASON_ENCRYPTED = 'encrypted backups are relayed through this host';
+const S2S_RELAY_REASON_DEDUP = 'deduplicated backups are relayed through this host';
 
 export async function transferServerToServer(
   options: {
@@ -1377,6 +1390,16 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       bandwidthLog = `Bandwidth limit: ${formatBandwidthLimit(bandwidthLimitKbps)}`;
     }
 
+    const useDedup = Boolean(config.enableDedup);
+    if (useDedup && destinationKind === 'peer') {
+      throw new Error('Deduplicated storage is not supported for Bro Space destinations');
+    }
+    if (useDedup && sourceType === 'lazybackup_instance') {
+      throw new Error(
+        'Deduplicated storage is not supported for LazyBackup instance backups'
+      );
+    }
+
     if (sourceKind === 'server' && !config.server) {
       throw new Error('Source server is missing from backup configuration');
     }
@@ -1452,12 +1475,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         : Boolean(config.enableEncryption) || isPeerDestination;
     const useEncryptedLand = enableEncryption;
     // Bro/S3: skip the upload when the archive is unchanged since the last delivery.
-    const unchangedSkipEnabled = unchangedSkipEligible({
-      enableVersioning: config.enableVersioning,
-      enableFileRetention: config.enableFileRetention,
-      destinationKind,
-      sourceType,
-    });
+    const unchangedSkipEnabled =
+      !useDedup &&
+      unchangedSkipEligible({
+        enableVersioning: config.enableVersioning,
+        enableFileRetention: config.enableFileRetention,
+        destinationKind,
+        sourceType,
+      });
     const unchangedSkipFor = (encrypted: boolean, sourceSha256?: string) =>
       unchangedSkipEnabled
         ? {
@@ -1470,6 +1495,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         : null;
     const deleteExtraneous =
       sourceType === 'path' &&
+      !useDedup &&
       !useEncryptedLand &&
       sourceKind !== 's3' &&
       destinationKind !== 's3' &&
@@ -1540,6 +1566,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     let linkDest: string | null = null;
     if (
       config.enableVersioning &&
+      !useDedup &&
       sourceType === 'path' &&
       !useEncryptedLand &&
       sourceKind !== 'git'
@@ -1556,6 +1583,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     let mailboxPending = false;
     let artifactSha256: string | undefined;
     let landProvenance: LandProvenance = {};
+    /** Set when this run landed deduplicated chunks: logical vs newly stored bytes. */
+    let dedupRunStats: { packedSize: number; newStoredBytes: number } | null = null;
     artifactPath =
       destinationKind === 'local'
         ? localDestination!
@@ -1641,43 +1670,70 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const gitSelfTest = await verifyArchiveSelfTest(packed.localPath, packed.archiveName);
       const selfTestLine = gitSelfTest ? formatArchiveSelfTest(gitSelfTest) : '';
 
-      let landPath = packed.localPath;
-      let landName = packed.archiveName;
+      let landed: LandLocalFileArtifactResult;
       let encrypted = false;
-      let landSourceSha256: string | undefined;
-      if (useEncryptedLand) {
-        const materialized = await materializeLocalArtifact({
-          hashSource: unchangedSkipEnabled,
-          enableEncryption: true,
+      if (useDedup) {
+        signal.throwIfAborted();
+        const dedup = await landDedupArtifact({
+          localFilePath: packed.localPath,
           archiveName: packed.archiveName,
-          localPath: packed.localPath,
+          destinationKind,
+          localDestination,
+          remoteDestination,
+          destinationServer: config.destinationServer,
+          destSsh,
+          s3DestProfile,
+          s3DestinationPrefix,
+          configId: config.id,
+          destinationPath: config.destinationPath,
+          encrypt: useEncryptedLand,
+          bandwidthLimitKbps,
           signal,
         });
-        encryptTmpPaths.push(...materialized.tmpPaths);
-        landPath = materialized.localPath;
-        landName = materialized.archiveName;
-        encrypted = materialized.encrypted;
-        landSourceSha256 = materialized.sourceSha256;
-      }
+        landed = dedup;
+        encrypted = useEncryptedLand;
+        dedupRunStats = {
+          packedSize: dedup.packedSize,
+          newStoredBytes: dedup.stats.newStoredBytes,
+        };
+      } else {
+        let landPath = packed.localPath;
+        let landName = packed.archiveName;
+        let landSourceSha256: string | undefined;
+        if (useEncryptedLand) {
+          const materialized = await materializeLocalArtifact({
+            hashSource: unchangedSkipEnabled,
+            enableEncryption: true,
+            archiveName: packed.archiveName,
+            localPath: packed.localPath,
+            signal,
+          });
+          encryptTmpPaths.push(...materialized.tmpPaths);
+          landPath = materialized.localPath;
+          landName = materialized.archiveName;
+          encrypted = materialized.encrypted;
+          landSourceSha256 = materialized.sourceSha256;
+        }
 
-      signal.throwIfAborted();
-      const landed = await landLocalFileArtifact({
-        localFilePath: landPath,
-        archiveName: landName,
-        destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
-        localDestination,
-        remoteDestination,
-        destinationServer: config.destinationServer,
-        destSsh,
-        s3DestProfile,
-        s3DestinationPrefix,
-        destinationPeer: config.destinationPeer,
-        peerPrefix: peerPrefix || '',
-        clearStalePeerDeletes: true,
-        bandwidthLimitKbps,
-        unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
-        signal,
-      });
+        signal.throwIfAborted();
+        landed = await landLocalFileArtifact({
+          localFilePath: landPath,
+          archiveName: landName,
+          destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
+          localDestination,
+          remoteDestination,
+          destinationServer: config.destinationServer,
+          destSsh,
+          s3DestProfile,
+          s3DestinationPrefix,
+          destinationPeer: config.destinationPeer,
+          peerPrefix: peerPrefix || '',
+          clearStalePeerDeletes: true,
+          bandwidthLimitKbps,
+          unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+          signal,
+        });
+      }
       if (landed.cleanupDestIdentity) {
         cleanupDestIdentity = landed.cleanupDestIdentity;
       }
@@ -1711,7 +1767,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       // in os.tmpdir() and copied, needing twice the space and filling the
       // host's /tmp. Other destinations keep the staging file.
       const directLanding =
-        destinationKind === 'local' && localDestination && !useEncryptedLand
+        destinationKind === 'local' &&
+        localDestination &&
+        !useEncryptedLand &&
+        !useDedup
           ? await prepareDirectLocalArtifact({ localDestination, archiveName })
           : null;
 
@@ -1782,47 +1841,73 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         selfTestLine = dbSelfTest ? formatArchiveSelfTest(dbSelfTest) : '';
         signal.throwIfAborted();
 
-        // Converge every database run on the same local-artifact landing path as
-        // volume archives (age, S3, peer/mailbox, SSH destination, unchanged skip).
-        let landPath = packedLocalPath;
-        let landName = archiveName;
-        let encrypted = false;
-        let landSourceSha256: string | undefined;
-        if (useEncryptedLand) {
-          const materialized = await materializeLocalArtifact({
-            hashSource: unchangedSkipEnabled,
-            enableEncryption: true,
+        if (useDedup) {
+          signal.throwIfAborted();
+          const dedup = await landDedupArtifact({
+            localFilePath: packedLocalPath,
             archiveName,
-            localPath: packedLocalPath,
+            destinationKind,
+            localDestination,
+            remoteDestination,
+            destinationServer: config.destinationServer,
+            destSsh,
+            s3DestProfile,
+            s3DestinationPrefix,
+            configId: config.id,
+            destinationPath: config.destinationPath,
+            encrypt: useEncryptedLand,
+            bandwidthLimitKbps,
             signal,
           });
-          encryptTmpPaths.push(...materialized.tmpPaths);
-          landPath = materialized.localPath;
-          landName = materialized.archiveName;
-          encrypted = materialized.encrypted;
-          landSourceSha256 = materialized.sourceSha256;
-        }
-        signal.throwIfAborted();
-        landed = directLanding
-          ? await directLanding.commit()
-          : await landLocalFileArtifact({
-              localFilePath: landPath,
-              archiveName: landName,
-              destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
-              localDestination,
-              remoteDestination,
-              destinationServer: config.destinationServer,
-              destSsh,
-              s3DestProfile,
-              s3DestinationPrefix,
-              destinationPeer: config.destinationPeer,
-              peerPrefix: peerPrefix || '',
-              clearStalePeerDeletes: true,
-              bandwidthLimitKbps,
-              unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+          landed = dedup;
+          landedEncrypted = useEncryptedLand;
+          dedupRunStats = {
+            packedSize: dedup.packedSize,
+            newStoredBytes: dedup.stats.newStoredBytes,
+          };
+        } else {
+          // Converge every database run on the same local-artifact landing path as
+          // volume archives (age, S3, peer/mailbox, SSH destination, unchanged skip).
+          let landPath = packedLocalPath;
+          let landName = archiveName;
+          let encrypted = false;
+          let landSourceSha256: string | undefined;
+          if (useEncryptedLand) {
+            const materialized = await materializeLocalArtifact({
+              hashSource: unchangedSkipEnabled,
+              enableEncryption: true,
+              archiveName,
+              localPath: packedLocalPath,
               signal,
             });
-        landedEncrypted = encrypted;
+            encryptTmpPaths.push(...materialized.tmpPaths);
+            landPath = materialized.localPath;
+            landName = materialized.archiveName;
+            encrypted = materialized.encrypted;
+            landSourceSha256 = materialized.sourceSha256;
+          }
+          signal.throwIfAborted();
+          landed = directLanding
+            ? await directLanding.commit()
+            : await landLocalFileArtifact({
+                localFilePath: landPath,
+                archiveName: landName,
+                destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
+                localDestination,
+                remoteDestination,
+                destinationServer: config.destinationServer,
+                destSsh,
+                s3DestProfile,
+                s3DestinationPrefix,
+                destinationPeer: config.destinationPeer,
+                peerPrefix: peerPrefix || '',
+                clearStalePeerDeletes: true,
+                bandwidthLimitKbps,
+                unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+                signal,
+              });
+          landedEncrypted = encrypted;
+        }
       } catch (error) {
         await directLanding?.discard();
         throw error;
@@ -1879,7 +1964,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       // Same direct landing as database dumps: a local, unencrypted destination
       // is written in place instead of staging in os.tmpdir() and copying.
       const directLanding =
-        destinationKind === 'local' && localDestination && !useEncryptedLand
+        destinationKind === 'local' &&
+        localDestination &&
+        !useEncryptedLand &&
+        !useDedup
           ? await prepareDirectLocalArtifact({ localDestination, archiveName })
           : null;
 
@@ -1953,45 +2041,71 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         selfTestLine = volumeSelfTest ? formatArchiveSelfTest(volumeSelfTest) : '';
         signal.throwIfAborted();
 
-        let landPath = packedLocalPath;
-        let landName = archiveName;
-        let encrypted = false;
-        let landSourceSha256: string | undefined;
-        if (useEncryptedLand) {
-          const materialized = await materializeLocalArtifact({
-            hashSource: unchangedSkipEnabled,
-            enableEncryption: true,
+        if (useDedup) {
+          signal.throwIfAborted();
+          const dedup = await landDedupArtifact({
+            localFilePath: packedLocalPath,
             archiveName,
-            localPath: packedLocalPath,
+            destinationKind,
+            localDestination,
+            remoteDestination,
+            destinationServer: config.destinationServer,
+            destSsh,
+            s3DestProfile,
+            s3DestinationPrefix,
+            configId: config.id,
+            destinationPath: config.destinationPath,
+            encrypt: useEncryptedLand,
+            bandwidthLimitKbps,
             signal,
           });
-          encryptTmpPaths.push(...materialized.tmpPaths);
-          landPath = materialized.localPath;
-          landName = materialized.archiveName;
-          encrypted = materialized.encrypted;
-          landSourceSha256 = materialized.sourceSha256;
-        }
-        signal.throwIfAborted();
-        landed = directLanding
-          ? await directLanding.commit()
-          : await landLocalFileArtifact({
-              localFilePath: landPath,
-              archiveName: landName,
-              destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
-              localDestination,
-              remoteDestination,
-              destinationServer: config.destinationServer,
-              destSsh,
-              s3DestProfile,
-              s3DestinationPrefix,
-              destinationPeer: config.destinationPeer,
-              peerPrefix: peerPrefix || '',
-              clearStalePeerDeletes: true,
-              bandwidthLimitKbps,
-              unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+          landed = dedup;
+          landedEncrypted = useEncryptedLand;
+          dedupRunStats = {
+            packedSize: dedup.packedSize,
+            newStoredBytes: dedup.stats.newStoredBytes,
+          };
+        } else {
+          let landPath = packedLocalPath;
+          let landName = archiveName;
+          let encrypted = false;
+          let landSourceSha256: string | undefined;
+          if (useEncryptedLand) {
+            const materialized = await materializeLocalArtifact({
+              hashSource: unchangedSkipEnabled,
+              enableEncryption: true,
+              archiveName,
+              localPath: packedLocalPath,
               signal,
             });
-        landedEncrypted = encrypted;
+            encryptTmpPaths.push(...materialized.tmpPaths);
+            landPath = materialized.localPath;
+            landName = materialized.archiveName;
+            encrypted = materialized.encrypted;
+            landSourceSha256 = materialized.sourceSha256;
+          }
+          signal.throwIfAborted();
+          landed = directLanding
+            ? await directLanding.commit()
+            : await landLocalFileArtifact({
+                localFilePath: landPath,
+                archiveName: landName,
+                destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
+                localDestination,
+                remoteDestination,
+                destinationServer: config.destinationServer,
+                destSsh,
+                s3DestProfile,
+                s3DestinationPrefix,
+                destinationPeer: config.destinationPeer,
+                peerPrefix: peerPrefix || '',
+                clearStalePeerDeletes: true,
+                bandwidthLimitKbps,
+                unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+                signal,
+              });
+          landedEncrypted = encrypted;
+        }
       } catch (error) {
         await directLanding?.discard();
         throw error;
@@ -2035,8 +2149,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           .join('\n'),
         stderr: '',
       };
-    } else if (useEncryptedLand) {
-      // Path (or any remaining) source → single encrypted archive → land
+    } else if (useEncryptedLand || useDedup) {
+      // Path (or any remaining) source → single archive → land (or chunk-land)
       let localSourceDir: string | null = null;
       let pathTmpDir: string | null = null;
 
@@ -2079,49 +2193,77 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         hashSource: unchangedSkipEnabled,
         sourcePath: localSourceDir!,
         archiveBaseName: archiveBase,
-        enableEncryption: true,
+        // With dedup the chunks are encrypted individually; the packed archive stays plain.
+        enableEncryption: useEncryptedLand && !useDedup,
         excludePatterns,
         signal,
       });
       encryptTmpPaths.push(packed.tmpDir);
 
       signal.throwIfAborted();
-      const landed = await landLocalFileArtifact({
-        localFilePath: packed.localPath,
-        archiveName: packed.archiveName,
-        destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
-        localDestination,
-        remoteDestination,
-        destinationServer: config.destinationServer,
-        destSsh,
-        s3DestProfile,
-        s3DestinationPrefix,
-        destinationPeer: config.destinationPeer,
-        peerPrefix: peerPrefix || '',
-        clearStalePeerDeletes: true,
-        bandwidthLimitKbps,
-        unchangedSkip: unchangedSkipFor(packed.encrypted, packed.sourceSha256),
-        signal,
-      });
+      let landed: LandLocalFileArtifactResult;
+      if (useDedup) {
+        const dedup = await landDedupArtifact({
+          localFilePath: packed.localPath,
+          archiveName: packed.archiveName,
+          destinationKind,
+          localDestination,
+          remoteDestination,
+          destinationServer: config.destinationServer,
+          destSsh,
+          s3DestProfile,
+          s3DestinationPrefix,
+          configId: config.id,
+          destinationPath: config.destinationPath,
+          encrypt: useEncryptedLand,
+          bandwidthLimitKbps,
+          signal,
+        });
+        landed = dedup;
+        dedupRunStats = {
+          packedSize: dedup.packedSize,
+          newStoredBytes: dedup.stats.newStoredBytes,
+        };
+      } else {
+        landed = await landLocalFileArtifact({
+          localFilePath: packed.localPath,
+          archiveName: packed.archiveName,
+          destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
+          localDestination,
+          remoteDestination,
+          destinationServer: config.destinationServer,
+          destSsh,
+          s3DestProfile,
+          s3DestinationPrefix,
+          destinationPeer: config.destinationPeer,
+          peerPrefix: peerPrefix || '',
+          clearStalePeerDeletes: true,
+          bandwidthLimitKbps,
+          unchangedSkip: unchangedSkipFor(packed.encrypted, packed.sourceSha256),
+          signal,
+        });
+      }
       if (landed.cleanupDestIdentity) {
         cleanupDestIdentity = landed.cleanupDestIdentity;
       }
       destSsh = landed.destSsh;
-      usedMethod = `path-${landed.usedMethod}-age`;
+      usedMethod = useDedup
+        ? `path-${landed.usedMethod}${useEncryptedLand ? '-age' : ''}`
+        : `path-${landed.usedMethod}-age`;
       artifactPath = landed.artifactPath;
       mailboxPending = Boolean(landed.mailboxPending);
       artifactSha256 = landed.artifactSha256;
       landProvenance = landProvenanceOf(landed);
       if (sourceKind === 'server' && destinationKind === 'server') {
         transferMode = 'relay';
-        transferModeReason = S2S_RELAY_REASON_ENCRYPTED;
+        transferModeReason = useDedup ? S2S_RELAY_REASON_DEDUP : S2S_RELAY_REASON_ENCRYPTED;
       }
       backupResult = {
         stdout: [
           transferModeReason
             ? transferModeSummary('relay', transferModeReason)
             : '',
-          `Encryption: age`,
+          useEncryptedLand ? `Encryption: age` : '',
           packed.selfTest ? formatArchiveSelfTest(packed.selfTest) : '',
           landed.stdout,
           // Repeat at the end: the 512 KiB log cap keeps the tail only.
@@ -2462,8 +2604,13 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     const archiveStats = isArchiveTransfer
       ? parseArchiveTransferStats(backupResult.stdout)
       : null;
-    const parsedOutput =
-      isArchiveTransfer && destinationKind === 'local'
+    const parsedOutput = dedupRunStats
+      ? {
+          fileCount: 1,
+          totalSize: dedupRunStats.packedSize,
+          transferredSize: dedupRunStats.newStoredBytes,
+        }
+      : isArchiveTransfer && destinationKind === 'local'
         ? {
             fileCount: 1,
             totalSize: (await fs.stat(artifactPath)).size,
@@ -2786,6 +2933,7 @@ async function executeLinkedCopyWithSignal(
   const parentArtifactIsArchive =
     parentSourceType === 'path' &&
     (Boolean(parent.parentSnapshot?.enableEncryption) ||
+      isChunkManifestArtifactPath(parentArtifactPath) ||
       looksLikePathArchiveName(parentArtifactPath));
 
   if (
@@ -2867,6 +3015,10 @@ async function executeLinkedCopyArchive(
     | 's3'
     | 'peer';
   const isPeer = destinationKind === 'peer';
+  const useDedup = Boolean(copyConfig.enableDedup);
+  if (useDedup && isPeer) {
+    throw new Error('Deduplicated storage is not supported for Bro Space destinations');
+  }
   const enableEncryption = isPeer ? true : Boolean(copyConfig.enableEncryption);
   const bandwidthLimitKbps = copyConfig.bandwidthLimitKbps ?? null;
   const bandwidthLog =
@@ -2920,47 +3072,77 @@ async function executeLinkedCopyArchive(
     destSsh = prepared.destSsh;
     failedVersionCleanup = prepared.failedVersionCleanup;
 
-    const unchangedSkipEnabled = unchangedSkipEligible({
-      enableVersioning: copyConfig.enableVersioning,
-      enableFileRetention: copyConfig.enableFileRetention,
-      destinationKind,
-      sourceType: parentSourceType,
-    });
-    const materialized = await materializeLocalArtifact({
-      hashSource: unchangedSkipEnabled,
-      enableEncryption,
-      archiveName,
-      localPath: resolved.localPath,
-      signal,
-    });
-    tempPaths.push(...materialized.tmpPaths);
+    const unchangedSkipEnabled =
+      !useDedup &&
+      unchangedSkipEligible({
+        enableVersioning: copyConfig.enableVersioning,
+        enableFileRetention: copyConfig.enableFileRetention,
+        destinationKind,
+        sourceType: parentSourceType,
+      });
+    let materialized: Awaited<ReturnType<typeof materializeLocalArtifact>> | null = null;
+    let landedArtifact: LandLocalFileArtifactResult;
+    let dedupResult: Awaited<ReturnType<typeof landDedupArtifact>> | null = null;
+    let archiveEncrypted = false;
+    if (useDedup) {
+      signal.throwIfAborted();
+      const dedup = await landDedupArtifact({
+        localFilePath: resolved.localPath,
+        archiveName,
+        destinationKind,
+        localDestination: prepared.localDestination,
+        remoteDestination: prepared.remoteDestination,
+        destinationServer: copyConfig.destinationServer,
+        destSsh,
+        s3DestProfile: prepared.s3DestProfile,
+        s3DestinationPrefix: prepared.s3DestinationPrefix,
+        configId: copyConfig.id,
+        destinationPath: copyConfig.destinationPath,
+        encrypt: enableEncryption,
+        bandwidthLimitKbps,
+        signal,
+      });
+      landedArtifact = dedup;
+      dedupResult = dedup;
+      archiveEncrypted = enableEncryption;
+    } else {
+      materialized = await materializeLocalArtifact({
+        hashSource: unchangedSkipEnabled,
+        enableEncryption,
+        archiveName,
+        localPath: resolved.localPath,
+        signal,
+      });
+      tempPaths.push(...materialized.tmpPaths);
+      archiveEncrypted = materialized.encrypted;
 
-    signal.throwIfAborted();
-    const landedArtifact = await landLocalFileArtifact({
-      localFilePath: materialized.localPath,
-      archiveName: materialized.archiveName,
-      destinationKind,
-      localDestination: prepared.localDestination,
-      remoteDestination: prepared.remoteDestination,
-      destinationServer: copyConfig.destinationServer,
-      destSsh,
-      s3DestProfile: prepared.s3DestProfile,
-      s3DestinationPrefix: prepared.s3DestinationPrefix,
-      destinationPeer: copyConfig.destinationPeer,
-      peerPrefix: prepared.peerPrefix || '',
-      clearStalePeerDeletes: true,
-      bandwidthLimitKbps,
-      unchangedSkip: unchangedSkipEnabled
-        ? {
-            configId: copyConfig.id,
-            historyId,
-            encrypted: materialized.encrypted,
-            sourceSha256: materialized.sourceSha256,
-            versioned: Boolean(copyConfig.enableVersioning),
-          }
-        : null,
-      signal,
-    });
+      signal.throwIfAborted();
+      landedArtifact = await landLocalFileArtifact({
+        localFilePath: materialized.localPath,
+        archiveName: materialized.archiveName,
+        destinationKind,
+        localDestination: prepared.localDestination,
+        remoteDestination: prepared.remoteDestination,
+        destinationServer: copyConfig.destinationServer,
+        destSsh,
+        s3DestProfile: prepared.s3DestProfile,
+        s3DestinationPrefix: prepared.s3DestinationPrefix,
+        destinationPeer: copyConfig.destinationPeer,
+        peerPrefix: prepared.peerPrefix || '',
+        clearStalePeerDeletes: true,
+        bandwidthLimitKbps,
+        unchangedSkip: unchangedSkipEnabled
+          ? {
+              configId: copyConfig.id,
+              historyId,
+              encrypted: materialized.encrypted,
+              sourceSha256: materialized.sourceSha256,
+              versioned: Boolean(copyConfig.enableVersioning),
+            }
+          : null,
+        signal,
+      });
+    }
     destSsh = landedArtifact.destSsh ?? destSsh;
     if (landedArtifact.cleanupDestIdentity) {
       cleanupDestIdentity = landedArtifact.cleanupDestIdentity;
@@ -2981,14 +3163,20 @@ async function executeLinkedCopyArchive(
     destSsh = retention.destSsh;
 
     const method = `linked-copy-${landedArtifact.usedMethod}${
-      materialized.encrypted ? '-age' : ''
+      archiveEncrypted ? '-age' : ''
     }`;
     let stats: {
       fileCount: number;
       totalSize: number;
       transferredSize: number;
     };
-    if (destinationKind === 'local') {
+    if (dedupResult) {
+      stats = {
+        fileCount: 1,
+        totalSize: dedupResult.packedSize,
+        transferredSize: dedupResult.stats.newStoredBytes,
+      };
+    } else if (destinationKind === 'local') {
       const size = (await fs.stat(landedArtifact.artifactPath)).size;
       stats = { fileCount: 1, totalSize: size, transferredSize: size };
     } else {
@@ -2998,7 +3186,7 @@ async function executeLinkedCopyArchive(
       } else {
         // SSH pushes do not print a "Size: N bytes" line; the staged archive
         // on this host is the same artifact.
-        const size = (await fs.stat(materialized.localPath)).size;
+        const size = (await fs.stat(materialized!.localPath)).size;
         stats = { fileCount: 1, totalSize: size, transferredSize: size };
       }
     }
@@ -3011,8 +3199,8 @@ async function executeLinkedCopyArchive(
       logOutput: combineBackupLog(
         buildLinkedCopyLogHeader(linkInfo),
         [
-          `Archive: ${materialized.archiveName}`,
-          materialized.encrypted ? 'Encryption: age' : '',
+          `Archive: ${materialized?.archiveName ?? archiveName}`,
+          archiveEncrypted ? 'Encryption: age' : '',
           bandwidthLog,
           sshConnectLog.join('\n'),
           landedArtifact.stdout,
@@ -3095,6 +3283,21 @@ export async function resolveLocalRestoreArtifact(options: {
   let tempDir: string | null = null;
 
   try {
+    if (isChunkManifestArtifactPath(options.artifactPath)) {
+      // Deduplicated artifact: materialize the manifest's chunks into a plain
+      // .gz (or a re-encrypted .age for encrypted downloads). The helper
+      // verifies the manifest SHA and the reconstructed content itself.
+      const materialized = await materializeDedupArtifact({
+        artifactPath: options.artifactPath,
+        destinationKind: kind,
+        destinationS3Profile: options.destinationS3Profile,
+        destinationPeer: options.destinationPeer,
+        destinationServer: options.destinationServer,
+        expectedSha256: options.expectedSha256 ?? null,
+        decrypt: options.decrypt !== false,
+      });
+      return { localPath: materialized.localPath, tempDir: materialized.tempDir };
+    }
     if (kind === 'local') {
       await fs.access(options.artifactPath).catch(() => {
         throw restoreRequestError(
@@ -3246,7 +3449,7 @@ export async function resolveLocalRestoreArtifact(options: {
 
 /** True when an S3 object key (or local basename) looks like a packed path archive. */
 export function looksLikePathArchiveName(name: string): boolean {
-  const lower = name.toLowerCase();
+  const lower = stripChunkManifestSuffix(name).toLowerCase();
   return (
     lower.endsWith('.tar.gz.age') ||
     lower.endsWith('.tgz.age') ||
@@ -3308,9 +3511,23 @@ export async function resolveLocalPathRestoreTree(options: {
   const kind = options.destinationKind || 'local';
   let tempDir: string | null = null;
   let localPath: string;
+  let manifestMaterialized = false;
 
   try {
-    if (kind === 'local') {
+    if (isChunkManifestArtifactPath(options.artifactPath)) {
+      const materialized = await materializeDedupArtifact({
+        artifactPath: options.artifactPath,
+        destinationKind: kind,
+        destinationS3Profile: options.destinationS3Profile,
+        destinationPeer: options.destinationPeer,
+        destinationServer: options.destinationServer,
+        expectedSha256: options.expectedSha256 ?? null,
+        decrypt: true,
+      });
+      localPath = materialized.localPath;
+      tempDir = materialized.tempDir;
+      manifestMaterialized = true;
+    } else if (kind === 'local') {
       await fs.access(options.artifactPath).catch(() => {
         throw restoreRequestError(
           `Backup artifact not found on disk: ${options.artifactPath}`,
@@ -3375,25 +3592,27 @@ export async function resolveLocalPathRestoreTree(options: {
       );
     }
 
-    if (options.expectedSha256) {
-      const st = await fs.stat(localPath);
-      if (st.isFile()) {
-        await assertFileSha256(localPath, options.expectedSha256, 'restore artifact');
+    if (!manifestMaterialized) {
+      if (options.expectedSha256) {
+        const st = await fs.stat(localPath);
+        if (st.isFile()) {
+          await assertFileSha256(localPath, options.expectedSha256, 'restore artifact');
+        }
       }
-    }
 
-    if (isAgeEncryptedPath(localPath)) {
-      const identities = await requireDecryptIdentities();
-      const decryptDir =
-        tempDir || (await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-path-decrypt-')));
-      if (!tempDir) tempDir = decryptDir;
-      const outPath = path.join(decryptDir, stripAgeExtension(path.basename(localPath)));
-      try {
-        await decryptLocalFile(localPath, identities, outPath);
-      } catch (error) {
-        throw mapAgeDecryptError(error, path.basename(options.artifactPath));
+      if (isAgeEncryptedPath(localPath)) {
+        const identities = await requireDecryptIdentities();
+        const decryptDir =
+          tempDir || (await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-path-decrypt-')));
+        if (!tempDir) tempDir = decryptDir;
+        const outPath = path.join(decryptDir, stripAgeExtension(path.basename(localPath)));
+        try {
+          await decryptLocalFile(localPath, identities, outPath);
+        } catch (error) {
+          throw mapAgeDecryptError(error, path.basename(options.artifactPath));
+        }
+        localPath = outPath;
       }
-      localPath = outPath;
     }
 
     const lower = localPath.toLowerCase();

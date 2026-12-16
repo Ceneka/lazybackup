@@ -379,6 +379,16 @@ async function validateLinkedCopyConfig(
     await validateDestination(config, deps, checks);
   }
 
+  if (config.enableDedup && destinationKind === 'peer') {
+    push(
+      checks,
+      'config-dedup',
+      'Deduplicated storage',
+      'fail',
+      'Deduplicated storage is not supported for Bro Space destinations'
+    );
+  }
+
   if (config.enableEncryption || destinationKind === 'peer') {
     const { getEncryptionKeyStatus } = await import('@/lib/crypto/keys');
     const enc = await getEncryptionKeyStatus();
@@ -444,6 +454,25 @@ export async function validateBackupConfig(
         'Destination endpoint',
         'pass',
         `Destination kind: ${destinationKind}`
+      );
+    }
+
+    if (config.enableDedup && destinationKind === 'peer') {
+      push(
+        checks,
+        'config-dedup',
+        'Deduplicated storage',
+        'fail',
+        'Deduplicated storage is not supported for Bro Space destinations'
+      );
+    }
+    if (config.enableDedup && sourceType === 'lazybackup_instance') {
+      push(
+        checks,
+        'config-dedup',
+        'Deduplicated storage',
+        'fail',
+        'Deduplicated storage is not supported for LazyBackup instance backups'
       );
     }
 
@@ -711,7 +740,9 @@ export async function validateBackupConfig(
     const hostPort = `${dest.host}:${dest.port}`;
     let reason: string | null = null;
 
-    if (config.enableEncryption) {
+    if (config.enableDedup) {
+      reason = 'Deduplicated backups are relayed through this host';
+    } else if (config.enableEncryption) {
       reason = 'Encrypted backups are relayed through this host';
     } else if (sourceType === 'docker_volume') {
       reason = 'Docker volume archives are relayed through this host';

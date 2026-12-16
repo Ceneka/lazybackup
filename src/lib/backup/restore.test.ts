@@ -69,6 +69,7 @@ describe('looksLikePathArchiveName', () => {
   test('detects packed archives', () => {
     expect(looksLikePathArchiveName('backup.tar.gz')).toBe(true);
     expect(looksLikePathArchiveName('backup.tar.gz.age')).toBe(true);
+    expect(looksLikePathArchiveName('backup.tar.gz.chunks.json')).toBe(true);
     expect(looksLikePathArchiveName('prefix/dir/')).toBe(false);
     expect(looksLikePathArchiveName('app.sql.gz')).toBe(false);
   });

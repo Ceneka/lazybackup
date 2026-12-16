@@ -110,6 +110,8 @@ describe('isBackupArtifactFileName', () => {
     expect(isBackupArtifactFileName('vol.tar.gz')).toBe(true);
     expect(isBackupArtifactFileName('vol.tar.gz.age')).toBe(true);
     expect(isBackupArtifactFileName('lazybackup-instance-x.tar.gz.age')).toBe(true);
+    expect(isBackupArtifactFileName('appdb.sql.gz.chunks.json')).toBe(true);
+    expect(isBackupArtifactFileName('vol.tar.gz.chunks.json')).toBe(true);
   });
 
   test('rejects unrelated top-level files', () => {

@@ -144,6 +144,8 @@ export const backupConfigs = sqliteTable('backup_configs', {
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
   /** Client-side age encryption before land (forced on for peer destinations) */
   enableEncryption: integer('enable_encryption', { mode: 'boolean' }).notNull().default(false),
+  /** Content-defined chunk deduplication at the destination (not for peer/instance) */
+  enableDedup: integer('enable_dedup', { mode: 'boolean' }).notNull().default(false),
   /** rsync --delete: remove dest files that no longer exist at source (path transfers only) */
   deleteExtraneous: integer('delete_extraneous', { mode: 'boolean' }).notNull().default(false),
   /** Optional per-backup transfer cap in KiB/s (rsync --bwlimit unit); NULL = unlimited */

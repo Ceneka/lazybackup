@@ -35,6 +35,7 @@ function makeExisting(overrides: Partial<BackupConfigRow> = {}): BackupConfigRow
     instanceBackupPassphrase: null,
     enabled: true,
     enableEncryption: false,
+    enableDedup: false,
     deleteExtraneous: false,
     bandwidthLimitKbps: null,
     runTimeoutMinutes: null,
@@ -165,18 +166,29 @@ describe('buildBackupConfigUpdate explicit fields', () => {
     const existing = makeExisting({
       enabled: false,
       deleteExtraneous: true,
+      enableDedup: true,
       enableVersioning: true,
     });
 
     const { update: patch } = update(existing, {
       enabled: null,
       deleteExtraneous: null,
+      enableDedup: null,
       enableVersioning: null,
     });
 
     expect(patch.enabled).toBe(true);
     expect(patch.deleteExtraneous).toBe(false);
+    expect(patch.enableDedup).toBe(false);
     expect(patch.enableVersioning).toBe(false);
+  });
+
+  test('enableDedup is preserved on partial updates and written explicitly', () => {
+    const existing = makeExisting({ enableDedup: true });
+    const partial = update(existing, { name: 'Renamed' });
+    expect(partial.update).not.toHaveProperty('enableDedup');
+    expect(partial.candidate.enableDedup).toBe(true);
+    expect(update(existing, { enableDedup: false }).update.enableDedup).toBe(false);
   });
 
   test('values are written', () => {

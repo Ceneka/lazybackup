@@ -1,0 +1,244 @@
+/**
+ * Land a packed `.gz` artifact into a destination's content-defined chunk
+ * store and write its manifest. Shared by normal runs and linked copies.
+ *
+ * The store always lives at the destination *base* (`<base>/.lazybackup-chunks`)
+ * while the manifest goes next to where the archive would have landed
+ * (including the version folder when versioning is enabled).
+ */
+import type { servers } from '@/lib/db/schema';
+import type { S3ProfileConfig } from '@/lib/s3';
+import { formatS3ArtifactPath, joinS3Key } from '@/lib/s3';
+import {
+  connectToServer,
+  resolvePrivateKeyForServer,
+  writeTemporarySshIdentityFile,
+  type Server,
+} from '@/lib/ssh';
+import type { SshSession } from '@/lib/ssh/session';
+import { getActiveAgeKey, requireEncryptRecipients } from '@/lib/crypto/keys';
+import {
+  chunkManifestName,
+  createLocalChunkStore,
+  createS3ChunkStore,
+  createSshChunkStore,
+  deriveChunkKey,
+  landChunkedArtifact,
+  type LandChunkedArtifactStats,
+} from '@/lib/dedup';
+import * as fs from 'fs/promises';
+import * as path from 'path';
+import { normalizeS3Prefix } from './destination';
+import { assertLocalDestinationPath } from './local-paths';
+import type { LandLocalFileArtifactResult } from './land-file';
+
+type ServerRow = typeof servers.$inferSelect;
+
+export type LandDedupArtifactResult = LandLocalFileArtifactResult & {
+  stats: LandChunkedArtifactStats;
+  /** Size of the packed `.gz` archive before chunking (the logical backup size). */
+  packedSize: number;
+  manifestRelPath: string;
+};
+
+function normalizeServer(server: ServerRow): Server {
+  return {
+    ...server,
+    password: server.password || null,
+    privateKey: server.privateKey || null,
+    sshKeyId: server.sshKeyId || null,
+    systemKeyPath: server.systemKeyPath || null,
+  };
+}
+
+function assertRelDir(relDir: string): string {
+  if (!relDir) return '';
+  const segments = relDir.split('/');
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..' || segment.includes('\\')) {
+      throw new Error(`Invalid version folder for chunk manifest: ${relDir}`);
+    }
+  }
+  return relDir;
+}
+
+function localVersionRelDir(baseDir: string, localDestination: string): string {
+  const rel = path.relative(baseDir, path.resolve(localDestination));
+  if (!rel) return '';
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(
+      `Local destination ${localDestination} is outside its base directory ${baseDir}`
+    );
+  }
+  return assertRelDir(rel.split(path.sep).join('/'));
+}
+
+function remoteVersionRelDir(basePath: string, remoteDestination: string): string {
+  const base = basePath.replace(/\/+$/, '') || '/';
+  const dest = remoteDestination.replace(/\/+$/, '') || '/';
+  if (dest === base) return '';
+  if (base === '/') return assertRelDir(dest.replace(/^\/+/, ''));
+  if (!dest.startsWith(`${base}/`)) {
+    throw new Error(
+      `Remote destination ${remoteDestination} is outside its base directory ${basePath}`
+    );
+  }
+  return assertRelDir(dest.slice(base.length + 1));
+}
+
+function s3VersionRelDir(basePrefix: string, versionPrefix: string): string {
+  const base = normalizeS3Prefix(basePrefix);
+  const dest = normalizeS3Prefix(versionPrefix);
+  if (dest === base) return '';
+  if (!base) return assertRelDir(dest);
+  if (!dest.startsWith(`${base}/`)) {
+    throw new Error(
+      `S3 destination prefix ${versionPrefix} is outside its base prefix ${basePrefix}`
+    );
+  }
+  return assertRelDir(dest.slice(base.length + 1));
+}
+
+/**
+ * Chunk-land a local `.gz` file to local / server / S3 and return a
+ * `landLocalFileArtifact`-shaped result whose artifact path is the manifest.
+ */
+export async function landDedupArtifact(options: {
+  localFilePath: string;
+  archiveName: string;
+  destinationKind: 'local' | 'server' | 's3' | 'peer';
+  localDestination?: string | null;
+  remoteDestination?: string | null;
+  destinationServer?: ServerRow | null;
+  destSsh?: SshSession | null;
+  s3DestProfile?: S3ProfileConfig | null;
+  s3DestinationPrefix?: string | null;
+  /** Backup config id (chunk id HMAC scope when encrypting). */
+  configId: string;
+  /** Destination base path/prefix from the config (without version folder). */
+  destinationPath: string;
+  encrypt: boolean;
+  bandwidthLimitKbps?: number | null;
+  signal?: AbortSignal;
+}): Promise<LandDedupArtifactResult> {
+  const { destinationKind, archiveName } = options;
+  options.signal?.throwIfAborted();
+  if (destinationKind === 'peer') {
+    throw new Error('Deduplicated storage is not supported for Bro Space destinations');
+  }
+
+  const manifestName = chunkManifestName(archiveName);
+  let manifestRelPath: string;
+  let store: ReturnType<typeof createLocalChunkStore> | ReturnType<typeof createS3ChunkStore> | ReturnType<typeof createSshChunkStore>;
+  let artifactPath: string;
+  let usedMethod: string;
+  let destSsh = options.destSsh ?? null;
+  let cleanupDestIdentity: (() => Promise<void>) | undefined;
+  let openedSession: SshSession | null = null;
+
+  if (destinationKind === 'local') {
+    const baseDir = assertLocalDestinationPath(options.destinationPath);
+    if (!options.localDestination) {
+      throw new Error('Local destination path is required');
+    }
+    const relDir = localVersionRelDir(baseDir, options.localDestination);
+    manifestRelPath = relDir ? `${relDir}/${manifestName}` : manifestName;
+    store = createLocalChunkStore({ baseDir });
+    artifactPath = path.join(path.resolve(options.localDestination), manifestName);
+    usedMethod = 'dedup-local';
+  } else if (destinationKind === 'server') {
+    if (!options.destinationServer || !options.remoteDestination) {
+      throw new Error('Destination server is required');
+    }
+    const basePath = options.destinationPath.replace(/\/+$/, '') || '/';
+    const relDir = remoteVersionRelDir(basePath, options.remoteDestination);
+    manifestRelPath = relDir ? `${relDir}/${manifestName}` : manifestName;
+    const server = normalizeServer(options.destinationServer);
+    if (!destSsh) {
+      destSsh = await connectToServer(server);
+      openedSession = destSsh;
+    }
+    const destKey = await resolvePrivateKeyForServer(server);
+    const identity = await writeTemporarySshIdentityFile(destKey);
+    cleanupDestIdentity = identity.cleanup;
+    store = createSshChunkStore({
+      session: destSsh,
+      basePath,
+      commandTarget: {
+        username: server.username,
+        host: server.host,
+        port: server.port,
+        identityKeyPath: identity.path,
+      },
+    });
+    const dest = options.remoteDestination.replace(/\/+$/, '') || '/';
+    artifactPath = dest === '/' ? `/${manifestName}` : `${dest}/${manifestName}`;
+    usedMethod = 'dedup-push';
+  } else if (destinationKind === 's3') {
+    if (!options.s3DestProfile || options.s3DestinationPrefix == null) {
+      throw new Error('S3 destination is required');
+    }
+    const basePrefix = normalizeS3Prefix(options.destinationPath);
+    const relDir = s3VersionRelDir(basePrefix, options.s3DestinationPrefix);
+    manifestRelPath = relDir ? `${relDir}/${manifestName}` : manifestName;
+    store = createS3ChunkStore({ profile: options.s3DestProfile, prefix: basePrefix });
+    const key = joinS3Key(options.s3DestinationPrefix, manifestName);
+    artifactPath = formatS3ArtifactPath(options.s3DestProfile.bucket, key);
+    usedMethod = 'dedup-s3';
+  } else {
+    throw new Error(`Unsupported destination kind: ${destinationKind}`);
+  }
+
+  try {
+    let encryption: { recipients: string[]; chunkKey: Buffer } | null = null;
+    if (options.encrypt) {
+      const recipients = await requireEncryptRecipients();
+      const active = await getActiveAgeKey();
+      if (!active || !active.identity?.trim()) {
+        throw new Error(
+          'Encryption is enabled but no age key is configured. Generate a key in Settings → Encryption.'
+        );
+      }
+      encryption = {
+        recipients,
+        chunkKey: deriveChunkKey(active.identity, options.configId),
+      };
+    }
+
+    const landed = await landChunkedArtifact({
+      localFilePath: options.localFilePath,
+      archiveName,
+      store,
+      manifestRelPath,
+      encryption,
+      bandwidthLimitKbps: options.bandwidthLimitKbps ?? null,
+      signal: options.signal,
+    });
+    const { size: packedSize } = await fs.stat(options.localFilePath);
+    const stdout = [
+      landed.log,
+      `Archive: ${archiveName}`,
+      `Size: ${packedSize} bytes`,
+    ].join('\n');
+
+    return {
+      artifactPath,
+      usedMethod,
+      stdout,
+      destSsh,
+      cleanupDestIdentity,
+      artifactSha256: landed.manifestSha256,
+      stats: landed.stats,
+      packedSize,
+      manifestRelPath: landed.manifestRelPath,
+    };
+  } catch (error) {
+    await cleanupDestIdentity?.().catch(() => {});
+    cleanupDestIdentity = undefined;
+    if (openedSession) {
+      openedSession.dispose();
+      destSsh = options.destSsh ?? null;
+    }
+    throw error;
+  }
+}

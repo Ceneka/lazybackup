@@ -165,7 +165,9 @@ export async function listVersionPrefixes(
       for (const cp of result.CommonPrefixes || []) {
         if (!cp.Prefix) continue;
         const name = cp.Prefix.slice(listPrefix.length).replace(/\/+$/, '');
-        if (!name) continue;
+        // Hidden prefixes (the `.lazybackup-chunks` store) are not version
+        // folders: skip them before the per-version enrichment listing.
+        if (!name || name.startsWith('.')) continue;
         versions.push({
           name,
           prefix: normalizeS3Prefix(cp.Prefix),
