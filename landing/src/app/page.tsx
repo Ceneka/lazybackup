@@ -4,7 +4,6 @@ import { CronVsLazy } from "@/components/landing/cron-vs-lazy";
 import { DashboardShowcase } from "@/components/landing/dashboard-showcase";
 import { FeatureBento } from "@/components/landing/feature-bento";
 import {
-  DOCKER_IMAGE,
   GITHUB_URL,
   OG_IMAGE,
   SITE_URL,
@@ -12,6 +11,7 @@ import {
 import { FlowHero } from "@/components/landing/flow-hero";
 import { InstallTabs } from "@/components/landing/install-tabs";
 import { MobileShowcase } from "@/components/landing/mobile-showcase";
+import { composeCommand, dockerRunCommand } from "@/lib/install-commands";
 import { ScreenshotsGallery } from "@/components/landing/screenshots-gallery";
 import { SiteHeader } from "@/components/landing/site-header";
 import { SiteFooter } from "@/components/landing/site-footer";
@@ -56,44 +56,12 @@ const envVars = [
   { name: "AUTH_COOKIE_SECURE", default: "unset (false)" },
 ] as const;
 
-const dockerCommand = `docker run -d \\
-  --name lazybackup \\
-  --restart unless-stopped \\
-  -p 3000:3000 \\
-  -v lazybackup_data:/app/data \\
-  -v ./backups:/backups \\
-  -v ~/.ssh:/root/.ssh:ro \\
-  -e DATABASE_URL=file:/app/data/data.db \\
-  -e BACKUP_STORAGE_PATH=/backups \\
-  ${DOCKER_IMAGE}`;
-
 const bunCommand = `git clone ${GITHUB_URL}.git
 cd lazybackup
 cp .env.example .env   # optional
 bun install
 bun run db:migrate
 bun run build && bun run start`;
-
-const composeCommand = `cat > docker-compose.yml <<'EOF'
-services:
-  lazybackup:
-    image: ${DOCKER_IMAGE}
-    container_name: lazybackup
-    restart: unless-stopped
-    ports:
-      - "3000:3000"
-    environment:
-      DATABASE_URL: file:/app/data/data.db
-      BACKUP_STORAGE_PATH: /backups
-    volumes:
-      - lazybackup_data:/app/data
-      - ./backups:/backups
-      - ~/.ssh:/root/.ssh:ro
-
-volumes:
-  lazybackup_data:
-EOF
-docker compose up -d`;
 
 const broPoints = [
   {
@@ -127,7 +95,7 @@ const worksWith = [
 const startSteps = [
   {
     title: "Run the container",
-    desc: "Mount your SSH keys read-only and a folder for backups.",
+    desc: "Mount a folder for backups, open localhost:3000 and set an app password.",
   },
   {
     title: "Add a server or bucket",
@@ -349,10 +317,48 @@ export default function Home() {
 
           <div className="mx-auto max-w-3xl">
             <InstallTabs
-              dockerCommand={dockerCommand}
+              dockerCommand={dockerRunCommand}
               composeCommand={composeCommand}
               bunCommand={bunCommand}
             />
+            <div className="mx-auto mt-5 grid max-w-2xl gap-3 text-left text-sm leading-relaxed text-slate-400 sm:grid-cols-2">
+              <div className="rounded-xl border border-amber-400/20 bg-amber-400/[0.04] px-4 py-3">
+                <p className="font-medium text-amber-200">Before you expose it</p>
+                <p className="mt-1">
+                  A fresh panel has no password, so it listens on localhost
+                  only. Set an app password first, then drop the{" "}
+                  <code className="rounded bg-white/5 px-1 py-0.5 font-mono text-slate-300">
+                    127.0.0.1:
+                  </code>{" "}
+                  prefix to reach it from your LAN. Generate SSH keys in the
+                  app; to reuse existing ones, mount a dedicated folder, never
+                  your whole{" "}
+                  <code className="rounded bg-white/5 px-1 py-0.5 font-mono text-slate-300">
+                    ~/.ssh
+                  </code>
+                  .
+                </p>
+              </div>
+              <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-3">
+                <p className="font-medium text-slate-200">Database or volumes on the same box?</p>
+                <p className="mt-1">
+                  The image ships without the Docker CLI and{" "}
+                  <code className="rounded bg-white/5 px-1 py-0.5 font-mono text-slate-300">
+                    pg_dump
+                  </code>
+                  /
+                  <code className="rounded bg-white/5 px-1 py-0.5 font-mono text-slate-300">
+                    mysqldump
+                  </code>
+                  . Add the host itself as an SSH server (its LAN IP or{" "}
+                  <code className="rounded bg-white/5 px-1 py-0.5 font-mono text-slate-300">
+                    172.17.0.1
+                  </code>
+                  , not localhost, which is the container) and back up from
+                  there.
+                </p>
+              </div>
+            </div>
             <p className="mt-5 text-center text-sm leading-relaxed text-slate-500">
               Multi-arch image (linux/amd64, linux/arm64). Unraid and TrueNAS
               SCALE templates live in{" "}

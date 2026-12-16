@@ -22,3 +22,43 @@ docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d
 ```
 
    The app shares the Tailscale network namespace (`http://100.x.x.x:3000`). Host port publish is disabled in that mode.
+
+## Bro Space over Cloudflare Tunnel + Access
+
+A [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) gives your LazyBackup an `https://` address without opening a port, and it works behind CGNAT. [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/) then puts a login wall in front of the panel. Only the Bro Space endpoints bypass it, and they authenticate every request themselves (peer Bearer tokens, one-time invite secrets).
+
+**1. Tunnel.** Keep LazyBackup on loopback (`-p 127.0.0.1:3000:3000`) and point `cloudflared` at it:
+
+```yaml
+# cloudflared config.yml
+ingress:
+  - hostname: lb.example.com
+    service: http://localhost:3000   # http://lazybackup:3000 when cloudflared runs in the same compose project
+  - service: http_status:404
+```
+
+Set `AUTH_COOKIE_SECURE=true` and `AUTH_PUBLIC_URL=https://lb.example.com` (passkeys), then put `https://lb.example.com` in Settings → Bro Space as your address so new invites carry it. Leave `AUTH_TRUST_PROXY` unset: Cloudflare keeps a client-sent `X-Forwarded-For` at the front of the header.
+
+**2. Access applications.** Access applies the most specific matching path, so create two self-hosted applications:
+
+| Application | Policy | Covers |
+|---|---|---|
+| `lb.example.com` | **Allow** (your email or identity provider) | The panel, `/api/*` and `/mcp` |
+| `lb.example.com/api/peers/pair`, `lb.example.com/api/peers/agent/*`, `lb.example.com/api/peers/store`, `lb.example.com/api/peers/store/*` | **Bypass** (Everyone) | Bro Space traffic |
+
+| Path | Called by |
+|---|---|
+| `/api/peers/pair` | LazyBro or the friend's LazyBackup when accepting your invite |
+| `/api/peers/agent/*` | LazyBro (mailbox pull, ACK, recall) and a full LazyBackup peer's sync worker |
+| `/api/peers/store`, `/api/peers/store/*` | LazyBro backing up its own folders here, and a full LazyBackup peer using the **direct** transport |
+
+Optionally bypass `/api/health` for uptime checks. Keep the app password set anyway, as a second lock behind Access. Agents and MCP clients cannot complete the Access login: give them an [Access service token](https://developers.cloudflare.com/cloudflare-one/identity/service-tokens/) if the client can send its headers, or reach `/mcp` over your LAN or Tailscale.
+
+**3. Limits to know.**
+
+- **Request bodies are capped at 100 MB** on Cloudflare Free and Pro plans (200 MB Business, 500 MB Enterprise). The default **mailbox** transport works: your friend downloads backups (responses are not capped) and recall uploads are sent in 4 MiB chunks. Two uploads go over the cap and fail:
+  - a LazyBro backing up **its own folders** to you (512 MiB parts),
+  - a full LazyBackup peer using the **direct** transport to reach you (whole archives).
+
+  Use Tailscale for those.
+- **Bot Fight Mode, Browser Integrity Check and WAF challenges** can answer LazyBro (not a browser) with a challenge page. Add a WAF skip rule for `/api/peers/*` if pairing or sync fails with an HTML response.

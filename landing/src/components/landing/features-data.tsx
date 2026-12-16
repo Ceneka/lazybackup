@@ -575,7 +575,7 @@ export const detailedFeatures: readonly DetailedFeature[] = [
 
 export const GITHUB_URL = "https://github.com/Ceneka/lazybackup";
 export const SITE_URL = "https://lazy.zic.ar";
-export const DOCKER_IMAGE = "ghcr.io/ceneka/lazybackup:latest";
+export { DOCKER_IMAGE } from "@/lib/install-commands";
 /** Floating GitHub Release updated by Publish LazyBro (not the repo “latest”). */
 export const LAZYBRO_RELEASE_URL = `${GITHUB_URL}/releases/tag/lazybro`;
 /**

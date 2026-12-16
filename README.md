@@ -54,7 +54,6 @@ docker run -d \
   -p 127.0.0.1:3000:3000 \
   -v lazybackup_data:/app/data \
   -v ./backups:/backups \
-  -v ~/.ssh:/root/.ssh:ro \
   -e DATABASE_URL=file:/app/data/data.db \
   -e BACKUP_STORAGE_PATH=/backups \
   ghcr.io/ceneka/lazybackup:latest
@@ -63,6 +62,10 @@ docker run -d \
 1. Open [http://localhost:3000](http://localhost:3000) and **set an app password**. After that, drop the `127.0.0.1:` prefix if you want to reach it from your LAN.
 2. **Connections → Servers**: add a server with an SSH key and click *Test connection*.
 3. **Backups → New**: pick From and To, choose what to back up, set a schedule.
+
+**Database or Docker volumes on the same machine?** The image has no Docker CLI and no `pg_dump`/`mysqldump`, so add the host itself as an SSH server in step 2 — its LAN IP or the Docker bridge address (`172.17.0.1`), not `localhost`, which is the container — and back up from that server.
+
+SSH keys can be generated in the app (Connections → Servers). To reuse existing keys, mount a dedicated folder read-only (`-v ./lazybackup-ssh:/root/.ssh:ro`), not your whole `~/.ssh`.
 
 Docker Compose, Unraid, TrueNAS and installing from source are covered in the [install guide](./docs/install.md).
 The image is multi-arch (`amd64`, `arm64`). `:latest` follows the
@@ -75,7 +78,7 @@ The image is multi-arch (`amd64`, `arm64`). `:latest` follows the
 - **Schedules and retention.** Cron with timezone support, versioned snapshots that hard-link unchanged files, count or smart daily/weekly/monthly (GFS) retention, and age-based cleanup.
 - **Linked copies (3-2-1).** After each successful run, copy its output to a second destination — local, SSH server, S3 or a friend's disk — with its own retention, history and restore. A failing copy never affects the parent.
 - **Verified archives.** Packed archives are stream-tested before encryption or upload; S3 uploads carry a SHA-256 checksum and are re-checked, and files pushed over SSH are re-hashed on the destination.
-- **Deduplicated storage.** Optional per-backup **Deduplicate storage** stores Docker volumes, database dumps, Git mirrors and folder backups (packed as `.tar.gz`) as content-defined chunks in `.lazybackup-chunks/`, so later runs write only new blocks — works with age encryption and for local, SSH, S3 and Bro Space destinations (not LazyBackup instance backups). Restore and download rebuild the original archive transparently (from Bro Space restore is not implemented yet); unencrypted backups can be reassembled with `jq` + `cat` without LazyBackup ([recovery recipe](./docs/dedup.md#recovering-a-backup-without-lazybackup)).
+- **Deduplicated storage.** Optional per-backup **Deduplicate storage** stores Docker volumes, database dumps, Git mirrors and folder backups (packed as `.tar.gz`) as content-defined chunks in `.lazybackup-chunks/`, so later runs write only new blocks — works with age encryption and for local, SSH, S3 and Bro Space destinations (not LazyBackup instance backups). Restore and download rebuild the original archive transparently (from Bro Space by recalling the needed packs from your friend); unencrypted backups can be reassembled with `jq` + `cat` without LazyBackup ([recovery recipe](./docs/dedup.md#recovering-a-backup-without-lazybackup)).
 - **Bandwidth limit.** Optional per-backup cap in MB/s so a run does not saturate your upload link; restores are never throttled.
 - **Cancel and time limits.** Stop a hung or unwanted run from History, or set an optional per-backup run time limit; cancelled runs fail cleanly without paging, and SSH keepalives fail a blackholed transfer instead of hanging.
 - **Prometheus metrics.** `GET /api/metrics` exposes backup health (last run, failures, overdue, sizes) in Prometheus text format for alerting.

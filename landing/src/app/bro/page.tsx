@@ -5,6 +5,7 @@ import { BroHeroDiagram } from "@/components/landing/bro/bro-hero-diagram";
 import { CopyShareLink } from "@/components/landing/bro/copy-share-link";
 import { LAZYBRO_APP_BUILDS } from "@/components/landing/bro/downloads";
 import {
+  GITHUB_URL,
   LAZYBRO_RELEASE_URL,
   OG_IMAGE,
   SITE_URL,
@@ -293,7 +294,30 @@ export default function BroPage() {
             No accounts, no cloud relay. The invite carries your address and a
             one-time pairing secret; after that the two sides talk directly.
           </SectionHeading>
-          <ol className="mt-12 grid gap-5 lg:grid-cols-3">
+          <div className="mt-10 rounded-2xl border border-amber-400/20 bg-amber-400/[0.04] px-5 py-4 text-sm leading-relaxed text-slate-300">
+            <p>
+              <span className="font-medium text-amber-200">Before step 1:</span>{" "}
+              LazyBro dials your LazyBackup, so it needs an address your friend
+              can reach: an HTTPS URL or Tailscale. Behind CGNAT, or only on
+              localhost? Set that up first, then put the address in Settings →
+              Bro Space so the invite carries it.
+            </p>
+            <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+              <a
+                href={`${GITHUB_URL}/blob/main/docs/bro-space.md#bro-space--tailscale-cgnat`}
+                className="font-medium text-emerald-300 underline-offset-4 hover:underline"
+              >
+                Tailscale guide →
+              </a>
+              <a
+                href={`${GITHUB_URL}/blob/main/docs/bro-space.md#bro-space-over-cloudflare-tunnel--access`}
+                className="font-medium text-emerald-300 underline-offset-4 hover:underline"
+              >
+                Cloudflare Tunnel guide →
+              </a>
+            </p>
+          </div>
+          <ol className="mt-8 grid gap-5 lg:grid-cols-3">
             {steps.map((step) => (
               <li
                 key={step.n}
