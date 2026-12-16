@@ -47,7 +47,7 @@ mock.module('@/lib/db', () => ({
   },
 }));
 
-const recall = await import('@/lib/peer/recall');
+const recall = { ...(await import('@/lib/peer/recall')) }; // copy: Bun patches the live namespace when mocked
 const { buildRestoreSnapshot } = await import('./restore-snapshot');
 const {
   resolveLocalRestoreArtifact,

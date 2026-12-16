@@ -1,4 +1,7 @@
-import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { createClient } from '@libsql/client';
+import { drizzle } from 'drizzle-orm/libsql';
+import * as dbSchema from '@/lib/db/schema';
 import { createHash } from 'crypto';
 import * as fs from 'fs/promises';
 import * as os from 'os';
@@ -19,9 +22,19 @@ process.env.DATABASE_URL = `file:${path.join(root, 'data.db')}`;
 process.env.BACKUP_STORAGE_PATH = storageRoot;
 delete process.env.ALLOW_ARBITRARY_LOCAL_PATHS;
 
+// Own client + mocked `@/lib/db` (same pattern as the other real-DB tests):
+// in a non-isolated `bun test` the shared singleton may already point at
+// another file's database or be closed by it.
+const realDbExports = { ...(await import('@/lib/db')) };
+const dbClient = createClient({ url: process.env.DATABASE_URL!, timeout: 5000 });
+const db = drizzle(dbClient, { schema: dbSchema });
+mock.module('@/lib/db', () => ({ db }));
+afterAll(() => {
+  mock.module('@/lib/db', () => realDbExports);
+  dbClient.close();
+});
 const { runMigration } = await import('@/lib/db/migrate');
 await runMigration();
-const { db } = await import('@/lib/db');
 const {
   ageKeys,
   backupConfigs,

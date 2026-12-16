@@ -1,7 +1,9 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { NextRequest } from 'next/server';
-import * as realPairing from '@/lib/peer/pairing';
-import * as realInventory from '@/lib/peer/inventory';
+// Snapshot before mocking: Bun patches a mocked module's namespace in place,
+// so restoring the imported namespace would keep the mock for later files.
+const realInventory = { ...(await import('@/lib/peer/inventory')) };
+const realPairing = { ...(await import('@/lib/peer/pairing')) };
 
 let authorized = true;
 let reported: Array<{ peerId: string; objects: unknown[] }> = [];

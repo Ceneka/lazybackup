@@ -24,7 +24,7 @@ process.env.DATABASE_URL = `file:${dbPath}`;
 const client = createClient({ url: `file:${dbPath}` });
 const testDb = drizzle(client, { schema });
 
-const realNotify = await import('@/lib/notify/failure-webhook');
+const realNotify = { ...(await import('@/lib/notify/failure-webhook')) }; // copy: Bun patches the live namespace when mocked
 const notifyCalls: Array<{
   historyId: string;
   errorMessage: string;

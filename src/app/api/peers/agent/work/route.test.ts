@@ -1,9 +1,11 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { NextRequest } from 'next/server';
-import * as realPairing from '@/lib/peer/pairing';
-import * as realRecall from '@/lib/peer/recall';
-import * as realRetention from '@/lib/peer/retention';
-import * as realStaging from '@/lib/peer/staging';
+// Snapshot before mocking: Bun patches a mocked module's namespace in place,
+// so restoring the imported namespace would keep the mock for later files.
+const realStaging = { ...(await import('@/lib/peer/staging')) };
+const realRetention = { ...(await import('@/lib/peer/retention')) };
+const realRecall = { ...(await import('@/lib/peer/recall')) };
+const realPairing = { ...(await import('@/lib/peer/pairing')) };
 
 let authorized = true;
 let peerRow: Record<string, unknown> = {};
