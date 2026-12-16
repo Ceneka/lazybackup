@@ -7,7 +7,7 @@ import { promisify } from 'util';
 import { expandLocalPath, instanceDataDir } from '@/lib/backup/local-paths';
 import { writeTemporarySshIdentityFile } from '@/lib/ssh';
 import { packGitMirrorTar } from './mirror-tar';
-import { sshGitEnv } from './ssh-env';
+import { sshGitEnv, withoutRepoGitEnv } from './ssh-env';
 
 const execFileAsync = promisify(execFile);
 
@@ -196,7 +196,7 @@ async function runGit(
   const timeoutMs = options.timeoutMs ?? GIT_DEFAULT_TIMEOUT_MS;
   try {
     const { stdout, stderr } = await execFileAsync('git', args, {
-      env: options.env,
+      env: withoutRepoGitEnv(options.env ?? process.env),
       cwd: options.cwd,
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,

@@ -13,6 +13,7 @@
  *   bun run scripts/bench-git-mirror-dedup.ts [repoPath ...]
  */
 import { execFile } from 'child_process';
+import { withoutRepoGitEnv } from '../src/lib/git/ssh-env';
 import { createReadStream, promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
@@ -33,6 +34,8 @@ async function run(
 ): Promise<{ stdout: string; stderr: string }> {
   const { stdout, stderr } = await execFileAsync(command, args, {
     maxBuffer: 64 * 1024 * 1024,
+    // Never inherit GIT_DIR & co. from a calling git hook.
+    env: withoutRepoGitEnv(process.env),
     ...options,
   });
   return { stdout: stdout || '', stderr: stderr || '' };

@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -19,6 +20,7 @@ import {
   withGitMirrorLock,
   type ParsedGitUrl,
 } from './mirror';
+import { withoutRepoGitEnv } from './ssh-env';
 
 // Real git processes: give loaded CI hosts room beyond the 5 s default.
 setDefaultTimeout(30_000);
@@ -32,6 +34,9 @@ function localParseUrl(url: string): ParsedGitUrl {
 function runGit(cwd: string | null, args: string[]): string {
   return execFileSync('git', args, {
     ...(cwd ? { cwd } : {}),
+    // Never inherit GIT_DIR & co. (set inside git hooks such as pre-push):
+    // they would point init/commit/config at the real repository.
+    env: withoutRepoGitEnv(process.env),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
@@ -93,6 +98,29 @@ describe('git mirror cache key', () => {
 });
 
 describe('persistent Git mirror', () => {
+  test('an inherited GIT_DIR (git hooks export it) never redirects git to another repo', async () => {
+    const root = makeTempDir('lb-git-envleak-');
+    const decoy = path.join(root, 'decoy.git');
+    runGit(null, ['init', '--quiet', '--bare', decoy]);
+    const decoyConfigBefore = readFileSync(path.join(decoy, 'config'), 'utf8');
+    const previous = process.env.GIT_DIR;
+    process.env.GIT_DIR = decoy;
+    try {
+      const upstream = initUpstream(path.join(root, 'upstream'), 'leak\n');
+      const cacheDir = path.join(root, 'cache');
+      const packed = await packGitMirror(packOptions(upstream.url, cacheDir));
+      expect(packed.refCount).toBe(1);
+      expect(
+        runGit(null, ['--git-dir', mirrorDirFor(cacheDir, upstream.url), 'rev-parse', 'HEAD'])
+      ).toBe(upstream.sha);
+    } finally {
+      if (previous === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = previous;
+    }
+    expect(readFileSync(path.join(decoy, 'config'), 'utf8')).toBe(decoyConfigBefore);
+    expect(runGit(null, ['--git-dir', decoy, 'for-each-ref'])).toBe('');
+  });
+
   test('first run clones, next run fetches incrementally and sees new commits', async () => {
     const root = makeTempDir('lb-git-cache-');
     const upstream = initUpstream(path.join(root, 'upstream'), 'hello\n');
