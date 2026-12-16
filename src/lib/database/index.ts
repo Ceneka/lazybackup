@@ -1309,11 +1309,18 @@ export async function packDatabaseDumpRemote(options: {
 
 export async function restoreDatabaseLocal(
   conn: DatabaseConnection,
-  archiveFilePath: string
+  archiveFilePath: string,
+  options?: { signal?: AbortSignal }
 ): Promise<{ stdout: string; stderr: string }> {
+  options?.signal?.throwIfAborted();
   if (conn.engine === 'sqlite') {
     const cmd = buildRestoreDatabaseCommand(conn, archiveFilePath);
-    const result = await runArgv(['/bin/sh', '-c', cmd], { ...process.env });
+    const result = await runArgv(
+      ['/bin/sh', '-c', cmd],
+      { ...process.env },
+      undefined,
+      options?.signal
+    );
     if (result.code !== 0) {
       throw new Error(
         `Failed to restore database ${conn.database}: ${(result.stderr || result.stdout).trim()}`
@@ -1324,7 +1331,7 @@ export async function restoreDatabaseLocal(
   if (conn.client === 'docker') {
     const result = await withLocalPasswordFile(conn, async (passwordFile) => {
       const cmd = buildRestoreDatabaseCommand(conn, archiveFilePath, { passwordFile });
-      return runArgv(['/bin/sh', '-c', cmd], { ...process.env });
+      return runArgv(['/bin/sh', '-c', cmd], { ...process.env }, undefined, options?.signal);
     });
     if (result.code !== 0) {
       throw new Error(
@@ -1340,7 +1347,9 @@ export async function restoreDatabaseLocal(
   // from the environment (PGPASSWORD / MYSQL_PWD), never argv.
   const result = await runArgv(
     ['/bin/sh', '-c', buildRestoreDatabaseCommand(conn, archiveFilePath)],
-    localPasswordEnv(conn)
+    localPasswordEnv(conn),
+    undefined,
+    options?.signal
   );
   if (result.code !== 0) {
     throw new Error(
@@ -1355,13 +1364,19 @@ export async function restoreDatabaseLocal(
  * dependency of local database restores; if the binary is missing, skip the
  * pre-check (the streamed remote command still propagates decompressor errors).
  */
-async function assertLocalGzipArchive(filePath: string): Promise<void> {
+async function assertLocalGzipArchive(
+  filePath: string,
+  signal?: AbortSignal
+): Promise<void> {
+  signal?.throwIfAborted();
   try {
-    await execFileAsync('gzip', ['-t', filePath]);
+    await execFileAsync('gzip', ['-t', filePath], signal ? { signal } : undefined);
   } catch (error) {
+    signal?.throwIfAborted();
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
     throw new Error('archive failed the gzip integrity check');
   }
+  signal?.throwIfAborted();
 }
 
 /**
@@ -1385,8 +1400,10 @@ export async function restoreDatabaseRemote(options: {
 }): Promise<{ stderr: string }> {
   const { ssh, conn, inputPath, target } = options;
   try {
+    options.signal?.throwIfAborted();
     if (conn.engine !== 'sqlite') {
-      await assertLocalGzipArchive(inputPath);
+      await assertLocalGzipArchive(inputPath, options.signal);
+      options.signal?.throwIfAborted();
     }
     const streamed =
       conn.engine === 'sqlite'

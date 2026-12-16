@@ -5,16 +5,34 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import * as schema from '@/lib/db/schema';
+import { subscribeBackupEvents } from '@/lib/events/backup-events';
+import {
+  getLiveLogSnapshot,
+  resetLiveLogForTests,
+} from '@/lib/events/run-live-log';
 import { PeerRecallPendingError } from '@/lib/peer/recall-pending';
 import {
+  PENDING_RESTORE_RESULT_MAX_ENTRIES,
   INTERRUPTED_RESTORE_MESSAGE,
   discardRestoreRun,
   finishRestoreRun,
+  getPendingRestoreResult,
   markInterruptedRestoreRuns,
+  pendingRestoreResultCountForTests,
+  rememberPendingRestoreResult,
+  resetPendingRestoreResultsForTests,
+  startRestoreJob,
   startRestoreRun,
   withRestoreRun,
+  type PendingRestoreResult,
   type RestoreRunDb,
 } from './restore-runs';
+import {
+  activeRestoreCount,
+  cancelRestore,
+  isRestoreActive,
+  resetRestoreControlForTests,
+} from './restore-control';
 import { LOG_OUTPUT_MAX_CHARS } from './log-cap';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-restore-runs-'));
@@ -30,6 +48,23 @@ const target = {
   volume: null,
   retargeted: true,
 };
+
+function pendingResult(id: string, now: Date): PendingRestoreResult {
+  return {
+    id,
+    historyId: 'h-1',
+    configId: 'cfg-1',
+    sourceType: 'path',
+    target,
+    startTime: now,
+    endTime: now,
+    status: 'waiting',
+    errorMessage: null,
+    triggeredBy: 'session',
+    recallId: `recall-${id}`,
+    message: 'Waiting',
+  };
+}
 
 beforeAll(async () => {
   await client.execute(`
@@ -286,5 +321,240 @@ describe('markInterruptedRestoreRuns', () => {
 
   test('is a no-op when nothing is running', async () => {
     expect(await markInterruptedRestoreRuns({ database })).toBe(0);
+  });
+});
+
+describe('pending restore results', () => {
+  test('are remembered for an hour and then expire', () => {
+    resetPendingRestoreResultsForTests();
+    const now = new Date('2026-12-16T10:00:00.000Z');
+    rememberPendingRestoreResult(
+      'restore-pending',
+      {
+        id: 'restore-pending',
+        historyId: 'h-1',
+        configId: 'cfg-1',
+        sourceType: 'path',
+        target,
+        startTime: now,
+        endTime: now,
+        status: 'waiting',
+        errorMessage: null,
+        triggeredBy: 'session',
+        recallId: 'recall-1',
+        message: 'Waiting',
+      },
+      { now }
+    );
+    expect(
+      getPendingRestoreResult('restore-pending', {
+        now: new Date(now.getTime() + 30 * 60 * 1000),
+      })?.recallId
+    ).toBe('recall-1');
+    expect(
+      getPendingRestoreResult('restore-pending', {
+        now: new Date(now.getTime() + 61 * 60 * 1000),
+      })
+    ).toBeNull();
+    resetPendingRestoreResultsForTests();
+  });
+
+  test('purges expired entries when remembering a new result', () => {
+    resetPendingRestoreResultsForTests();
+    const now = new Date('2026-12-16T10:00:00.000Z');
+    rememberPendingRestoreResult('expired-1', pendingResult('expired-1', now), {
+      now,
+      ttlMs: 1000,
+    });
+    rememberPendingRestoreResult('expired-2', pendingResult('expired-2', now), {
+      now,
+      ttlMs: 1000,
+    });
+    expect(pendingRestoreResultCountForTests()).toBe(2);
+
+    const later = new Date(now.getTime() + 2000);
+    rememberPendingRestoreResult('fresh', pendingResult('fresh', later), {
+      now: later,
+      ttlMs: 60_000,
+    });
+    expect(pendingRestoreResultCountForTests()).toBe(1);
+    expect(getPendingRestoreResult('fresh', { now: later })).not.toBeNull();
+    expect(
+      getPendingRestoreResult('expired-1', { now: later })
+    ).toBeNull();
+    resetPendingRestoreResultsForTests();
+  });
+
+  test('caps the cache and evicts the oldest entries', () => {
+    resetPendingRestoreResultsForTests();
+    const now = new Date('2026-12-16T10:00:00.000Z');
+    const total = PENDING_RESTORE_RESULT_MAX_ENTRIES + 5;
+    for (let i = 0; i < total; i += 1) {
+      const id = `pending-${i}`;
+      rememberPendingRestoreResult(id, pendingResult(id, now), { now });
+    }
+    expect(pendingRestoreResultCountForTests()).toBe(
+      PENDING_RESTORE_RESULT_MAX_ENTRIES
+    );
+    expect(getPendingRestoreResult('pending-0', { now })).toBeNull();
+    expect(getPendingRestoreResult('pending-4', { now })).toBeNull();
+    expect(getPendingRestoreResult('pending-5', { now })).not.toBeNull();
+    expect(
+      getPendingRestoreResult(`pending-${total - 1}`, { now })
+    ).not.toBeNull();
+    resetPendingRestoreResultsForTests();
+  });
+
+  test('synchronous jobs can skip remembering a pending recall result', async () => {
+    resetPendingRestoreResultsForTests();
+    const job = await startRestoreJob(
+      {
+        historyId: 'h-sync-pending',
+        configId: 'cfg-2',
+        sourceType: 'path',
+        target,
+        database,
+      },
+      async () => {
+        throw new PeerRecallPendingError('recall-sync');
+      },
+      { rememberPending: false }
+    );
+    await expect(job.done).rejects.toBeInstanceOf(PeerRecallPendingError);
+    expect(job.restoreId).not.toBeNull();
+    expect(getPendingRestoreResult(job.restoreId as string)).toBeNull();
+    expect(pendingRestoreResultCountForTests()).toBe(0);
+    expect(await row(job.restoreId as string)).toBeUndefined();
+  });
+});
+
+describe('restore job lifecycle cleanup', () => {
+  test('a cancelled job that surfaces a pending recall fails as cancelled, not waiting', async () => {
+    resetPendingRestoreResultsForTests();
+    resetRestoreControlForTests();
+    let markStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const job = await startRestoreJob(
+      {
+        historyId: 'h-cancel',
+        configId: 'cfg-2',
+        sourceType: 'path',
+        target,
+        database,
+        triggeredBy: 'session',
+      },
+      async ({ signal }) => {
+        markStarted?.();
+        await new Promise<never>((_, reject) => {
+          if (signal.aborted) {
+            reject(new PeerRecallPendingError('recall-cancelled'));
+            return;
+          }
+          signal.addEventListener(
+            'abort',
+            () => reject(new PeerRecallPendingError('recall-cancelled')),
+            { once: true }
+          );
+        });
+        throw new Error('unreachable');
+      }
+    );
+    await started;
+    expect(job.restoreId).not.toBeNull();
+    expect(cancelRestore(job.restoreId as string)).toBe(true);
+    await expect(job.done).rejects.toThrow('Cancelled by user');
+
+    const stored = await row(job.restoreId as string);
+    expect(stored?.status).toBe('failed');
+    expect(stored?.error_message).toBe('Cancelled by user');
+    expect(getPendingRestoreResult(job.restoreId as string)).toBeNull();
+    expect(isRestoreActive(job.restoreId as string)).toBe(false);
+    expect(activeRestoreCount()).toBe(0);
+    expect(getLiveLogSnapshot('restore', job.restoreId as string)).toBeNull();
+    resetRestoreControlForTests();
+  });
+
+  test('a failing runner records failed and releases live log, control and onFinally', async () => {
+    resetLiveLogForTests();
+    resetRestoreControlForTests();
+    let onFinallyCalls = 0;
+    const job = await startRestoreJob(
+      {
+        historyId: 'h-fail',
+        configId: 'cfg-2',
+        sourceType: 'path',
+        target,
+        database,
+      },
+      async ({ restoreId, onLog, onPhase }) => {
+        expect(restoreId).not.toBeNull();
+        onPhase('restoring');
+        onLog('Restoring path…\n');
+        throw new Error('disk full');
+      },
+      {
+        onFinally: () => {
+          onFinallyCalls += 1;
+        },
+      }
+    );
+    await expect(job.done).rejects.toThrow('disk full');
+    const id = job.restoreId as string;
+    const stored = await row(id);
+    expect(stored?.status).toBe('failed');
+    expect(stored?.error_message).toBe('disk full');
+    expect(String(stored?.log_output)).toContain('Restoring path');
+    expect(isRestoreActive(id)).toBe(false);
+    expect(activeRestoreCount()).toBe(0);
+    expect(getLiveLogSnapshot('restore', id)).toBeNull();
+    expect(onFinallyCalls).toBe(1);
+    resetLiveLogForTests();
+    resetRestoreControlForTests();
+  });
+
+  test('a throwing event listener never breaks a restore job or leaks its row', async () => {
+    const errors = spyOn(console, 'error').mockImplementation(() => {});
+    const unsub = subscribeBackupEvents((event) => {
+      if (event.type === 'restore.started' || event.type === 'restore.finished') {
+        throw new Error('sse listener blew up');
+      }
+    });
+    resetRestoreControlForTests();
+    let onFinallyCalls = 0;
+    try {
+      const job = await startRestoreJob(
+        {
+          historyId: 'h-listener',
+          configId: 'cfg-2',
+          sourceType: 'path',
+          target,
+          database,
+        },
+        async ({ onLog }) => {
+          onLog('restored\n');
+          return { log: 'restored' };
+        },
+        {
+          onFinally: () => {
+            onFinallyCalls += 1;
+          },
+        }
+      );
+      await expect(job.done).resolves.toEqual({ log: 'restored' });
+      const id = job.restoreId as string;
+      expect((await row(id))?.status).toBe('success');
+      expect(isRestoreActive(id)).toBe(false);
+      expect(activeRestoreCount()).toBe(0);
+      expect(getLiveLogSnapshot('restore', id)).toBeNull();
+      expect(onFinallyCalls).toBe(1);
+      expect(errors).toHaveBeenCalled();
+    } finally {
+      unsub();
+      errors.mockRestore();
+      resetRestoreControlForTests();
+      resetLiveLogForTests();
+    }
   });
 });

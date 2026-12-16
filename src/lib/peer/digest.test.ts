@@ -14,6 +14,16 @@ describe('artifact digest', () => {
     await fs.writeFile(file, data);
     try {
       expect(await sha256File(file)).toBe(sha256Buffer(data));
+    const aborted = new AbortController();
+    aborted.abort(new Error('cancelled hash'));
+    await expect(
+      sha256File(file, { signal: aborted.signal })
+    ).rejects.toThrow('cancelled hash');
+    await expect(
+      assertFileSha256(file, sha256Buffer(data), 'restore artifact', {
+        signal: aborted.signal,
+      })
+    ).rejects.toThrow('cancelled hash');
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

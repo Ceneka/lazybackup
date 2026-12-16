@@ -88,6 +88,34 @@ describe('restoreDockerVolume exit status', () => {
 });
 
 describe('restoreDockerVolume archive safety', () => {
+  test('honors an aborted signal before touching the host', async () => {
+    const commands: string[] = [];
+    const ssh = fakeSsh(commands);
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-docker-test-'));
+    const inputPath = path.join(tmpDir, 'vol.tar.gz');
+    await writeTarGz(inputPath, [
+      { header: { name: 'data/file.txt' }, body: 'ok' },
+    ]);
+    const controller = new AbortController();
+    controller.abort(new Error('cancelled restore'));
+
+    try {
+      await expect(
+        restoreDockerVolume({
+          ssh: ssh as never,
+          volumeName: 'vol',
+          inputPath,
+          target,
+          signal: controller.signal,
+          spawnImpl: () => new FakeChild() as unknown as StreamChildProcess,
+        })
+      ).rejects.toThrow('cancelled restore');
+      expect(commands).toEqual([]);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   test('rejects an absolute symlink target before streaming or touching the host', async () => {
     const commands: string[] = [];
     const ssh = fakeSsh(commands);

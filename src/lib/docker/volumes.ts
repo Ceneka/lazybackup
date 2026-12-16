@@ -274,10 +274,16 @@ export class DockerVolumeArchiveError extends Error {
  * Extraction is not transactional, so the caller reports a mid-stream failure
  * as "partially restored".
  */
-async function assertSafeDockerVolumeArchive(archivePath: string): Promise<void> {
+async function assertSafeDockerVolumeArchive(
+  archivePath: string,
+  signal?: AbortSignal
+): Promise<void> {
+  signal?.throwIfAborted();
   try {
-    await assertSafeTarGzArchiveStreaming(archivePath);
+    await assertSafeTarGzArchiveStreaming(archivePath, { signal });
+    signal?.throwIfAborted();
   } catch (error) {
+    if (signal?.aborted) throw error;
     throw new DockerVolumeArchiveError(
       `archive failed the safe-extract check: ${
         error instanceof Error ? error.message : String(error)
@@ -302,7 +308,9 @@ export async function restoreDockerVolume(options: {
   const { ssh, volumeName, inputPath, target } = options;
   assertValidDockerVolumeName(volumeName);
   // Always validate here (not in a caller) so no future caller can skip it.
-  await assertSafeDockerVolumeArchive(inputPath);
+  options.signal?.throwIfAborted();
+  await assertSafeDockerVolumeArchive(inputPath, options.signal);
+  options.signal?.throwIfAborted();
   await assertDockerAvailable(ssh);
 
   try {
@@ -536,7 +544,9 @@ export async function restoreDockerVolumeLocal(
   }
 ): Promise<{ stderr: string }> {
   assertValidDockerVolumeName(volumeName);
-  await assertSafeDockerVolumeArchive(localTarPath);
+  options?.signal?.throwIfAborted();
+  await assertSafeDockerVolumeArchive(localTarPath, options?.signal);
+  options?.signal?.throwIfAborted();
   await assertLocalDockerAvailable(options?.runShell ?? execLocalSh);
 
   try {

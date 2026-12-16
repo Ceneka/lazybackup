@@ -75,8 +75,10 @@ export async function encryptLocalFile(
 export async function decryptLocalFile(
   inputPath: string,
   identities: string | string[],
-  outPath?: string
+  outPath?: string,
+  options?: { signal?: AbortSignal }
 ): Promise<{ outPath: string; bytesOut: number }> {
+  options?.signal?.throwIfAborted();
   const dest =
     outPath ??
     path.join(
@@ -86,6 +88,6 @@ export async function decryptLocalFile(
   if (dest === inputPath) {
     throw new Error('Decrypt output path must differ from input');
   }
-  const result = await decryptFileToPath(inputPath, dest, identities);
+  const result = await decryptFileToPath(inputPath, dest, identities, options);
   return { outPath: dest, ...result };
 }

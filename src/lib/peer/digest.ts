@@ -5,12 +5,27 @@ export function sha256Buffer(data: Buffer | Uint8Array): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
-export async function sha256File(filePath: string): Promise<string> {
+export async function sha256File(
+  filePath: string,
+  options?: { signal?: AbortSignal }
+): Promise<string> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   const hash = createHash('sha256');
   const stream = createReadStream(filePath);
-  for await (const chunk of stream) {
-    hash.update(chunk);
+  const onAbort = () => {
+    stream.destroy(signal?.reason instanceof Error ? signal.reason : new Error('Aborted'));
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    for await (const chunk of stream) {
+      signal?.throwIfAborted();
+      hash.update(chunk);
+    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
+  signal?.throwIfAborted();
   return hash.digest('hex');
 }
 
@@ -32,10 +47,13 @@ export function timingSafeEqualHex(a: string, b: string): boolean {
 export async function assertFileSha256(
   filePath: string,
   expectedHex: string | null | undefined,
-  label = 'artifact'
+  label = 'artifact',
+  options?: { signal?: AbortSignal }
 ): Promise<void> {
+  options?.signal?.throwIfAborted();
   if (!expectedHex?.trim()) return;
-  const actual = await sha256File(filePath);
+  const actual = await sha256File(filePath, { signal: options?.signal });
+  options?.signal?.throwIfAborted();
   if (!timingSafeEqualHex(actual, expectedHex)) {
     throw new Error(
       `${label} SHA-256 mismatch: expected ${expectedHex.trim().toLowerCase()}, got ${actual}`

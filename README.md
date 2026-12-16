@@ -82,7 +82,7 @@ The image is multi-arch (`amd64`, `arm64`). `:latest` follows the
 - **Bandwidth limit.** Optional per-backup cap in MB/s so a run does not saturate your upload link; restores are never throttled.
 - **Cancel and time limits.** Stop a hung or unwanted run from History, or set an optional per-backup run time limit; cancelled runs fail cleanly without paging, and SSH keepalives fail a blackholed transfer instead of hanging.
 - **Prometheus metrics.** `GET /api/metrics` exposes backup health (last run, failures, overdue, sizes) in Prometheus text format for alerting.
-- **One-click restore.** Restore paths, volumes, databases and Git mirrors from History, back to the source or onto a different host.
+- **One-click restore.** Restore paths, volumes, databases and Git mirrors from History, back to the source or onto a different host — as a background job with live log, current phase, and cancel.
 - **Encryption.** Optional [age](https://age-encryption.org) encryption with a key vault and recovery recipients.
 - **Bro Space.** Swap encrypted backup space with a friend using [LazyBro](./bro/) or another LazyBackup.
 - **Alerts and agents.** Failure webhooks (Discord, Telegram, ntfy, Slack…), Healthchecks-style success pings, and an MCP server for Claude, Cursor and other agents.

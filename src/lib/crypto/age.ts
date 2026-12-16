@@ -108,16 +108,22 @@ export async function encryptFileToPath(
 export async function decryptFileToPath(
   inputPath: string,
   outPath: string,
-  identities: string | string[]
+  identities: string | string[],
+  options?: { signal?: AbortSignal }
 ): Promise<{ bytesOut: number }> {
+  options?.signal?.throwIfAborted();
   const decrypter = makeDecrypter(normalizeIdentities(identities));
   const inputWeb = Readable.toWeb(createReadStream(inputPath)) as ReadableStream<Uint8Array>;
   const plainWeb = await decrypter.decrypt(inputWeb);
   try {
-    await pipeline(
-      Readable.fromWeb(plainWeb as never),
-      createWriteStream(outPath, { mode: 0o600 })
-    );
+    const out = createWriteStream(outPath, { mode: 0o600 });
+    if (options?.signal) {
+      await pipeline(Readable.fromWeb(plainWeb as never), out, {
+        signal: options.signal,
+      });
+    } else {
+      await pipeline(Readable.fromWeb(plainWeb as never), out);
+    }
     await fs.chmod(outPath, 0o600);
   } catch (error) {
     await fs.unlink(outPath).catch(() => {});

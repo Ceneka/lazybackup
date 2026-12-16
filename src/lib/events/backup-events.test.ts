@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { emitBackupEvent, subscribeBackupEvents, type BackupEvent } from './backup-events';
 
 function sample(overrides: Partial<BackupEvent> = {}): BackupEvent {
@@ -42,5 +42,24 @@ describe('backup-events', () => {
     expect(b).toEqual([event]);
     unsubA();
     unsubB();
+  });
+
+  test('a throwing subscriber does not stop other subscribers or the emitter', () => {
+    const errors = spyOn(console, 'error').mockImplementation(() => {});
+    const received: BackupEvent[] = [];
+    const unsubBad = subscribeBackupEvents(() => {
+      throw new Error('sse listener failed');
+    });
+    const unsubGood = subscribeBackupEvents((e) => received.push(e));
+    try {
+      const event = sample({ historyId: 'h3' });
+      expect(() => emitBackupEvent(event)).not.toThrow();
+      expect(received).toEqual([event]);
+      expect(errors).toHaveBeenCalled();
+    } finally {
+      unsubBad();
+      unsubGood();
+      errors.mockRestore();
+    }
   });
 });

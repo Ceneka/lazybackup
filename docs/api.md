@@ -44,9 +44,30 @@ ends failed with `Cancelled by user`, no failure webhook fires, and a linked cop
 not run. Runs also stop on their own when the backup's optional `runTimeoutMinutes` (1–10080) is exceeded;
 that failure *does* fire the failure webhook.
 
-Restore attempts are recorded. `POST /api/history/:id/restore` (and MCP `restore_history`) returns a
-`restoreId`; `GET /api/restores?configId=&historyId=&limit=` lists attempts newest first without the
-log, and `GET /api/restores/:id` returns one attempt including its capped `logOutput`.
+Restore attempts are recorded. `POST /api/history/:id/restore` validates synchronously (confirm,
+permissions, normalized target, retarget preflight, DB/volume names, and a `409` when a restore of
+that run/config is already active or a backup is running) and, by default, starts an asynchronous
+job: it answers `202 { restoreId, status: "running" }`. Pass `?wait=1` (or `wait: true` in the body)
+to await the job and get the previous synchronous response (`200 { success, ..., log, restoreId }`,
+or the usual error/202 recall responses). A synchronous wait request is still cancellable.
+
+`GET /api/restores?configId=&historyId=&limit=` lists attempts newest first without the log.
+`GET /api/restores/:id` returns one attempt including its capped `logOutput`; while it is `running`
+with a live buffer, `logOutput` is the live text and `liveLog: true` (plus `livePhase`). If a Bro
+Space recall is still pending, the placeholder row is dropped and the detail endpoint returns `200`
+with the remembered waiting result (`status: "waiting"`, `recallId`, `message`; kept in memory for
+1 hour). `POST /api/restores/:id/cancel` aborts a job active in this process (`200 { cancelled: true }`;
+`404` when it is not active here and `409` when it already finished); the row ends `failed` with
+`Cancelled by user` and its log warns that the target may be partially modified.
+
+`GET /api/events` is an SSE stream of `backup.started|finished`, `restore.started|finished` and
+throttled `run.progress` events (`{ kind: "backup"|"restore", id, configId, phase?, logAppend?, at }`;
+at most one per second per run and ≤16 KiB of new log per event). While a backup is `running`,
+`GET /api/history/:id` similarly serves its live `logOutput` with `liveLog: true` and `livePhase`.
+
+MCP `restore_history` stays synchronous by default and accepts `wait: false` to return
+`{ restoreId, status: "running" }`; `cancel_restore` (same permission gate as `cancel_run`) cancels a
+running restore.
 
 History rows (`GET /api/history`, `GET /api/history/:id` and the MCP history tools) include the retry
 lifecycle of failed scheduled runs: `retryState` (`pending` / `scheduled` / `recovered` / `exhausted`

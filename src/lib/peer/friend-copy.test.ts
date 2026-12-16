@@ -13,9 +13,11 @@ import {
   peerObjectKeyFromArtifactPath,
   RECALL_CLOSE_HINT_AFTER_MS,
   RECALL_MAX_POLL_MS,
+  recallWaitClock,
   resolveFriendName,
   resolvePeer,
   restorePreflightCopy,
+  restoreRecallPollPayload,
   restoreStages,
   restoreWaitingCopy,
   shouldStopRecallPolling,
@@ -173,6 +175,31 @@ describe('restore stages and waiting copy', () => {
   test('polling stops at the max instead of forever', () => {
     expect(shouldStopRecallPolling(RECALL_MAX_POLL_MS - 1)).toBe(false)
     expect(shouldStopRecallPolling(RECALL_MAX_POLL_MS)).toBe(true)
+  })
+
+  test('recall retry polls use wait:true on a copy of the payload', () => {
+    const payload = { id: 'h1', allowRetarget: false }
+    const polled = restoreRecallPollPayload(payload)
+    expect(polled).toEqual({ id: 'h1', allowRetarget: false, wait: true })
+    expect(payload).toEqual({ id: 'h1', allowRetarget: false })
+    expect(polled).not.toBe(payload)
+  })
+
+  test('repeated waiting results never reset the recall wait clock', () => {
+    const started = recallWaitClock({ waiting: false, startedAt: null, now: 1_000 })
+    expect(started).toEqual({ startedAt: 1_000, reset: true })
+    const repeated = recallWaitClock({
+      waiting: true,
+      startedAt: started.startedAt,
+      now: 5_000,
+    })
+    expect(repeated).toEqual({ startedAt: 1_000, reset: false })
+    const restarted = recallWaitClock({
+      waiting: false,
+      startedAt: started.startedAt,
+      now: 5_000,
+    })
+    expect(restarted).toEqual({ startedAt: 5_000, reset: true })
   })
 
   test('elapsed time formats as mm:ss', () => {

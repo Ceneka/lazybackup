@@ -266,6 +266,26 @@ describe('assertSafeTarGzArchiveStreaming', () => {
     }
   });
 
+  test('honors an aborted signal before reading the archive', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tar-abort-'));
+    const archive = path.join(root, 'ok.tar.gz');
+    const controller = new AbortController();
+    controller.abort(new Error('cancelled validation'));
+    try {
+      await writeTarGz(archive, [
+        { header: { type: 'file', name: 'app/data.txt' }, body: 'ok' },
+      ]);
+      await expect(
+        assertSafeTarGzArchiveStreaming(archive, { signal: controller.signal })
+      ).rejects.toThrow('cancelled validation');
+      await expect(
+        assertSafeTarGzArchive(archive, { signal: controller.signal })
+      ).rejects.toThrow('cancelled validation');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   test('rejects absolute and traversal member names', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tar-stream-'));
     try {

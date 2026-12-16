@@ -13,6 +13,34 @@ export type BackupEvent = {
   at: string;
 };
 
+export type RestoreEventStatus = 'running' | 'success' | 'failed' | 'waiting';
+
+export type RestoreEvent = {
+  type: 'restore.started' | 'restore.finished';
+  restoreId: string;
+  historyId: string;
+  configId: string;
+  status: RestoreEventStatus;
+  errorMessage?: string;
+  recallId?: string;
+  at: string;
+};
+
+export type RunKind = 'backup' | 'restore';
+
+export type RunProgressEvent = {
+  type: 'run.progress';
+  kind: RunKind;
+  id: string;
+  configId: string;
+  phase?: string;
+  /** New log text since the previous progress event (≤16 KiB; tail + marker if truncated). */
+  logAppend?: string;
+  at: string;
+};
+
+export type LazyBackupEvent = BackupEvent | RestoreEvent | RunProgressEvent;
+
 const EVENT_NAME = 'backup';
 
 type GlobalWithBus = typeof globalThis & {
@@ -29,11 +57,25 @@ function getBus(): EventEmitter {
   return g.__lazybackupBackupEvents;
 }
 
-export function emitBackupEvent(event: BackupEvent): void {
-  getBus().emit(EVENT_NAME, event);
+export function emitBackupEvent(event: LazyBackupEvent): void {
+  // Isolate subscribers: one broken SSE listener must never stop delivery to
+  // the others or make the run's own bookkeeping throw.
+  for (const listener of getBus().listeners(EVENT_NAME)) {
+    try {
+      (listener as (event: LazyBackupEvent) => void)(event);
+    } catch (error) {
+      console.error('Backup event listener failed:', error);
+    }
+  }
 }
 
-export function subscribeBackupEvents(cb: (event: BackupEvent) => void): () => void {
+export function emitRestoreEvent(event: RestoreEvent): void {
+  emitBackupEvent(event);
+}
+
+export function subscribeBackupEvents(
+  cb: (event: LazyBackupEvent) => void
+): () => void {
   const bus = getBus();
   bus.on(EVENT_NAME, cb);
   return () => {

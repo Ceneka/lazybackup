@@ -1,5 +1,7 @@
 "use client"
 
+import type { BackupEvent, LazyBackupEvent, RunProgressEvent } from "@/lib/events/backup-events"
+import { appendLiveLogCache } from "@/lib/hooks/useLiveRunLog"
 import { backupKeys, type Backup } from "@/lib/hooks/useBackups"
 import { useAuthStatus } from "@/lib/hooks/useAuth"
 import { peerKeys, type PeersResponse } from "@/lib/hooks/usePeers"
@@ -14,11 +16,18 @@ import { useQueryClient } from "@tanstack/react-query"
 import { useRouter } from "next/navigation"
 import { useEffect, useRef } from "react"
 import { toast } from "sonner"
-import type { BackupEvent } from "@/lib/events/backup-events"
 
 function invalidateBackupQueries(queryClient: ReturnType<typeof useQueryClient>) {
   void queryClient.invalidateQueries({ queryKey: ["history"] })
   void queryClient.invalidateQueries({ queryKey: backupKeys.all })
+  void queryClient.invalidateQueries({ queryKey: ["historyStats"] })
+  void queryClient.invalidateQueries({ queryKey: ["dashboard"] })
+  void queryClient.invalidateQueries({ queryKey: ["status"] })
+}
+
+function invalidateRestoreQueries(queryClient: ReturnType<typeof useQueryClient>) {
+  void queryClient.invalidateQueries({ queryKey: ["restores"] })
+  void queryClient.invalidateQueries({ queryKey: ["history"] })
   void queryClient.invalidateQueries({ queryKey: ["historyStats"] })
   void queryClient.invalidateQueries({ queryKey: ["dashboard"] })
   void queryClient.invalidateQueries({ queryKey: ["status"] })
@@ -77,7 +86,7 @@ function toastFinished(
 }
 
 /**
- * Subscribe to GET /api/events and keep history/dashboard queries fresh.
+ * Subscribe to GET /api/events and keep history/dashboard/live-log queries fresh.
  * Returns null; mount once from AppShell.
  */
 export function BackupEventsProvider() {
@@ -93,11 +102,17 @@ export function BackupEventsProvider() {
 
     const source = new EventSource("/api/events")
 
-    const onAny = (raw: MessageEvent<string>) => {
-      let event: BackupEvent
+    const parse = (raw: MessageEvent<string>): LazyBackupEvent | null => {
       try {
-        event = JSON.parse(raw.data) as BackupEvent
+        return JSON.parse(raw.data) as LazyBackupEvent
       } catch {
+        return null
+      }
+    }
+
+    const onBackupEvent = (raw: MessageEvent<string>) => {
+      const event = parse(raw)
+      if (!event || (event.type !== "backup.started" && event.type !== "backup.finished")) {
         return
       }
       invalidateBackupQueries(queryClient)
@@ -106,11 +121,33 @@ export function BackupEventsProvider() {
       }
     }
 
-    source.addEventListener("backup.started", onAny)
-    source.addEventListener("backup.finished", onAny)
+    const onRestoreEvent = (raw: MessageEvent<string>) => {
+      const event = parse(raw)
+      if (
+        !event ||
+        (event.type !== "restore.started" && event.type !== "restore.finished")
+      ) {
+        return
+      }
+      invalidateRestoreQueries(queryClient)
+    }
+
+    const onProgress = (raw: MessageEvent<string>) => {
+      const event = parse(raw)
+      if (!event || event.type !== "run.progress") return
+      const progress = event as RunProgressEvent
+      appendLiveLogCache(queryClient, progress)
+    }
+
+    source.addEventListener("backup.started", onBackupEvent)
+    source.addEventListener("backup.finished", onBackupEvent)
+    source.addEventListener("restore.started", onRestoreEvent)
+    source.addEventListener("restore.finished", onRestoreEvent)
+    source.addEventListener("run.progress", onProgress)
     source.onopen = () => {
       if (sawOpen.current) {
         invalidateBackupQueries(queryClient)
+        invalidateRestoreQueries(queryClient)
       }
       sawOpen.current = true
     }
@@ -119,8 +156,11 @@ export function BackupEventsProvider() {
     }
 
     return () => {
-      source.removeEventListener("backup.started", onAny)
-      source.removeEventListener("backup.finished", onAny)
+      source.removeEventListener("backup.started", onBackupEvent)
+      source.removeEventListener("backup.finished", onBackupEvent)
+      source.removeEventListener("restore.started", onRestoreEvent)
+      source.removeEventListener("restore.finished", onRestoreEvent)
+      source.removeEventListener("run.progress", onProgress)
       source.close()
     }
   }, [locked, queryClient, router])

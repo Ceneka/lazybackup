@@ -1,6 +1,7 @@
 import { db } from '@/lib/db';
 import { backupConfigs, backupHistory } from '@/lib/db/schema';
 import { emitBackupEvent } from '@/lib/events/backup-events';
+import { beginLiveRun, finishLiveRun } from '@/lib/events/run-live-log';
 import { markSupersededArtifacts } from '@/lib/backup/artifact-retention';
 import {
   clearPendingForArtifact,
@@ -107,6 +108,7 @@ export async function createBackupHistoryEntry(
     })
     .returning();
 
+  beginLiveRun('backup', id, configId);
   emitStarted({ historyId: id, configId, backupName });
 
   return newEntry[0];
@@ -233,6 +235,7 @@ export async function updateBackupHistorySuccess(
   });
 
   const configId = updatedEntry[0]?.configId;
+  finishLiveRun('backup', historyId);
   if (configId) {
     const backupName = await backupNameForConfig(configId);
     emitFinished({
@@ -445,6 +448,7 @@ export async function updateBackupHistoryFailure(
       });
   }
 
+  finishLiveRun('backup', historyId);
   if (rowConfigId) {
     const backupName = options?.backupName ?? (await backupNameForConfig(rowConfigId));
     emitFinished({

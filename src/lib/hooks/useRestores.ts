@@ -1,8 +1,9 @@
 import type { RestoreTargetSummary } from "@/lib/backup/restore-target-summary"
 import { ApiError, readApiError } from "@/lib/api/client-error"
-import { useQuery } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { toast } from "sonner"
 
-export type RestoreRunStatus = "running" | "success" | "failed"
+export type RestoreRunStatus = "running" | "waiting" | "success" | "failed"
 
 export type RestoreRun = {
   id: string
@@ -18,6 +19,12 @@ export type RestoreRun = {
   triggeredBy: string | null
   /** Present on the detail endpoint only. */
   logOutput?: string | null
+  /** True while the detail endpoint serves the in-memory live buffer. */
+  liveLog?: boolean
+  livePhase?: string | null
+  /** Pending Bro recall result (status `waiting`, remembered 1 h in memory). */
+  recallId?: string
+  message?: string
 }
 
 export type RestoreListFilters = {
@@ -57,7 +64,6 @@ export function useRestoreRuns(
     enabled:
       options.enabled !== false &&
       Boolean(filters.configId || filters.historyId),
-    // A running row appears while the synchronous request is in flight.
     refetchInterval: (query) =>
       query.state.data?.restores?.some((run) => run.status === "running")
         ? 5_000
@@ -65,7 +71,7 @@ export function useRestoreRuns(
   })
 }
 
-/** One restore attempt, including its capped log. */
+/** One restore attempt, including its capped log (live while running). */
 export function useRestoreRun(id: string | null | undefined) {
   return useQuery({
     queryKey: restoreKeys.detail(id ?? ""),
@@ -81,5 +87,29 @@ export function useRestoreRun(id: string | null | undefined) {
     retry: (count, err) => (err as { status?: number }).status !== 404 && count < 2,
     refetchInterval: (query) =>
       query.state.data?.status === "running" ? 3_000 : false,
+  })
+}
+
+/** Stop a running restore (same in-process control as backup cancel). */
+export function useCancelRestore() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (id: string) => {
+      const res = await fetch(`/api/restores/${id}/cancel`, { method: "POST" })
+      if (!res.ok) {
+        const { message } = await readApiError(res)
+        throw new Error(message)
+      }
+      return id
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: restoreKeys.all })
+      toast.success("Cancellation requested")
+    },
+    onError: (error) => {
+      toast.error(
+        error instanceof Error ? error.message : "Failed to cancel the restore"
+      )
+    },
   })
 }

@@ -46,17 +46,22 @@ import {
   deriveDeliveryState,
   peerIdForHistoryRow,
 } from "@/lib/backup/delivery-state"
+import { LiveLogPanel } from "@/components/live-log-panel"
 import { useRestoreBackupHistory } from "@/lib/hooks/useHistory"
+import { useLiveRunLog } from "@/lib/hooks/useLiveRunLog"
 import { usePeers } from "@/lib/hooks/usePeers"
+import { useCancelRestore, useRestoreRun } from "@/lib/hooks/useRestores"
 import { useServers } from "@/lib/hooks/useServers"
 import {
   friendAppKind,
   friendIsOnline,
   formatElapsed,
   RECALL_CLOSE_HINT_AFTER_MS,
+  recallWaitClock,
   resolveFriendName,
   resolvePeer,
   restorePreflightCopy,
+  restoreRecallPollPayload,
   restoreStages,
   restoreWaitingCopy,
   shouldStopRecallPolling,
@@ -136,6 +141,20 @@ type RestoreMutationData = {
   /** `restore_runs` id for the stored attempt (when recording worked). */
   restoreId?: string
   log?: string
+  status?: "ok" | "running" | "waiting"
+  recallId?: string
+  message?: string
+}
+
+type RestoreRequestPayload = {
+  id: string
+  allowRetarget: boolean
+  targetServerId?: string
+  databaseName?: string
+  targetPath?: string
+  volumeName?: string
+  retry?: boolean
+  wait?: boolean
 }
 
 type HistoryRestoreButtonProps = {
@@ -162,6 +181,11 @@ export function HistoryRestoreButton({
   const peersQuery = usePeers()
   const peers = peersQuery.data?.peers || []
   const [open, setOpen] = useState(false)
+  const [activeRestoreId, setActiveRestoreId] = useState<string | null>(null)
+  const activeRestoreQuery = useRestoreRun(activeRestoreId)
+  const activeLiveLog = useLiveRunLog("restore", activeRestoreId)
+  const cancelRestoreMutation = useCancelRestore()
+  const payloadRef = useRef<RestoreRequestPayload | null>(null)
   const sourceType = entry.backupConfig?.sourceType || "path"
   const isDatabase = sourceType === "database"
   const isPath = sourceType === "path"
@@ -195,6 +219,8 @@ export function HistoryRestoreButton({
   const [overwriteAcknowledged, setOverwriteAcknowledged] = useState(false)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const inFlightRef = useRef(false)
+  const waitingForBroRef = useRef(false)
+  const recallStartedAtRef = useRef<number | null>(null)
   const defaultsAppliedFor = useRef<string | null>(null)
 
   const sourceKind = entry.backupConfig?.sourceKind || "server"
@@ -287,6 +313,12 @@ export function HistoryRestoreButton({
     }
   }, [])
 
+  const endWaitingForBro = useCallback(() => {
+    waitingForBroRef.current = false
+    recallStartedAtRef.current = null
+    setWaitingForBro(false)
+  }, [])
+
   useEffect(() => {
     return () => stopPolling()
   }, [stopPolling])
@@ -299,18 +331,14 @@ export function HistoryRestoreButton({
       setElapsedMs(elapsed)
       if (shouldStopRecallPolling(elapsed)) {
         stopPolling()
-        setWaitingForBro(false)
+        endWaitingForBro()
         setTimedOut(true)
       }
     }
     tick()
     const handle = setInterval(tick, 1000)
     return () => clearInterval(handle)
-  }, [waitingForBro, recallStartedAt, stopPolling])
-
-  if (!eligible) {
-    return null
-  }
+  }, [waitingForBro, recallStartedAt, stopPolling, endWaitingForBro])
 
   const label = isDatabase
     ? "Restore DB"
@@ -338,7 +366,7 @@ export function HistoryRestoreButton({
 
   const finishRestore = (data: RestoreMutationData) => {
     stopPolling()
-    setWaitingForBro(false)
+    endWaitingForBro()
     setTimedOut(false)
     setRestoreError(null)
     const target = data.targetPath || data.database || data.volumeName || targetName.trim()
@@ -359,9 +387,61 @@ export function HistoryRestoreButton({
 
   const failRestore = (message: string) => {
     stopPolling()
-    setWaitingForBro(false)
+    endWaitingForBro()
     setRestoreError(message)
     onRestored?.({ status: "failed", message })
+  }
+
+  const beginWaitingForBro = () => {
+    const clock = recallWaitClock({
+      waiting: waitingForBroRef.current,
+      startedAt: recallStartedAtRef.current,
+      now: Date.now(),
+    })
+    if (!clock.reset) return
+    waitingForBroRef.current = true
+    recallStartedAtRef.current = clock.startedAt
+    setRecallStartedAt(clock.startedAt)
+    setElapsedMs(0)
+    setWaitingForBro(true)
+    if (!pollRef.current) {
+      pollRef.current = setInterval(() => {
+        if (inFlightRef.current) return
+        const currentPayload = payloadRef.current
+        if (!currentPayload) return
+        inFlightRef.current = true
+        // Synchronous retry: 202 waiting keeps polling, 200/error finishes.
+        restoreMutation.mutate(restoreRecallPollPayload(currentPayload), {
+          onSuccess: (again) => {
+            if (again.status === "waiting") return
+            if (again.status === "running") {
+              stopPolling()
+              endWaitingForBro()
+              if (again.restoreId) {
+                setActiveRestoreId(again.restoreId)
+              } else {
+                failRestore("Restore started without a restore id")
+              }
+              return
+            }
+            finishRestore(again)
+          },
+          onError: (error) => {
+            failRestore(
+              error instanceof Error ? error.message : "Failed to restore backup"
+            )
+          },
+          onSettled: () => {
+            inFlightRef.current = false
+          },
+        })
+      }, 3000)
+    }
+  }
+
+  const handleCancelRestore = () => {
+    if (!activeRestoreId) return
+    cancelRestoreMutation.mutate(activeRestoreId)
   }
 
   const configuredTarget = entry.backupConfig?.sourcePath || ""
@@ -413,6 +493,7 @@ export function HistoryRestoreButton({
 
   const resetForm = () => {
     stopPolling()
+    payloadRef.current = null
     const mode = defaultRestoreTargetMode(sourceType)
     setTargetMode(mode)
     setTargetName(
@@ -428,7 +509,7 @@ export function HistoryRestoreButton({
     setOverwriteAcknowledged(false)
     setRestoreError(null)
     setRestoredTarget(null)
-    setWaitingForBro(false)
+    endWaitingForBro()
     setTimedOut(false)
     inFlightRef.current = false
   }
@@ -452,6 +533,7 @@ export function HistoryRestoreButton({
       !requestedTarget ||
       restoreMutation.isPending ||
       waitingForBro ||
+      activeRestoreId ||
       needsRetargetAck ||
       overwriteAckMissing
     ) {
@@ -460,7 +542,8 @@ export function HistoryRestoreButton({
     setRestoreError(null)
     setRestoredTarget(null)
     setTimedOut(false)
-    const payload = {
+    setActiveRestoreId(null)
+    const payload: RestoreRequestPayload = {
       id: entry.id,
       allowRetarget: retargeting,
       targetServerId: selectedServerId || undefined,
@@ -474,47 +557,73 @@ export function HistoryRestoreButton({
     // After a failed attempt (e.g. the friend sent back a corrupt copy), the
     // server refuses until the client explicitly asks again.
     const retryFailedRecall = Boolean(restoreError)
+    const requestPayload: RestoreRequestPayload = {
+      ...payload,
+      ...(retryFailedRecall ? { retry: true } : {}),
+    }
+    payloadRef.current = payload
 
-    restoreMutation.mutate(
-      { ...payload, retry: retryFailedRecall },
-      {
-        onSuccess: (data) => {
-          if (data.status === "waiting") {
-            setRecallStartedAt(Date.now())
-            setElapsedMs(0)
-            setWaitingForBro(true)
-            if (!pollRef.current) {
-              pollRef.current = setInterval(() => {
-                if (inFlightRef.current) return
-                inFlightRef.current = true
-                restoreMutation.mutate(payload, {
-                  onSuccess: (again) => {
-                    if (again.status === "waiting") return
-                    finishRestore(again)
-                  },
-                  onError: (error) => {
-                    failRestore(
-                      error instanceof Error ? error.message : "Failed to restore backup"
-                    )
-                  },
-                  onSettled: () => {
-                    inFlightRef.current = false
-                  },
-                })
-              }, 3000)
-            }
-            return
+    restoreMutation.mutate(requestPayload, {
+      onSuccess: (data) => {
+        if (data.status === "waiting") {
+          beginWaitingForBro()
+          return
+        }
+        if (data.status === "running") {
+          stopPolling()
+          endWaitingForBro()
+          if (data.restoreId) {
+            setActiveRestoreId(data.restoreId)
+          } else {
+            failRestore("Restore started without a restore id")
           }
-          finishRestore(data)
-        },
-        onError: (error) => {
-          failRestore(
-            error instanceof Error ? error.message : "Failed to restore backup"
-          )
-        },
-      }
-    )
+          return
+        }
+        finishRestore(data)
+      },
+      onError: (error) => {
+        failRestore(
+          error instanceof Error ? error.message : "Failed to restore backup"
+        )
+      },
+    })
   }
+
+  // Follow the async restore job (SSE updates the detail query on finished;
+  // GET /api/restores/:id polls every 3 s as a fallback while running).
+  useEffect(() => {
+    if (!activeRestoreId || !activeRestoreQuery.data) return
+    const run = activeRestoreQuery.data
+    if (run.id !== activeRestoreId || run.status === "running") return
+    setActiveRestoreId(null)
+    if (run.status === "success") {
+      finishRestore({
+        restoreId: run.id,
+        log: run.logOutput ?? undefined,
+        targetPath: run.target?.path ?? undefined,
+        database: run.target?.database ?? undefined,
+        volumeName: run.target?.volume ?? undefined,
+      })
+    } else if (run.status === "failed") {
+      failRestore(run.errorMessage || "Failed to restore backup")
+    } else if (run.status === "waiting") {
+      beginWaitingForBro()
+    }
+  }, [activeRestoreId, activeRestoreQuery.data])
+
+  if (!eligible) {
+    return null
+  }
+
+  const activeRestoreLiveLog =
+    activeLiveLog.data?.log ||
+    (activeRestoreQuery.data?.liveLog
+      ? activeRestoreQuery.data.logOutput ?? ""
+      : "")
+  const activeRestorePhase =
+    activeLiveLog.data?.phase ||
+    activeRestoreQuery.data?.livePhase ||
+    "restoring"
 
   return (
     <AlertDialog
@@ -524,7 +633,7 @@ export function HistoryRestoreButton({
           resetForm()
         } else {
           stopPolling()
-          setWaitingForBro(false)
+          endWaitingForBro()
           setTimedOut(false)
           setRestoreError(null)
           setRestoredTarget(null)
@@ -606,6 +715,22 @@ export function HistoryRestoreButton({
             <AlertTitle>Restore failed</AlertTitle>
             <AlertDescription>{restoreError}</AlertDescription>
           </Alert>
+        ) : null}
+
+        {activeRestoreId ? (
+          <div className="space-y-3 rounded-md border bg-muted/20 p-3">
+            <Progress value={55} className="animate-pulse" />
+            <LiveLogPanel
+              log={activeRestoreLiveLog}
+              phase={activeRestorePhase}
+              maxHeightClassName="max-h-64"
+            />
+            <p className="text-xs text-muted-foreground">
+              The restore runs on the server. You can close this dialog and
+              follow it from History; cancelling may leave the target partially
+              modified.
+            </p>
+          </div>
         ) : null}
 
         {waitingForBro ? (
@@ -713,7 +838,11 @@ export function HistoryRestoreButton({
                       value={mode}
                       checked={targetMode === mode}
                       onChange={() => handleModeChange(mode)}
-                      disabled={waitingForBro || Boolean(restoredTarget)}
+                      disabled={
+                        waitingForBro ||
+                        Boolean(restoredTarget) ||
+                        Boolean(activeRestoreId)
+                      }
                       className="mt-0.5 size-4 shrink-0 accent-primary"
                     />
                     <span className="min-w-0 space-y-0.5">
@@ -740,7 +869,11 @@ export function HistoryRestoreButton({
                 <Select
                   value={targetHost}
                   onValueChange={setTargetHost}
-                  disabled={waitingForBro || Boolean(restoredTarget)}
+                  disabled={
+                    waitingForBro ||
+                    Boolean(restoredTarget) ||
+                    Boolean(activeRestoreId)
+                  }
                 >
                   <SelectTrigger id={`restore-host-${entry.id}`} className="w-full">
                     <SelectValue />
@@ -786,7 +919,11 @@ export function HistoryRestoreButton({
                 id={`restore-target-${entry.id}`}
                 value={targetName}
                 onChange={(e) => setTargetName(e.target.value)}
-                disabled={waitingForBro || Boolean(restoredTarget)}
+                disabled={
+                  waitingForBro ||
+                  Boolean(restoredTarget) ||
+                  Boolean(activeRestoreId)
+                }
                 required
                 aria-describedby={`restore-target-help-${entry.id}`}
                 placeholder={
@@ -840,9 +977,25 @@ export function HistoryRestoreButton({
 
           <AlertDialogFooter>
             <AlertDialogCancel type="button">
-              {waitingForBro || timedOut ? "Close" : restoredTarget ? "Done" : "Cancel"}
+              {waitingForBro || timedOut
+                ? "Close"
+                : restoredTarget
+                  ? "Done"
+                  : activeRestoreId
+                    ? "Close"
+                    : "Cancel"}
             </AlertDialogCancel>
-            {restoredTarget ? null : timedOut ? (
+            {restoredTarget ? null : activeRestoreId ? (
+              <LoadingButton
+                type="button"
+                variant="destructive"
+                onClick={handleCancelRestore}
+                isLoading={cancelRestoreMutation.isPending}
+                loadingText="Cancelling…"
+              >
+                Cancel restore
+              </LoadingButton>
+            ) : timedOut ? (
               <LoadingButton
                 type="button"
                 onClick={handleRestore}

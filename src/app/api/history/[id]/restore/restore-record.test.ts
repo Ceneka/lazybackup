@@ -5,6 +5,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { NextRequest } from 'next/server';
+import { PeerRecallPendingError } from '@/lib/peer/recall-pending';
 import * as realDb from '@/lib/db';
 import * as schema from '@/lib/db/schema';
 
@@ -19,28 +20,57 @@ const client = createClient({ url: `file:${dbPath}` });
 const testDb = drizzle(client, { schema });
 
 /** Mutable stub behaviour for the four restore pipelines. */
+type StubMode = 'success' | 'failure' | 'hang' | 'recall';
 const stub = {
-  mode: 'success' as 'success' | 'failure',
+  mode: 'success' as StubMode,
   targetPath: '/srv/app-restore-20261212-1504',
   log: 'restored 3 files',
   error: 'permission denied',
 };
 
+type StubRestoreOptions = {
+  signal?: AbortSignal;
+  onLog?: (text: string) => void;
+  onPhase?: (phase: string) => void;
+};
+
+function waitForAbort(signal?: AbortSignal): Promise<never> {
+  return new Promise((_, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+}
+
+async function runStub(options?: StubRestoreOptions): Promise<void> {
+  options?.onPhase?.('restoring');
+  options?.onLog?.('Restoring path…\n');
+  if (stub.mode === 'hang') {
+    await waitForAbort(options?.signal);
+  }
+  if (stub.mode === 'recall') {
+    throw new PeerRecallPendingError('recall-wait-1');
+  }
+  if (stub.mode === 'failure') throw new Error(stub.error);
+}
+
 mock.module('@/lib/db', () => ({ db: testDb }));
 mock.module('@/lib/backup', () => {
-  const run = async () => {
-    if (stub.mode === 'failure') throw new Error(stub.error);
+  const run = async (_id: string, options?: StubRestoreOptions) => {
+    await runStub(options);
     return { targetPath: stub.targetPath, log: stub.log };
   };
   return {
     restorePathBackup: run,
     restoreGitRepoBackup: run,
-    restoreDatabaseBackup: async () => {
-      if (stub.mode === 'failure') throw new Error(stub.error);
+    restoreDatabaseBackup: async (_id: string, options?: StubRestoreOptions) => {
+      await runStub(options);
       return { database: 'app', log: stub.log };
     },
-    restoreDockerVolumeBackup: async () => {
-      if (stub.mode === 'failure') throw new Error(stub.error);
+    restoreDockerVolumeBackup: async (_id: string, options?: StubRestoreOptions) => {
+      await runStub(options);
       return { volumeName: 'data', log: stub.log };
     },
   };
@@ -48,15 +78,32 @@ mock.module('@/lib/backup', () => {
 
 const { runMigration } = await import('@/lib/db/migrate');
 const { POST } = await import('@/app/api/history/[id]/restore/route');
-const { restoreHistoryOp } = await import('@/lib/mcp/operations');
-const { backupConfigs, backupHistory } = schema;
+const { GET: getRestore } = await import('@/app/api/restores/[id]/route');
+const { POST: cancelRestoreRoute } = await import(
+  '@/app/api/restores/[id]/cancel/route'
+);
+const { restoreHistoryOp, cancelRestoreOp } = await import('@/lib/mcp/operations');
+const {
+  getPendingRestoreResult,
+  resetPendingRestoreResultsForTests,
+} = await import('@/lib/backup/restore-runs');
+const {
+  beginLiveRun,
+  appendLiveLog,
+  clearLiveLog,
+  resetLiveLogForTests,
+} = await import('@/lib/events/run-live-log');
+const { backupConfigs, backupHistory, restoreRuns } = schema;
 
-function post(id: string, body: unknown): NextRequest {
-  return new NextRequest(`http://127.0.0.1/api/history/${id}/restore`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+function post(id: string, body: unknown, wait = true): NextRequest {
+  return new NextRequest(
+    `http://127.0.0.1/api/history/${id}/restore${wait ? '?wait=1' : ''}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }
+  );
 }
 
 async function restoreRows() {
@@ -64,6 +111,24 @@ async function restoreRows() {
     'SELECT * FROM restore_runs ORDER BY start_time, id'
   );
   return result.rows as Array<Record<string, unknown>>;
+}
+
+async function waitForRestoreRow(
+  predicate: (rows: Array<Record<string, unknown>>) => boolean
+): Promise<Array<Record<string, unknown>>> {
+  let rows = await restoreRows();
+  for (let i = 0; i < 80 && !predicate(rows); i += 1) {
+    await Bun.sleep(10);
+    rows = await restoreRows();
+  }
+  return rows;
+}
+
+async function finishRow(id: string, status: 'success' | 'failed'): Promise<void> {
+  await client.execute({
+    sql: 'UPDATE restore_runs SET status = ?, end_time = start_time WHERE id = ?',
+    args: [status, id],
+  });
 }
 
 beforeAll(async () => {
@@ -122,11 +187,15 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   stub.mode = 'success';
+  resetPendingRestoreResultsForTests();
+  resetLiveLogForTests();
   await client.execute('DELETE FROM restore_runs');
 });
 
 afterAll(async () => {
   mock.module('@/lib/db', () => realDb);
+  resetPendingRestoreResultsForTests();
+  resetLiveLogForTests();
   client.close();
   if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
   else process.env.DATABASE_URL = previousDatabaseUrl;
@@ -184,6 +253,183 @@ describe('POST /api/history/[id]/restore records the attempt', () => {
     expect(rows[0]?.status).toBe('failed');
     expect(rows[0]?.error_message).toBe(stub.error);
   });
+
+  test('async default returns 202 with restoreId and finishes the row in background', async () => {
+    const res = await POST(
+      post(
+        'h-route',
+        { confirm: true, targetPath: stub.targetPath, allowRetarget: true },
+        false
+      ),
+      { params: Promise.resolve({ id: 'h-route' }) }
+    );
+    expect(res.status).toBe(202);
+    const body = (await res.json()) as {
+      restoreId?: string;
+      status?: string;
+      success?: boolean;
+    };
+    expect(body.status).toBe('running');
+    expect(body.restoreId).toBeTruthy();
+    expect(body.success).toBeUndefined();
+
+    let rows = await restoreRows();
+    for (let i = 0; i < 40 && rows[0]?.status === 'running'; i += 1) {
+      await Bun.sleep(10);
+      rows = await restoreRows();
+    }
+    expect(rows[0]?.id).toBe(body.restoreId);
+    expect(rows[0]?.status).toBe('success');
+    expect(rows[0]?.log_output).toBe(stub.log);
+  });
+
+  test('body wait:true keeps the synchronous response', async () => {
+    const res = await POST(
+      post(
+        'h-route',
+        { confirm: true, targetPath: stub.targetPath, wait: true },
+        false
+      ),
+      { params: Promise.resolve({ id: 'h-route' }) }
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { success?: boolean; restoreId?: string };
+    expect(body.success).toBe(true);
+    expect(body.restoreId).toBeTruthy();
+  });
+
+  test('cancel aborts the job signal and leaves a failed row with Cancelled by user', async () => {
+    stub.mode = 'hang';
+    const res = await POST(
+      post(
+        'h-route',
+        { confirm: true, targetPath: stub.targetPath, allowRetarget: true },
+        false
+      ),
+      { params: Promise.resolve({ id: 'h-route' }) }
+    );
+    expect(res.status).toBe(202);
+    const { restoreId } = (await res.json()) as { restoreId: string };
+
+    const cancelRes = await cancelRestoreRoute(
+      new NextRequest(
+        `http://127.0.0.1/api/restores/${restoreId}/cancel`,
+        { method: 'POST' }
+      ),
+      { params: Promise.resolve({ id: restoreId }) }
+    );
+    expect(cancelRes.status).toBe(200);
+    expect(await cancelRes.json()).toEqual({ cancelled: true });
+
+    let rows = await restoreRows();
+    for (let i = 0; i < 40 && rows[0]?.status === 'running'; i += 1) {
+      await Bun.sleep(10);
+      rows = await restoreRows();
+    }
+    expect(rows[0]?.status).toBe('failed');
+    expect(rows[0]?.error_message).toBe('Cancelled by user');
+    expect(String(rows[0]?.log_output)).toMatch(/partially modified/i);
+    expect(String(rows[0]?.log_output)).toMatch(/Restoring path/);
+  });
+
+  test('cancel returns 404 for unknown/not-active rows and 409 for finished rows', async () => {
+    const unknown = await cancelRestoreRoute(
+      new NextRequest('http://127.0.0.1/api/restores/nope/cancel', {
+        method: 'POST',
+      }),
+      { params: Promise.resolve({ id: 'nope' }) }
+    );
+    expect(unknown.status).toBe(404);
+
+    // A running row with no registered controller in this process is 404.
+    await testDb.insert(restoreRuns).values({
+      id: 'restore-stale',
+      historyId: 'h-route',
+      configId: 'cfg-restore',
+      sourceType: 'path',
+      targetSummary: '{}',
+      startTime: new Date(),
+      status: 'running',
+      triggeredBy: 'session',
+    });
+    const stale = await cancelRestoreRoute(
+      new NextRequest('http://127.0.0.1/api/restores/restore-stale/cancel', {
+        method: 'POST',
+      }),
+      { params: Promise.resolve({ id: 'restore-stale' }) }
+    );
+    expect(stale.status).toBe(404);
+
+    await finishRow('restore-stale', 'success');
+    const done = await cancelRestoreRoute(
+      new NextRequest('http://127.0.0.1/api/restores/restore-stale/cancel', {
+        method: 'POST',
+      }),
+      { params: Promise.resolve({ id: 'restore-stale' }) }
+    );
+    expect(done.status).toBe(409);
+  });
+
+  test('pending Bro recall drops the row and GET reports waiting from memory', async () => {
+    stub.mode = 'recall';
+    const res = await POST(
+      post(
+        'h-route',
+        { confirm: true, targetPath: stub.targetPath, allowRetarget: true },
+        false
+      ),
+      { params: Promise.resolve({ id: 'h-route' }) }
+    );
+    expect(res.status).toBe(202);
+    const { restoreId } = (await res.json()) as { restoreId: string };
+
+    let rows = await restoreRows();
+    for (let i = 0; i < 40 && rows.length > 0; i += 1) {
+      await Bun.sleep(10);
+      rows = await restoreRows();
+    }
+    expect(rows).toHaveLength(0);
+    expect(getPendingRestoreResult(restoreId)).not.toBeNull();
+
+    const detail = await getRestore(
+      new NextRequest(`http://127.0.0.1/api/restores/${restoreId}`),
+      { params: Promise.resolve({ id: restoreId }) }
+    );
+    expect(detail.status).toBe(200);
+    const body = (await detail.json()) as Record<string, unknown>;
+    expect(body.status).toBe('waiting');
+    expect(body.recallId).toBe('recall-wait-1');
+    expect(String(body.message)).toMatch(/Waiting for your friend/);
+    expect(body.id).toBe(restoreId);
+  });
+
+  test('GET detail serves the live log buffer while the row is running', async () => {
+    const id = 'restore-live';
+    await testDb.insert(restoreRuns).values({
+      id,
+      historyId: 'h-route',
+      configId: 'cfg-restore',
+      sourceType: 'path',
+      targetSummary: '{}',
+      startTime: new Date(),
+      status: 'running',
+      triggeredBy: 'session',
+    });
+    beginLiveRun('restore', id, 'cfg-restore');
+    appendLiveLog('restore', id, 'downloading artifact…\n', 'cfg-restore');
+    try {
+      const detail = await getRestore(
+        new NextRequest(`http://127.0.0.1/api/restores/${id}`),
+        { params: Promise.resolve({ id }) }
+      );
+      expect(detail.status).toBe(200);
+      const body = (await detail.json()) as Record<string, unknown>;
+      expect(body.liveLog).toBe(true);
+      expect(body.logOutput).toBe('downloading artifact…\n');
+    } finally {
+      clearLiveLog('restore', id);
+    }
+  });
 });
 
 describe('MCP restore_history records the attempt', () => {
@@ -208,5 +454,53 @@ describe('MCP restore_history records the attempt', () => {
     expect(rows[0]?.id).toBe(body.restoreId);
     expect(rows[0]?.triggered_by).toBe('mcp');
     expect(rows[0]?.status).toBe('success');
+  });
+
+  test('wait:false returns restoreId immediately and the row finishes in background', async () => {
+    const ctx = { canRemoteExec: true, canWrite: true, via: 'session' as const };
+    const result = await restoreHistoryOp(ctx, 'h-mcp', true, {
+      targetPath: stub.targetPath,
+      wait: false,
+    });
+    const text = result.content[0]?.text ?? '{}';
+    const body = JSON.parse(text) as { restoreId?: string; status?: string };
+    expect(body.status).toBe('running');
+    expect(body.restoreId).toBeTruthy();
+
+    const rows = await waitForRestoreRow(
+      (current) =>
+        current.length === 1 && current[0]?.status === 'success'
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.id).toBe(body.restoreId);
+    expect(rows[0]?.status).toBe('success');
+    expect(rows[0]?.triggered_by).toBe('mcp');
+  });
+
+  test('cancelRestoreOp aborts an active restore and the row ends failed', async () => {
+    stub.mode = 'hang';
+    const ctx = { canRemoteExec: true, canWrite: true, via: 'session' as const };
+    const started = await restoreHistoryOp(ctx, 'h-mcp', true, {
+      targetPath: stub.targetPath,
+      wait: false,
+    });
+    const body = JSON.parse(started.content[0]?.text ?? '{}') as {
+      restoreId?: string;
+    };
+    expect(body.restoreId).toBeTruthy();
+
+    const cancel = await cancelRestoreOp(ctx, body.restoreId as string);
+    const cancelBody = JSON.parse(cancel.content[0]?.text ?? '{}') as {
+      success?: boolean;
+      isError?: boolean;
+    };
+    expect(cancelBody.isError).toBeUndefined();
+    expect(cancelBody.success).toBe(true);
+
+    const rows = await waitForRestoreRow(
+      (current) =>
+        current.length === 1 && current[0]?.status === 'failed'
+    );
+    expect(rows[0]?.error_message).toBe('Cancelled by user');
   });
 });

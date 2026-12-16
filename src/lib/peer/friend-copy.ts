@@ -353,6 +353,32 @@ export function shouldStopRecallPolling(elapsedMs: number): boolean {
   return elapsedMs >= RECALL_MAX_POLL_MS
 }
 
+/**
+ * Retry requests while a Bro recall is pending must be synchronous (`wait`)
+ * so each poll reports waiting / success / failure instead of spawning a new
+ * async job.
+ */
+export function restoreRecallPollPayload<T extends object>(
+  payload: T
+): T & { wait: true } {
+  return { ...payload, wait: true }
+}
+
+/**
+ * Clock for the client-side recall wait. Repeated "waiting" results (GET
+ * polling or SSE) must not restart the timer or extend the 5 minute cutoff.
+ */
+export function recallWaitClock(input: {
+  waiting: boolean
+  startedAt: number | null
+  now: number
+}): { startedAt: number; reset: boolean } {
+  if (input.waiting && input.startedAt != null) {
+    return { startedAt: input.startedAt, reset: false }
+  }
+  return { startedAt: input.now, reset: true }
+}
+
 /** mm:ss for elapsed-time labels (never negative). */
 export function formatElapsed(elapsedMs: number): string {
   const total = Math.max(0, Math.floor(elapsedMs / 1000))

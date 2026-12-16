@@ -13,6 +13,12 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ### Added
 
+- **Restore cancel & live progress** — restores run as background jobs with a live log and
+  current phase (`GET /api/events` SSE `run.progress` events, also shown for running backups on
+  the History page and in the restore dialog). Cancel a running restore from the dialog,
+  History, `POST /api/restores/:id/cancel`, or the MCP `cancel_restore` tool; it ends failed
+  with `Cancelled by user` and the log warns the target may be partially modified. Bro recall
+  pending results are reported by `GET /api/restores/:id` as `status: "waiting"` for one hour.
 - **Deduplicated storage** — an optional **Deduplicate storage** checkbox per
   backup (`enableDedup`) for local, SSH and S3 destinations. Docker volumes,
   database dumps, Git mirrors and path backups (packed as `.tar.gz` instead of
@@ -46,6 +52,12 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   newer run, exhausted retries, configuration error) resolve as exhausted with
   one failure webhook per chain. Existing saved retry state from before the
   upgrade resumes as an original failure.
+- **Restores are asynchronous by default** — `POST /api/history/:id/restore` now validates
+  synchronously and returns `202 { restoreId, status: "running" }` while the restore runs in the
+  background (the UI follows it with live logs, polling `GET /api/restores/:id` every 3 s as a
+  fallback). Pass `?wait=1` or `wait: true` for the previous synchronous response; MCP
+  `restore_history` stays synchronous unless `wait: false` is passed. The restore pipeline now
+  threads cancellation signals through transfers, extraction and decryption.
 
 ## [0.8.1] - 2026-12-15
 
