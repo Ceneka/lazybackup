@@ -24,7 +24,7 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Optional app password** — Single-operator lock (set on first run or later in Settings); session cookie lasts 30 days
 - **MCP / API tokens** — Let Cursor, Claude, or other agents manage backups via Streamable HTTP MCP at `/mcp` (Settings → API & MCP)
 - **Encryption** — Age vault (active / retired / compromised keys), recovery recipients, passphrase-wrapped export (Settings → Encryption); works with local, server, and S3 destinations. Bro Space destinations are always age-encrypted, except LazyBackup instance archives, which are only passphrase-wrapped
-- **Deduplicated storage** — Optional per-backup **Deduplicate storage** (`enableDedup`): packed archives (Docker volumes, database dumps, Git mirrors, and folder backups packed as `.tar.gz`) are split into content-defined chunks stored once in `<destination>/.lazybackup-chunks/`, and each run writes only new chunks plus a `<archive>.chunks.json` manifest. Works with age encryption (chunks encrypted individually) and local, SSH or S3 destinations; not for Bro Space or LazyBackup instance backups. Restore and download rebuild the original archive transparently. See [Deduplicated storage](./dedup.md)
+- **Deduplicated storage** — Optional per-backup **Deduplicate storage** (`enableDedup`): packed archives (Docker volumes, database dumps, Git mirrors, and folder backups packed as `.tar.gz`) are split into content-defined chunks stored once in `<destination>/.lazybackup-chunks/`, and each run writes only new chunks plus a `<archive>.chunks.json` manifest. Works with age encryption (chunks encrypted individually) and local, SSH, S3 or Bro Space destinations (Bro Space always encrypts and confirms delivery only after every pack/index/manifest object is ACKed); not for LazyBackup instance backups. Restore and download rebuild the original archive transparently for local/SSH/S3. See [Deduplicated storage](./dedup.md)
 - **Instance backup** — Back up LazyBackup itself (SQLite + age vault + SSH key rows) as a schedulable job; the archive passphrase is required at save time for any non-local destination (and for a local destination outside `BACKUP_STORAGE_PATH`). Restore is manual; download the passphrase-wrapped archive from History.
 - **Passkeys** — WebAuthn login alongside or instead of the app password (Settings → Sign-in & access)
 - **Bro Space** — Share encrypted backup space with a friend (Settings → Bro Space). Invite them to install **LazyBro**, or pair with another LazyBackup.
@@ -43,7 +43,7 @@ individually age-encrypted). Each run's artifact is a strict JSON manifest v2
 reassemble the original `.sql.gz` / `.sqlite.gz` / `.tar.gz` transparently (an
 encrypted download still returns `.age`).
 
-Not available for Bro Space destinations or `lazybackup_instance` backups. Path
+Not available for `lazybackup_instance` backups. Path
 backups with dedup are no longer browsable mirrors (`deleteExtraneous` and
 `--link-dest` do not apply), and unchanged-upload skipping is bypassed.
 Retention works on manifests as usual; after retention a conservative GC

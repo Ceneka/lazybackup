@@ -674,7 +674,7 @@ export function backupToFormData(backup: Backup): BackupFormData {
         ? false
         : Boolean(backup.enableEncryption) || backup.destinationKind === "peer",
     enableDedup:
-      backup.sourceType === "lazybackup_instance" || backup.destinationKind === "peer"
+      backup.sourceType === "lazybackup_instance"
         ? false
         : Boolean(backup.enableDedup),
     deleteExtraneous: Boolean(backup.deleteExtraneous),
@@ -1141,9 +1141,7 @@ export function BackupConfigForm({
   const dedupUnsupportedReason =
     formData.sourceType === "lazybackup_instance"
       ? "Not available for LazyBackup instance backups."
-      : formData.destinationKind === "peer"
-        ? "Not available for Bro Space destinations."
-        : null
+      : null
   const encryptionNeedsKey =
     formData.sourceType !== "lazybackup_instance" &&
     (formData.enableEncryption || encryptionForcedOn) &&
@@ -1352,7 +1350,8 @@ export function BackupConfigForm({
           prePeerDedup.current = prev.enableDedup
           prePeerDeleteExtraneous.current = prev.deleteExtraneous
           next.enableEncryption = next.sourceType !== "lazybackup_instance"
-          next.enableDedup = false
+          next.enableDedup =
+            next.sourceType === "lazybackup_instance" ? false : prev.enableDedup
           next.deleteExtraneous = false
           // Friend backups must not overwrite the only off-site copy.
           next.enableVersioning = true

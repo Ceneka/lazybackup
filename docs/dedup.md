@@ -17,8 +17,11 @@ versioning, history) works unchanged.
 
 ## Scope
 
-- **Destinations:** this host (local), SSH servers and S3. **Not** Bro Space
-  peers and **not** LazyBackup instance backups.
+- **Destinations:** this host (local), SSH servers, S3 and Bro Space peers.
+  **Not** LazyBackup instance backups. Bro Space destinations are always
+  encrypted; their packs, indexes and manifest are staged/uploaded as separate
+  peer objects and a run counts as delivered only when all of them are ACKed
+  (restore from Bro Space and peer GC are not implemented yet).
 - **Sources:** Docker volumes, database dumps, Git mirrors and path backups. A
   path backup with dedup is packed as a single `.tar.gz` archive before
   chunking, so it is no longer a browsable/rsync mirror at the destination
@@ -48,10 +51,10 @@ versioning, history) works unchanged.
   stored chunk blob at 1 MiB, pack indexes at 8 MiB and 65,536 entries, and
   pack files at 64 MiB). New blobs are grouped into ~16 MiB pack files (sealed
   at 16 MiB or at the end of the run, so a pack is at most the target plus one
-  blob). With dedup, a server or S3 `destinationPath` must be normalized: no
-  empty, `.` or `..` segments (a leading `/` or `~/` and trailing slashes are
-  fine). Restore derives the store base from the manifest path, so other paths
-  are rejected at save/run time.
+  blob). With dedup, a server, S3 or peer `destinationPath` must be
+  normalized: no empty, `.` or `..` segments (a leading `/` or `~/` and
+  trailing slashes are fine). Restore derives the store base from the manifest
+  path, so other paths are rejected at save/run time.
 
 ## Layout
 

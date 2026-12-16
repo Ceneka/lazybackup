@@ -4,10 +4,15 @@ import { emitBackupEvent } from '@/lib/events/backup-events';
 import { markSupersededArtifacts } from '@/lib/backup/artifact-retention';
 import {
   clearPendingForArtifact,
+  completeDeliveredDedupRun,
   reconcileDeliveryAfterSuccess,
 } from '@/lib/backup/mailbox-reconcile';
 import { eq } from 'drizzle-orm';
 import { parsePeerArtifactPath } from '@/lib/peer/delivery-state';
+import {
+  getPeerRunObjectStats,
+  markPeerRunObjectsAcked,
+} from '@/lib/peer/run-objects';
 import { isCancelledFailure } from '@/lib/scheduler/retry-policy';
 import { buildRestoreSnapshot, type RestoreConfigSnapshot } from './restore-snapshot';
 import { capLogOutput } from './log-cap';
@@ -266,6 +271,44 @@ export async function clearMailboxPendingForArtifact(artifactPath: string) {
 }
 
 /**
+ * A deduplicated Bro Space run is delivered once it is success and every
+ * tracked object (packs, indexes, manifest) is acked. Clear pending, drop the
+ * stale delivery error and fire the success ping exactly once; then remove the
+ * tracking rows.
+ */
+export async function deliverFullyAckedDedupRun(historyId: string): Promise<boolean> {
+  const row = await db.query.backupHistory.findFirst({
+    where: eq(backupHistory.id, historyId),
+    columns: { id: true, status: true, mailboxPending: true },
+  });
+  if (!row || row.status !== 'success') return false;
+  const stats = await getPeerRunObjectStats(historyId);
+  if (stats.total === 0 || stats.unacked > 0) return false;
+  await completeDeliveredDedupRun({
+    executor: db,
+    historyId,
+    notifyDelivered: fireSuccessPing,
+  });
+  return true;
+}
+
+/**
+ * ACK route helper: mark `(peer, objectKey)` acked, apply the existing
+ * artifact-path delivery rules (guarded for dedup runs), and complete any
+ * deduplicated run whose last object just arrived.
+ */
+export async function completePeerMailboxAck(
+  peerId: string,
+  objectKey: string
+): Promise<void> {
+  const affectedHistoryIds = await markPeerRunObjectsAcked(peerId, objectKey);
+  await clearMailboxPendingForArtifact(`peer://${peerId}/${objectKey}`);
+  for (const historyId of affectedHistoryIds) {
+    await deliverFullyAckedDedupRun(historyId);
+  }
+}
+
+/**
  * Reason for a `failed` Bro delivery. Prefers the persisted `delivery_error`;
  * legacy rows (and failures recorded only on the peer) fall back to the peer
  * report that names this object. Stored/waiting rows never carry an error.
@@ -274,6 +317,8 @@ export function deliveryErrorForHistoryRow(
   row: {
     deliveryError?: string | null;
     artifactPath?: string | null;
+    /** Tracked dedup objects (packs/indexes/manifest) for this run. */
+    trackedObjectKeys?: string[] | null;
     backupConfig?: {
       destinationPeer?: { remoteLastError?: string | null } | null;
     } | null;
@@ -286,9 +331,14 @@ export function deliveryErrorForHistoryRow(
   const remote = row.backupConfig?.destinationPeer?.remoteLastError?.trim();
   if (!remote) return null;
   const ref = parsePeerArtifactPath(row.artifactPath);
-  // Only a report that names this object is about this run (same rule
-  // `deliveryStateForHistoryRow` uses to mark it failed).
-  return ref && remote.includes(ref.objectKey) ? remote : null;
+  // Only a report that names this object (or any tracked object of this
+  // deduplicated run) is about this run (same rule `deliveryStateForHistoryRow`
+  // uses to mark it failed).
+  const tracked = row.trackedObjectKeys ?? [];
+  const namesRun =
+    (ref && remote.includes(ref.objectKey)) ||
+    tracked.some((key) => key && remote.includes(key));
+  return namesRun ? remote : null;
 }
 
 /**

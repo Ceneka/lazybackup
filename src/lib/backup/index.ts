@@ -1392,9 +1392,6 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     }
 
     const useDedup = Boolean(config.enableDedup);
-    if (useDedup && destinationKind === 'peer') {
-      throw new Error('Deduplicated storage is not supported for Bro Space destinations');
-    }
     if (useDedup && sourceType === 'lazybackup_instance') {
       throw new Error(
         'Deduplicated storage is not supported for LazyBackup instance backups'
@@ -1687,6 +1684,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           s3DestinationPrefix,
           configId: config.id,
           destinationPath: config.destinationPath,
+          destinationPeer: config.destinationPeer,
+          peerPrefix: peerPrefix || '',
+          historyId,
           encrypt: useEncryptedLand,
           bandwidthLimitKbps,
           signal,
@@ -1856,6 +1856,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             s3DestinationPrefix,
             configId: config.id,
             destinationPath: config.destinationPath,
+            destinationPeer: config.destinationPeer,
+            peerPrefix: peerPrefix || '',
+            historyId,
             encrypt: useEncryptedLand,
             bandwidthLimitKbps,
             signal,
@@ -2056,6 +2059,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             s3DestinationPrefix,
             configId: config.id,
             destinationPath: config.destinationPath,
+            destinationPeer: config.destinationPeer,
+            peerPrefix: peerPrefix || '',
+            historyId,
             encrypt: useEncryptedLand,
             bandwidthLimitKbps,
             signal,
@@ -2216,6 +2222,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           s3DestinationPrefix,
           configId: config.id,
           destinationPath: config.destinationPath,
+          destinationPeer: config.destinationPeer,
+          peerPrefix: peerPrefix || '',
+          historyId,
           encrypt: useEncryptedLand,
           bandwidthLimitKbps,
           signal,
@@ -2771,6 +2780,19 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       // limit is a real failure and still notifies.
       notify: cancellation?.reason !== 'user',
     });
+    if (config.destinationKind === 'peer' && config.enableDedup) {
+      try {
+        const { cleanupPeerRunObjectsForHistory } = await import(
+          './dedup-peer-cleanup'
+        );
+        await cleanupPeerRunObjectsForHistory(historyId);
+      } catch (cleanupError) {
+        console.warn(
+          `Failed to clean up objects of failed deduplicated peer run ${historyId}:`,
+          cleanupError
+        );
+      }
+    }
     throw cancellation ?? error;
   } finally {
     if (runControl.owned) {
@@ -3022,9 +3044,6 @@ async function executeLinkedCopyArchive(
     | 'peer';
   const isPeer = destinationKind === 'peer';
   const useDedup = Boolean(copyConfig.enableDedup);
-  if (useDedup && isPeer) {
-    throw new Error('Deduplicated storage is not supported for Bro Space destinations');
-  }
   const enableEncryption = isPeer ? true : Boolean(copyConfig.enableEncryption);
   const bandwidthLimitKbps = copyConfig.bandwidthLimitKbps ?? null;
   const bandwidthLog =
@@ -3106,6 +3125,9 @@ async function executeLinkedCopyArchive(
         s3DestinationPrefix: prepared.s3DestinationPrefix,
         configId: copyConfig.id,
         destinationPath: copyConfig.destinationPath,
+        destinationPeer: copyConfig.destinationPeer,
+        peerPrefix: prepared.peerPrefix || '',
+        historyId,
         encrypt: enableEncryption,
         bandwidthLimitKbps,
         signal,
@@ -3255,6 +3277,19 @@ async function executeLinkedCopyArchive(
     }).catch((historyError) => {
       console.error('Failed to record linked copy failure:', historyError);
     });
+    if (destinationKind === 'peer' && useDedup) {
+      try {
+        const { cleanupPeerRunObjectsForHistory } = await import(
+          './dedup-peer-cleanup'
+        );
+        await cleanupPeerRunObjectsForHistory(historyId);
+      } catch (cleanupError) {
+        console.warn(
+          `Failed to clean up objects of failed deduplicated peer copy ${historyId}:`,
+          cleanupError
+        );
+      }
+    }
     throw cancellation ?? error;
   } finally {
     if (resolvedTempDir) {

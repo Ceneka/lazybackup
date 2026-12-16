@@ -59,21 +59,25 @@ exhausts or the error is non-retryable.
 
 Backup configs carry a boolean `enableDedup` (default `false`) in
 create/update bodies and `GET /api/backups` / `GET /api/backups/:id` responses.
-It works for local, SSH and S3 destinations; setting it for a Bro Space
-destination or a `lazybackup_instance` source is rejected with `400` (and fails
-validation with a `config-dedup` check). Linked copies have their own
-`enableDedup` (destination setting). `PUT /api/backups/:id` treats it like any
-other merged field (`null` resets to `false`).
+It works for local, SSH, S3 and Bro Space destinations; setting it for a
+`lazybackup_instance` source is rejected with `400` (and fails validation with
+a `config-dedup` check). Linked copies have their own `enableDedup`
+(destination setting). `PUT /api/backups/:id` treats it like any other merged
+field (`null` resets to `false`).
 
 With dedup on, the run's `artifactPath` (history) is a
-`<archive>.chunks.json` manifest — local path, `s3://bucket/key`, or an SSH path
-— and chunks live in packs plus per-pack indexes under `<destination base>/.lazybackup-chunks/`. Restore and
-`GET /api/history/:id/download` are transparent: they materialize the original
-`.tar.gz` / `.sql.gz` / `.sqlite.gz` from the chunks (a download of an encrypted
-backup returns `<archive>.age`). The `artifactSha256` in history is the SHA-256
-of the manifest bytes. Linked copies treat a manifest as an archive and can
-dedup on their own destination. Format, manifest fields, GC and the manual
-recovery recipe are documented in [Deduplicated storage](./dedup.md).
+`<archive>.chunks.json` manifest — local path, `s3://bucket/key`, an SSH path,
+or `peer://<peerId>/<manifestKey>` — and chunks live in packs plus per-pack
+indexes under `<destination base>/.lazybackup-chunks/`. Restore and
+`GET /api/history/:id/download` are transparent for local/SSH/S3: they
+materialize the original `.tar.gz` / `.sql.gz` / `.sqlite.gz` from the chunks
+(a download of an encrypted backup returns `<archive>.age`). For Bro Space a
+run is delivered only once every tracked pack, index and manifest object is
+ACKed (pending runs show `mailboxPending`), and restore from a peer is not
+implemented yet. The `artifactSha256` in history is the SHA-256 of the
+manifest bytes. Linked copies treat a manifest as an archive and can dedup on
+their own destination. Format, manifest fields, GC and the manual recovery
+recipe are documented in [Deduplicated storage](./dedup.md).
 
 ## Backup command hooks
 

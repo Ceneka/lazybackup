@@ -547,6 +547,22 @@ export async function runMigration() {
         reported_at INTEGER NOT NULL
       );
     `);
+    // Deduplicated Bro Space runs: one row per staged/uploaded object so a run
+    // counts as delivered only after every pack/index/manifest is ACKed.
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS peer_run_objects (
+        history_id TEXT NOT NULL REFERENCES backup_history(id) ON DELETE CASCADE,
+        peer_id TEXT NOT NULL,
+        object_key TEXT NOT NULL,
+        acked INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(history_id, object_key)
+      );
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_peer_run_objects_peer_key
+        ON peer_run_objects(peer_id, object_key)
+    `);
     await db.run(sql`
       CREATE UNIQUE INDEX IF NOT EXISTS peer_inventory_peer_key_uq
         ON peer_inventory(peer_id, object_key)

@@ -380,15 +380,6 @@ async function validateLinkedCopyConfig(
     await validateDestination(config, deps, checks);
   }
 
-  if (config.enableDedup && destinationKind === 'peer') {
-    push(
-      checks,
-      'config-dedup',
-      'Deduplicated storage',
-      'fail',
-      'Deduplicated storage is not supported for Bro Space destinations'
-    );
-  }
   if (config.enableDedup) {
     const dedupPathIssue = dedupDestinationPathIssue(destinationKind, config.destinationPath);
     if (dedupPathIssue) {
@@ -464,15 +455,6 @@ export async function validateBackupConfig(
       );
     }
 
-    if (config.enableDedup && destinationKind === 'peer') {
-      push(
-        checks,
-        'config-dedup',
-        'Deduplicated storage',
-        'fail',
-        'Deduplicated storage is not supported for Bro Space destinations'
-      );
-    }
     if (config.enableDedup && sourceType === 'lazybackup_instance') {
       push(
         checks,

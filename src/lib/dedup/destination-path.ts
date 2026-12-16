@@ -4,7 +4,7 @@
  * `..` segments). A leading `/`, a leading `~/` and trailing slashes are fine.
  */
 export const DEDUP_NON_NORMALIZED_DESTINATION_PATH_MESSAGE =
-  'Deduplicated storage requires a normalized destination path for server/S3 destinations (no empty, "." or ".." segments)';
+  'Deduplicated storage requires a normalized destination path for server/S3/peer destinations (no empty, "." or ".." segments)';
 
 export function isNormalizedDedupDestinationPath(destinationPath: string): boolean {
   if (typeof destinationPath !== 'string' || !destinationPath) return false;
@@ -28,7 +28,13 @@ export function dedupDestinationPathIssue(
   destinationKind: string | null | undefined,
   destinationPath: string
 ): string | null {
-  if (destinationKind !== 'server' && destinationKind !== 's3') return null;
+  if (
+    destinationKind !== 'server' &&
+    destinationKind !== 's3' &&
+    destinationKind !== 'peer'
+  ) {
+    return null;
+  }
   return isNormalizedDedupDestinationPath(destinationPath)
     ? null
     : DEDUP_NON_NORMALIZED_DESTINATION_PATH_MESSAGE;

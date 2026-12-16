@@ -6,7 +6,7 @@
  * while the manifest goes next to where the archive would have landed
  * (including the version folder when versioning is enabled).
  */
-import type { servers } from '@/lib/db/schema';
+import type { peers, servers } from '@/lib/db/schema';
 import type { S3ProfileConfig } from '@/lib/s3';
 import { formatS3ArtifactPath, joinS3Key } from '@/lib/s3';
 import {
@@ -37,8 +37,11 @@ import * as path from 'path';
 import { normalizeS3Prefix } from './destination';
 import { assertLocalDestinationPath } from './local-paths';
 import type { LandLocalFileArtifactResult } from './land-file';
+import { createPeerChunkStore } from './dedup-peer-store';
+import { countUnackedPeerRunObjects } from '@/lib/peer/run-objects';
 
 type ServerRow = typeof servers.$inferSelect;
+type PeerRow = typeof peers.$inferSelect;
 
 export type LandDedupArtifactResult = LandLocalFileArtifactResult & {
   stats: LandChunkedArtifactStats;
@@ -116,11 +119,16 @@ export async function landDedupArtifact(options: {
   localDestination?: string | null;
   remoteDestination?: string | null;
   destinationServer?: ServerRow | null;
+  destinationPeer?: PeerRow | null;
+  /** Peer version prefix (base + version folder when versioning is on). */
+  peerPrefix?: string | null;
   destSsh?: SshSession | null;
   s3DestProfile?: S3ProfileConfig | null;
   s3DestinationPrefix?: string | null;
   /** Backup config id (chunk id HMAC scope when encrypting). */
   configId: string;
+  /** Run history id; required for Bro Space destinations (delivery tracking). */
+  historyId?: string;
   /** Destination base path/prefix from the config (without version folder). */
   destinationPath: string;
   encrypt: boolean;
@@ -129,16 +137,16 @@ export async function landDedupArtifact(options: {
 }): Promise<LandDedupArtifactResult> {
   const { destinationKind, archiveName } = options;
   options.signal?.throwIfAborted();
-  if (destinationKind === 'peer') {
-    throw new Error('Deduplicated storage is not supported for Bro Space destinations');
-  }
   const pathIssue = dedupDestinationPathIssue(destinationKind, options.destinationPath);
   if (pathIssue) {
     throw new Error(pathIssue);
   }
+  // Bro Space destinations are always age-encrypted (chunks/indexes too).
+  const effectiveEncrypt = destinationKind === 'peer' ? true : options.encrypt;
 
   const manifestName = chunkManifestName(archiveName);
   let manifestRelPath = '';
+  let peerManifestKey = '';
   let store: ChunkStore | null = null;
   let artifactPath = '';
   let usedMethod = '';
@@ -147,6 +155,23 @@ export async function landDedupArtifact(options: {
   let openedSession: SshSession | null = null;
 
   try {
+    let encryption: { recipients: string[]; chunkKey: Buffer } | null = null;
+    let decryptIdentities: string[] | undefined;
+    if (effectiveEncrypt) {
+      const recipients = await requireEncryptRecipients();
+      const active = await getActiveAgeKey();
+      if (!active || !active.identity?.trim()) {
+        throw new Error(
+          'Encryption is enabled but no age key is configured. Generate a key in Settings → Encryption.'
+        );
+      }
+      encryption = {
+        recipients,
+        chunkKey: deriveChunkKey(active.identity, options.configId, recipients),
+      };
+      decryptIdentities = await requireDecryptIdentities();
+    }
+
     if (destinationKind === 'local') {
       const baseDir = assertLocalDestinationPath(options.destinationPath);
       if (!options.localDestination) {
@@ -196,25 +221,36 @@ export async function landDedupArtifact(options: {
       const key = joinS3Key(options.s3DestinationPrefix, manifestName);
       artifactPath = formatS3ArtifactPath(options.s3DestProfile.bucket, key);
       usedMethod = 'dedup-s3';
-    } else {
-      throw new Error(`Unsupported destination kind: ${destinationKind}`);
-    }
-
-    let encryption: { recipients: string[]; chunkKey: Buffer } | null = null;
-    let decryptIdentities: string[] | undefined;
-    if (options.encrypt) {
-      const recipients = await requireEncryptRecipients();
-      const active = await getActiveAgeKey();
-      if (!active || !active.identity?.trim()) {
+    } else if (destinationKind === 'peer') {
+      if (!options.destinationPeer) {
+        throw new Error('Destination peer is required');
+      }
+      const peer = options.destinationPeer;
+      if (peer.status !== 'active') {
         throw new Error(
-          'Encryption is enabled but no age key is configured. Generate a key in Settings → Encryption.'
+          `Peer "${peer.name}" is ${peer.status}; re-pair before backing up to it`
         );
       }
-      encryption = {
-        recipients,
-        chunkKey: deriveChunkKey(active.identity, options.configId, recipients),
-      };
-      decryptIdentities = await requireDecryptIdentities();
+      if (!options.historyId) {
+        throw new Error('historyId is required for deduplicated Bro Space destinations');
+      }
+      const base = normalizeS3Prefix(options.destinationPath);
+      const versionPrefix = normalizeS3Prefix(options.peerPrefix ?? base);
+      const relDir = s3VersionRelDir(base, versionPrefix);
+      manifestRelPath = relDir ? `${relDir}/${manifestName}` : manifestName;
+      peerManifestKey = joinS3Key(versionPrefix, manifestName);
+      store = createPeerChunkStore({
+        peer,
+        base,
+        historyId: options.historyId,
+        configId: options.configId,
+        identities: decryptIdentities,
+        bandwidthLimitKbps: options.bandwidthLimitKbps ?? null,
+      });
+      artifactPath = `peer://${peer.id}/${peerManifestKey}`;
+      usedMethod = 'dedup-peer';
+    } else {
+      throw new Error(`Unsupported destination kind: ${destinationKind}`);
     }
 
     const landed = await landChunkedArtifact({
@@ -228,10 +264,25 @@ export async function landDedupArtifact(options: {
       signal: options.signal,
     });
     const { size: packedSize } = await fs.stat(options.localFilePath);
+    const mailboxPending =
+      destinationKind === 'peer' && options.historyId
+        ? (await countUnackedPeerRunObjects(options.historyId)) > 0
+        : undefined;
     const stdout = [
       landed.log,
       `Archive: ${archiveName}`,
       `Size: ${packedSize} bytes`,
+      ...(destinationKind === 'peer' && options.destinationPeer
+        ? [
+            `Peer: ${options.destinationPeer.name}`,
+            `Object: ${peerManifestKey}`,
+            ...(mailboxPending
+              ? [
+                  'Mailbox: packs, indexes and manifest staged locally — waiting for bro to pull and ACK (not yet stored on peer)',
+                ]
+              : []),
+          ]
+        : []),
     ].join('\n');
 
     return {
@@ -244,6 +295,7 @@ export async function landDedupArtifact(options: {
       stats: landed.stats,
       packedSize,
       manifestRelPath: landed.manifestRelPath,
+      ...(destinationKind === 'peer' ? { mailboxPending } : {}),
     };
   } catch (error) {
     await cleanupDestIdentity?.().catch(() => {});

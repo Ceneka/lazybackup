@@ -87,7 +87,7 @@ const backupConfigFields = {
   instanceBackupPassphrase: z.string().nullable().optional(),
   enabled: z.boolean(),
   enableEncryption: z.boolean(),
-  /** Content-defined chunk deduplication at the destination (not peer/instance). */
+  /** Content-defined chunk deduplication at the destination (not instance). */
   enableDedup: z.boolean(),
   /** rsync --delete for unencrypted path transfers (ignored for S3/peer/archives) */
   deleteExtraneous: z.boolean(),
@@ -307,13 +307,6 @@ export const backupConfigSchema = backupConfigObjectSchema
           code: z.ZodIssueCode.custom,
           message: 'Bro peer is required',
           path: ['destinationPeerId'],
-        });
-      }
-      if (data.enableDedup) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: 'Deduplicated storage is not supported for Bro Space destinations',
-          path: ['enableDedup'],
         });
       }
     }

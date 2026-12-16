@@ -8,6 +8,7 @@ import {
   peerDeletes,
   peerInvites,
   peerRecalls,
+  peerRunObjects,
   peers,
   settings,
 } from '@/lib/db/schema';
@@ -44,6 +45,7 @@ import path from 'path';
 import { peerRecallDir } from './recall';
 import { peerDataDir } from './storage';
 import { listStagedObjects, peerStagingDir, peerStagingTempDir } from './staging';
+import { peerDedupDir, removePeerDedupCatalog } from './dedup-catalog';
 import { invalidatePeerUsage } from './usage-cache';
 
 /** Uniform public error for invite not found / bad secret / quota / already used. */
@@ -341,8 +343,10 @@ async function purgeRemovedRow(peerId: string): Promise<number> {
   const freed = await dirBytes(peerDataDir(peerId));
   await fs.rm(peerDataDir(peerId), { recursive: true, force: true }).catch(() => {});
   invalidatePeerUsage(peerId);
+  await removePeerDedupCatalog(peerId);
   await db.delete(peerRecalls).where(eq(peerRecalls.peerId, peerId));
   await db.delete(peerDeletes).where(eq(peerDeletes.peerId, peerId));
+  await db.delete(peerRunObjects).where(eq(peerRunObjects.peerId, peerId));
   await db
     .update(peerInvites)
     .set({ peerId: null })
@@ -406,8 +410,14 @@ export async function removePeer(
       .where(eq(backupConfigs.destinationPeerId, peerId));
   }
 
-  // Our own staging / recall data is never kept: it can't be served after removal.
-  const dirs = [peerStagingDir(peerId), peerStagingTempDir(peerId), peerRecallDir(peerId)];
+  // Our own staging / recall / dedup catalog data is never kept: it can't be
+  // served after removal.
+  const dirs = [
+    peerStagingDir(peerId),
+    peerStagingTempDir(peerId),
+    peerRecallDir(peerId),
+    peerDedupDir(peerId),
+  ];
   let freedBytes = 0;
   for (const dir of dirs) {
     freedBytes += await dirBytes(dir);
@@ -448,6 +458,7 @@ export async function removePeer(
 
   await db.delete(peerRecalls).where(eq(peerRecalls.peerId, peerId));
   await db.delete(peerDeletes).where(eq(peerDeletes.peerId, peerId));
+  await db.delete(peerRunObjects).where(eq(peerRunObjects.peerId, peerId));
   await db
     .update(peerInvites)
     .set({ peerId: null })

@@ -105,7 +105,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       enableEncryption:
         data.destinationKind === "peer" ? true : data.enableEncryption,
       enableDedup:
-        data.destinationKind === "peer" ? false : data.enableDedup,
+        data.sourceType === "lazybackup_instance" ? false : data.enableDedup,
       deleteExtraneous: false,
       bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
       runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
@@ -197,9 +197,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
           ? true
           : data.enableEncryption,
     enableDedup:
-      data.sourceType === "lazybackup_instance" || data.destinationKind === "peer"
-        ? false
-        : data.enableDedup,
+      data.sourceType === "lazybackup_instance" ? false : data.enableDedup,
     deleteExtraneous:
       data.sourceType === "path" &&
       data.sourceKind !== "s3" &&

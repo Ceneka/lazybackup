@@ -275,7 +275,7 @@ describe('backupConfigSchema', () => {
     expect(parsed.sourcePath).toBe('same');
   });
 
-  test('enableDedup defaults false and rejects peer / instance destinations', () => {
+  test('enableDedup defaults false, accepts peer destinations and still rejects instance', () => {
     const parsed = backupConfigSchema.parse({ ...base, sourcePath: '/data' });
     expect(parsed.enableDedup).toBe(false);
 
@@ -284,17 +284,24 @@ describe('backupConfigSchema', () => {
       sourcePath: '/data',
       destinationKind: 'peer',
       destinationPeerId: 'peer-1',
+      destinationPath: 'files/web',
       enableDedup: true,
     });
-    expect(peer.success).toBe(false);
-    if (!peer.success) {
-      expect(
-        peer.error.issues.some(
-          (issue) =>
-            issue.path.join('.') === 'enableDedup' && /Bro Space/i.test(issue.message)
-        )
-      ).toBe(true);
+    expect(peer.success).toBe(true);
+    if (peer.success) {
+      expect(peer.data.enableDedup).toBe(true);
+      // Bro Space destinations remain always age-encrypted.
+      expect(peer.data.enableEncryption).toBe(true);
     }
+    const badPeerPath = backupConfigSchema.safeParse({
+      ...base,
+      sourcePath: '/data',
+      destinationKind: 'peer',
+      destinationPeerId: 'peer-1',
+      destinationPath: 'files/./web',
+      enableDedup: true,
+    });
+    expect(badPeerPath.success).toBe(false);
 
     const instance = backupConfigSchema.safeParse({
       sourceKind: 'local',

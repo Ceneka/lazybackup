@@ -5,7 +5,8 @@ import { deliveryErrorForHistoryRow } from '@/lib/backup/history';
 import { db } from '@/lib/db';
 import { backupConfigs, backupHistory, servers } from '@/lib/db/schema';
 import { zonedDayRange } from '@/lib/backup/local-date';
-import { deliveryStateForHistoryRow } from '@/lib/peer/delivery-state';
+import { deliveryStateForHistoryRow, parsePeerArtifactPath } from '@/lib/peer/delivery-state';
+import { listPeerRunObjectKeysByHistory } from '@/lib/peer/run-objects';
 import { getAppTimezone } from '@/lib/settings/timezone';
 import { and, desc, eq, gte, inArray, like, lt, or, sql } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
@@ -123,10 +124,20 @@ export async function GET(request: NextRequest) {
       configName = config?.name ?? null;
     }
 
+    const trackedByHistory = await listPeerRunObjectKeysByHistory(
+      history
+        .filter((row) => parsePeerArtifactPath(row.artifactPath))
+        .map((row) => row.id)
+    ).catch(() => new Map<string, string[]>());
+
     return NextResponse.json({
       history: history.map((row) => {
-        const deliveryState = deliveryStateForHistoryRow(row);
-        const deliveryError = deliveryErrorForHistoryRow(row, deliveryState);
+        const deliveryRow = {
+          ...row,
+          trackedObjectKeys: trackedByHistory.get(row.id),
+        };
+        const deliveryState = deliveryStateForHistoryRow(deliveryRow);
+        const deliveryError = deliveryErrorForHistoryRow(deliveryRow, deliveryState);
         return {
           ...redactHistoryEntry(row as unknown as Record<string, unknown>),
           deliveryState,

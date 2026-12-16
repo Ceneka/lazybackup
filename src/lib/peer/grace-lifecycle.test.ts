@@ -100,6 +100,7 @@ await client.execute(`
 `);
 await client.execute(`CREATE TABLE peer_recalls (peer_id TEXT NOT NULL)`);
 await client.execute(`CREATE TABLE peer_deletes (peer_id TEXT NOT NULL)`);
+await client.execute(`CREATE TABLE peer_run_objects (peer_id TEXT NOT NULL)`);
 await client.execute(`
   CREATE TABLE backup_configs (
     id TEXT PRIMARY KEY NOT NULL,
@@ -172,12 +173,13 @@ beforeEach(async () => {
     'peer_invites',
     'peer_recalls',
     'peer_deletes',
+    'peer_run_objects',
     'backup_configs',
     'backup_history',
   ]) {
     await client.execute(`DELETE FROM ${table}`);
   }
-  for (const dir of ['peers', 'peers-staging', 'peers-recall']) {
+  for (const dir of ['peers', 'peers-staging', 'peers-recall', 'peers-dedup']) {
     await fs.rm(path.join(tmp, dir), { recursive: true, force: true });
   }
 });

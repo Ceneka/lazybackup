@@ -235,7 +235,7 @@ export async function materializeDedupArtifact(
   }
   if (kind === 'peer') {
     throw restoreRequestError(
-      'Deduplicated backups on Bro Space destinations are not supported',
+      'Restore from Bro Space for deduplicated runs is not implemented yet',
       'not-restorable'
     );
   }

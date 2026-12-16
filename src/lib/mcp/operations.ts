@@ -35,6 +35,7 @@ import { toS3ProfileConfig } from '@/lib/backup/destination-prep'
 import { loadOperatorStatus } from '@/lib/status/load-status'
 import { PeerRecallPendingError, peerRecallWaitingResponse } from '@/lib/peer/recall'
 import { deliveryStateForHistoryRow } from '@/lib/peer/delivery-state'
+import { listPeerRunObjectKeysByHistory } from '@/lib/peer/run-objects'
 import { publicPeerColumns } from '@/lib/api/history-query'
 import { redactBackup, redactS3, redactServer } from '@/lib/api/redact'
 import { db } from '@/lib/db'
@@ -562,10 +563,19 @@ export async function listHistoryOp(
     limit,
   })
 
+  const trackedByHistory = await listPeerRunObjectKeysByHistory(
+    rows
+      .filter((row) => typeof row.artifactPath === 'string' && row.artifactPath.startsWith('peer://'))
+      .map((row) => row.id)
+  ).catch(() => new Map<string, string[]>())
+
   return jsonResult(
     rows.map((row) => ({
       ...row,
-      deliveryState: deliveryStateForHistoryRow(row),
+      deliveryState: deliveryStateForHistoryRow({
+        ...row,
+        trackedObjectKeys: trackedByHistory.get(row.id),
+      }),
       logOutput: truncateLog(row.logOutput),
     }))
   )
@@ -579,9 +589,18 @@ export async function getHistoryOp(_ctx: McpOpsContext, id: string) {
     },
   })
   if (!row) return errorResult(`History entry not found: ${id}`)
+  const trackedByHistory =
+    typeof row.artifactPath === 'string' && row.artifactPath.startsWith('peer://')
+      ? await listPeerRunObjectKeysByHistory([row.id]).catch(
+          () => new Map<string, string[]>()
+        )
+      : new Map<string, string[]>()
   return jsonResult({
     ...row,
-    deliveryState: deliveryStateForHistoryRow(row),
+    deliveryState: deliveryStateForHistoryRow({
+      ...row,
+      trackedObjectKeys: trackedByHistory.get(row.id),
+    }),
     logOutput: truncateLog(row.logOutput),
     backupConfig: row.backupConfig
       ? redactBackupForMcp(row.backupConfig as unknown as Record<string, unknown>)

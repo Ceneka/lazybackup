@@ -1,6 +1,8 @@
 import { relations, sql } from 'drizzle-orm';
 import {
+  index,
   integer,
+  primaryKey,
   sqliteTable,
   text,
   uniqueIndex,
@@ -144,7 +146,7 @@ export const backupConfigs = sqliteTable('backup_configs', {
   enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
   /** Client-side age encryption before land (forced on for peer destinations) */
   enableEncryption: integer('enable_encryption', { mode: 'boolean' }).notNull().default(false),
-  /** Content-defined chunk deduplication at the destination (not for peer/instance) */
+  /** Content-defined chunk deduplication at the destination (not for instance) */
   enableDedup: integer('enable_dedup', { mode: 'boolean' }).notNull().default(false),
   /** rsync --delete: remove dest files that no longer exist at source (path transfers only) */
   deleteExtraneous: integer('delete_extraneous', { mode: 'boolean' }).notNull().default(false),
@@ -451,6 +453,28 @@ export const peerDeletes = sqliteTable('peer_deletes', {
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   ackedAt: integer('acked_at', { mode: 'timestamp' }),
 });
+
+/**
+ * Per-run objects of a deduplicated Bro Space backup (packs, indexes, manifest).
+ * A run is delivered only when it is success and every row is acked; mailbox
+ * rows are staged and acked on pull receipt, direct uploads are acked on PUT.
+ */
+export const peerRunObjects = sqliteTable(
+  'peer_run_objects',
+  {
+    historyId: text('history_id')
+      .notNull()
+      .references(() => backupHistory.id, { onDelete: 'cascade' }),
+    peerId: text('peer_id').notNull(),
+    objectKey: text('object_key').notNull(),
+    acked: integer('acked', { mode: 'boolean' }).notNull().default(false),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.historyId, t.objectKey] }),
+    index('idx_peer_run_objects_peer_key').on(t.peerId, t.objectKey),
+  ]
+);
 
 /** Age encryption key vault (multiple identities; one active for new encrypts) */
 export const ageKeys = sqliteTable('age_keys', {

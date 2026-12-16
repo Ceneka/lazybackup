@@ -305,7 +305,7 @@ describe('formDataToPayload enableDedup', () => {
     ).toBe(true);
   });
 
-  test('is forced off for Bro Space and LazyBackup instance backups', () => {
+  test('is kept for Bro Space destinations and forced off for LazyBackup instance backups', () => {
     expect(
       formDataToPayload(
         makeFormData({
@@ -315,7 +315,7 @@ describe('formDataToPayload enableDedup', () => {
           enableDedup: true,
         })
       ).enableDedup
-    ).toBe(false);
+    ).toBe(true);
     expect(
       formDataToPayload(
         makeFormData({
@@ -334,13 +334,26 @@ describe('formDataToPayload enableDedup', () => {
     expect(payload.deleteExtraneous).toBe(false);
   });
 
-  test('linked copies carry their own flag and never dedup to a Bro peer', () => {
+  test('linked copies carry their own flag, including for a Bro peer destination', () => {
     expect(
       formDataToPayload(makeFormData({ enableDedup: true }), 'parent-1').enableDedup
     ).toBe(true);
     expect(
       formDataToPayload(
         makeFormData({
+          destinationKind: 'peer',
+          destinationPeerId: 'peer1',
+          destinationPath: 'files',
+          enableDedup: true,
+        }),
+        'parent-1'
+      ).enableDedup
+    ).toBe(true);
+    expect(
+      formDataToPayload(
+        makeFormData({
+          sourceType: 'lazybackup_instance',
+          sourcePath: 'lazybackup-instance',
           destinationKind: 'peer',
           destinationPeerId: 'peer1',
           destinationPath: 'files',
