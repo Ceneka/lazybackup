@@ -13,6 +13,7 @@ import type { VersionRetentionInput } from '@/lib/backup/gfs-retention';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
 import { ARTIFACT_REMOVED_BY_NEWER_RUN } from '@/lib/backup/artifact-retention';
 import { deletePeerObject } from './client';
+import { cleanupPeerDedupManifestState, isDedupManifestObjectKey } from './dedup-manifest-cleanup';
 import { withPeerLock } from './peer-lock';
 import { expireRecallsForObject, listObjectKeysWithOpenRecalls } from './recall';
 import { deleteStagedObject } from './staging';
@@ -157,10 +158,16 @@ export async function enqueueMailboxDeletes(
     const existing = await getPeerDelete(peerId, objectKey);
     if (existing?.status === 'acked') {
       await markPeerArtifactRemoved(peerId, objectKey);
+      if (isDedupManifestObjectKey(objectKey)) {
+        await cleanupPeerDedupManifestState(peerId, objectKey);
+      }
       continue;
     }
     if (existing?.status === 'pending') {
       queued.push(objectKey);
+      if (isDedupManifestObjectKey(objectKey)) {
+        await cleanupPeerDedupManifestState(peerId, objectKey);
+      }
       continue;
     }
     await db.insert(peerDeletes).values({
@@ -171,6 +178,12 @@ export async function enqueueMailboxDeletes(
       createdAt: new Date(),
     });
     queued.push(objectKey);
+    if (isDedupManifestObjectKey(objectKey)) {
+      // A deduplicated manifest is no longer live once its delete is queued:
+      // drop the sender catalog copy and delivery-tracking rows immediately
+      // so chunk GC in the same run can collect its unreferenced packs.
+      await cleanupPeerDedupManifestState(peerId, objectKey);
+    }
   }
   return queued;
 }
@@ -189,6 +202,9 @@ export async function markPeerArtifactRemoved(
       mailboxPending: false,
     })
     .where(eq(backupHistory.artifactPath, artifactPath));
+  if (isDedupManifestObjectKey(objectKey)) {
+    await cleanupPeerDedupManifestState(peerId, objectKey);
+  }
 }
 
 /**

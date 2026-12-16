@@ -1,6 +1,6 @@
 import { and, eq, isNotNull, sql } from 'drizzle-orm';
 import { db } from '@/lib/db';
-import { backupHistory, peers } from '@/lib/db/schema';
+import { backupHistory, peerRunObjects, peers } from '@/lib/db/schema';
 import { setDeliveryErrorForArtifact } from '@/lib/backup/history';
 import { parsePeerArtifactPath } from './delivery-state';
 
@@ -47,6 +47,7 @@ export async function syncDeliveryErrorsFromReport(
   const ownedByPeer = sql`substr(${backupHistory.artifactPath}, 1, ${prefix.length}) = ${prefix}`;
   const rows = await executor
     .select({
+      id: backupHistory.id,
       artifactPath: backupHistory.artifactPath,
       deliveryError: backupHistory.deliveryError,
     })
@@ -56,6 +57,22 @@ export async function syncDeliveryErrorsFromReport(
         ? and(ownedByPeer, isNotNull(backupHistory.deliveryError))
         : ownedByPeer
     );
+
+  const trackedByHistory = new Map<string, string[]>();
+  if (lastError !== null) {
+    const tracked = await executor
+      .select({
+        historyId: peerRunObjects.historyId,
+        objectKey: peerRunObjects.objectKey,
+      })
+      .from(peerRunObjects)
+      .where(eq(peerRunObjects.peerId, peerId));
+    for (const row of tracked) {
+      const keys = trackedByHistory.get(row.historyId);
+      if (keys) keys.push(row.objectKey);
+      else trackedByHistory.set(row.historyId, [row.objectKey]);
+    }
+  }
 
   const pendingWrites = new Set<string>();
   for (const row of rows) {
@@ -68,7 +85,13 @@ export async function syncDeliveryErrorsFromReport(
     // Re-writing the same reason on every 45s report would churn SQLite.
     if (row.deliveryError === lastError) continue;
     const ref = parsePeerArtifactPath(artifactPath);
-    if (ref && lastError.includes(ref.objectKey)) pendingWrites.add(artifactPath);
+    const tracked = trackedByHistory.get(row.id) ?? [];
+    if (
+      (ref && lastError.includes(ref.objectKey)) ||
+      tracked.some((key) => lastError.includes(key))
+    ) {
+      pendingWrites.add(artifactPath);
+    }
   }
 
   let updated = 0;

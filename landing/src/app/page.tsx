@@ -10,6 +10,7 @@ import {
 } from "@/components/landing/features-data";
 import { FlowHero } from "@/components/landing/flow-hero";
 import { InstallTabs } from "@/components/landing/install-tabs";
+import { MobileShowcase } from "@/components/landing/mobile-showcase";
 import { composeCommand, dockerRunCommand } from "@/lib/install-commands";
 import { ScreenshotsGallery } from "@/components/landing/screenshots-gallery";
 import { SiteHeader } from "@/components/landing/site-header";
@@ -274,6 +275,8 @@ export default function Home() {
       </section>
 
       <DashboardShowcase />
+
+      <MobileShowcase />
 
       <CronVsLazy />
 

@@ -44,6 +44,26 @@ export async function registerNode(): Promise<void> {
     );
   }
 
+  // Deduplicated Bro Space runs: clean objects of failed/interrupted runs and
+  // housekeep tracking rows of fully delivered successful runs.
+  const { reconcilePeerRunObjectsAtStartup } = await import(
+    './lib/backup/dedup-peer-cleanup'
+  );
+  const peerRunCleanup = await reconcilePeerRunObjectsAtStartup().catch(
+    (error) => {
+      console.error('❌ Failed to reconcile peer dedup run objects:', error);
+      return { failedRunsCleaned: 0, deliveredRuns: 0 };
+    }
+  );
+  if (
+    peerRunCleanup.failedRunsCleaned > 0 ||
+    peerRunCleanup.deliveredRuns > 0
+  ) {
+    console.log(
+      `🧹 Peer dedup cleanup: ${peerRunCleanup.failedRunsCleaned} failed run(s), ${peerRunCleanup.deliveredRuns} delivered run(s)`
+    );
+  }
+
   // Retry timers live in process memory: a restart orphans pending/scheduled
   // failures. Resolve them as exhausted and alert once per config (newest
   // failure < 24 h) so no deferred failure disappears silently.

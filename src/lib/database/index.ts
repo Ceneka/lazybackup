@@ -6,6 +6,7 @@ import {
   type StreamSpawn,
 } from '@/lib/ssh/stream-command';
 import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
+import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import { spawn, execFile, type ChildProcess } from 'child_process';
 import { constants as fsConstants, createReadStream, createWriteStream } from 'fs';
 import { promises as fs } from 'fs';
@@ -588,7 +589,7 @@ export function databaseArtifactEngine(
   artifactPath: string
 ): 'sqlite' | 'server' | null {
   const base = artifactPath.split(/[/\\]/).pop() || '';
-  const name = base.replace(/\.age$/i, '');
+  const name = stripChunkManifestSuffix(base).replace(/\.age$/i, '');
   if (/\.sqlite\.gz$/i.test(name)) return 'sqlite';
   if (/\.sql\.gz$/i.test(name)) return 'server';
   return null;

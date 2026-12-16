@@ -11,12 +11,25 @@ Servers over SSH, Docker volumes, databases, Git repos and S3, with retention, e
 
 **Why not just rsync + cron?** You get the UI, schedules, retention, restore and encryption without maintaining a pile of scripts. See the [comparison](https://lazy.zic.ar/compare).
 
-![Dashboard](docs/screenshots/dashboard.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/mockup-hero-dark.png">
+  <img alt="LazyBackup dashboard in a browser window next to the history page on a phone" src="docs/screenshots/mockup-hero.png">
+</picture>
+
+Works on desktop and phone: the same web UI, installable from your home screen.
 
 <details>
 <summary>More screenshots</summary>
 
+![LazyBackup on a phone: dashboard, a failed run with its real error, and Bro Space](docs/screenshots/mockup-phones.png)
+
+![Dashboard](docs/screenshots/dashboard.png)
+
 ![Backup configurations](docs/screenshots/backups.png)
+
+![History](docs/screenshots/history.png)
+
+![Restore to a new location or in place](docs/screenshots/restore-dialog.png)
 
 ![Age encryption](docs/screenshots/encryption.png)
 
@@ -65,6 +78,7 @@ The image is multi-arch (`amd64`, `arm64`). `:latest` follows the
 - **Schedules and retention.** Cron with timezone support, versioned snapshots that hard-link unchanged files, count or smart daily/weekly/monthly (GFS) retention, and age-based cleanup.
 - **Linked copies (3-2-1).** After each successful run, copy its output to a second destination — local, SSH server, S3 or a friend's disk — with its own retention, history and restore. A failing copy never affects the parent.
 - **Verified archives.** Packed archives are stream-tested before encryption or upload; S3 uploads carry a SHA-256 checksum and are re-checked, and files pushed over SSH are re-hashed on the destination.
+- **Deduplicated storage.** Optional per-backup **Deduplicate storage** stores Docker volumes, database dumps, Git mirrors and folder backups (packed as `.tar.gz`) as content-defined chunks in `.lazybackup-chunks/`, so later runs write only new blocks — works with age encryption and for local, SSH, S3 and Bro Space destinations (not LazyBackup instance backups). Restore and download rebuild the original archive transparently (from Bro Space restore is not implemented yet); unencrypted backups can be reassembled with `jq` + `cat` without LazyBackup ([recovery recipe](./docs/dedup.md#recovering-a-backup-without-lazybackup)).
 - **Bandwidth limit.** Optional per-backup cap in MB/s so a run does not saturate your upload link; restores are never throttled.
 - **Cancel and time limits.** Stop a hung or unwanted run from History, or set an optional per-backup run time limit; cancelled runs fail cleanly without paging, and SSH keepalives fail a blackholed transfer instead of hanging.
 - **Prometheus metrics.** `GET /api/metrics` exposes backup health (last run, failures, overdue, sizes) in Prometheus text format for alerting.
@@ -90,6 +104,7 @@ Read the full [hardening checklist](./SECURITY.md#hardening-checklist) before pu
 [Configuration](./docs/configuration.md) ·
 [Security](./SECURITY.md) ·
 [Docker volumes](./docs/docker-volumes.md) ·
+[Deduplicated storage](./docs/dedup.md) ·
 [Bro Space](./docs/bro-space.md) ·
 [MCP & API tokens](./docs/mcp.md) ·
 [Notifications](./docs/notifications.md) ·

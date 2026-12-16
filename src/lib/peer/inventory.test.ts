@@ -5,7 +5,9 @@ import { drizzle } from 'drizzle-orm/libsql';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import * as realClient from '@/lib/peer/client';
+// Snapshot before mocking: Bun patches a mocked module's namespace in place,
+// so restoring the imported namespace would keep the mock for later files.
+const realClient = { ...(await import('@/lib/peer/client')) };
 
 // Bun module mocks are process-wide; clear any mock left by an earlier test file.
 mock.restore();

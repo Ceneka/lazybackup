@@ -46,6 +46,7 @@ const {
   verifyPeerBearer,
 } = await import('./pairing');
 const { peerDataDir } = await import('./storage');
+const { clearPeerUsageCache, getPeerUsage } = await import('./usage-cache');
 const { PEER_REMOVED_GRACE_MS } = await import('./types');
 
 const PEER_COLUMNS = `
@@ -99,6 +100,7 @@ await client.execute(`
 `);
 await client.execute(`CREATE TABLE peer_recalls (peer_id TEXT NOT NULL)`);
 await client.execute(`CREATE TABLE peer_deletes (peer_id TEXT NOT NULL)`);
+await client.execute(`CREATE TABLE peer_run_objects (peer_id TEXT NOT NULL)`);
 await client.execute(`
   CREATE TABLE backup_configs (
     id TEXT PRIMARY KEY NOT NULL,
@@ -171,12 +173,13 @@ beforeEach(async () => {
     'peer_invites',
     'peer_recalls',
     'peer_deletes',
+    'peer_run_objects',
     'backup_configs',
     'backup_history',
   ]) {
     await client.execute(`DELETE FROM ${table}`);
   }
-  for (const dir of ['peers', 'peers-staging', 'peers-recall']) {
+  for (const dir of ['peers', 'peers-staging', 'peers-recall', 'peers-dedup']) {
     await fs.rm(path.join(tmp, dir), { recursive: true, force: true });
   }
 });
@@ -265,6 +268,8 @@ describe('removePeer grace period', () => {
   test('deleteNow removes the friend copy and the row immediately', async () => {
     await insertPeer();
     const stored = await writeStored('peer_a', 7);
+    clearPeerUsageCache();
+    expect((await getPeerUsage('peer_a')).bytes).toBe(7);
 
     const result = await removePeer('peer_a', { deleteNow: true });
 
@@ -277,6 +282,8 @@ describe('removePeer grace period', () => {
     });
     expect(await testDb.query.peers.findFirst()).toBeUndefined();
     expect(await exists(stored)).toBe(false);
+    // Namespace removal invalidated the cache; the next read re-walks.
+    expect(await getPeerUsage('peer_a')).toEqual({ bytes: 0, files: 0, dirs: 0 });
   });
 
   test('an empty friend folder is deleted without a grace period', async () => {

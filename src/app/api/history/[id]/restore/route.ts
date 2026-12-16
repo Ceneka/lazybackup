@@ -327,7 +327,7 @@ export async function POST(
     });
   } catch (error) {
     if (error instanceof PeerRecallPendingError) {
-      return NextResponse.json(peerRecallWaitingResponse(error.recallId), {
+      return NextResponse.json(peerRecallWaitingResponse(error.recallId, error.message), {
         status: 202,
       });
     }

@@ -8,6 +8,23 @@ let extraFindFirstResults: Row[] = []
 let findFirstCalls = 0
 const updates: Array<Record<string, unknown>> = []
 
+// Snapshot the real modules mocked below so afterAll can put them back:
+// mock.restore() does not undo mock.module(), and later files in a
+// non-isolated run (the Alpine CI job) need the real ones.
+const realModules: Record<string, Record<string, unknown>> = {
+  '@/lib/auth/audit': { ...(await import('@/lib/auth/audit')) },
+  '@/lib/backup': { ...(await import('@/lib/backup')) },
+  '@/lib/backup/validate': { ...(await import('@/lib/backup/validate')) },
+  '@/lib/backup/destination-guard': { ...(await import('@/lib/backup/destination-guard')) },
+  '@/lib/backup/assert-transfer-keys': { ...(await import('@/lib/backup/assert-transfer-keys')) },
+  '@/lib/scheduler': { ...(await import('@/lib/scheduler')) },
+  '@/lib/peer/recall': { ...(await import('@/lib/peer/recall')) },
+  '@/lib/peer/delivery-state': { ...(await import('@/lib/peer/delivery-state')) },
+  '@/lib/api/history-query': { ...(await import('@/lib/api/history-query')) },
+  '@/lib/status/load-status': { ...(await import('@/lib/status/load-status')) },
+  '@/lib/ssh/exec-remote': { ...(await import('@/lib/ssh/exec-remote')) },
+}
+
 mock.module('@/lib/db', () => ({
   db: {
     query: {
@@ -156,6 +173,7 @@ beforeEach(() => {
 afterAll(async () => {
   // Module mocks are process-wide in Bun; restore full copies for later files.
   mock.restore()
+  for (const [id, real] of Object.entries(realModules)) mock.module(id, () => real)
   const freshDb = await import(`../db/index.ts?real=${Date.now()}`)
   mock.module('@/lib/db', () => freshDb)
 })

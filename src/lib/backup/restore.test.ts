@@ -47,7 +47,7 @@ mock.module('@/lib/db', () => ({
   },
 }));
 
-const recall = await import('@/lib/peer/recall');
+const recall = { ...(await import('@/lib/peer/recall')) }; // copy: Bun patches the live namespace when mocked
 const { buildRestoreSnapshot } = await import('./restore-snapshot');
 const {
   resolveLocalRestoreArtifact,
@@ -69,6 +69,7 @@ describe('looksLikePathArchiveName', () => {
   test('detects packed archives', () => {
     expect(looksLikePathArchiveName('backup.tar.gz')).toBe(true);
     expect(looksLikePathArchiveName('backup.tar.gz.age')).toBe(true);
+    expect(looksLikePathArchiveName('backup.tar.gz.chunks.json')).toBe(true);
     expect(looksLikePathArchiveName('prefix/dir/')).toBe(false);
     expect(looksLikePathArchiveName('app.sql.gz')).toBe(false);
   });

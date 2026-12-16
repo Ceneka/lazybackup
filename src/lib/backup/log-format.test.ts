@@ -297,6 +297,8 @@ describe('archive transfer stats', () => {
   test('encrypted path archives count as single-file transfers', () => {
     expect(isArchiveTransferMethod('path-file-peer-mailbox-age')).toBe(true);
     expect(isArchiveTransferMethod('path-file-local-age')).toBe(true);
+    expect(isArchiveTransferMethod('path-dedup-local')).toBe(true);
+    expect(isArchiveTransferMethod('path-dedup-s3-age')).toBe(true);
     expect(isArchiveTransferMethod('docker-file-peer-mailbox-age')).toBe(true);
     expect(isArchiveTransferMethod('database-file-s3-age')).toBe(true);
     expect(isArchiveTransferMethod('local-rsync')).toBe(false);

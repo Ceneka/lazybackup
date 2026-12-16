@@ -5,7 +5,9 @@ import os from 'os';
 import path from 'path';
 import { NextRequest } from 'next/server';
 import * as realDb from '@/lib/db';
-import * as realPairing from '@/lib/peer/pairing';
+// Snapshot before mocking: Bun patches a mocked module's namespace in place,
+// so restoring the imported namespace would keep the mock for later files.
+const realPairing = { ...(await import('@/lib/peer/pairing')) };
 
 type PeerRow = {
   id: string;

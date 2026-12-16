@@ -78,7 +78,18 @@ install; seeds via `POST /api/seed`; replaces the scratch storage path with
 switches light/dark through the theme
 storage key, mocks the probes that would otherwise hit fake hosts (Docker
 containers, SSH test, DB test), and waits for real content. It writes light
-1440×900 PNGs (Database form shots are 984×974).
+1440×900 PNGs (Database form shots are 984×974). Specs with `mobile: true`
+(`mobile-*.png`) emulate a phone: 390×844 viewport, touch, mobile UA, rendered
+at 3× (1170×2532).
+
+After capturing, `scripts/compose-mockups.ts` (same `bunx` command, swap the
+script name) frames the raw shots into marketing images: `mockup-hero.png` /
+`mockup-hero-dark.png` (browser window + phone) and `mockup-phones.png` (three
+phones), 3200×2000. Finish with `bun scripts/compress-screenshots.ts` (from
+`landing/`, no browser needed): it palette-quantizes every PNG in place with the
+`sharp` copy Next.js installs, roughly 60% smaller, and keeps a file untouched
+when that would not shrink it. The README copies in `docs/screenshots/` are
+plain copies of the compressed files.
 
 Start a throwaway dev instance from the repo root:
 

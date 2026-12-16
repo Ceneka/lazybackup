@@ -1,6 +1,8 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { NextRequest } from 'next/server';
-import * as realSsh from '@/lib/ssh';
+// Snapshot before mocking: Bun patches a mocked module's namespace in place,
+// so restoring the imported namespace would keep the mock for later files.
+const realSsh = { ...(await import('@/lib/ssh')) };
 
 process.env.NEXT_RUNTIME = 'nodejs';
 

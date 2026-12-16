@@ -7,7 +7,21 @@ import {
   listVersionPrefixes,
   type S3ProfileConfig,
 } from '@/lib/s3';
-import { connectToServer } from '@/lib/ssh';
+import {
+  assertSafeManifestRelPath,
+  createLocalChunkStore,
+  createS3ChunkStore,
+  createSshChunkStore,
+  gcChunkStore,
+  type GcChunkStoreOptions,
+} from '@/lib/dedup';
+import { createPeerChunkStore } from './dedup-peer-store';
+import { requireDecryptIdentities, requireEncryptRecipients } from '@/lib/crypto/keys';
+import {
+  connectToServer,
+  resolvePrivateKeyForServer,
+  writeTemporarySshIdentityFile,
+} from '@/lib/ssh';
 import { cleanupRemoteOldFiles } from '@/lib/ssh/ephemeral';
 import type { SshSession } from '@/lib/ssh/session';
 import { expandLocalPath } from './local-paths';
@@ -46,6 +60,7 @@ export type RetentionConfig = VersionRetentionConfig & {
   id: string;
   destinationKind?: string | null;
   destinationPath: string;
+  enableDedup?: boolean | null;
   enableVersioning?: boolean | null;
   versionsToKeep?: number | null;
   enableFileRetention?: boolean | null;
@@ -124,6 +139,182 @@ async function cleanupOldFiles(
   }
 }
 
+const CHUNK_GC_MIN_AGE_MS = 60 * 60 * 1000;
+
+function formatGcBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function normalizeServerRow(row: ServerRow) {
+  return {
+    ...row,
+    password: row.password || null,
+    privateKey: row.privateKey || null,
+    sshKeyId: row.sshKeyId || null,
+    systemKeyPath: row.systemKeyPath || null,
+  };
+}
+
+function formatChunkGcLine(result: Awaited<ReturnType<typeof gcChunkStore>>): string {
+  if (result.skipped) {
+    return `Chunk GC: skipped — ${result.reason ?? 'unknown reason'}`;
+  }
+  const parts: string[] = [];
+  if (result.deletedPacks > 0 || result.deletedIndexes > 0) {
+    parts.push(
+      `removed ${result.deletedPacks} pack(s) and ${result.deletedIndexes} index(es) (${formatGcBytes(result.deletedBytes)})`
+    );
+  }
+  if (result.repackedPacks > 0 || result.repackWrittenPacks > 0) {
+    parts.push(
+      `repacked ${result.repackedPacks} pack(s) into ${result.repackWrittenPacks} (${formatGcBytes(result.repackedBytes)})`
+    );
+  }
+  if (result.repackSkippedReason) {
+    parts.push(`repack skipped — ${result.repackSkippedReason}`);
+  }
+  // Quiet when there was nothing to collect or repack: a line on every run is noise.
+  if (parts.length === 0) return '';
+  return `Chunk GC: ${parts.join('; ')}`;
+}
+
+/** GC options shared by local/server/S3: identities are resolved lazily only when `.idx.age` exists. */
+function chunkStoreGcOptions(store: GcChunkStoreOptions['store']): GcChunkStoreOptions {
+  return {
+    store,
+    minAgeMs: CHUNK_GC_MIN_AGE_MS,
+    identities: () => requireDecryptIdentities(),
+    recipients: () => requireEncryptRecipients(),
+  };
+}
+
+/**
+ * Best-effort chunk garbage collection after retention. Runs only when dedup
+ * is enabled or the caller passed `dedupHistoryUsed` (the config has history
+ * runs that used dedup, e.g. after switching dedup off); destinations that
+ * never used dedup are never probed or touched. Never throws.
+ */
+async function runDestinationChunkGc(options: {
+  config: RetentionConfig;
+  destinationKind: string;
+  destSsh: SshSession | null;
+  s3DestProfile?: S3ProfileConfig | null;
+  dedupHistoryUsed?: boolean;
+  historyId?: string | null;
+  /** Current run's manifest (not yet in history when retention runs). */
+  peerExtraManifests?: string[];
+}): Promise<{ log: string; destSsh: SshSession | null }> {
+  const { config, destinationKind } = options;
+  let destSsh = options.destSsh;
+  const shouldGc = Boolean(config.enableDedup) || Boolean(options.dedupHistoryUsed);
+  if (!shouldGc) return { log: '', destSsh };
+  let cleanupIdentity: (() => Promise<void>) | undefined;
+  try {
+    if (destinationKind === 'local') {
+      const baseDir = expandLocalPath(config.destinationPath);
+      const store = createLocalChunkStore({ baseDir });
+      try {
+        const result = await gcChunkStore(chunkStoreGcOptions(store));
+        return { log: formatChunkGcLine(result), destSsh };
+      } finally {
+        await store.dispose().catch(() => {});
+      }
+    }
+
+    if (destinationKind === 'server') {
+      const basePath = config.destinationPath.replace(/\/+$/, '') || '/';
+      if (!config.destinationServer) {
+        return {
+          log: 'Chunk GC: skipped — destination server is missing',
+          destSsh,
+        };
+      }
+      if (!destSsh) {
+        destSsh = await connectToServer(config.destinationServer);
+      }
+      const serverConfig = normalizeServerRow(config.destinationServer);
+      const privateKey = await resolvePrivateKeyForServer(serverConfig);
+      const identity = await writeTemporarySshIdentityFile(privateKey);
+      cleanupIdentity = identity.cleanup;
+      const store = createSshChunkStore({
+        session: destSsh,
+        basePath,
+        commandTarget: {
+          username: serverConfig.username,
+          host: serverConfig.host,
+          port: serverConfig.port,
+          identityKeyPath: identity.path,
+        },
+      });
+      try {
+        const result = await gcChunkStore(chunkStoreGcOptions(store));
+        return { log: formatChunkGcLine(result), destSsh };
+      } finally {
+        await store.dispose().catch(() => {});
+      }
+    }
+
+    if (destinationKind === 's3') {
+      const profile = options.s3DestProfile;
+      if (!profile) {
+        return {
+          log: 'Chunk GC: skipped — S3 profile is missing',
+          destSsh,
+        };
+      }
+      const basePrefix = normalizeS3Prefix(config.destinationPath);
+      const store = createS3ChunkStore({ profile, prefix: basePrefix });
+      try {
+        const result = await gcChunkStore(chunkStoreGcOptions(store));
+        return { log: formatChunkGcLine(result), destSsh };
+      } finally {
+        await store.dispose().catch(() => {});
+      }
+    }
+
+    if (destinationKind === 'peer') {
+      const peer = config.destinationPeer;
+      if (!peer) {
+        return {
+          log: 'Chunk GC: skipped — destination peer is missing',
+          destSsh,
+        };
+      }
+      const base = normalizeS3Prefix(config.destinationPath);
+      const identities = await requireDecryptIdentities();
+      const store = createPeerChunkStore({
+        peer,
+        base,
+        historyId: options.historyId ?? '',
+        configId: config.id,
+        identities,
+        extraManifests: options.peerExtraManifests ?? [],
+      });
+      try {
+        // Repacking would require recalling old packs from the friend; peer
+        // GC only deletes dead packs/indexes.
+        const result = await gcChunkStore({
+          ...chunkStoreGcOptions(store),
+          repack: false,
+        });
+        return { log: formatChunkGcLine(result), destSsh };
+      } finally {
+        await store.dispose().catch(() => {});
+      }
+    }
+
+    return { log: '', destSsh };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`Chunk GC failed for ${config.id}: ${message}`);
+    return { log: `Chunk GC warning: ${message}`, destSsh };
+  } finally {
+    await cleanupIdentity?.().catch(() => {});
+  }
+}
+
 /**
  * Apply version or file retention to the destination a run just wrote.
  * Shared by normal runs and linked copies (each copy owns its retention).
@@ -138,6 +329,10 @@ export async function applyDestinationRetention(options: {
   artifactPath: string;
   /** An unchanged-upload skip points at an older version: protect it. */
   uploadSkipped?: boolean;
+  /** The config has at least one history run whose snapshot enabled dedup. */
+  dedupHistoryUsed?: boolean;
+  /** Current run history id (peer GC store context). */
+  historyId?: string | null;
 }): Promise<RetentionResult> {
   const { config } = options;
   const destinationKind = config.destinationKind || 'local';
@@ -303,6 +498,47 @@ export async function applyDestinationRetention(options: {
       fileRetentionLog = buildPeerRetentionLog(cleaned.keys);
     } catch (error) {
       console.error(`Peer retention failed: ${error}`);
+    }
+  }
+
+  let peerExtraManifests: string[] | undefined;
+  if (destinationKind === 'peer' && config.destinationPeer) {
+    const base = normalizeS3Prefix(config.destinationPath);
+    const parsed = /^peer:\/\/([^/]+)\/(.+)$/.exec(options.artifactPath);
+    if (parsed?.[1] === config.destinationPeer.id && parsed[2]) {
+      const prefix = base ? `${base}/` : '';
+      if (parsed[2].startsWith(prefix)) {
+        const relPath = parsed[2].slice(prefix.length);
+        if (relPath && relPath.split('/').length <= 2) {
+          try {
+            assertSafeManifestRelPath(relPath);
+            peerExtraManifests = [relPath];
+          } catch {
+            // Current artifact is not a chunk manifest.
+          }
+        }
+      }
+    }
+  }
+
+  if (
+    destinationKind === 'local' ||
+    destinationKind === 'server' ||
+    destinationKind === 's3' ||
+    destinationKind === 'peer'
+  ) {
+    const gc = await runDestinationChunkGc({
+      config,
+      destinationKind,
+      destSsh,
+      s3DestProfile: options.s3DestProfile,
+      dedupHistoryUsed: options.dedupHistoryUsed,
+      historyId: options.historyId,
+      peerExtraManifests,
+    });
+    destSsh = gc.destSsh;
+    if (gc.log) {
+      fileRetentionLog = [fileRetentionLog, gc.log].filter(Boolean).join('\n');
     }
   }
 

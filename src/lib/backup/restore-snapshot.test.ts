@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   buildRestoreSnapshot,
   effectiveRestoreConfig,
+  historyArtifactIsEncrypted,
   parseRestoreSnapshot,
   resolveDbRestoreConnection,
   restoreDefaultsFromSnapshot,
@@ -75,6 +76,53 @@ describe('parseRestoreSnapshot', () => {
     expect(parseRestoreSnapshot('{not json')).toBeNull();
     expect(parseRestoreSnapshot({ version: 99 })).toBeNull();
     expect(parseRestoreSnapshot(null)).toBeNull();
+  });
+});
+
+describe('historyArtifactIsEncrypted (B8)', () => {
+  const manifestSnapshot = (enableDedup: boolean, enableEncryption: boolean) =>
+    JSON.stringify({
+      ...buildRestoreSnapshot({ ...baseConfig, enableDedup, enableEncryption }),
+    });
+
+  test('treats .age artifacts and encrypted dedup manifests as encrypted', () => {
+    expect(
+      historyArtifactIsEncrypted({ artifactPath: '/backups/app.tar.gz.age' })
+    ).toBe(true);
+    expect(
+      historyArtifactIsEncrypted({
+        artifactPath: '/backups/app.tar.gz.chunks.json',
+        configSnapshot: manifestSnapshot(true, true),
+      })
+    ).toBe(true);
+  });
+
+  test('leaves plain and plain dedup manifests unencrypted', () => {
+    expect(
+      historyArtifactIsEncrypted({
+        artifactPath: '/backups/app.tar.gz',
+        configSnapshot: manifestSnapshot(false, false),
+      })
+    ).toBe(false);
+    expect(
+      historyArtifactIsEncrypted({
+        artifactPath: '/backups/app.tar.gz.chunks.json',
+        configSnapshot: manifestSnapshot(true, false),
+      })
+    ).toBe(false);
+    // A plain file named *.chunks.json is not a dedup manifest.
+    expect(
+      historyArtifactIsEncrypted({
+        artifactPath: '/backups/app.chunks.json',
+        configSnapshot: manifestSnapshot(false, true),
+      })
+    ).toBe(false);
+    expect(
+      historyArtifactIsEncrypted({
+        artifactPath: '/backups/app.chunks.json',
+        configSnapshot: null,
+      })
+    ).toBe(false);
   });
 });
 

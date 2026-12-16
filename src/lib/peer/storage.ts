@@ -13,22 +13,25 @@ import { withPeerLock } from './peer-lock';
 import { assertDiskHasRoom, assertInodesHaveRoom, type StatfsFn } from './disk';
 import { encodeStoreCursor, FOLDER_ID_RE, VERSION_ID_RE } from './store-policy';
 import { PeerUploadLimitError } from './upload-limit';
+import {
+  PEER_INCOMING_DIRNAME,
+  dirStats,
+  getPeerIncomingDir,
+  getPeerStorageRoot,
+  peerDataDir,
+} from './namespace';
+import {
+  applyPeerUsageDelta,
+  getPeerUsage,
+  invalidatePeerUsage,
+} from './usage-cache';
 
-export function getPeerStorageRoot(): string {
-  const root = process.env.BACKUP_STORAGE_PATH || './backups';
-  return path.resolve(root, 'peers');
-}
-
-/**
- * Staging area for in-flight uploads. It sits beside the peer namespaces (never
- * inside one), on the same filesystem as them, so the disk check covers it and
- * the final rename is atomic.
- */
-export const PEER_INCOMING_DIRNAME = '.incoming';
-
-export function getPeerIncomingDir(): string {
-  return path.join(getPeerStorageRoot(), PEER_INCOMING_DIRNAME);
-}
+export {
+  PEER_INCOMING_DIRNAME,
+  getPeerIncomingDir,
+  getPeerStorageRoot,
+  peerDataDir,
+};
 
 /**
  * Object keys are free-form for direct/mailbox LazyBackup peers: the destination
@@ -57,15 +60,6 @@ export function assertSafePeerObjectKey(objectKey: string): string {
   return safe;
 }
 
-export function peerDataDir(peerId: string): string {
-  // Peer ids are nanoid values. Refuse anything that could address the staging
-  // directory or escape the peers root.
-  if (!peerId || peerId.startsWith('.') || /[\\/]/.test(peerId)) {
-    throw new Error('Invalid peer id');
-  }
-  return path.join(getPeerStorageRoot(), peerId);
-}
-
 export function peerObjectPath(peerId: string, objectKey: string): string {
   const safe = assertSafePeerObjectKey(objectKey);
   return path.join(peerDataDir(peerId), safe);
@@ -77,33 +71,6 @@ export function peerObjectPath(peerId: string, objectKey: string): string {
  * directories with 1-byte objects under a long key.
  */
 export const MAX_PEER_OBJECTS = 20_000;
-
-type PeerNamespaceStats = { bytes: number; files: number; dirs: number };
-
-async function dirStats(dir: string): Promise<PeerNamespaceStats> {
-  const totals: PeerNamespaceStats = { bytes: 0, files: 0, dirs: 0 };
-  let entries: Dirent[];
-  try {
-    entries = await fs.readdir(dir, { withFileTypes: true });
-  } catch {
-    return totals;
-  }
-  for (const entry of entries) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      totals.dirs += 1;
-      const nested = await dirStats(full);
-      totals.bytes += nested.bytes;
-      totals.files += nested.files;
-      totals.dirs += nested.dirs;
-    } else if (entry.isFile()) {
-      const st = await fs.stat(full);
-      totals.bytes += st.size;
-      totals.files += 1;
-    }
-  }
-  return totals;
-}
 
 /** Files + directories currently in a peer's namespace (what MAX_PEER_OBJECTS limits). */
 export async function peerObjectCount(peerId: string): Promise<number> {
@@ -127,13 +94,9 @@ async function missingDirsFor(peerId: string, objectKey: string): Promise<number
   return 0;
 }
 
-async function dirSize(dir: string): Promise<number> {
-  return (await dirStats(dir)).bytes;
-}
-
 /** Bytes this instance currently stores on behalf of a peer (read-only). */
 export async function peerStorageBytes(peerId: string): Promise<number> {
-  return dirSize(peerDataDir(peerId));
+  return (await getPeerUsage(peerId)).bytes;
 }
 
 /** Per-peer generation: bumped on every write so cached summaries never outlive one. */
@@ -143,14 +106,41 @@ function bumpStoredByGeneration(peerId: string): void {
   storedByGeneration.set(peerId, (storedByGeneration.get(peerId) ?? 0) + 1);
 }
 
-export async function recalculatePeerUsedBytes(peerId: string): Promise<number> {
+/**
+ * Persist a known usage total without walking the namespace. `activity: false`
+ * (maintenance drift correction) leaves `lastActivityAt` alone so a daily
+ * re-count never looks like friend activity in the UI.
+ */
+export async function persistPeerUsedBytes(
+  peerId: string,
+  usedBytes: number,
+  options: { activity?: boolean } = {}
+): Promise<number> {
   bumpStoredByGeneration(peerId);
-  const used = await dirSize(peerDataDir(peerId));
+  const now = new Date();
   await db
     .update(peers)
-    .set({ usedBytes: used, updatedAt: new Date(), lastActivityAt: new Date() })
+    .set(
+      options.activity === false
+        ? { usedBytes, updatedAt: now }
+        : { usedBytes, updatedAt: now, lastActivityAt: now }
+    )
     .where(eq(peers.id, peerId));
-  return used;
+  return usedBytes;
+}
+
+async function persistCachedPeerUsedBytes(peerId: string): Promise<number> {
+  const usage = await getPeerUsage(peerId);
+  return persistPeerUsedBytes(peerId, usage.bytes);
+}
+
+export async function recalculatePeerUsedBytes(
+  peerId: string,
+  options: { activity?: boolean } = {}
+): Promise<number> {
+  invalidatePeerUsage(peerId);
+  const usage = await getPeerUsage(peerId);
+  return persistPeerUsedBytes(peerId, usage.bytes, options);
 }
 
 export async function existingObjectSize(
@@ -173,6 +163,50 @@ async function objectExists(peerId: string, objectKey: string): Promise<boolean>
   }
 }
 
+type ExistingPeerFile = { exists: boolean; size: number };
+
+async function statPeerFilePath(filePath: string): Promise<ExistingPeerFile> {
+  try {
+    const st = await fs.stat(filePath);
+    if (!st.isFile()) return { exists: false, size: 0 };
+    return { exists: true, size: st.size };
+  } catch {
+    return { exists: false, size: 0 };
+  }
+}
+
+async function statPeerObjectFile(
+  peerId: string,
+  objectKey: string
+): Promise<ExistingPeerFile> {
+  return statPeerFilePath(peerObjectPath(peerId, objectKey));
+}
+
+/**
+ * Snapshot the pre-write state (new vs overwrite, empty parents), perform the
+ * write, then apply the matching usage delta to the cached totals.
+ */
+async function commitPeerObjectWrite(
+  peerId: string,
+  objectKey: string,
+  newSize: number,
+  write: () => Promise<void>
+): Promise<number> {
+  const before = await statPeerObjectFile(peerId, objectKey);
+  const addedDirs = before.exists ? 0 : await missingDirsFor(peerId, objectKey);
+  await write();
+  if (before.exists) {
+    applyPeerUsageDelta(peerId, { bytes: newSize - before.size });
+  } else {
+    applyPeerUsageDelta(peerId, {
+      bytes: newSize,
+      files: 1,
+      dirs: addedDirs,
+    });
+  }
+  return persistCachedPeerUsedBytes(peerId);
+}
+
 export async function assertPeerQuota(
   peerId: string,
   quotaBytes: number,
@@ -181,7 +215,7 @@ export async function assertPeerQuota(
   statfn?: StatfsFn,
   maxObjects: number = MAX_PEER_OBJECTS
 ): Promise<void> {
-  const usage = await dirStats(peerDataDir(peerId));
+  const usage = await getPeerUsage(peerId);
   const replacingExisting =
     replacingObjectKey !== undefined && (await existingObjectSize(peerId, replacingObjectKey)) > 0;
   // Inodes the write adds: the object itself plus any directories it needs.
@@ -226,8 +260,9 @@ async function commitPeerObjectFile(
   size: number
 ): Promise<{ size: number; usedBytes: number }> {
   const dest = peerObjectPath(peerId, objectKey);
-  await moveCappedTempToDest(srcPath, dest);
-  const usedBytes = await recalculatePeerUsedBytes(peerId);
+  const usedBytes = await commitPeerObjectWrite(peerId, objectKey, size, () =>
+    moveCappedTempToDest(srcPath, dest)
+  );
   return { size, usedBytes };
 }
 
@@ -302,9 +337,15 @@ export async function writePeerObject(
   return withPeerLock(peerId, async () => {
     await assertPeerQuota(peerId, quotaBytes, data.byteLength, objectKey, statfn);
     const dest = peerObjectPath(peerId, objectKey);
-    await fs.mkdir(path.dirname(dest), { recursive: true });
-    await fs.writeFile(dest, data);
-    const usedBytes = await recalculatePeerUsedBytes(peerId);
+    const usedBytes = await commitPeerObjectWrite(
+      peerId,
+      objectKey,
+      data.byteLength,
+      async () => {
+        await fs.mkdir(path.dirname(dest), { recursive: true });
+        await fs.writeFile(dest, data);
+      }
+    );
     return { size: data.byteLength, usedBytes };
   });
 }
@@ -321,19 +362,41 @@ export async function openPeerObjectStream(
 
 /**
  * Remove directories left empty by a delete, walking up from the file but
- * never reaching the peer root (or anything outside it).
+ * never reaching the peer root (or anything outside it). Returns how many
+ * directories were removed.
  */
-async function pruneEmptyParents(peerId: string, filePath: string): Promise<void> {
+async function pruneEmptyParents(peerId: string, filePath: string): Promise<number> {
   const root = path.resolve(peerDataDir(peerId));
   let dir = path.dirname(path.resolve(filePath));
+  let removed = 0;
   while (dir.startsWith(root + path.sep)) {
     try {
       await fs.rmdir(dir);
+      removed += 1;
     } catch {
-      return; // not empty (or already gone): stop here
+      return removed; // not empty (or already gone): stop here
     }
     dir = path.dirname(dir);
   }
+  return removed;
+}
+
+function applyDeleteUsageDelta(
+  peerId: string,
+  before: ExistingPeerFile,
+  dirsRemoved: number
+): void {
+  if (before.exists) {
+    applyPeerUsageDelta(peerId, {
+      bytes: -before.size,
+      files: -1,
+      dirs: -dirsRemoved,
+    });
+    return;
+  }
+  // The file appeared out of band between stat and unlink: drop the cache so
+  // the next read re-walks instead of applying an unknown delta.
+  invalidatePeerUsage(peerId);
 }
 
 export async function deletePeerObjectFile(
@@ -342,12 +405,17 @@ export async function deletePeerObjectFile(
 ): Promise<{ usedBytes: number }> {
   return withPeerLock(peerId, async () => {
     const dest = peerObjectPath(peerId, objectKey);
+    await getPeerUsage(peerId);
+    const before = await statPeerFilePath(dest);
     const removed = await fs.unlink(dest).then(
       () => true,
       () => false
     );
-    if (removed) await pruneEmptyParents(peerId, dest);
-    const usedBytes = await recalculatePeerUsedBytes(peerId);
+    if (removed) {
+      const dirsRemoved = await pruneEmptyParents(peerId, dest);
+      applyDeleteUsageDelta(peerId, before, dirsRemoved);
+    }
+    const usedBytes = await persistCachedPeerUsedBytes(peerId);
     return { usedBytes };
   });
 }
@@ -363,17 +431,20 @@ export async function deletePeerObjectFiles(
 ): Promise<{ deleted: number; usedBytes: number }> {
   const targets = objectKeys.map((key) => peerObjectPath(peerId, key));
   return withPeerLock(peerId, async () => {
+    await getPeerUsage(peerId);
     let deleted = 0;
     for (const dest of targets) {
+      const before = await statPeerFilePath(dest);
       const removed = await fs.unlink(dest).then(
         () => true,
         () => false
       );
       if (!removed) continue;
       deleted += 1;
-      await pruneEmptyParents(peerId, dest);
+      const dirsRemoved = await pruneEmptyParents(peerId, dest);
+      applyDeleteUsageDelta(peerId, before, dirsRemoved);
     }
-    const usedBytes = await recalculatePeerUsedBytes(peerId);
+    const usedBytes = await persistCachedPeerUsedBytes(peerId);
     return { deleted, usedBytes };
   });
 }
@@ -560,6 +631,7 @@ async function computeStoredBy(peerId: string): Promise<PeerStoredBySummary> {
 export async function purgePeerStoredBackups(peerId: string): Promise<{ usedBytes: number }> {
   return withPeerLock(peerId, async () => {
     await fs.rm(path.join(peerDataDir(peerId), 'v1'), { recursive: true, force: true });
+    invalidatePeerUsage(peerId);
     const usedBytes = await recalculatePeerUsedBytes(peerId);
     return { usedBytes };
   });

@@ -7,7 +7,8 @@ import {
 } from '@/lib/backup/restore-snapshot';
 import { db } from '@/lib/db';
 import { backupHistory } from '@/lib/db/schema';
-import { deliveryStateForHistoryRow } from '@/lib/peer/delivery-state';
+import { deliveryStateForHistoryRow, parsePeerArtifactPath } from '@/lib/peer/delivery-state';
+import { listPeerRunObjectKeysByHistory, getPeerRunObjectStats } from '@/lib/peer/run-objects';
 import { eq } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 
@@ -38,13 +39,32 @@ export async function GET(
     const restoreDefaults = historyEntry.backupConfig
       ? restoreDefaultsFromSnapshot(snapshot, historyEntry.backupConfig)
       : null;
-    const deliveryState = deliveryStateForHistoryRow(historyEntry);
-    const deliveryError = deliveryErrorForHistoryRow(historyEntry, deliveryState);
+    const trackedByHistory = parsePeerArtifactPath(historyEntry.artifactPath)
+      ? await listPeerRunObjectKeysByHistory([historyEntry.id]).catch(
+          () => new Map<string, string[]>()
+        )
+      : new Map<string, string[]>();
+    const deliveryRow = {
+      ...historyEntry,
+      trackedObjectKeys: trackedByHistory.get(historyEntry.id),
+    };
+    const deliveryState = deliveryStateForHistoryRow(deliveryRow);
+    const deliveryError = deliveryErrorForHistoryRow(deliveryRow, deliveryState);
+    const deliveryProgress = parsePeerArtifactPath(historyEntry.artifactPath)
+      ? await getPeerRunObjectStats(historyEntry.id)
+          .then((stats) =>
+            stats.total > 0
+              ? { delivered: stats.acked, total: stats.total }
+              : null
+          )
+          .catch(() => null)
+      : null;
 
     return NextResponse.json({
       ...redactHistoryEntry(historyEntry as unknown as Record<string, unknown>),
       deliveryState,
       deliveryError,
+      deliveryProgress,
       // Legacy key the UI still reads; same reason.
       mailboxError: deliveryError,
       retryState: historyEntry.retryState ?? null,

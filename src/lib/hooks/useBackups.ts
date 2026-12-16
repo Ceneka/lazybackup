@@ -60,6 +60,7 @@ export interface Backup {
   hasInstanceBackupPassphrase?: boolean
   enabled: boolean
   enableEncryption?: boolean
+  enableDedup?: boolean
   deleteExtraneous?: boolean
   /** Optional transfer cap in KiB/s; null/undefined = unlimited. */
   bandwidthLimitKbps?: number | null

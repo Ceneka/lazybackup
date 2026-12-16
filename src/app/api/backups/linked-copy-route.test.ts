@@ -146,6 +146,16 @@ describe('POST /api/backups linked copies', () => {
       true
     );
   });
+
+  test('create accepts enableDedup and returns it', async () => {
+    const parentId = await insertParent();
+    const response = await POST(
+      postRequest(copyBody(parentId, { enableDedup: true }))
+    );
+    expect(response.status).toBe(201);
+    const created = (await response.json()) as Record<string, unknown>;
+    expect(created.enableDedup).toBe(true);
+  });
 });
 
 describe('PUT /api/backups/:id linked copies', () => {
@@ -166,6 +176,95 @@ describe('PUT /api/backups/:id linked copies', () => {
     expect(
       body.details?.some((issue) => /cannot be changed/.test(issue.message))
     ).toBe(true);
+  });
+
+  test('REST create accepts enableDedup and a partial PUT keeps it', async () => {
+    const createdResponse = await POST(
+      postRequest({
+        name: 'Dedup web',
+        sourceKind: 'local',
+        sourceType: 'path',
+        sourcePath: '/srv/www',
+        destinationKind: 'local',
+        destinationPath: `/backups/dedup-web-${Date.now()}`,
+        schedule: '0 2 * * *',
+        enabled: false,
+        enableEncryption: false,
+        enableDedup: true,
+        deleteExtraneous: false,
+        enableVersioning: false,
+        enableFileRetention: false,
+      })
+    );
+    expect(createdResponse.status).toBe(201);
+    const created = (await createdResponse.json()) as {
+      id: string;
+      enableDedup?: boolean;
+    };
+    expect(created.enableDedup).toBe(true);
+
+    const updatedResponse = await PUT(
+      putRequest(created.id, { name: 'Renamed dedup web' }),
+      { params: Promise.resolve({ id: created.id }) }
+    );
+    expect(updatedResponse.status).toBe(200);
+    const updated = (await updatedResponse.json()) as {
+      name?: string;
+      enableDedup?: boolean;
+    };
+    expect(updated.name).toBe('Renamed dedup web');
+    expect(updated.enableDedup).toBe(true);
+  });
+
+  test('a partial PUT keeps the stored enableDedup', async () => {
+    const parentId = await insertParent();
+    const created = await POST(
+      postRequest(copyBody(parentId, { enableDedup: true }))
+    );
+    const copy = (await created.json()) as { id: string; enableDedup?: boolean };
+    expect(copy.enableDedup).toBe(true);
+
+    const response = await PUT(
+      putRequest(copy.id, { name: 'Renamed copy' }),
+      { params: Promise.resolve({ id: copy.id }) }
+    );
+    expect(response.status).toBe(200);
+    const updated = (await response.json()) as {
+      name?: string;
+      enableDedup?: boolean;
+    };
+    expect(updated.name).toBe('Renamed copy');
+    expect(updated.enableDedup).toBe(true);
+  });
+
+  test('B4 PUT enableDedup forces deleteExtraneous off and disabling keeps it off', async () => {
+    const parentId = await insertParent({
+      deleteExtraneous: true,
+      enableDedup: false,
+    });
+    const enabledResponse = await PUT(
+      putRequest(parentId, { enableDedup: true }),
+      { params: Promise.resolve({ id: parentId }) }
+    );
+    expect(enabledResponse.status).toBe(200);
+    const enabled = (await enabledResponse.json()) as {
+      enableDedup?: boolean;
+      deleteExtraneous?: boolean;
+    };
+    expect(enabled.enableDedup).toBe(true);
+    expect(enabled.deleteExtraneous).toBe(false);
+
+    const disabledResponse = await PUT(
+      putRequest(parentId, { enableDedup: false }),
+      { params: Promise.resolve({ id: parentId }) }
+    );
+    expect(disabledResponse.status).toBe(200);
+    const disabled = (await disabledResponse.json()) as {
+      enableDedup?: boolean;
+      deleteExtraneous?: boolean;
+    };
+    expect(disabled.enableDedup).toBe(false);
+    expect(disabled.deleteExtraneous).toBe(false);
   });
 
   test('a parent with copies cannot move to a Bro Space destination', async () => {

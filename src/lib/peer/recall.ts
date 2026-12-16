@@ -152,17 +152,15 @@ export async function resetFailedRecall(options: {
 async function latestRecallFor(options: {
   peerId: string;
   objectKey: string;
-  historyId?: string | null;
 }): Promise<typeof peerRecalls.$inferSelect | null> {
-  const where = options.historyId
-    ? eq(peerRecalls.historyId, options.historyId)
-    : and(
-        eq(peerRecalls.peerId, options.peerId),
-        eq(peerRecalls.objectKey, options.objectKey)
-      );
+  // One history run can need many recalls (deduplicated packs/indexes), so
+  // reuse always keys on the peer object, never on history_id.
   return (
     (await db.query.peerRecalls.findFirst({
-      where,
+      where: and(
+        eq(peerRecalls.peerId, options.peerId),
+        eq(peerRecalls.objectKey, options.objectKey)
+      ),
       orderBy: desc(peerRecalls.createdAt),
     })) ?? null
   );
@@ -175,6 +173,8 @@ export async function ensureRecall(options: {
   peerId: string;
   objectKey: string;
   historyId?: string | null;
+  /** Explicit expected sha256 (e.g. a deduplicated pack id); wins over history lookup. */
+  expectedSha256?: string | null;
   ttlMs?: number;
   /** Explicit user retry: forget a failed attempt instead of surfacing it. */
   retry?: boolean;
@@ -182,10 +182,11 @@ export async function ensureRecall(options: {
   await expireStaleRecalls();
 
   if (options.retry) {
+    // Retry asks again for this exact object; never reset sibling recalls of
+    // the same run (a deduplicated run can have several packs in flight).
     await resetFailedRecall({
       peerId: options.peerId,
       objectKey: options.objectKey,
-      historyId: options.historyId,
     });
   }
 
@@ -251,11 +252,13 @@ export async function ensureRecall(options: {
 
   const id = nanoid();
   const expiresAt = new Date(Date.now() + (options.ttlMs ?? DEFAULT_TTL_MS));
+  const expectedSha256 = options.expectedSha256?.trim().toLowerCase() || null;
   await db.insert(peerRecalls).values({
     id,
     peerId: options.peerId,
     objectKey: options.objectKey,
     historyId: options.historyId ?? null,
+    expectedSha256,
     status: 'pending',
     expiresAt,
     createdAt: new Date(),
@@ -357,14 +360,26 @@ export async function completeRecallUpload(
 async function expectedRecallDigest(
   row: typeof peerRecalls.$inferSelect
 ): Promise<string | null> {
+  // Deduplicated objects carry their own digest (pack ids); prefer it over
+  // the history artifact hash, which is the manifest's.
+  const explicit = row.expectedSha256?.trim().toLowerCase();
+  if (explicit) return explicit;
+  const artifactPath = `peer://${row.peerId}/${row.objectKey}`;
   if (row.historyId) {
     const history = await db.query.backupHistory.findFirst({
       where: eq(backupHistory.id, row.historyId),
-      columns: { artifactSha256: true },
+      columns: { artifactSha256: true, artifactPath: true },
     });
-    if (history?.artifactSha256) return history.artifactSha256;
+    // A deduplicated run tracks many objects under one history id: only the
+    // run's artifact itself uses the history digest. (Older mocks may omit
+    // artifactPath; keep using the digest there.)
+    if (
+      history?.artifactSha256 &&
+      (!history.artifactPath || history.artifactPath === artifactPath)
+    ) {
+      return history.artifactSha256;
+    }
   }
-  const artifactPath = `peer://${row.peerId}/${row.objectKey}`;
   const byPath = await db.query.backupHistory.findFirst({
     where: eq(backupHistory.artifactPath, artifactPath),
     columns: { artifactSha256: true },
