@@ -1,0 +1,78 @@
+export {
+  CHUNKER_V1,
+  chunkStream,
+  type ChunkerParams,
+} from './chunker';
+export {
+  deriveChunkKey,
+  isChunkIdHex,
+  keyedChunkId,
+  plainChunkId,
+} from './chunk-id';
+export {
+  CHUNK_MANIFEST_FORMAT,
+  CHUNK_MANIFEST_SUFFIX,
+  CHUNK_MANIFEST_VERSION,
+  CHUNK_STORE_DIR,
+  archiveNameFromManifestName,
+  assertChunkId,
+  assertSafeArchiveName,
+  assertSafeChunkFileName,
+  assertSafeManifestRelPath,
+  chunkFileName,
+  chunkIdFromFileName,
+  chunkManifestName,
+  chunkManifestSchema,
+  chunkStoreRelPathForManifest,
+  isChunkManifestName,
+  isSafeChunkFileName,
+  isSafeChunkStoreRelPath,
+  manifestStoreResolvesToStore,
+  parseChunkManifest,
+  parseSealedChunkMetadata,
+  sealedChunkMetadataSchema,
+  serializeChunkManifest,
+  serializeSealedChunkMetadata,
+  type ChunkManifest,
+  type SealedChunkMetadata,
+} from './manifest';
+export {
+  ChunkMissingError,
+  LocalChunkStore,
+  createLocalChunkStore,
+  expandLocalBaseDir,
+  isChunkMissingError,
+  type ChunkInfo,
+  type ChunkStore,
+  type LocalChunkStoreOptions,
+} from './store';
+export {
+  S3ChunkStore,
+  createS3ChunkStore,
+  type S3ChunkStoreOptions,
+} from './store-s3';
+export {
+  SshChunkStore,
+  createSshChunkStore,
+  type ChunkSshCommandResult,
+  type ChunkSshSession,
+  type SshChunkStoreOptions,
+  type SshChunkStreamFile,
+} from './store-ssh';
+export {
+  landChunkedArtifact,
+  type LandChunkedArtifactEncryption,
+  type LandChunkedArtifactOptions,
+  type LandChunkedArtifactResult,
+  type LandChunkedArtifactStats,
+} from './land';
+export {
+  materializeChunkedArtifact,
+  type MaterializeChunkedArtifactOptions,
+  type MaterializeChunkedArtifactResult,
+} from './materialize';
+export {
+  gcChunkStore,
+  type GcChunkStoreOptions,
+  type GcChunkStoreResult,
+} from './gc';
