@@ -45,6 +45,27 @@ export async function GET(request: NextRequest) {
     // as a failure in dashboard totals/daily rates or the active-failure card.
     const excludeRecoveredFailures = sql`coalesce(${backupHistory.retryState}, '') <> 'recovered'`
 
+    // Map each run's start_time to its app-timezone calendar-day index in SQL so
+    // the daily chart only transfers one row per (day, status) instead of every
+    // history row in the window. Boundaries use the same zonedDayStart helper as
+    // `since`; rows outside the window/dayKeys get -1 and are ignored.
+    const nextDay = new Date(Date.UTC(todayYear, todayMonth - 1, todayDay + 1))
+    const nextDayKey = `${nextDay.getUTCFullYear()}-${String(
+      nextDay.getUTCMonth() + 1
+    ).padStart(2, "0")}-${String(nextDay.getUTCDate()).padStart(2, "0")}`
+    const dayBoundariesSec = [...dayKeys, nextDayKey].map((key) =>
+      Math.floor(zonedDayStart(key, timeZone).getTime() / 1000)
+    )
+    const dayBucket = sql<number>`case ${sql.join(
+      dayBoundariesSec
+        .slice(1)
+        .map(
+          (boundary, index) =>
+            sql`when ${backupHistory.startTime} < ${boundary} then ${index}`
+        ),
+      sql` `
+    )} else -1 end`
+
     // One round trip for the five table counts; independent reads run together.
     const [
       countsRow,
@@ -54,7 +75,7 @@ export async function GET(request: NextRequest) {
       statusCountsQuery,
       waitingDeliveryRow,
       sizeAgg,
-      historyRows,
+      dailyCountRows,
       recentHistoryRows,
       lastFailedRow,
       lastSuccessRow,
@@ -132,68 +153,78 @@ export async function GET(request: NextRequest) {
         .then((rows) => rows[0]),
       db
         .select({
+          dayIndex: dayBucket,
           status: backupHistory.status,
-          startTime: backupHistory.startTime,
+          count: sql<number>`count(*)`,
         })
         .from(backupHistory)
         .where(and(windowWhere, excludeRecoveredFailures))
-        .orderBy(backupHistory.startTime),
-      db.query.backupHistory.findMany({
-        orderBy: [desc(backupHistory.startTime)],
-        limit: 5,
-        columns: {
-          id: true,
-          status: true,
-          startTime: true,
-          errorMessage: true,
-          mailboxPending: true,
-          artifactPath: true,
-        },
-        with: {
-          backupConfig: {
-            columns: { name: true, destinationKind: true },
-          },
-        },
-      }),
-      db.query.backupHistory.findFirst({
-        where: and(
-          eq(backupHistory.status, "failed"),
-          windowWhere,
-          excludeRecoveredFailures
-        ),
-        orderBy: [desc(backupHistory.startTime)],
-        columns: {
-          id: true,
-          configId: true,
-          startTime: true,
-          errorMessage: true,
-        },
-        with: {
-          backupConfig: {
-            columns: { name: true },
-          },
-        },
-      }),
-      db.query.backupHistory.findFirst({
-        where: eq(backupHistory.status, "success"),
-        orderBy: [desc(backupHistory.startTime)],
-        columns: {
-          id: true,
-          configId: true,
-          startTime: true,
-        },
-        with: {
-          backupConfig: {
-            columns: { name: true },
-          },
-        },
-      }),
-      db.query.backupConfigs.findMany({
+        .groupBy(dayBucket, backupHistory.status),
+      // Explicit column lists (plain joins instead of relational `with`) keep
+      // secrets — server passwords/private keys, S3 keys, config secrets — out
+      // of every SELECT and out of memory.
+      db
+        .select({
+          id: backupHistory.id,
+          status: backupHistory.status,
+          startTime: backupHistory.startTime,
+          errorMessage: backupHistory.errorMessage,
+          mailboxPending: backupHistory.mailboxPending,
+          artifactPath: backupHistory.artifactPath,
+          configName: backupConfigs.name,
+          configDestinationKind: backupConfigs.destinationKind,
+        })
+        .from(backupHistory)
+        .leftJoin(backupConfigs, eq(backupHistory.configId, backupConfigs.id))
+        .orderBy(desc(backupHistory.startTime))
+        .limit(5),
+      db
+        .select({
+          id: backupHistory.id,
+          configId: backupHistory.configId,
+          startTime: backupHistory.startTime,
+          errorMessage: backupHistory.errorMessage,
+          configName: backupConfigs.name,
+        })
+        .from(backupHistory)
+        .leftJoin(backupConfigs, eq(backupHistory.configId, backupConfigs.id))
+        .where(
+          and(
+            eq(backupHistory.status, "failed"),
+            windowWhere,
+            excludeRecoveredFailures
+          )
+        )
+        .orderBy(desc(backupHistory.startTime))
+        .limit(1)
+        .then((rows) => rows[0]),
+      db
+        .select({
+          id: backupHistory.id,
+          configId: backupHistory.configId,
+          startTime: backupHistory.startTime,
+          configName: backupConfigs.name,
+        })
+        .from(backupHistory)
+        .leftJoin(backupConfigs, eq(backupHistory.configId, backupConfigs.id))
+        .where(eq(backupHistory.status, "success"))
+        .orderBy(desc(backupHistory.startTime))
+        .limit(1)
+        .then((rows) => rows[0]),
+      db
+        .select({
+          id: backupConfigs.id,
+          name: backupConfigs.name,
+          schedule: backupConfigs.schedule,
+          serverName: servers.name,
+        })
+        .from(backupConfigs)
+        .leftJoin(servers, eq(backupConfigs.serverId, servers.id))
         // Copies have no schedule of their own (placeholder cron): a parent run
         // triggers them, so they never belong in "Upcoming backups".
-        where: and(eq(backupConfigs.enabled, true), isNull(backupConfigs.copyOfConfigId)),
-        with: { server: true, destinationServer: true, sourceS3Profile: true, destinationS3Profile: true },
-      }),
+        .where(
+          and(eq(backupConfigs.enabled, true), isNull(backupConfigs.copyOfConfigId))
+        ),
     ])
 
     const statusCounts = statusCountsQuery.reduce(
@@ -217,11 +248,14 @@ export async function GET(request: NextRequest) {
       byDay[key] = { success: 0, failed: 0, running: 0 }
     }
 
-    for (const row of historyRows) {
-      const key = dateKeyInTimeZone(new Date(row.startTime), timeZone)
-      if (!byDay[key]) continue
+    for (const row of dailyCountRows) {
+      const dayIndex = Number(row.dayIndex)
+      if (!Number.isInteger(dayIndex) || dayIndex < 0 || dayIndex >= dayKeys.length) {
+        continue
+      }
+      const key = dayKeys[dayIndex]
       if (row.status === "success" || row.status === "failed" || row.status === "running") {
-        byDay[key][row.status] += 1
+        byDay[key][row.status] += Number(row.count)
       }
     }
 
@@ -238,9 +272,13 @@ export async function GET(request: NextRequest) {
       errorSnippet: errorSnippet(row.errorMessage),
       mailboxPending: row.mailboxPending,
       artifactPath: row.artifactPath,
-      backupConfig: row.backupConfig
-        ? { name: row.backupConfig.name, destinationKind: row.backupConfig.destinationKind }
-        : null,
+      backupConfig:
+        row.configName !== null
+          ? {
+              name: row.configName,
+              destinationKind: row.configDestinationKind,
+            }
+          : null,
     }))
 
     let lastFailure: {
@@ -275,7 +313,7 @@ export async function GET(request: NextRequest) {
       lastFailure = {
         id: lastFailedRow.id,
         configId: lastFailedRow.configId,
-        configName: lastFailedRow.backupConfig?.name || "Unnamed Backup",
+        configName: lastFailedRow.configName || "Unnamed Backup",
         startTime: new Date(lastFailedRow.startTime).toISOString(),
         errorSnippet: errorSnippet(lastFailedRow.errorMessage),
         resolved: Boolean(newerSuccess),
@@ -287,13 +325,24 @@ export async function GET(request: NextRequest) {
       ? {
           id: lastSuccessRow.id,
           configId: lastSuccessRow.configId,
-          configName: lastSuccessRow.backupConfig?.name || "Unnamed Backup",
+          configName: lastSuccessRow.configName || "Unnamed Backup",
           startTime: new Date(lastSuccessRow.startTime).toISOString(),
         }
       : null
 
     const upcomingBackups = enabledConfigs
-      .map((config) => buildUpcomingEntry(config, timeZone))
+      .map((config) =>
+        buildUpcomingEntry(
+          {
+            id: config.id,
+            name: config.name,
+            schedule: config.schedule,
+            server:
+              config.serverName !== null ? { name: config.serverName } : null,
+          },
+          timeZone
+        )
+      )
       .filter((entry) => entry.nextRun)
       .sort((a, b) => {
         if (!a.nextRun || !b.nextRun) return 0
