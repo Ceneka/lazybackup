@@ -30,6 +30,12 @@ import {
 } from '@/lib/s3/endpoint';
 import { formatS3ConnectionError, normalizeS3ProfileFields } from '@/lib/s3/normalize';
 import { createPinnedLookup } from '@/lib/net/pinned-fetch';
+import { parseVersionDirName } from '@/lib/backup/version-names';
+import {
+  createS3ClientCache,
+  type S3ClientCache,
+  type S3ClientLease,
+} from '@/lib/s3/client-cache';
 
 export type S3ProfileConfig = {
   endpoint: string;
@@ -68,6 +74,42 @@ export async function createS3Client(profile: S3ProfileConfig): Promise<S3Client
   });
 }
 
+type GlobalWithS3ClientCache = typeof globalThis & {
+  __lazybackupS3ClientCache?: S3ClientCache;
+};
+
+// Route handlers and instrumentation can load separate module copies; share
+// the client cache via globalThis (same pattern as storage-stats).
+function s3ClientCache(): S3ClientCache {
+  const g = globalThis as GlobalWithS3ClientCache;
+  g.__lazybackupS3ClientCache ??= createS3ClientCache({ createClient: createS3Client });
+  return g.__lazybackupS3ClientCache;
+}
+
+/** Lease the cached client for the profile; caller must `release()` when done. */
+export async function acquireS3Client(profile: S3ProfileConfig): Promise<S3ClientLease> {
+  const normalizedProfile = normalizeS3ProfileFields(profile);
+  return s3ClientCache().acquire(normalizedProfile);
+}
+
+/** Run `fn` with a cached client for the profile's normalized connection fields. */
+export async function withS3Client<T>(
+  profile: S3ProfileConfig,
+  fn: (client: S3Client) => Promise<T> | T
+): Promise<T> {
+  return s3ClientCache().withClient(profile, fn);
+}
+
+/** Drop cached clients (tests); active uses keep their client until release. */
+export async function clearS3ClientCache(): Promise<void> {
+  await s3ClientCache().clear();
+}
+
+/** Retire the cached client for a stored profile after it is updated or deleted. */
+export async function invalidateS3ClientProfile(profile: S3ProfileConfig): Promise<void> {
+  await s3ClientCache().invalidate(profile);
+}
+
 export function joinS3Key(...parts: string[]): string {
   return parts
     .map((p) => p.replace(/^\/+|\/+$/g, ''))
@@ -103,41 +145,118 @@ export type S3ObjectInfo = {
   lastModifiedMs: number;
 };
 
-export async function listObjectsUnderPrefix(
-  profile: S3ProfileConfig,
+async function listObjectsUnderPrefixWithClient(
+  client: S3Client,
+  bucket: string,
   prefix: string
 ): Promise<S3ObjectInfo[]> {
-  profile = normalizeS3ProfileFields(profile);
-  const client = await createS3Client(profile);
   const normalized = normalizeS3Prefix(prefix);
   const listPrefix = normalized ? `${normalized}/` : '';
   const objects: S3ObjectInfo[] = [];
 
-  try {
-    let continuationToken: string | undefined;
-    do {
-      const result = await client.send(
-        new ListObjectsV2Command({
-          Bucket: profile.bucket,
-          Prefix: listPrefix,
-          ContinuationToken: continuationToken,
-        })
-      );
-      for (const obj of result.Contents || []) {
-        if (!obj.Key || obj.Key.endsWith('/')) continue;
-        objects.push({
-          key: obj.Key,
-          size: obj.Size ?? 0,
-          lastModifiedMs: obj.LastModified?.getTime() ?? 0,
-        });
-      }
-      continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
-    } while (continuationToken);
-  } finally {
-    client.destroy();
-  }
+  let continuationToken: string | undefined;
+  do {
+    const result = await client.send(
+      new ListObjectsV2Command({
+        Bucket: bucket,
+        Prefix: listPrefix,
+        ContinuationToken: continuationToken,
+      })
+    );
+    for (const obj of result.Contents || []) {
+      if (!obj.Key || obj.Key.endsWith('/')) continue;
+      objects.push({
+        key: obj.Key,
+        size: obj.Size ?? 0,
+        lastModifiedMs: obj.LastModified?.getTime() ?? 0,
+      });
+    }
+    continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
+  } while (continuationToken);
 
   return objects;
+}
+
+export async function listObjectsUnderPrefix(
+  profile: S3ProfileConfig,
+  prefix: string
+): Promise<S3ObjectInfo[]> {
+  const normalizedProfile = normalizeS3ProfileFields(profile);
+  return withS3Client(normalizedProfile, (client) =>
+    listObjectsUnderPrefixWithClient(client, normalizedProfile.bucket, prefix)
+  );
+}
+
+/** Test seam: list version prefixes using an already-created client. */
+export async function listVersionPrefixesWithClient(
+  client: S3Client,
+  bucket: string,
+  basePrefix: string
+): Promise<Array<{ name: string; prefix: string; lastModifiedMs: number }>> {
+  const normalized = normalizeS3Prefix(basePrefix);
+  const listPrefix = normalized ? `${normalized}/` : '';
+  const versions: Array<{ name: string; prefix: string; lastModifiedMs: number }> = [];
+
+  let continuationToken: string | undefined;
+  do {
+    const result = await client.send(
+      new ListObjectsV2Command({
+        Bucket: bucket,
+        Prefix: listPrefix,
+        Delimiter: '/',
+        ContinuationToken: continuationToken,
+      })
+    );
+    for (const cp of result.CommonPrefixes || []) {
+      if (!cp.Prefix) continue;
+      const name = cp.Prefix.slice(listPrefix.length).replace(/\/+$/, '');
+      // Hidden prefixes (the `.lazybackup-chunks` store) are not version
+      // folders: skip them before any per-version enrichment listing.
+      if (!name || name.startsWith('.')) continue;
+      versions.push({
+        name,
+        prefix: normalizeS3Prefix(cp.Prefix),
+        // Version retention only reads `time` for names that do not parse as
+        // version folders (valid names derive their calendar from the name).
+        lastModifiedMs: 0,
+      });
+    }
+    continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
+  } while (continuationToken);
+
+  const unparsed = versions.filter((version) => parseVersionDirName(version.name) === null);
+  let cursor = 0;
+  const failures: unknown[] = [];
+  const worker = async () => {
+    for (;;) {
+      if (failures.length > 0) return;
+      const index = cursor;
+      cursor += 1;
+      const version = unparsed[index];
+      if (!version) return;
+      try {
+        const objects = await listObjectsUnderPrefixWithClient(
+          client,
+          bucket,
+          version.prefix
+        );
+        version.lastModifiedMs = objects.reduce(
+          (max, o) => Math.max(max, o.lastModifiedMs),
+          0
+        );
+      } catch (error) {
+        failures.push(error);
+        return;
+      }
+    }
+  };
+  if (unparsed.length > 0) {
+    const workerCount = Math.min(4, unparsed.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    if (failures.length > 0) throw failures[0];
+  }
+
+  return versions.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /** List immediate child "directories" (common prefixes) under a prefix. */
@@ -145,51 +264,32 @@ export async function listVersionPrefixes(
   profile: S3ProfileConfig,
   basePrefix: string
 ): Promise<Array<{ name: string; prefix: string; lastModifiedMs: number }>> {
-  profile = normalizeS3ProfileFields(profile);
-  const client = await createS3Client(profile);
-  const normalized = normalizeS3Prefix(basePrefix);
-  const listPrefix = normalized ? `${normalized}/` : '';
-  const versions: Array<{ name: string; prefix: string; lastModifiedMs: number }> = [];
+  const normalizedProfile = normalizeS3ProfileFields(profile);
+  return withS3Client(normalizedProfile, (client) =>
+    listVersionPrefixesWithClient(client, normalizedProfile.bucket, basePrefix)
+  );
+}
 
-  try {
-    let continuationToken: string | undefined;
-    do {
-      const result = await client.send(
-        new ListObjectsV2Command({
-          Bucket: profile.bucket,
-          Prefix: listPrefix,
-          Delimiter: '/',
-          ContinuationToken: continuationToken,
-        })
-      );
-      for (const cp of result.CommonPrefixes || []) {
-        if (!cp.Prefix) continue;
-        const name = cp.Prefix.slice(listPrefix.length).replace(/\/+$/, '');
-        // Hidden prefixes (the `.lazybackup-chunks` store) are not version
-        // folders: skip them before the per-version enrichment listing.
-        if (!name || name.startsWith('.')) continue;
-        versions.push({
-          name,
-          prefix: normalizeS3Prefix(cp.Prefix),
-          lastModifiedMs: 0,
-        });
-      }
-      continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
-    } while (continuationToken);
-
-    // Enrich with newest object mtime under each version prefix
-    for (const version of versions) {
-      const objs = await listObjectsUnderPrefix(profile, version.prefix);
-      version.lastModifiedMs = objs.reduce(
-        (max, o) => Math.max(max, o.lastModifiedMs),
-        0
-      );
-    }
-  } finally {
-    client.destroy();
+async function deleteKeysWithClient(
+  client: S3Client,
+  bucket: string,
+  keys: string[]
+): Promise<number> {
+  let deleted = 0;
+  for (let i = 0; i < keys.length; i += 1000) {
+    const chunk = keys.slice(i, i + 1000);
+    const result = await client.send(
+      new DeleteObjectsCommand({
+        Bucket: bucket,
+        Delete: {
+          Objects: chunk.map((Key) => ({ Key })),
+          Quiet: true,
+        },
+      })
+    );
+    deleted += chunk.length - (result.Errors?.length ?? 0);
   }
-
-  return versions.sort((a, b) => a.name.localeCompare(b.name));
+  return deleted;
 }
 
 export async function deleteObjectsByKeys(
@@ -197,38 +297,29 @@ export async function deleteObjectsByKeys(
   keys: string[]
 ): Promise<number> {
   if (keys.length === 0) return 0;
-  profile = normalizeS3ProfileFields(profile);
-  const client = await createS3Client(profile);
-  let deleted = 0;
-  try {
-    for (let i = 0; i < keys.length; i += 1000) {
-      const chunk = keys.slice(i, i + 1000);
-      const result = await client.send(
-        new DeleteObjectsCommand({
-          Bucket: profile.bucket,
-          Delete: {
-            Objects: chunk.map((Key) => ({ Key })),
-            Quiet: true,
-          },
-        })
-      );
-      deleted += chunk.length - (result.Errors?.length ?? 0);
-    }
-  } finally {
-    client.destroy();
-  }
-  return deleted;
+  const normalizedProfile = normalizeS3ProfileFields(profile);
+  return withS3Client(normalizedProfile, (client) =>
+    deleteKeysWithClient(client, normalizedProfile.bucket, keys)
+  );
 }
 
 export async function deletePrefix(
   profile: S3ProfileConfig,
   prefix: string
 ): Promise<number> {
-  const objects = await listObjectsUnderPrefix(profile, prefix);
-  return deleteObjectsByKeys(
-    profile,
-    objects.map((o) => o.key)
-  );
+  const normalizedProfile = normalizeS3ProfileFields(profile);
+  return withS3Client(normalizedProfile, async (client) => {
+    const objects = await listObjectsUnderPrefixWithClient(
+      client,
+      normalizedProfile.bucket,
+      prefix
+    );
+    return deleteKeysWithClient(
+      client,
+      normalizedProfile.bucket,
+      objects.map((o) => o.key)
+    );
+  });
 }
 
 /** Base64 form of a SHA-256 hex digest, as S3's `ChecksumSHA256` expects. */
@@ -288,22 +379,35 @@ export type S3UploadVerification =
   /** Provider did not report a size on HEAD either. */
   | 'none';
 
+export type S3UploadOptions = {
+  /** Expected SHA-256 (hex) of the bytes being uploaded. */
+  sha256Hex?: string | null;
+  /** HEAD the object after upload (default true). */
+  verifyLanded?: boolean;
+  bandwidthLimitKbps?: number | null;
+  /** Abort the upload (run cancelled). */
+  signal?: AbortSignal;
+};
+
 export async function uploadFile(
   profile: S3ProfileConfig,
   localFilePath: string,
   key: string,
-  options?: {
-    /** Expected SHA-256 (hex) of the bytes being uploaded. */
-    sha256Hex?: string | null;
-    /** HEAD the object after upload (default true). */
-    verifyLanded?: boolean;
-    bandwidthLimitKbps?: number | null;
-    /** Abort the upload (run cancelled). */
-    signal?: AbortSignal;
-  }
+  options?: S3UploadOptions
 ): Promise<{ key: string; size: number; verification: S3UploadVerification }> {
-  profile = normalizeS3ProfileFields(profile);
-  const client = await createS3Client(profile);
+  const normalizedProfile = normalizeS3ProfileFields(profile);
+  return withS3Client(normalizedProfile, (client) =>
+    uploadFileWithClient(client, normalizedProfile, localFilePath, key, options)
+  );
+}
+
+async function uploadFileWithClient(
+  client: S3Client,
+  profile: S3ProfileConfig,
+  localFilePath: string,
+  key: string,
+  options?: S3UploadOptions
+): Promise<{ key: string; size: number; verification: S3UploadVerification }> {
   const stat = await fs.stat(localFilePath);
   const expectedSha256 = options?.sha256Hex?.trim().toLowerCase() || null;
   const multipart = stat.size > 5 * 1024 * 1024;
@@ -359,68 +463,64 @@ export async function uploadFile(
     }
   };
 
-  try {
-    const wantChecksum = Boolean(expectedSha256);
-    if (wantChecksum) {
-      try {
-        await push(true);
-      } catch (error) {
-        if (signal?.aborted || !isChecksumUnsupportedError(error)) throw error;
-        // Older MinIO / B2 / Garage reject x-amz-checksum-*; the object was not
-        // stored, so retry once without integrity headers.
-        checksumsRejected = true;
-        await push(false);
-      }
-    } else {
+  const wantChecksum = Boolean(expectedSha256);
+  if (wantChecksum) {
+    try {
+      await push(true);
+    } catch (error) {
+      if (signal?.aborted || !isChecksumUnsupportedError(error)) throw error;
+      // Older MinIO / B2 / Garage reject x-amz-checksum-*; the object was not
+      // stored, so retry once without integrity headers.
+      checksumsRejected = true;
       await push(false);
     }
+  } else {
+    await push(false);
+  }
 
-    let verification: S3UploadVerification = wantChecksum && !checksumsRejected ? 'checksum' : 'size';
-    if (options?.verifyLanded !== false) {
-      let head: { ContentLength?: number; ChecksumSHA256?: string } = {};
-      try {
-        head = await client.send(
-          new HeadObjectCommand({ Bucket: profile.bucket, Key: key }),
-          { abortSignal: signal }
+  let verification: S3UploadVerification = wantChecksum && !checksumsRejected ? 'checksum' : 'size';
+  if (options?.verifyLanded !== false) {
+    let head: { ContentLength?: number; ChecksumSHA256?: string } = {};
+    try {
+      head = await client.send(
+        new HeadObjectCommand({ Bucket: profile.bucket, Key: key }),
+        { abortSignal: signal }
+      );
+    } catch (error) {
+      // Write-only credentials (e.g. a B2/R2 key without read) cannot HEAD
+      // what they just wrote. The upload itself succeeded, so keep the run
+      // and report what was actually verified instead of failing it.
+      const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata
+        ?.httpStatusCode;
+      if (status !== 403) throw error;
+    }
+    if (typeof head.ContentLength === 'number') {
+      if (head.ContentLength !== stat.size) {
+        throw new Error(
+          `S3 upload verification failed for s3://${profile.bucket}/${key}: ` +
+            `expected ${stat.size} bytes, the object has ${head.ContentLength}`
         );
-      } catch (error) {
-        // Write-only credentials (e.g. a B2/R2 key without read) cannot HEAD
-        // what they just wrote. The upload itself succeeded, so keep the run
-        // and report what was actually verified instead of failing it.
-        const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata
-          ?.httpStatusCode;
-        if (status !== 403) throw error;
       }
-      if (typeof head.ContentLength === 'number') {
-        if (head.ContentLength !== stat.size) {
-          throw new Error(
-            `S3 upload verification failed for s3://${profile.bucket}/${key}: ` +
-              `expected ${stat.size} bytes, the object has ${head.ContentLength}`
-          );
-        }
-      } else if (verification !== 'checksum') {
-        verification = 'none';
-      }
-      // A single PutObject can echo the full-object digest; multipart HEAD
-      // returns a composite digest, so only compare the simple upload.
-      if (
-        verification === 'checksum' &&
-        !multipart &&
-        expectedSha256 &&
-        typeof head.ChecksumSHA256 === 'string'
-      ) {
-        if (head.ChecksumSHA256 !== sha256HexToBase64(expectedSha256)) {
-          throw new Error(
-            `S3 upload verification failed for s3://${profile.bucket}/${key}: ` +
-              'stored SHA-256 checksum does not match the archive'
-          );
-        }
+    } else if (verification !== 'checksum') {
+      verification = 'none';
+    }
+    // A single PutObject can echo the full-object digest; multipart HEAD
+    // returns a composite digest, so only compare the simple upload.
+    if (
+      verification === 'checksum' &&
+      !multipart &&
+      expectedSha256 &&
+      typeof head.ChecksumSHA256 === 'string'
+    ) {
+      if (head.ChecksumSHA256 !== sha256HexToBase64(expectedSha256)) {
+        throw new Error(
+          `S3 upload verification failed for s3://${profile.bucket}/${key}: ` +
+            'stored SHA-256 checksum does not match the archive'
+        );
       }
     }
-    return { key, size: stat.size, verification };
-  } finally {
-    client.destroy();
   }
+  return { key, size: stat.size, verification };
 }
 
 export type S3UploadDirectoryResult = {
@@ -469,17 +569,23 @@ export async function uploadDirectory(
 ): Promise<S3UploadDirectoryResult> {
   const { files, skippedSymlinks } = await listLocalFilesForS3Upload(localDir);
   const basePrefix = normalizeS3Prefix(prefix);
-  let totalSize = 0;
-  for (const file of files) {
-    options?.signal?.throwIfAborted();
-    const rel = path.relative(localDir, file).split(path.sep).join('/');
-    const key = joinS3Key(basePrefix, rel);
-    // Plain path trees are not archive landings: skipping the per-file HEAD
-    // keeps a 10 000-file upload from issuing 10 000 extra requests.
-    const result = await uploadFile(profile, file, key, { ...options, verifyLanded: false });
-    totalSize += result.size;
-  }
-  return { fileCount: files.length, totalSize, skippedSymlinks };
+  const normalizedProfile = normalizeS3ProfileFields(profile);
+  return withS3Client(normalizedProfile, async (client) => {
+    let totalSize = 0;
+    for (const file of files) {
+      options?.signal?.throwIfAborted();
+      const rel = path.relative(localDir, file).split(path.sep).join('/');
+      const key = joinS3Key(basePrefix, rel);
+      // Plain path trees are not archive landings: skipping the per-file HEAD
+      // keeps a 10 000-file upload from issuing 10 000 extra requests.
+      const result = await uploadFileWithClient(client, normalizedProfile, file, key, {
+        ...options,
+        verifyLanded: false,
+      });
+      totalSize += result.size;
+    }
+    return { fileCount: files.length, totalSize, skippedSymlinks };
+  });
 }
 
 export async function downloadFile(
@@ -488,37 +594,44 @@ export async function downloadFile(
   localFilePath: string,
   options?: { signal?: AbortSignal }
 ): Promise<{ size: number }> {
-  profile = normalizeS3ProfileFields(profile);
-  const client = await createS3Client(profile);
-  try {
-    await fs.mkdir(path.dirname(localFilePath), { recursive: true });
-    const result = await client.send(
-      new GetObjectCommand({
-        Bucket: profile.bucket,
-        Key: key,
-      }),
-      { abortSignal: options?.signal }
-    );
-    if (!result.Body) {
-      throw new Error(`Empty body for s3://${profile.bucket}/${key}`);
-    }
-    // Downloaded artifacts can contain database dumps or private files: never
-    // let the process umask decide their mode.
-    const writeStream = createWriteStream(localFilePath, { mode: 0o600 });
-    // Body is a Readable in Node
-    if (options?.signal) {
-      await pipeline(result.Body as NodeJS.ReadableStream, writeStream, {
-        signal: options.signal,
-      });
-    } else {
-      await pipeline(result.Body as NodeJS.ReadableStream, writeStream);
-    }
-    await fs.chmod(localFilePath, 0o600).catch(() => undefined);
-    const stat = await fs.stat(localFilePath);
-    return { size: stat.size };
-  } finally {
-    client.destroy();
+  const normalizedProfile = normalizeS3ProfileFields(profile);
+  return withS3Client(normalizedProfile, (client) =>
+    downloadFileWithClient(client, normalizedProfile, key, localFilePath, options)
+  );
+}
+
+async function downloadFileWithClient(
+  client: S3Client,
+  profile: S3ProfileConfig,
+  key: string,
+  localFilePath: string,
+  options?: { signal?: AbortSignal }
+): Promise<{ size: number }> {
+  await fs.mkdir(path.dirname(localFilePath), { recursive: true });
+  const result = await client.send(
+    new GetObjectCommand({
+      Bucket: profile.bucket,
+      Key: key,
+    }),
+    { abortSignal: options?.signal }
+  );
+  if (!result.Body) {
+    throw new Error(`Empty body for s3://${profile.bucket}/${key}`);
   }
+  // Downloaded artifacts can contain database dumps or private files: never
+  // let the process umask decide their mode.
+  const writeStream = createWriteStream(localFilePath, { mode: 0o600 });
+  // Body is a Readable in Node
+  if (options?.signal) {
+    await pipeline(result.Body as NodeJS.ReadableStream, writeStream, {
+      signal: options.signal,
+    });
+  } else {
+    await pipeline(result.Body as NodeJS.ReadableStream, writeStream);
+  }
+  await fs.chmod(localFilePath, 0o600).catch(() => undefined);
+  const stat = await fs.stat(localFilePath);
+  return { size: stat.size };
 }
 
 export function confinedS3DownloadPath(
@@ -538,26 +651,37 @@ export async function downloadPrefix(
   localDir: string,
   options?: { signal?: AbortSignal }
 ): Promise<{ fileCount: number; totalSize: number }> {
-  const objects = await listObjectsUnderPrefix(profile, prefix);
-  if (objects.length === 0) {
-    throw new Error(
-      `No objects found under s3://${profile.bucket}/${normalizeS3Prefix(prefix)}`
+  const normalizedProfile = normalizeS3ProfileFields(profile);
+  return withS3Client(normalizedProfile, async (client) => {
+    const objects = await listObjectsUnderPrefixWithClient(
+      client,
+      normalizedProfile.bucket,
+      prefix
     );
-  }
-  await fs.mkdir(localDir, { recursive: true });
-  let totalSize = 0;
-  let fileCount = 0;
-  for (const obj of objects) {
-    options?.signal?.throwIfAborted();
-    const localPath = confinedS3DownloadPath(localDir, obj.key, prefix);
-    if (!localPath) continue;
-    const downloaded = await downloadFile(profile, obj.key, localPath, {
-      signal: options?.signal,
-    });
-    totalSize += downloaded.size;
-    fileCount += 1;
-  }
-  return { fileCount, totalSize };
+    if (objects.length === 0) {
+      throw new Error(
+        `No objects found under s3://${normalizedProfile.bucket}/${normalizeS3Prefix(prefix)}`
+      );
+    }
+    await fs.mkdir(localDir, { recursive: true });
+    let totalSize = 0;
+    let fileCount = 0;
+    for (const obj of objects) {
+      options?.signal?.throwIfAborted();
+      const localPath = confinedS3DownloadPath(localDir, obj.key, prefix);
+      if (!localPath) continue;
+      const downloaded = await downloadFileWithClient(
+        client,
+        normalizedProfile,
+        obj.key,
+        localPath,
+        { signal: options?.signal }
+      );
+      totalSize += downloaded.size;
+      fileCount += 1;
+    }
+    return { fileCount, totalSize };
+  });
 }
 
 export type S3TopLevelArtifact = {

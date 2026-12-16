@@ -2,7 +2,12 @@ import { describe, expect, test } from 'bun:test';
 import { promises as fs } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { confinedS3DownloadPath, listLocalFilesForS3Upload } from './index';
+import type { S3Client } from '@aws-sdk/client-s3';
+import {
+  confinedS3DownloadPath,
+  listLocalFilesForS3Upload,
+  listVersionPrefixesWithClient,
+} from './index';
 
 describe('confinedS3DownloadPath', () => {
   const dir = path.join(os.tmpdir(), 'lb-s3-dest');
@@ -42,5 +47,106 @@ describe('listLocalFilesForS3Upload', () => {
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+type ListInput = {
+  Bucket?: string;
+  Prefix?: string;
+  Delimiter?: string;
+  ContinuationToken?: string;
+};
+
+function fakeVersionClient(
+  handler: (input: ListInput) => {
+    commonPrefixes?: string[];
+    contents?: Array<{ Key: string; LastModified: Date; Size: number }>;
+    nextToken?: string;
+  }
+): { client: S3Client; requests: ListInput[] } {
+  const requests: ListInput[] = [];
+  const client = {
+    send: async (command: { input: ListInput }) => {
+      const input = command.input;
+      requests.push(input);
+      const page = handler(input);
+      return {
+        CommonPrefixes: (page.commonPrefixes ?? []).map((Prefix) => ({ Prefix })),
+        Contents: page.contents ?? [],
+        IsTruncated: Boolean(page.nextToken),
+        NextContinuationToken: page.nextToken,
+      };
+    },
+  };
+  return { client: client as unknown as S3Client, requests };
+}
+
+describe('listVersionPrefixesWithClient', () => {
+  test('lists version names with one request per page and no per-version listings', async () => {
+    const { client, requests } = fakeVersionClient((input) => {
+      expect(input.Delimiter).toBe('/');
+      expect(input.Prefix).toBe('backups/');
+      if (!input.ContinuationToken) {
+        return {
+          commonPrefixes: ['backups/2026-01-02_00-00-00/', 'backups/2026-01-01_00-00-00/'],
+          nextToken: 'page-2',
+        };
+      }
+      return {
+        commonPrefixes: [
+          'backups/2026-01-03_00-00-00/',
+          'backups/2026-01-03_00-00-00-2/',
+          'backups/.lazybackup-chunks/',
+        ],
+      };
+    });
+
+    const versions = await listVersionPrefixesWithClient(client, 'bucket', 'backups');
+    expect(versions.map((version) => version.name)).toEqual([
+      '2026-01-01_00-00-00',
+      '2026-01-02_00-00-00',
+      '2026-01-03_00-00-00',
+      '2026-01-03_00-00-00-2',
+    ]);
+    expect(versions.every((version) => version.lastModifiedMs === 0)).toBe(true);
+    expect(versions[0]!.prefix).toBe('backups/2026-01-01_00-00-00');
+    expect(requests).toHaveLength(2);
+  });
+
+  test('enriches only unparseable names using the same client and skips hidden prefixes', async () => {
+    const { client, requests } = fakeVersionClient((input) => {
+      if (input.Delimiter === '/') {
+        return {
+          commonPrefixes: [
+            'backups/2026-01-01_00-00-00/',
+            'backups/manual-copy/',
+            'backups/.lazybackup-chunks/',
+          ],
+        };
+      }
+      if (input.Prefix === 'backups/manual-copy/') {
+        if (!input.ContinuationToken) {
+          return {
+            contents: [{ Key: 'backups/manual-copy/a.txt', LastModified: new Date(1_000), Size: 1 }],
+            nextToken: 'more',
+          };
+        }
+        return {
+          contents: [{ Key: 'backups/manual-copy/b.txt', LastModified: new Date(5_000), Size: 1 }],
+        };
+      }
+      throw new Error(`unexpected listing for ${input.Prefix}`);
+    });
+
+    const versions = await listVersionPrefixesWithClient(client, 'bucket', 'backups/');
+    const byName = new Map(versions.map((version) => [version.name, version]));
+    expect(byName.get('2026-01-01_00-00-00')!.lastModifiedMs).toBe(0);
+    expect(byName.get('manual-copy')!.lastModifiedMs).toBe(5_000);
+    expect(byName.has('.lazybackup-chunks')).toBe(false);
+    // One root listing + two pages for the single unparseable name.
+    expect(requests).toHaveLength(3);
+    expect(requests.filter((request) => request.Prefix === 'backups/2026-01-01_00-00-00/')).toEqual(
+      []
+    );
   });
 });

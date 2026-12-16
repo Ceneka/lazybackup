@@ -42,8 +42,8 @@ import { parsePeerArtifactPath } from '@/lib/peer/delivery-state';
 import { sha256File } from '@/lib/peer/digest';
 import { PeerRecallPendingError } from '@/lib/peer/recall-pending';
 import {
-  createS3Client,
   parseS3ArtifactPath,
+  withS3Client,
   type S3ProfileConfig,
 } from '@/lib/s3';
 import {
@@ -667,32 +667,31 @@ async function readS3ManifestBytes(
   artifactPath: string,
   signal?: AbortSignal
 ): Promise<Uint8Array> {
-  const client = await createS3Client(profile);
   try {
-    const result = await client.send(
-      new GetObjectCommand({ Bucket: profile.bucket, Key: key }),
-      { abortSignal: signal }
-    );
-    if (!result.Body) {
-      throw new Error(`Empty body for s3://${profile.bucket}/${key}`);
-    }
-    if (
-      typeof result.ContentLength === 'number' &&
-      result.ContentLength > MAX_MANIFEST_BYTES
-    ) {
-      throw new Error(
-        `Chunk manifest ${artifactPath} exceeds maximum size of ${MAX_MANIFEST_BYTES} bytes (${result.ContentLength} bytes)`
+    return await withS3Client(profile, async (client) => {
+      const result = await client.send(
+        new GetObjectCommand({ Bucket: profile.bucket, Key: key }),
+        { abortSignal: signal }
       );
-    }
-    return await readBoundedS3Body(
-      result.Body,
-      MAX_MANIFEST_BYTES,
-      `Chunk manifest ${artifactPath}`
-    );
+      if (!result.Body) {
+        throw new Error(`Empty body for s3://${profile.bucket}/${key}`);
+      }
+      if (
+        typeof result.ContentLength === 'number' &&
+        result.ContentLength > MAX_MANIFEST_BYTES
+      ) {
+        throw new Error(
+          `Chunk manifest ${artifactPath} exceeds maximum size of ${MAX_MANIFEST_BYTES} bytes (${result.ContentLength} bytes)`
+        );
+      }
+      return await readBoundedS3Body(
+        result.Body,
+        MAX_MANIFEST_BYTES,
+        `Chunk manifest ${artifactPath}`
+      );
+    });
   } catch (error) {
     throw mapS3DownloadError(error, artifactPath);
-  } finally {
-    client.destroy();
   }
 }
 
