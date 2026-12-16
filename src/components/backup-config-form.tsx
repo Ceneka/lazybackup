@@ -2708,6 +2708,15 @@ export function BackupConfigForm({
               </span>
             </label>
           </div>
+          {formData.sourceType === "path" &&
+            (formData.destinationKind === "local" ||
+              formData.destinationKind === "server") && (
+              <p className="pl-6 text-xs text-muted-foreground">
+                For folders on local or SSH destinations the standard mirror
+                (hard-linked versions) is usually better: browsable and
+                deduplicated per file.
+              </p>
+            )}
         </div>
 
         {formData.sourceType === "path" &&

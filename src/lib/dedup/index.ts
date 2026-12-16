@@ -109,6 +109,12 @@ export {
   type SshChunkStreamFile,
 } from './store-ssh';
 export {
+  PackBuilder,
+  buildPackIndex,
+  createPackBuilder,
+  type SealedPack,
+} from './pack-builder';
+export {
   assertArchiveChunkCount,
   landChunkedArtifact,
   type LandChunkedArtifactEncryption,
@@ -126,4 +132,5 @@ export {
   type GcChunkStoreOptions,
   type GcChunkStoreResult,
   type GcIdentitiesProvider,
+  type GcRecipientsProvider,
 } from './gc';

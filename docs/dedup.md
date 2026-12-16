@@ -23,6 +23,9 @@ versioning, history) works unchanged.
   path backup with dedup is packed as a single `.tar.gz` archive before
   chunking, so it is no longer a browsable/rsync mirror at the destination
   (`deleteExtraneous`, `--link-dest` and the unchanged-upload skip do not apply).
+  For folder backups to local or SSH destinations, the standard mirror
+  (hard-linked versions via `--link-dest`) is usually better: each version is
+  browsable and unchanged files are deduplicated per file.
 - **Encryption:** compatible. Each chunk blob is age-encrypted with the active
   vault key and recovery recipients, and each pack index is age-encrypted to the
   same recipients (offsets/lengths reveal chunk boundaries). Restore decrypts
@@ -80,6 +83,10 @@ the base; the manifest sits where the archive would have landed:
   for `.idx`, `age` for `.idx.age`).
 - Temp files use `packs/.tmp-<rand>` / `index/.tmp-<rand>` and are never
   listed; GC sweeps stale temps.
+- **Object budget:** each pack costs two objects (`packs/<packId>.pack` and
+  `index/<packId>.idx[.age]`). A typical daily run that adds one pack writes
+  those two plus its small manifest — about 3 objects per run — instead of one
+  object per chunk.
 - Each chunk is the gzip-compressed content-defined piece of the raw archive
   stream (FastCDC `fastcdc-gear32-v1`, 64 KiB min / 128 KiB average / 512 KiB
   max). Unencrypted chunk ids are the SHA-256 of the raw chunk bytes;
@@ -106,6 +113,7 @@ versions or unsafe paths are rejected and make the backup non-restorable.
     "max": 524288
   },
   "store": ".lazybackup-chunks",
+  "packs": ["<packId>", "…"],
   "chunks": ["ab12cd…", "ef34ab…"],
   "rawSize": 123456789,
   "contentSha256": "9f86d0…"
@@ -116,6 +124,14 @@ versions or unsafe paths are rejected and make the backup non-restorable.
 - `store` — chunk directory relative to the manifest's folder:
   `.lazybackup-chunks` for a manifest at the base, `../.lazybackup-chunks` for a
   manifest inside a version folder.
+- `packs` — **required** sorted, unique pack ids that held the manifest's
+  chunks when it was written (reused chunks: the pack where landing found them;
+  new chunks: their new pack). The parser enforces lowercase hex ids, ascending
+  sorted order, no duplicates, at most 4,194,304 entries and no more entries
+  than `chunks`. It is a hint only: materialize and GC still resolve chunk ids
+  through the pack indexes, so the list may become stale after a repack. It
+  exists so a Bro Space restore can find the indexes/packs it needs when the
+  sender's local catalog is gone.
 - `chunks` — ordered chunk ids; concatenating them in this order reconstructs
   the archive. Chunk ids are resolved to pack ranges through the store's pack
   indexes.
@@ -163,6 +179,33 @@ touched:
   `Chunk GC: removed N pack(s) and M index(es) (size)`. GC errors are warnings,
   not run failures.
 
+After the deletion pass (only when GC was not skipped), GC may repack or
+consolidate packs:
+
+- **Candidates:** live packs older than the GC minimum age (1 hour for a run)
+  that are more than 50% dead bytes (`packSize - liveBytes > packSize / 2`), or
+  small packs (`packSize < packTargetBytes / 4`) when at least 8 such small
+  packs of the same encryption mode exist. Plain and age-encrypted blobs are
+  never mixed in one pack.
+- **Repack:** canonical live blobs are read with range reads (contiguous ranges
+  merged) and copied as-is into new packs — an encrypted blob is already a
+  self-contained age file, so there is no decrypt/re-encrypt — using the same
+  pack builder, target (16 MiB) and naming as landing. New indexes are
+  age-encrypted to the current vault recipients for encrypted stores. At most
+  `repackMaxReadBytes` (default 256 MiB) of pack data is read/re-written per GC
+  run; `repack: false` disables repack and consolidation entirely. Recipients
+  are resolved lazily only when encrypted repack candidates exist; if that
+  fails or returns none, only repack is skipped (`repackSkippedReason`) and
+  deletions still apply.
+- **Order and crash safety:** all new packs and then their indexes are uploaded
+  before any old index or pack is deleted; old indexes are deleted before the
+  old packs. A crash after a new index is uploaded but before the old pack is
+  deleted leaves the same chunk id in two packs; the canonical rule keeps one
+  copy (smallest pack id) and the next GC removes the other. The GC line reports
+  `repacked N pack(s) into M (size)` alongside deletions and stays quiet when
+  nothing happened (`repackedPacks`, `repackWrittenPacks`, `repackedBytes` in
+  the result).
+
 Because the store lives at the destination base, deleting the whole destination
 path (or changing it) leaves old packs behind; remove
 `<base>/.lazybackup-chunks` manually only after all manifests under that base
@@ -181,68 +224,84 @@ are gone.
 ## Recovering a backup without LazyBackup
 
 A deduplicated backup is a manifest JSON plus pack files and their indexes, so
-it can be reassembled with standard tools. Download the manifest
-`web.sql.gz.chunks.json`, the `.lazybackup-chunks/index/` JSON files and the
-referenced `.lazybackup-chunks/packs/` files (keeping the directory layout), or
-work on the destination. `store` tells you where the chunk directory is
-relative to the manifest's folder (`.lazybackup-chunks`, or
-`../.lazybackup-chunks` for a versioned manifest).
+it can be reassembled with standard tools (`bash`, `jq`, `tail`/`head`, `gzip`,
+and `age` when encrypted). Download the manifest `web.sql.gz.chunks.json`, the
+`.lazybackup-chunks/index/` files and the referenced
+`.lazybackup-chunks/packs/` files (keeping the directory layout), or work on the
+destination. `store` tells you where the chunk directory is relative to the
+manifest's folder (`.lazybackup-chunks`, or `../.lazybackup-chunks` for a
+versioned manifest).
+
+Each blob is a complete gzip member (when encrypted, a complete age file whose
+plaintext is one gzip member). The recipes build an `id → pack offset length`
+table from every pack index, walk the manifest's `.chunks[]` in order, slice
+each blob with `tail -c +$((off+1))` and `head -c <len>` (piping encrypted blobs
+through `age -d -i key.txt`), and append to `restored.gz`. Concatenating blobs
+in manifest order yields a valid multi-member gzip stream that decompresses to
+the original archive; `gzip -t` verifies it, then use `tar xzf` for tarballs or
+`gunzip`/`psql` for dumps. The recipes avoid starting a process per lookup by
+joining the indexes once into a bash associative array.
 
 ### Unencrypted
 
-```bash
-# Run from the folder containing web.sql.gz.chunks.json
-dir="$(dirname web.sql.gz.chunks.json)/$(jq -r '.store' web.sql.gz.chunks.json)"
-jq -r '.chunks[]' web.sql.gz.chunks.json | while read -r id; do
-  for idx in "$dir"/index/*.idx; do
-    entry="$(jq -r --arg id "$id" '.chunks[] | select(.[0] == $id) | "\(.[1]) \(.length)"' "$idx")"
-    if [ -n "$entry" ]; then
-      off="${entry% *}"
-      len="${entry#* }"
-      pack="$(jq -r '.pack' "$idx")"
-      tail -c +$((off + 1)) "$dir/packs/$pack.pack" | head -c "$len"
-      break
-    fi
-  done
-done > web.sql.gz
-gzip -t web.sql.gz   # optional integrity check
-```
+Run from the folder containing the manifest. Requires `bash`, `jq` and `gzip`.
 
-Each blob is a complete gzip member, so concatenating them yields a valid gzip
-stream that decompresses to the original archive (`tar xzf` for tarballs,
-`gunzip`/`psql` for dumps). On S3 or an SSH destination, download the manifest,
-indexes and packs (keeping the `packs/` and `index/` layout) or read them there.
+<!-- recovery-plain:start -->
+```bash
+set -eu
+manifest="web.sql.gz.chunks.json"
+store="$(dirname "$manifest")/$(jq -r '.store' "$manifest")"
+declare -A where=()
+for idx in "$store"/index/*.idx; do
+  pack="$(basename "$idx" .idx)"
+  while IFS=$'\t' read -r id off len; do
+    where["$id"]="$pack $off $len"
+  done < <(jq -r '.chunks[] | @tsv' "$idx")
+done
+: > restored.gz
+while IFS= read -r id; do
+  info="${where[$id]:?missing chunk $id}"
+  read -r pack off len <<< "$info"
+  tail -c +$((off + 1)) "$store/packs/$pack.pack" | head -c "$len" >> restored.gz
+done < <(jq -r '.chunks[]' "$manifest")
+gzip -t restored.gz
+# tar xzf restored.gz          (for tarballs)
+# gunzip -c restored.gz > web.sql   (for dumps)
+```
+<!-- recovery-plain:end -->
 
 ### Encrypted
 
-Pack indexes and blobs are age-encrypted to the vault recipients. First decrypt
-every `.idx.age` index to a temporary plain-index directory (they are strict
-JSON), then decrypt each extracted blob with any vault identity (`age` CLI, key
-exported from Settings → Encryption):
+Encrypted stores have `.idx.age` indexes and age-encrypted blobs; export an age
+identity from Settings → Encryption to `key.txt`. Requires `bash`, `jq`, `age`
+and `gzip`. Run from the folder containing the manifest.
 
+<!-- recovery-encrypted:start -->
 ```bash
-dir="$(dirname web.sql.gz.chunks.json)/$(jq -r '.store' web.sql.gz.chunks.json)"
-mkdir -p plain-index work
-for f in "$dir"/index/*.idx.age; do
-  [ -e "$f" ] || continue
-  age -d -i key.txt "$f" > "plain-index/$(basename "$f" .age)"
+set -eu
+manifest="web.sql.gz.chunks.json"
+key="key.txt"
+store="$(dirname "$manifest")/$(jq -r '.store' "$manifest")"
+declare -A where=()
+for idx in "$store"/index/*.idx.age; do
+  [ -e "$idx" ] || continue
+  pack="$(basename "$idx" .idx.age)"
+  while IFS=$'\t' read -r id off len; do
+    where["$id"]="$pack $off $len"
+  done < <(age -d -i "$key" "$idx" | jq -r '.chunks[] | @tsv')
 done
-jq -r '.chunks[]' web.sql.gz.chunks.json | while read -r id; do
-  for idx in plain-index/*.idx; do
-    entry="$(jq -r --arg id "$id" '.chunks[] | select(.[0] == $id) | "\(.[1]) \(.length)"' "$idx")"
-    if [ -n "$entry" ]; then
-      off="${entry% *}"
-      len="${entry#* }"
-      pack="$(jq -r '.pack' "$idx")"
-      tail -c +$((off + 1)) "$dir/packs/$pack.pack" | head -c "$len" > work/chunk.age
-      age -d -i key.txt work/chunk.age >> web.sql.gz
-      break
-    fi
-  done
-done
-rm -rf plain-index work
+: > restored.gz
+while IFS= read -r id; do
+  info="${where[$id]:?missing chunk $id}"
+  read -r pack off len <<< "$info"
+  tail -c +$((off + 1)) "$store/packs/$pack.pack" | head -c "$len" | age -d -i "$key" >> restored.gz
+done < <(jq -r '.chunks[]' "$manifest")
+gzip -t restored.gz
+# tar xzf restored.gz          (for tarballs)
+# gunzip -c restored.gz > web.sql   (for dumps)
 ```
+<!-- recovery-encrypted:end -->
 
 The download button in History performs the same reassembly and wraps the
-result as `<archive>.age` for encrypted backups; this recipe gives you the plain
+result as `<archive>.age` for encrypted backups; these recipes give you the plain
 archive directly.

@@ -191,6 +191,7 @@ const baseManifestShape = {
   encoding: z.literal('gzip-members'),
   encryption: z.union([z.literal('age'), z.null()]),
   chunker: chunkerSchema,
+  packs: z.array(hex64Schema).min(1).max(MAX_MANIFEST_CHUNKS),
   store: z
     .string()
     .refine(isSafeChunkStoreRelPath, 'Unsafe chunk store path'),
@@ -205,6 +206,23 @@ export const chunkManifestSchema = z
     sealed: z.string().min(1).max(MAX_SEALED_METADATA_CHARS).optional(),
   })
   .superRefine((manifest, ctx) => {
+    for (let i = 1; i < manifest.packs.length; i += 1) {
+      if (manifest.packs[i]! <= manifest.packs[i - 1]!) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['packs', i],
+          message: 'packs must be sorted ascending and unique',
+        });
+        break;
+      }
+    }
+    if (manifest.packs.length > manifest.chunks.length) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['packs'],
+        message: 'packs cannot have more entries than chunks',
+      });
+    }
     if (manifest.encryption === 'age') {
       if (manifest.rawSize !== undefined) {
         ctx.addIssue({ code: 'custom', path: ['rawSize'], message: 'rawSize is sealed when encryption is "age"' });
@@ -275,6 +293,14 @@ export function parseChunkManifest(input: Uint8Array | string): ChunkManifest {
   }
   if (raw && typeof raw === 'object' && Array.isArray((raw as { chunks?: unknown }).chunks)) {
     assertManifestChunkCount((raw as { chunks: unknown[] }).chunks.length);
+  }
+  if (raw && typeof raw === 'object' && Array.isArray((raw as { packs?: unknown }).packs)) {
+    const count = (raw as { packs: unknown[] }).packs.length;
+    if (count > MAX_MANIFEST_CHUNKS) {
+      throw new Error(
+        `Invalid chunk manifest: too many packs (${count}; limit ${MAX_MANIFEST_CHUNKS})`
+      );
+    }
   }
   const result = chunkManifestSchema.safeParse(raw);
   if (!result.success) {

@@ -167,6 +167,7 @@ function manualManifest(
     },
     store: '.lazybackup-chunks',
     chunks,
+    packs: [...new Set(chunks)].sort(),
     rawSize,
     contentSha256,
   };
@@ -216,6 +217,8 @@ describe('local chunk store round-trip', () => {
     const indexes = await store.listIndexes();
     expect(packs).toHaveLength(landed.stats.packsWritten);
     expect(indexes).toHaveLength(landed.stats.packsWritten);
+    expect(manifest.packs).toEqual(packs.map((pack) => pack.name).sort());
+    expect(new Set(manifest.packs).size).toBe(manifest.packs.length);
     const indexedIds = new Set<string>();
     for (const info of indexes) {
       const packId = packIdFromIndexName(info.name)!;
@@ -288,6 +291,8 @@ describe('local chunk store round-trip', () => {
     expect(second.stats.chunks).toBe(first.stats.chunks);
     expect(second.stats.uniqueChunks).toBe(first.stats.uniqueChunks);
     expect(second.stats.reusedChunks).toBe(first.stats.uniqueChunks);
+    const secondManifest = parseChunkManifest(second.manifestBytes);
+    expect(secondManifest.packs).toEqual(parseChunkManifest(first.manifestBytes).packs);
 
     // Insert a small block in the middle of the data.
     const mid = Math.floor(data.length / 2);
@@ -332,6 +337,10 @@ describe('local chunk store round-trip', () => {
     expect(landed.stats.packsWritten).toBeGreaterThan(1);
     expect((await store.listPacks())).toHaveLength(landed.stats.packsWritten);
     expect((await store.listIndexes())).toHaveLength(landed.stats.packsWritten);
+    const multiManifest = parseChunkManifest(landed.manifestBytes);
+    expect(multiManifest.packs).toEqual(
+      (await store.listPacks()).map((pack) => pack.name).sort()
+    );
     const materialized = await materializeChunkedArtifact({
       store,
       manifestRelPath: 'multi.tar.gz.chunks.json',

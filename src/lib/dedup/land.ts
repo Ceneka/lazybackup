@@ -13,7 +13,6 @@ import * as age from 'age-encryption';
 import { createHash } from 'crypto';
 import { createReadStream } from 'fs';
 import fs from 'fs/promises';
-import type { FileHandle } from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
 import { createGunzip, gzip } from 'zlib';
@@ -38,18 +37,19 @@ import {
 import {
   MAX_INDEX_BYTES,
   MAX_PACK_BYTES,
-  PACK_INDEX_FORMAT,
-  PACK_INDEX_VERSION,
   PACK_TARGET_BYTES,
-  indexFileName,
   isEncryptedIndexName,
   isSafeIndexName,
   packIdFromIndexName,
   parseChunkIndex,
-  serializeChunkIndex,
   type ChunkIndex,
-  type ChunkIndexEntry,
 } from './pack-index';
+import {
+  buildPackIndex,
+  createPackBuilder,
+  type PackBuilder,
+  type SealedPack,
+} from './pack-builder';
 import type { ChunkStore } from './store';
 
 const INDEX_READ_CONCURRENCY = 8;
@@ -191,77 +191,6 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-type SealedPack = {
-  packId: string;
-  filePath: string;
-  packSize: number;
-  entries: ChunkIndexEntry[];
-};
-
-class OpenPackBuilder {
-  private readonly hash = createHash('sha256');
-  private readonly entries: ChunkIndexEntry[] = [];
-  private offset = 0;
-  private closed = false;
-
-  constructor(
-    private readonly handle: FileHandle,
-    readonly filePath: string
-  ) {}
-
-  get size(): number {
-    return this.offset;
-  }
-
-  get entryCount(): number {
-    return this.entries.length;
-  }
-
-  async append(id: string, bytes: Uint8Array): Promise<void> {
-    if (bytes.byteLength < 1 || bytes.byteLength > MAX_STORED_CHUNK_BYTES) {
-      throw new Error(
-        `Stored chunk ${id} is too large or empty (${bytes.byteLength} bytes; limit ${MAX_STORED_CHUNK_BYTES})`
-      );
-    }
-    const entryOffset = this.offset;
-    let written = 0;
-    while (written < bytes.byteLength) {
-      const { bytesWritten } = await this.handle.write(
-        bytes,
-        written,
-        bytes.byteLength - written,
-        entryOffset + written
-      );
-      if (!bytesWritten || bytesWritten <= 0) {
-        throw new Error('Failed to write dedup pack temp file');
-      }
-      written += bytesWritten;
-    }
-    this.hash.update(bytes);
-    this.entries.push([id, entryOffset, bytes.byteLength]);
-    this.offset += bytes.byteLength;
-  }
-
-  async seal(): Promise<SealedPack> {
-    if (this.closed) throw new Error('Dedup pack was already sealed');
-    this.closed = true;
-    await this.handle.close();
-    const packId = this.hash.digest('hex');
-    return {
-      packId,
-      filePath: this.filePath,
-      packSize: this.offset,
-      entries: this.entries.slice(),
-    };
-  }
-
-  async abort(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    await this.handle.close().catch(() => {});
-  }
-}
-
 export async function landChunkedArtifact(
   options: LandChunkedArtifactOptions
 ): Promise<LandChunkedArtifactResult> {
@@ -305,6 +234,7 @@ export async function landChunkedArtifact(
   // a log line so its chunks are simply re-uploaded, never referenced.
   const warnings: string[] = [];
   const existingIds = new Set<string>();
+  const existingPackByChunk = new Map<string, string>();
   const packList = await store.listPacks(options.signal);
   const indexList = await store.listIndexes(options.signal);
   options.signal?.throwIfAborted();
@@ -364,7 +294,13 @@ export async function landChunkedArtifact(
       warnings.push(scanned.warning);
       continue;
     }
-    for (const [id] of scanned.index.chunks) existingIds.add(id);
+    for (const [id] of scanned.index.chunks) {
+      existingIds.add(id);
+      const previous = existingPackByChunk.get(id);
+      if (!previous || scanned.index.pack < previous) {
+        existingPackByChunk.set(id, scanned.index.pack);
+      }
+    }
   }
 
   const controller = new AbortController();
@@ -388,7 +324,8 @@ export async function landChunkedArtifact(
   let uploadError: unknown = null;
   let stagingDir: string | null = null;
   let packCounter = 0;
-  const packState: { current: OpenPackBuilder | null } = { current: null };
+  const packState: { current: PackBuilder | null } = { current: null };
+  const newPackByChunk = new Map<string, string>();
 
   const seenNew = new Set<string>();
   const seenAll = new Set<string>();
@@ -416,13 +353,11 @@ export async function landChunkedArtifact(
     return stagingDir;
   };
 
-  const openPack = async (): Promise<OpenPackBuilder> => {
+  const openPack = async (): Promise<PackBuilder> => {
     const dir = await ensureStagingDir();
-    const filePath = path.join(dir, `pack-${packCounter}.tmp`);
+    const fileName = `pack-${packCounter}.tmp`;
     packCounter += 1;
-    const handle = await fs.open(filePath, 'wx', 0o600);
-    await handle.chmod(0o600).catch(() => {});
-    return new OpenPackBuilder(handle, filePath);
+    return createPackBuilder(dir, fileName);
   };
 
   const waitForUploads = async (): Promise<void> => {
@@ -447,24 +382,13 @@ export async function landChunkedArtifact(
         await store.putPack(sealed.packId, sealed.filePath, signal);
         signal.throwIfAborted();
 
-        const indexObject: ChunkIndex = {
-          format: PACK_INDEX_FORMAT,
-          version: PACK_INDEX_VERSION,
-          pack: sealed.packId,
-          packSize: sealed.packSize,
-          encryption: encrypted ? 'age' : 'none',
-          chunks: sealed.entries,
-        };
-        let indexBytes: Uint8Array = serializeChunkIndex(indexObject);
-        if (encrypted) {
-          const encrypter = new age.Encrypter();
-          for (const recipient of options.encryption!.recipients) {
-            encrypter.addRecipient(recipient);
-          }
-          indexBytes = await encrypter.encrypt(indexBytes);
-        }
+        const builtIndex = await buildPackIndex(
+          sealed,
+          encrypted,
+          encrypted ? options.encryption!.recipients : []
+        );
         signal.throwIfAborted();
-        await store.putIndex(indexFileName(sealed.packId, encrypted), indexBytes, signal);
+        await store.putIndex(builtIndex.name, builtIndex.bytes, signal);
         packsWritten += 1;
         newStoredBytes += sealed.packSize;
       } catch (error) {
@@ -520,6 +444,12 @@ export async function landChunkedArtifact(
     }
   };
 
+  const sealAndSchedulePack = async (builder: PackBuilder): Promise<void> => {
+    const sealed = await builder.seal();
+    for (const [id] of sealed.entries) newPackByChunk.set(id, sealed.packId);
+    schedulePackUpload(sealed);
+  };
+
   const appendAndMaybeSeal = async (id: string, stored: Uint8Array): Promise<void> => {
     signal.throwIfAborted();
     if (uploadError) throw uploadError;
@@ -533,8 +463,7 @@ export async function landChunkedArtifact(
     await builder.append(id, stored);
     if (builder.size >= packTargetBytes) {
       packState.current = null;
-      const sealed = await builder.seal();
-      schedulePackUpload(sealed);
+      await sealAndSchedulePack(builder);
     }
   };
 
@@ -597,8 +526,7 @@ export async function landChunkedArtifact(
       const builder = packState.current;
       packState.current = null;
       if (builder.entryCount > 0) {
-        const sealed = await builder.seal();
-        schedulePackUpload(sealed);
+        await sealAndSchedulePack(builder);
       } else {
         await builder.abort();
       }
@@ -607,6 +535,16 @@ export async function landChunkedArtifact(
     await waitForUploads();
     if (uploadError) throw uploadError;
     signal.throwIfAborted();
+
+    const manifestPackSet = new Set<string>();
+    for (const id of chunkIds) {
+      const packId = newPackByChunk.get(id) ?? existingPackByChunk.get(id);
+      if (!packId) {
+        throw new Error(`Internal error: chunk ${id} has no recorded pack location`);
+      }
+      manifestPackSet.add(packId);
+    }
+    const manifestPacks = [...manifestPackSet].sort();
 
     const contentSha256 = contentHash.digest('hex');
     const base = {
@@ -623,6 +561,7 @@ export async function landChunkedArtifact(
         max: CHUNKER_V1.max,
       },
       store: chunkStoreRelPathForManifest(manifestRelPath),
+      packs: manifestPacks,
       chunks: chunkIds,
     };
 

@@ -19,6 +19,7 @@ import {
   PACK_INDEX_VERSION,
   indexFileName,
   packFileName,
+  parseChunkIndex,
   serializeChunkIndex,
   type ChunkIndex,
   type ChunkIndexEntry,
@@ -97,6 +98,7 @@ function manualManifest(
     },
     store,
     chunks,
+    packs: [...new Set(chunks)].sort(),
     rawSize,
     contentSha256,
   };
@@ -520,6 +522,344 @@ describe('gcChunkStore', () => {
     expect(result.livePacks).toBe(0);
     expect(result.liveBytes).toBe(0);
     expect(await store.listPacks()).toEqual([]);
+  });
+
+  test('repacks a >50 percent dead pack into a compact pack as-is', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const rawA = Buffer.from('live chunk alpha '.repeat(50));
+    const rawB = Buffer.from('live chunk beta '.repeat(40));
+    const blobA = gzipSync(rawA);
+    const blobB = gzipSync(rawB);
+    const idA = sha256(rawA);
+    const idB = sha256(rawB);
+    const deadBlobs = [0, 1, 2, 3, 4, 5].map((i) =>
+      Buffer.alloc(50_000, 20 + i)
+    );
+    const oldPack = await writePack(store, dir, [
+      { id: idA, bytes: blobA },
+      { id: idB, bytes: blobB },
+      ...deadBlobs.map((bytes, i) => ({
+        id: sha256(Buffer.from(`dead-${i}`)),
+        bytes,
+      })),
+    ]);
+    const raw = Buffer.concat([rawA, rawB]);
+    await writeManifest(
+      store,
+      manualManifest([idA, idB], raw.length, sha256(raw), 'repack.gz')
+    );
+    let recipientCalls = 0;
+
+    const result = await gcChunkStore({
+      store,
+      minAgeMs: 0,
+      recipients: async () => {
+        recipientCalls += 1;
+        return ['age1unused'];
+      },
+    });
+    expect(result.skipped).toBe(false);
+    expect(result.deletedPacks).toBe(0);
+    expect(result.deletedIndexes).toBe(0);
+    expect(result.repackedPacks).toBe(1);
+    expect(result.repackWrittenPacks).toBe(1);
+    expect(result.repackedBytes).toBe(blobA.length + blobB.length);
+    expect(result.livePacks).toBe(1);
+    expect(result.liveBytes).toBe(blobA.length + blobB.length);
+    expect(result.deadBytes).toBe(0);
+    expect(result.repackSkippedReason).toBeUndefined();
+    expect(recipientCalls).toBe(0);
+
+    const remainingPacks = await store.listPacks();
+    expect(remainingPacks).toHaveLength(1);
+    expect(remainingPacks[0]!.name).not.toBe(oldPack.packId);
+    expect(remainingPacks[0]!.size).toBe(blobA.length + blobB.length);
+    expect((await store.listIndexes()).map((i) => i.name)).toEqual([
+      indexFileName(remainingPacks[0]!.name, false),
+    ]);
+    await expect(
+      fs.stat(path.join(store.packsDir, packFileName(oldPack.packId)))
+    ).rejects.toThrow();
+    const index = parseChunkIndex(
+      await store.readIndex(indexFileName(remainingPacks[0]!.name, false)),
+      { packId: remainingPacks[0]!.name, encryption: 'none' }
+    );
+    expect(index.chunks.map(([id]) => id).sort()).toEqual([idA, idB].sort());
+
+    const materialized = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: chunkManifestName('repack.gz'),
+      outputDir: path.join(dir, 'out-repack'),
+    });
+    expect(gunzipSync(await fs.readFile(materialized.localPath)).equals(raw)).toBe(true);
+  });
+
+  test('repack:false disables repack while deletions still apply', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const raw = Buffer.from('live chunk '.repeat(60));
+    const id = sha256(raw);
+    const oldPack = await writePack(store, dir, [
+      { id, bytes: gzipSync(raw) },
+      { id: 'd'.repeat(64), bytes: Buffer.alloc(10_000, 1) },
+    ]);
+    await writeManifest(
+      store,
+      manualManifest([id], raw.length, sha256(raw), 'no-repack.gz')
+    );
+
+    const result = await gcChunkStore({ store, minAgeMs: 0, repack: false });
+    expect(result.skipped).toBe(false);
+    expect(result.repackedPacks).toBe(0);
+    expect(result.repackWrittenPacks).toBe(0);
+    expect(result.repackedBytes).toBe(0);
+    expect(result.repackSkippedReason).toBeUndefined();
+    expect((await store.listPacks()).map((p) => p.name)).toEqual([oldPack.packId]);
+    expect((await store.listIndexes()).map((i) => i.name)).toEqual([
+      indexFileName(oldPack.packId, false),
+    ]);
+  });
+
+  test('consolidates at least 8 small packs of the same mode; 7 are left alone', async () => {
+    for (const count of [8, 7]) {
+      const dir = await tempDir();
+      const baseDir = path.join(dir, 'dest');
+      const store = createLocalChunkStore({ baseDir });
+      const raws: Buffer[] = [];
+      const ids: string[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const raw = Buffer.from(`small-pack-chunk-${i}-${'x'.repeat(i * 3)}`);
+        const id = sha256(raw);
+        raws.push(raw);
+        ids.push(id);
+        await writePack(store, dir, [{ id, bytes: gzipSync(raw) }]);
+      }
+      const raw = Buffer.concat(raws);
+      await writeManifest(
+        store,
+        manualManifest(ids, raw.length, sha256(raw), 'small-packs.gz')
+      );
+      const result = await gcChunkStore({
+        store,
+        minAgeMs: 0,
+        packTargetBytes: 4096,
+      });
+      expect(result.skipped).toBe(false);
+      if (count === 8) {
+        expect(result.repackedPacks).toBe(8);
+        expect(result.repackWrittenPacks).toBe(1);
+        expect((await store.listPacks())).toHaveLength(1);
+        const materialized = await materializeChunkedArtifact({
+          store,
+          manifestRelPath: chunkManifestName('small-packs.gz'),
+          outputDir: path.join(dir, 'out-small-8'),
+        });
+        expect(
+          gunzipSync(await fs.readFile(materialized.localPath)).equals(raw)
+        ).toBe(true);
+      } else {
+        expect(result.repackedPacks).toBe(0);
+        expect(result.repackWrittenPacks).toBe(0);
+        expect((await store.listPacks())).toHaveLength(7);
+      }
+    }
+  });
+
+  test('repackMaxReadBytes bounds how much repack moves per run', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const rawA = Buffer.from('budget chunk A '.repeat(40));
+    const rawB = Buffer.from('budget chunk B '.repeat(40));
+    const blobA = gzipSync(rawA);
+    const blobB = gzipSync(rawB);
+    const idA = sha256(rawA);
+    const idB = sha256(rawB);
+    const packA = await writePack(store, dir, [
+      { id: idA, bytes: blobA },
+      { id: sha256(Buffer.from('deadA')), bytes: Buffer.alloc(30_000, 3) },
+    ]);
+    const packB = await writePack(store, dir, [
+      { id: idB, bytes: blobB },
+      { id: sha256(Buffer.from('deadB')), bytes: Buffer.alloc(30_000, 4) },
+    ]);
+    const raw = Buffer.concat([rawA, rawB]);
+    await writeManifest(
+      store,
+      manualManifest([idA, idB], raw.length, sha256(raw), 'budget.gz')
+    );
+    const budget = Math.max(blobA.length, blobB.length);
+
+    const first = await gcChunkStore({
+      store,
+      minAgeMs: 0,
+      repackMaxReadBytes: budget,
+    });
+    expect(first.skipped).toBe(false);
+    expect(first.repackedPacks).toBe(1);
+    expect(first.repackWrittenPacks).toBe(1);
+    expect(first.repackedBytes).toBeLessThanOrEqual(budget);
+    const afterFirst = (await store.listPacks()).map((p) => p.name);
+    expect(afterFirst).toHaveLength(2);
+    expect(
+      afterFirst.includes(packA.packId) || afterFirst.includes(packB.packId)
+    ).toBe(true);
+
+    const materialized = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: chunkManifestName('budget.gz'),
+      outputDir: path.join(dir, 'out-budget'),
+    });
+    expect(gunzipSync(await fs.readFile(materialized.localPath)).equals(raw)).toBe(
+      true
+    );
+
+    const second = await gcChunkStore({ store, minAgeMs: 0, repackMaxReadBytes: budget });
+    expect(second.skipped).toBe(false);
+    expect(second.repackedPacks).toBe(1);
+    const afterSecond = (await store.listPacks()).map((p) => p.name).sort();
+    expect(afterSecond).toHaveLength(2);
+    expect(afterSecond).not.toContain(packA.packId);
+    expect(afterSecond).not.toContain(packB.packId);
+  });
+
+  test('encrypted repack uses recipients for new indexes; missing recipients skips only repack', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const { identity, recipient } = await generateAgeKeyPair();
+    const blob = Buffer.from('opaque-encrypted-live-blob');
+    const id = 'e'.repeat(64);
+    const oldPack = await writePack(
+      store,
+      dir,
+      [
+        { id, bytes: blob },
+        { id: 'f'.repeat(64), bytes: Buffer.alloc(20_000, 9) },
+      ],
+      { encryptedIndex: true, recipient }
+    );
+    await writeManifest(
+      store,
+      manualManifest([id], 10, sha256(Buffer.from('x')), 'enc-repack.gz')
+    );
+    const orphan = await writeOrphanPack(store, dir, Buffer.from('old-orphan'));
+
+    const skipped = await gcChunkStore({
+      store,
+      minAgeMs: 0,
+      identities: [identity],
+      recipients: async () => null,
+    });
+    expect(skipped.skipped).toBe(false);
+    expect(skipped.deletedPacks).toBe(1);
+    expect(skipped.deletedBytes).toBe(orphan.packSize);
+    expect(skipped.repackedPacks).toBe(0);
+    expect(skipped.repackSkippedReason).toMatch(/recipients/i);
+    expect((await store.listPacks()).map((p) => p.name)).toEqual([oldPack.packId]);
+
+    let recipientCalls = 0;
+    const repacked = await gcChunkStore({
+      store,
+      minAgeMs: 0,
+      identities: [identity],
+      recipients: async () => {
+        recipientCalls += 1;
+        return [recipient];
+      },
+    });
+    expect(repacked.skipped).toBe(false);
+    expect(repacked.repackedPacks).toBe(1);
+    expect(repacked.repackWrittenPacks).toBe(1);
+    expect(repacked.repackedBytes).toBe(blob.length);
+    expect(repacked.repackSkippedReason).toBeUndefined();
+    expect(recipientCalls).toBe(1);
+    const packs = await store.listPacks();
+    expect(packs).toHaveLength(1);
+    expect(packs[0]!.name).not.toBe(oldPack.packId);
+    const indexes = await store.listIndexes();
+    expect(indexes.map((i) => i.name)).toEqual([
+      indexFileName(packs[0]!.name, true),
+    ]);
+    const encIndexBytes = await store.readIndex(indexes[0]!.name);
+    expect(Buffer.from(encIndexBytes).toString('utf8').startsWith('age-encryption.org/v1')).toBe(
+      true
+    );
+    const decrypter = new age.Decrypter();
+    decrypter.addIdentity(identity);
+    const plainIndex = Buffer.from(await decrypter.decrypt(encIndexBytes));
+    const index = parseChunkIndex(plainIndex, {
+      packId: packs[0]!.name,
+      encryption: 'age',
+    });
+    expect(index.chunks).toEqual([[id, 0, blob.length]]);
+    const copied = await store.readPackRanges(packs[0]!.name, [
+      { offset: 0, length: blob.length },
+    ]);
+    expect(Buffer.from(copied[0]!)).toEqual(blob);
+  });
+
+  test('crash after new index upload leaves both copies; next GC converges without data loss', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const raw = Buffer.from('crash-safety live chunk '.repeat(60));
+    const blob = gzipSync(raw);
+    const id = sha256(raw);
+    const oldPack = await writePack(store, dir, [
+      { id, bytes: blob },
+      { id: '9'.repeat(64), bytes: Buffer.alloc(40_000, 7) },
+    ]);
+    await writeManifest(
+      store,
+      manualManifest([id], raw.length, sha256(raw), 'crash.gz')
+    );
+
+    const crashingStore = wrapStore(store, {
+      deleteIndexes: async () => {
+        throw new Error('simulated crash after new index upload');
+      },
+    });
+    const crashed = await gcChunkStore({ store: crashingStore, minAgeMs: 0 });
+    expect(crashed.skipped).toBe(false);
+    expect(crashed.repackSkippedReason).toMatch(/simulated crash/);
+    expect(crashed.repackedPacks).toBe(0);
+
+    const packsAfterCrash = (await store.listPacks()).map((p) => p.name).sort();
+    expect(packsAfterCrash).toHaveLength(2);
+    expect(packsAfterCrash).toContain(oldPack.packId);
+    expect((await store.listIndexes())).toHaveLength(2);
+    // Nothing is lost while the same chunk id is indexed in two packs.
+    const beforeConverge = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: chunkManifestName('crash.gz'),
+      outputDir: path.join(dir, 'out-before-converge'),
+    });
+    expect(
+      gunzipSync(await fs.readFile(beforeConverge.localPath)).equals(raw)
+    ).toBe(true);
+    for (const packId of packsAfterCrash) {
+      const content = await store.readPackRanges(packId, [
+        { offset: 0, length: blob.length },
+      ]);
+      expect(Buffer.from(content[0]!)).toEqual(blob);
+    }
+
+    const converged = await gcChunkStore({ store, minAgeMs: 0 });
+    expect(converged.skipped).toBe(false);
+    const packsAfter = await store.listPacks();
+    expect(packsAfter).toHaveLength(1);
+    expect(packsAfter[0]!.size).toBe(blob.length);
+    expect((await store.listIndexes())).toHaveLength(1);
+    const after = await materializeChunkedArtifact({
+      store,
+      manifestRelPath: chunkManifestName('crash.gz'),
+      outputDir: path.join(dir, 'out-after-converge'),
+    });
+    expect(gunzipSync(await fs.readFile(after.localPath)).equals(raw)).toBe(true);
   });
 
   test('stale temp files in packs/index are swept by GC', async () => {

@@ -49,15 +49,18 @@ backups with dedup are no longer browsable mirrors (`deleteExtraneous` and
 Retention works on manifests as usual; after retention a conservative GC
 removes fully dead packs, orphan packs and stale indexes/temps older than 1 hour
 (skipping the whole destination if any manifest/index is unreadable or a live
-chunk has no usable pack). The v2 layout, pack/index format, manifest fields
-and chunker parameters are frozen.
+chunk has no usable pack). It also repacks live packs more than 50% dead (and
+consolidates groups of at least 8 small packs per encryption mode), copying
+blobs as-is into new packs and uploading every new pack/index before deleting
+old indexes then old packs (bounded per run). The v2 layout (including the
+manifest's sorted `packs` hint), pack/index format, manifest fields and chunker
+parameters are frozen.
 
-- **Manual recovery without LazyBackup:** download the manifest and the chunks
-  it lists, then concatenate them — `jq -r '.chunks[]' <manifest> | while read
-  id; do cat "<store>/${id:0:2}/$id.gz"; done > <archive>` (decrypt each
-  `.gz.age` chunk with `age -d -i key.txt` first when encrypted). `store` is the
-  chunk directory relative to the manifest's folder. Full recipe and manifest
-  schema: [Deduplicated storage](./dedup.md).
+- **Manual recovery without LazyBackup:** download the manifest, the pack
+  indexes and the packs (keeping the `packs/` and `index/` layout), then use the
+  bash + `jq` + `tail`/`head` (+ `age` when encrypted) recipes that build an
+  `id → pack offset length` table and slice blobs back into `restored.gz`.
+  Full recipes and manifest schema: [Deduplicated storage](./dedup.md).
 
 ## Integrity checks
 

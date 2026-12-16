@@ -39,6 +39,7 @@ function plainManifest(overrides: Partial<ChunkManifest> = {}): ChunkManifest {
     },
     store: '../.lazybackup-chunks',
     chunks: [ID_A, ID_B, ID_A],
+    packs: [ID_A, ID_B],
     rawSize: 1234,
     contentSha256: SHA,
     ...overrides,
@@ -248,6 +249,28 @@ describe('manifest parse/serialize', () => {
     });
     rejects((v) => {
       v.chunker = { ...v.chunker, avg: 262144 };
+    });
+    rejects((v) => {
+      delete v.packs;
+    });
+    rejects((v) => {
+      v.packs = [];
+    });
+    rejects((v) => {
+      v.packs = [ID_B, ID_A];
+    });
+    rejects((v) => {
+      v.packs = [ID_A, ID_A];
+    });
+    rejects((v) => {
+      v.packs = ['a'.repeat(63)];
+    });
+    rejects((v) => {
+      v.packs = [ID_A, ID_B, SHA, 'd'.repeat(64)];
+    });
+    rejects((v) => {
+      v.chunks = [ID_A];
+      v.packs = [ID_A, ID_B];
     });
     rejects((v) => {
       v.createdAt = 'not-a-date';

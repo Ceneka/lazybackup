@@ -14,7 +14,7 @@ import {
   gcChunkStore,
   type GcChunkStoreOptions,
 } from '@/lib/dedup';
-import { requireDecryptIdentities } from '@/lib/crypto/keys';
+import { requireDecryptIdentities, requireEncryptRecipients } from '@/lib/crypto/keys';
 import {
   connectToServer,
   resolvePrivateKeyForServer,
@@ -159,9 +159,23 @@ function formatChunkGcLine(result: Awaited<ReturnType<typeof gcChunkStore>>): st
   if (result.skipped) {
     return `Chunk GC: skipped — ${result.reason ?? 'unknown reason'}`;
   }
-  // Quiet when there was nothing to collect: a line on every run is noise.
-  if (result.deletedPacks === 0 && result.deletedIndexes === 0) return '';
-  return `Chunk GC: removed ${result.deletedPacks} pack(s) and ${result.deletedIndexes} index(es) (${formatGcBytes(result.deletedBytes)})`;
+  const parts: string[] = [];
+  if (result.deletedPacks > 0 || result.deletedIndexes > 0) {
+    parts.push(
+      `removed ${result.deletedPacks} pack(s) and ${result.deletedIndexes} index(es) (${formatGcBytes(result.deletedBytes)})`
+    );
+  }
+  if (result.repackedPacks > 0 || result.repackWrittenPacks > 0) {
+    parts.push(
+      `repacked ${result.repackedPacks} pack(s) into ${result.repackWrittenPacks} (${formatGcBytes(result.repackedBytes)})`
+    );
+  }
+  if (result.repackSkippedReason) {
+    parts.push(`repack skipped — ${result.repackSkippedReason}`);
+  }
+  // Quiet when there was nothing to collect or repack: a line on every run is noise.
+  if (parts.length === 0) return '';
+  return `Chunk GC: ${parts.join('; ')}`;
 }
 
 /** GC options shared by local/server/S3: identities are resolved lazily only when `.idx.age` exists. */
@@ -170,6 +184,7 @@ function chunkStoreGcOptions(store: GcChunkStoreOptions['store']): GcChunkStoreO
     store,
     minAgeMs: CHUNK_GC_MIN_AGE_MS,
     identities: () => requireDecryptIdentities(),
+    recipients: () => requireEncryptRecipients(),
   };
 }
 
