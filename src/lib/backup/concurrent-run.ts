@@ -128,8 +128,6 @@ export async function withBackupStartLock<T>(
   }
 }
 
-const startQueues = new Map<string, Promise<void>>();
-
 export type ActiveRestore = {
   historyId: string;
   configId: string;
@@ -142,7 +140,20 @@ export type ActiveRestore = {
   token: symbol;
 };
 
-const activeRestores = new Map<string, ActiveRestore>();
+// Instrumentation (scheduled runs) and each API route can load separate copies
+// of this module; the lock registries must be shared or backup↔restore
+// serialization fails open. Same pattern as run-control.ts / storage-stats.
+type GlobalWithConcurrentRunLocks = typeof globalThis & {
+  __lazybackupBackupStartQueues?: Map<string, Promise<void>>;
+  __lazybackupActiveRestores?: Map<string, ActiveRestore>;
+};
+const concurrentRunGlobal = globalThis as GlobalWithConcurrentRunLocks;
+const startQueues: Map<string, Promise<void>> =
+  concurrentRunGlobal.__lazybackupBackupStartQueues ??
+  (concurrentRunGlobal.__lazybackupBackupStartQueues = new Map<string, Promise<void>>());
+const activeRestores: Map<string, ActiveRestore> =
+  concurrentRunGlobal.__lazybackupActiveRestores ??
+  (concurrentRunGlobal.__lazybackupActiveRestores = new Map<string, ActiveRestore>());
 
 /** Pure helper: an in-flight restore that writes `configId`'s target, if any. */
 export function findActiveRestoreEntry<T extends { configId: string; configIds?: string[] }>(
