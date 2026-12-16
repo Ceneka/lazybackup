@@ -1513,7 +1513,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         console.log(`Running pre-backup commands for ${config.name}`);
         const ssh = sourceSsh;
         executePreBackupCommand = async (command) => {
-          const result = await ssh.execCommand(command);
+          const result = await ssh.execCommand(command, { signal });
           return { stdout: result.stdout || '', stderr: result.stderr || '', code: result.code };
         };
       } else {
