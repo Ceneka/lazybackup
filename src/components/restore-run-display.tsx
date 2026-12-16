@@ -17,11 +17,11 @@ export function RestoreStatusBadge({
   status: RestoreRunStatus
   className?: string
 }) {
-  if (status === "running") {
+  if (status === "running" || status === "waiting") {
     return (
       <Badge variant="info" className={cn("gap-1", className)}>
         <ClockIcon className="h-3 w-3" aria-hidden />
-        running
+        {status === "waiting" ? "waiting" : "running"}
       </Badge>
     )
   }

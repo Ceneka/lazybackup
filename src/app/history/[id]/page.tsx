@@ -3,6 +3,7 @@
 import { HistoryDownloadButton } from "@/components/history-download-button"
 import { CancelRunButton } from "@/components/history-cancel-button"
 import { HistoryRetryBadge } from "@/components/history-retry-badge"
+import { LiveLogPanel } from "@/components/live-log-panel"
 import {
   HistoryRestoreButton,
   type HistoryRestoreResult,
@@ -59,8 +60,9 @@ import {
 import { copyToClipboard } from "@/lib/clipboard"
 import { formatCount, formatDuration } from "@/lib/format/duration"
 import { useDeleteHistory, useHistoryDetail } from "@/lib/hooks/useHistory"
+import { useLiveRunLog } from "@/lib/hooks/useLiveRunLog"
 import { usePeers } from "@/lib/hooks/usePeers"
-import { useRestoreRuns } from "@/lib/hooks/useRestores"
+import { useCancelRestore, useRestoreRuns } from "@/lib/hooks/useRestores"
 import {
   friendAppKind,
   friendAppLabel,
@@ -156,6 +158,32 @@ function safeHistoryReturnTo(value: string | null): string {
   return value
 }
 
+/** Live phase/log + cancel action for a running restore row. */
+function RestoreRunLiveProgress({ restoreId }: { restoreId: string }) {
+  const live = useLiveRunLog("restore", restoreId)
+  const cancelRestore = useCancelRestore()
+  const log = live.data?.log ?? ""
+  const phase = live.data?.phase ?? null
+  return (
+    <div className="mt-2 space-y-2">
+      <LiveLogPanel
+        log={log}
+        phase={phase || "restoring"}
+        maxHeightClassName="max-h-40"
+      />
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={cancelRestore.isPending}
+        onClick={() => cancelRestore.mutate(restoreId)}
+      >
+        {cancelRestore.isPending ? "Cancelling…" : "Cancel restore"}
+      </Button>
+    </div>
+  )
+}
+
 export default function HistoryDetailPage() {
   const router = useRouter()
   const params = useParams()
@@ -175,6 +203,12 @@ export default function HistoryDetailPage() {
 
   const isRunning =
     query.data?.status === "running" && !query.data?.endTime
+  const backupLiveLog = useLiveRunLog("backup", id, isRunning)
+  const liveLogText =
+    backupLiveLog.data?.log ||
+    (query.data?.liveLog ? query.data.logOutput ?? "" : "")
+  const livePhase =
+    backupLiveLog.data?.phase || query.data?.livePhase || null
   const isRetrying =
     query.data?.status === "failed" &&
     (query.data?.retryState === "pending" ||
@@ -651,6 +685,22 @@ export default function HistoryDetailPage() {
                   </CardContent>
                 </Card>
 
+                {isRunning ? (
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Live log</CardTitle>
+                      <CardDescription>
+                        {livePhase
+                          ? `Current phase: ${livePhase}`
+                          : "The run is in progress; output streams here as it happens."}
+                      </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <LiveLogPanel log={liveLogText} phase={livePhase} />
+                    </CardContent>
+                  </Card>
+                ) : null}
+
                 {query.data.logOutput && (
                   <Card>
                     <CardHeader>
@@ -758,6 +808,9 @@ export default function HistoryDetailPage() {
                               <p className="break-words text-xs text-destructive">
                                 {run.errorMessage}
                               </p>
+                            ) : null}
+                            {run.status === "running" ? (
+                              <RestoreRunLiveProgress restoreId={run.id} />
                             ) : null}
                           </div>
                           <Button

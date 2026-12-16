@@ -37,6 +37,9 @@ export type BackupHistory = {
   mailboxPending?: boolean
   artifactRemoved?: boolean
   artifactRemovedReason?: string | null
+  /** While running, logOutput holds the live buffer and liveLog is true. */
+  liveLog?: boolean
+  livePhase?: string | null
   /** Server→server only: direct (ephemeral key) or relay (through this host). */
   transferMode?: "direct" | "relay" | null
   transferModeReason?: string | null
@@ -309,6 +312,13 @@ export function useRestoreBackupHistory() {
               : "Waiting for your friend’s app — keep it running.",
         }
       }
+      if (res.status === 202 && data?.status === "running") {
+        return {
+          status: "running" as const,
+          restoreId:
+            typeof data.restoreId === "string" ? data.restoreId : undefined,
+        }
+      }
       if (!res.ok) {
         throw new Error(data.error || "Failed to restore backup")
       }
@@ -324,9 +334,9 @@ export function useRestoreBackupHistory() {
       }
     },
     onSuccess: (data) => {
-      if (data.status === "waiting") return
-      // A restore leaves a restore_runs row: refresh the run/backup timelines.
+      // A restore (running or finished) leaves a restore_runs row: refresh it.
       void queryClient.invalidateQueries({ queryKey: ["restores"] })
+      if (data.status === "waiting" || data.status === "running") return
       if (data.database) {
         toast.success(`Restored database "${data.database}" successfully`)
       } else if (data.targetPath) {
