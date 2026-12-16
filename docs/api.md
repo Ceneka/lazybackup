@@ -55,6 +55,26 @@ or null), `retryAt` (ISO timestamp when the scheduled retry is due, or null) and
 `status` remains `failed` throughout; scheduling retries defers the failure webhook until the chain
 exhausts or the error is non-retryable.
 
+## Deduplicated storage
+
+Backup configs carry a boolean `enableDedup` (default `false`) in
+create/update bodies and `GET /api/backups` / `GET /api/backups/:id` responses.
+It works for local, SSH and S3 destinations; setting it for a Bro Space
+destination or a `lazybackup_instance` source is rejected with `400` (and fails
+validation with a `config-dedup` check). Linked copies have their own
+`enableDedup` (destination setting). `PUT /api/backups/:id` treats it like any
+other merged field (`null` resets to `false`).
+
+With dedup on, the run's `artifactPath` (history) is a
+`<archive>.chunks.json` manifest — local path, `s3://bucket/key`, or an SSH path
+— and chunks live under `<destination base>/.lazybackup-chunks/`. Restore and
+`GET /api/history/:id/download` are transparent: they materialize the original
+`.tar.gz` / `.sql.gz` / `.sqlite.gz` from the chunks (a download of an encrypted
+backup returns `<archive>.age`). The `artifactSha256` in history is the SHA-256
+of the manifest bytes. Linked copies treat a manifest as an archive and can
+dedup on their own destination. Format, manifest fields, GC and the manual
+recovery recipe are documented in [Deduplicated storage](./dedup.md).
+
 ## Backup command hooks
 
 `backup_configs` carries three optional shell-command fields, each newline-separated:

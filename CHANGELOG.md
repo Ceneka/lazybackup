@@ -11,6 +11,21 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Deduplicated storage** — an optional **Deduplicate storage** checkbox per
+  backup (`enableDedup`) for local, SSH and S3 destinations. Docker volumes,
+  database dumps, Git mirrors and path backups (packed as `.tar.gz` instead of
+  a browsable mirror) are split into content-defined chunks stored once in
+  `<destination>/.lazybackup-chunks/`, so later runs write only new blocks plus
+  a small `<archive>.chunks.json` manifest (the run's artifact). Works with age
+  encryption (chunks are encrypted individually); restore and download rebuild
+  the original archive transparently, and unencrypted backups can be
+  reassembled without LazyBackup (see
+  [Deduplicated storage](./docs/dedup.md)). Unreferenced chunks are
+  garbage-collected after retention. Not available for Bro Space destinations
+  or LazyBackup instance backups.
+
 ## [0.8.1] - 2026-12-15
 
 ### Added

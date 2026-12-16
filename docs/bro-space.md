@@ -2,6 +2,8 @@
 
 Bro Space is 1:1 reciprocal backup storage with a friend: you keep encrypted backups on their disk, and they can keep theirs on yours. Pair from **Settings → Bro Space** with an invite code. Your friend either runs **LazyBro** (a small outbound-only agent) or another LazyBackup. Backups to a peer are always age-encrypted, and a run only counts as delivered once the friend confirms it stored the backup.
 
+Deduplicated storage (`enableDedup`) is **not supported** for Bro Space destinations yet: backups to a friend are stored as whole encrypted archives, and the form disables the option when the destination is a peer.
+
 ## LazyBro
 
 See [`bro/README.md`](../bro/README.md). Your friend installs LazyBro, pastes your invite, picks a folder, and leaves it running. If they’re offline for a bit, that’s fine — backups still succeed and catch up later.

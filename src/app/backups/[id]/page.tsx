@@ -699,6 +699,9 @@ export default function BackupDetailPage() {
                           ? "Encrypted (age)"
                           : "Not encrypted"}
                     </DetailField>
+                    <DetailField label="Storage">
+                      {backup.enableDedup ? "Deduplicated (chunks)" : "Standard"}
+                    </DetailField>
                     <DetailField label="File retention">
                       {backup.enableFileRetention
                         ? `${backup.retentionMaxAge ?? 30} ${

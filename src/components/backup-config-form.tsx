@@ -673,6 +673,10 @@ export function backupToFormData(backup: Backup): BackupFormData {
       backup.sourceType === "lazybackup_instance"
         ? false
         : Boolean(backup.enableEncryption) || backup.destinationKind === "peer",
+    enableDedup:
+      backup.sourceType === "lazybackup_instance" || backup.destinationKind === "peer"
+        ? false
+        : Boolean(backup.enableDedup),
     deleteExtraneous: Boolean(backup.deleteExtraneous),
     bandwidthLimitMbps: formatBandwidthLimitInput(backup.bandwidthLimitKbps),
     runTimeoutMinutes:
@@ -798,6 +802,7 @@ export function BackupConfigForm({
   })
   const sourcePathMemory = useRef<Partial<Record<BackupFormData["sourceType"], string>>>({})
   const prePeerEncryption = useRef(false)
+  const prePeerDedup = useRef(false)
   const prePeerDeleteExtraneous = useRef(false)
   const formDataRef = useRef(formData)
   useEffect(() => {
@@ -1133,6 +1138,12 @@ export function BackupConfigForm({
   // Instance archives use their passphrase wrap, never the age vault, even for Bro.
   const encryptionForcedOn =
     formData.destinationKind === "peer" && formData.sourceType !== "lazybackup_instance"
+  const dedupUnsupportedReason =
+    formData.sourceType === "lazybackup_instance"
+      ? "Not available for LazyBackup instance backups."
+      : formData.destinationKind === "peer"
+        ? "Not available for Bro Space destinations."
+        : null
   const encryptionNeedsKey =
     formData.sourceType !== "lazybackup_instance" &&
     (formData.enableEncryption || encryptionForcedOn) &&
@@ -1338,8 +1349,10 @@ export function BackupConfigForm({
         next.destinationPeerId = nextKind === "peer" ? prev.destinationPeerId : ""
         if (nextKind === "peer") {
           prePeerEncryption.current = prev.enableEncryption
+          prePeerDedup.current = prev.enableDedup
           prePeerDeleteExtraneous.current = prev.deleteExtraneous
           next.enableEncryption = next.sourceType !== "lazybackup_instance"
+          next.enableDedup = false
           next.deleteExtraneous = false
           // Friend backups must not overwrite the only off-site copy.
           next.enableVersioning = true
@@ -1351,6 +1364,8 @@ export function BackupConfigForm({
         } else {
           if (prev.destinationKind === "peer") {
             next.enableEncryption = prePeerEncryption.current
+            next.enableDedup =
+              next.sourceType === "lazybackup_instance" ? false : prePeerDedup.current
             next.deleteExtraneous = prePeerDeleteExtraneous.current
             if (
               (nextKind === "local" || nextKind === "server") &&
@@ -1391,6 +1406,9 @@ export function BackupConfigForm({
       if (key === "enableEncryption" && value === true) {
         next.deleteExtraneous = false
       }
+      if (key === "enableDedup" && value === true) {
+        next.deleteExtraneous = false
+      }
       if (key === "sourceType" && value !== prev.sourceType) {
         rememberSourcePath(prev)
         const nextType = value as BackupFormData["sourceType"]
@@ -1401,6 +1419,7 @@ export function BackupConfigForm({
           next.sourceGitRepoId = ""
           next.sourcePath = "lazybackup-instance"
           next.enableEncryption = false
+          next.enableDedup = false
           if (!next.name) next.name = "LazyBackup instance"
           if (!next.destinationPath) {
             next.destinationPath =
@@ -2663,10 +2682,39 @@ export function BackupConfigForm({
         </div>
         )}
 
+        <div className="space-y-1">
+          <div className="flex items-start">
+            <input
+              id="enableDedup"
+              type="checkbox"
+              className="mt-1 h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
+              checked={formData.enableDedup && !dedupUnsupportedReason}
+              disabled={Boolean(dedupUnsupportedReason)}
+              onChange={(e) => updateField("enableDedup", e.target.checked)}
+            />
+            <label htmlFor="enableDedup" className="ml-2 block text-sm">
+              Deduplicate storage
+              <span className="block text-xs text-muted-foreground">
+                {dedupUnsupportedReason ? (
+                  dedupUnsupportedReason
+                ) : (
+                  <>
+                    Stores only the blocks that changed between runs in{" "}
+                    <code>.lazybackup-chunks/</code>. Folder backups become a single{" "}
+                    <code>.tar.gz</code> archive, not a browsable mirror at the
+                    destination.
+                  </>
+                )}
+              </span>
+            </label>
+          </div>
+        </div>
+
         {formData.sourceType === "path" &&
           formData.sourceKind !== "s3" &&
           formData.destinationKind !== "s3" &&
-          !formData.enableEncryption && (
+          !formData.enableEncryption &&
+          !formData.enableDedup && (
         <div className="flex items-start">
           <input
             id="deleteExtraneous"
@@ -3096,6 +3144,7 @@ export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
     schedule: LINKED_COPY_SCHEDULE,
     enabled: true,
     enableEncryption: Boolean(parent.enableEncryption),
+    enableDedup: false,
     deleteExtraneous: false,
     bandwidthLimitMbps: formatBandwidthLimitInput(parent.bandwidthLimitKbps),
     runTimeoutMinutes:
@@ -3142,6 +3191,7 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     instanceBackupPassphrase: "",
     enabled: true,
     enableEncryption: false,
+    enableDedup: false,
     deleteExtraneous: false,
     bandwidthLimitMbps: "",
     runTimeoutMinutes: "",
