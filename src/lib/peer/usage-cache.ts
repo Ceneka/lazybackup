@@ -131,6 +131,10 @@ export async function getPeerUsage(
   const cached = cache.get(peerId);
   if (cached && cached.dir === dir) {
     if (now - cached.at >= PEER_USAGE_RECALC_AFTER_MS) {
+      // Restart the freshness clock now: a walk raced by writes is discarded
+      // (epoch changed), and without this every read on a busy peer would
+      // start another full walk instead of waiting one more interval.
+      cached.at = now;
       refreshPeerUsageInBackground(peerId, dir, copyStats(cached), now);
     }
     return copyStats(cached);
