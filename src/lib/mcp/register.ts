@@ -352,11 +352,24 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
     )
 
     server.registerTool(
+      'cancel_restore',
+      {
+        title: 'Cancel running restore',
+        description:
+          'Stop a running restore. It ends failed with "Cancelled by user" and the target may be partially modified. Use GET /api/restores or the restoreId returned by restore_history.',
+        inputSchema: z.object({
+          id: z.string().describe('Restore run id (restoreId) of the running restore'),
+        }),
+      },
+      async ({ id }) => ops.cancelRestoreOp(c, id)
+    )
+
+    server.registerTool(
       'restore_history',
       {
         title: 'Restore history',
         description:
-          'Restore a successful path, database, or docker_volume backup. Requires confirm=true. Optional targetPath, volumeName, databaseName, or targetServerId overrides (retarget).',
+          'Restore a successful path, database, docker_volume, or git_repo backup. Requires confirm=true. Optional targetPath, volumeName, databaseName, or targetServerId overrides (retarget). Waits by default; pass wait=false to start the async restore and follow it with GET /api/restores/:id or cancel_restore.',
         inputSchema: z.object({
           id: z.string().describe('History entry id'),
           confirm: z.boolean(),
@@ -367,14 +380,21 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
             .string()
             .optional()
             .describe('Restore onto this server instead of the original source'),
+          wait: z
+            .boolean()
+            .optional()
+            .describe(
+              'Wait for the restore to finish (default true). false returns {restoreId, status:"running"} immediately.'
+            ),
         }),
       },
-      async ({ id, confirm, targetPath, volumeName, databaseName, targetServerId }) =>
+      async ({ id, confirm, targetPath, volumeName, databaseName, targetServerId, wait }) =>
         ops.restoreHistoryOp(c, id, confirm, {
           targetPath,
           volumeName,
           databaseName,
           targetServerId,
+          wait,
         })
     )
 

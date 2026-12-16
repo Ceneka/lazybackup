@@ -39,6 +39,7 @@ mock.module('@/lib/db', () => ({
       },
       backupHistory: {
         findFirst: async () => historyFixture,
+        findMany: async () => [],
       },
     },
     insert: () => ({

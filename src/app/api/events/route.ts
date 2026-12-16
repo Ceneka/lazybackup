@@ -1,4 +1,4 @@
-import { subscribeBackupEvents, type BackupEvent } from '@/lib/events/backup-events';
+import { subscribeBackupEvents, type LazyBackupEvent } from '@/lib/events/backup-events';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -7,7 +7,7 @@ function encodeSse(chunk: string): Uint8Array {
   return new TextEncoder().encode(chunk);
 }
 
-function formatEvent(event: BackupEvent): string {
+function formatEvent(event: LazyBackupEvent): string {
   return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
 }
 

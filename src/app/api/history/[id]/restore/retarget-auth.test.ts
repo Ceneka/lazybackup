@@ -24,10 +24,14 @@ mock.module('@/lib/db', () => ({
     query: {
       backupHistory: {
         findFirst: async () => historyFixture,
+        findMany: async () => [],
       },
       servers: { findFirst: async () => null },
       peerDeletes: { findFirst: async () => null },
     },
+    insert: () => ({ values: async () => undefined }),
+    update: () => ({ set: () => ({ where: async () => undefined }) }),
+    delete: () => ({ where: async () => undefined }),
   },
 }));
 
@@ -53,7 +57,7 @@ mock.module('@/lib/backup', () => ({
 const { POST } = await import('@/app/api/history/[id]/restore/route');
 
 function request(id: string, body: unknown): NextRequest {
-  return new NextRequest(`http://127.0.0.1/api/history/${id}/restore`, {
+  return new NextRequest(`http://127.0.0.1/api/history/${id}/restore?wait=1`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

@@ -10,7 +10,10 @@ import {
   INTERRUPTED_RESTORE_MESSAGE,
   discardRestoreRun,
   finishRestoreRun,
+  getPendingRestoreResult,
   markInterruptedRestoreRuns,
+  rememberPendingRestoreResult,
+  resetPendingRestoreResultsForTests,
   startRestoreRun,
   withRestoreRun,
   type RestoreRunDb,
@@ -286,5 +289,41 @@ describe('markInterruptedRestoreRuns', () => {
 
   test('is a no-op when nothing is running', async () => {
     expect(await markInterruptedRestoreRuns({ database })).toBe(0);
+  });
+});
+
+describe('pending restore results', () => {
+  test('are remembered for an hour and then expire', () => {
+    resetPendingRestoreResultsForTests();
+    const now = new Date('2026-12-16T10:00:00.000Z');
+    rememberPendingRestoreResult(
+      'restore-pending',
+      {
+        id: 'restore-pending',
+        historyId: 'h-1',
+        configId: 'cfg-1',
+        sourceType: 'path',
+        target,
+        startTime: now,
+        endTime: now,
+        status: 'waiting',
+        errorMessage: null,
+        triggeredBy: 'session',
+        recallId: 'recall-1',
+        message: 'Waiting',
+      },
+      { now }
+    );
+    expect(
+      getPendingRestoreResult('restore-pending', {
+        now: new Date(now.getTime() + 30 * 60 * 1000),
+      })?.recallId
+    ).toBe('recall-1');
+    expect(
+      getPendingRestoreResult('restore-pending', {
+        now: new Date(now.getTime() + 61 * 60 * 1000),
+      })
+    ).toBeNull();
+    resetPendingRestoreResultsForTests();
   });
 });

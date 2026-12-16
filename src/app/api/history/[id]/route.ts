@@ -7,6 +7,7 @@ import {
 } from '@/lib/backup/restore-snapshot';
 import { db } from '@/lib/db';
 import { backupHistory } from '@/lib/db/schema';
+import { getLiveLogSnapshot } from '@/lib/events/run-live-log';
 import { deliveryStateForHistoryRow, parsePeerArtifactPath } from '@/lib/peer/delivery-state';
 import { listPeerRunObjectKeysByHistory, getPeerRunObjectStats } from '@/lib/peer/run-objects';
 import { eq } from 'drizzle-orm';
@@ -60,8 +61,15 @@ export async function GET(
           .catch(() => null)
       : null;
 
+    const live =
+      historyEntry.status === 'running'
+        ? getLiveLogSnapshot('backup', historyEntry.id)
+        : null;
     return NextResponse.json({
       ...redactHistoryEntry(historyEntry as unknown as Record<string, unknown>),
+      ...(live
+        ? { logOutput: live.log, liveLog: true, livePhase: live.phase }
+        : {}),
       deliveryState,
       deliveryError,
       deliveryProgress,

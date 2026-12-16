@@ -11,10 +11,8 @@ import {
   parseRestoreSnapshot,
 } from '@/lib/backup/restore-snapshot';
 import { restoreRequestIsRetarget } from '@/lib/backup/restore-target';
-import {
-  restoreTriggeredBy,
-  withRestoreRun,
-} from '@/lib/backup/restore-runs';
+import { restoreTriggeredBy, startRestoreJob } from '@/lib/backup/restore-runs';
+import { beginRestore } from '@/lib/backup/concurrent-run';
 import {
   RemoteExecPermissionError,
   assertCanRetargetRestore,
@@ -141,6 +139,9 @@ export async function POST(
         { status: 400 }
       );
     }
+    const wait =
+      request.nextUrl.searchParams.get('wait') === '1' ||
+      (body as { wait?: unknown } | null)?.wait === true;
 
     const auth = await resolvePermissionAuth(
       request.headers.get('cookie'),
@@ -271,59 +272,81 @@ export async function POST(
       retargeted,
     });
 
-    // Record the attempt (running → success/failed). The HTTP response stays
-    // synchronous; `restoreId` lets clients link to the stored log.
-    const { restoreId, result } = await withRestoreRun(
-      {
-        historyId: id,
-        configId: historyEntry.configId,
-        sourceType,
-        target,
-        triggeredBy: restoreTriggeredBy(auth),
-      },
-      async (): Promise<{ body: Record<string, unknown>; log: string }> => {
-        if (sourceType === 'database') {
-          const restored = await restoreDatabaseBackup(id, {
-            databaseName,
+    // Reserve the restore slot synchronously (409 when this run/config is
+    // already restoring or a backup of it is running) before returning 202.
+    const releaseRestoreLock = await beginRestore({
+      historyId: id,
+      configId: historyEntry.configId,
+      relatedConfigIds: snapshot?.copyOfConfigId ? [snapshot.copyOfConfigId] : [],
+    });
+
+    let job: Awaited<ReturnType<typeof startRestoreJob<{ body: Record<string, unknown>; log: string }>>>;
+    try {
+      job = await startRestoreJob(
+        {
+          historyId: id,
+          configId: historyEntry.configId,
+          sourceType,
+          target,
+          triggeredBy: restoreTriggeredBy(auth),
+        },
+        async ({ signal, onLog, onPhase }): Promise<{ body: Record<string, unknown>; log: string }> => {
+          const restoreOptions = {
             confirm: true,
             allowRetarget,
             targetServerId,
-          });
-          return { body: { database: restored.database }, log: restored.log };
-        }
-        if (sourceType === 'docker_volume') {
-          const restored = await restoreDockerVolumeBackup(id, {
-            volumeName,
-            confirm: true,
-            allowRetarget,
-            targetServerId,
-          });
-          return { body: { volumeName: restored.volumeName }, log: restored.log };
-        }
-        if (sourceType === 'path') {
-          const restored = await restorePathBackup(id, {
+            signal,
+            onLog,
+            onPhase,
+            skipRestoreLock: true,
+          };
+          if (sourceType === 'database') {
+            const restored = await restoreDatabaseBackup(id, {
+              ...restoreOptions,
+              databaseName,
+            });
+            return { body: { database: restored.database }, log: restored.log };
+          }
+          if (sourceType === 'docker_volume') {
+            const restored = await restoreDockerVolumeBackup(id, {
+              ...restoreOptions,
+              volumeName,
+            });
+            return { body: { volumeName: restored.volumeName }, log: restored.log };
+          }
+          if (sourceType === 'path') {
+            const restored = await restorePathBackup(id, {
+              ...restoreOptions,
+              targetPath,
+            });
+            return { body: { targetPath: restored.targetPath }, log: restored.log };
+          }
+          const restored = await restoreGitRepoBackup(id, {
+            ...restoreOptions,
             targetPath,
-            confirm: true,
-            allowRetarget,
-            targetServerId,
           });
           return { body: { targetPath: restored.targetPath }, log: restored.log };
-        }
-        const restored = await restoreGitRepoBackup(id, {
-          targetPath,
-          confirm: true,
-          allowRetarget,
-          targetServerId,
-        });
-        return { body: { targetPath: restored.targetPath }, log: restored.log };
-      }
-    );
+        },
+        { onFinally: releaseRestoreLock }
+      );
+    } catch (error) {
+      releaseRestoreLock();
+      throw error;
+    }
 
+    if (!wait) {
+      return NextResponse.json(
+        { restoreId: job.restoreId, status: 'running' },
+        { status: 202 }
+      );
+    }
+
+    const result = await job.done;
     return NextResponse.json({
       success: true,
       ...result.body,
       log: result.log,
-      ...(restoreId ? { restoreId } : {}),
+      ...(job.restoreId ? { restoreId: job.restoreId } : {}),
     });
   } catch (error) {
     if (error instanceof PeerRecallPendingError) {

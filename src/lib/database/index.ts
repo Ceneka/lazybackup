@@ -1260,11 +1260,18 @@ export async function packDatabaseDumpRemote(options: {
 
 export async function restoreDatabaseLocal(
   conn: DatabaseConnection,
-  archiveFilePath: string
+  archiveFilePath: string,
+  options?: { signal?: AbortSignal }
 ): Promise<{ stdout: string; stderr: string }> {
+  options?.signal?.throwIfAborted();
   if (conn.engine === 'sqlite') {
     const cmd = buildRestoreDatabaseCommand(conn, archiveFilePath);
-    const result = await runArgv(['/bin/sh', '-c', cmd], { ...process.env });
+    const result = await runArgv(
+      ['/bin/sh', '-c', cmd],
+      { ...process.env },
+      undefined,
+      options?.signal
+    );
     if (result.code !== 0) {
       throw new Error(
         `Failed to restore database ${conn.database}: ${(result.stderr || result.stdout).trim()}`
@@ -1275,7 +1282,7 @@ export async function restoreDatabaseLocal(
   if (conn.client === 'docker') {
     const result = await withLocalPasswordFile(conn, async (passwordFile) => {
       const cmd = buildRestoreDatabaseCommand(conn, archiveFilePath, { passwordFile });
-      return runArgv(['/bin/sh', '-c', cmd], { ...process.env });
+      return runArgv(['/bin/sh', '-c', cmd], { ...process.env }, undefined, options?.signal);
     });
     if (result.code !== 0) {
       throw new Error(
@@ -1291,7 +1298,9 @@ export async function restoreDatabaseLocal(
   // from the environment (PGPASSWORD / MYSQL_PWD), never argv.
   const result = await runArgv(
     ['/bin/sh', '-c', buildRestoreDatabaseCommand(conn, archiveFilePath)],
-    localPasswordEnv(conn)
+    localPasswordEnv(conn),
+    undefined,
+    options?.signal
   );
   if (result.code !== 0) {
     throw new Error(

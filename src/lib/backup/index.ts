@@ -140,6 +140,7 @@ import {
   cancellationErrorFromSignal,
   type RunControlHandle,
 } from './run-control';
+import { appendLiveLog, beginLiveRun, setLivePhase } from '@/lib/events/run-live-log';
 import { errorSnippet } from './error-snippet';
 import {
   buildSkippedSymlinkWarning,
@@ -604,7 +605,9 @@ function assertServerDestPullable(
 async function pullServerDestinationArtifact(options: {
   artifactPath: string;
   destinationServer?: ServerRow | null;
+  signal?: AbortSignal;
 }): Promise<{ localPath: string; tempDir: string }> {
+  options.signal?.throwIfAborted();
   const server = assertServerDestPullable(options.destinationServer);
   const serverConfig = normalizeServer(server);
   let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
@@ -612,11 +615,15 @@ async function pullServerDestinationArtifact(options: {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-ssh-restore-'));
 
   try {
-    ssh = await connectToServer(serverConfig);
+    ssh = await connectToServer(
+      serverConfig,
+      options.signal ? { signal: options.signal } : undefined
+    );
     const privateKey = await resolvePrivateKeyForServer(serverConfig);
     const { path: keyPath, cleanup } = await writeTemporarySshIdentityFile(privateKey);
     cleanupIdentity = cleanup;
 
+    options.signal?.throwIfAborted();
     const kind = await probeRemotePathKind(ssh, options.artifactPath);
     if (kind === 'missing') {
       throw new Error(`Backup artifact not found on dest server: ${options.artifactPath}`);
@@ -635,6 +642,7 @@ async function pullServerDestinationArtifact(options: {
         localDestination: localPath,
         keyPath,
         excludePatterns: [],
+        signal: options.signal,
       });
       return { localPath, tempDir };
     }
@@ -650,6 +658,7 @@ async function pullServerDestinationArtifact(options: {
       identityKeyPath: keyPath,
       rsyncAvailable,
       scpAvailable,
+      signal: options.signal,
     });
     return { localPath, tempDir };
   } catch (error) {
@@ -1359,6 +1368,18 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     timeoutMinutes: config.runTimeoutMinutes ?? null,
   });
   const signal = runControl.signal;
+  beginLiveRun('backup', historyId, config.id);
+  const liveLog = (text: string) => {
+    if (text) {
+      appendLiveLog(
+        'backup',
+        historyId,
+        text.endsWith('\n') ? text : `${text}\n`,
+        config.id
+      );
+    }
+  };
+  const livePhase = (phase: string) => setLivePhase('backup', historyId, phase, config.id);
   /** Lines emitted when a transient SSH connection failure was retried. */
   const sshConnectLog: string[] = [];
   const onSshConnectRetry = (message: string) => {
@@ -1371,6 +1392,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
   try {
     console.log(`Starting backup: ${config.name} (${historyId})`);
+    livePhase('starting');
+    liveLog(`Starting backup: ${config.name}`);
 
     if (process.env.NEXT_RUNTIME !== 'nodejs') {
       throw new Error('Not in Node.js environment');
@@ -1539,6 +1562,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     }
 
     signal.throwIfAborted();
+    livePhase('preparing destination');
+    liveLog('Preparing destination…');
     // Resolve destination path (with optional versioning subdir). The prep
     // helper also allocates the version folder and knows how to remove it when
     // this run never lands (a failed run must not consume a retention slot).
@@ -1591,6 +1616,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           : destinationKind === 'peer'
             ? `peer://${config.destinationPeer!.id}/${peerPrefix || ''}`
             : formatS3ArtifactPath(s3DestProfile!.bucket, s3DestinationPrefix || '');
+    livePhase('transferring');
+    liveLog('Running backup transfer…');
 
     // --- LazyBackup instance meta-backup ---
     if (sourceType === 'lazybackup_instance') {
@@ -2557,6 +2584,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     // Transfer completed; from here on a failure (retention, stats) must not
     // delete the artifact that was just written.
     landed = true;
+    liveLog('Transfer completed.');
 
     if (deleteExtraneous) {
       backupResult = {
@@ -2596,6 +2624,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     // written but retention must not run for a run the operator stopped.
     signal.throwIfAborted();
 
+    livePhase('applying retention');
+    liveLog('Applying retention…');
     // Version / file retention (shared with linked copies)
     const retention = await applyDestinationRetention({
       config,
@@ -2662,6 +2692,12 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     // Post-backup commands run once the artifact is landed and retention ran,
     // before the success row is finalised so their output lands in the run log.
     // A failing hook never changes the outcome: the data is already safe.
+    livePhase('post-backup');
+    liveLog(
+      config.postBackupCommands?.trim()
+        ? 'Running post-backup commands…'
+        : 'Finalizing backup…'
+    );
     const postBackupLog = await runConfiguredLifecycleHook({
       config,
       kind: 'postBackup',
@@ -2771,6 +2807,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     ]
       .filter(Boolean)
       .join('\n\n');
+    liveLog(failureMessage);
     await updateBackupHistoryFailure(historyId, failureMessage, {
       ...(failureLog ? { logOutput: failureLog } : {}),
       configId: config.id,
@@ -3328,6 +3365,7 @@ export async function resolveLocalRestoreArtifact(options: {
    * recall is not ready, throw PeerRecallPendingError (HTTP 202).
    */
 }): Promise<{ localPath: string; tempDir: string | null }> {
+  options.signal?.throwIfAborted();
   const kind = options.destinationKind || 'local';
   let localPath: string;
   let tempDir: string | null = null;
@@ -3383,7 +3421,9 @@ export async function resolveLocalRestoreArtifact(options: {
       tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-restore-'));
       localPath = path.join(tempDir, path.posix.basename(parsed.key));
       try {
-        await downloadFile(profile, parsed.key, localPath);
+        await downloadFile(profile, parsed.key, localPath, {
+          signal: options.signal,
+        });
       } catch (error) {
         throw mapS3DownloadError(error, options.artifactPath);
       }
@@ -3424,6 +3464,7 @@ export async function resolveLocalRestoreArtifact(options: {
         if (await stagedObjectExists(peerId, objectKey)) {
           // Staged ciphertext is still on this host — restore works even if the peer
           // was revoked after the backup ran.
+          options.signal?.throwIfAborted();
           localPath = await openPeerTemp();
           await fs.copyFile(peerStagingObjectPath(peerId, objectKey), localPath);
         } else {
@@ -3438,6 +3479,7 @@ export async function resolveLocalRestoreArtifact(options: {
             objectKey,
             historyId: options.historyId ?? null,
           });
+          options.signal?.throwIfAborted();
           if (recall.status === 'ready') {
             localPath = await openPeerTemp();
             await consumeRecallArtifact(recall.id, peerId, localPath);
@@ -3451,13 +3493,17 @@ export async function resolveLocalRestoreArtifact(options: {
         if (peer.status !== 'active') {
           throw revokedError();
         }
+        options.signal?.throwIfAborted();
         localPath = await openPeerTemp();
-        await downloadPeerObject(peer, objectKey, localPath);
+        await downloadPeerObject(peer, objectKey, localPath, {
+          signal: options.signal,
+        });
       }
     } else if (kind === 'server') {
       const pulled = await pullServerDestinationArtifact({
         artifactPath: options.artifactPath,
         destinationServer: options.destinationServer,
+        signal: options.signal,
       });
       localPath = pulled.localPath;
       tempDir = pulled.tempDir;
@@ -3468,9 +3514,11 @@ export async function resolveLocalRestoreArtifact(options: {
       );
     }
 
+    options.signal?.throwIfAborted();
     const localStat = await fs.stat(localPath).catch(() => null);
     if (localStat?.isFile()) {
       await assertFileSha256(localPath, options.expectedSha256, 'restore artifact');
+      options.signal?.throwIfAborted();
     }
 
     if (
@@ -3479,18 +3527,22 @@ export async function resolveLocalRestoreArtifact(options: {
       isAgeEncryptedPath(localPath)
     ) {
       const identities = await requireDecryptIdentities();
+      options.signal?.throwIfAborted();
       const decryptDir =
         tempDir || (await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-decrypt-')));
       if (!tempDir) tempDir = decryptDir;
       const outPath = path.join(decryptDir, stripAgeExtension(path.basename(localPath)));
       try {
-        await decryptLocalFile(localPath, identities, outPath);
+        await decryptLocalFile(localPath, identities, outPath, {
+          signal: options.signal,
+        });
       } catch (error) {
         throw mapAgeDecryptError(error, path.basename(options.artifactPath));
       }
       localPath = outPath;
     }
 
+    options.signal?.throwIfAborted();
     return { localPath, tempDir };
   } catch (error) {
     if (tempDir) {
@@ -3513,16 +3565,23 @@ export function looksLikePathArchiveName(name: string): boolean {
 }
 
 async function extractTarGzArchive(
-  archivePath: string
+  archivePath: string,
+  signal?: AbortSignal
 ): Promise<{ treePath: string; tempDir: string }> {
+  signal?.throwIfAborted();
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-path-extract-'));
   try {
     const externalSymlinks = await assertSafeTarGzArchive(archivePath, {
       allowExternalSymlinks: true,
     });
-    await execFileAsync('tar', ['-xzf', archivePath, '-C', tempDir], {
-      maxBuffer: 10 * 1024 * 1024,
-    });
+    await execFileAsync(
+      'tar',
+      ['-xzf', archivePath, '-C', tempDir],
+      {
+        maxBuffer: 10 * 1024 * 1024,
+        ...(signal ? { signal } : {}),
+      }
+    );
     // Drop symlinks that point outside the extracted tree (same data-loss semantics as
     // rsync --safe-links on plain path backups, but without failing the whole restore).
     for (const member of externalSymlinks) {
@@ -3564,6 +3623,7 @@ export async function resolveLocalPathRestoreTree(options: {
   historyId?: string | null;
   signal?: AbortSignal;
 }): Promise<{ treePath: string; tempDir: string | null }> {
+  options.signal?.throwIfAborted();
   const kind = options.destinationKind || 'local';
   let tempDir: string | null = null;
   let localPath: string;
@@ -3623,12 +3683,16 @@ export async function resolveLocalPathRestoreTree(options: {
       if (looksLikePathArchiveName(parsed.key)) {
         localPath = path.join(tempDir, path.posix.basename(parsed.key));
         try {
-          await downloadFile(profile, parsed.key, localPath);
+          await downloadFile(profile, parsed.key, localPath, {
+            signal: options.signal,
+          });
         } catch (error) {
           throw mapS3DownloadError(error, options.artifactPath);
         }
       } else {
-        const downloaded = await downloadPrefix(profile, parsed.key, tempDir);
+        const downloaded = await downloadPrefix(profile, parsed.key, tempDir, {
+          signal: options.signal,
+        });
         if (downloaded.fileCount === 0) {
           throw restoreRequestError(
             `No objects found under S3 prefix ${options.artifactPath}`,
@@ -3652,21 +3716,26 @@ export async function resolveLocalPathRestoreTree(options: {
     }
 
     if (!manifestMaterialized) {
+      options.signal?.throwIfAborted();
       if (options.expectedSha256) {
         const st = await fs.stat(localPath);
         if (st.isFile()) {
           await assertFileSha256(localPath, options.expectedSha256, 'restore artifact');
+          options.signal?.throwIfAborted();
         }
       }
 
       if (isAgeEncryptedPath(localPath)) {
         const identities = await requireDecryptIdentities();
+        options.signal?.throwIfAborted();
         const decryptDir =
           tempDir || (await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-path-decrypt-')));
         if (!tempDir) tempDir = decryptDir;
         const outPath = path.join(decryptDir, stripAgeExtension(path.basename(localPath)));
         try {
-          await decryptLocalFile(localPath, identities, outPath);
+          await decryptLocalFile(localPath, identities, outPath, {
+            signal: options.signal,
+          });
         } catch (error) {
           throw mapAgeDecryptError(error, path.basename(options.artifactPath));
         }
@@ -3674,9 +3743,10 @@ export async function resolveLocalPathRestoreTree(options: {
       }
     }
 
+    options.signal?.throwIfAborted();
     const lower = localPath.toLowerCase();
     if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
-      const extracted = await extractTarGzArchive(localPath);
+      const extracted = await extractTarGzArchive(localPath, options.signal);
       if (tempDir && tempDir !== extracted.tempDir) {
         await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
       }
@@ -3709,6 +3779,14 @@ export type RestoreTargetOptions = {
   targetPath?: string;
   /** Restore onto this server instead of the original source (or onto SSH from a local source). */
   targetServerId?: string | null;
+  /** Abort the restore (run cancelled). Threaded into child processes/transfers. */
+  signal?: AbortSignal;
+  /** Live log sink used by the restore job (also receives the final log). */
+  onLog?: (text: string) => void;
+  /** Current phase label for live progress. */
+  onPhase?: (phase: string) => void;
+  /** Internal: caller already holds the restore concurrency lock. */
+  skipRestoreLock?: boolean;
 };
 
 function resolveRestoreTarget(
@@ -3741,6 +3819,12 @@ export async function restoreDockerVolumeBackup(
   historyId: string,
   volumeNameOrOptions?: string | RestoreTargetOptions
 ): Promise<{ log: string; volumeName: string }> {
+  if (
+    typeof volumeNameOrOptions === 'object' &&
+    volumeNameOrOptions?.skipRestoreLock
+  ) {
+    return restoreDockerVolumeBackupUnlocked(historyId, volumeNameOrOptions);
+  }
   return withHistoryRestoreLock(historyId, () =>
     restoreDockerVolumeBackupUnlocked(historyId, volumeNameOrOptions)
   );
@@ -3753,6 +3837,17 @@ async function restoreDockerVolumeBackupUnlocked(
   if (process.env.NEXT_RUNTIME !== 'nodejs') {
     throw new Error('Not in Node.js environment');
   }
+
+  const restoreOpts: RestoreTargetOptions =
+    typeof volumeNameOrOptions === 'string'
+      ? { volumeName: volumeNameOrOptions }
+      : volumeNameOrOptions || {};
+  const signal = restoreOpts.signal;
+  const liveLog = (text: string) => {
+    if (text) restoreOpts.onLog?.(text.endsWith('\n') ? text : `${text}\n`);
+  };
+  const livePhase = (phase: string) => restoreOpts.onPhase?.(phase);
+  signal?.throwIfAborted();
 
   const historyEntry = await db.query.backupHistory.findFirst({
     where: eq(backupHistory.id, historyId),
@@ -3805,10 +3900,6 @@ async function restoreDockerVolumeBackupUnlocked(
 
   const endpoints = await loadRestoreEndpointRows(config, effective);
 
-  const restoreOpts: RestoreTargetOptions =
-    typeof volumeNameOrOptions === 'string'
-      ? { volumeName: volumeNameOrOptions }
-      : volumeNameOrOptions || {};
   const targetVolume = resolveRestoreTarget(
     effective.volumeName ?? effective.sourcePath,
     restoreOpts.volumeName,
@@ -3822,6 +3913,9 @@ async function restoreDockerVolumeBackupUnlocked(
     allowRetarget: restoreOpts.allowRetarget,
     confirm: restoreOpts.confirm,
   });
+  signal?.throwIfAborted();
+  livePhase('resolving artifact');
+  liveLog(`Resolving restore artifact for volume ${targetVolume}…`);
   const resolvedArtifact = await resolveLocalRestoreArtifact({
     artifactPath: historyEntry.artifactPath,
     destinationKind: effective.destinationKind,
@@ -3831,13 +3925,20 @@ async function restoreDockerVolumeBackupUnlocked(
     enableDedup: effective.enableDedup,
     expectedSha256: historyEntry.artifactSha256,
     historyId: historyEntry.id,
+    signal,
   });
   const artifactPath = resolvedArtifact.localPath;
   const downloadTempDir = resolvedArtifact.tempDir;
 
   try {
+    signal?.throwIfAborted();
     if (host.kind === 'local') {
-      const restored = await restoreDockerVolumeLocal(targetVolume, artifactPath);
+      livePhase('restoring volume');
+      liveLog(`Restoring volume ${targetVolume}…`);
+      const restored = await restoreDockerVolumeLocal(targetVolume, artifactPath, {
+        signal,
+      });
+      signal?.throwIfAborted();
       const log = [
         LOG_SECTION.restore,
         '',
@@ -3850,6 +3951,7 @@ async function restoreDockerVolumeBackupUnlocked(
       ]
         .filter(Boolean)
         .join('\n');
+      liveLog(log);
       return { log, volumeName: targetVolume };
     }
 
@@ -3860,12 +3962,19 @@ async function restoreDockerVolumeBackupUnlocked(
     let cleanupIdentity: (() => Promise<void>) | undefined;
 
     try {
-      ssh = await connectToServer(serverConfig);
+      livePhase('connecting to target host');
+      ssh = await connectToServer(
+        serverConfig,
+        signal ? { signal } : undefined
+      );
 
       const privateKey = await resolvePrivateKeyForServer(serverConfig);
       const { path: keyPath, cleanup: cleanupKeyFile } =
         await writeTemporarySshIdentityFile(privateKey);
       cleanupIdentity = cleanupKeyFile;
+      signal?.throwIfAborted();
+      livePhase('restoring volume');
+      liveLog(`Restoring volume ${targetVolume} to ${targetServer.name}…`);
 
       let restored: Awaited<ReturnType<typeof restoreDockerVolume>>;
       try {
@@ -3879,6 +3988,7 @@ async function restoreDockerVolumeBackupUnlocked(
             port: targetServer.port,
             identityKeyPath: keyPath,
           },
+          signal,
         });
       } catch (error) {
         if (host.retargeted) {
@@ -3886,6 +3996,7 @@ async function restoreDockerVolumeBackupUnlocked(
         }
         throw error;
       }
+      signal?.throwIfAborted();
 
       const log = [
         LOG_SECTION.restore,
@@ -3901,6 +4012,7 @@ async function restoreDockerVolumeBackupUnlocked(
         .filter(Boolean)
         .join('\n');
 
+      liveLog(log);
       return { log, volumeName: targetVolume };
     } finally {
       await cleanupIdentity?.();
@@ -3930,6 +4042,12 @@ export async function restoreDatabaseBackup(
   historyId: string,
   databaseNameOrOptions?: string | RestoreTargetOptions
 ): Promise<{ log: string; database: string }> {
+  if (
+    typeof databaseNameOrOptions === 'object' &&
+    databaseNameOrOptions?.skipRestoreLock
+  ) {
+    return restoreDatabaseBackupUnlocked(historyId, databaseNameOrOptions);
+  }
   return withHistoryRestoreLock(historyId, () =>
     restoreDatabaseBackupUnlocked(historyId, databaseNameOrOptions)
   );
@@ -3942,6 +4060,17 @@ async function restoreDatabaseBackupUnlocked(
   if (process.env.NEXT_RUNTIME !== 'nodejs') {
     throw new Error('Not in Node.js environment');
   }
+
+  const restoreOpts: RestoreTargetOptions =
+    typeof databaseNameOrOptions === 'string'
+      ? { databaseName: databaseNameOrOptions }
+      : databaseNameOrOptions || {};
+  const signal = restoreOpts.signal;
+  const liveLog = (text: string) => {
+    if (text) restoreOpts.onLog?.(text.endsWith('\n') ? text : `${text}\n`);
+  };
+  const livePhase = (phase: string) => restoreOpts.onPhase?.(phase);
+  signal?.throwIfAborted();
 
   const historyEntry = await db.query.backupHistory.findFirst({
     where: eq(backupHistory.id, historyId),
@@ -4018,10 +4147,6 @@ async function restoreDatabaseBackupUnlocked(
     );
   }
 
-  const restoreOpts: RestoreTargetOptions =
-    typeof databaseNameOrOptions === 'string'
-      ? { databaseName: databaseNameOrOptions }
-      : databaseNameOrOptions || {};
   const targetDatabase = resolveRestoreTarget(
     effective.dbName ?? effective.sourcePath,
     restoreOpts.databaseName,
@@ -4048,6 +4173,9 @@ async function restoreDatabaseBackupUnlocked(
   let downloadTempDir: string | null = null;
 
   try {
+    signal?.throwIfAborted();
+    livePhase('resolving artifact');
+    liveLog(`Resolving restore artifact for database ${targetDatabase}…`);
     const resolvedArtifact = await resolveLocalRestoreArtifact({
       artifactPath: historyEntry.artifactPath,
       destinationKind: effective.destinationKind,
@@ -4057,9 +4185,11 @@ async function restoreDatabaseBackupUnlocked(
       enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
+      signal,
     });
     const artifactPath = resolvedArtifact.localPath;
     downloadTempDir = resolvedArtifact.tempDir;
+    signal?.throwIfAborted();
 
     const connection = resolveDbRestoreConnection({
       effective,
@@ -4083,7 +4213,10 @@ async function restoreDatabaseBackupUnlocked(
     });
 
     if (host.kind === 'local') {
-      const restored = await restoreDatabaseLocal(dbConn, artifactPath);
+      livePhase('loading database');
+      liveLog(`Restoring database ${dbConn.database} (${dbConn.engine})…`);
+      const restored = await restoreDatabaseLocal(dbConn, artifactPath, { signal });
+      signal?.throwIfAborted();
       const log = [
         LOG_SECTION.restore,
         '',
@@ -4098,6 +4231,7 @@ async function restoreDatabaseBackupUnlocked(
       ]
         .filter(Boolean)
         .join('\n');
+      liveLog(log);
       return { log, database: dbConn.database };
     }
 
@@ -4107,11 +4241,18 @@ async function restoreDatabaseBackupUnlocked(
     let cleanupIdentity: (() => Promise<void>) | undefined;
 
     try {
-      ssh = await connectToServer(serverConfig);
+      livePhase('connecting to target host');
+      ssh = await connectToServer(
+        serverConfig,
+        signal ? { signal } : undefined
+      );
       const privateKey = await resolvePrivateKeyForServer(serverConfig);
       const { path: keyPath, cleanup: cleanupKeyFile } =
         await writeTemporarySshIdentityFile(privateKey);
       cleanupIdentity = cleanupKeyFile;
+      signal?.throwIfAborted();
+      livePhase('loading database');
+      liveLog(`Restoring database ${dbConn.database} on ${targetServer.name}…`);
 
       let restored: Awaited<ReturnType<typeof restoreDatabaseRemote>>;
       try {
@@ -4125,6 +4266,7 @@ async function restoreDatabaseBackupUnlocked(
             port: targetServer.port,
             identityKeyPath: keyPath,
           },
+          signal,
         });
       } catch (error) {
         if (host.retargeted) {
@@ -4132,6 +4274,7 @@ async function restoreDatabaseBackupUnlocked(
         }
         throw error;
       }
+      signal?.throwIfAborted();
 
       const log = [
         LOG_SECTION.restore,
@@ -4149,6 +4292,7 @@ async function restoreDatabaseBackupUnlocked(
         .filter(Boolean)
         .join('\n');
 
+      liveLog(log);
       return { log, database: dbConn.database };
     } finally {
       await cleanupIdentity?.();
@@ -4172,6 +4316,9 @@ export async function restorePathBackup(
   historyId: string,
   options?: RestoreTargetOptions
 ): Promise<{ log: string; targetPath: string }> {
+  if (options?.skipRestoreLock) {
+    return restorePathBackupUnlocked(historyId, options);
+  }
   return withHistoryRestoreLock(historyId, () =>
     restorePathBackupUnlocked(historyId, options)
   );
@@ -4184,6 +4331,13 @@ async function restorePathBackupUnlocked(
   if (process.env.NEXT_RUNTIME !== 'nodejs') {
     throw new Error('Not in Node.js environment');
   }
+
+  const signal = options?.signal;
+  const liveLog = (text: string) => {
+    if (text) options?.onLog?.(text.endsWith('\n') ? text : `${text}\n`);
+  };
+  const livePhase = (phase: string) => options?.onPhase?.(phase);
+  signal?.throwIfAborted();
 
   const historyEntry = await db.query.backupHistory.findFirst({
     where: eq(backupHistory.id, historyId),
@@ -4258,6 +4412,9 @@ async function restorePathBackupUnlocked(
   const transferLines: string[] = [];
 
   try {
+    signal?.throwIfAborted();
+    livePhase('resolving artifact');
+    liveLog(`Resolving restore artifact for path ${targetPath}…`);
     const resolvedTree = await resolveLocalPathRestoreTree({
       artifactPath: historyEntry.artifactPath,
       destinationKind: effective.destinationKind,
@@ -4267,15 +4424,28 @@ async function restorePathBackupUnlocked(
       enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
+      signal,
     });
     const treePath = resolvedTree.treePath;
     tempDir = resolvedTree.tempDir;
+    signal?.throwIfAborted();
 
     if (host.kind === 'local') {
       const dest = assertRestorableLocalTarget(targetPath, {
         protectedPaths: [effective.destinationKind === 'local' ? effective.destinationPath : null],
       });
-      const copied = await localPathCopy(treePath, dest, []);
+      livePhase('restoring path');
+      liveLog(`Restoring local path ${dest}…`);
+      const copied = await localPathCopy(
+        treePath,
+        dest,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        signal
+      );
+      signal?.throwIfAborted();
       transferLines.push(
         `Local restore: ${treePath} → ${dest}`,
         copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
@@ -4288,11 +4458,18 @@ async function restorePathBackupUnlocked(
       let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
       let cleanupIdentity: (() => Promise<void>) | undefined;
       try {
-        ssh = await connectToServer(serverConfig);
+        livePhase('connecting to target host');
+        ssh = await connectToServer(
+          serverConfig,
+          signal ? { signal } : undefined
+        );
         const privateKey = await resolvePrivateKeyForServer(serverConfig);
         const { path: keyPath, cleanup: cleanupKeyFile } =
           await writeTemporarySshIdentityFile(privateKey);
         cleanupIdentity = cleanupKeyFile;
+        signal?.throwIfAborted();
+        livePhase('restoring path');
+        liveLog(`Restoring path to ${targetServer.name}:${serverTargetPath}…`);
         const push = await pushPathToServer({
           ssh,
           server: targetServer,
@@ -4300,7 +4477,9 @@ async function restorePathBackupUnlocked(
           remoteDestination: serverTargetPath,
           keyPath,
           excludePatterns: [],
+          signal,
         });
+        signal?.throwIfAborted();
         transferLines.push(
           `Remote restore: ${treePath} → ${targetServer.host}:${serverTargetPath}`,
           `Host: ${targetServer.name}`,
@@ -4321,7 +4500,10 @@ async function restorePathBackupUnlocked(
       }
       const profile = toS3ProfileConfig(endpoints.sourceS3Profile);
       const prefix = normalizeS3Prefix(targetPath);
+      livePhase('restoring path');
+      liveLog(`Restoring path to s3://${profile.bucket}/${prefix}…`);
       const uploaded = await uploadDirectory(profile, treePath, prefix);
+      signal?.throwIfAborted();
       transferLines.push(
         `S3 restore: ${treePath} → ${formatS3ArtifactPath(profile.bucket, prefix)}`,
         `Files: ${uploaded.fileCount}`,
@@ -4347,6 +4529,7 @@ async function restorePathBackupUnlocked(
       .filter(Boolean)
       .join('\n');
 
+    liveLog(log);
     return { log, targetPath };
   } catch (error) {
     throw translateRestoreWriteError(error, targetPath);
@@ -4364,6 +4547,9 @@ export async function restoreGitRepoBackup(
   historyId: string,
   options?: RestoreTargetOptions
 ): Promise<{ log: string; targetPath: string }> {
+  if (options?.skipRestoreLock) {
+    return restoreGitRepoBackupUnlocked(historyId, options);
+  }
   return withHistoryRestoreLock(historyId, () =>
     restoreGitRepoBackupUnlocked(historyId, options)
   );
@@ -4376,6 +4562,13 @@ async function restoreGitRepoBackupUnlocked(
   if (process.env.NEXT_RUNTIME !== 'nodejs') {
     throw new Error('Not in Node.js environment');
   }
+
+  const signal = options?.signal;
+  const liveLog = (text: string) => {
+    if (text) options?.onLog?.(text.endsWith('\n') ? text : `${text}\n`);
+  };
+  const livePhase = (phase: string) => options?.onPhase?.(phase);
+  signal?.throwIfAborted();
 
   const historyEntry = await db.query.backupHistory.findFirst({
     where: eq(backupHistory.id, historyId),
@@ -4452,6 +4645,9 @@ async function restoreGitRepoBackupUnlocked(
   const transferLines: string[] = [];
 
   try {
+    signal?.throwIfAborted();
+    livePhase('resolving artifact');
+    liveLog(`Resolving restore artifact for Git mirror ${targetPath}…`);
     const resolvedArtifact = await resolveLocalRestoreArtifact({
       artifactPath: historyEntry.artifactPath,
       destinationKind: effective.destinationKind,
@@ -4461,20 +4657,30 @@ async function restoreGitRepoBackupUnlocked(
       enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
+      signal,
     });
     const localPath = resolvedArtifact.localPath;
     tempDir = resolvedArtifact.tempDir;
+    signal?.throwIfAborted();
 
     // The mirror archive is extracted as root on this host or an SSH target.
     // Apply the same member checks as path restores before any extraction.
     await assertSafeTarGzArchive(localPath);
+    signal?.throwIfAborted();
 
     if (host.kind === 'local') {
       const dest = assertRestorableLocalTarget(targetPath, {
         protectedPaths: [effective.destinationKind === 'local' ? effective.destinationPath : null],
       });
+      livePhase('extracting Git mirror');
+      liveLog(`Extracting Git mirror into ${dest}…`);
       await fs.mkdir(dest, { recursive: true });
-      await execFileAsync('tar', ['-xzf', localPath, '-C', dest]);
+      await execFileAsync(
+        'tar',
+        ['-xzf', localPath, '-C', dest],
+        signal ? { signal } : undefined
+      );
+      signal?.throwIfAborted();
       transferLines.push(`Local Git restore: ${localPath} → ${dest}`);
     } else if (host.kind === 'server') {
       const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
@@ -4484,12 +4690,17 @@ async function restoreGitRepoBackupUnlocked(
       let cleanupIdentity: (() => Promise<void>) | undefined;
       let remoteTmpDir: string | null = null;
       try {
-        ssh = await connectToServer(serverConfig);
+        livePhase('connecting to target host');
+        ssh = await connectToServer(
+          serverConfig,
+          signal ? { signal } : undefined
+        );
         const privateKey = await resolvePrivateKeyForServer(serverConfig);
         const { path: keyPath, cleanup: cleanupKeyFile } =
           await writeTemporarySshIdentityFile(privateKey);
         cleanupIdentity = cleanupKeyFile;
         await ensureRemoteDirectory(ssh, serverTargetPath);
+        signal?.throwIfAborted();
 
         const mktemp = await ssh.execCommand(
           'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" mktemp -d /tmp/lazybackup-git-XXXXXX'
@@ -4505,6 +4716,9 @@ async function restoreGitRepoBackupUnlocked(
         remoteTmpDir = mktemp.stdout.trim();
         const remoteTar = `${remoteTmpDir}/git-mirror.tar.gz`;
         const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(ssh);
+        signal?.throwIfAborted();
+        livePhase('uploading Git mirror');
+        liveLog(`Uploading Git mirror to ${targetServer.name}…`);
         const pushed = await pushFileToRemote({
           localPath,
           remotePath: remoteTar,
@@ -4514,7 +4728,10 @@ async function restoreGitRepoBackupUnlocked(
           identityKeyPath: keyPath,
           rsyncAvailable,
           scpAvailable,
+          signal,
         });
+        signal?.throwIfAborted();
+        livePhase('extracting Git mirror');
         const extract = await ssh.execCommand(
           `tar -xzf ${shellSingleQuote(remoteTar)} -C ${remotePathShellWord(serverTargetPath)}`
         );
@@ -4527,6 +4744,7 @@ async function restoreGitRepoBackupUnlocked(
             extract.stderr || extract.stdout || `exit ${extract.code}`
           );
         }
+        signal?.throwIfAborted();
         transferLines.push(
           `Remote Git restore: ${localPath} → ${targetServer.host}:${serverTargetPath}`,
           `Host: ${targetServer.name}`,
@@ -4550,6 +4768,7 @@ async function restoreGitRepoBackupUnlocked(
     ]
       .filter(Boolean)
       .join('\n');
+    liveLog(log);
     return { log, targetPath };
   } catch (error) {
     throw translateRestoreWriteError(error, targetPath);

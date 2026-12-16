@@ -30,6 +30,9 @@ mock.module('@/lib/db', () => ({
       peers: { findFirst: async () => null },
       peerRecalls: { findFirst: async () => null },
     },
+    insert: () => ({ values: async () => undefined }),
+    update: () => ({ set: () => ({ where: async () => undefined }) }),
+    delete: () => ({ where: async () => undefined }),
   },
 }));
 
@@ -45,7 +48,7 @@ const { beginRestore, resetRestoreLocksForTests } = await import(
 );
 
 function request(id: string, body: unknown): NextRequest {
-  return new NextRequest(`http://127.0.0.1/api/history/${id}/restore`, {
+  return new NextRequest(`http://127.0.0.1/api/history/${id}/restore?wait=1`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),

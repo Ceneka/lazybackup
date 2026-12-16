@@ -39,6 +39,9 @@ mock.module('@/lib/db', () => ({
       peerDeletes: { findFirst: async () => null },
       s3Profiles: { findFirst: async () => null },
     },
+    insert: () => ({ values: async () => undefined }),
+    update: () => ({ set: () => ({ where: async () => undefined }) }),
+    delete: () => ({ where: async () => undefined }),
   },
 }));
 
@@ -98,7 +101,7 @@ function jsonRequest(url: string, body: unknown): NextRequest {
 }
 
 function restoreRequest(id: string, body: unknown): NextRequest {
-  return jsonRequest(`/api/history/${id}/restore`, body);
+  return jsonRequest(`/api/history/${id}/restore?wait=1`, body);
 }
 
 function pathHistoryRow(overrides: Row = {}): Row {

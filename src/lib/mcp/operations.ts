@@ -11,8 +11,10 @@ import { effectiveRestoreConfig, parseRestoreSnapshot } from '@/lib/backup/resto
 import { buildRestoreTargetSummary } from '@/lib/backup/restore-target-summary'
 import {
   RESTORE_TRIGGER_MCP,
-  withRestoreRun,
+  startRestoreJob,
 } from '@/lib/backup/restore-runs'
+import { cancelRestore } from '@/lib/backup/restore-control'
+import { beginRestore } from '@/lib/backup/concurrent-run'
 import { backupConfigSchema, retentionPolicySchema } from '@/lib/backup/schema'
 import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys'
 import { cancelRun } from '@/lib/backup/run-control'
@@ -42,6 +44,7 @@ import { db } from '@/lib/db'
 import {
   backupConfigs,
   backupHistory,
+  restoreRuns,
   s3Profiles,
   servers,
   sshKeys,
@@ -501,6 +504,39 @@ export async function cancelRunOp(ctx: McpOpsContext, id: string) {
   )
 }
 
+/**
+ * Stop a running restore (same in-process registry as
+ * `POST /api/restores/:id/cancel`).
+ */
+export async function cancelRestoreOp(ctx: McpOpsContext, id: string) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'cancel_restore', id, async () => {
+    const entry = await db.query.restoreRuns.findFirst({
+      where: eq(restoreRuns.id, id),
+      columns: { id: true, status: true, historyId: true, configId: true },
+    })
+    if (!entry) throw new Error(`Restore not found: ${id}`)
+    if (entry.status !== 'running') {
+      throw new Error('Restore already finished; nothing to cancel')
+    }
+    if (!cancelRestore(id)) {
+      throw new Error(
+        'This restore is not active in this process (started before a restart or by another instance); it cannot be cancelled from here'
+      )
+    }
+    return jsonResult({
+      success: true,
+      message: 'Cancellation requested',
+      restoreId: id,
+      historyId: entry.historyId,
+      configId: entry.configId,
+    })
+  }).catch((error) =>
+    errorResult(error instanceof Error ? error.message : 'Failed to cancel restore')
+  )
+}
+
 export async function toggleBackupOp(ctx: McpOpsContext, id: string, enabled?: boolean) {  const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'toggle_backup', id, async () => {
@@ -617,6 +653,7 @@ export async function restoreHistoryOp(
     databaseName?: string
     targetPath?: string
     targetServerId?: string
+    wait?: boolean
   }
 ) {
   if (!confirm) {
@@ -624,6 +661,7 @@ export async function restoreHistoryOp(
   }
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
+  const wait = opts.wait !== false
   return audited(ctx.actor, 'restore_history', id, async () => {
     const historyEntry = await db.query.backupHistory.findFirst({
       where: eq(backupHistory.id, id),
@@ -633,8 +671,9 @@ export async function restoreHistoryOp(
 
     // The run's frozen type wins: editing a config from path → database must
     // not route an old artifact into a different restore pipeline.
+    const snapshot = parseRestoreSnapshot(historyEntry.configSnapshot)
     const effective = effectiveRestoreConfig(
-      parseRestoreSnapshot(historyEntry.configSnapshot),
+      snapshot,
       historyEntry.backupConfig ?? { sourcePath: '', destinationPath: '' }
     )
     const sourceType = effective.sourceType
@@ -677,56 +716,78 @@ export async function restoreHistoryOp(
       retargeted,
     })
 
-    const { restoreId, result } = await withRestoreRun(
-      {
-        historyId: id,
-        configId: historyEntry.configId,
-        sourceType,
-        target,
-        triggeredBy: RESTORE_TRIGGER_MCP,
-      },
-      async (): Promise<{ body: Record<string, unknown>; log: string }> => {
-        if (sourceType === 'database') {
-          const restored = await restoreDatabaseBackup(id, {
-            databaseName: opts.databaseName,
+    const releaseRestoreLock = await beginRestore({
+      historyId: id,
+      configId: historyEntry.configId,
+      relatedConfigIds: snapshot?.copyOfConfigId ? [snapshot.copyOfConfigId] : [],
+    })
+    let job: Awaited<
+      ReturnType<
+        typeof startRestoreJob<{ body: Record<string, unknown>; log: string }>
+      >
+    >
+    try {
+      job = await startRestoreJob(
+        {
+          historyId: id,
+          configId: historyEntry.configId,
+          sourceType,
+          target,
+          triggeredBy: RESTORE_TRIGGER_MCP,
+        },
+        async ({ signal, onLog, onPhase }): Promise<{ body: Record<string, unknown>; log: string }> => {
+          const restoreOptions = {
             confirm: true,
             allowRetarget,
             targetServerId: opts.targetServerId,
-          })
-          return { body: { database: restored.database }, log: restored.log }
-        }
-        if (sourceType === 'docker_volume') {
-          const restored = await restoreDockerVolumeBackup(id, {
-            volumeName: opts.volumeName,
-            confirm: true,
-            allowRetarget,
-            targetServerId: opts.targetServerId,
-          })
-          return { body: { volume: restored.volumeName }, log: restored.log }
-        }
-        if (sourceType === 'path') {
-          const restored = await restorePathBackup(id, {
+            signal,
+            onLog,
+            onPhase,
+            skipRestoreLock: true,
+          }
+          if (sourceType === 'database') {
+            const restored = await restoreDatabaseBackup(id, {
+              ...restoreOptions,
+              databaseName: opts.databaseName,
+            })
+            return { body: { database: restored.database }, log: restored.log }
+          }
+          if (sourceType === 'docker_volume') {
+            const restored = await restoreDockerVolumeBackup(id, {
+              ...restoreOptions,
+              volumeName: opts.volumeName,
+            })
+            return { body: { volume: restored.volumeName }, log: restored.log }
+          }
+          if (sourceType === 'path') {
+            const restored = await restorePathBackup(id, {
+              ...restoreOptions,
+              targetPath: opts.targetPath,
+            })
+            return { body: { targetPath: restored.targetPath }, log: restored.log }
+          }
+          const restored = await restoreGitRepoBackup(id, {
+            ...restoreOptions,
             targetPath: opts.targetPath,
-            confirm: true,
-            allowRetarget,
-            targetServerId: opts.targetServerId,
           })
           return { body: { targetPath: restored.targetPath }, log: restored.log }
-        }
-        const restored = await restoreGitRepoBackup(id, {
-          targetPath: opts.targetPath,
-          confirm: true,
-          allowRetarget,
-          targetServerId: opts.targetServerId,
-        })
-        return { body: { targetPath: restored.targetPath }, log: restored.log }
-      }
-    )
+        },
+        { onFinally: releaseRestoreLock }
+      )
+    } catch (error) {
+      releaseRestoreLock()
+      throw error
+    }
 
+    if (!wait) {
+      return jsonResult({ restoreId: job.restoreId, status: 'running' })
+    }
+
+    const result = await job.done
     return jsonResult({
       success: true,
       ...result.body,
-      restoreId,
+      restoreId: job.restoreId,
       log: truncateLog(result.log),
     })
   }).catch((error) => {
