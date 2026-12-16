@@ -26,6 +26,17 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   garbage-collected after retention. Not available for Bro Space destinations
   or LazyBackup instance backups.
 
+### Changed
+
+- **Retries survive restarts** — pending automatic retries are persisted with
+  their retry number and re-armed on startup instead of being abandoned. Future
+  retries keep their scheduled time; overdue or interrupted ones retry shortly
+  after boot through the same run queue with a small per-backup stagger, while
+  chains older than 24 hours or no longer retryable (disabled/deleted backup,
+  newer run, exhausted retries, configuration error) resolve as exhausted with
+  one failure webhook per chain. Existing saved retry state from before the
+  upgrade resumes as an original failure.
+
 ## [0.8.1] - 2026-12-15
 
 ### Added
