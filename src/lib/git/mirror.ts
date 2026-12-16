@@ -444,13 +444,15 @@ async function clonePersistentMirror(options: {
     `mirror.git.tmp-${randomBytes(6).toString('hex')}`
   );
   try {
-    await fs.rm(mirrorDir, { recursive: true, force: true });
+    // Clone first: a failed clone (network/auth down) must not throw away a
+    // previous mirror, whose stable packs are the dedup baseline.
     await runGit(['clone', '--mirror', '--quiet', url, tmpMirror], {
       env,
       timeoutMs: gitCallTimeout('clone'),
       signal,
     });
     await runGit(['--git-dir', tmpMirror, 'config', 'gc.auto', '0'], { env });
+    await fs.rm(mirrorDir, { recursive: true, force: true });
     await fs.rename(tmpMirror, mirrorDir);
     await fs.rm(markerPath, { force: true });
   } catch (error) {
@@ -516,7 +518,9 @@ async function syncPersistentMirror(options: {
     };
   }
 
-  await fs.writeFile(markerPath, 'incomplete\n');
+  // No marker here: fetch and repack are crash-safe in git (objects first,
+  // refs/old packs updated last), so an interrupted fetch leaves a usable
+  // mirror and the next run just fetches again instead of re-cloning.
   let fetchError: unknown;
   try {
     await runGit(['--git-dir', mirrorDir, 'config', 'gc.auto', '0'], { env });
@@ -527,7 +531,6 @@ async function syncPersistentMirror(options: {
     });
     const refCount = await countRefs(mirrorDir, env, signal);
     await maybeGeometricRepack(mirrorDir, env, signal);
-    await fs.rm(markerPath, { force: true });
     return {
       refCount,
       mirrorReused: true,
@@ -535,11 +538,7 @@ async function syncPersistentMirror(options: {
     };
   } catch (error) {
     fetchError = error;
-    if (signal?.aborted || isGitTimeoutError(error)) {
-      await fs.rm(mirrorDir, { recursive: true, force: true }).catch(() => {});
-      await fs.rm(markerPath, { recursive: true, force: true }).catch(() => {});
-      throw error;
-    }
+    if (signal?.aborted || isGitTimeoutError(error)) throw error;
   }
 
   // Corrupt mirror or failed fetch: try one clean clone. If the remote itself

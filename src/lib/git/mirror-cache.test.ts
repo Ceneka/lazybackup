@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { execFileSync } from 'child_process';
 import {
   existsSync,
@@ -19,6 +19,9 @@ import {
   withGitMirrorLock,
   type ParsedGitUrl,
 } from './mirror';
+
+// Real git processes: give loaded CI hosts room beyond the 5 s default.
+setDefaultTimeout(30_000);
 
 function localParseUrl(url: string): ParsedGitUrl {
   // Test seam: parseGitUrl rejects local paths on purpose; local remotes let
@@ -269,13 +272,15 @@ describe('persistent Git mirror', () => {
     }
     expect(message).toContain('Git mirror update failed:');
     expect(message).toContain('fresh clone also failed:');
-    expect(existsSync(mirrorDir)).toBe(false);
+    // The previous mirror survives an unreachable remote (dedup baseline kept).
+    expect(existsSync(mirrorDir)).toBe(true);
 
-    // Once the remote is reachable again the next run recovers with a fresh clone.
+    // Once the remote is reachable again the kept mirror catches up incrementally
+    // (mirror refspecs force-update rewritten refs).
     const restored = initUpstream(upstream.url, 'back\n');
     const packed = await packGitMirror(packOptions(upstream.url, cacheDir));
-    expect(packed.mirrorReused).toBe(false);
-    expect(packed.mirrorLog).toContain('first run');
+    expect(packed.mirrorReused).toBe(true);
+    expect(packed.mirrorLog).toContain('incremental fetch');
     expect(runGit(null, ['--git-dir', mirrorDir, 'rev-parse', 'HEAD'])).toBe(restored.sha);
   });
 
