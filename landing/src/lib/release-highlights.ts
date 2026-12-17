@@ -26,21 +26,22 @@ export type ReleaseHighlights = {
 };
 
 export const lazybackupHighlights: ReleaseHighlights = {
-  version: "0.8.1",
-  label: "redesigned Settings · smarter retries",
+  version: "0.9.0",
+  label: "deduplicated storage · live restores",
   items: [
-    "Redesigned Settings",
-    "About & updates page",
-    "Retries before alerting",
-    "SSH connect retry",
+    "Deduplicated storage",
+    "Cancelable restores with live logs",
+    "Overdue backup alerts",
+    "Audit log viewer",
+    "Storage for remote destinations",
   ],
   summary:
-    "a reorganised Settings page that works on phones, an About & updates page with on-demand update checks, scheduled retries that hold the failure alert until they run out, and automatic retries for flaky SSH connections",
+    "opt-in deduplicated storage that writes only new blocks (also to Bro Space), restores that run in the background with a live log and a Cancel button, alerts when a scheduled backup goes overdue, an audit log viewer, and storage totals for SSH, S3 and Bro destinations",
   post: null,
 };
 
 export const lazybroHighlights: ReleaseHighlights = {
-  version: "0.8.1",
+  version: "0.9.0",
   label: "desktop app · back up your own folders",
   items: [
     "Desktop app with tray",

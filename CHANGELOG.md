@@ -11,68 +11,82 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-17
+
 ### Added
 
-- **Restore cancel & live progress** — restores run as background jobs with a live log and
-  current phase (`GET /api/events` SSE `run.progress` events, also shown for running backups on
-  the History page and in the restore dialog). Cancel a running restore from the dialog,
-  History, `POST /api/restores/:id/cancel`, or the MCP `cancel_restore` tool; it ends failed
-  with `Cancelled by user` and the log warns the target may be partially modified. Bro recall
-  pending results are reported by `GET /api/restores/:id` as `status: "waiting"` for one hour.
 - **Deduplicated storage** — an optional **Deduplicate storage** checkbox per
-  backup (`enableDedup`) for local, SSH and S3 destinations. Docker volumes,
-  database dumps, Git mirrors and path backups (packed as `.tar.gz` instead of
-  a browsable mirror) are split into content-defined chunks stored once in
-  `<destination>/.lazybackup-chunks/`, so later runs write only new blocks plus
-  a small `<archive>.chunks.json` manifest (the run's artifact). Works with age
-  encryption (chunks are encrypted individually); restore and download rebuild
-  the original archive transparently, and unencrypted backups can be
-  reassembled without LazyBackup (see
-  [Deduplicated storage](./docs/dedup.md)). Unreferenced chunks are
-  garbage-collected after retention. Not available for Bro Space destinations
-  or LazyBackup instance backups.
-- **Overdue backup alerts** — the failure webhook can now also send a
-  `backup.overdue` alert when a scheduled backup stops running and becomes
-  overdue (same rule as the dashboard/Status/metrics badge). The in-process
-  checker runs ~5 minutes after startup and every 10 minutes, alerts once per
-  overdue stretch (deduped across restarts), and stays silent without a
-  webhook URL configured. Toggle **Alert when a backup is overdue** under
-  Settings → Notifications (`overdueAlertsEnabled`, on by default); templates
-  keep working and report `{{event}}` as `backup.overdue` with a readable
-  `{{errorMessage}}`.
-- **Audit log viewer** — Settings → Security now shows the audit trail table
-  (when, actor, action, ok/failed badge, truncated detail) with an action
-  filter, **Load more** cursor pagination, and a note that entries are pruned
-  after 180 days. Backed by a new browser-session-only `GET /api/audit`
-  (Bearer tokens get 403) with `action`/`tokenId` filters and `{ entries,
-  nextCursor, actions }` responses.
+  backup (`enableDedup`) for local, SSH, S3 and Bro Space destinations. Docker
+  volumes, database dumps, Git mirrors and path backups (packed as `.tar.gz`
+  instead of a browsable mirror) are split into content-defined chunks stored
+  once in ~16 MiB packs under `<destination>/.lazybackup-chunks/`, so later
+  runs write only new blocks plus a small `<archive>.chunks.json` manifest.
+  Works with age encryption (chunks and indexes are encrypted); restore and
+  download rebuild the original archive transparently, unreferenced packs are
+  garbage-collected and sparse packs repacked after retention, and unencrypted
+  backups can be reassembled by hand with a tested recipe (see
+  [Deduplicated storage](./docs/dedup.md)). Bro Space runs count as delivered
+  once every pack is ACKed and restore by recalling whole packs. Not available
+  for LazyBackup instance backups.
+- **Restore cancel & live progress** — restores run as background jobs with a
+  live log and current phase, shown in the restore dialog and on History (also
+  for running backups) through `run.progress` SSE events. Cancel a running
+  restore from the dialog, History, `POST /api/restores/:id/cancel` or the MCP
+  `cancel_restore` tool; it ends failed with `Cancelled by user` and the log
+  warns the target may be partially modified.
+- **Overdue backup alerts** — the failure webhook also sends a
+  `backup.overdue` alert once per overdue stretch when a scheduled backup stops
+  running (same rule as the overdue badge), checked every 10 minutes and silent
+  without a webhook URL. Toggle **Alert when a backup is overdue** under
+  Settings → Notifications (on by default).
+- **Audit log viewer** — Settings → Security shows the audit trail (when,
+  actor, action, result, detail) with an action filter and **Load more**
+  paging, backed by a browser-session-only `GET /api/audit`.
+- **Storage for remote destinations** — each backup's storage card now covers
+  SSH, S3 and Bro Space destinations too, estimated from run history (and
+  measured packs for deduplicated backups, with unique vs logical bytes). The
+  summary is cached per backup for 5 minutes; **Refresh** re-measures.
+
+### Fixed
+
+- **Retries survive restarts** — pending automatic retries are persisted and
+  re-armed on startup instead of being lost: future retries keep their time,
+  overdue ones run shortly after boot through the run queue, and chains older
+  than 24 hours or no longer retryable resolve with one failure webhook.
+- **Retention failures are always logged** — a failed version/file cleanup no
+  longer fails a run whose artifact already landed (a retry would land another
+  copy) and is never swallowed silently: every backend logs
+  `Retention failed: <reason>` in the run log.
+- **S3 uploads honor excludes** — exclude patterns now apply to local → S3
+  directory uploads.
+- **Cancel reaches remote pre-backup commands** — cancelling a run or hitting
+  its time limit also stops a pre-backup command still running over SSH.
+- **Restore records are maintained** — the history janitor prunes old finished
+  restore attempts (keeping running ones and each backup's latest successful
+  restore) and trims their old logs like run logs.
+- **Git runs ignore the host's Git environment** — `GIT_DIR` and similar
+  variables inherited by the app no longer redirect LazyBackup's Git commands.
+- **Concurrency and responsiveness** — backup/restore locks are shared across
+  module copies so the same config can't run twice, and SSH key validation no
+  longer blocks the server while `ssh-keygen` runs.
 
 ### Changed
 
-- **Dashboard loading** no longer loads every history row in the window or full
-  server/S3 rows: daily totals are grouped in SQL and upcoming backups select
-  only the schedule and source server name, keeping credentials out of memory.
-### Fixed
-
-- **Bro Space peer usage** — peer-store writes/deletes keep incremental usage
-  counters and `/api/peers` polls reuse the cached `storedBy` summary (invalidated
-  by writes instead of a 15 s TTL), so hot requests no longer walk the peer
-  namespace; cached usage still re-walks in the background after 6 hours and logs
-  drift.
-- **Retries survive restarts** — pending automatic retries are persisted with
-  their retry number and re-armed on startup instead of being abandoned. Future
-  retries keep their scheduled time; overdue or interrupted ones retry shortly
-  after boot through the same run queue with a small per-backup stagger, while
-  chains older than 24 hours or no longer retryable (disabled/deleted backup,
-  newer run, exhausted retries, configuration error) resolve as exhausted with
-  one failure webhook per chain. Existing saved retry state from before the
-  upgrade resumes as an original failure.
-- **Restores are asynchronous by default** — `POST /api/history/:id/restore` now validates
-  synchronously and returns `202 { restoreId, status: "running" }` while the restore runs in the
-  background (the UI follows it with live logs, polling `GET /api/restores/:id` every 3 s as a
-  fallback). Pass `?wait=1` or `wait: true` for the previous synchronous response; MCP
-  `restore_history` stays synchronous unless `wait: false` is passed. The restore pipeline now
-  threads cancellation signals through transfers, extraction and decryption.
+- **Restores are asynchronous by default** — `POST /api/history/:id/restore`
+  validates synchronously and returns `202 { restoreId, status: "running" }`;
+  follow it with `GET /api/restores/:id` or SSE. Pass `?wait=1` (or
+  `wait: true`) for the previous synchronous response; MCP `restore_history`
+  still waits unless `wait: false` is passed.
+- **Persistent Git mirrors** — Git backups keep one bare mirror per repository
+  on the host and fetch incrementally, so runs are faster and deduplicate well;
+  deleting a repo or changing its URL removes the cached mirror.
+- **Performance** — packed archives are hashed and self-tested in the same pass
+  that writes them, S3 clients are reused and version listings avoid N+1
+  requests, the dashboard aggregates daily totals in SQL, and Bro Space peer
+  usage uses incremental counters instead of walking the store on every poll.
+- **Docs** — safer quick-start command (loopback port, persistent
+  `/backups`, no `~/.ssh` mount), same-host database/volume hint, and a
+  Cloudflare Tunnel guide for Bro Space.
 
 ## [0.8.1] - 2026-12-15
 
@@ -1045,7 +1059,7 @@ optional `remote_exec`.
    ignored) and opens a GitHub Release from that changelog section. Landing
    `/changelog` syncs on the next landing build.
 
-[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.9.0...HEAD
 [0.2.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.0
 [0.2.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.1
 [0.2.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.2
@@ -1067,3 +1081,4 @@ optional `remote_exec`.
 [0.7.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.7.0
 [0.8.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.8.0
 [0.8.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.8.1
+[0.9.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.9.0
