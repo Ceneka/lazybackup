@@ -6,7 +6,12 @@ import {
 } from '@/lib/backup/instance-passphrase';
 import type { BackupConfigWithEndpoints } from '@/lib/backup/index';
 import { assertLocalDestinationPath, expandLocalPath } from '@/lib/backup/local-paths';
-import { buildRemoteDestWritableCommand } from '@/lib/backup/remote-path-probe';
+import {
+  buildRemoteDestWritableCommand,
+  buildRemoteSourceReadableCommand,
+  lastRemoteOutputLines,
+  REMOTE_SOURCE_MISSING_EXIT,
+} from '@/lib/backup/remote-path-probe';
 import {
   connectionFromConfig,
   testDatabaseConnectionLocal,
@@ -702,23 +707,36 @@ export async function validateBackupConfig(
       const ssh = await deps.connectToServer(normalizeServer(config.server)).catch(() => null);
       if (ssh) {
         try {
-          const quoted = config.sourcePath.replace(/'/g, `'\\''`);
-          const probe = await ssh.execCommand(`test -e '${quoted}'`);
+          const probe = await ssh.execCommand(
+            buildRemoteSourceReadableCommand(config.sourcePath)
+          );
+          const sshUser = config.server.username;
           if (probe.code === 0) {
             push(
               checks,
               'source-remote-path',
               'Source path on server',
               'pass',
-              `Exists: ${config.sourcePath}`
+              `Readable by ${sshUser}: ${config.sourcePath}`
             );
-          } else {
+          } else if (probe.code === REMOTE_SOURCE_MISSING_EXIT) {
             push(
               checks,
               'source-remote-path',
               'Source path on server',
               'fail',
               `Not found: ${config.sourcePath}`
+            );
+          } else {
+            const detail = lastRemoteOutputLines(probe.stderr || probe.stdout, 2);
+            push(
+              checks,
+              'source-remote-path',
+              'Source path on server',
+              'fail',
+              `Not readable by SSH user ${sshUser}: ${config.sourcePath}${
+                detail ? ` (${detail})` : ''
+              }`
             );
           }
         } finally {

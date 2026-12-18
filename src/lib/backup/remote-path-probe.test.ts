@@ -6,7 +6,12 @@ import path from 'path';
 import {
   buildRemoteDestWritableCommand,
   buildRemotePathKindCommand,
+  buildRemoteSourceReadableCommand,
+  lastRemoteOutputLines,
   parseRemotePathKind,
+  parseScpFallbackFileList,
+  REMOTE_SOURCE_MISSING_EXIT,
+  REMOTE_SOURCE_UNREADABLE_EXIT,
 } from './remote-path-probe';
 
 function runShell(
@@ -106,5 +111,133 @@ describe('remote path probe quoting', () => {
     expect(buildRemoteDestWritableCommand('/srv/backups')).not.toMatch(/\bbash\b/);
     expect(buildRemotePathKindCommand('/srv/backups')).toMatch(/^sh -lc /);
     expect(buildRemoteDestWritableCommand('/srv/backups')).toMatch(/^sh -lc /);
+    expect(buildRemoteSourceReadableCommand('/srv/backups')).not.toMatch(/\bbash\b/);
+    expect(buildRemoteSourceReadableCommand('/srv/backups')).toMatch(/^sh -lc /);
+  });
+});
+
+describe('remote source readable probe', () => {
+  test('passes a listable directory and a readable file, quoting literally', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lbprobe-src-'));
+    try {
+      const dir = path.join(root, "src 'q' $(touch CANARY)");
+      await fs.mkdir(dir);
+      await fs.writeFile(path.join(dir, 'a.txt'), 'a');
+      expect(runShell(buildRemoteSourceReadableCommand(dir), root).code).toBe(0);
+      expect(
+        runShell(buildRemoteSourceReadableCommand(path.join(dir, 'a.txt')), root).code
+      ).toBe(0);
+      expect(await fs.readdir(root)).not.toContain('CANARY');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('reports a missing path with its own exit status', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lbprobe-src-'));
+    try {
+      expect(
+        runShell(buildRemoteSourceReadableCommand(path.join(root, 'nope'))).code
+      ).toBe(REMOTE_SOURCE_MISSING_EXIT);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('expands a leading ~ like rsync/scp', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lbprobe-src-home-'));
+    try {
+      await fs.mkdir(path.join(root, 'site'));
+      expect(
+        runShell(buildRemoteSourceReadableCommand('~/site'), undefined, { HOME: root }).code
+      ).toBe(0);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // root reads everything, so the permission case only means something as a user.
+  test.skipIf(process.getuid?.() === 0)(
+    'reports an existing but unlistable directory as unreadable',
+    async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lbprobe-src-'));
+      const locked = path.join(root, 'locked');
+      await fs.mkdir(locked);
+      await fs.chmod(locked, 0o000);
+      try {
+        expect(runShell(buildRemoteSourceReadableCommand(locked)).code).toBe(
+          REMOTE_SOURCE_UNREADABLE_EXIT
+        );
+      } finally {
+        await fs.chmod(locked, 0o700);
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    }
+  );
+});
+
+describe('SCP fallback file listing', () => {
+  const context = { remotePath: '/home/jan/site/', serverName: 'Webserver', username: 'deploy' };
+
+  test('returns the listed files', () => {
+    expect(
+      parseScpFallbackFileList(
+        { code: 0, stdout: './a.txt\n./sub/b.txt\n', stderr: '' },
+        context
+      )
+    ).toEqual(['./a.txt', './sub/b.txt']);
+  });
+
+  test('a failed cd/find surfaces the remote error, path and SSH user', () => {
+    expect(() =>
+      parseScpFallbackFileList(
+        {
+          code: 2,
+          stdout: '',
+          stderr: "sh: cd: line 0: can't cd to /home/jan/site/: Permission denied\n",
+        },
+        context
+      )
+    ).toThrow(
+      "Cannot list source path /home/jan/site/ on Webserver (SSH user deploy): sh: cd: line 0: can't cd to /home/jan/site/: Permission denied"
+    );
+  });
+
+  test('a failure without output still names the exit status', () => {
+    expect(() =>
+      parseScpFallbackFileList({ code: 1, stdout: '', stderr: '' }, context)
+    ).toThrow('Cannot list source path /home/jan/site/ on Webserver (SSH user deploy): exit 1');
+    expect(() =>
+      parseScpFallbackFileList({ code: null, stdout: '', stderr: '' }, context)
+    ).toThrow('exit unknown');
+  });
+
+  test('a partial listing with a find error fails like rsync would', () => {
+    expect(() =>
+      parseScpFallbackFileList(
+        { code: 1, stdout: './a.txt\n', stderr: "find: './private': Permission denied\n" },
+        context
+      )
+    ).toThrow("find: './private': Permission denied");
+  });
+
+  test('an empty successful listing explains what the fallback skips', () => {
+    let message = '';
+    try {
+      parseScpFallbackFileList({ code: 0, stdout: '\n', stderr: '' }, context);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain('No regular files found in /home/jan/site/ on Webserver (SSH user deploy)');
+    expect(message).toContain('no symlinks or empty folders');
+    expect(message).toContain('install rsync on the source server');
+    expect(message).not.toContain('No files to copy');
+  });
+
+  test('lastRemoteOutputLines keeps the tail of noisy output', () => {
+    expect(lastRemoteOutputLines('motd\n\nline1\nline2\nline3\nline4\n', 2)).toBe(
+      'line3 | line4'
+    );
+    expect(lastRemoteOutputLines(null)).toBe('');
   });
 });

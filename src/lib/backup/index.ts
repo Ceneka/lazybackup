@@ -131,6 +131,7 @@ import { formatBandwidthLimit } from './bandwidth';
 import {
   buildRemotePathKindCommand,
   parseRemotePathKind,
+  parseScpFallbackFileList,
 } from './remote-path-probe';
 import { createBackupHistoryEntry, updateBackupHistoryFailure, updateBackupHistorySuccess } from './history';
 import {
@@ -511,13 +512,15 @@ async function pullPathFromServer(options: {
   }
 
   const findCommand = buildFindCommand(options.remotePath, options.excludePatterns);
-  const fileListResult = await options.ssh.execCommand(findCommand);
-  const filesToCopy = fileListResult.stdout.split('\n').filter(Boolean);
+  const fileListResult = await options.ssh.execCommand(findCommand, {
+    signal: options.signal,
+  });
+  const filesToCopy = parseScpFallbackFileList(fileListResult, {
+    remotePath: options.remotePath,
+    serverName: options.server.name?.trim() || options.server.host,
+    username: options.server.username,
+  });
   const destRoot = path.resolve(options.localDestination);
-
-  if (filesToCopy.length === 0) {
-    throw new Error('No files to copy, skipping backup');
-  }
 
   const knownHostsPath = await ensureKnownHostsFile();
   const scpBase = buildScpArgv({
