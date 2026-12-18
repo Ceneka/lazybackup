@@ -82,8 +82,12 @@ exhausts or the error is non-retryable.
 
 ## Deduplicated storage
 
-Backup configs carry a boolean `enableDedup` (default `false`) in
-create/update bodies and `GET /api/backups` / `GET /api/backups/:id` responses.
+Backup configs carry a boolean `enableDedup` in create/update bodies and
+`GET /api/backups` / `GET /api/backups/:id` responses. When a create body omits
+it, it defaults to `true` except for a folder (`path`) landing on a local or SSH
+destination (the hard-linked mirror stays), `lazybackup_instance` sources,
+linked copies, and destination paths the dedup rules would reject; MCP
+`update_backup` keeps the stored value when omitted.
 It works for local, SSH, S3 and Bro Space destinations; setting it for a
 `lazybackup_instance` source is rejected with `400` (and fails validation with
 a `config-dedup` check). Linked copies have their own `enableDedup`

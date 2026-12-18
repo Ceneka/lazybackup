@@ -275,9 +275,85 @@ describe('backupConfigSchema', () => {
     expect(parsed.sourcePath).toBe('same');
   });
 
-  test('enableDedup defaults false, accepts peer destinations and still rejects instance', () => {
-    const parsed = backupConfigSchema.parse({ ...base, sourcePath: '/data' });
-    expect(parsed.enableDedup).toBe(false);
+  test('enableDedup defaults on except for folder → local/SSH, instances and copies', () => {
+    // Folder → local / SSH keeps the browsable hard-linked mirror.
+    expect(backupConfigSchema.parse({ ...base, sourcePath: '/data' }).enableDedup).toBe(false);
+    expect(
+      backupConfigSchema.parse({
+        ...base,
+        sourcePath: '/data',
+        destinationKind: 'server',
+        destinationServerId: 'srv2',
+      }).enableDedup
+    ).toBe(false);
+    // Archive sources and S3 / Bro destinations dedup by default.
+    expect(
+      backupConfigSchema.parse({ ...base, sourceType: 'docker_volume', sourcePath: 'app_data' })
+        .enableDedup
+    ).toBe(true);
+    expect(
+      backupConfigSchema.parse({
+        ...base,
+        sourcePath: '/data',
+        destinationKind: 's3',
+        destinationS3ProfileId: 's3-1',
+        destinationPath: 'backups/web',
+      }).enableDedup
+    ).toBe(true);
+    expect(
+      backupConfigSchema.parse({
+        ...base,
+        sourcePath: '/data',
+        destinationKind: 'peer',
+        destinationPeerId: 'peer-1',
+        destinationPath: 'files/web',
+      }).enableDedup
+    ).toBe(true);
+    // A path the dedup rules reject falls back to off instead of failing the save.
+    const unnormalized = backupConfigSchema.parse({
+      ...base,
+      sourceType: 'docker_volume',
+      sourcePath: 'app_data',
+      destinationKind: 'server',
+      destinationServerId: 'srv2',
+      destinationPath: '/backups/./web',
+    });
+    expect(unnormalized.enableDedup).toBe(false);
+    // An explicit choice always wins.
+    expect(
+      backupConfigSchema.parse({
+        ...base,
+        sourceType: 'docker_volume',
+        sourcePath: 'app_data',
+        enableDedup: false,
+      }).enableDedup
+    ).toBe(false);
+    expect(
+      backupConfigSchema.parse({ ...base, sourcePath: '/data', enableDedup: true }).enableDedup
+    ).toBe(true);
+    // Instance archives and linked copies stay off.
+    expect(
+      backupConfigSchema.parse({
+        sourceKind: 'local',
+        destinationKind: 'local',
+        name: 'Instance',
+        sourceType: 'lazybackup_instance',
+        destinationPath: '/backups/instance',
+        schedule: '0 0 * * *',
+      }).enableDedup
+    ).toBe(false);
+    expect(
+      backupConfigSchema.parse({
+        name: 'Copy',
+        copyOfConfigId: 'parent-1',
+        destinationKind: 's3',
+        destinationS3ProfileId: 's3-1',
+        destinationPath: 'copies/web',
+      }).enableDedup
+    ).toBe(false);
+  });
+
+  test('enableDedup accepts peer destinations and still rejects instance', () => {
 
     const peer = backupConfigSchema.safeParse({
       ...base,

@@ -308,10 +308,16 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
     // The create schema requires a schedule unless `copyOfConfigId` is present,
     // and a partial update of a copy may not send it: inject the stored parent
     // before parsing (a different value is still rejected above).
-    const inputToParse =
+    // Same for enableDedup: an omitted flag keeps the stored value instead of
+    // taking the new-backup default (which could flip an existing config).
+    const withCopyOf =
       rawInput && existing.copyOfConfigId && rawCopyOf === undefined
         ? { ...rawInput, copyOfConfigId: existing.copyOfConfigId }
         : input
+    const inputToParse =
+      rawInput && rawInput.enableDedup === undefined
+        ? { ...(withCopyOf as Record<string, unknown>), enableDedup: Boolean(existing.enableDedup) }
+        : withCopyOf
     const validatedData = backupConfigSchema.parse(inputToParse)
     assertSavableLocalDestination(validatedData)
     await assertLinkedCopyRules({
