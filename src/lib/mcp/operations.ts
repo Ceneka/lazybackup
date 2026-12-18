@@ -449,6 +449,13 @@ export async function deleteBackupOp(
     }
     await db.delete(backupConfigs).where(eq(backupConfigs.id, id))
     try {
+      const { removeDedupCatalog } = await import('@/lib/dedup/catalog')
+      await removeDedupCatalog(id)
+      for (const copy of copies) await removeDedupCatalog(copy.id)
+    } catch (catalogError) {
+      console.warn('Failed to remove dedup source catalog:', catalogError)
+    }
+    try {
       const { markBackupDestinationSummaryDirty } = await import(
         '@/lib/backup/storage-stats'
       )

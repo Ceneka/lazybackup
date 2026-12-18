@@ -47,6 +47,7 @@ import {
 import {
   buildPackIndex,
   createPackBuilder,
+  shouldSealPack,
   type PackBuilder,
   type SealedPack,
 } from './pack-builder';
@@ -630,7 +631,7 @@ export async function gcChunkStore(
               throw new Error('Internal error: mixed encryption modes in one repack pack');
             }
             await builder.append(id, bytes);
-            if (builder.size >= packTargetBytes) await sealCurrent();
+            if (shouldSealPack(builder, packTargetBytes)) await sealCurrent();
           };
 
           for (const group of selectedByMode) {

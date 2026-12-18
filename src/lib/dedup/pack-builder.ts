@@ -14,6 +14,7 @@ import path from 'path';
 import { assertAgeRecipient } from '@/lib/crypto/age';
 import { MAX_STORED_CHUNK_BYTES } from './manifest';
 import {
+  MAX_INDEX_ENTRIES,
   PACK_INDEX_FORMAT,
   PACK_INDEX_VERSION,
   indexFileName,
@@ -21,6 +22,18 @@ import {
   type ChunkIndex,
   type ChunkIndexEntry,
 } from './pack-index';
+
+/**
+ * Seal the current pack once it reaches the byte target OR the index entry cap.
+ * Tar-member chunking produces many tiny chunks (one per small file), so a pack
+ * must also close at MAX_INDEX_ENTRIES or its index would exceed the format cap.
+ */
+export function shouldSealPack(
+  builder: { readonly size: number; readonly entryCount: number },
+  packTargetBytes: number
+): boolean {
+  return builder.size >= packTargetBytes || builder.entryCount >= MAX_INDEX_ENTRIES;
+}
 
 export type SealedPack = {
   packId: string;

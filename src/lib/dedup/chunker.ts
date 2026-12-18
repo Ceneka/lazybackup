@@ -26,6 +26,28 @@ export const CHUNKER_V1 = Object.freeze({
   max: 512 * 1024,
 } as const satisfies ChunkerParams);
 
+/**
+ * Tar-member chunking (format extension, additive): the same FastCDC v1 cut
+ * logic as {@link CHUNKER_V1}, but every tar member (its header blocks,
+ * including GNU 'L'/'K' long-name pseudo-members, plus data and padding) is
+ * chunked independently with a forced cut at the member end, and the final
+ * 1024-byte end-of-archive marker is its own last chunk. Unchanged files thus
+ * yield identical chunks regardless of changes elsewhere in the archive.
+ *
+ * The parameters are frozen like v1: changing them requires a new algorithm id.
+ */
+export const CHUNKER_TAR_MEMBER_V1 = Object.freeze({
+  algorithm: 'tar-member-fastcdc-v1',
+  min: 64 * 1024,
+  avg: 128 * 1024,
+  max: 512 * 1024,
+} as const satisfies ChunkerParams);
+
+const SUPPORTED_ALGORITHMS: ReadonlySet<string> = new Set([
+  CHUNKER_V1.algorithm,
+  CHUNKER_TAR_MEMBER_V1.algorithm,
+]);
+
 /** Deterministic 32-bit gear table: first 4 bytes (BE) of sha256('lazybackup-gear-v1-' + i). */
 const GEAR = new Uint32Array(256);
 for (let i = 0; i < 256; i += 1) {
@@ -40,7 +62,7 @@ function topBits(n: number): number {
 }
 
 function computeMasks(params: ChunkerParams): { maskS: number; maskL: number } {
-  if (params.algorithm !== CHUNKER_V1.algorithm) {
+  if (!SUPPORTED_ALGORITHMS.has(params.algorithm)) {
     throw new Error(`Unsupported chunker algorithm: ${params.algorithm}`);
   }
   if (

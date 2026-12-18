@@ -16,7 +16,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { gunzipSync } from 'zlib';
 import { encryptLocalFile } from '@/lib/crypto/files';
-import { CHUNKER_V1 } from './chunker';
+import { CHUNKER_TAR_MEMBER_V1 } from './chunker';
 import { mapWithConcurrency } from './concurrency';
 import {
   MAX_MANIFEST_BYTES,
@@ -157,6 +157,7 @@ export async function materializeChunkedArtifact(
   }
 
   const encrypted = manifest.encryption === 'age';
+  const memberChunker = manifest.chunker.algorithm === CHUNKER_TAR_MEMBER_V1.algorithm;
   let expectedContentSha256: string;
   let expectedRawSize: number;
   if (encrypted) {
@@ -338,7 +339,7 @@ export async function materializeChunkedArtifact(
         `Chunked artifact integrity check failed for ${manifestRelPath}: chunk ${id} exceeds expected raw size ${expectedRawSize}`
       );
     }
-    const maxOutputLength = Math.min(CHUNKER_V1.max, remainingRaw);
+    const maxOutputLength = Math.min(manifest.chunker.max, remainingRaw);
     let rawBytes: Buffer;
     try {
       rawBytes = gunzipSync(gzipBytes, { maxOutputLength });
@@ -348,13 +349,14 @@ export async function materializeChunkedArtifact(
       );
     }
 
-    if (!encrypted) {
-      const actualId = createHash('sha256').update(rawBytes).digest('hex');
-      if (actualId !== id) {
-        throw new Error(
-          `Chunk integrity check failed: chunk ${id} in ${manifestRelPath} does not match its sha256 (${actualId})`
-        );
-      }
+    let rawDigest: Buffer | null = null;
+    if (!encrypted || memberChunker) {
+      rawDigest = createHash('sha256').update(rawBytes).digest();
+    }
+    if (!encrypted && rawDigest!.toString('hex') !== id) {
+      throw new Error(
+        `Chunk integrity check failed: chunk ${id} in ${manifestRelPath} does not match its sha256 (${rawDigest!.toString('hex')})`
+      );
     }
 
     const chunkLength = rawBytes.length;
@@ -363,7 +365,13 @@ export async function materializeChunkedArtifact(
         `Chunked artifact integrity check failed for ${manifestRelPath}: chunk ${id} exceeds expected raw size ${expectedRawSize}`
       );
     }
-    contentHash.update(rawBytes);
+    if (memberChunker) {
+      // tar-member-fastcdc-v1: contentSha256 = sha256(concat of each chunk's
+      // 32-byte plaintext SHA-256 digest, in manifest order).
+      contentHash.update(rawDigest!);
+    } else {
+      contentHash.update(rawBytes);
+    }
     totalRawBytes += chunkLength;
     options.signal?.throwIfAborted();
     writePosition = await writeAll(handle!, gzipBytes, writePosition);

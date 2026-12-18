@@ -31,6 +31,21 @@ versioning, history) works unchanged.
   For folder backups to local or SSH destinations, the standard mirror
   (hard-linked versions via `--link-dest`) is usually better: each version is
   browsable and unchanged files are deduplicated per file.
+  Deduplicated path backups from **this host** or a **source server** are
+  **incremental at the source** instead: the source is listed (metadata only),
+  unchanged files whose metadata and chunks match the local catalog are reused,
+  and only new/changed regular files are fetched, streamed as a deterministic
+  tar archive with one member per entry (`tar-member-fastcdc-v1`), chunked and
+  landed directly — no full-tree temp copy or temp `.tar.gz`. A source server
+  needs **GNU find and GNU tar** (one `find -printf` listing and one streamed
+  `tar -cf - -T -` fetch); otherwise the run logs `Incremental source listing
+  unavailable (needs GNU find and tar): …; using full transfer` and falls back
+  to the classic temp-dir + rsync + tar path. S3 sources keep that classic path.
+  The per-backup catalog lives on this host at
+  `<instanceDataDir>/cache/dedup-catalog/<configId>.json.gz` (reset when the
+  destination, archive root, chunker or chunk key changes; deleted with the
+  backup config) and is written atomically only after the manifest lands. It
+  never holds file contents, only metadata and chunk ids.
 - **Encryption:** compatible. Each chunk blob is age-encrypted with the active
   vault key and recovery recipients, and each pack index is age-encrypted to the
   same recipients (offsets/lengths reveal chunk boundaries). Restore decrypts
@@ -122,9 +137,17 @@ the base; the manifest sits where the archive would have landed:
   object per chunk.
 - Each chunk is the gzip-compressed content-defined piece of the raw archive
   stream (FastCDC `fastcdc-gear32-v1`, 64 KiB min / 128 KiB average / 512 KiB
-  max). Unencrypted chunk ids are the SHA-256 of the raw chunk bytes;
-  encrypted chunk ids are HMAC-SHA256 with a per-config key derived from the
-  active age identity, so names and ids reveal nothing to the storage provider.
+  max; or `tar-member-fastcdc-v1` for incremental path backups, below).
+  Unencrypted chunk ids are the SHA-256 of the raw chunk bytes; encrypted chunk
+  ids are HMAC-SHA256 with a per-config key derived from the active age
+  identity, so names and ids reveal nothing to the storage provider.
+- `tar-member-fastcdc-v1` (additive extension, same FastCDC v1 cuts and
+  parameters): the raw stream is a tar archive and every tar member — all its
+  header blocks (including GNU `L`/`K` long-name pseudo-members), data and
+  padding — is chunked independently, with a forced cut at the member end (a
+  member shorter than min is one chunk). The final 1024-byte end-of-archive
+  marker is its own last chunk. Unchanged files therefore keep identical chunks
+  no matter what changed elsewhere; pack/index formats are unchanged.
 
 ## Manifest format (v2)
 
@@ -168,9 +191,15 @@ versions or unsafe paths are rejected and make the backup non-restorable.
 - `chunks` — ordered chunk ids; concatenating them in this order reconstructs
   the archive. Chunk ids are resolved to pack ranges through the store's pack
   indexes.
+- `chunker.algorithm` is `fastcdc-gear32-v1` or `tar-member-fastcdc-v1`
+  (exact parameters are validated for each id).
 - Unencrypted manifests include `rawSize` (bytes of the raw archive stream
-  before chunk-level gzip) and `contentSha256` (SHA-256 of the raw stream,
-  verified on restore).
+  before chunk-level gzip) and `contentSha256`, verified on restore. For
+  `fastcdc-gear32-v1`, `contentSha256` is the SHA-256 of the whole raw stream;
+  for `tar-member-fastcdc-v1` it is the SHA-256 of the concatenation of each
+  chunk's 32-byte plaintext SHA-256 digest, in manifest order (`rawSize` is
+  still the sum of the chunk plaintext sizes). The same values live in `sealed`
+  when encrypted.
 - Encrypted manifests (`"encryption": "age"`) omit `rawSize` and
   `contentSha256` and carry `sealed` instead: base64 of an age-encrypted JSON
   payload `{ "contentSha256": …, "rawSize": … }` addressed to the vault
@@ -178,10 +207,11 @@ versions or unsafe paths are rejected and make the backup non-restorable.
   indexes and check live references, while the pack indexes are encrypted with
   the same recipients.
 
-The v2 format, pack/index layout, `fastcdc-gear32-v1` parameters and the chunk
-id derivation are permanent: changing the chunker or manifest schema requires a
-new algorithm id or manifest version, not an edit to existing data. Never
-modify files inside `.lazybackup-chunks/` by hand.
+The v2 format, pack/index layout, `fastcdc-gear32-v1` and
+`tar-member-fastcdc-v1` parameters and the chunk id derivation are permanent:
+changing the chunker or manifest schema requires a new algorithm id or manifest
+version, not an edit to existing data. Never modify files inside
+`.lazybackup-chunks/` by hand.
 
 ## Retention and garbage collection
 
@@ -330,7 +360,12 @@ joining the indexes once into a bash associative array.
 
 ### Unencrypted
 
-Run from the folder containing the manifest. Requires `bash`, `jq` and `gzip`.
+Run from the folder containing the manifest. Requires `bash`, `jq`, `gzip`,
+`sha256sum` and `cut`. The verification step computes `contentSha256` the way
+the manifest's chunker defines it: the whole decompressed stream for
+`fastcdc-gear32-v1`, or — for `tar-member-fastcdc-v1` — each chunk's
+decompressed plaintext hashed with `sha256sum`, converted from hex to its 32
+raw bytes, concatenated in manifest order, and hashed again.
 
 <!-- recovery-plain:start -->
 ```bash
@@ -351,6 +386,27 @@ while IFS= read -r id; do
   tail -c +$((off + 1)) "$store/packs/$pack.pack" | head -c "$len" >> restored.gz
 done < <(jq -r '.chunks[]' "$manifest")
 gzip -t restored.gz
+algorithm="$(jq -r '.chunker.algorithm' "$manifest")"
+expected="$(jq -r '.contentSha256' "$manifest")"
+if [ "$algorithm" = "fastcdc-gear32-v1" ]; then
+  actual="$(gzip -dc restored.gz | sha256sum | cut -d' ' -f1)"
+else
+  digests="$(mktemp)"
+  trap 'rm -f "$digests"' EXIT
+  while IFS= read -r id; do
+    info="${where[$id]:?missing chunk $id}"
+    read -r pack off len <<< "$info"
+    hex="$(tail -c +$((off + 1)) "$store/packs/$pack.pack" | head -c "$len" | gzip -dc | sha256sum | cut -d' ' -f1)"
+    out=""
+    while [ -n "$hex" ]; do
+      out="${out}\\x${hex:0:2}"
+      hex="${hex:2}"
+    done
+    printf '%b' "$out" >> "$digests"
+  done < <(jq -r '.chunks[]' "$manifest")
+  actual="$(sha256sum "$digests" | cut -d' ' -f1)"
+fi
+[ "$actual" = "$expected" ] || { echo "contentSha256 mismatch: expected $expected, got $actual" >&2; exit 1; }
 # tar xzf restored.gz          (for tarballs)
 # gunzip -c restored.gz > web.sql   (for dumps)
 ```
@@ -359,8 +415,11 @@ gzip -t restored.gz
 ### Encrypted
 
 Encrypted stores have `.idx.age` indexes and age-encrypted blobs; export an age
-identity from Settings → Encryption to `key.txt`. Requires `bash`, `jq`, `age`
-and `gzip`. Run from the folder containing the manifest.
+identity from Settings → Encryption to `key.txt`. Requires `bash`, `jq`, `age`,
+`gzip`, `base64`, `sha256sum` and `cut`. Run from the folder containing the
+manifest. The expected digest comes from decrypting the `sealed` metadata; the
+per-chunk digest verification for `tar-member-fastcdc-v1` is the same as above
+but decrypts each blob with `age -d -i "$key"` before decompressing it.
 
 <!-- recovery-encrypted:start -->
 ```bash
@@ -383,6 +442,28 @@ while IFS= read -r id; do
   tail -c +$((off + 1)) "$store/packs/$pack.pack" | head -c "$len" | age -d -i "$key" >> restored.gz
 done < <(jq -r '.chunks[]' "$manifest")
 gzip -t restored.gz
+sealed="$(jq -r '.sealed' "$manifest" | base64 -d | age -d -i "$key")"
+algorithm="$(jq -r '.chunker.algorithm' "$manifest")"
+expected="$(printf '%s' "$sealed" | jq -r '.contentSha256')"
+if [ "$algorithm" = "fastcdc-gear32-v1" ]; then
+  actual="$(gzip -dc restored.gz | sha256sum | cut -d' ' -f1)"
+else
+  digests="$(mktemp)"
+  trap 'rm -f "$digests"' EXIT
+  while IFS= read -r id; do
+    info="${where[$id]:?missing chunk $id}"
+    read -r pack off len <<< "$info"
+    hex="$(tail -c +$((off + 1)) "$store/packs/$pack.pack" | head -c "$len" | age -d -i "$key" | gzip -dc | sha256sum | cut -d' ' -f1)"
+    out=""
+    while [ -n "$hex" ]; do
+      out="${out}\\x${hex:0:2}"
+      hex="${hex:2}"
+    done
+    printf '%b' "$out" >> "$digests"
+  done < <(jq -r '.chunks[]' "$manifest")
+  actual="$(sha256sum "$digests" | cut -d' ' -f1)"
+fi
+[ "$actual" = "$expected" ] || { echo "contentSha256 mismatch: expected $expected, got $actual" >&2; exit 1; }
 # tar xzf restored.gz          (for tarballs)
 # gunzip -c restored.gz > web.sql   (for dumps)
 ```

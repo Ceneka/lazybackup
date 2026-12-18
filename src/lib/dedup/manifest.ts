@@ -14,7 +14,7 @@
  * are age-encrypted too because offsets/lengths reveal chunk boundaries.
  */
 import { z } from 'zod';
-import { CHUNKER_V1 } from './chunker';
+import { CHUNKER_TAR_MEMBER_V1, CHUNKER_V1 } from './chunker';
 import { CHUNK_MANIFEST_SUFFIX } from './suffix';
 
 export { CHUNK_MANIFEST_SUFFIX, stripChunkManifestSuffix } from './suffix';
@@ -169,12 +169,20 @@ export function assertManifestChunkCount(count: number): void {
 
 const hex64Schema = z.string().regex(HEX64_RE, 'Expected a lowercase 64-character hex id');
 
-const chunkerSchema = z.strictObject({
-  algorithm: z.literal(CHUNKER_V1.algorithm),
-  min: z.literal(CHUNKER_V1.min),
-  avg: z.literal(CHUNKER_V1.avg),
-  max: z.literal(CHUNKER_V1.max),
-});
+const chunkerSchema = z.union([
+  z.strictObject({
+    algorithm: z.literal(CHUNKER_V1.algorithm),
+    min: z.literal(CHUNKER_V1.min),
+    avg: z.literal(CHUNKER_V1.avg),
+    max: z.literal(CHUNKER_V1.max),
+  }),
+  z.strictObject({
+    algorithm: z.literal(CHUNKER_TAR_MEMBER_V1.algorithm),
+    min: z.literal(CHUNKER_TAR_MEMBER_V1.min),
+    avg: z.literal(CHUNKER_TAR_MEMBER_V1.avg),
+    max: z.literal(CHUNKER_TAR_MEMBER_V1.max),
+  }),
+]);
 
 const baseManifestShape = {
   format: z.literal(CHUNK_MANIFEST_FORMAT),

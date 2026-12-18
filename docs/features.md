@@ -24,7 +24,7 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Optional app password** — Single-operator lock (set on first run or later in Settings); session cookie lasts 30 days
 - **MCP / API tokens** — Let Cursor, Claude, or other agents manage backups via Streamable HTTP MCP at `/mcp` (Settings → API & MCP)
 - **Encryption** — Age vault (active / retired / compromised keys), recovery recipients, passphrase-wrapped export (Settings → Encryption); works with local, server, and S3 destinations. Bro Space destinations are always age-encrypted, except LazyBackup instance archives, which are only passphrase-wrapped
-- **Deduplicated storage** — Per-backup **Deduplicate storage** (`enableDedup`, on by default for new backups except folders to a local or SSH destination): packed archives (Docker volumes, database dumps, Git mirrors, and folder backups packed as `.tar.gz`) are split into content-defined chunks stored once in `<destination>/.lazybackup-chunks/`, and each run writes only new chunks plus a `<archive>.chunks.json` manifest. Works with age encryption (chunks encrypted individually) and local, SSH, S3 or Bro Space destinations (Bro Space always encrypts and confirms delivery only after every pack/index/manifest object is ACKed); not for LazyBackup instance backups. Restore and download rebuild the original archive transparently for local/SSH/S3. See [Deduplicated storage](./dedup.md)
+- **Deduplicated storage** — Per-backup **Deduplicate storage** (`enableDedup`, on by default for new backups except folders to a local or SSH destination): packed archives (Docker volumes, database dumps, Git mirrors, and folder backups packed as `.tar.gz`) are split into content-defined chunks stored once in `<destination>/.lazybackup-chunks/`, and each run writes only new chunks plus a `<archive>.chunks.json` manifest. Folder backups from this host or an SSH source are incremental at the source when dedup is on: only new/changed files are fetched and streamed as member-independent tar chunks (`tar-member-fastcdc-v1`), using a local per-backup catalog and no full-tree temp copy/archive (source servers need GNU find and GNU tar, otherwise the run falls back to the full transfer with a log line); S3 sources keep the temp-dir path. Works with age encryption (chunks encrypted individually) and local, SSH, S3 or Bro Space destinations (Bro Space always encrypts and confirms delivery only after every pack/index/manifest object is ACKed); not for LazyBackup instance backups. Restore and download rebuild the original archive transparently for local/SSH/S3. See [Deduplicated storage](./dedup.md)
 - **Instance backup** — Back up LazyBackup itself (SQLite + age vault + SSH key rows) as a schedulable job; the archive passphrase is required at save time for any non-local destination (and for a local destination outside `BACKUP_STORAGE_PATH`). Restore is manual; download the passphrase-wrapped archive from History.
 - **Passkeys** — WebAuthn login alongside or instead of the app password (Settings → Sign-in & access)
 - **Bro Space** — Share encrypted backup space with a friend (Settings → Bro Space). Invite them to install **LazyBro**, or pair with another LazyBackup.
@@ -35,7 +35,9 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 Opt-in per backup. The packed archive of a Docker volume, database dump, Git
 mirror or folder backup (packed as `.tar.gz` instead of an rsync mirror) is cut
 into content-defined chunks (`fastcdc-gear32-v1`, 64 KiB / 128 KiB avg /
-512 KiB) and saved once in ~16 MiB packs under
+512 KiB; incremental path backups use `tar-member-fastcdc-v1`, which chunks
+each tar member independently so unchanged files keep identical chunks) and
+saved once in ~16 MiB packs under
 `<destination>/.lazybackup-chunks/packs/<sha256>.pack` with one index per pack
 under `index/<packId>.idx` (`.idx.age` when encrypted; encrypted blobs are
 individually age-encrypted). Each run's artifact is a strict JSON manifest v2
@@ -45,7 +47,15 @@ encrypted download still returns `.age`).
 
 Not available for `lazybackup_instance` backups. Path
 backups with dedup are no longer browsable mirrors (`deleteExtraneous` and
-`--link-dest` do not apply), and unchanged-upload skipping is bypassed.
+`--link-dest` do not apply), and unchanged-upload skipping is bypassed. A
+deduplicated folder backup from this host or an SSH source lists metadata and
+fetches only new/changed regular files (no full-tree temp dir or archive file);
+the per-backup source catalog lives at
+`<instanceDataDir>/cache/dedup-catalog/<configId>.json.gz` and is reset when the
+destination, archive root or age key/recipients change. SSH sources need GNU
+find and GNU tar; without them the run logs `Incremental source listing
+unavailable (needs GNU find and tar): …; using full transfer` and falls back to
+the classic temp-dir transfer. S3 sources always use the classic transfer.
 Retention works on manifests as usual; after retention a conservative GC
 removes fully dead packs, orphan packs and stale indexes/temps older than 1 hour
 (skipping the whole destination if any manifest/index is unreadable or a live

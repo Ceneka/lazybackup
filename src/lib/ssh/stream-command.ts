@@ -24,7 +24,7 @@ import path from 'path';
 import { Transform, type Readable, type Writable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
-import { createThrottleTransform } from '@/lib/net/throttle';
+import { createThrottleTransform, TokenBucket } from '@/lib/net/throttle';
 import { sshCliArgv, sshUserHost } from './rsync';
 
 /** Cap on remote stderr kept for error messages (logs are already size-capped). */
@@ -514,6 +514,199 @@ export async function streamRemoteCommandToFile(
     label: 'SSH command',
     outputTransform: options.outputTransform,
   });
+}
+
+export type StreamingRemoteCompletion = {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stderr: string;
+  spawnError: Error | null;
+};
+
+export type StreamingRemoteOutput = {
+  stdout: AsyncIterable<Buffer>;
+  completion: Promise<StreamingRemoteCompletion>;
+  /** Kill the remote process and tear down its stdout (call on early exit). */
+  kill: () => void;
+};
+
+function sleepAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Operation aborted'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason instanceof Error ? signal!.reason : new Error('Operation aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Spawn `remoteCommand` over SSH and expose its stdout as a paced async
+ * iterable (backpressure reaches the remote process) plus a completion promise
+ * with exit code/stderr. Used by the incremental path source (GNU `find`
+ * listing and `tar -cf -` fetch) where streaming must not require a temp file.
+ */
+export async function streamRemoteCommandOutput(
+  options: SshCommandTarget & {
+    remoteCommand: string;
+    stdin?: string | Buffer;
+    signal?: AbortSignal;
+    spawnImpl?: StreamSpawn;
+    /** Cap the receive rate in KiB/s. Omitted/null = unlimited. */
+    bandwidthLimitKbps?: number | null;
+    maxBytes?: number;
+    label?: string;
+  }
+): Promise<StreamingRemoteOutput> {
+  const argv = await buildSshCommandArgv(options, options.remoteCommand);
+  const spawnImpl = options.spawnImpl ?? defaultSpawn;
+  const stderr = collectStderr();
+  const signal = options.signal;
+  const label = options.label || 'SSH command';
+  const wantsStdin = options.stdin !== undefined;
+
+  let child: StreamChildProcess;
+  try {
+    child = spawnImpl(argv[0]!, argv.slice(1), {
+      stdio: [wantsStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      signal,
+    });
+  } catch (error) {
+    throw new Error(`${label} failed: ${errorMessage(error)}`);
+  }
+  child.stderr?.on('data', (chunk: unknown) => stderr.onChunk(chunk));
+
+  let exitCode: number | null = null;
+  let exitSignal: NodeJS.Signals | null = null;
+  let spawnError: Error | null = null;
+  let exited = false;
+  let stdinError: Error | null = null;
+  const exit = new Promise<void>((resolve) => {
+    const settle = (code: number | null, sig: NodeJS.Signals | null) => {
+      if (exited) return;
+      exitCode = code;
+      exitSignal = sig;
+      exited = true;
+      resolve();
+    };
+    child.once('error', (error) => {
+      spawnError = error instanceof Error ? error : new Error(String(error));
+      exited = true;
+      resolve();
+    });
+    child.once('exit', settle);
+    child.once('close', settle);
+  });
+  const closed = new Promise<void>((resolve) => {
+    child.once('close', () => resolve());
+  });
+
+  child.stdin?.on('error', (error) => {
+    if (!isPipeClosedError(error)) stdinError = error as Error;
+  });
+  if (wantsStdin) {
+    if (!child.stdin) {
+      try {
+        child.kill();
+      } catch {
+        // Already gone.
+      }
+    } else {
+      try {
+        child.stdin.end(options.stdin);
+      } catch (error) {
+        if (!isPipeClosedError(error)) stdinError = error as Error;
+      }
+    }
+  }
+
+  const onAbort = () => {
+    try {
+      child.kill();
+    } catch {
+      // Already gone.
+    }
+  };
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener('abort', onAbort, { once: true });
+
+  const completion: Promise<StreamingRemoteCompletion> = (async () => {
+    await exit;
+    if (!spawnError) await bounded(closed, STDIO_DRAIN_GRACE_MS);
+    signal?.removeEventListener('abort', onAbort);
+    let stderrText = stderr.value();
+    if (spawnError) stderrText = stderrText || errorMessage(spawnError);
+    if (stdinError && !stderrText) stderrText = errorMessage(stdinError);
+    return {
+      code: exitCode,
+      signal: exitSignal,
+      stderr: stderrText,
+      spawnError,
+    };
+  })();
+
+  const bytesPerSecond =
+    options.bandwidthLimitKbps != null
+      ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)
+      : null;
+  const bucket = bytesPerSecond ? new TokenBucket(bytesPerSecond) : null;
+  const maxBytes = options.maxBytes;
+  let totalBytes = 0;
+
+  const stdout: AsyncIterable<Buffer> = (async function* () {
+    if (!child.stdout) return;
+    for await (const raw of child.stdout) {
+      signal?.throwIfAborted();
+      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as Uint8Array);
+      if (chunk.length === 0) continue;
+      if (maxBytes !== undefined) {
+        totalBytes += chunk.length;
+        if (totalBytes > maxBytes) {
+          onAbort();
+          throw new Error(`remote output exceeded maximum of ${maxBytes} bytes`);
+        }
+      }
+      if (!bucket) {
+        yield chunk;
+        continue;
+      }
+      const sliceSize = 64 * 1024;
+      for (let offset = 0; offset < chunk.length; offset += sliceSize) {
+        signal?.throwIfAborted();
+        const slice = chunk.subarray(offset, Math.min(offset + sliceSize, chunk.length));
+        const waitMs = bucket.reserve(slice.length);
+        if (waitMs > 0) await sleepAbort(waitMs, signal);
+        yield slice;
+      }
+    }
+    signal?.throwIfAborted();
+  })();
+
+  return {
+    stdout,
+    completion,
+    kill: () => {
+      try {
+        child.kill();
+      } catch {
+        // Already gone.
+      }
+      try {
+        child.stdout?.destroy();
+      } catch {
+        // Already destroyed.
+      }
+    },
+  };
 }
 
 /**

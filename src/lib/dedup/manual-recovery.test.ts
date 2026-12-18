@@ -6,7 +6,8 @@ import path from 'path';
 import { gzipSync } from 'zlib';
 import { createLocalChunkStore } from './store';
 import { landChunkedArtifact } from './land';
-import { chunkManifestName } from './manifest';
+import { chunkManifestName, parseChunkManifest } from './manifest';
+import { TAR_END_OF_ARCHIVE_BYTES, tarMemberBytes, type TarEntry } from './tar-writer';
 
 const tempDirs: string[] = [];
 const hasBash = Boolean(Bun.which('bash'));
@@ -121,5 +122,89 @@ test.skipIf(!hasBash || !hasJq)(
     expect(
       createHash('sha256').update(restoredRaw).digest('hex')
     ).toBe(createHash('sha256').update(data).digest('hex'));
+  }
+);
+
+test.skipIf(!hasBash || !hasJq)(
+  'documented plain recovery recipe reassembles and verifies a tar-member-fastcdc-v1 archive',
+  async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const fileData = makeMixedData(400 * 1024, 47);
+    const rootEntry: TarEntry = {
+      relPath: '',
+      type: 'd',
+      size: 0,
+      mtime: '1700000000.5',
+      mode: 0o755,
+      uid: 1000,
+      gid: 1000,
+      uname: 'alice',
+      gname: 'staff',
+    };
+    const fileEntry: TarEntry = {
+      relPath: 'data.bin',
+      type: 'f',
+      size: fileData.length,
+      mtime: '1700000000.5',
+      mode: 0o644,
+      uid: 1000,
+      gid: 1000,
+      uname: 'alice',
+      gname: 'staff',
+    };
+    const tarParts: Buffer[] = [];
+    for await (const chunk of tarMemberBytes(rootEntry, 'tree')) tarParts.push(chunk);
+    for await (const chunk of tarMemberBytes(
+      fileEntry,
+      'tree',
+      (async function* () {
+        yield fileData;
+      })()
+    )) {
+      tarParts.push(chunk);
+    }
+    tarParts.push(Buffer.alloc(TAR_END_OF_ARCHIVE_BYTES));
+    const tarBytes = Buffer.concat(tarParts);
+
+    const landed = await landChunkedArtifact({
+      input: {
+        kind: 'members',
+        produce: async function* () {
+          yield {
+            kind: 'bytes',
+            data: (async function* () {
+              yield tarBytes;
+            })(),
+          };
+        },
+      },
+      archiveName: 'web.sql.gz',
+      store,
+      manifestRelPath: chunkManifestName('web.sql.gz'),
+      encryption: null,
+      packTargetBytes: 512,
+    });
+    expect(parseChunkManifest(landed.manifestBytes).chunker.algorithm).toBe(
+      'tar-member-fastcdc-v1'
+    );
+    expect(landed.stats.chunks).toBeGreaterThan(1);
+
+    const scriptPath = path.join(baseDir, 'recover.sh');
+    await fs.writeFile(scriptPath, await documentedRecipe('plain'), { mode: 0o700 });
+    const result = Bun.spawnSync(['bash', scriptPath], {
+      cwd: baseDir,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `documented plain recipe failed (${result.exitCode}): ${result.stderr.toString()} ${result.stdout.toString()}`
+      );
+    }
+    const restoredPath = path.join(baseDir, 'restored.gz');
+    const restoredRaw = runGzipDc(restoredPath);
+    expect(restoredRaw.equals(tarBytes)).toBe(true);
   }
 );

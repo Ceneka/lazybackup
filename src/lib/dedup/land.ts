@@ -18,8 +18,8 @@ import path from 'path';
 import { createGunzip, gzip } from 'zlib';
 import { assertAgeRecipient } from '@/lib/crypto/age';
 import { createBandwidthGate } from './bandwidth';
-import { CHUNKER_V1, chunkStream } from './chunker';
-import { keyedChunkId, plainChunkId } from './chunk-id';
+import { CHUNKER_TAR_MEMBER_V1, CHUNKER_V1, chunkStream } from './chunker';
+import { keyedChunkId } from './chunk-id';
 import { mapWithConcurrency } from './concurrency';
 import {
   CHUNK_MANIFEST_FORMAT,
@@ -47,6 +47,7 @@ import {
 import {
   buildPackIndex,
   createPackBuilder,
+  shouldSealPack,
   type PackBuilder,
   type SealedPack,
 } from './pack-builder';
@@ -71,8 +72,40 @@ export function assertArchiveChunkCount(count: number): void {
   }
 }
 
-export type LandChunkedArtifactOptions = {
-  localFilePath: string;
+export type MemberChunkRef = {
+  id: string;
+  /** Plaintext byte length of the chunk. */
+  rawSize: number;
+  /** SHA-256 hex of the chunk's plaintext bytes (not the encrypted/keyed id). */
+  plainSha256: string;
+};
+
+export type MemberItem =
+  | { kind: 'reuse'; chunks: MemberChunkRef[] }
+  | {
+      kind: 'bytes';
+      data: AsyncIterable<Uint8Array>;
+      /** Receives the refs of the chunks produced from this member (in order). */
+      onChunks?: (chunks: MemberChunkRef[]) => void;
+    };
+
+export type MemberProducerContext = {
+  /** True when a chunk id is already at the destination or written earlier this run. */
+  hasChunk: (id: string) => boolean;
+  /** Aborts when the run is cancelled or landing fails. */
+  signal: AbortSignal;
+};
+
+export type LandChunkedArtifactMembersInput = {
+  kind: 'members';
+  produce: (
+    ctx: MemberProducerContext
+  ) => AsyncIterable<MemberItem> | Promise<AsyncIterable<MemberItem>>;
+  /** Extra log lines supplied by the producer (inserted before the stats line). */
+  extraLog?: () => string | string[] | null | undefined;
+};
+
+type LandChunkedArtifactSharedOptions = {
   archiveName: string;
   store: ChunkStore;
   manifestRelPath: string;
@@ -87,6 +120,12 @@ export type LandChunkedArtifactOptions = {
   /** Force seal at this many bytes (default PACK_TARGET_BYTES). */
   packTargetBytes?: number;
 };
+
+export type LandChunkedArtifactOptions = LandChunkedArtifactSharedOptions &
+  (
+    | { localFilePath: string; input?: undefined }
+    | { localFilePath?: undefined; input: LandChunkedArtifactMembersInput }
+  );
 
 export type LandChunkedArtifactStats = {
   chunks: number;
@@ -191,10 +230,21 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const HEX64_RE = /^[0-9a-f]{64}$/;
+
 export async function landChunkedArtifact(
   options: LandChunkedArtifactOptions
 ): Promise<LandChunkedArtifactResult> {
-  const { localFilePath, archiveName, store, manifestRelPath } = options;
+  const { archiveName, store, manifestRelPath, input } = options;
+  const localFilePath = options.localFilePath;
+  const memberMode = input !== undefined;
+  if (memberMode && input.kind !== 'members') {
+    throw new Error(`Unsupported land input kind: ${String((input as { kind?: unknown }).kind)}`);
+  }
+  if (memberMode === Boolean(localFilePath)) {
+    throw new Error('landChunkedArtifact requires exactly one of localFilePath or input');
+  }
+  const chunkerParams = memberMode ? CHUNKER_TAR_MEMBER_V1 : CHUNKER_V1;
   const encrypted = options.encryption !== null && options.encryption !== undefined;
   const decryptIdentities = options.identities ?? options.decryptIdentities;
   const concurrency = options.concurrency ?? 4;
@@ -226,7 +276,9 @@ export async function landChunkedArtifact(
     for (const recipient of encryption.recipients) assertAgeRecipient(recipient);
   }
 
-  await assertGzipMagic(localFilePath);
+  if (!memberMode) {
+    await assertGzipMagic(localFilePath!);
+  }
   options.signal?.throwIfAborted();
 
   // Resolve existing chunks from the pack indexes of the run's mode (plain for
@@ -461,37 +513,57 @@ export async function landChunkedArtifact(
     }
     const builder = packState.current;
     await builder.append(id, stored);
-    if (builder.size >= packTargetBytes) {
+    if (shouldSealPack(builder, packTargetBytes)) {
       packState.current = null;
       await sealAndSchedulePack(builder);
     }
   };
 
-  const source = createReadStream(localFilePath);
-  const gunzip = createGunzip();
-  source.on('error', (error) => {
-    gunzip.destroy(error);
-  });
-  gunzip.on('error', () => {
-    source.destroy();
-  });
-  source.pipe(gunzip);
+  const validateMemberChunkRef = (ref: MemberChunkRef): void => {
+    if (!ref || typeof ref !== 'object') {
+      throw new Error('Invalid reused chunk reference');
+    }
+    if (typeof ref.id !== 'string' || !HEX64_RE.test(ref.id)) {
+      throw new Error(`Invalid reused chunk id: ${JSON.stringify(ref.id)}`);
+    }
+    if (
+      !Number.isInteger(ref.rawSize) ||
+      ref.rawSize < 1 ||
+      ref.rawSize > chunkerParams.max
+    ) {
+      throw new Error(`Invalid reused chunk size for ${ref.id}: ${ref.rawSize}`);
+    }
+    if (typeof ref.plainSha256 !== 'string' || !HEX64_RE.test(ref.plainSha256)) {
+      throw new Error(`Invalid reused chunk sha256 for ${ref.id}`);
+    }
+  };
 
-  try {
-    for await (const chunk of chunkStream(gunzip)) {
-      signal.throwIfAborted();
-      if (uploadError) throw uploadError;
+  /** Chunk one independent unit (member bytes for tar-member mode) and record it. */
+  const consumeChunk = async (chunk: Buffer): Promise<MemberChunkRef> => {
+    signal.throwIfAborted();
+    if (uploadError) throw uploadError;
 
+    let plainSha256 = '';
+    let digest: Buffer | null = null;
+    if (memberMode || !encrypted) {
+      digest = createHash('sha256').update(chunk).digest();
+      plainSha256 = digest.toString('hex');
+    }
+    if (memberMode) {
+      // tar-member-fastcdc-v1 folds each chunk's 32-byte plaintext digest.
+      contentHash.update(digest!);
+    } else {
       contentHash.update(chunk);
-      rawBytes += chunk.length;
-      const id = encrypted
-        ? keyedChunkId(options.encryption!.chunkKey, chunk)
-        : plainChunkId(chunk);
-      chunkIds.push(id);
-      assertArchiveChunkCount(chunkIds.length);
-      seenAll.add(id);
+    }
+    rawBytes += chunk.length;
+    const id = encrypted
+      ? keyedChunkId(options.encryption!.chunkKey, chunk)
+      : plainSha256;
+    chunkIds.push(id);
+    assertArchiveChunkCount(chunkIds.length);
+    seenAll.add(id);
 
-      if (existingIds.has(id) || seenNew.has(id)) continue;
+    if (!(existingIds.has(id) || seenNew.has(id))) {
       seenNew.add(id);
       newChunks += 1;
       newRawBytes += chunk.length;
@@ -516,6 +588,70 @@ export async function landChunkedArtifact(
           semaphore.release();
         }
       });
+    }
+    return { id, rawSize: chunk.length, plainSha256 };
+  };
+
+  let source: ReturnType<typeof createReadStream> | null = null;
+  let gunzip: ReturnType<typeof createGunzip> | null = null;
+
+  try {
+    let members: AsyncIterable<MemberItem> | null = null;
+    if (memberMode) {
+      members = await input!.produce({
+        hasChunk: (id) => existingIds.has(id) || seenNew.has(id),
+        signal,
+      });
+    } else {
+      source = createReadStream(localFilePath!);
+      gunzip = createGunzip();
+      const readStream = source;
+      const unzip = gunzip;
+      readStream.on('error', (error) => {
+        unzip.destroy(error);
+      });
+      unzip.on('error', () => {
+        readStream.destroy();
+      });
+      readStream.pipe(unzip);
+    }
+
+    if (members) {
+      for await (const item of members) {
+        signal.throwIfAborted();
+        if (uploadError) throw uploadError;
+        if (item.kind === 'reuse') {
+          for (const ref of item.chunks) {
+            signal.throwIfAborted();
+            if (uploadError) throw uploadError;
+            validateMemberChunkRef(ref);
+            if (!existingIds.has(ref.id) && !seenNew.has(ref.id)) {
+              throw new Error(
+                `Reused chunk ${ref.id} is not present in the destination`
+              );
+            }
+            contentHash.update(Buffer.from(ref.plainSha256, 'hex'));
+            rawBytes += ref.rawSize;
+            chunkIds.push(ref.id);
+            assertArchiveChunkCount(chunkIds.length);
+            seenAll.add(ref.id);
+          }
+        } else if (item.kind === 'bytes') {
+          const refs: MemberChunkRef[] = [];
+          for await (const chunk of chunkStream(item.data, CHUNKER_TAR_MEMBER_V1)) {
+            refs.push(await consumeChunk(chunk));
+          }
+          item.onChunks?.(refs);
+        } else {
+          throw new Error(
+            `Unsupported member item kind: ${String((item as { kind?: unknown }).kind)}`
+          );
+        }
+      }
+    } else {
+      for await (const chunk of chunkStream(gunzip!, CHUNKER_V1)) {
+        await consumeChunk(chunk);
+      }
     }
 
     await appendChain;
@@ -555,10 +691,10 @@ export async function landChunkedArtifact(
       encoding: 'gzip-members' as const,
       encryption: encrypted ? ('age' as const) : null,
       chunker: {
-        algorithm: CHUNKER_V1.algorithm,
-        min: CHUNKER_V1.min,
-        avg: CHUNKER_V1.avg,
-        max: CHUNKER_V1.max,
+        algorithm: chunkerParams.algorithm,
+        min: chunkerParams.min,
+        avg: chunkerParams.avg,
+        max: chunkerParams.max,
       },
       store: chunkStoreRelPathForManifest(manifestRelPath),
       packs: manifestPacks,
@@ -602,8 +738,18 @@ export async function landChunkedArtifact(
       newStoredBytes,
       packsWritten,
     };
+    const extraLogRaw = input?.extraLog?.();
+    const extraLogLines =
+      extraLogRaw == null
+        ? []
+        : Array.isArray(extraLogRaw)
+          ? extraLogRaw.filter((line): line is string => Boolean(line))
+          : extraLogRaw
+            ? [extraLogRaw]
+            : [];
     const log = [
       ...warnings,
+      ...extraLogLines,
       `Deduplicated storage: ${stats.chunks} chunks, ${stats.newChunks} new (${formatStoredBytes(stats.newStoredBytes)} stored), ${stats.reusedChunks} reused`,
       `Chunk manifest: ${manifestRelPath} (${manifestBytes.byteLength} bytes)`,
     ].join('\n');
@@ -617,15 +763,15 @@ export async function landChunkedArtifact(
     };
   } catch (error) {
     controller.abort(error instanceof Error ? error : new Error(String(error)));
-    source.destroy();
-    gunzip.destroy();
+    source?.destroy();
+    gunzip?.destroy();
     await appendChain.catch(() => {});
     await waitForUploads();
     throw error;
   } finally {
     externalSignal?.removeEventListener('abort', onExternalAbort);
-    source.destroy();
-    gunzip.destroy();
+    source?.destroy();
+    gunzip?.destroy();
     if (packState.current) {
       const builder = packState.current;
       packState.current = null;

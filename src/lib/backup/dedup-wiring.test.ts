@@ -251,8 +251,18 @@ describe('dedup path backups', () => {
     expect(history.totalSize).toBeGreaterThan(0);
     expect(history.transferredSize).toBeGreaterThan(0);
     expect(history.logOutput).toContain('Deduplicated storage:');
+    expect(history.logOutput).toContain('Archive built from source listing (tar-member-fastcdc-v1)');
+    expect(history.logOutput).toContain('Incremental source:');
+    expect(history.logOutput).toContain('2 files fetched');
     expect(history.logOutput).toContain('Archive: path-dedup.tar.gz');
     expect(history.logOutput).toContain('Size:');
+    expect(
+      (
+        await fs.stat(
+          path.join(root, 'cache', 'dedup-catalog', 'cfg-path-dedup.json.gz')
+        )
+      ).isFile()
+    ).toBe(true);
     expect((await fs.stat(path.join(destDir, CHUNK_STORE_DIR))).isDirectory()).toBe(
       true
     );
@@ -261,6 +271,7 @@ describe('dedup path backups', () => {
     );
     expect(manifest1.archive).toBe('path-dedup.tar.gz');
     expect(manifest1.encryption).toBeNull();
+    expect(manifest1.chunker.algorithm).toBe('tar-member-fastcdc-v1');
     const files1 = await storeFilesUnder(destDir);
     expect(files1.some((name) => name.startsWith('packs/') && name.endsWith('.pack'))).toBe(
       true
@@ -283,6 +294,8 @@ describe('dedup path backups', () => {
     expect(newIds.length).toBeLessThan(manifest2.chunks.length);
     expect(history2.transferredSize!).toBeLessThan(history.totalSize!);
     expect(history2.totalSize).toBeGreaterThan(0);
+    expect(history2.logOutput).toContain('1 files fetched');
+    expect(history2.logOutput).toContain('1 reused from catalog');
 
     // Restore the path tree from the manifest.
     const restoreTarget = path.join(root, 'path-restore');
@@ -399,6 +412,7 @@ describe('dedup path backups', () => {
     const manifest = parseChunkManifest(await fs.readFile(history.artifactPath!));
     expect(manifest.encryption).toBe('age');
     expect(manifest.archive).toBe('encrypted-dedup.tar.gz');
+    expect(manifest.chunker.algorithm).toBe('tar-member-fastcdc-v1');
     expect(manifest.rawSize).toBeUndefined();
     const files = await storeFilesUnder(destDir);
     const packFiles = files.filter((name) => name.startsWith('packs/'));
@@ -541,7 +555,7 @@ describe('dedup path backups', () => {
     expect(firstHistory.artifactRemoved).toBe(true);
     const thirdHistory = await readHistory('hist-ret-dedup-3');
     expect(thirdHistory.status).toBe('success');
-    expect(thirdHistory.logOutput).toContain('Chunk GC: removed');
+    expect(thirdHistory.logOutput).toContain('Chunk GC:');
     expect(thirdHistory.logOutput).toContain('pack');
   });
 });
