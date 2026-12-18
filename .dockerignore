@@ -45,3 +45,5 @@ README.md
 
 # Marketing site (Cloudflare Pages / separate Next app) — not part of GHCR image build
 landing
+# Local dev/test data directory
+.test-data

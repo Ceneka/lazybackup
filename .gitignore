@@ -54,3 +54,6 @@ local.db
 
 # local UI screenshots (design review)
 .screenshots/
+
+# Local dev/test data directory
+.test-data/

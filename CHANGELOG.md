@@ -11,6 +11,20 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Server path backups without rsync on the source** (SCP fallback) no longer
+  fail with a misleading "No files to copy, skipping backup". A source folder
+  the SSH user cannot enter or list now fails with the remote error, the path
+  and the SSH user (for example `Cannot list source path /home/jan/site on
+  Webserver (SSH user deploy): … Permission denied`). A folder with no regular
+  files explains that the fallback copies regular files only (no symlinks or
+  empty folders) and suggests installing rsync on the source
+  ([#100](https://github.com/Ceneka/lazybackup/discussions/100)).
+- **Validate** now checks that a server source path is readable by the
+  server's SSH user, not just that it exists, and expands `~/…` like the
+  transfer does.
+
 ## [0.9.0] - 2026-12-17
 
 ### Added

@@ -275,6 +275,59 @@ describe('validateBackupConfig server → server transfer check', () => {
     return { deps, probeCalls };
   }
 
+  function sourcePathCheck(result: Awaited<ReturnType<typeof validateBackupConfig>>) {
+    return result.checks.find((check) => check.id === 'source-remote-path');
+  }
+
+  function depsWithSourceProbe(result: { code: number; stdout?: string; stderr?: string }) {
+    const { deps } = makeDeps();
+    const commands: string[] = [];
+    deps.connectToServer = (async () => ({
+      execCommand: async (command: string) => {
+        commands.push(command);
+        if (command.includes('ls -A')) {
+          return { stdout: '', stderr: '', ...result };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      dispose: () => {},
+    })) as unknown as ValidateBackupDeps['connectToServer'];
+    return { deps, commands };
+  }
+
+  test('source path check passes only when the SSH user can list it', async () => {
+    const { deps, commands } = depsWithSourceProbe({ code: 0 });
+    const result = await validateBackupConfig(s2sConfig(), deps);
+    expect(sourcePathCheck(result)).toEqual({
+      id: 'source-remote-path',
+      label: 'Source path on server',
+      status: 'pass',
+      message: 'Readable by backup: /srv/data',
+    });
+    expect(commands.some((c) => c.startsWith('sh -lc ') && c.includes("'\\''/srv/data'\\''"))).toBe(true);
+  });
+
+  test('source path check reports a missing path', async () => {
+    const { deps } = depsWithSourceProbe({ code: 2 });
+    const result = await validateBackupConfig(s2sConfig(), deps);
+    expect(sourcePathCheck(result)?.status).toBe('fail');
+    expect(sourcePathCheck(result)?.message).toBe('Not found: /srv/data');
+    expect(result.ok).toBe(false);
+  });
+
+  test('source path check fails an existing path the SSH user cannot read', async () => {
+    const { deps } = depsWithSourceProbe({
+      code: 3,
+      stderr: "sh: cd: line 0: can't cd to /srv/data: Permission denied\n",
+    });
+    const result = await validateBackupConfig(s2sConfig(), deps);
+    expect(sourcePathCheck(result)?.status).toBe('fail');
+    expect(sourcePathCheck(result)?.message).toBe(
+      "Not readable by SSH user backup: /srv/data (sh: cd: line 0: can't cd to /srv/data: Permission denied)"
+    );
+    expect(result.ok).toBe(false);
+  });
+
   function s2sCheck(result: Awaited<ReturnType<typeof validateBackupConfig>>) {
     return result.checks.find((check) => check.id === 's2s-transfer');
   }
