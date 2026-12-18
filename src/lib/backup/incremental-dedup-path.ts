@@ -14,10 +14,12 @@ import {
   DEDUP_CATALOG_VERSION,
   dedupCatalogMismatch,
   emptyDedupCatalog,
+  normalizeDedupCatalogExcludePatterns,
   readDedupCatalog,
   writeDedupCatalog,
   type DedupCatalog,
   type DedupCatalogChunkRef,
+  type DedupCatalogExpected,
   type DedupCatalogFileEntry,
   type DedupCatalogLocationOptions,
 } from '@/lib/dedup/catalog';
@@ -28,6 +30,7 @@ import type {
 } from '@/lib/dedup/land';
 import {
   TAR_END_OF_ARCHIVE_BYTES,
+  parseTarMtimeSeconds,
   tarMemberBytes,
   type TarEntry,
 } from '@/lib/dedup/tar-writer';
@@ -35,6 +38,8 @@ import type {
   PathSourceAdapter,
   PathSourceEntry,
   PathSourceFetchedFile,
+  PathSourceFetchSummary,
+  PathSourceListing,
 } from './incremental-path-source';
 import { normalizeS3Prefix } from './destination';
 import { expandLocalPath } from './local-paths';
@@ -51,7 +56,13 @@ export type CreateIncrementalPathProducerOptions = {
   rootName: string;
   destinationKey: string;
   adapter: PathSourceAdapter;
+  /** Listing produced before landing started. */
+  listing: PathSourceListing;
   excludePatterns: readonly string[];
+  /** Catalog source identity (defaults to the adapter kind / rootName). */
+  sourceKind?: string;
+  sourceServerId?: string | null;
+  sourcePath?: string;
   bandwidthLimitKbps?: number | null;
   catalog?: DedupCatalogLocationOptions;
 };
@@ -94,14 +105,24 @@ export function incrementalDestinationKey(config: IncrementalDestinationConfig):
   return `${kind}:${config.destinationPath}`;
 }
 
+/** Normalize a source path for the catalog identity (local = absolute path). */
+export function normalizeIncrementalSourcePath(
+  sourceKind: string,
+  sourcePath: string
+): string {
+  if (sourceKind === 'local') {
+    return path.resolve(expandLocalPath(sourcePath));
+  }
+  let normalized = sourcePath.replace(/\/{2,}/g, '/');
+  while (normalized.startsWith('./')) normalized = normalized.slice(2);
+  if (normalized.length > 1) normalized = normalized.replace(/\/+$/, '');
+  return normalized || '/';
+}
+
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${bytes} B`;
-}
-
-function compareUtf8Bytes(a: string, b: string): number {
-  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
 }
 
 function catalogMetadata(entry: PathSourceEntry): Omit<DedupCatalogFileEntry, 'chunks'> {
@@ -135,6 +156,31 @@ function fileMetadataMatches(
   );
 }
 
+function fetchedMetadataMatches(
+  listed: PathSourceEntry,
+  actual: PathSourceEntry
+): boolean {
+  if (
+    listed.size !== actual.size ||
+    listed.mode !== actual.mode ||
+    listed.uid !== actual.uid ||
+    listed.gid !== actual.gid ||
+    listed.uname !== actual.uname ||
+    listed.gname !== actual.gname
+  ) {
+    return false;
+  }
+  const tarHeaderOnly = actual.ctime === '' && actual.ino === '';
+  if (tarHeaderOnly) {
+    return parseTarMtimeSeconds(listed.mtime) === parseTarMtimeSeconds(actual.mtime);
+  }
+  return (
+    listed.mtime === actual.mtime &&
+    listed.ctime === actual.ctime &&
+    listed.ino === actual.ino
+  );
+}
+
 function toReuseChunks(chunks: readonly DedupCatalogChunkRef[]): MemberChunkRef[] {
   return chunks.map((chunk) => ({
     id: chunk.id,
@@ -157,6 +203,7 @@ export function createIncrementalPathProducer(
   let fetchedBytes = 0;
   let reusedFiles = 0;
   let skippedSpecial = 0;
+  let hardlinkedFiles = 0;
   let catalogForCommit: DedupCatalog | null = null;
 
   const addWarning = (message: string): void => {
@@ -170,10 +217,18 @@ export function createIncrementalPathProducer(
     keyFingerprint: string
   ): AsyncIterable<MemberItem> {
     ctx.signal.throwIfAborted();
-    const expected = {
+    const sourceKind = options.sourceKind ?? options.adapter.kind;
+    const expected: DedupCatalogExpected = {
       rootName: options.rootName,
       destinationKey: options.destinationKey,
       keyFingerprint,
+      sourceKind,
+      sourceServerId: options.sourceServerId ?? null,
+      sourcePath: normalizeIncrementalSourcePath(
+        sourceKind,
+        options.sourcePath ?? options.rootName
+      ),
+      excludePatterns: normalizeDedupCatalogExcludePatterns(options.excludePatterns),
     };
     const read = await readDedupCatalog(options.configId, options.catalog ?? {});
     let baseCatalog: DedupCatalog;
@@ -199,11 +254,13 @@ export function createIncrementalPathProducer(
     }
     ctx.signal.throwIfAborted();
 
-    const listing = await options.adapter.list({
-      excludePatterns: options.excludePatterns,
-      signal: ctx.signal,
-    });
+    const listing = options.listing;
+    const vanishedDuringListing = listing.vanishedDuringListing ?? 0;
+    if (vanishedDuringListing > 0) {
+      addWarning(`${vanishedDuringListing} entries vanished during listing; skipped`);
+    }
     skippedSpecial = listing.skippedSpecial;
+    hardlinkedFiles = 0;
     const ordered: PathSourceEntry[] = [];
     if (listing.root.type === 'd') {
       ordered.push(listing.root);
@@ -212,9 +269,14 @@ export function createIncrementalPathProducer(
       ordered.push(listing.root);
       listedCount = 1;
     }
-    const sortedEntries = [...listing.entries].sort((a, b) =>
-      compareUtf8Bytes(a.relPath, b.relPath)
-    );
+    if (listing.root.type === 'f' && listing.root.nlink > 1) hardlinkedFiles += 1;
+    const sortedEntries = listing.entries
+      .map((entry) => ({ entry, key: Buffer.from(entry.relPath, 'utf8') }))
+      .sort((a, b) => Buffer.compare(a.key, b.key))
+      .map((item) => item.entry);
+    for (const entry of sortedEntries) {
+      if (entry.type === 'f' && entry.nlink > 1) hardlinkedFiles += 1;
+    }
     ordered.push(...sortedEntries);
 
     const plan: PlannedEntry[] = [];
@@ -241,24 +303,38 @@ export function createIncrementalPathProducer(
       fetchRelPaths.push(entry.relPath);
     }
 
-    const fetchIterator =
-      fetchRelPaths.length > 0
-        ? options.adapter
-            .fetch(fetchRelPaths, {
-              signal: ctx.signal,
-              bandwidthLimitKbps: options.bandwidthLimitKbps ?? null,
-              onWarning: (message) => addWarning(`warning: ${message}`),
-            })
-            [Symbol.asyncIterator]()
-        : null;
-
-    const nextFetched = async (): Promise<IteratorResult<PathSourceFetchedFile>> => {
+    const fetchIndexByPath = new Map(
+      fetchRelPaths.map((relPath, index) => [relPath, index])
+    );
+    const fetchCompletion: { summary: PathSourceFetchSummary | null } = { summary: null };
+    let fetchIterator: AsyncIterator<PathSourceFetchedFile> | null = null;
+    if (fetchRelPaths.length > 0) {
+      fetchIterator = options.adapter
+        .fetch(fetchRelPaths, {
+          signal: ctx.signal,
+          bandwidthLimitKbps: options.bandwidthLimitKbps ?? null,
+          onWarning: (message) => addWarning(message),
+          onCompletion: (summary) => {
+            fetchCompletion.summary = {
+              vanishedPaths: [...summary.vanishedPaths],
+              changedPaths: [...summary.changedPaths],
+            };
+          },
+        })
+        [Symbol.asyncIterator]();
+    }
+    let peeked: IteratorResult<PathSourceFetchedFile> | null = null;
+    const peekFetch = async (): Promise<IteratorResult<PathSourceFetchedFile>> => {
       if (!fetchIterator) {
         return { done: true, value: undefined };
       }
-      return fetchIterator.next();
+      if (peeked === null) peeked = await fetchIterator.next();
+      return peeked;
     };
 
+    const missingFromStream = new Map<string, string>();
+    const producerChanged = new Map<string, string>();
+    let nextFetchIndex = 0;
     try {
       for (const planned of plan) {
         ctx.signal.throwIfAborted();
@@ -279,26 +355,64 @@ export function createIncrementalPathProducer(
           continue;
         }
 
-        const next = await nextFetched();
-        if (next.done) {
-          addWarning(`warning: ${entry.relPath} is missing from the fetched stream; skipped`);
-          continue;
-        }
-        const fetched = next.value;
-        if (fetched.relPath !== entry.relPath) {
+        const expectedPath = fetchRelPaths[nextFetchIndex];
+        if (expectedPath !== entry.relPath) {
           throw new Error(
-            `Source fetch returned ${fetched.relPath} while expecting ${entry.relPath}`
+            `Internal error: fetch plan mismatch (${entry.relPath} vs ${String(expectedPath)})`
           );
         }
-        if (fetched.kind === 'missing') {
-          addWarning(`warning: ${entry.relPath} is missing (${fetched.reason}); skipped`);
-          continue;
+        let fetched: PathSourceFetchedFile | null = null;
+        while (true) {
+          const next = await peekFetch();
+          if (next.done) {
+            missingFromStream.set(entry.relPath, 'not present in the fetched stream');
+            nextFetchIndex += 1;
+            break;
+          }
+          const item = next.value;
+          const itemIndex = fetchIndexByPath.get(item.relPath);
+          if (itemIndex === undefined) {
+            throw new Error(
+              `Source fetch returned unrequested path ${JSON.stringify(item.relPath)}`
+            );
+          }
+          if (itemIndex < nextFetchIndex) {
+            throw new Error(
+              `Source fetch returned out-of-order path ${JSON.stringify(item.relPath)} (expected ${JSON.stringify(entry.relPath)})`
+            );
+          }
+          if (itemIndex > nextFetchIndex) {
+            missingFromStream.set(entry.relPath, 'not present in the fetched stream');
+            nextFetchIndex += 1;
+            break;
+          }
+          peeked = null;
+          nextFetchIndex += 1;
+          if (item.kind === 'missing') {
+            missingFromStream.set(entry.relPath, item.reason);
+          } else {
+            fetched = item;
+          }
+          break;
         }
-        // Header metadata comes from the listing snapshot (stable across runs),
-        // while the size is the actual fetched size so the tar stream is valid.
-        const actualSize = fetched.entry.size;
-        const sizeChanged = actualSize !== entry.size;
-        const tarEntry: TarEntry = { ...entry, size: actualSize };
+        if (!fetched) continue;
+
+        const listed = entry;
+        const actual = fetched.kind === 'file' ? fetched.entry : listed;
+        const actualSize = actual.size;
+        const metadataChanged = !fetchedMetadataMatches(listed, actual);
+        const tarEntry: TarEntry = {
+          relPath: listed.relPath,
+          type: 'f',
+          size: actualSize,
+          mtime: actual.mtime,
+          mode: actual.mode,
+          uid: actual.uid,
+          gid: actual.gid,
+          uname: actual.uname,
+          gname: actual.gname,
+          linkTarget: '',
+        };
         let streamMismatch = false;
         let memberChunks: MemberChunkRef[] | null = null;
         fetchedFiles += 1;
@@ -315,19 +429,10 @@ export function createIncrementalPathProducer(
           },
         };
         // Land consumed the member's bytes and invoked onChunks before resuming us.
-        if (sizeChanged) {
-          addWarning(
-            `warning: ${entry.relPath} changed size while being read (${entry.size} -> ${actualSize}); it will be fetched again next run`
-          );
-        } else if (streamMismatch) {
-          addWarning(
-            `warning: ${entry.relPath} changed while being read; it will be fetched again next run`
-          );
-        }
         const chunks = memberChunks as MemberChunkRef[] | null;
-        if (!sizeChanged && !streamMismatch && chunks && chunks.length > 0) {
+        if (chunks && chunks.length > 0) {
           nextFiles[entry.relPath] = {
-            ...catalogMetadata(entry),
+            ...catalogMetadata(listed),
             chunks: chunks.map((chunk) => ({
               id: chunk.id,
               rawSize: chunk.rawSize,
@@ -335,9 +440,55 @@ export function createIncrementalPathProducer(
             })),
           };
         }
+        if (streamMismatch) {
+          producerChanged.set(entry.relPath, 'content changed');
+        } else if (actualSize !== listed.size) {
+          producerChanged.set(entry.relPath, `size changed (${listed.size} -> ${actualSize})`);
+        } else if (metadataChanged) {
+          producerChanged.set(entry.relPath, 'metadata changed');
+        }
+      }
+
+      // Drive the fetch iterator to done: this drains the remote tar stream,
+      // awaits process completion and evaluates exit code/stderr before the
+      // manifest is written. Errors here fail the run and commit no catalog.
+      if (fetchIterator) {
+        while (true) {
+          const next = await peekFetch();
+          if (next.done) break;
+          const item = peeked!.value;
+          peeked = null;
+          if (item.kind === 'file') {
+            for await (const _chunk of item.data) {
+              // discard unexpected payload
+            }
+          }
+          throw new Error(
+            `Source fetch returned unexpected item for ${JSON.stringify(item.relPath)}`
+          );
+        }
       }
 
       ctx.signal.throwIfAborted();
+      const adapterChanged = new Set(fetchCompletion.summary?.changedPaths ?? []);
+      const vanished = new Set(fetchCompletion.summary?.vanishedPaths ?? []);
+      const allChanged = new Set([...adapterChanged, ...producerChanged.keys()]);
+      for (const relPath of allChanged) {
+        delete nextFiles[relPath];
+      }
+      for (const [relPath, reason] of missingFromStream) {
+        if (!vanished.has(relPath) && !adapterChanged.has(relPath)) {
+          addWarning(`warning: ${relPath} is missing (${reason}); skipped`);
+        }
+      }
+      for (const [relPath, reason] of producerChanged) {
+        if (!adapterChanged.has(relPath)) {
+          addWarning(
+            `warning: ${relPath} changed while being read (${reason}); it will be fetched again next run`
+          );
+        }
+      }
+
       const endMarker = Buffer.alloc(TAR_END_OF_ARCHIVE_BYTES);
       yield {
         kind: 'bytes',
@@ -358,6 +509,10 @@ export function createIncrementalPathProducer(
     catalogForCommit = {
       version: DEDUP_CATALOG_VERSION,
       algorithm: DEDUP_CATALOG_ALGORITHM,
+      sourceKind: expected.sourceKind,
+      sourceServerId: expected.sourceServerId,
+      sourcePath: expected.sourcePath,
+      excludePatterns: [...expected.excludePatterns],
       rootName: expected.rootName,
       destinationKey: expected.destinationKey,
       keyFingerprint: expected.keyFingerprint,
@@ -369,6 +524,9 @@ export function createIncrementalPathProducer(
     produce: (ctx) => produceImpl(ctx, keyFingerprint),
     extraLog: () => {
       const lines = [...warnings];
+      if (hardlinkedFiles > 0) {
+        lines.push(`Hardlinks stored as separate files: ${hardlinkedFiles}`);
+      }
       let summary = `Incremental source: ${listedCount} entries listed, ${fetchedFiles} files fetched (${formatBytes(fetchedBytes)}), ${reusedFiles} reused from catalog`;
       if (skippedSpecial > 0) {
         summary += `, ${skippedSpecial} special files skipped`;

@@ -23,11 +23,15 @@ import { packFileName, packIdFromIndexName } from '@/lib/dedup/pack-index';
 import { shouldSealPack } from '@/lib/dedup/pack-builder';
 import { createLocalChunkStore, type LocalChunkStore } from '@/lib/dedup/store';
 import { tarMemberBytes, TAR_END_OF_ARCHIVE_BYTES } from '@/lib/dedup/tar-writer';
+import { tarMembers } from '@/lib/dedup/tar-reader';
 import { createIncrementalPathProducer } from './incremental-dedup-path';
-import type {
-  PathSourceAdapter,
-  PathSourceEntry,
-  PathSourceFetchedFile,
+import {
+  createServerPathSourceAdapter,
+  type PathSourceAdapter,
+  type PathSourceEntry,
+  type PathSourceFetchedFile,
+  type PathSourceListing,
+  type ServerCommandResult,
 } from './incremental-path-source';
 
 const tempDirs: string[] = [];
@@ -77,6 +81,7 @@ function fakeEntry(relPath: string, type: PathSourceEntry['type'], file?: Partia
     mtime: file?.mtime ?? '1700000000.000000000',
     ctime: file?.ctime ?? '1700000000.000000000',
     ino: file?.ino ?? `ino-${relPath}`,
+    nlink: 1,
     mode: file?.mode ?? (type === 'd' ? 0o755 : 0o644),
     uid: file?.uid ?? 1000,
     gid: file?.gid ?? 1000,
@@ -110,7 +115,7 @@ function createFakeAdapter(files: Map<string, FakeFile>): PathSourceAdapter & {
       entries.sort((a, b) =>
         Buffer.compare(Buffer.from(a.relPath), Buffer.from(b.relPath))
       );
-      return { root, entries, skippedSpecial: 0 };
+      return { root, entries, skippedSpecial: 0, vanishedDuringListing: 0 };
     },
     async *fetch(relPaths): AsyncIterable<PathSourceFetchedFile> {
       fetchCalls.push([...relPaths]);
@@ -167,22 +172,34 @@ async function expectedTar(
 async function runIncremental(options: {
   store: LocalChunkStore;
   adapter: PathSourceAdapter;
+  listing?: PathSourceListing;
   catalogDir: string;
   configId?: string;
   rootName?: string;
   destinationKey?: string;
   keyFingerprint?: string;
+  sourceKind?: string;
+  sourceServerId?: string | null;
+  sourcePath?: string;
   encryption: LandChunkedArtifactEncryption | null;
   identities?: string[];
   packTargetBytes?: number;
   excludePatterns?: string[];
 }): Promise<{ landed: Awaited<ReturnType<typeof landChunkedArtifact>>; commitWarning: string | null }> {
+  const excludePatterns = options.excludePatterns ?? [];
+  const listing =
+    options.listing ??
+    (await options.adapter.list({ excludePatterns }));
   const producer = createIncrementalPathProducer({
     configId: options.configId ?? 'cfg-inc',
     rootName: options.rootName ?? 'tree',
     destinationKey: options.destinationKey ?? 'local:/dest',
     adapter: options.adapter,
-    excludePatterns: options.excludePatterns ?? [],
+    listing,
+    excludePatterns,
+    sourceKind: options.sourceKind,
+    sourceServerId: options.sourceServerId,
+    sourcePath: options.sourcePath,
     catalog: { catalogDir: options.catalogDir },
   });
   const factoryResult = producer.factory({
@@ -542,11 +559,13 @@ describe('incremental deduplicated path producer + member landing', () => {
         throw new Error('simulated manifest write failure');
       },
     });
+    const listing = await adapter.list();
     const producer = createIncrementalPathProducer({
       configId: 'cfg-inc',
       rootName: 'tree',
       destinationKey: 'local:/dest',
       adapter,
+      listing,
       excludePatterns: [],
       catalog: { catalogDir },
     });
@@ -602,5 +621,297 @@ describe('incremental deduplicated path producer + member landing', () => {
     expect(shouldSealPack({ size: 1, entryCount: MAX_INDEX_ENTRIES }, 1024 * 1024)).toBe(true);
     expect(shouldSealPack({ size: 1, entryCount: MAX_INDEX_ENTRIES - 1 }, 1024 * 1024)).toBe(false);
     expect(sha256(Buffer.from('x'))).toHaveLength(64);
+  });
+});
+
+
+async function tarListingFromBytes(
+  tarBytes: Buffer,
+  rootName = 'tree'
+): Promise<PathSourceListing> {
+  const entries: PathSourceEntry[] = [];
+  async function* source() {
+    yield tarBytes;
+  }
+  for await (const member of tarMembers(source())) {
+    for await (const _ of member.data) {
+      // drain
+    }
+    if (member.header.type !== 'file') continue;
+    entries.push({
+      relPath: member.header.name.replace(/^\.?\//, ''),
+      type: 'f',
+      size: member.header.size,
+      mtime: `${member.header.mtime}.0`,
+      ctime: '',
+      ino: '',
+      nlink: 1,
+      mode: member.header.mode,
+      uid: member.header.uid,
+      gid: member.header.gid,
+      uname: member.header.uname,
+      gname: member.header.gname,
+      linkTarget: '',
+    });
+  }
+  const root: PathSourceEntry = {
+    relPath: '',
+    type: 'd',
+    size: 0,
+    mtime: '1700000000.0',
+    ctime: '',
+    ino: '',
+    nlink: 2,
+    mode: 0o755,
+    uid: 0,
+    gid: 0,
+    uname: '',
+    gname: '',
+    linkTarget: '',
+  };
+  return { root, entries, skippedSpecial: 0, vanishedDuringListing: 0 };
+}
+
+function serverFetchAdapter(
+  listing: PathSourceListing,
+  result: ServerCommandResult | (() => ServerCommandResult),
+  calls?: string[]
+): PathSourceAdapter {
+  const server = createServerPathSourceAdapter({
+    remotePath: '/srv/data',
+    runCommand: async ({ command }) => {
+      calls?.push(command);
+      if (!command.includes('tar -cf')) {
+        throw new Error(`Unexpected command in test: ${command}`);
+      }
+      return typeof result === 'function' ? result() : result;
+    },
+  });
+  return {
+    kind: 'server',
+    async list() {
+      return listing;
+    },
+    fetch: (relPaths, fetchOptions) => server.fetch(relPaths, fetchOptions),
+  };
+}
+
+describe('incremental producer fetch completion and error policy', () => {
+  test('tar exit 2/127 and spawn errors fail, commit no catalog, and drive the stream to done', async () => {
+    const dir = await tempDir();
+    const store = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });
+    const catalogDir = path.join(dir, 'catalog');
+    // Use a tar-shaped listing whose metadata matches the tar header we build.
+    const tempSrc = path.join(dir, 'src');
+    await fs.mkdir(tempSrc, { recursive: true });
+    await fs.writeFile(path.join(tempSrc, 'a.txt'), 'alpha');
+    const tarResult = Bun.spawnSync(
+      ['tar', '-cf', '-', '--format=gnu', '--no-recursion', '--', 'a.txt'],
+      { cwd: tempSrc, stdout: 'pipe', stderr: 'pipe' }
+    );
+    expect(tarResult.exitCode).toBe(0);
+    const tarBytes = Buffer.from(tarResult.stdout);
+    const tarListing = await tarListingFromBytes(tarBytes);
+    expect(tarListing.entries).toHaveLength(1);
+
+    const failures: ServerCommandResult[] = [
+      {
+        code: 2,
+        stdout: Buffer.alloc(0),
+        stderr: 'tar: fatal tar error\n',
+      },
+      {
+        code: 127,
+        stdout: Buffer.alloc(0),
+        stderr: 'sh: 1: tar: not found\n',
+      },
+      {
+        code: null,
+        stdout: Buffer.alloc(0),
+        stderr: '',
+        spawnError: new Error('spawn ssh ENOENT'),
+      },
+    ];
+    for (const failure of failures) {
+      const adapter = serverFetchAdapter(tarListing, failure);
+      const error = await runIncremental({
+        store,
+        adapter,
+        catalogDir,
+        encryption: null,
+      }).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(Error);
+      expect(await store.listManifests()).toEqual([]);
+      await expect(
+        fs.stat(path.join(catalogDir, 'cfg-inc.json.gz'))
+      ).rejects.toThrow();
+    }
+    expect(await store.listManifests()).toEqual([]);
+  });
+
+  test('vanished files are omitted with warnings and not catalogued; changed files warn and are not catalogued', async () => {
+    const dir = await tempDir();
+    const store = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });
+    const catalogDir = path.join(dir, 'catalog');
+    const src = path.join(dir, 'src');
+    await fs.mkdir(src, { recursive: true });
+    await fs.writeFile(path.join(src, 'a.txt'), 'alpha');
+    const tarResult = Bun.spawnSync(
+      ['tar', '-cf', '-', '--format=gnu', '--no-recursion', '--', 'a.txt'],
+      { cwd: src, stdout: 'pipe', stderr: 'pipe' }
+    );
+    expect(tarResult.exitCode).toBe(0);
+    const tarBytes = Buffer.from(tarResult.stdout);
+    const baseListing = await tarListingFromBytes(tarBytes);
+    const goneEntry: PathSourceEntry = {
+      ...baseListing.entries[0]!,
+      relPath: 'gone.txt',
+      size: 4,
+      ino: '99',
+    };
+    const listing: PathSourceListing = {
+      ...baseListing,
+      entries: [baseListing.entries[0]!, goneEntry].sort((a, b) =>
+        Buffer.compare(Buffer.from(a.relPath), Buffer.from(b.relPath))
+      ),
+    };
+
+    // Vanished: exit 2 fully explained by No such file.
+    const vanishedAdapter = serverFetchAdapter(listing, {
+      code: 2,
+      stdout: tarBytes,
+      stderr:
+        'tar: gone.txt: Cannot stat: No such file or directory\n' +
+        'tar: Exiting with failure status due to previous errors\n',
+    });
+    const vanished = await runIncremental({
+      store,
+      adapter: vanishedAdapter,
+      catalogDir,
+      encryption: null,
+    });
+    expect(vanished.landed.log).toContain('gone.txt vanished before it could be read');
+    const catAfterVanished = await readDedupCatalog('cfg-inc', { catalogDir });
+    expect(catAfterVanished.status).toBe('ok');
+    if (catAfterVanished.status === 'ok') {
+      expect(Object.keys(catAfterVanished.catalog.files)).toEqual(['a.txt']);
+    }
+
+    // Changed while reading: exit 1, member kept, warning, excluded from catalog.
+    const calls: string[] = [];
+    const changedAdapter = serverFetchAdapter(
+      baseListing,
+      { code: 1, stdout: tarBytes, stderr: 'tar: a.txt: file changed as we read it\n' },
+      calls
+    );
+    const changedCatalogDir = path.join(dir, 'catalog-changed');
+    const changed = await runIncremental({
+      store,
+      adapter: changedAdapter,
+      catalogDir: changedCatalogDir,
+      encryption: null,
+    });
+    expect(changed.landed.log).toContain('a.txt changed while being read');
+    const catAfterChanged = await readDedupCatalog('cfg-inc', { catalogDir: changedCatalogDir });
+    expect(catAfterChanged.status).toBe('ok');
+    if (catAfterChanged.status === 'ok') {
+      expect(catAfterChanged.catalog.files).toEqual({});
+    }
+    // Next run refetches the changed file because it was not catalogued.
+    calls.length = 0;
+    await runIncremental({
+      store,
+      adapter: changedAdapter,
+      catalogDir: changedCatalogDir,
+      encryption: null,
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  test('catalog source identity and exclude changes reset the catalog; hardlinks and listing vanishes are logged', async () => {
+    const dir = await tempDir();
+    const store = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });
+    const catalogDir = path.join(dir, 'catalog');
+    const files = new Map<string, FakeFile>([
+      [
+        'one.txt',
+        {
+          data: Buffer.from('one'),
+          mtime: '1700000050.0',
+          ctime: '1700000050.0',
+          ino: '50',
+          mode: 0o644,
+          uid: 1000,
+          gid: 1000,
+          uname: 'alice',
+          gname: 'staff',
+        },
+      ],
+    ]);
+    const adapter = createFakeAdapter(files);
+    const listing = await adapter.list();
+    listing.entries[0]!.nlink = 2;
+    listing.vanishedDuringListing = 2;
+    const first = await runIncremental({
+      store,
+      adapter,
+      listing,
+      catalogDir,
+      encryption: null,
+      sourceKind: 'server',
+      sourceServerId: 'srv-1',
+      sourcePath: '/srv/data/',
+    });
+    expect(first.landed.log).toContain('Hardlinks stored as separate files: 1');
+    expect(first.landed.log).toContain('2 entries vanished during listing');
+    expect(first.landed.log).toContain('1 files fetched');
+
+    const sourceChanged = await runIncremental({
+      store,
+      adapter,
+      listing,
+      catalogDir,
+      encryption: null,
+      sourceKind: 'server',
+      sourceServerId: 'srv-2',
+      sourcePath: '/srv/data/',
+    });
+    expect(sourceChanged.landed.log).toContain('catalog reset (source changed)');
+    const pathChanged = await runIncremental({
+      store,
+      adapter,
+      listing,
+      catalogDir,
+      encryption: null,
+      sourceKind: 'server',
+      sourceServerId: 'srv-2',
+      sourcePath: '/srv/other',
+    });
+    expect(pathChanged.landed.log).toContain('catalog reset (source changed)');
+    const excludeChanged = await runIncremental({
+      store,
+      adapter,
+      listing,
+      catalogDir,
+      encryption: null,
+      sourceKind: 'server',
+      sourceServerId: 'srv-2',
+      sourcePath: '/srv/other',
+      excludePatterns: ['tmp/'],
+    });
+    expect(excludeChanged.landed.log).toContain('catalog reset (exclude patterns changed)');
+    // Same excludes in a different order do not reset.
+    const excludeReordered = await runIncremental({
+      store,
+      adapter,
+      listing,
+      catalogDir,
+      encryption: null,
+      sourceKind: 'server',
+      sourceServerId: 'srv-2',
+      sourcePath: '/srv/other',
+      excludePatterns: ['tmp/'],
+    });
+    expect(excludeReordered.landed.log).not.toContain('catalog reset');
   });
 });

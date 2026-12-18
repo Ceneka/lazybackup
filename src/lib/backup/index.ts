@@ -11,12 +11,15 @@ import { landDedupArtifact } from '@/lib/backup/dedup-landing';
 import {
   createIncrementalPathProducer,
   incrementalDestinationKey,
+  normalizeIncrementalSourcePath,
 } from '@/lib/backup/incremental-dedup-path';
 import {
+  IncrementalSourceFallbackError,
   createLocalPathSourceAdapter,
   createServerPathSourceAdapter,
   probeGnuRemoteTools,
   type PathSourceAdapter,
+  type PathSourceListing,
 } from '@/lib/backup/incremental-path-source';
 import { configHasDedupHistory } from '@/lib/backup/dedup-history';
 import {
@@ -2249,7 +2252,13 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       ) {
         const archiveBase = slugifyArchiveBase(config.name || 'backup');
         const archiveName = `${archiveBase}.tar.gz`;
-        const rootName = stableArchiveRootName(config.sourcePath, archiveBase);
+        const isLinkedCopy = Boolean(config.copyOfConfigId);
+        const rootName = stableArchiveRootName(
+          isLinkedCopy
+            ? config.linkedCopy?.parentSourcePath ?? config.sourcePath
+            : config.sourcePath,
+          archiveBase
+        );
         let adapter: PathSourceAdapter | null = null;
         if (sourceKind === 'local') {
           adapter = createLocalPathSourceAdapter({
@@ -2267,9 +2276,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               signal: probeOptions?.signal ?? signal,
             });
             return { code: result.code, stdout: result.stdout, stderr: result.stderr };
-          }, signal);
+          }, config.sourcePath, signal);
           if (!probe.ok) {
-            fallbackLog = `Incremental source listing unavailable (needs GNU find and tar): ${probe.reason}; using full transfer`;
+            signal.throwIfAborted();
+            const detail =
+              probe.kind === 'tools'
+                ? ` (needs GNU find and tar): ${probe.reason}`
+                : `: ${probe.reason}`;
+            fallbackLog = `Incremental source listing unavailable${detail}; using full transfer`;
           } else {
             const privateKey = await resolvePrivateKeyForServer(
               normalizeServer(config.server)
@@ -2288,14 +2302,51 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             });
           }
         }
+        let listing: PathSourceListing | null = null;
         if (adapter) {
           signal.throwIfAborted();
+          try {
+            listing = await adapter.list({ excludePatterns, signal });
+            signal.throwIfAborted();
+          } catch (error) {
+            signal.throwIfAborted();
+            if (error instanceof IncrementalSourceFallbackError) {
+              fallbackLog = `Incremental source listing unavailable: ${error.reason}; using full transfer`;
+              listing = null;
+              if (cleanupIdentity) {
+                await cleanupIdentity().catch(() => {});
+                cleanupIdentity = undefined;
+              }
+            } else {
+              throw error;
+            }
+          }
+        }
+        if (adapter && listing) {
+          signal.throwIfAborted();
+          const catalogSourceKind = isLinkedCopy
+            ? `linked-copy:${config.copyOfConfigId}`
+            : sourceKind;
+          const catalogSourceServerId =
+            !isLinkedCopy && sourceKind === 'server'
+              ? config.serverId ?? config.server?.id ?? null
+              : null;
+          const catalogSourcePath = isLinkedCopy
+            ? normalizeIncrementalSourcePath(
+                sourceKind,
+                config.linkedCopy?.parentDestinationPath ?? config.sourcePath
+              )
+            : normalizeIncrementalSourcePath(sourceKind, config.sourcePath);
           const incremental = createIncrementalPathProducer({
             configId: config.id,
             rootName,
             destinationKey: incrementalDestinationKey(config),
             adapter,
+            listing,
             excludePatterns,
+            sourceKind: catalogSourceKind,
+            sourceServerId: catalogSourceServerId,
+            sourcePath: catalogSourcePath,
             bandwidthLimitKbps,
           });
           const dedup = await landDedupArtifact({
@@ -3168,6 +3219,10 @@ async function executeLinkedCopyWithSignal(
     parentName: parent.parentConfig.name,
     parentHistoryId: parent.parentRun.id,
     parentArtifactPath: parent.parentRun.artifactPath,
+    parentSourcePath:
+      parent.parentSnapshot?.sourcePath ?? parent.parentConfig.sourcePath,
+    parentDestinationPath:
+      parent.parentSnapshot?.destinationPath ?? parent.parentConfig.destinationPath,
   };
 
   // Instance archives are passphrase-wrapped, not age-vault encrypted: the copy

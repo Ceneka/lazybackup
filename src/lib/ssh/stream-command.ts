@@ -77,17 +77,17 @@ export type SshCommandTarget = {
   identityKeyPath: string;
 };
 
-function collectStderr(): { onChunk: (chunk: unknown) => void; value: () => string } {
+function collectStderr(limit = STDERR_LIMIT): { onChunk: (chunk: unknown) => void; value: () => string } {
   let text = '';
   let truncated = false;
   return {
     onChunk(chunk: unknown) {
       const piece = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
-      if (text.length >= STDERR_LIMIT) {
+      if (text.length >= limit) {
         truncated = true;
         return;
       }
-      const room = STDERR_LIMIT - text.length;
+      const room = limit - text.length;
       text += piece.slice(0, room);
       if (piece.length > room) truncated = true;
     },
@@ -564,12 +564,14 @@ export async function streamRemoteCommandOutput(
     /** Cap the receive rate in KiB/s. Omitted/null = unlimited. */
     bandwidthLimitKbps?: number | null;
     maxBytes?: number;
+    /** Cap on stderr kept in the completion result (default 16 KiB). */
+    stderrLimit?: number;
     label?: string;
   }
 ): Promise<StreamingRemoteOutput> {
   const argv = await buildSshCommandArgv(options, options.remoteCommand);
   const spawnImpl = options.spawnImpl ?? defaultSpawn;
-  const stderr = collectStderr();
+  const stderr = collectStderr(options.stderrLimit);
   const signal = options.signal;
   const label = options.label || 'SSH command';
   const wantsStdin = options.stdin !== undefined;

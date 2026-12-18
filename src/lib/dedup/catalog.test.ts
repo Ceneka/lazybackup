@@ -35,6 +35,10 @@ function sampleCatalog(overrides: Partial<DedupCatalog> = {}): DedupCatalog {
   return {
     version: DEDUP_CATALOG_VERSION,
     algorithm: DEDUP_CATALOG_ALGORITHM,
+    sourceKind: 'local',
+    sourceServerId: null,
+    sourcePath: '/srv/data',
+    excludePatterns: ['*.log', 'cache'],
     rootName: 'tree',
     destinationKey: 'local:/backups/tree',
     keyFingerprint: 'plain',
@@ -87,15 +91,39 @@ describe('dedup catalog', () => {
     expect(badSchema.status).toBe('corrupt');
   });
 
-  test('mismatch reports destination/key/root/algorithm changes', () => {
+  test('mismatch reports destination/key/root/algorithm/source/exclude changes', () => {
     const catalog = sampleCatalog();
-    const expected = { rootName: 'tree', destinationKey: 'local:/backups/tree', keyFingerprint: 'plain' };
+    const expected = {
+      rootName: 'tree',
+      destinationKey: 'local:/backups/tree',
+      keyFingerprint: 'plain',
+      sourceKind: 'local',
+      sourceServerId: null,
+      sourcePath: '/srv/data',
+      excludePatterns: ['*.log', 'cache'],
+    };
     expect(dedupCatalogMismatch(catalog, expected)).toBeNull();
+    // Exclude order is normalized (sorted) and does not reset the catalog.
+    expect(
+      dedupCatalogMismatch(catalog, { ...expected, excludePatterns: ['cache', '*.log'] })
+    ).toBeNull();
     expect(
       dedupCatalogMismatch(catalog, { ...expected, destinationKey: 'local:/backups/other' })
     ).toBe('destination');
     expect(dedupCatalogMismatch(catalog, { ...expected, keyFingerprint: 'abc' })).toBe('key');
     expect(dedupCatalogMismatch(catalog, { ...expected, rootName: 'renamed' })).toBe('root');
+    expect(
+      dedupCatalogMismatch(catalog, { ...expected, sourceKind: 'server' })
+    ).toBe('source');
+    expect(
+      dedupCatalogMismatch(catalog, { ...expected, sourceServerId: 'srv-1' })
+    ).toBe('source');
+    expect(
+      dedupCatalogMismatch(catalog, { ...expected, sourcePath: '/srv/other' })
+    ).toBe('source');
+    expect(
+      dedupCatalogMismatch(catalog, { ...expected, excludePatterns: ['cache'] })
+    ).toBe('exclude');
     expect(
       dedupCatalogMismatch(
         { ...catalog, algorithm: 'other-algorithm' as typeof catalog.algorithm },
@@ -112,6 +140,10 @@ describe('dedup catalog', () => {
       rootName: 'tree',
       destinationKey: 'k',
       keyFingerprint: 'plain',
+      sourceKind: 'local',
+      sourceServerId: null,
+      sourcePath: '/srv/data',
+      excludePatterns: [],
     }), { catalogDir });
     expect(await removeDedupCatalog('cfg-rm', { catalogDir })).toBe(true);
     expect((await readDedupCatalog('cfg-rm', { catalogDir })).status).toBe('missing');

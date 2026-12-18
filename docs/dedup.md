@@ -43,9 +43,37 @@ versioning, history) works unchanged.
   to the classic temp-dir + rsync + tar path. S3 sources keep that classic path.
   The per-backup catalog lives on this host at
   `<instanceDataDir>/cache/dedup-catalog/<configId>.json.gz` (reset when the
-  destination, archive root, chunker or chunk key changes; deleted with the
-  backup config) and is written atomically only after the manifest lands. It
-  never holds file contents, only metadata and chunk ids.
+  destination, archive root, chunker, chunk key, source identity or exclude
+  patterns change; deleted with the backup config) and is written atomically
+  only after the manifest lands. It never holds file contents, only metadata
+  and chunk ids. Source identity fields are `sourceKind`, `sourceServerId`
+  (server id or null), normalized `sourcePath`, and normalized sorted
+  `excludePatterns`; a linked copy uses the stable identity
+  `linked-copy:<parentConfigId>` + the parent's destination base path (not the
+  per-run version folder) and derives its archive root name from the parent's
+  original source path. The listing happens before landing starts; if it is
+  unavailable for incremental mode (missing GNU find/tar, source path is not a
+  directory, a non-UTF-8 file name with an escaped example, or too many entries
+  for the listing cap) the run logs `Incremental source listing unavailable…;
+  using full transfer` and uses the classic temp-dir path (connection errors
+  report their real reason instead of claiming GNU tools are missing).
+  Server fetch policy (GNU tar without `--ignore-failed-read`; stderr is
+  captured up to 1 MiB): a file that vanished between listing and fetch is
+  omitted from the archive with one warning line per file (first 20 names, then
+  `and N more`), the run still succeeds (exit 2 is accepted only when every
+  error is a vanished-file `No such file` line) and it is not catalogued; a
+  file that changed while being read (`file changed as we read it`, `File
+  shrank…`, exit 1) keeps the member as tar produced it, warns naming the
+  file(s), and is not catalogued so the next run refetches it; permission
+  denied, any other/unknown stderr error, unexpected/out-of-order/non-regular
+  members, and any nonzero exit not fully explained by vanishing files fail the
+  run with tar's stderr. Local fetches open the file, fstat the fd and build
+  the tar header from those fd stats; ENOENT at open is treated as vanished;
+  a file that shrank is zero-padded to the fstat size, a file that grew is read
+  for exactly the fstat size, both warn and are not catalogued. Listing skips
+  entries that vanish between readdir and lstat with a warning count, and
+  hardlinked regular files are dereferenced and stored as separate files (the
+  log prints `Hardlinks stored as separate files: N` when N > 0).
 - **Encryption:** compatible. Each chunk blob is age-encrypted with the active
   vault key and recovery recipients, and each pack index is age-encrypted to the
   same recipients (offsets/lengths reveal chunk boundaries). Restore decrypts
@@ -323,7 +351,11 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   or its index; staged copies are removed and catalog indexes dropped. Removing
   a dedup manifest (retention or History/config delete) also drops its catalog
   copy and the run's tracking rows. Peer stores never repack, so live packs
-  with some dead chunks are kept until future runs or manual cleanup.
+  with some dead chunks are kept until future runs or manual cleanup. Because
+  repacking is disabled on peers, chunks that recur in every run (the
+  end-of-archive marker, unchanged directory headers, unchanged files) keep the
+  oldest pack holding them alive, so dead data sharing those packs is not
+  reclaimed on the peer.
 
 ## Operational notes
 

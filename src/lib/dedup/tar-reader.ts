@@ -135,16 +135,27 @@ function decodeStringField(block: Buffer, offset: number, length: number): strin
 function decodeNumericField(block: Buffer, offset: number, length: number): number {
   const field = block.subarray(offset, offset + length);
   if (field[0]! & 0x80) {
-    // GNU base-256 extension (positive values; 0xff prefix is negative).
-    if (field[0] === 0xff) return -1;
-    let value = BigInt(field[0]! & 0x7f);
-    for (let i = 1; i < field.length; i += 1) {
-      value = (value << 8n) | BigInt(field[i]!);
-      if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
-        throw new Error('Invalid tar header: numeric field overflow');
+    if (field[0] === 0x80) {
+      // GNU base-256 positive extension: 0x80 marker followed by magnitude.
+      let value = 0n;
+      for (let i = 1; i < field.length; i += 1) {
+        value = (value << 8n) | BigInt(field[i]!);
+        if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new Error('Invalid tar header: numeric field overflow');
+        }
       }
+      return Number(value);
     }
-    return Number(value);
+    // GNU signed base-256 negative extension: two's complement over the field.
+    let unsigned = 0n;
+    for (let i = 0; i < field.length; i += 1) {
+      unsigned = (unsigned << 8n) | BigInt(field[i]!);
+    }
+    const signed = unsigned - (1n << BigInt(field.length * 8));
+    if (signed < BigInt(Number.MIN_SAFE_INTEGER)) {
+      throw new Error('Invalid tar header: numeric field overflow');
+    }
+    return Number(signed);
   }
   let text = '';
   for (let i = 0; i < field.length; i += 1) {
@@ -180,7 +191,7 @@ function parseHeader(block: Buffer): ParsedTarHeader {
   const gid = decodeNumericField(block, 116, 8);
   const size = decodeNumericField(block, 124, 12);
   const mtime = decodeNumericField(block, 136, 12);
-  if (size < 0 || mtime < 0 || uid < 0 || gid < 0) {
+  if (size < 0 || uid < 0 || gid < 0) {
     throw new Error('Invalid tar header: negative numeric field');
   }
   const typeflag = block[156] === 0 ? '0' : String.fromCharCode(block[156]!);

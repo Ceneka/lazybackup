@@ -400,3 +400,96 @@ describe('validateBackupConfig server → server transfer check', () => {
     );
   });
 });
+
+
+describe('validateBackupConfig - incremental dedup source', () => {
+  function serverRow(id: string) {
+    return {
+      id,
+      name: id,
+      host: '10.0.0.1',
+      port: 22,
+      username: 'backup',
+      authType: 'key',
+      password: null,
+      privateKey: null,
+      sshKeyId: null,
+      systemKeyPath: null,
+    } as unknown as NonNullable<BackupConfigWithEndpoints['destinationServer']>;
+  }
+
+  function config(overrides: Partial<BackupConfigWithEndpoints> = {}): BackupConfigWithEndpoints {
+    return baseConfig({
+      sourceKind: 'server',
+      destinationKind: 'server',
+      sourceType: 'path',
+      sourcePath: '/srv/data',
+      destinationPath: '/srv/backups',
+      server: serverRow('src'),
+      destinationServer: serverRow('dst'),
+      enableDedup: true,
+      ...overrides,
+    });
+  }
+
+  function depsWith(options: {
+    sourceRsync: boolean;
+    sourceScp: boolean;
+    sourceProbeStdout: string;
+  }) {
+    const deps: ValidateBackupDeps = {
+      testServerBackupCapabilities: (async (server: { id?: string }) => {
+        const isSource = server.id === 'src';
+        return {
+          success: true,
+          rsyncAvailable: isSource ? options.sourceRsync : true,
+          scpAvailable: isSource ? options.sourceScp : true,
+          dockerAvailable: true,
+          message: 'ok',
+        };
+      }) as unknown as ValidateBackupDeps['testServerBackupCapabilities'],
+      connectToServer: (async () => ({
+        execCommand: async (command: string) => {
+          if (command.includes('ls -A')) return { code: 0, stdout: '', stderr: '' };
+          if (command.includes('find --version')) {
+            return { code: 0, stdout: options.sourceProbeStdout, stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        },
+        dispose: () => {},
+      })) as unknown as ValidateBackupDeps['connectToServer'],
+      probeSourceCanReachDest: (async () => ({ ok: true, detail: 'reachable' })) as unknown as ValidateBackupDeps['probeSourceCanReachDest'],
+    };
+    return deps;
+  }
+
+  const GNU_PROBE =
+    '\n__LAZYBACKUP_SOURCE_IS_DIR__\nfind (GNU findutils) 4.9.0\n__LAZYBACKUP_VERSION_SPLIT__\ntar (GNU tar) 1.35\n';
+
+  test('server dedup path passes with GNU find+tar even without rsync/scp on the source', async () => {
+    const deps = depsWith({
+      sourceRsync: false,
+      sourceScp: false,
+      sourceProbeStdout: GNU_PROBE,
+    });
+    const result = await validateBackupConfig(config(), deps);
+    expect(result.ok).toBe(true);
+    expect(result.checks.find((c) => c.id === 'source-ssh')?.status).toBe('pass');
+    expect(result.checks.find((c) => c.id === 'source-incremental')).toMatchObject({
+      status: 'pass',
+    });
+  });
+
+  test('reports unavailable incremental mode as a warning when classic transfer works', async () => {
+    const deps = depsWith({
+      sourceRsync: true,
+      sourceScp: true,
+      sourceProbeStdout: '',
+    });
+    const result = await validateBackupConfig(config(), deps);
+    expect(result.ok).toBe(true);
+    const check = result.checks.find((c) => c.id === 'source-incremental');
+    expect(check?.status).toBe('warn');
+    expect(check?.message).toContain('runs fall back to full transfer');
+  });
+});

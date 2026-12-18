@@ -142,15 +142,22 @@ export {
 } from './gc';
 export {
   DEDUP_CATALOG_ALGORITHM,
+  DEDUP_CATALOG_MISMATCH_LABEL,
   DEDUP_CATALOG_VERSION,
+  dedupCatalogMismatch,
   dedupCatalogSchema,
+  emptyDedupCatalog,
+  normalizeDedupCatalogExcludePatterns,
   readDedupCatalog,
   writeDedupCatalog,
   removeDedupCatalog,
   keyFingerprintForChunkKey,
   type DedupCatalog,
   type DedupCatalogChunkRef,
+  type DedupCatalogExpected,
   type DedupCatalogFileEntry,
+  type DedupCatalogMismatch,
+  type DedupCatalogSourceIdentity,
 } from './catalog';
 export {
   TAR_BLOCK_SIZE,

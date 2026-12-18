@@ -3,6 +3,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { gzipSync } from 'zlib';
+import { tarMembers } from './tar-reader';
 import { readTarGzMembers, validateTarMembers } from '@/lib/backup/archive-safety';
 import {
   TAR_BLOCK_SIZE,
@@ -175,5 +176,101 @@ describe('deterministic tar writer', () => {
     expect(validateTarMembers(members)).toEqual([]);
     expect(members.some((m) => m.name === `root/${longName}`)).toBe(true);
     expect(members.some((m) => m.type === 'l' && m.linkTarget === longTarget)).toBe(true);
+  });
+});
+
+
+describe('negative tar mtimes (signed base-256)', () => {
+  test('writes 0xff signed base-256, round-trips through tar-reader and extracts with GNU/BusyBox tar', async () => {
+    const dir = await tempDir();
+    const negative = -1700000000;
+    const items = [
+      {
+        entry: entry({ relPath: 'old.txt', type: 'f', size: 1, mtime: String(negative), mode: 0o644 }),
+        data: Buffer.from('x'),
+      },
+    ];
+    const tarBytes = await buildTarBytes(items, 'root');
+    const header = tarBytes.subarray(0, TAR_BLOCK_SIZE);
+    const mtimeField = header.subarray(136, 148);
+    expect(mtimeField[0]).toBe(0xff);
+
+    const parsed: Array<{ name: string; mtime: number }> = [];
+    async function* source() {
+      yield tarBytes;
+    }
+    for await (const member of tarMembers(source())) {
+      parsed.push({ name: member.header.name, mtime: member.header.mtime });
+      for await (const _ of member.data) {
+        // drain
+      }
+    }
+    expect(parsed).toEqual([{ name: 'root/old.txt', mtime: negative }]);
+
+    const archivePath = path.join(dir, 'old.tar');
+    await fs.writeFile(archivePath, tarBytes);
+    const gnuOut = path.join(dir, 'gnu');
+    await fs.mkdir(gnuOut);
+    const gnu = Bun.spawnSync(['tar', '-xf', archivePath, '-C', gnuOut]);
+    expect(gnu.exitCode, gnu.stderr.toString()).toBe(0);
+    const extracted = path.join(gnuOut, 'root', 'old.txt');
+    expect(await fs.readFile(extracted, 'utf8')).toBe('x');
+    const stat = await fs.stat(extracted, { bigint: true });
+    expect(Number(stat.mtimeNs / 1_000_000_000n)).toBe(negative);
+
+    const busybox = Bun.which('busybox');
+    if (busybox) {
+      const bbOut = path.join(dir, 'busybox');
+      await fs.mkdir(bbOut);
+      const bb = Bun.spawnSync([busybox, 'tar', '-xf', archivePath, '-C', bbOut]);
+      expect(bb.exitCode, bb.stderr.toString()).toBe(0);
+      expect(await fs.readFile(path.join(bbOut, 'root', 'old.txt'), 'utf8')).toBe('x');
+    }
+  });
+
+  test('tar-reader still rejects negative size, uid and gid fields', async () => {
+    const makeHeader = async (): Promise<Buffer> => {
+      const parts: Buffer[] = [];
+      for await (const chunk of buildTarHeaderBlocks(
+        entry({ relPath: 'x', type: 'f', size: 0 }),
+        'root'
+      )) {
+        parts.push(chunk);
+      }
+      return parts[parts.length - 1]!;
+    };
+    const setNegativeField = (block: Buffer, offset: number, length: number) => {
+      block.fill(0xff, offset, offset + length);
+      block.fill(0x20, 148, 156);
+      let sum = 0;
+      for (let i = 0; i < TAR_BLOCK_SIZE; i += 1) sum += block[i]!;
+      block.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+    };
+    for (const [name, offset, length] of [
+      ['size', 124, 12],
+      ['uid', 108, 8],
+      ['gid', 116, 8],
+    ] as const) {
+      const block = await makeHeader();
+      setNegativeField(block, offset, length);
+      const bytes = Buffer.concat([block, Buffer.alloc(TAR_END_OF_ARCHIVE_BYTES)]);
+      async function* source() {
+        yield bytes;
+      }
+      const error = await (async () => {
+        try {
+          for await (const member of tarMembers(source())) {
+            for await (const _ of member.data) {
+              // drain
+            }
+          }
+          return null;
+        } catch (err) {
+          return err;
+        }
+      })();
+      expect(error, name).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(/negative numeric field/);
+    }
   });
 });

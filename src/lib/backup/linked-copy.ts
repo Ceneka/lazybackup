@@ -279,6 +279,10 @@ export type LinkedCopyLogInfo = {
   parentName: string;
   parentHistoryId: string;
   parentArtifactPath: string;
+  /** Parent's original source path (stable catalog root name for path-tree copies). */
+  parentSourcePath?: string;
+  /** Parent's destination base path (stable catalog source key, not the version folder). */
+  parentDestinationPath?: string;
 };
 
 /** First lines of a copy run's log (traceability back to the parent run). */

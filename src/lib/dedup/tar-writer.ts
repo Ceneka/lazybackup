@@ -47,10 +47,31 @@ function writeFieldValue(
   writeBytes(target, offset, bytes.subarray(0, length));
 }
 
-function writeNumericField(target: Buffer, offset: number, length: number, value: number): void {
+function writeNumericField(
+  target: Buffer,
+  offset: number,
+  length: number,
+  value: number,
+  options: { allowNegative?: boolean } = {}
+): void {
   if (!Number.isFinite(value)) failTar(`numeric field is not finite (${value})`);
-  if (value < 0 || !Number.isInteger(value)) {
-    failTar(`numeric field must be a non-negative integer (${value})`);
+  if (!Number.isInteger(value)) {
+    failTar(`numeric field must be an integer (${value})`);
+  }
+  if (value < 0) {
+    if (!options.allowNegative) {
+      failTar(`numeric field must be a non-negative integer (${value})`);
+    }
+    // GNU signed base-256: 12-byte two's complement with a 0xff leading byte.
+    const bits = BigInt(length * 8);
+    const min = -(1n << BigInt(length * 8 - 8));
+    const big = BigInt(value);
+    if (big < min) failTar(`numeric field overflow (${value})`);
+    const unsigned = (1n << bits) + big;
+    for (let i = length - 1; i >= 0; i -= 1) {
+      target[offset + i] = Number(unsigned >> BigInt((length - 1 - i) * 8) & 0xffn);
+    }
+    return;
   }
   const digits = length - 1;
   const maxOctal = 8 ** digits - 1;
@@ -150,7 +171,7 @@ function buildHeaderBlock(header: {
   writeNumericField(block, 108, 8, header.uid);
   writeNumericField(block, 116, 8, header.gid);
   writeNumericField(block, 124, 12, header.size);
-  writeNumericField(block, 136, 12, header.mtime);
+  writeNumericField(block, 136, 12, header.mtime, { allowNegative: true });
   block[156] = header.typeflag.charCodeAt(0);
   writeFieldValue(block, 157, 100, header.linkname);
   // GNU tar magic/version ("ustar  \0"); accepted by GNU tar, BusyBox and tar-stream.

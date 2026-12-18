@@ -9,19 +9,21 @@
  * were landed. A file is reused without fetching only when every metadata field
  * still matches and every chunk id is present in the destination store. The
  * catalog is bound to the chunker algorithm, archive root name, destination
- * (kind + endpoint id + normalized path) and chunk-key fingerprint; any change
- * resets it (full fetch). Writes are atomic (temp + rename, 0600) and only
- * happen after the manifest was written successfully.
+ * (kind + endpoint id + normalized path), source identity (kind, server id,
+ * normalized source path, normalized sorted exclude patterns) and chunk-key
+ * fingerprint; any change resets it (full fetch). Writes are atomic
+ * (temp + rename, 0600) and only happen after the manifest was written
+ * successfully.
  */
 import { createHash, randomBytes } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
-import { gunzipSync, gzipSync } from 'zlib';
+import { gunzip, gzip } from 'zlib';
 import { z } from 'zod';
 import { expandLocalPath, instanceDataDir } from '@/lib/backup/local-paths';
 import { CHUNKER_TAR_MEMBER_V1 } from './chunker';
 
-export const DEDUP_CATALOG_VERSION = 1 as const;
+export const DEDUP_CATALOG_VERSION = 2 as const;
 export const DEDUP_CATALOG_ALGORITHM = CHUNKER_TAR_MEMBER_V1.algorithm;
 export const MAX_DEDUP_CATALOG_BYTES = 256 * 1024 * 1024; // 256 MiB (JSON / gzip)
 
@@ -53,6 +55,10 @@ const catalogFileSchema = z.strictObject({
 export const dedupCatalogSchema = z.strictObject({
   version: z.literal(DEDUP_CATALOG_VERSION),
   algorithm: z.literal(DEDUP_CATALOG_ALGORITHM),
+  sourceKind: z.string().min(1),
+  sourceServerId: z.string().min(1).nullable(),
+  sourcePath: z.string().min(1),
+  excludePatterns: z.array(z.string()),
   rootName: z.string().min(1),
   destinationKey: z.string().min(1),
   keyFingerprint: z.string().min(1),
@@ -118,14 +124,44 @@ export function keyFingerprintForChunkKey(chunkKey: Buffer | null): string {
   return createHash('sha256').update(chunkKey).digest('hex');
 }
 
-export function emptyDedupCatalog(expected: {
+export type DedupCatalogSourceIdentity = {
+  sourceKind: string;
+  sourceServerId: string | null;
+  sourcePath: string;
+  excludePatterns: readonly string[];
+};
+
+export type DedupCatalogExpected = DedupCatalogSourceIdentity & {
   rootName: string;
   destinationKey: string;
   keyFingerprint: string;
-}): DedupCatalog {
+};
+
+/** Canonical exclude-pattern identity: deduplicated, CR-trimmed, sorted. */
+export function normalizeDedupCatalogExcludePatterns(
+  patterns: readonly string[]
+): string[] {
+  return [
+    ...new Set(
+      patterns
+        .map((pattern) => {
+          let normalized = pattern.replace(/\r$/, '');
+          while (normalized.startsWith('./')) normalized = normalized.slice(2);
+          return normalized;
+        })
+        .filter((pattern) => pattern.length > 0)
+    ),
+  ].sort();
+}
+
+export function emptyDedupCatalog(expected: DedupCatalogExpected): DedupCatalog {
   return {
     version: DEDUP_CATALOG_VERSION,
     algorithm: DEDUP_CATALOG_ALGORITHM,
+    sourceKind: expected.sourceKind,
+    sourceServerId: expected.sourceServerId,
+    sourcePath: expected.sourcePath,
+    excludePatterns: normalizeDedupCatalogExcludePatterns(expected.excludePatterns),
     rootName: expected.rootName,
     destinationKey: expected.destinationKey,
     keyFingerprint: expected.keyFingerprint,
@@ -137,17 +173,44 @@ export type DedupCatalogMismatch =
   | 'algorithm'
   | 'root'
   | 'destination'
-  | 'key';
+  | 'key'
+  | 'source'
+  | 'exclude';
 
 /** Why a stored catalog cannot be reused for this run, or null when compatible. */
 export function dedupCatalogMismatch(
-  catalog: Pick<DedupCatalog, 'algorithm' | 'rootName' | 'destinationKey' | 'keyFingerprint'>,
-  expected: { rootName: string; destinationKey: string; keyFingerprint: string }
+  catalog: Pick<
+    DedupCatalog,
+    | 'algorithm'
+    | 'rootName'
+    | 'destinationKey'
+    | 'keyFingerprint'
+    | 'sourceKind'
+    | 'sourceServerId'
+    | 'sourcePath'
+    | 'excludePatterns'
+  >,
+  expected: DedupCatalogExpected
 ): DedupCatalogMismatch | null {
   if (catalog.algorithm !== DEDUP_CATALOG_ALGORITHM) return 'algorithm';
   if (catalog.rootName !== expected.rootName) return 'root';
   if (catalog.destinationKey !== expected.destinationKey) return 'destination';
   if (catalog.keyFingerprint !== expected.keyFingerprint) return 'key';
+  if (
+    catalog.sourceKind !== expected.sourceKind ||
+    (catalog.sourceServerId ?? null) !== (expected.sourceServerId ?? null) ||
+    catalog.sourcePath !== expected.sourcePath
+  ) {
+    return 'source';
+  }
+  const storedExcludes = normalizeDedupCatalogExcludePatterns(catalog.excludePatterns);
+  const expectedExcludes = normalizeDedupCatalogExcludePatterns(expected.excludePatterns);
+  if (
+    storedExcludes.length !== expectedExcludes.length ||
+    storedExcludes.some((pattern, index) => pattern !== expectedExcludes[index])
+  ) {
+    return 'exclude';
+  }
   return null;
 }
 
@@ -156,6 +219,8 @@ export const DEDUP_CATALOG_MISMATCH_LABEL: Record<DedupCatalogMismatch, string> 
   root: 'archive root changed',
   destination: 'destination changed',
   key: 'encryption key or recipients changed',
+  source: 'source changed',
+  exclude: 'exclude patterns changed',
 };
 
 export async function readDedupCatalog(
@@ -182,7 +247,7 @@ export async function readDedupCatalog(
   }
   let text: string;
   try {
-    const json = gunzipSync(raw, { maxOutputLength: MAX_DEDUP_CATALOG_BYTES });
+    const json = await gunzipAsync(raw);
     if (json.byteLength > MAX_DEDUP_CATALOG_BYTES) {
       return {
         catalog: null,
@@ -212,6 +277,24 @@ export async function readDedupCatalog(
   return { catalog: result.data, status: 'ok' };
 }
 
+function gzipAsync(input: Buffer): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    gzip(input, { level: 6 }, (error, result) => {
+      if (error) reject(error);
+      else resolve(result);
+    });
+  });
+}
+
+function gunzipAsync(input: Buffer): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    gunzip(input, { maxOutputLength: MAX_DEDUP_CATALOG_BYTES }, (error, result) => {
+      if (error) reject(error);
+      else resolve(result);
+    });
+  });
+}
+
 /** Atomically write the catalog (temp file + rename, 0600). Returns false if disabled. */
 export async function writeDedupCatalog(
   configId: string,
@@ -227,7 +310,7 @@ export async function writeDedupCatalog(
       `Dedup catalog for ${configId} exceeds maximum size of ${MAX_DEDUP_CATALOG_BYTES} bytes`
     );
   }
-  const gz = gzipSync(json, { level: 6 });
+  const gz = await gzipAsync(json);
   const dir = path.dirname(catalogPath);
   await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   const tempPath = path.join(
