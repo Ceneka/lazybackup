@@ -669,7 +669,9 @@ describe('server path source adapter', () => {
       /Remote tar fetch failed \(exit 2\).*Permission denied/s
     );
 
-    // Exit 2 with changed files is not fully explained by vanished files.
+    // Exit 2 with a vanished file and a changed file in the same run is accepted:
+    // the vanished one is omitted, the changed one kept (and not catalogued).
+    const mixedSummaries: PathSourceFetchSummary[] = [];
     const mixedAdapter = createServerPathSourceAdapter({
       remotePath: '/srv/data',
       runCommand: async () => ({
@@ -681,9 +683,31 @@ describe('server path source adapter', () => {
           'tar: Exiting with failure status due to previous errors\n',
       }),
     });
-    await expect(collect(mixedAdapter.fetch(['a.txt', 'gone.txt']))).rejects.toThrow(
-      /Remote tar fetch failed \(exit 2\)/
-    );
+    const mixedItems: string[] = [];
+    for await (const item of mixedAdapter.fetch(['a.txt', 'gone.txt'], {
+      onCompletion: (summary) => mixedSummaries.push(summary),
+    })) {
+      mixedItems.push(`${item.kind}:${item.relPath}`);
+      if (item.kind === 'file') await readAll(item.data);
+    }
+    expect(mixedItems).toEqual(['file:a.txt']);
+    expect(mixedSummaries[0]).toEqual({ vanishedPaths: ['gone.txt'], changedPaths: ['a.txt'] });
+
+    // Exit 2 with a vanished file plus a real error still fails.
+    const vanishedAndDeniedAdapter = createServerPathSourceAdapter({
+      remotePath: '/srv/data',
+      runCommand: async () => ({
+        code: 2,
+        stdout: tarFor(['a.txt']),
+        stderr:
+          'tar: gone.txt: Cannot stat: No such file or directory\n' +
+          'tar: b.txt: Cannot open: Permission denied\n' +
+          'tar: Exiting with failure status due to previous errors\n',
+      }),
+    });
+    await expect(
+      collect(vanishedAndDeniedAdapter.fetch(['a.txt', 'b.txt', 'gone.txt']))
+    ).rejects.toThrow(/Remote tar fetch failed \(exit 2\)/);
 
     // Exit 127 / fatal exit 2 / unexplained exit 1.
     const notFoundAdapter = createServerPathSourceAdapter({

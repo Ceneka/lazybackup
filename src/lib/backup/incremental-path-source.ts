@@ -1137,10 +1137,9 @@ export function createServerPathSourceAdapter(
           accepted =
             analysis.errors.length === 0 && analysis.changed.size > 0;
         } else if (typeof code === 'number' && code >= 2) {
-          accepted =
-            analysis.errors.length === 0 &&
-            analysis.changed.size === 0 &&
-            analysis.vanished.size > 0;
+          // GNU tar exits 2 for vanished files; files that also changed during
+          // the read (exit-1 class) may be reported in the same run.
+          accepted = analysis.errors.length === 0 && analysis.vanished.size > 0;
         }
         if (!accepted) {
           const detail = stderrText.trim() || 'no stderr';
