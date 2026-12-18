@@ -191,6 +191,34 @@ function SectionHeading({
   );
 }
 
+/** Real LazyBro screens, captured by landing/scripts/capture-lazybro.ts. */
+const LAZYBRO_SHOTS = [
+  {
+    src: "/screenshots/lazybro-setup.png",
+    label: "Welcome",
+    caption: "First run: a name and the invite you sent. That is the whole setup.",
+    alt: "LazyBro first-run screen: Set up in 3 steps with the name Alex and a pasted lb1 invite, then Connect",
+  },
+  {
+    src: "/screenshots/lazybro-overview.png",
+    label: "Overview",
+    caption: "How much space they lend, what is used, and the encrypted backups that arrived.",
+    alt: "LazyBro Overview connected to Sam: lending 25 GB with 3.1 MB used, All caught up, My backups summary and two stored encrypted backups",
+  },
+  {
+    src: "/screenshots/lazybro-my-backups.png",
+    label: "My backups",
+    caption: "Your friend can back up their own folders to your LazyBackup too, encrypted with their key.",
+    alt: "LazyBro My backups with two folders, Photos and Taxes, each with schedule, versions kept, last and next backup, and Back up now",
+  },
+  {
+    src: "/screenshots/lazybro-settings.png",
+    label: "Settings",
+    caption: "The lent folder, start at login and a transfer speed limit.",
+    alt: "LazyBro Settings: the lent folder ~/LazyBro/Sam with free disk space, Start LazyBro when I log in, Transfer speed 5 MB/s and the user name",
+  },
+] as const;
+
 export default function BroPage() {
   return (
     <div className="min-h-screen bg-[#070b14] text-slate-100">
@@ -536,6 +564,26 @@ export default function BroPage() {
               </a>
             </p>
           </div>
+        </div>
+
+        <div className="container mx-auto mt-14 grid gap-6 px-5 md:grid-cols-2 md:px-8">
+          {LAZYBRO_SHOTS.map((shot) => (
+            <figure
+              key={shot.src}
+              className="overflow-hidden rounded-2xl border border-white/10 bg-slate-950/60 shadow-2xl shadow-black/40"
+            >
+              <div className="flex items-center gap-1.5 border-b border-white/[0.06] px-4 py-2.5">
+                <span className="h-2.5 w-2.5 rounded-full bg-white/15" />
+                <span className="h-2.5 w-2.5 rounded-full bg-white/15" />
+                <span className="h-2.5 w-2.5 rounded-full bg-white/15" />
+                <span className="ml-3 font-mono text-[11px] text-slate-500">LazyBro → {shot.label}</span>
+              </div>
+              <Image src={shot.src} alt={shot.alt} width={1280} height={820} className="h-auto w-full" />
+              <figcaption className="border-t border-white/[0.06] px-4 py-3 text-[13px] leading-relaxed text-slate-400">
+                {shot.caption}
+              </figcaption>
+            </figure>
+          ))}
         </div>
       </section>
 

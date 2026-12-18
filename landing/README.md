@@ -122,3 +122,38 @@ and the retention presets fit. Stop the dev server when done; the disposable DB 
 files when `BACKUP_STORAGE_PATH` is set, and cleans only its own marked fixture
 directories on re-runs.
 
+### LazyBro app shots
+
+The LazyBro screenshots (`lazybro-setup`, `lazybro-overview`, `lazybro-my-backups`,
+`lazybro-settings`) are captured by
+[`scripts/capture-lazybro.ts`](./scripts/capture-lazybro.ts) from the real LazyBro
+app (`bro/`) paired with a disposable LazyBackup instance. Start the disposable
+instance as above with `ALLOW_PRIVATE_PEER_URLS=true` added (LazyBro refuses
+localhost invite URLs, so the runner derives a LAN address for this machine, or
+uses `INVITER_URL` if set), then start LazyBro from source against fresh scratch
+dirs:
+
+```bash
+cd bro
+LAZYBRO_DATA_DIR=$S/bro LAZYBRO_SHARE_DIR=$S/bro-share LAZYBRO_PORT=3790 \
+  LAZYBRO_AUTOSTART=1 LAZYBRO_UPDATE_CHECK=0 bun run src/main.ts
+```
+
+Then capture from `landing/` (empty `$S` so the setup screen is real; the runner
+creates the invite as "Sam", pairs "Alex", finishes the guided onboarding,
+backs up two fake folders each way, masks the scratch paths, and writes
+1280×820 @2x PNGs):
+
+```bash
+cd landing
+BASE_URL=http://localhost:3917 LAZYBRO_URL=http://127.0.0.1:3790 \
+  bunx --package playwright -- \
+  sh -c 'NODE_PATH="$(dirname "$(dirname "$(command -v playwright)")")" \
+  bun scripts/capture-lazybro.ts'
+```
+
+If you run this inside a Playwright Docker image instead, mount `landing/`, the
+Bun binary, and the scratch `$S` at the same path inside the container
+(`-v $S:$S`) so the host and LazyBro processes see the fake source folders the
+script writes. Finish with `bun scripts/compress-screenshots.ts`.
+
