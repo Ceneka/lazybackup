@@ -12,6 +12,7 @@ import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { assertValidSqlitePath } from '@/lib/database';
 import { LINKED_COPY_SCHEDULE, LINKED_COPY_SOURCE_PATH } from './linked-copy';
 import { dedupDestinationPathIssue } from '@/lib/dedup/destination-path';
+import { defaultEnableDedup } from './dedup-default';
 import { z } from 'zod';
 
 /** Database name: alphanumeric start, then alnum / _ $ - */
@@ -195,7 +196,8 @@ const backupConfigObjectSchema = z.object({
   sourcePath: backupConfigFields.sourcePath.default(''),
   enabled: backupConfigFields.enabled.default(true),
   enableEncryption: backupConfigFields.enableEncryption.default(false),
-  enableDedup: backupConfigFields.enableDedup.default(false),
+  // Omitted → resolved in the transform (see defaultEnableDedup).
+  enableDedup: backupConfigFields.enableDedup.optional(),
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
   bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
   runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
@@ -498,6 +500,16 @@ export const backupConfigSchema = backupConfigObjectSchema
       : isPeer
         ? true
         : Boolean(data.enableEncryption);
+    // An omitted flag takes the new-backup default, but never one the
+    // destination path would then reject.
+    const enableDedup =
+      data.enableDedup ??
+      (defaultEnableDedup({
+        sourceType: data.sourceType,
+        destinationKind: data.destinationKind,
+        isCopy,
+      }) &&
+        !dedupDestinationPathIssue(data.destinationKind, data.destinationPath));
     const deleteExtraneous =
       !isCopy &&
       data.sourceType === 'path' &&
@@ -506,7 +518,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       data.destinationKind !== 's3' &&
       data.destinationKind !== 'peer' &&
       !enableEncryption &&
-      !data.enableDedup &&
+      !enableDedup &&
       Boolean(data.deleteExtraneous);
     if (isCopy) {
       // Ignore every source field: the runner derives the transfer source from
@@ -527,6 +539,7 @@ export const backupConfigSchema = backupConfigObjectSchema
           data.destinationKind === 's3' ? data.destinationS3ProfileId || null : null,
         destinationPeerId: isPeer ? data.destinationPeerId || null : null,
         enableEncryption,
+        enableDedup,
         deleteExtraneous: false,
         instanceBackupPassphrase: null,
         dbEngine: null,
@@ -565,6 +578,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       destinationPeerId: isPeer ? data.destinationPeerId || null : null,
       // Instance archives use optional passphrase, never instance age keys / Bro encrypt
       enableEncryption,
+      enableDedup,
       deleteExtraneous,
       instanceBackupPassphrase: isInstance
         ? data.instanceBackupPassphrase ?? null

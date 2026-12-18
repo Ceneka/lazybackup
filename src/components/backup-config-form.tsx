@@ -71,6 +71,7 @@ import {
 } from "@/lib/backup/gfs-retention"
 import type { BackupFormData, SourceKind } from "@/lib/backup/form-payload"
 import { LINKED_COPY_SCHEDULE } from "@/lib/backup/linked-copy"
+import { defaultEnableDedup } from "@/lib/backup/dedup-default"
 import { useQuery } from "@tanstack/react-query"
 
 export type { SourceKind }
@@ -803,6 +804,13 @@ export function BackupConfigForm({
   const sourcePathMemory = useRef<Partial<Record<BackupFormData["sourceType"], string>>>({})
   const prePeerEncryption = useRef(false)
   const prePeerDedup = useRef(false)
+  // New backups follow the dedup default (see defaultEnableDedup) as the
+  // source type and endpoints change, until the operator ticks the box.
+  const dedupTouched = useRef(
+    mode === "edit" ||
+      isCopyMode ||
+      initialData.enableDedup !== defaultEnableDedup(initialData)
+  )
   const prePeerDeleteExtraneous = useRef(false)
   const formDataRef = useRef(formData)
   useEffect(() => {
@@ -1405,8 +1413,9 @@ export function BackupConfigForm({
       if (key === "enableEncryption" && value === true) {
         next.deleteExtraneous = false
       }
-      if (key === "enableDedup" && value === true) {
-        next.deleteExtraneous = false
+      if (key === "enableDedup") {
+        dedupTouched.current = true
+        if (value === true) next.deleteExtraneous = false
       }
       if (key === "sourceType" && value !== prev.sourceType) {
         rememberSourcePath(prev)
@@ -1467,8 +1476,17 @@ export function BackupConfigForm({
       ) {
         next.destinationPath = slugifyName(value)
       }
+      if (key === "sourceType" || key === "sourceKind" || key === "destinationKind") {
+        applyDedupDefault(next)
+      }
       return next
     })
+  }
+
+  function applyDedupDefault(next: BackupFormData) {
+    if (dedupTouched.current) return
+    next.enableDedup = defaultEnableDedup(next)
+    if (next.enableDedup) next.deleteExtraneous = false
   }
 
   function handleSwap() {
@@ -1481,7 +1499,7 @@ export function BackupConfigForm({
         prev.destinationKind === "peer" || prev.sourceKind === "git"
           ? "local"
           : prev.sourceKind
-      return {
+      const next: BackupFormData = {
         ...prev,
         sourceKind: prev.destinationKind,
         serverId: prev.destinationKind === "server" ? prev.destinationServerId : "",
@@ -1495,6 +1513,8 @@ export function BackupConfigForm({
         sourcePath: prev.destinationPath,
         destinationPath: prev.sourcePath,
       }
+      applyDedupDefault(next)
+      return next
     })
   }
 
@@ -3229,8 +3249,13 @@ export function defaultInstanceBackupFormData(): BackupFormData {
   }
 }
 
+/** Fill `enableDedup` with the new-backup default for this source/destination. */
+function withDefaultDedup(data: BackupFormData): BackupFormData {
+  return { ...data, enableDedup: defaultEnableDedup(data) }
+}
+
 export function defaultGitBackupFormData(gitRepoId: string): BackupFormData {
-  return {
+  return withDefaultDedup({
     ...defaultCreateFormData(),
     sourceKind: "git",
     sourceType: "git_repo",
@@ -3238,7 +3263,7 @@ export function defaultGitBackupFormData(gitRepoId: string): BackupFormData {
     sourcePath: "git-mirror",
     // Left empty so the repo-based unique suggestion runs on the create page.
     destinationPath: "",
-  }
+  })
 }
 
 /**
@@ -3251,7 +3276,7 @@ export function defaultPeerBackupFormData(
   friendName?: string
 ): BackupFormData {
   const name = friendName?.trim() ? `Backup to ${friendName.trim()}` : "Backup to a friend"
-  return {
+  return withDefaultDedup({
     ...defaultCreateFormData(),
     name,
     sourceKind: "local",
@@ -3264,7 +3289,7 @@ export function defaultPeerBackupFormData(
     enableEncryption: true,
     enableVersioning: true,
     enableFileRetention: false,
-  }
+  })
 }
 
 /** Starter recipes for empty-state deep links (`?recipe=`). */
@@ -3284,6 +3309,10 @@ export function isBackupRecipeId(value: string | null | undefined): value is Bac
 }
 
 export function recipeFormData(recipe: BackupRecipeId): BackupFormData {
+  return withDefaultDedup(recipeBaseFormData(recipe))
+}
+
+function recipeBaseFormData(recipe: BackupRecipeId): BackupFormData {
   switch (recipe) {
     case "server-path-local":
       return {

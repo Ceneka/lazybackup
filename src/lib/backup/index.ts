@@ -258,6 +258,17 @@ function expandLocalPath(dest: string): string {
   return assertLocalSourcePath(dest);
 }
 
+/**
+ * Top-level folder name for a path archive staged in a temp dir (server/S3 source).
+ * It must not depend on the random mkdtemp name: every tar header embeds it, so a
+ * per-run name changes every header and defeats dedup (and unchanged-upload skip).
+ */
+export function stableArchiveRootName(sourcePath: string, fallback: string): string {
+  const base = path.posix.basename(sourcePath.replace(/\\/g, '/').replace(/\/+$/, ''));
+  if (!base || base === '.' || base === '..' || /[\0]/.test(base)) return fallback;
+  return base;
+}
+
 function slugifyArchiveBase(name: string): string {
   const slug = name
     .trim()
@@ -2230,12 +2241,16 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         cleanupIdentity = cleanupKeyFile;
         pathTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-path-'));
         encryptTmpPaths.push(pathTmpDir);
-        localSourceDir = pathTmpDir;
+        localSourceDir = path.join(
+          pathTmpDir,
+          stableArchiveRootName(config.sourcePath, slugifyArchiveBase(config.name || 'backup'))
+        );
+        await fs.mkdir(localSourceDir, { recursive: true });
         await pullPathFromServer({
           ssh: sourceSsh,
           server: config.server,
           remotePath: config.sourcePath,
-          localDestination: pathTmpDir,
+          localDestination: localSourceDir,
           keyPath,
           excludePatterns,
           bandwidthLimitKbps,
@@ -2244,8 +2259,12 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       } else if (sourceKind === 's3' && s3SourceProfile) {
         pathTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-s3src-'));
         encryptTmpPaths.push(pathTmpDir);
-        localSourceDir = pathTmpDir;
-        await downloadPrefix(s3SourceProfile, normalizeS3Prefix(config.sourcePath), pathTmpDir, {
+        localSourceDir = path.join(
+          pathTmpDir,
+          stableArchiveRootName(config.sourcePath, slugifyArchiveBase(config.name || 'backup'))
+        );
+        await fs.mkdir(localSourceDir, { recursive: true });
+        await downloadPrefix(s3SourceProfile, normalizeS3Prefix(config.sourcePath), localSourceDir, {
           signal,
         });
       } else {

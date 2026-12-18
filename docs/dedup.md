@@ -1,6 +1,8 @@
 # Deduplicated storage
 
-Opt-in per backup with **Deduplicate storage** (API field `enableDedup`). Instead
+On by default for new backups (**Deduplicate storage**, API field `enableDedup`),
+except folders landing on a local or SSH destination, which keep the browsable
+hard-linked mirror; any backup can switch it on or off. Instead
 of writing a fresh copy of the archive on every run, LazyBackup splits the
 packed archive into content-defined chunks and stores each chunk once under
 `<destination>/.lazybackup-chunks/`. A run writes only the chunks that are not

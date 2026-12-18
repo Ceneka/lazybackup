@@ -11,6 +11,10 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- **Deduplicated storage is on by default for new backups** — Docker volumes, database dumps, Git mirrors and anything landing on S3 or Bro Space now start with **Deduplicate storage** ticked. Folders backed up to a local or SSH destination keep the browsable hard-linked mirror (dedup stays off there unless you tick it). Existing backups are unchanged, and API/MCP creates that omit `enableDedup` follow the same default.
+
 ### Fixed
 
 - **Server path backups without rsync on the source** (SCP fallback) no longer
