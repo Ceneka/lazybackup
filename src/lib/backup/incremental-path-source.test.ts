@@ -333,6 +333,38 @@ describe('server path source adapter', () => {
     ).rejects.toThrow('cancelled');
   });
 
+  test('probeGnuRemoteTools parses the output of its own command run by a real shell', async () => {
+    // Stub find/tar as shell functions so the real command text (marker order
+    // included) is executed; only the version strings are faked.
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-probe-'));
+    const file = path.join(dir, 'file.txt');
+    await fs.writeFile(file, 'x');
+    const runWith = (findVersion: string, tarVersion: string) =>
+      async (command: string) => {
+        const script =
+          `find() { echo '${findVersion}'; }; tar() { echo '${tarVersion}'; }; ${command}`;
+        const result = Bun.spawnSync(['sh', '-c', script], { stdout: 'pipe', stderr: 'pipe' });
+        return {
+          code: result.exitCode,
+          stdout: result.stdout.toString(),
+          stderr: result.stderr.toString(),
+        };
+      };
+    try {
+      const gnu = runWith('find (GNU findutils) 4.10.0', 'tar (GNU tar) 1.35');
+      expect(await probeGnuRemoteTools(gnu, dir)).toEqual({ ok: true });
+      expect(await probeGnuRemoteTools(gnu, file)).toMatchObject({ ok: false, kind: 'source' });
+      expect(
+        await probeGnuRemoteTools(runWith('BusyBox v1.37.0', 'tar (GNU tar) 1.35'), dir)
+      ).toMatchObject({ ok: false, reason: 'GNU findutils was not found (find --version)' });
+      expect(
+        await probeGnuRemoteTools(runWith('find (GNU findutils) 4.10.0', 'tar (busybox) 1.37.0'), dir)
+      ).toMatchObject({ ok: false, reason: 'GNU tar was not found (tar --version)' });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('buildFindPruneExpression only prunes exact equivalents', () => {
     const expr = buildFindPruneExpression([
       'skip/',

@@ -499,6 +499,7 @@ export type ServerPathSourceOptions = {
 
 const REMOTE_VERSION_SPLIT = '__LAZYBACKUP_VERSION_SPLIT__';
 const REMOTE_DIR_MARKER = '__LAZYBACKUP_SOURCE_IS_DIR__';
+const REMOTE_FIND_MARKER = '__LAZYBACKUP_FIND_VERSION__';
 export const MAX_REMOTE_LISTING_BYTES = 128 * 1024 * 1024;
 const MAX_TAR_STDERR_BYTES = 1024 * 1024;
 
@@ -528,7 +529,8 @@ export async function probeGnuRemoteTools(
   const dirProbe = remotePath
     ? `if test -d ${remotePathShellWord(remotePath)}; then printf '\\n${REMOTE_DIR_MARKER}\\n'; fi; `
     : '';
-  const command = `${dirProbe}printf '\\n${REMOTE_VERSION_SPLIT}\\n'; find --version 2>&1; tar --version 2>&1`;
+  // Output order: [dir marker] FIND marker, find --version, SPLIT, tar --version.
+  const command = `${dirProbe}printf '\\n${REMOTE_FIND_MARKER}\\n'; find --version 2>&1; printf '\\n${REMOTE_VERSION_SPLIT}\\n'; tar --version 2>&1`;
   let result: { code: number | null; stdout: string | Buffer; stderr: string };
   try {
     result = await exec(command, { signal });
@@ -542,9 +544,12 @@ export async function probeGnuRemoteTools(
       ? result.stdout
       : Buffer.from(result.stdout).toString('utf8');
   const splitAt = text.indexOf(REMOTE_VERSION_SPLIT);
-  const findPart = splitAt >= 0 ? text.slice(0, splitAt) : text;
+  const findMarkerAt = text.indexOf(REMOTE_FIND_MARKER);
+  const findStart = findMarkerAt >= 0 ? findMarkerAt + REMOTE_FIND_MARKER.length : 0;
+  const findPart =
+    splitAt >= 0 && splitAt >= findStart ? text.slice(findStart, splitAt) : text.slice(findStart);
   const tarPart = splitAt >= 0 ? text.slice(splitAt + REMOTE_VERSION_SPLIT.length) : '';
-  if (remotePath && !findPart.includes(REMOTE_DIR_MARKER)) {
+  if (remotePath && !text.includes(REMOTE_DIR_MARKER)) {
     return {
       ok: false,
       reason: 'source path is not a directory',
