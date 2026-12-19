@@ -12,7 +12,9 @@ RUN bun install --frozen-lockfile
 # Unit tests on Alpine/musl (same libc as the published image).
 FROM builder-dependencies AS test
 WORKDIR /app
-RUN apk add --no-cache openssh-client rsync git sqlite
+# GNU tar: incremental dedup tests build tar fixtures with --format=gnu, which
+# BusyBox tar rejects (real source servers need GNU tar for that path too).
+RUN apk add --no-cache openssh-client rsync git sqlite tar
 COPY . /app
 # The root run also picks up bro/ tests, which import LazyBro-only packages.
 RUN cd bro && bun install --frozen-lockfile
