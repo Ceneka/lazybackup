@@ -172,6 +172,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
 import { parseRsyncOutput } from '../utils/rsync-parser';
+import { mapWithConcurrency } from '@/lib/dedup/concurrency';
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
@@ -477,6 +478,9 @@ function assertHistoryArtifactRestorable(entry: {
   );
 }
 
+/** Concurrent scp processes in the rsync-less pull fallback (one SSH connection each). */
+export const SCP_FALLBACK_CONCURRENCY = 4;
+
 async function sshRshForIdentity(port: number, keyPath: string): Promise<string> {
   return formatRshArgument(await sshCliArgv({ port, keyPath }));
 }
@@ -544,7 +548,7 @@ async function pullPathFromServer(options: {
 
   let transferredFiles = 0;
   let totalSize = 0;
-  const scpPromises = [];
+  const scpJobs: Array<{ relative: string; remoteFilePath: string; localFilePath: string }> = [];
 
   for (const filePath of filesToCopy) {
     options.signal?.throwIfAborted();
@@ -565,22 +569,32 @@ async function pullPathFromServer(options: {
     await fs.mkdir(path.dirname(localFilePath), { recursive: true });
     const remoteFilePath = `${options.remotePath.replace(/\/+$/, '')}/${relative}`;
 
-    scpPromises.push(
-      runScp(
-        [...scpBase, `${remoteUserHost}:${remoteFilePath}`, localFilePath],
-        { signal: options.signal }
-      ).then(async () => {
-        const written = await fs.lstat(localFilePath);
-        if (written.isSymbolicLink()) {
-          throw new Error(`Refusing symlink created at destination: ${relative}`);
-        }
-        transferredFiles++;
-        totalSize += written.size;
-      })
-    );
+    scpJobs.push({ relative, remoteFilePath, localFilePath });
   }
 
-  await Promise.all(scpPromises);
+  // One scp (= one SSH connection) per file: keep only a few in flight. sshd's
+  // default MaxStartups (10:30:100) resets unauthenticated connections beyond
+  // 10, and OpenSSH >= 9.8 PerSourcePenalties then blocks this host entirely.
+  let failed = false;
+  await mapWithConcurrency(scpJobs, SCP_FALLBACK_CONCURRENCY, async (job) => {
+    if (failed) return;
+    options.signal?.throwIfAborted();
+    try {
+      await runScp(
+        [...scpBase, `${remoteUserHost}:${job.remoteFilePath}`, job.localFilePath],
+        { signal: options.signal }
+      );
+      const written = await fs.lstat(job.localFilePath);
+      if (written.isSymbolicLink()) {
+        throw new Error(`Refusing symlink created at destination: ${job.relative}`);
+      }
+      transferredFiles++;
+      totalSize += written.size;
+    } catch (err) {
+      failed = true;
+      throw err;
+    }
+  });
 
   return {
     method: 'scp',
