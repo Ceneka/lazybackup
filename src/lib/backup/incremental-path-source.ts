@@ -215,7 +215,22 @@ export type LocalPathSourceOptions = {
   rootPath: string;
   /** Injectable lstat seam (tests for listing races). */
   lstatImpl?: (target: string) => Promise<BigIntStats>;
+  /**
+   * Strict fetch (internal sources that must be copied exactly, e.g. the Git
+   * mirror): a file that vanishes before it is opened, or whose size or
+   * mtime/ctime changes while it is read, throws instead of being omitted or
+   * padded/truncated with a warning. Path backups keep the lenient policy.
+   */
+  strict?: boolean;
 };
+
+/** Thrown by strict local fetches when a file vanished or changed mid-read. */
+export class StrictSourceChangedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StrictSourceChangedError';
+  }
+}
 
 async function lstatBig(target: string): Promise<BigIntStats> {
   return fs.lstat(target, { bigint: true });
@@ -258,6 +273,7 @@ export function createLocalPathSourceAdapter(
 ): PathSourceAdapter {
   const rootPath = path.resolve(options.rootPath);
   const lstat = options.lstatImpl ?? lstatBig;
+  const strict = options.strict === true;
 
   return {
     kind: 'local',
@@ -325,6 +341,11 @@ export function createLocalPathSourceAdapter(
             stat = await lstat(fullPath);
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+              if (strict) {
+                throw new StrictSourceChangedError(
+                  `Source entry vanished while listing: ${relPath}`
+                );
+              }
               vanishedDuringListing += 1;
               continue;
             }
@@ -342,6 +363,11 @@ export function createLocalPathSourceAdapter(
               linkTarget = await fs.readlink(fullPath);
             } catch (error) {
               if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+                if (strict) {
+                  throw new StrictSourceChangedError(
+                    `Source entry vanished while listing: ${relPath}`
+                  );
+                }
                 vanishedDuringListing += 1;
                 continue;
               }
@@ -381,6 +407,11 @@ export function createLocalPathSourceAdapter(
             handle = await fs.open(fullPath, 'r');
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+              if (strict) {
+                throw new StrictSourceChangedError(
+                  `Source file vanished before it could be read: ${relPath}`
+                );
+              }
               vanished.push(relPath);
               continue;
             }
@@ -422,6 +453,11 @@ export function createLocalPathSourceAdapter(
                 remaining -= bytesRead;
                 yield Buffer.from(buffer.subarray(0, bytesRead));
               }
+              if (strict && remaining > 0) {
+                throw new StrictSourceChangedError(
+                  `Source file changed while being read: ${relPath} (shrank from ${entry.size} bytes)`
+                );
+              }
               if (remaining > 0) {
                 shrank = true;
                 let left = remaining;
@@ -435,6 +471,25 @@ export function createLocalPathSourceAdapter(
                 const probe = Buffer.alloc(1);
                 const { bytesRead } = await handle.read(probe, 0, 1, position);
                 if (bytesRead > 0) grew = true;
+              }
+              if (strict) {
+                if (grew) {
+                  throw new StrictSourceChangedError(
+                    `Source file changed while being read: ${relPath} (grew beyond ${entry.size} bytes)`
+                  );
+                }
+                // Same size but rewritten in place: compare the open fd's
+                // metadata before and after the read.
+                const after = await handle.stat({ bigint: true });
+                if (
+                  after.size !== stat.size ||
+                  after.mtimeNs !== stat.mtimeNs ||
+                  after.ctimeNs !== stat.ctimeNs
+                ) {
+                  throw new StrictSourceChangedError(
+                    `Source file changed while being read: ${relPath} (metadata changed)`
+                  );
+                }
               }
               if (shrank || grew) changed.push(relPath);
             } finally {

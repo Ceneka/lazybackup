@@ -29,6 +29,7 @@ import {
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
+import { landGitMirrorDedup } from '@/lib/backup/git-dedup-source';
 import { packLazybackupInstance } from '@/lib/backup/instance-export';
 import {
   archiveFileNameForDatabase,
@@ -1771,46 +1772,75 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const keyContent = repo.sshKeyId
         ? await resolvePrivateKeyForSshKeyId(repo.sshKeyId)
         : null;
-      const packed = await packGitMirror({
-        url: repo.url,
-        keyContent,
-        archiveBaseName: slugifyArchiveBase(repo.name || config.name || 'git-mirror'),
-        signal,
-      });
-      encryptTmpPaths.push(packed.tmpDir);
-      const gitSelfTest = packed.inspection.selfTest;
-      const selfTestLine = gitSelfTest ? formatArchiveSelfTest(gitSelfTest) : '';
+      const gitArchiveBase = slugifyArchiveBase(repo.name || config.name || 'git-mirror');
 
       let landed: LandLocalFileArtifactResult;
       let encrypted = false;
+      let refCount: number;
+      let mirrorLog: string | undefined;
+      let selfTestLine = '';
+      const extraGitLines: string[] = [];
       if (useDedup) {
+        // Deduplicated: list + stream the updated mirror as tar members while
+        // holding the mirror lock (no staged archive; unchanged files reused).
         signal.throwIfAborted();
-        const dedup = await landDedupArtifact({
-          localFilePath: packed.localPath,
-          archiveName: packed.archiveName,
-          destinationKind,
-          localDestination,
-          remoteDestination,
-          destinationServer: config.destinationServer,
-          destSsh,
-          s3DestProfile,
-          s3DestinationPrefix,
+        const gitDedup = await landGitMirrorDedup({
+          url: repo.url,
+          keyContent,
+          archiveBaseName: gitArchiveBase,
           configId: config.id,
-          destinationPath: config.destinationPath,
-          destinationPeer: config.destinationPeer,
-          peerPrefix: peerPrefix || '',
-          historyId,
-          encrypt: useEncryptedLand,
-          bandwidthLimitKbps,
+          destinationKey: incrementalDestinationKey(config),
           signal,
+          land: (input) =>
+            landDedupArtifact({
+              ...(input.kind === 'members'
+                ? { members: input.members }
+                : { localFilePath: input.localFilePath }),
+              archiveName: input.archiveName,
+              destinationKind,
+              localDestination,
+              remoteDestination,
+              destinationServer: config.destinationServer,
+              destSsh,
+              s3DestProfile,
+              s3DestinationPrefix,
+              configId: config.id,
+              destinationPath: config.destinationPath,
+              destinationPeer: config.destinationPeer,
+              peerPrefix: peerPrefix || '',
+              historyId,
+              encrypt: useEncryptedLand,
+              bandwidthLimitKbps,
+              signal,
+            }),
         });
+        const dedup = gitDedup.landed;
         landed = dedup;
         encrypted = useEncryptedLand;
+        refCount = gitDedup.refCount;
+        mirrorLog = gitDedup.mirrorLog;
+        if (gitDedup.incremental) {
+          extraGitLines.push('Archive built from mirror listing (tar-member-fastcdc-v1)');
+        } else if (gitDedup.inspection?.selfTest) {
+          selfTestLine = formatArchiveSelfTest(gitDedup.inspection.selfTest);
+        }
+        extraGitLines.push(...gitDedup.logLines);
         dedupRunStats = {
           packedSize: dedup.packedSize,
           newStoredBytes: dedup.stats.newStoredBytes,
         };
       } else {
+        const packed = await packGitMirror({
+          url: repo.url,
+          keyContent,
+          archiveBaseName: gitArchiveBase,
+          signal,
+        });
+        encryptTmpPaths.push(packed.tmpDir);
+        refCount = packed.refCount;
+        mirrorLog = packed.mirrorLog;
+        const gitSelfTest = packed.inspection.selfTest;
+        selfTestLine = gitSelfTest ? formatArchiveSelfTest(gitSelfTest) : '';
         let landPath = packed.localPath;
         let landName = packed.archiveName;
         let landSourceSha256: string | undefined;
@@ -1866,10 +1896,11 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       backupResult = {
         stdout: [
           `Git: ${repo.url}`,
-          `Refs: ${packed.refCount}`,
-          packed.mirrorLog || null,
+          `Refs: ${refCount}`,
+          mirrorLog || null,
           encrypted ? 'Encryption: age' : '',
           selfTestLine || null,
+          ...extraGitLines,
           landed.stdout,
         ]
           .filter(Boolean)

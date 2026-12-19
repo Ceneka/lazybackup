@@ -568,64 +568,80 @@ async function syncPersistentMirror(options: {
   };
 }
 
-export async function packGitMirror(options: {
+export type UpdatedGitMirror = {
+  /** Bare mirror directory (`…/mirror.git`); stable only while the callback runs. */
+  mirrorDir: string;
+  /** Persistent cache key (`sha256(normalized url)`), or null without a cache. */
+  cacheKey: string | null;
+  refCount: number;
+  mirrorReused: boolean;
+  mirrorLog: string;
+};
+
+export type GitMirrorSourceOptions = {
   url: string;
   keyContent?: string | null;
-  archiveBaseName: string;
-  /** Abort the clone/fetch/tar (run cancelled). */
+  /** Abort the clone/fetch (and whatever the callback does with the signal). */
   signal?: AbortSignal;
   /** Override the cache root (tests): undefined = env/data dir, null = no cache. */
   mirrorCacheDir?: string | null;
   /** Test seam for local-path remotes; defaults to parseGitUrl. */
   parseUrl?: (url: string) => ParsedGitUrl;
-}): Promise<GitMirrorPackResult> {
+};
+
+/**
+ * Update the mirror for `url` (persistent cache: incremental fetch; no cache:
+ * fresh clone into a temp dir) and run `fn` on it **while still holding the
+ * per-URL mirror lock**, so no other backup can fetch/repack/remove the shared
+ * mirror while `fn` reads it. Without a cache the clone lives in `scratchDir`
+ * when given (the caller removes it), otherwise in a temp dir removed after
+ * `fn` settles.
+ */
+export async function withUpdatedGitMirror<T>(
+  options: GitMirrorSourceOptions & { scratchDir?: string },
+  fn: (mirror: UpdatedGitMirror) => Promise<T>
+): Promise<T> {
   const parsed = (options.parseUrl ?? parseGitUrl)(options.url);
   if (parsed.scheme === 'ssh' && !options.keyContent?.trim()) {
     throw new Error('This Git URL needs an SSH key from Settings → SSH keys');
   }
-
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-git-'));
-  const archiveName = `${options.archiveBaseName.replace(/\.tar\.gz$/i, '')}.tar.gz`;
-  const localPath = path.join(tmpDir, archiveName);
-
   const { env, cleanup } = await prepareGitEnv(parsed, options.keyContent);
-
   try {
     options.signal?.throwIfAborted();
     const cacheRoot = resolveMirrorCacheRoot(options.mirrorCacheDir);
 
     if (!cacheRoot) {
-      const mirrorDir = path.join(tmpDir, 'mirror.git');
-      await runGit(['clone', '--mirror', '--quiet', parsed.url, mirrorDir], {
-        env,
-        timeoutMs: gitCallTimeout('clone'),
-        signal: options.signal,
-      });
-      const refCount = await countRefs(mirrorDir, env, options.signal);
-      options.signal?.throwIfAborted();
-      const inspection = await packGitMirrorTar({
-        mirrorDir,
-        outputPath: localPath,
-        archiveName,
-        signal: options.signal,
-      });
-      return {
-        localPath,
-        archiveName,
-        tmpDir,
-        refCount,
-        inspection,
-        mirrorReused: false,
-        mirrorLog: 'Git mirror: fresh clone (no persistent cache)',
-      };
+      const ownScratch = options.scratchDir
+        ? null
+        : await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-git-'));
+      const scratch = options.scratchDir ?? ownScratch!;
+      try {
+        const mirrorDir = path.join(scratch, 'mirror.git');
+        await runGit(['clone', '--mirror', '--quiet', parsed.url, mirrorDir], {
+          env,
+          timeoutMs: gitCallTimeout('clone'),
+          signal: options.signal,
+        });
+        const refCount = await countRefs(mirrorDir, env, options.signal);
+        options.signal?.throwIfAborted();
+        return await fn({
+          mirrorDir,
+          cacheKey: null,
+          refCount,
+          mirrorReused: false,
+          mirrorLog: 'Git mirror: fresh clone (no persistent cache)',
+        });
+      } finally {
+        if (ownScratch) await fs.rm(ownScratch, { recursive: true, force: true }).catch(() => {});
+      }
     }
 
     const key = gitMirrorCacheKey(parsed.url);
     const keyDir = path.join(cacheRoot, key);
     const mirrorDir = path.join(keyDir, 'mirror.git');
     const markerPath = path.join(keyDir, MIRROR_INCOMPLETE_MARKER);
-    const synced = await withGitMirrorLock(key, async () => {
-      const result = await syncPersistentMirror({
+    return await withGitMirrorLock(key, async () => {
+      const synced = await syncPersistentMirror({
         mirrorDir,
         keyDir,
         markerPath,
@@ -634,15 +650,44 @@ export async function packGitMirror(options: {
         signal: options.signal,
       });
       options.signal?.throwIfAborted();
-      const inspection = await packGitMirrorTar({
-        mirrorDir,
-        outputPath: localPath,
-        archiveName,
-        signal: options.signal,
-      });
-      return { ...result, inspection };
+      return fn({ mirrorDir, cacheKey: key, ...synced });
     });
+  } finally {
+    await cleanup?.();
+  }
+}
 
+/** Archive file name used for Git mirror backups (`<base>.tar.gz`). */
+export function gitMirrorArchiveName(archiveBaseName: string): string {
+  return `${archiveBaseName.replace(/\.tar\.gz$/i, '')}.tar.gz`;
+}
+
+export async function packGitMirror(
+  options: GitMirrorSourceOptions & { archiveBaseName: string }
+): Promise<GitMirrorPackResult> {
+  // Validate before creating the temp dir (same error as before).
+  const parsed = (options.parseUrl ?? parseGitUrl)(options.url);
+  if (parsed.scheme === 'ssh' && !options.keyContent?.trim()) {
+    throw new Error('This Git URL needs an SSH key from Settings → SSH keys');
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-git-'));
+  const archiveName = gitMirrorArchiveName(options.archiveBaseName);
+  const localPath = path.join(tmpDir, archiveName);
+
+  try {
+    const synced = await withUpdatedGitMirror(
+      { ...options, scratchDir: tmpDir },
+      async (mirror) => {
+        const inspection = await packGitMirrorTar({
+          mirrorDir: mirror.mirrorDir,
+          outputPath: localPath,
+          archiveName,
+          signal: options.signal,
+        });
+        return { ...mirror, inspection };
+      }
+    );
     return {
       localPath,
       archiveName,
@@ -655,7 +700,5 @@ export async function packGitMirror(options: {
   } catch (error) {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     throw error instanceof Error ? error : new Error(String(error));
-  } finally {
-    await cleanup?.();
   }
 }

@@ -65,6 +65,13 @@ export type CreateIncrementalPathProducerOptions = {
   sourcePath?: string;
   bandwidthLimitKbps?: number | null;
   catalog?: DedupCatalogLocationOptions;
+  /**
+   * Strict mode for internal sources that must be copied exactly (the Git
+   * mirror): any entry that vanished, changed since listing or while being
+   * read, or could not be stored (special files) fails the run instead of
+   * being skipped/padded with a warning. Path backups keep the lenient policy.
+   */
+  strict?: boolean;
 };
 
 export type IncrementalDestinationConfig = {
@@ -206,6 +213,11 @@ export function createIncrementalPathProducer(
   let hardlinkedFiles = 0;
   let catalogForCommit: DedupCatalog | null = null;
 
+  const strict = options.strict === true;
+  const strictFail = (message: string): never => {
+    throw new Error(`Incremental source (strict): ${message}`);
+  };
+
   const addWarning = (message: string): void => {
     warnings.push(
       message.startsWith('Incremental source:') ? message : `Incremental source: ${message}`
@@ -256,6 +268,12 @@ export function createIncrementalPathProducer(
 
     const listing = options.listing;
     const vanishedDuringListing = listing.vanishedDuringListing ?? 0;
+    if (vanishedDuringListing > 0 && strict) {
+      strictFail(`${vanishedDuringListing} entries vanished during listing`);
+    }
+    if (listing.skippedSpecial > 0 && strict) {
+      strictFail(`${listing.skippedSpecial} special files (socket/fifo/device) cannot be stored`);
+    }
     if (vanishedDuringListing > 0) {
       addWarning(`${vanishedDuringListing} entries vanished during listing; skipped`);
     }
@@ -365,6 +383,7 @@ export function createIncrementalPathProducer(
         while (true) {
           const next = await peekFetch();
           if (next.done) {
+            if (strict) strictFail(`${entry.relPath} is missing (not present in the fetched stream)`);
             missingFromStream.set(entry.relPath, 'not present in the fetched stream');
             nextFetchIndex += 1;
             break;
@@ -382,6 +401,7 @@ export function createIncrementalPathProducer(
             );
           }
           if (itemIndex > nextFetchIndex) {
+            if (strict) strictFail(`${entry.relPath} is missing (not present in the fetched stream)`);
             missingFromStream.set(entry.relPath, 'not present in the fetched stream');
             nextFetchIndex += 1;
             break;
@@ -389,6 +409,7 @@ export function createIncrementalPathProducer(
           peeked = null;
           nextFetchIndex += 1;
           if (item.kind === 'missing') {
+            if (strict) strictFail(`${entry.relPath} is missing (${item.reason})`);
             missingFromStream.set(entry.relPath, item.reason);
           } else {
             fetched = item;
@@ -401,6 +422,9 @@ export function createIncrementalPathProducer(
         const actual = fetched.kind === 'file' ? fetched.entry : listed;
         const actualSize = actual.size;
         const metadataChanged = !fetchedMetadataMatches(listed, actual);
+        if (strict && metadataChanged) {
+          strictFail(`${entry.relPath} changed after it was listed`);
+        }
         const tarEntry: TarEntry = {
           relPath: listed.relPath,
           type: 'f',
@@ -440,6 +464,9 @@ export function createIncrementalPathProducer(
             })),
           };
         }
+        if (strict && (streamMismatch || actualSize !== listed.size)) {
+          strictFail(`${entry.relPath} changed while being read`);
+        }
         if (streamMismatch) {
           producerChanged.set(entry.relPath, 'content changed');
         } else if (actualSize !== listed.size) {
@@ -472,6 +499,12 @@ export function createIncrementalPathProducer(
       ctx.signal.throwIfAborted();
       const adapterChanged = new Set(fetchCompletion.summary?.changedPaths ?? []);
       const vanished = new Set(fetchCompletion.summary?.vanishedPaths ?? []);
+      if (strict && (adapterChanged.size > 0 || vanished.size > 0)) {
+        const first = [...vanished, ...adapterChanged][0];
+        strictFail(
+          `${vanished.size} files vanished and ${adapterChanged.size} changed while being read (first: ${first})`
+        );
+      }
       const allChanged = new Set([...adapterChanged, ...producerChanged.keys()]);
       for (const relPath of allChanged) {
         delete nextFiles[relPath];

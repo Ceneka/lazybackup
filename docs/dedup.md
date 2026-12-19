@@ -116,6 +116,23 @@ a geometric progression instead of a full `git gc` repack. Deleting a Git
 repository or changing its URL removes the cached mirror; manually deleting
 the cache directory is always safe (the next run re-clones).
 
+With dedup enabled, the updated mirror is not packed into a temporary
+`.tar.gz`: it is listed and streamed as tar members (`tar-member-fastcdc-v1`,
+root `mirror.git/`, same archive name) through the incremental source producer,
+while the mirror lock is held for the whole update + listing + read + upload
+(other backups of the same URL wait). Files whose metadata matches the local
+catalog (`sourceKind` `git`, source path = the mirror directory) are reused
+without being read, so old packfiles that the geometric repack leaves alone
+cost nothing after the first run. The mirror is read in **strict** mode: a file
+that vanishes, or changes after it was listed or while it is read, fails the
+run (`Git mirror changed while it was being backed up: …`) instead of being
+skipped or padded. The materialized archive is the same `mirror.git/`-rooted
+`.tar.gz`, so restores and downloads are unchanged. The first deduplicated Git
+run after this change uploads mostly new chunks once (the chunker changes from
+`fastcdc-gear32-v1`); older manifests stay restorable. A mirror that cannot be
+listed (a ref name that is not valid UTF-8) falls back to the staged archive
+with `Incremental source listing unavailable: …; using full transfer`.
+
 Dedup matters here because the chunker sees the uncompressed tar stream, whose
 bytes include the pack files: rewriting a pack changes many chunks. Benchmark
 (`scripts/bench-git-mirror-dedup.ts`, real LazyBackup history, 11 consecutive
@@ -374,8 +391,11 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   than upload speed (streaming paces the dump to the upload and to the
   bandwidth limit, keeping the source transaction open longer). Every run logs
   the decision (`Deduplicated landing: streaming …` / `… staging …`);
-  `DEDUP_ARCHIVE_STAGING=stream|stage` forces either mode. Git mirrors, S3
-  sources, path fallbacks and linked copies still stage their archive.
+  `DEDUP_ARCHIVE_STAGING=stream|stage` forces either mode. Git mirrors and
+  local/SSH path sources are streamed as tar members (only new or changed
+  files are read; the Git mirror itself lives in the instance data dir, not in
+  the temp dir). S3 sources, path fallbacks and linked copies still stage
+  their archive.
 - **Single writer:** only one LazyBackup instance may own a destination base
   (the same rule as every other backup). Two instances sharing a base can
   delete each other's packs during GC.
