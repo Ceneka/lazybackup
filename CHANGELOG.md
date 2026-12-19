@@ -11,9 +11,14 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
-### Changed
+## [0.9.1] - 2026-12-19
 
-- **Deduplicated storage is on by default for new backups** — Docker volumes, database dumps, Git mirrors and anything landing on S3 or Bro Space now start with **Deduplicate storage** ticked. Folders backed up to a local or SSH destination keep the browsable hard-linked mirror (dedup stays off there unless you tick it). Existing backups are unchanged, and API/MCP creates that omit `enableDedup` follow the same default.
+### Added
+
+- **Warning for native database dumps on this host** — the backup form now
+  explains that the official image ships without `pg_dump`/`mysqldump`, and
+  suggests adding the machine as an SSH server (its LAN IP or `172.17.0.1`, not
+  `localhost`) and using it as the source.
 
 ### Fixed
 
@@ -28,6 +33,22 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 - **Validate** now checks that a server source path is readable by the
   server's SSH user, not just that it exists, and expands `~/…` like the
   transfer does.
+- **SCP fallback no longer floods the source's sshd** — the rsync-less pull
+  copied every file at once, one SSH connection each, so `MaxStartups` and
+  OpenSSH 9.8+ `PerSourcePenalties` reset the connections and blocked this
+  host for a while (`kex_exchange_identification: Connection reset by peer`).
+  It now copies at most 4 files at a time and stops at the first error.
+
+### Changed
+
+- **Incremental deduplicated folder backups** — deduplicated path backups from
+  this host or an SSH source now read only new or changed files and stream them
+  into the chunk store, with no temporary copy of the folder and no temporary
+  archive. SSH sources need GNU find and GNU tar; otherwise the run says so and
+  uses the previous full transfer.
+- **Deduplicated storage is on by default for new backups** — Docker volumes, database dumps, Git mirrors and anything landing on S3 or Bro Space now start with **Deduplicate storage** ticked. Folders backed up to a local or SSH destination keep the browsable hard-linked mirror (dedup stays off there unless you tick it). Existing backups are unchanged, and API/MCP creates that omit `enableDedup` follow the same default.
+- **Dependencies** — minor and patch updates to the AWS S3 SDK, the MCP server
+  SDK, SimpleWebAuthn, lucide-react and LazyBro/landing packages.
 
 ## [0.9.0] - 2026-12-17
 
@@ -1077,7 +1098,7 @@ optional `remote_exec`.
    ignored) and opens a GitHub Release from that changelog section. Landing
    `/changelog` syncs on the next landing build.
 
-[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.9.1...HEAD
 [0.2.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.0
 [0.2.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.1
 [0.2.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.2
@@ -1100,3 +1121,4 @@ optional `remote_exec`.
 [0.8.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.8.0
 [0.8.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.8.1
 [0.9.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.9.0
+[0.9.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.9.1
