@@ -41,7 +41,7 @@ versioning, history) works unchanged.
   `tar -cf - -T -` fetch); otherwise the run logs `Incremental source listing
   unavailable (needs GNU find and tar): …; streaming a full tar from the source
   (no temporary copy)` and uses the **full-tar fallback** described below. S3
-  sources keep the classic temp-dir + tar path.
+  path sources are incremental too (see **S3 sources** below).
   The per-backup catalog lives on this host at
   `<instanceDataDir>/cache/dedup-catalog/<configId>.json.gz` (reset when the
   destination, archive root, chunker, chunk key, source identity or exclude
@@ -102,6 +102,38 @@ versioning, history) works unchanged.
   entries that vanish between readdir and lstat with a warning count, and
   hardlinked regular files are dereferenced and stored as separate files (the
   log prints `Hardlinks stored as separate files: N` when N > 0).
+- **S3 sources:** a deduplicated path backup from an S3 prefix lists the
+  prefix with ListObjectsV2 (key, size, ETag, LastModified) and builds the same
+  tree the classic download did: keys are mapped exactly like the old
+  download (folder markers ending in `/` skipped, empty/`.` segments
+  collapsed, `..` escapes refused; a key that is both an object and a folder
+  fails the run; when two keys map to one path the last listed key wins, as
+  before, with a note in the log). Exclude patterns use the same
+  rsync-compatible matcher as local/SSH sources (the old S3 path passed them
+  to GNU tar `--exclude`, whose glob rules differ slightly: `*` crosses `/`
+  there and patterns match any trailing path). Directories are synthesized
+  from the key prefixes. Headers are deterministic: files `0644`, folders
+  `0755`, uid/gid 0, empty user/group names, mtime = LastModified seconds (a
+  folder takes the newest mtime of its included descendants), and the archive
+  root keeps the classic name, so restores are unchanged. Objects whose size,
+  ETag and LastModified match the catalog (and whose chunks are all present)
+  are reused without a GetObject; the rest are read with
+  `GetObject IfMatch: <listed ETag>` and streamed as tar members — no temp
+  folder, no temp archive. An object that changed after the listing (412) is
+  backed up as it is now (the header comes from the response), warned and left
+  out of the catalog so the next run reads it again; an object deleted after
+  the listing (404) is skipped with a capped warning; any other S3 error, or a
+  body that does not match its Content-Length, fails the run. Small objects
+  (≤ 4 MiB) are prefetched with up to 3 requests in flight (plus the object
+  being streamed) and at most 32 MiB buffered in memory, keeping archive order;
+  larger objects stream when their turn comes. The catalog identity is
+  `sourceKind` `s3`, `sourceServerId` = profile id + endpoint + bucket, the
+  normalized prefix and the excludes, so moving the profile to another bucket
+  resets it. The log shows `S3 source listing: N objects, M included (bytes),
+  K excluded by patterns` plus the usual `Incremental source: …` line.
+  Prefixes with more than 1,000,000 objects fall back to the classic staged
+  transfer (`Incremental source listing unavailable: …; using full
+  transfer`), as do linked copies whose source is an S3 tree.
 - **Encryption:** compatible. Each chunk blob is age-encrypted with the active
   vault key and recovery recipients, and each pack index is age-encrypted to the
   same recipients (offsets/lengths reveal chunk boundaries). Restore decrypts
@@ -424,7 +456,8 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   files are read; the Git mirror itself lives in the instance data dir, not in
   the temp dir); when the listing is unavailable, local/SSH path sources
   stream one full `tar -cf -` instead (full-tar fallback, no staging). S3
-  sources and archive linked copies still stage their archive.
+  path sources stream changed objects as members too; archive linked copies
+  still stage their archive.
 - **Single writer:** only one LazyBackup instance may own a destination base
   (the same rule as every other backup). Two instances sharing a base can
   delete each other's packs during GC.

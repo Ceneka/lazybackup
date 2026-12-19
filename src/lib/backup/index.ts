@@ -21,6 +21,12 @@ import {
   type PathSourceAdapter,
   type PathSourceListing,
 } from '@/lib/backup/incremental-path-source';
+import {
+  createS3PathSourceAdapter,
+  s3SourceCatalogServerId,
+  type S3PathSourceListing,
+} from '@/lib/backup/s3-path-source';
+import { normalizeS3ProfileFields } from '@/lib/s3/normalize';
 import { configHasDedupHistory } from '@/lib/backup/dedup-history';
 import {
   isChunkManifestArtifactPath,
@@ -72,6 +78,7 @@ import { downloadPeerObject } from '@/lib/peer/client';
 import { assertFileSha256 } from '@/lib/peer/digest';
 import {
   downloadFile,
+  acquireS3Client,
   downloadPrefix,
   formatS3ArtifactPath,
   parseS3ArtifactPath,
@@ -2457,9 +2464,99 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let incrementalHandled = false;
       let fallbackLog = '';
 
+      // Land an incremental member stream (local/server/S3 path sources): the
+      // producer reuses catalogued files and fetches only the rest; the catalog
+      // is committed only after the manifest landed.
+      const landIncrementalPathMembers = async (input: {
+        adapter: PathSourceAdapter;
+        listing: PathSourceListing;
+        rootName: string;
+        archiveName: string;
+        catalogSourceKind: string;
+        catalogSourceServerId: string | null;
+        catalogSourcePath: string;
+        headerLines: string[];
+      }): Promise<void> => {
+        const incremental = createIncrementalPathProducer({
+          configId: config.id,
+          rootName: input.rootName,
+          destinationKey: incrementalDestinationKey(config),
+          adapter: input.adapter,
+          listing: input.listing,
+          excludePatterns,
+          sourceKind: input.catalogSourceKind,
+          sourceServerId: input.catalogSourceServerId,
+          sourcePath: input.catalogSourcePath,
+          bandwidthLimitKbps,
+        });
+        const dedup = await landDedupArtifact({
+          members: incremental.factory,
+          archiveName: input.archiveName,
+          destinationKind,
+          localDestination,
+          remoteDestination,
+          destinationServer: config.destinationServer,
+          destSsh,
+          s3DestProfile,
+          s3DestinationPrefix,
+          configId: config.id,
+          destinationPath: config.destinationPath,
+          destinationPeer: config.destinationPeer,
+          peerPrefix: peerPrefix || '',
+          historyId,
+          encrypt: useEncryptedLand,
+          bandwidthLimitKbps,
+          signal,
+        });
+        const catalogWarning = await incremental
+          .commitCatalog()
+          .catch((error: unknown) =>
+            `Incremental catalog write failed: ${
+              error instanceof Error ? error.message : String(error)
+            }`
+          );
+        const landed = dedup;
+        dedupRunStats = {
+          packedSize: dedup.packedSize,
+          newStoredBytes: dedup.stats.newStoredBytes,
+        };
+        if (landed.cleanupDestIdentity) {
+          cleanupDestIdentity = landed.cleanupDestIdentity;
+        }
+        destSsh = landed.destSsh;
+        usedMethod = `path-${landed.usedMethod}${useEncryptedLand ? '-age' : ''}`;
+        artifactPath = landed.artifactPath;
+        mailboxPending = Boolean(landed.mailboxPending);
+        artifactSha256 = landed.artifactSha256;
+        landProvenance = landProvenanceOf(landed);
+        if (sourceKind === 'server' && destinationKind === 'server') {
+          transferMode = 'relay';
+          transferModeReason = S2S_RELAY_REASON_DEDUP;
+        }
+        backupResult = {
+          stdout: [
+            transferModeReason
+              ? transferModeSummary('relay', transferModeReason)
+              : '',
+            useEncryptedLand ? `Encryption: age` : '',
+            ...input.headerLines,
+            'Archive built from source listing (tar-member-fastcdc-v1)',
+            catalogWarning || '',
+            landed.stdout,
+            // Repeat at the end: the 512 KiB log cap keeps the tail only.
+            transferModeReason
+              ? transferModeSummary('relay', transferModeReason)
+              : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          stderr: '',
+        };
+      };
+
       // Deduplicated local/server path backups transmit only new/changed files
       // and build the tar stream from a deterministic member producer (no
-      // full-tree temp dir or archive file). S3 sources keep the temp-dir path.
+      // full-tree temp dir or archive file). S3 sources have their own adapter below.
       if (
         useDedup &&
         sourceType === 'path' &&
@@ -2552,81 +2649,80 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
                 config.linkedCopy?.parentDestinationPath ?? config.sourcePath
               )
             : normalizeIncrementalSourcePath(sourceKind, config.sourcePath);
-          const incremental = createIncrementalPathProducer({
-            configId: config.id,
-            rootName,
-            destinationKey: incrementalDestinationKey(config),
+          await landIncrementalPathMembers({
             adapter,
             listing,
-            excludePatterns,
-            sourceKind: catalogSourceKind,
-            sourceServerId: catalogSourceServerId,
-            sourcePath: catalogSourcePath,
-            bandwidthLimitKbps,
-          });
-          const dedup = await landDedupArtifact({
-            members: incremental.factory,
+            rootName,
             archiveName,
-            destinationKind,
-            localDestination,
-            remoteDestination,
-            destinationServer: config.destinationServer,
-            destSsh,
-            s3DestProfile,
-            s3DestinationPrefix,
-            configId: config.id,
-            destinationPath: config.destinationPath,
-            destinationPeer: config.destinationPeer,
-            peerPrefix: peerPrefix || '',
-            historyId,
-            encrypt: useEncryptedLand,
-            bandwidthLimitKbps,
-            signal,
+            catalogSourceKind,
+            catalogSourceServerId,
+            catalogSourcePath,
+            headerLines: [],
           });
-          const catalogWarning = await incremental
-            .commitCatalog()
-            .catch((error: unknown) =>
-              `Incremental catalog write failed: ${
-                error instanceof Error ? error.message : String(error)
-              }`
-            );
-          const landed = dedup;
-          dedupRunStats = {
-            packedSize: dedup.packedSize,
-            newStoredBytes: dedup.stats.newStoredBytes,
-          };
-          if (landed.cleanupDestIdentity) {
-            cleanupDestIdentity = landed.cleanupDestIdentity;
-          }
-          destSsh = landed.destSsh;
-          usedMethod = `path-${landed.usedMethod}${useEncryptedLand ? '-age' : ''}`;
-          artifactPath = landed.artifactPath;
-          mailboxPending = Boolean(landed.mailboxPending);
-          artifactSha256 = landed.artifactSha256;
-          landProvenance = landProvenanceOf(landed);
-          if (sourceKind === 'server' && destinationKind === 'server') {
-            transferMode = 'relay';
-            transferModeReason = S2S_RELAY_REASON_DEDUP;
-          }
-          backupResult = {
-            stdout: [
-              transferModeReason
-                ? transferModeSummary('relay', transferModeReason)
-                : '',
-              useEncryptedLand ? `Encryption: age` : '',
-              'Archive built from source listing (tar-member-fastcdc-v1)',
-              catalogWarning || '',
-              landed.stdout,
-              // Repeat at the end: the 512 KiB log cap keeps the tail only.
-              transferModeReason
-                ? transferModeSummary('relay', transferModeReason)
-                : '',
-            ]
-              .filter(Boolean)
-              .join('\n'),
-            stderr: '',
-          };
           incrementalHandled = true;
+        }
+      }
+
+      // Deduplicated path backups from an S3 prefix: list the prefix, reuse
+      // catalogued objects (size + ETag + LastModified) and stream only new or
+      // changed objects from GetObject as tar members (no temp tree/archive).
+      // Linked copies keep the classic path (step 4 of the streaming plan).
+      if (
+        !incrementalHandled &&
+        useDedup &&
+        sourceType === 'path' &&
+        sourceKind === 's3' &&
+        s3SourceProfile &&
+        !config.copyOfConfigId
+      ) {
+        signal.throwIfAborted();
+        const archiveBase = slugifyArchiveBase(config.name || 'backup');
+        const archiveName = `${archiveBase}.tar.gz`;
+        const rootName = stableArchiveRootName(config.sourcePath, archiveBase);
+        const normalizedSourceProfile = normalizeS3ProfileFields(s3SourceProfile);
+        const sourcePrefix = normalizeS3Prefix(config.sourcePath);
+        const lease = await acquireS3Client(normalizedSourceProfile);
+        try {
+          const adapter = createS3PathSourceAdapter({
+            client: lease.client,
+            bucket: normalizedSourceProfile.bucket,
+            prefix: sourcePrefix,
+          });
+          let listing: S3PathSourceListing | null = null;
+          try {
+            listing = await adapter.list({ excludePatterns, signal });
+            signal.throwIfAborted();
+          } catch (error) {
+            signal.throwIfAborted();
+            if (error instanceof IncrementalSourceFallbackError) {
+              fallbackLog = `Incremental source listing unavailable: ${error.reason}; using full transfer`;
+            } else {
+              throw error;
+            }
+          }
+          if (listing) {
+            await landIncrementalPathMembers({
+              adapter,
+              listing,
+              rootName,
+              archiveName,
+              catalogSourceKind: 's3',
+              catalogSourceServerId: s3SourceCatalogServerId({
+                profileId: config.sourceS3ProfileId ?? config.sourceS3Profile?.id ?? null,
+                endpoint: normalizedSourceProfile.endpoint,
+                bucket: normalizedSourceProfile.bucket,
+              }),
+              catalogSourcePath: normalizeIncrementalSourcePath('s3', sourcePrefix || '/'),
+              headerLines: [
+                `S3 source: ${formatS3ArtifactPath(normalizedSourceProfile.bucket, sourcePrefix)}`,
+                `S3 source listing: ${listing.objectCount} objects, ${listing.objectCount - listing.excludedCount} included (${listing.includedBytes} bytes), ${listing.excludedCount} excluded by patterns`,
+                ...listing.notes,
+              ],
+            });
+            incrementalHandled = true;
+          }
+        } finally {
+          lease.release();
         }
       }
 

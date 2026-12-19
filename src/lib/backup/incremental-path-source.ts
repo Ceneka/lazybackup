@@ -69,7 +69,7 @@ export type PathSourceFetchOptions = {
 };
 
 export type PathSourceAdapter = {
-  readonly kind: 'local' | 'server';
+  readonly kind: 'local' | 'server' | 's3';
   list(options?: {
     excludePatterns?: readonly string[];
     signal?: AbortSignal;
@@ -179,7 +179,7 @@ function tooManyEntriesError(): IncrementalSourceFallbackError {
 
 const MAX_WARNING_NAMES = 20;
 
-function emitFetchWarnings(
+export function emitFetchWarnings(
   summary: Pick<PathSourceFetchSummary, 'vanishedPaths' | 'changedPaths'>,
   onWarning?: (message: string) => void
 ): void {

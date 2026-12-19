@@ -144,12 +144,25 @@ export type S3ObjectInfo = {
   key: string;
   size: number;
   lastModifiedMs: number;
+  /** ETag as listed (quoted, as the provider returned it); empty when absent. */
+  etag?: string;
 };
 
-async function listObjectsUnderPrefixWithClient(
-  client: S3Client,
+/** Minimal client surface used by the listing helper (tests pass a fake). */
+export type S3SendClient = {
+  send(command: any, options?: { abortSignal?: AbortSignal }): Promise<any>;
+};
+
+/**
+ * List every object under `prefix/` (folder markers ending in `/` skipped).
+ * Shared by `downloadPrefix` and the incremental S3 path source so both see
+ * the same tree.
+ */
+export async function listObjectsUnderPrefixWithClient(
+  client: S3SendClient,
   bucket: string,
-  prefix: string
+  prefix: string,
+  options?: { signal?: AbortSignal }
 ): Promise<S3ObjectInfo[]> {
   const normalized = normalizeS3Prefix(prefix);
   const listPrefix = normalized ? `${normalized}/` : '';
@@ -157,12 +170,14 @@ async function listObjectsUnderPrefixWithClient(
 
   let continuationToken: string | undefined;
   do {
+    options?.signal?.throwIfAborted();
     const result = await client.send(
       new ListObjectsV2Command({
         Bucket: bucket,
         Prefix: listPrefix,
         ContinuationToken: continuationToken,
-      })
+      }),
+      options?.signal ? { abortSignal: options.signal } : undefined
     );
     for (const obj of result.Contents || []) {
       if (!obj.Key || obj.Key.endsWith('/')) continue;
@@ -170,6 +185,7 @@ async function listObjectsUnderPrefixWithClient(
         key: obj.Key,
         size: obj.Size ?? 0,
         lastModifiedMs: obj.LastModified?.getTime() ?? 0,
+        etag: obj.ETag ?? '',
       });
     }
     continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
