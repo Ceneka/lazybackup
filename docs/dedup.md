@@ -359,6 +359,23 @@ daily run adds about 3 objects (one pack, its index, the manifest).
 
 ## Operational notes
 
+- **Temp space:** packs are built in the host temp dir (`os.tmpdir()`,
+  `lazybackup-dedup-land-*`), at most ~2 packs at a time (~34 MiB). Docker
+  volume and database backups **stream** the producer's gzip output (the
+  alpine `tar czf -`, `pg_dump | gzip`, `mysqldump | gzip`, the SQLite
+  snapshot's gzip) straight into the chunker, so no full `.tar.gz`/`.sql.gz`
+  is written to the temp dir (a SQLite source still needs its database-sized
+  snapshot). The stream only counts as complete once the producer exited 0
+  (for remote dumps, the pipeline status covers the dump stage) and the
+  archive self-test passed; otherwise the run fails before the manifest is
+  written and the uploaded packs are swept by GC. When the temp dir has at
+  least max(2 × the backup's last successful run, that size + 1 GiB) free, the
+  archive is staged first instead, so the dump finishes at source speed rather
+  than upload speed (streaming paces the dump to the upload and to the
+  bandwidth limit, keeping the source transaction open longer). Every run logs
+  the decision (`Deduplicated landing: streaming …` / `… staging …`);
+  `DEDUP_ARCHIVE_STAGING=stream|stage` forces either mode. Git mirrors, S3
+  sources, path fallbacks and linked copies still stage their archive.
 - **Single writer:** only one LazyBackup instance may own a destination base
   (the same rule as every other backup). Two instances sharing a base can
   delete each other's packs during GC.

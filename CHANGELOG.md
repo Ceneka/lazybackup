@@ -13,6 +13,9 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ### Changed
 
+- **Deduplicated Docker volume and database backups no longer need temp space for the whole archive** — the dump or volume tar is streamed straight into the chunk store, so the host only needs room for a couple of ~16 MiB packs instead of the full compressed archive in `/tmp` (local destinations had lost their direct write when dedup became the default). When `/tmp` clearly has room, the archive is still staged first so the dump finishes faster; each run logs which mode it used, and `DEDUP_ARCHIVE_STAGING=stream|stage` forces one.
+- **Incremental deduplicated folder backups** — deduplicated path backups from this host or an SSH source now read only new or changed files and stream them into the chunk store, with no temporary copy of the folder or temporary archive. SSH sources need GNU find and GNU tar; otherwise the run says so and uses the previous full transfer.
+
 - **Deduplicated storage is on by default for new backups** — Docker volumes, database dumps, Git mirrors and anything landing on S3 or Bro Space now start with **Deduplicate storage** ticked. Folders backed up to a local or SSH destination keep the browsable hard-linked mirror (dedup stays off there unless you tick it). Existing backups are unchanged, and API/MCP creates that omit `enableDedup` follow the same default.
 
 ### Fixed

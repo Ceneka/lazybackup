@@ -106,6 +106,13 @@ function errorMessage(error: unknown): string {
 type StreamingRunOptions = {
   argv: string[];
   outputPath?: string;
+  /**
+   * Writable that receives stdout instead of `outputPath` (mutually exclusive).
+   * The pipeline calls `end()` on it when stdout ends, before the exit status
+   * is known: a sink that must not look complete on failure defers its own
+   * completion until this function resolves (see `dedup-archive-stream.ts`).
+   */
+  outputStream?: Writable;
   inputPath?: string;
   /** Small stdin payload (mutually exclusive with `inputPath`). */
   stdinData?: string | Buffer;
@@ -181,14 +188,18 @@ async function runStreaming(
     }
   }
 
+  if (options.outputPath && options.outputStream) {
+    throw new Error(`${options.label} failed: outputPath and outputStream are mutually exclusive`);
+  }
   const wantsStdin =
     Boolean(options.inputPath) || options.stdinData !== undefined;
+  const wantsStdout = Boolean(options.outputPath || options.outputStream);
   let child: StreamChildProcess;
   try {
     child = spawnImpl(options.argv[0]!, options.argv.slice(1), {
       stdio: [
         wantsStdin ? 'pipe' : 'ignore',
-        options.outputPath ? 'pipe' : 'ignore',
+        wantsStdout ? 'pipe' : 'ignore',
         'pipe',
       ],
       signal: options.signal,
@@ -241,24 +252,26 @@ async function runStreaming(
   input?.once('error', (error) => {
     if (!isPipeClosedError(error)) inputReadError = error;
   });
-  const output = options.outputPath ? createWriteStream(options.outputPath) : null;
+  const fileOutput = options.outputPath ? createWriteStream(options.outputPath) : null;
+  const output: Writable | null = fileOutput ?? options.outputStream ?? null;
   output?.once('error', (error) => {
     if (!isPipeClosedError(error)) outputWriteError = error;
   });
+  let streamedBytes = 0;
   // Destroying a not-yet-opened write stream still opens and closes the file
   // asynchronously; wait for 'close' so a failed run cannot delete the partial
   // file first and leave a fresh 0-byte one behind.
-  const outputClosed = output
+  const outputClosed = fileOutput
     ? new Promise<void>((resolve) => {
-        if (output.closed) resolve();
-        else output.once('close', () => resolve());
+        if (fileOutput.closed) resolve();
+        else fileOutput.once('close', () => resolve());
       })
     : Promise.resolve();
 
   const structuralError =
     wantsStdin && !child.stdin
       ? new Error('the spawned process has no stdin stream')
-      : options.outputPath && !child.stdout
+      : wantsStdout && !child.stdout
         ? new Error('the spawned process has no stdout stream')
         : null;
 
@@ -315,16 +328,19 @@ async function runStreaming(
       if (limiter) stages.push(limiter);
       if (throttle) stages.push(throttle);
       if (options.outputTransform) stages.push(options.outputTransform);
-      let stdoutDone: Promise<void>;
-      if (stages.length === 0) {
-        stdoutDone = pipeline(child.stdout, output);
-      } else if (stages.length === 1) {
-        stdoutDone = pipeline(child.stdout, stages[0]!, output);
-      } else if (stages.length === 2) {
-        stdoutDone = pipeline(child.stdout, stages[0]!, stages[1]!, output);
-      } else {
-        stdoutDone = pipeline(child.stdout, stages[0]!, stages[1]!, stages[2]!, output);
+      if (!fileOutput) {
+        // A caller-owned sink has no file to stat: count what reaches it.
+        stages.push(
+          new Transform({
+            transform(chunk: Buffer | Uint8Array | string, _encoding, callback) {
+              streamedBytes +=
+                typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength;
+              callback(null, chunk);
+            },
+          })
+        );
       }
+      const stdoutDone = pipeline(child.stdout, ...stages, output);
       streamTasks.push({ kind: 'stdout', done: stdoutDone });
     } else {
       output.destroy();
@@ -364,7 +380,7 @@ async function runStreaming(
     );
   } else {
     input?.destroy();
-    output?.destroy();
+    fileOutput?.destroy();
     await outputClosed;
   }
 
@@ -410,7 +426,7 @@ async function runStreaming(
 
   const bytes = options.outputPath
     ? (await fs.stat(options.outputPath)).size
-    : 0;
+    : streamedBytes;
   return { bytes, stderr: stderr.value() };
 }
 
@@ -452,6 +468,33 @@ export async function streamCommandOutputToFile(options: {
     signal: options.signal,
     spawnImpl: options.spawnImpl,
     maxBytes: options.maxBytes,
+    label: options.label || 'Command',
+    outputTransform: options.outputTransform,
+  });
+}
+
+/**
+ * Run `argv` and pipe its stdout into a caller-owned Writable (no file). The
+ * promise resolves only after the process exited 0 and stdout drained into
+ * the sink; `bytes` counts what reached it.
+ */
+export async function streamCommandOutputToStream(options: {
+  argv: string[];
+  outputStream: Writable;
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+  label?: string;
+  /** Pass-through transform on the receive side before the sink. */
+  outputTransform?: Transform;
+}): Promise<{ bytes: number; stderr: string }> {
+  if (!options.argv.length) {
+    throw new Error('Command argv is empty');
+  }
+  return runStreaming({
+    argv: options.argv,
+    outputStream: options.outputStream,
+    signal: options.signal,
+    spawnImpl: options.spawnImpl,
     label: options.label || 'Command',
     outputTransform: options.outputTransform,
   });
@@ -507,6 +550,40 @@ export async function streamRemoteCommandToFile(
     signal: options.signal,
     spawnImpl: options.spawnImpl,
     maxBytes: options.maxBytes,
+    bandwidthBytesPerSecond:
+      options.bandwidthLimitKbps != null
+        ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)
+        : undefined,
+    label: 'SSH command',
+    outputTransform: options.outputTransform,
+  });
+}
+
+/**
+ * Execute `remoteCommand` over SSH and pipe stdout into a caller-owned
+ * Writable. Same exit/stderr semantics as {@link streamRemoteCommandToFile};
+ * nothing is written to disk on this host.
+ */
+export async function streamRemoteCommandToStream(
+  options: SshCommandTarget & {
+    remoteCommand: string;
+    outputStream: Writable;
+    stdin?: string | Buffer;
+    signal?: AbortSignal;
+    spawnImpl?: StreamSpawn;
+    /** Cap the receive rate in KiB/s (rsync --bwlimit unit). Omitted/null = unlimited. */
+    bandwidthLimitKbps?: number | null;
+    /** Pass-through transform on the receive side before the sink. */
+    outputTransform?: Transform;
+  }
+): Promise<{ bytes: number; stderr: string }> {
+  const argv = await buildSshCommandArgv(options, options.remoteCommand);
+  return runStreaming({
+    argv,
+    outputStream: options.outputStream,
+    stdinData: options.stdin,
+    signal: options.signal,
+    spawnImpl: options.spawnImpl,
     bandwidthBytesPerSecond:
       options.bandwidthLimitKbps != null
         ? bandwidthLimitBytesPerSecond(options.bandwidthLimitKbps)

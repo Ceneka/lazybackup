@@ -37,6 +37,8 @@ import {
   connectionFromConfig,
   packDatabaseDumpLocal,
   packDatabaseDumpRemote,
+  streamDatabaseDumpLocal,
+  streamDatabaseDumpRemote,
   restoreDatabaseLocal,
   restoreDatabaseRemote,
 } from '@/lib/database';
@@ -46,12 +48,25 @@ import {
   DockerVolumeArchiveError,
   packDockerVolume,
   packDockerVolumeLocal,
+  streamDockerVolume,
+  streamDockerVolumeLocal,
   restoreDockerVolume,
   restoreDockerVolumeLocal,
 } from '@/lib/docker/volumes';
 import { decryptLocalFile, isAgeEncryptedPath, stripAgeExtension } from '@/lib/crypto/files';
 import { requireDecryptIdentities } from '@/lib/crypto/keys';
-import { buildDiskSpacePreflightWarning } from '@/lib/maintenance/disk-space';
+import {
+  buildDiskSpacePreflightWarning,
+  diskSpaceInfo,
+  lastSuccessfulRunSizeBytes,
+} from '@/lib/maintenance/disk-space';
+import {
+  chooseDedupArchiveMode,
+  DEDUP_ARCHIVE_STAGING_ENV,
+  parseDedupArchiveStaging,
+  type DedupArchiveModeDecision,
+} from './dedup-archive-mode';
+import { landStreamedDedupArchive } from './dedup-archive-stream';
 import { downloadPeerObject } from '@/lib/peer/client';
 import { assertFileSha256 } from '@/lib/peer/digest';
 import {
@@ -186,6 +201,33 @@ import * as path from 'path';
 import { promisify } from 'util';
 import { parseRsyncOutput } from '../utils/rsync-parser';
 import { mapWithConcurrency } from '@/lib/dedup/concurrency';
+import type { SshCommandTarget } from '@/lib/ssh/stream-command';
+
+/**
+ * Stream or stage a deduplicated Docker volume / database archive: stage in
+ * the temp dir only when it clearly has room for this config's last run.
+ */
+async function decideDedupArchiveMode(
+  configId: string,
+  what: string
+): Promise<DedupArchiveModeDecision> {
+  const tmpDir = os.tmpdir();
+  const setting = parseDedupArchiveStaging(process.env[DEDUP_ARCHIVE_STAGING_ENV]);
+  const [estimateBytes, usage] =
+    setting === 'auto'
+      ? await Promise.all([
+          lastSuccessfulRunSizeBytes(configId).catch(() => null),
+          diskSpaceInfo(tmpDir),
+        ])
+      : [null, null];
+  return chooseDedupArchiveMode({
+    setting,
+    tmpFreeBytes: usage?.freeBytes ?? null,
+    estimateBytes,
+    tmpDir,
+    what,
+  });
+}
 
 const execFileAsync = promisify(execFile);
 const execAsync = promisify(exec);
@@ -1839,6 +1881,13 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const archiveName = archiveFileNameForDatabase(dbConn.database, dbConn.engine);
       console.log(`Dumping database: ${dbConn.engine}/${dbConn.database}`);
 
+      // Deduplicated runs stream the dump straight into the chunk store unless
+      // the temp dir clearly has room to stage it (faster dump, shorter source
+      // transaction). Never a full archive in os.tmpdir() in stream mode.
+      const dedupMode = useDedup ? await decideDedupArchiveMode(config.id, 'dump') : null;
+      if (dedupMode) liveLog(dedupMode.logLine);
+      const streamDedup = dedupMode?.mode === 'stream';
+
       // A local, unencrypted destination receives the dump directly (partial
       // file inside the destination, renamed on success). The old path staged
       // in os.tmpdir() and copied, needing twice the space and filling the
@@ -1851,7 +1900,6 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           ? await prepareDirectLocalArtifact({ localDestination, archiveName })
           : null;
 
-      let packedLocalPath: string;
       let packInspection!: ArtifactInspection;
       let packBytes = 0;
       let packStdout = '';
@@ -1862,20 +1910,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let selfTestLine = '';
 
       try {
-        if (sourceKind === 'local') {
-          const packed = await packDatabaseDumpLocal(dbConn, {
-            outputPath: directLanding?.outputPath,
-            archiveName,
-            signal,
-          });
-          localDbTmpDir = packed.tmpDir;
-          packedLocalPath = packed.archivePath;
-          packInspection = packed.inspection;
-          packBytes = (await fs.stat(packed.archivePath)).size;
-          packStdout = packed.stdout;
-          packStderr = packed.stderr;
-          packLog = `Packed database dump on this host (${dbConn.engine})`;
-        } else {
+        let remoteTarget: SshCommandTarget | null = null;
+        let hostLabel = '';
+        if (sourceKind !== 'local') {
           if (!config.server) {
             throw new Error('Source server required for remote database backup');
           }
@@ -1886,117 +1923,178 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           const { path: keyPath, cleanup: cleanupKeyFile } =
             await writeTemporarySshIdentityFile(privateKey);
           cleanupIdentity = cleanupKeyFile;
-
-          const hostLabel =
+          hostLabel =
             config.server.name?.trim() || config.server.host?.trim() || 'the source server';
-          const dumpTmpDir = directLanding
-            ? null
-            : await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-db-'));
-          localDbTmpDir = dumpTmpDir;
+          remoteTarget = {
+            username: config.server.username,
+            host: config.server.host,
+            port: config.server.port,
+            identityKeyPath: keyPath,
+          };
           console.log(
             `Streaming database dump from ${hostLabel} over SSH (no temp archive on the source)`
           );
-          const packed = await packDatabaseDumpRemote({
-            ssh: sourceSsh,
-            conn: dbConn,
-            outputPath: directLanding?.outputPath ?? path.join(dumpTmpDir!, archiveName),
-            archiveName,
-            target: {
-              username: config.server.username,
-              host: config.server.host,
-              port: config.server.port,
-              identityKeyPath: keyPath,
-            },
-            bandwidthLimitKbps,
-            signal,
-          });
-          packedLocalPath = packed.archivePath;
-          packInspection = packed.inspection;
-          packBytes = packed.bytes;
-          packStderr = packed.stderr;
-          packLog = `Streaming database dump from ${hostLabel} over SSH (no temp archive on the source)`;
         }
 
-        // A direct local landing is still a `.partial` file here: the producer
-        // already self-tested it before the rename below, so a broken dump
-        // never appears under the final name.
-        const dbSelfTest = packInspection.selfTest;
-        selfTestLine = dbSelfTest ? formatArchiveSelfTest(dbSelfTest) : '';
-        signal.throwIfAborted();
+        const dedupLandOptions = {
+          archiveName,
+          destinationKind,
+          localDestination,
+          remoteDestination,
+          destinationServer: config.destinationServer,
+          destSsh,
+          s3DestProfile,
+          s3DestinationPrefix,
+          configId: config.id,
+          destinationPath: config.destinationPath,
+          destinationPeer: config.destinationPeer,
+          peerPrefix: peerPrefix || '',
+          historyId,
+          encrypt: useEncryptedLand,
+          bandwidthLimitKbps,
+          signal,
+        };
 
-        if (useDedup) {
+        if (streamDedup) {
           signal.throwIfAborted();
-          const dedup = await landDedupArtifact({
-            localFilePath: packedLocalPath,
-            archiveName,
-            destinationKind,
-            localDestination,
-            remoteDestination,
-            destinationServer: config.destinationServer,
-            destSsh,
-            s3DestProfile,
-            s3DestinationPrefix,
-            configId: config.id,
-            destinationPath: config.destinationPath,
-            destinationPeer: config.destinationPeer,
-            peerPrefix: peerPrefix || '',
-            historyId,
-            encrypt: useEncryptedLand,
-            bandwidthLimitKbps,
-            signal,
+          const sourceSession = sourceSsh;
+          const streamed = await landStreamedDedupArchive({
+            produce: (sink, produceSignal) =>
+              remoteTarget
+                ? streamDatabaseDumpRemote({
+                    ssh: sourceSession!,
+                    conn: dbConn,
+                    sink,
+                    target: remoteTarget,
+                    archiveName,
+                    bandwidthLimitKbps,
+                    signal: produceSignal,
+                  })
+                : streamDatabaseDumpLocal(dbConn, {
+                    sink,
+                    archiveName,
+                    signal: produceSignal,
+                  }),
+            land: (stream) => landDedupArtifact({ ...dedupLandOptions, stream }),
           });
-          landed = dedup;
+          packInspection = streamed.produced.inspection;
+          packBytes = streamed.produced.bytes;
+          packStdout = streamed.produced.stdout;
+          packStderr = streamed.produced.stderr;
+          packLog = remoteTarget
+            ? `Streamed database dump from ${hostLabel} over SSH into deduplicated storage (no temp archive on the source or this host)`
+            : `Streamed database dump on this host (${dbConn.engine}) into deduplicated storage (no temp archive)`;
+          selfTestLine = packInspection.selfTest
+            ? formatArchiveSelfTest(packInspection.selfTest)
+            : '';
+          landed = streamed.landed;
           landedEncrypted = useEncryptedLand;
           dedupRunStats = {
-            packedSize: dedup.packedSize,
-            newStoredBytes: dedup.stats.newStoredBytes,
+            packedSize: streamed.landed.packedSize,
+            newStoredBytes: streamed.landed.stats.newStoredBytes,
           };
         } else {
-          // Converge every database run on the same local-artifact landing path as
-          // volume archives (age, S3, peer/mailbox, SSH destination, unchanged skip).
-          let landPath = packedLocalPath;
-          let landName = archiveName;
-          let encrypted = false;
-          let landSourceSha256: string | undefined;
-          let landKnownSha256: string | undefined = packInspection.sha256;
-          if (useEncryptedLand) {
-            const materialized = await materializeLocalArtifact({
-              hashSource: unchangedSkipEnabled,
-              enableEncryption: true,
+          let packedLocalPath: string;
+          if (!remoteTarget) {
+            const packed = await packDatabaseDumpLocal(dbConn, {
+              outputPath: directLanding?.outputPath,
               archiveName,
-              localPath: packedLocalPath,
-              knownSourceSha256: packInspection.sha256,
               signal,
             });
-            encryptTmpPaths.push(...materialized.tmpPaths);
-            landPath = materialized.localPath;
-            landName = materialized.archiveName;
-            encrypted = materialized.encrypted;
-            landSourceSha256 = materialized.sourceSha256;
-            landKnownSha256 = materialized.artifactSha256;
+            localDbTmpDir = packed.tmpDir;
+            packedLocalPath = packed.archivePath;
+            packInspection = packed.inspection;
+            packBytes = (await fs.stat(packed.archivePath)).size;
+            packStdout = packed.stdout;
+            packStderr = packed.stderr;
+            packLog = `Packed database dump on this host (${dbConn.engine})`;
+          } else {
+            const dumpTmpDir = directLanding
+              ? null
+              : await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-db-'));
+            localDbTmpDir = dumpTmpDir;
+            const packed = await packDatabaseDumpRemote({
+              ssh: sourceSsh!,
+              conn: dbConn,
+              outputPath: directLanding?.outputPath ?? path.join(dumpTmpDir!, archiveName),
+              archiveName,
+              target: remoteTarget,
+              bandwidthLimitKbps,
+              signal,
+            });
+            packedLocalPath = packed.archivePath;
+            packInspection = packed.inspection;
+            packBytes = packed.bytes;
+            packStderr = packed.stderr;
+            packLog = `Streaming database dump from ${hostLabel} over SSH (no temp archive on the source)`;
           }
+
+          // A direct local landing is still a `.partial` file here: the producer
+          // already self-tested it before the rename below, so a broken dump
+          // never appears under the final name.
+          const dbSelfTest = packInspection.selfTest;
+          selfTestLine = dbSelfTest ? formatArchiveSelfTest(dbSelfTest) : '';
           signal.throwIfAborted();
-          landed = directLanding
-            ? await directLanding.commit({ sha256: packInspection.sha256 })
-            : await landLocalFileArtifact({
-                localFilePath: landPath,
-                archiveName: landName,
-                destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
-                localDestination,
-                remoteDestination,
-                destinationServer: config.destinationServer,
-                destSsh,
-                s3DestProfile,
-                s3DestinationPrefix,
-                destinationPeer: config.destinationPeer,
-                peerPrefix: peerPrefix || '',
-                clearStalePeerDeletes: true,
-                bandwidthLimitKbps,
-                unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
-                knownSha256: landKnownSha256,
+
+          if (useDedup) {
+            signal.throwIfAborted();
+            const dedup = await landDedupArtifact({
+              ...dedupLandOptions,
+              localFilePath: packedLocalPath,
+            });
+            landed = dedup;
+            landedEncrypted = useEncryptedLand;
+            dedupRunStats = {
+              packedSize: dedup.packedSize,
+              newStoredBytes: dedup.stats.newStoredBytes,
+            };
+          } else {
+            // Converge every database run on the same local-artifact landing path as
+            // volume archives (age, S3, peer/mailbox, SSH destination, unchanged skip).
+            let landPath = packedLocalPath;
+            let landName = archiveName;
+            let encrypted = false;
+            let landSourceSha256: string | undefined;
+            let landKnownSha256: string | undefined = packInspection.sha256;
+            if (useEncryptedLand) {
+              const materialized = await materializeLocalArtifact({
+                hashSource: unchangedSkipEnabled,
+                enableEncryption: true,
+                archiveName,
+                localPath: packedLocalPath,
+                knownSourceSha256: packInspection.sha256,
                 signal,
               });
-          landedEncrypted = encrypted;
+              encryptTmpPaths.push(...materialized.tmpPaths);
+              landPath = materialized.localPath;
+              landName = materialized.archiveName;
+              encrypted = materialized.encrypted;
+              landSourceSha256 = materialized.sourceSha256;
+              landKnownSha256 = materialized.artifactSha256;
+            }
+            signal.throwIfAborted();
+            landed = directLanding
+              ? await directLanding.commit({ sha256: packInspection.sha256 })
+              : await landLocalFileArtifact({
+                  localFilePath: landPath,
+                  archiveName: landName,
+                  destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
+                  localDestination,
+                  remoteDestination,
+                  destinationServer: config.destinationServer,
+                  destSsh,
+                  s3DestProfile,
+                  s3DestinationPrefix,
+                  destinationPeer: config.destinationPeer,
+                  peerPrefix: peerPrefix || '',
+                  clearStalePeerDeletes: true,
+                  bandwidthLimitKbps,
+                  unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+                  knownSha256: landKnownSha256,
+                  signal,
+                });
+            landedEncrypted = encrypted;
+          }
         }
       } catch (error) {
         await directLanding?.discard();
@@ -2028,6 +2126,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           `Engine: ${dbConn.engine}`,
           `Database: ${dbConn.database}`,
           `Client: ${dbConn.client}`,
+          dedupMode?.logLine ?? null,
           packLog,
           `Packed size: ${packBytes} bytes`,
           selfTestLine || null,
@@ -2051,6 +2150,13 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       };
     } else if (sourceType === 'docker_volume') {
       const archiveName = `${config.sourcePath}.tar.gz`;
+      // Deduplicated runs stream the volume tar straight into the chunk store
+      // unless the temp dir clearly has room to stage it first.
+      const dedupMode = useDedup
+        ? await decideDedupArchiveMode(config.id, 'volume archive')
+        : null;
+      if (dedupMode) liveLog(dedupMode.logLine);
+      const streamDedup = dedupMode?.mode === 'stream';
       // Same direct landing as database dumps: a local, unencrypted destination
       // is written in place instead of staging in os.tmpdir() and copying.
       const directLanding =
@@ -2061,7 +2167,6 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           ? await prepareDirectLocalArtifact({ localDestination, archiveName })
           : null;
 
-      let packedLocalPath: string;
       let packInspection!: ArtifactInspection;
       let packBytes = 0;
       let packStderr = '';
@@ -2071,20 +2176,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let selfTestLine = '';
 
       try {
+        let remoteTarget: SshCommandTarget | null = null;
+        let volumeHostLabel = '';
         if (sourceKind === 'local') {
           console.log(`Streaming local Docker volume: ${config.sourcePath}`);
-          const packed = await packDockerVolumeLocal(
-            config.sourcePath,
-            excludePatterns,
-            undefined,
-            { outputPath: directLanding?.outputPath, archiveName, signal }
-          );
-          localDockerTmpDir = packed.localTmpDir;
-          packedLocalPath = packed.localArchivePath;
-          packInspection = packed.inspection;
-          packBytes = packed.bytes;
-          packStderr = packed.stderr;
-          packLog = `Streaming docker volume ${config.sourcePath} from this host's Docker socket`;
         } else {
           if (!config.server) {
             throw new Error('Source server required for docker volume backup');
@@ -2098,115 +2193,177 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             await writeTemporarySshIdentityFile(privateKey);
           cleanupIdentity = cleanupKeyFile;
 
-          const volumeHostLabel =
+          volumeHostLabel =
             config.server.name?.trim() || config.server.host?.trim() || 'the source server';
           console.log(`Streaming Docker volume from ${volumeHostLabel}: ${config.sourcePath}`);
-
-          const packTmpDir = directLanding
-            ? null
-            : await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-docker-'));
-          localDockerTmpDir = packTmpDir;
-          const packed = await packDockerVolume({
-            ssh: sourceSsh,
-            volumeName: config.sourcePath,
-            outputPath: directLanding?.outputPath ?? path.join(packTmpDir!, archiveName),
-            archiveName,
-            target: {
-              username: config.server.username,
-              host: config.server.host,
-              port: config.server.port,
-              identityKeyPath: keyPath,
-            },
-            excludePatterns,
-            hostLabel: volumeHostLabel,
-            bandwidthLimitKbps,
-            signal,
-          });
-          packedLocalPath = packed.localArchivePath;
-          packInspection = packed.inspection;
-          packBytes = packed.bytes;
-          packStderr = packed.stderr;
-          packLog = `Streaming docker volume ${config.sourcePath} from ${volumeHostLabel} over SSH (no temp space used on the source)`;
+          remoteTarget = {
+            username: config.server.username,
+            host: config.server.host,
+            port: config.server.port,
+            identityKeyPath: keyPath,
+          };
         }
 
-        // The producer already self-tested the plaintext stream (including the
-        // `.partial` file for a direct local landing) before encryption/rename,
-        // so a truncated volume tar fails the run.
-        const volumeSelfTest = packInspection.selfTest;
-        selfTestLine = volumeSelfTest ? formatArchiveSelfTest(volumeSelfTest) : '';
-        signal.throwIfAborted();
+        const dedupLandOptions = {
+          archiveName,
+          destinationKind,
+          localDestination,
+          remoteDestination,
+          destinationServer: config.destinationServer,
+          destSsh,
+          s3DestProfile,
+          s3DestinationPrefix,
+          configId: config.id,
+          destinationPath: config.destinationPath,
+          destinationPeer: config.destinationPeer,
+          peerPrefix: peerPrefix || '',
+          historyId,
+          encrypt: useEncryptedLand,
+          bandwidthLimitKbps,
+          signal,
+        };
 
-        if (useDedup) {
+        if (streamDedup) {
           signal.throwIfAborted();
-          const dedup = await landDedupArtifact({
-            localFilePath: packedLocalPath,
-            archiveName,
-            destinationKind,
-            localDestination,
-            remoteDestination,
-            destinationServer: config.destinationServer,
-            destSsh,
-            s3DestProfile,
-            s3DestinationPrefix,
-            configId: config.id,
-            destinationPath: config.destinationPath,
-            destinationPeer: config.destinationPeer,
-            peerPrefix: peerPrefix || '',
-            historyId,
-            encrypt: useEncryptedLand,
-            bandwidthLimitKbps,
-            signal,
+          const sourceSession = sourceSsh;
+          const streamed = await landStreamedDedupArchive({
+            produce: (sink, produceSignal) =>
+              remoteTarget
+                ? streamDockerVolume({
+                    ssh: sourceSession!,
+                    volumeName: config.sourcePath,
+                    sink,
+                    target: remoteTarget,
+                    excludePatterns,
+                    hostLabel: volumeHostLabel,
+                    bandwidthLimitKbps,
+                    archiveName,
+                    signal: produceSignal,
+                  })
+                : streamDockerVolumeLocal(config.sourcePath, excludePatterns, undefined, {
+                    sink,
+                    archiveName,
+                    signal: produceSignal,
+                  }),
+            land: (stream) => landDedupArtifact({ ...dedupLandOptions, stream }),
           });
-          landed = dedup;
+          packInspection = streamed.produced.inspection;
+          packBytes = streamed.produced.bytes;
+          packStderr = streamed.produced.stderr;
+          packLog = remoteTarget
+            ? `Streamed docker volume ${config.sourcePath} from ${volumeHostLabel} over SSH into deduplicated storage (no temp archive on the source or this host)`
+            : `Streamed docker volume ${config.sourcePath} from this host's Docker socket into deduplicated storage (no temp archive)`;
+          selfTestLine = packInspection.selfTest
+            ? formatArchiveSelfTest(packInspection.selfTest)
+            : '';
+          landed = streamed.landed;
           landedEncrypted = useEncryptedLand;
           dedupRunStats = {
-            packedSize: dedup.packedSize,
-            newStoredBytes: dedup.stats.newStoredBytes,
+            packedSize: streamed.landed.packedSize,
+            newStoredBytes: streamed.landed.stats.newStoredBytes,
           };
         } else {
-          let landPath = packedLocalPath;
-          let landName = archiveName;
-          let encrypted = false;
-          let landSourceSha256: string | undefined;
-          let landKnownSha256: string | undefined = packInspection.sha256;
-          if (useEncryptedLand) {
-            const materialized = await materializeLocalArtifact({
-              hashSource: unchangedSkipEnabled,
-              enableEncryption: true,
+          let packedLocalPath: string;
+          if (!remoteTarget) {
+            const packed = await packDockerVolumeLocal(
+              config.sourcePath,
+              excludePatterns,
+              undefined,
+              { outputPath: directLanding?.outputPath, archiveName, signal }
+            );
+            localDockerTmpDir = packed.localTmpDir;
+            packedLocalPath = packed.localArchivePath;
+            packInspection = packed.inspection;
+            packBytes = packed.bytes;
+            packStderr = packed.stderr;
+            packLog = `Streaming docker volume ${config.sourcePath} from this host's Docker socket`;
+          } else {
+            const packTmpDir = directLanding
+              ? null
+              : await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-docker-'));
+            localDockerTmpDir = packTmpDir;
+            const packed = await packDockerVolume({
+              ssh: sourceSsh!,
+              volumeName: config.sourcePath,
+              outputPath: directLanding?.outputPath ?? path.join(packTmpDir!, archiveName),
               archiveName,
-              localPath: packedLocalPath,
-              knownSourceSha256: packInspection.sha256,
+              target: remoteTarget,
+              excludePatterns,
+              hostLabel: volumeHostLabel,
+              bandwidthLimitKbps,
               signal,
             });
-            encryptTmpPaths.push(...materialized.tmpPaths);
-            landPath = materialized.localPath;
-            landName = materialized.archiveName;
-            encrypted = materialized.encrypted;
-            landSourceSha256 = materialized.sourceSha256;
-            landKnownSha256 = materialized.artifactSha256;
+            packedLocalPath = packed.localArchivePath;
+            packInspection = packed.inspection;
+            packBytes = packed.bytes;
+            packStderr = packed.stderr;
+            packLog = `Streaming docker volume ${config.sourcePath} from ${volumeHostLabel} over SSH (no temp space used on the source)`;
           }
+
+          // The producer already self-tested the plaintext stream (including the
+          // `.partial` file for a direct local landing) before encryption/rename,
+          // so a truncated volume tar fails the run.
+          const volumeSelfTest = packInspection.selfTest;
+          selfTestLine = volumeSelfTest ? formatArchiveSelfTest(volumeSelfTest) : '';
           signal.throwIfAborted();
-          landed = directLanding
-            ? await directLanding.commit({ sha256: packInspection.sha256 })
-            : await landLocalFileArtifact({
-                localFilePath: landPath,
-                archiveName: landName,
-                destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
-                localDestination,
-                remoteDestination,
-                destinationServer: config.destinationServer,
-                destSsh,
-                s3DestProfile,
-                s3DestinationPrefix,
-                destinationPeer: config.destinationPeer,
-                peerPrefix: peerPrefix || '',
-                clearStalePeerDeletes: true,
-                bandwidthLimitKbps,
-                unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
-                knownSha256: landKnownSha256,
+
+          if (useDedup) {
+            signal.throwIfAborted();
+            const dedup = await landDedupArtifact({
+              ...dedupLandOptions,
+              localFilePath: packedLocalPath,
+            });
+            landed = dedup;
+            landedEncrypted = useEncryptedLand;
+            dedupRunStats = {
+              packedSize: dedup.packedSize,
+              newStoredBytes: dedup.stats.newStoredBytes,
+            };
+          } else {
+            let landPath = packedLocalPath;
+            let landName = archiveName;
+            let encrypted = false;
+            let landSourceSha256: string | undefined;
+            let landKnownSha256: string | undefined = packInspection.sha256;
+            if (useEncryptedLand) {
+              const materialized = await materializeLocalArtifact({
+                hashSource: unchangedSkipEnabled,
+                enableEncryption: true,
+                archiveName,
+                localPath: packedLocalPath,
+                knownSourceSha256: packInspection.sha256,
                 signal,
               });
-          landedEncrypted = encrypted;
+              encryptTmpPaths.push(...materialized.tmpPaths);
+              landPath = materialized.localPath;
+              landName = materialized.archiveName;
+              encrypted = materialized.encrypted;
+              landSourceSha256 = materialized.sourceSha256;
+              landKnownSha256 = materialized.artifactSha256;
+            }
+            signal.throwIfAborted();
+            landed = directLanding
+              ? await directLanding.commit({ sha256: packInspection.sha256 })
+              : await landLocalFileArtifact({
+                  localFilePath: landPath,
+                  archiveName: landName,
+                  destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
+                  localDestination,
+                  remoteDestination,
+                  destinationServer: config.destinationServer,
+                  destSsh,
+                  s3DestProfile,
+                  s3DestinationPrefix,
+                  destinationPeer: config.destinationPeer,
+                  peerPrefix: peerPrefix || '',
+                  clearStalePeerDeletes: true,
+                  bandwidthLimitKbps,
+                  unchangedSkip: unchangedSkipFor(encrypted, landSourceSha256),
+                  knownSha256: landKnownSha256,
+                  signal,
+                });
+            landedEncrypted = encrypted;
+          }
         }
       } catch (error) {
         await directLanding?.discard();
@@ -2231,6 +2388,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       backupResult = {
         stdout: [
           `Volume: ${config.sourcePath}`,
+          dedupMode?.logLine ?? null,
           packLog,
           `Packed size: ${packBytes} bytes`,
           selfTestLine || null,

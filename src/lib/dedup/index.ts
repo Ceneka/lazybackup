@@ -124,6 +124,8 @@ export {
   type LandChunkedArtifactOptions,
   type LandChunkedArtifactResult,
   type LandChunkedArtifactStats,
+  type LandChunkedArtifactStreamContext,
+  type LandChunkedArtifactStreamInput,
   type MemberChunkRef,
   type MemberItem,
   type MemberProducerContext,

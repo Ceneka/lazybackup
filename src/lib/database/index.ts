@@ -1,7 +1,9 @@
 import { shellSingleQuote } from '@/lib/ssh/rsync';
 import {
+  streamCommandOutputToStream,
   streamFileToRemoteCommand,
   streamRemoteCommandToFile,
+  streamRemoteCommandToStream,
   type SshCommandTarget,
   type StreamSpawn,
 } from '@/lib/ssh/stream-command';
@@ -19,6 +21,7 @@ import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { finished, pipeline } from 'stream/promises';
+import { Transform, type Writable } from 'stream';
 import { promisify } from 'util';
 import { createGzip } from 'zlib';
 import type { SshSession } from '@/lib/ssh/session';
@@ -443,6 +446,26 @@ export function buildPackDatabaseStreamCommand(
   assertValidDatabaseName(conn.database);
   return buildDumpToStdoutWithStatus(
     `${REMOTE_STANDARD_PATH} ${buildDumpPart(conn, options?.passwordFile)}`
+  );
+}
+
+/**
+ * Host-side command that writes the dump's gzip stream to stdout (deduplicated
+ * streaming landing on this host). Native clients keep the process PATH (the
+ * binaries may live outside the standard dirs); docker exec uses the same
+ * standard PATH as the file variant. The exit status covers the dump stage.
+ */
+export function buildLocalPackDatabaseStreamCommand(
+  conn: DatabaseConnection,
+  options?: { passwordFile?: string }
+): string {
+  if (conn.engine === 'sqlite') {
+    return buildPackSqliteStreamCommand(conn.database);
+  }
+  assertValidDatabaseName(conn.database);
+  const dumpPart = buildDumpPart(conn, options?.passwordFile);
+  return buildDumpToStdoutWithStatus(
+    conn.client === 'docker' ? `${REMOTE_STANDARD_PATH} ${dumpPart}` : dumpPart
   );
 }
 
@@ -1299,6 +1322,195 @@ export async function packDatabaseDumpRemote(options: {
       await fs.rm(outputPath, { force: true }).catch(() => undefined);
       throw error;
     }
+    throw new Error(
+      `Failed to dump database ${conn.database}: ${
+        error instanceof Error ? error.message : 'Command failed'
+      }`
+    );
+  }
+}
+
+export type StreamedDatabaseDump = {
+  /** gzip bytes written into the sink. */
+  bytes: number;
+  stdout: string;
+  stderr: string;
+  /** Hash + self-test computed on the streamed bytes (single pass). */
+  inspection: ArtifactInspection;
+};
+
+/** gzip/write failure after the SQLite snapshot (no cp fallback: bytes already left). */
+class SqliteStreamWriteError extends Error {}
+
+function countingTransform(onBytes: (count: number) => void): Transform {
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      onBytes(chunk.length);
+      callback(null, chunk);
+    },
+  });
+}
+
+/**
+ * Like {@link packDatabaseDumpLocal}, but writes the gzip stream into `sink`
+ * instead of a file (deduplicated landing without a temporary archive). The
+ * promise resolves only after the dump command exited 0 (its pipeline status
+ * covers the dump stage, not just gzip) and the archive self-test passed;
+ * any failure rejects. `sink` is written to but its completion is owned by
+ * the caller (see `lib/backup/dedup-archive-stream.ts`).
+ */
+export async function streamDatabaseDumpLocal(
+  conn: DatabaseConnection,
+  options: {
+    sink: Writable;
+    signal?: AbortSignal;
+    archiveName?: string;
+    /** Test seam for the dump command (shell pipelines). */
+    spawnImpl?: StreamSpawn;
+    /** Test seam: whether the `sqlite3` CLI is available on this host. */
+    sqlite3Available?: () => Promise<boolean>;
+  }
+): Promise<StreamedDatabaseDump> {
+  const archiveName = options.archiveName ?? archiveFileNameForDatabase(conn.database, conn.engine);
+  const inspector = createArtifactInspector(archiveName);
+  const runShell = (command: string) =>
+    streamCommandOutputToStream({
+      argv: ['/bin/sh', '-c', command],
+      outputStream: options.sink,
+      signal: options.signal,
+      spawnImpl: options.spawnImpl,
+      label: 'Database dump',
+      outputTransform: inspector,
+    });
+  try {
+    options.signal?.throwIfAborted();
+    let streamed: { bytes: number; stderr: string };
+    if (conn.engine === 'sqlite') {
+      const hasCli = await (options.sqlite3Available ?? localSqlite3Available)();
+      if (hasCli) {
+        streamed = await runShell(buildLocalPackDatabaseStreamCommand(conn));
+      } else {
+        try {
+          streamed = await streamSqliteSnapshotLocal(conn.database, {
+            sink: options.sink,
+            inspector,
+            signal: options.signal,
+          });
+        } catch (snapshotError) {
+          if (
+            snapshotError instanceof ArchiveSelfTestError ||
+            snapshotError instanceof SqliteStreamWriteError ||
+            options.signal?.aborted
+          ) {
+            throw snapshotError;
+          }
+          // The snapshot itself failed before any byte was written: same cp
+          // fallback (and warning) as the file variant.
+          const fallback = await runShell(buildLocalPackDatabaseStreamCommand(conn));
+          streamed = {
+            ...fallback,
+            stderr: `${formatSqliteFallbackWarning(snapshotError)}\n${fallback.stderr}`,
+          };
+        }
+      }
+    } else {
+      streamed = await withLocalPasswordFile(conn, (passwordFile) =>
+        runShell(buildLocalPackDatabaseStreamCommand(conn, { passwordFile }))
+      );
+    }
+    const inspection = await inspector.result();
+    return { bytes: streamed.bytes, stdout: '', stderr: streamed.stderr, inspection };
+  } catch (error) {
+    if (error instanceof ArchiveSelfTestError) throw error;
+    throw new Error(
+      `Failed to dump database ${conn.database}: ${
+        error instanceof Error ? error.message : 'Command failed'
+      }`
+    );
+  }
+}
+
+/**
+ * Bun `VACUUM INTO` snapshot (kept in a temp dir: SQLite can only snapshot to
+ * a file) gzipped into `sink`; the compressed archive is never staged.
+ */
+async function streamSqliteSnapshotLocal(
+  dbPath: string,
+  options: { sink: Writable; inspector: Transform; signal?: AbortSignal }
+): Promise<{ bytes: number; stderr: string }> {
+  assertValidSqlitePath(dbPath);
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-sqlite-'));
+  const snapshotPath = path.join(tmpDir, 'snapshot.db');
+  try {
+    const result = await snapshotSqliteLocal(dbPath, snapshotPath);
+    let bytes = 0;
+    try {
+      await pipeline(
+        createReadStream(snapshotPath),
+        createGzip(),
+        options.inspector,
+        countingTransform((count) => {
+          bytes += count;
+        }),
+        options.sink,
+        ...(options.signal ? [{ signal: options.signal }] : [])
+      );
+    } catch (error) {
+      if (error instanceof ArchiveSelfTestError) throw error;
+      throw new SqliteStreamWriteError(
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+    return { bytes, stderr: result.stderr };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Like {@link packDatabaseDumpRemote}, but pipes the SSH stdout into `sink`
+ * (no file on this host). Resolves only when the remote command exited 0 —
+ * its pipeline status file makes a failed pg_dump/mysqldump exit non-zero
+ * even though gzip closed its stream cleanly — and the self-test passed.
+ */
+export async function streamDatabaseDumpRemote(options: {
+  ssh: SshSession;
+  conn: DatabaseConnection;
+  sink: Writable;
+  target: SshCommandTarget;
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+  bandwidthLimitKbps?: number | null;
+  archiveName?: string;
+  /** Test seam: wraps the remote password file handling. */
+  withPasswordFile?: <T>(fn: (passwordFile: string) => Promise<T>) => Promise<T>;
+}): Promise<StreamedDatabaseDump> {
+  const { ssh, conn, target } = options;
+  try {
+    const inspector = createArtifactInspector(options.archiveName ?? '');
+    const run = (remoteCommand: string) =>
+      streamRemoteCommandToStream({
+        ...target,
+        remoteCommand,
+        outputStream: options.sink,
+        signal: options.signal,
+        spawnImpl: options.spawnImpl,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
+        outputTransform: inspector,
+      });
+    const withPasswordFile =
+      options.withPasswordFile ??
+      (<T>(fn: (passwordFile: string) => Promise<T>) => withRemotePasswordFile(ssh, conn, fn));
+    const streamed =
+      conn.engine === 'sqlite'
+        ? await run(buildPackDatabaseStreamCommand(conn))
+        : await withPasswordFile((passwordFile) =>
+            run(buildPackDatabaseStreamCommand(conn, { passwordFile }))
+          );
+    const inspection = await inspector.result();
+    return { bytes: streamed.bytes, stdout: '', stderr: streamed.stderr, inspection };
+  } catch (error) {
+    if (error instanceof ArchiveSelfTestError) throw error;
     throw new Error(
       `Failed to dump database ${conn.database}: ${
         error instanceof Error ? error.message : 'Command failed'

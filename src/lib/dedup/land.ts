@@ -1,5 +1,7 @@
 /**
- * Land an existing `.gz` artifact into a chunk store.
+ * Land a `.gz` artifact into a chunk store: an existing file, a live gzip byte
+ * stream (`input.kind = 'stream'`, e.g. a dump piped straight from its
+ * producer so no full archive is staged on disk), or tar members.
  *
  * The gzip stream is decompressed, split into FastCDC chunks, and each chunk is
  * stored once as an independent gzip member (optionally age-encrypted). New
@@ -15,6 +17,7 @@ import { createReadStream } from 'fs';
 import fs from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
+import { Transform, type Readable, type TransformCallback } from 'stream';
 import { createGunzip, gzip } from 'zlib';
 import { assertAgeRecipient } from '@/lib/crypto/age';
 import { createBandwidthGate } from './bandwidth';
@@ -105,6 +108,23 @@ export type LandChunkedArtifactMembersInput = {
   extraLog?: () => string | string[] | null | undefined;
 };
 
+export type LandChunkedArtifactStreamContext = {
+  /** Aborts when the run is cancelled or landing fails: stop the producer. */
+  signal: AbortSignal;
+};
+
+/**
+ * Live gzip byte stream (same chunker and manifest as a `.gz` file). `open` is
+ * called once, after the destination indexes were read, so the producer only
+ * starts when landing can consume it. The stream must END only after the
+ * producer fully succeeded and ERROR otherwise: an error before the end means
+ * no manifest is written.
+ */
+export type LandChunkedArtifactStreamInput = {
+  kind: 'stream';
+  open: (ctx: LandChunkedArtifactStreamContext) => Readable | Promise<Readable>;
+};
+
 type LandChunkedArtifactSharedOptions = {
   archiveName: string;
   store: ChunkStore;
@@ -124,7 +144,10 @@ type LandChunkedArtifactSharedOptions = {
 export type LandChunkedArtifactOptions = LandChunkedArtifactSharedOptions &
   (
     | { localFilePath: string; input?: undefined }
-    | { localFilePath?: undefined; input: LandChunkedArtifactMembersInput }
+    | {
+        localFilePath?: undefined;
+        input: LandChunkedArtifactMembersInput | LandChunkedArtifactStreamInput;
+      }
   );
 
 export type LandChunkedArtifactStats = {
@@ -219,6 +242,45 @@ async function assertGzipMagic(filePath: string): Promise<void> {
   }
 }
 
+/**
+ * Pass-through that fails a live stream whose first bytes are not the gzip
+ * magic (or that ends before two bytes), with the same message as file mode.
+ */
+function createGzipMagicCheck(archiveName: string): Transform {
+  const head: Buffer[] = [];
+  let headBytes = 0;
+  let checked = false;
+  const notGzip = () =>
+    new Error(
+      `Cannot chunk artifact ${archiveName}: input is not a gzip stream (missing 1f 8b magic)`
+    );
+  return new Transform({
+    transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback) {
+      if (checked) {
+        callback(null, chunk);
+        return;
+      }
+      head.push(chunk);
+      headBytes += chunk.length;
+      if (headBytes < 2) {
+        callback();
+        return;
+      }
+      const joined = Buffer.concat(head);
+      head.length = 0;
+      checked = true;
+      if (joined[0] !== 0x1f || joined[1] !== 0x8b) {
+        callback(notGzip());
+        return;
+      }
+      callback(null, joined);
+    },
+    flush(callback: TransformCallback) {
+      callback(checked ? null : notGzip());
+    },
+  });
+}
+
 async function decryptAgeBytes(bytes: Uint8Array, identities: string[]): Promise<Buffer> {
   const decrypter = new age.Decrypter();
   for (const identity of identities) decrypter.addIdentity(identity);
@@ -237,13 +299,14 @@ export async function landChunkedArtifact(
 ): Promise<LandChunkedArtifactResult> {
   const { archiveName, store, manifestRelPath, input } = options;
   const localFilePath = options.localFilePath;
-  const memberMode = input !== undefined;
-  if (memberMode && input.kind !== 'members') {
+  if (input !== undefined && input.kind !== 'members' && input.kind !== 'stream') {
     throw new Error(`Unsupported land input kind: ${String((input as { kind?: unknown }).kind)}`);
   }
-  if (memberMode === Boolean(localFilePath)) {
+  if ((input !== undefined) === Boolean(localFilePath)) {
     throw new Error('landChunkedArtifact requires exactly one of localFilePath or input');
   }
+  const memberMode = input?.kind === 'members';
+  const streamInput = input?.kind === 'stream' ? input : null;
   const chunkerParams = memberMode ? CHUNKER_TAR_MEMBER_V1 : CHUNKER_V1;
   const encrypted = options.encryption !== null && options.encryption !== undefined;
   const decryptIdentities = options.identities ?? options.decryptIdentities;
@@ -276,8 +339,8 @@ export async function landChunkedArtifact(
     for (const recipient of encryption.recipients) assertAgeRecipient(recipient);
   }
 
-  if (!memberMode) {
-    await assertGzipMagic(localFilePath!);
+  if (localFilePath) {
+    await assertGzipMagic(localFilePath);
   }
   options.signal?.throwIfAborted();
 
@@ -592,20 +655,48 @@ export async function landChunkedArtifact(
     return { id, rawSize: chunk.length, plainSha256 };
   };
 
-  let source: ReturnType<typeof createReadStream> | null = null;
+  let source: Readable | null = null;
   let gunzip: ReturnType<typeof createGunzip> | null = null;
+  let magicCheck: Transform | null = null;
+  let onStreamAbort: (() => void) | null = null;
 
   try {
     let members: AsyncIterable<MemberItem> | null = null;
-    if (memberMode) {
-      members = await input!.produce({
+    if (input?.kind === 'members') {
+      members = await input.produce({
         hasChunk: (id) => existingIds.has(id) || seenNew.has(id),
         signal,
       });
-    } else {
-      source = createReadStream(localFilePath!);
+    } else if (streamInput) {
+      signal.throwIfAborted();
+      const opened = await streamInput.open({ signal });
+      source = opened;
       gunzip = createGunzip();
-      const readStream = source;
+      magicCheck = createGzipMagicCheck(archiveName);
+      const unzip = gunzip;
+      const magic = magicCheck;
+      opened.on('error', (error) => {
+        magic.destroy(error);
+      });
+      magic.on('error', (error) => {
+        unzip.destroy(error);
+      });
+      unzip.on('error', () => {
+        opened.destroy();
+      });
+      // A producer that ignores the signal must still not hang the landing.
+      onStreamAbort = () => {
+        const reason =
+          signal.reason instanceof Error ? signal.reason : new Error('Operation aborted');
+        opened.destroy(reason);
+      };
+      if (signal.aborted) onStreamAbort();
+      else signal.addEventListener('abort', onStreamAbort, { once: true });
+      opened.pipe(magic).pipe(unzip);
+    } else {
+      const readStream = createReadStream(localFilePath!);
+      source = readStream;
+      gunzip = createGunzip();
       const unzip = gunzip;
       readStream.on('error', (error) => {
         unzip.destroy(error);
@@ -738,7 +829,7 @@ export async function landChunkedArtifact(
       newStoredBytes,
       packsWritten,
     };
-    const extraLogRaw = input?.extraLog?.();
+    const extraLogRaw = input?.kind === 'members' ? input.extraLog?.() : null;
     const extraLogLines =
       extraLogRaw == null
         ? []
@@ -764,13 +855,16 @@ export async function landChunkedArtifact(
   } catch (error) {
     controller.abort(error instanceof Error ? error : new Error(String(error)));
     source?.destroy();
+    magicCheck?.destroy();
     gunzip?.destroy();
     await appendChain.catch(() => {});
     await waitForUploads();
     throw error;
   } finally {
     externalSignal?.removeEventListener('abort', onExternalAbort);
+    if (onStreamAbort) signal.removeEventListener('abort', onStreamAbort);
     source?.destroy();
+    magicCheck?.destroy();
     gunzip?.destroy();
     if (packState.current) {
       const builder = packState.current;
