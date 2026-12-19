@@ -39,8 +39,9 @@ versioning, history) works unchanged.
   landed directly — no full-tree temp copy or temp `.tar.gz`. A source server
   needs **GNU find and GNU tar** (one `find -printf` listing and one streamed
   `tar -cf - -T -` fetch); otherwise the run logs `Incremental source listing
-  unavailable (needs GNU find and tar): …; using full transfer` and falls back
-  to the classic temp-dir + rsync + tar path. S3 sources keep that classic path.
+  unavailable (needs GNU find and tar): …; streaming a full tar from the source
+  (no temporary copy)` and uses the **full-tar fallback** described below. S3
+  sources keep the classic temp-dir + tar path.
   The per-backup catalog lives on this host at
   `<instanceDataDir>/cache/dedup-catalog/<configId>.json.gz` (reset when the
   destination, archive root, chunker, chunk key, source identity or exclude
@@ -55,8 +56,35 @@ versioning, history) works unchanged.
   unavailable for incremental mode (missing GNU find/tar, source path is not a
   directory, a non-UTF-8 file name with an escaped example, or too many entries
   for the listing cap) the run logs `Incremental source listing unavailable…;
-  using full transfer` and uses the classic temp-dir path (connection errors
+  streaming a full tar from the source (no temporary copy)` (connection errors
   report their real reason instead of claiming GNU tools are missing).
+  **Full-tar fallback:** the source runs one plain `tar -cf -` of the folder
+  (or of the single file) — GNU, BusyBox and BSD tar all work — compressed on
+  the wire with `gzip -c` when the source has gzip (probed once; tar's own exit
+  status is kept through a one-byte status file in `/tmp`) and gunzipped on
+  this host; a local source runs the same tar as a child process. The stream
+  is parsed here (ustar, GNU `L`/`K` long names, pax `x`/`g` records), exclude
+  patterns are applied with the same matcher, sockets/fifos/devices are
+  skipped and counted, and every kept entry is re-emitted through the same
+  deterministic tar writer and root folder as the incremental path, so
+  unchanged files produce the same chunks whichever way a run read them and
+  restores are unchanged. Names and symlink targets are copied byte for byte
+  (a non-UTF-8 name is never replaced by U+FFFD; excludes match its UTF-8
+  decode). Hard links are stored as regular files: their data is not repeated
+  in the stream, so after the main tar succeeded a second short pass runs one
+  `tar -cf - <target>` per link and stores the data under the link's name. A
+  single-file source becomes one member named after the root (the incremental
+  layout). Every fallback run reads and sends every file (no catalog reuse;
+  the catalog is left untouched), but nothing is staged: no temp tree or
+  archive on this host or on the source, only the usual ~2 packs. The manifest
+  is written only after tar exited successfully: exit 0 passes (stderr notices
+  such as `socket ignored` are logged as warnings), exit 1/2 pass only when
+  every stderr line is a `file changed as we read it` / `File shrank…` /
+  vanished-file / socket notice (warned, kept as read), anything else fails
+  with tar's stderr; sparse files (`S` / pax `GNU.sparse.*`) and unknown member
+  types carrying data fail the run. Cancel kills the source tar. The log shows
+  `Archive built from a full source tar stream (tar-member-fastcdc-v1)` and
+  `Full source tar: N entries, N files (…) read, N excluded…; wire: gzip|uncompressed (…)`.
   Server fetch policy (GNU tar without `--ignore-failed-read`; stderr is
   captured up to 1 MiB): a file that vanished between listing and fetch is
   omitted from the archive with one warning line per file (first 20 names, then
@@ -394,8 +422,9 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   `DEDUP_ARCHIVE_STAGING=stream|stage` forces either mode. Git mirrors and
   local/SSH path sources are streamed as tar members (only new or changed
   files are read; the Git mirror itself lives in the instance data dir, not in
-  the temp dir). S3 sources, path fallbacks and linked copies still stage
-  their archive.
+  the temp dir); when the listing is unavailable, local/SSH path sources
+  stream one full `tar -cf -` instead (full-tar fallback, no staging). S3
+  sources and archive linked copies still stage their archive.
 - **Single writer:** only one LazyBackup instance may own a destination base
   (the same rule as every other backup). Two instances sharing a base can
   delete each other's packs during GC.

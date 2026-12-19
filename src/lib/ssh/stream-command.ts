@@ -632,21 +632,34 @@ function sleepAbort(ms: number, signal?: AbortSignal): Promise<void> {
  * with exit code/stderr. Used by the incremental path source (GNU `find`
  * listing and `tar -cf -` fetch) where streaming must not require a temp file.
  */
+export type StreamingOutputOptions = {
+  stdin?: string | Buffer;
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+  /** Cap the receive rate in KiB/s. Omitted/null = unlimited. */
+  bandwidthLimitKbps?: number | null;
+  maxBytes?: number;
+  /** Cap on stderr kept in the completion result (default 16 KiB). */
+  stderrLimit?: number;
+  label?: string;
+};
+
 export async function streamRemoteCommandOutput(
-  options: SshCommandTarget & {
-    remoteCommand: string;
-    stdin?: string | Buffer;
-    signal?: AbortSignal;
-    spawnImpl?: StreamSpawn;
-    /** Cap the receive rate in KiB/s. Omitted/null = unlimited. */
-    bandwidthLimitKbps?: number | null;
-    maxBytes?: number;
-    /** Cap on stderr kept in the completion result (default 16 KiB). */
-    stderrLimit?: number;
-    label?: string;
-  }
+  options: SshCommandTarget & StreamingOutputOptions & { remoteCommand: string }
 ): Promise<StreamingRemoteOutput> {
   const argv = await buildSshCommandArgv(options, options.remoteCommand);
+  return streamCommandOutput({ ...options, argv });
+}
+
+/**
+ * Same as `streamRemoteCommandOutput` for a process on this host (`argv`):
+ * paced stdout iterable + completion with exit code/stderr + kill.
+ */
+export async function streamCommandOutput(
+  options: StreamingOutputOptions & { argv: readonly string[] }
+): Promise<StreamingRemoteOutput> {
+  const argv = options.argv;
+  if (argv.length === 0 || !argv[0]) throw new Error('Command is required');
   const spawnImpl = options.spawnImpl ?? defaultSpawn;
   const stderr = collectStderr(options.stderrLimit);
   const signal = options.signal;

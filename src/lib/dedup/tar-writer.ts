@@ -26,6 +26,13 @@ export type TarEntry = {
   uname: string;
   gname: string;
   linkTarget?: string;
+  /**
+   * Exact relative path bytes, used verbatim instead of `relPath` when set
+   * (non-UTF-8 names read from a source tar). `relPath` stays a display form.
+   */
+  relPathBytes?: Buffer;
+  /** Exact symlink target bytes, used verbatim instead of `linkTarget` when set. */
+  linkTargetBytes?: Buffer;
 };
 
 function failTar(message: string): never {
@@ -153,6 +160,39 @@ export function tarEntryArchiveName(
   return name.replace(/\/+$/, '');
 }
 
+/** Validate raw relative path bytes (no NUL, not absolute, no empty/./.. segments). */
+export function assertSafeTarRelPathBytes(bytes: Buffer): void {
+  if (bytes.includes(0)) failTar('path contains a NUL byte');
+  if (bytes.length === 0) return;
+  if (bytes[0] === 0x2f) failTar(`absolute path ${JSON.stringify(bytes.toString('utf8'))}`);
+  let start = 0;
+  for (let i = 0; i <= bytes.length; i += 1) {
+    if (i === bytes.length || bytes[i] === 0x2f) {
+      const length = i - start;
+      const isDot = length === 1 && bytes[start] === 0x2e;
+      const isDotDot = length === 2 && bytes[start] === 0x2e && bytes[start + 1] === 0x2e;
+      if (length === 0 || isDot || isDotDot) {
+        failTar(`unsafe path ${JSON.stringify(bytes.toString('utf8'))}`);
+      }
+      start = i + 1;
+    }
+  }
+}
+
+/** Archive member name bytes; honours `relPathBytes` (exact bytes) when present. */
+export function tarEntryArchiveNameBytes(
+  rootName: string,
+  entry: { relPath: string; type: TarMemberType; relPathBytes?: Buffer }
+): Buffer {
+  if (!entry.relPathBytes) return Buffer.from(tarEntryArchiveName(rootName, entry), 'utf8');
+  assertTarRootName(rootName);
+  assertSafeTarRelPathBytes(entry.relPathBytes);
+  const parts: Buffer[] = [Buffer.from(rootName, 'utf8')];
+  if (entry.relPathBytes.length > 0) parts.push(Buffer.from('/'), entry.relPathBytes);
+  if (entry.type === 'd') parts.push(Buffer.from('/'));
+  return Buffer.concat(parts);
+}
+
 function buildHeaderBlock(header: {
   name: string | Buffer;
   mode: number;
@@ -189,8 +229,8 @@ function buildHeaderBlock(header: {
   return block;
 }
 
-function buildGnuLongHeader(typeflag: 'L' | 'K', value: string): Buffer[] {
-  const payload = Buffer.concat([Buffer.from(value, 'utf8'), Buffer.from([0])]);
+function buildGnuLongHeader(typeflag: 'L' | 'K', value: Buffer): Buffer[] {
+  const payload = Buffer.concat([value, Buffer.from([0])]);
   const header = buildHeaderBlock({
     name: '././@LongLink',
     mode: 0o644,
@@ -213,21 +253,25 @@ function buildGnuLongHeader(typeflag: 'L' | 'K', value: string): Buffer[] {
  * first, then the real header). Every block is exactly 512 bytes.
  */
 export function buildTarHeaderBlocks(entry: TarEntry, rootName: string): Buffer[] {
-  const name = tarEntryArchiveName(rootName, entry);
-  const nameBytes = Buffer.from(name, 'utf8');
+  const nameBytes = tarEntryArchiveNameBytes(rootName, entry);
   let linkBytes: Buffer | null = null;
   if (entry.type === 'l') {
-    if (entry.linkTarget === undefined) failTar('symlink target is missing');
-    linkBytes = Buffer.from(entry.linkTarget, 'utf8');
+    if (entry.linkTargetBytes) {
+      if (entry.linkTargetBytes.includes(0)) failTar('symlink target contains a NUL byte');
+      linkBytes = entry.linkTargetBytes;
+    } else {
+      if (entry.linkTarget === undefined) failTar('symlink target is missing');
+      linkBytes = Buffer.from(entry.linkTarget, 'utf8');
+    }
   }
 
   const blocks: Buffer[] = [];
   // GNU tar writes 'K' (long link target) before 'L' (long path) for a member.
   if (linkBytes && linkBytes.length > 100) {
-    blocks.push(...buildGnuLongHeader('K', entry.linkTarget!));
+    blocks.push(...buildGnuLongHeader('K', linkBytes));
   }
   if (nameBytes.length > 100) {
-    blocks.push(...buildGnuLongHeader('L', name));
+    blocks.push(...buildGnuLongHeader('L', nameBytes));
   }
   const mainName = nameBytes.length > 100 ? nameBytes.subarray(0, 100) : nameBytes;
   const mainLink =

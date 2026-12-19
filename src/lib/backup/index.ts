@@ -202,7 +202,17 @@ import * as path from 'path';
 import { promisify } from 'util';
 import { parseRsyncOutput } from '../utils/rsync-parser';
 import { mapWithConcurrency } from '@/lib/dedup/concurrency';
-import type { SshCommandTarget } from '@/lib/ssh/stream-command';
+import {
+  streamCommandOutput,
+  streamRemoteCommandOutput,
+  type SshCommandTarget,
+} from '@/lib/ssh/stream-command';
+import {
+  createFullTarPathProducer,
+  probeFullTarLocalSource,
+  probeFullTarRemoteSource,
+  type FullTarSource,
+} from '@/lib/backup/full-tar-dedup-path';
 
 /**
  * Stream or stage a deduplicated Docker volume / database archive: stage in
@@ -990,6 +1000,8 @@ const S2S_RELAY_REASON_DATABASE = 'database dumps are relayed through this host'
 const S2S_RELAY_REASON_VOLUME = 'Docker volume archives are relayed through this host';
 const S2S_RELAY_REASON_ENCRYPTED = 'encrypted backups are relayed through this host';
 const S2S_RELAY_REASON_DEDUP = 'deduplicated backups are relayed through this host';
+const FULL_TAR_FALLBACK_SUFFIX =
+  'streaming a full tar from the source (no temporary copy)';
 
 export async function transferServerToServer(
   options: {
@@ -2486,7 +2498,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               probe.kind === 'tools'
                 ? ` (needs GNU find and tar): ${probe.reason}`
                 : `: ${probe.reason}`;
-            fallbackLog = `Incremental source listing unavailable${detail}; using full transfer`;
+            fallbackLog = `Incremental source listing unavailable${detail}; ${FULL_TAR_FALLBACK_SUFFIX}`;
           } else {
             const privateKey = await resolvePrivateKeyForServer(
               normalizeServer(config.server)
@@ -2514,7 +2526,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           } catch (error) {
             signal.throwIfAborted();
             if (error instanceof IncrementalSourceFallbackError) {
-              fallbackLog = `Incremental source listing unavailable: ${error.reason}; using full transfer`;
+              fallbackLog = `Incremental source listing unavailable: ${error.reason}; ${FULL_TAR_FALLBACK_SUFFIX}`;
               listing = null;
               if (cleanupIdentity) {
                 await cleanupIdentity().catch(() => {});
@@ -2616,6 +2628,147 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           };
           incrementalHandled = true;
         }
+      }
+
+      // Fallback for local/server sources without a usable listing: stream one
+      // full `tar -cf -` from the source straight into the chunk store (no
+      // temporary tree or archive on this host or on the source).
+      if (
+        !incrementalHandled &&
+        fallbackLog &&
+        useDedup &&
+        sourceType === 'path' &&
+        (sourceKind === 'local' || (sourceKind === 'server' && config.server))
+      ) {
+        signal.throwIfAborted();
+        const archiveBase = slugifyArchiveBase(config.name || 'backup');
+        const archiveName = `${archiveBase}.tar.gz`;
+        const rootName = stableArchiveRootName(
+          config.copyOfConfigId
+            ? config.linkedCopy?.parentSourcePath ?? config.sourcePath
+            : config.sourcePath,
+          archiveBase
+        );
+        let fullTarSource: FullTarSource;
+        if (sourceKind === 'local') {
+          const localRoot = path.resolve(expandLocalPath(config.sourcePath));
+          fullTarSource = {
+            kind: 'local',
+            sourcePath: localRoot,
+            rootType: await probeFullTarLocalSource(localRoot),
+            gzip: false,
+            run: (runOptions) =>
+              streamCommandOutput({
+                argv: ['sh', '-c', runOptions.command],
+                stdin: runOptions.stdin,
+                signal: runOptions.signal,
+                stderrLimit: runOptions.stderrLimit,
+                label: runOptions.label,
+              }),
+          };
+        } else {
+          const server = config.server!;
+          if (!sourceSsh) {
+            sourceSsh = await connectToServer(normalizeServer(server), sshConnectOptions);
+          }
+          const probe = await probeFullTarRemoteSource(
+            async (command, probeOptions) => {
+              const result = await sourceSsh!.execCommand(command, {
+                signal: probeOptions?.signal ?? signal,
+              });
+              return { code: result.code, stdout: result.stdout, stderr: result.stderr };
+            },
+            config.sourcePath,
+            signal
+          );
+          if (cleanupIdentity) {
+            await cleanupIdentity().catch(() => {});
+            cleanupIdentity = undefined;
+          }
+          const privateKey = await resolvePrivateKeyForServer(normalizeServer(server));
+          const { path: keyPath, cleanup: cleanupKeyFile } =
+            await writeTemporarySshIdentityFile(privateKey);
+          cleanupIdentity = cleanupKeyFile;
+          const target = {
+            username: server.username,
+            host: server.host,
+            port: server.port,
+            identityKeyPath: keyPath,
+          };
+          fullTarSource = {
+            kind: 'server',
+            sourcePath: config.sourcePath,
+            rootType: probe.rootType,
+            gzip: probe.gzip,
+            run: (runOptions) =>
+              streamRemoteCommandOutput({
+                ...target,
+                remoteCommand: runOptions.command,
+                stdin: runOptions.stdin,
+                signal: runOptions.signal,
+                bandwidthLimitKbps: runOptions.bandwidthLimitKbps,
+                stderrLimit: runOptions.stderrLimit,
+                label: runOptions.label,
+              }),
+          };
+        }
+        const fullTar = createFullTarPathProducer({
+          rootName,
+          source: fullTarSource,
+          excludePatterns,
+          bandwidthLimitKbps,
+        });
+        const dedup = await landDedupArtifact({
+          members: fullTar.factory,
+          archiveName,
+          destinationKind,
+          localDestination,
+          remoteDestination,
+          destinationServer: config.destinationServer,
+          destSsh,
+          s3DestProfile,
+          s3DestinationPrefix,
+          configId: config.id,
+          destinationPath: config.destinationPath,
+          destinationPeer: config.destinationPeer,
+          peerPrefix: peerPrefix || '',
+          historyId,
+          encrypt: useEncryptedLand,
+          bandwidthLimitKbps,
+          signal,
+        });
+        dedupRunStats = {
+          packedSize: dedup.packedSize,
+          newStoredBytes: dedup.stats.newStoredBytes,
+        };
+        if (dedup.cleanupDestIdentity) {
+          cleanupDestIdentity = dedup.cleanupDestIdentity;
+        }
+        destSsh = dedup.destSsh;
+        usedMethod = `path-${dedup.usedMethod}${useEncryptedLand ? '-age' : ''}`;
+        artifactPath = dedup.artifactPath;
+        mailboxPending = Boolean(dedup.mailboxPending);
+        artifactSha256 = dedup.artifactSha256;
+        landProvenance = landProvenanceOf(dedup);
+        if (sourceKind === 'server' && destinationKind === 'server') {
+          transferMode = 'relay';
+          transferModeReason = S2S_RELAY_REASON_DEDUP;
+        }
+        backupResult = {
+          stdout: [
+            transferModeReason ? transferModeSummary('relay', transferModeReason) : '',
+            useEncryptedLand ? `Encryption: age` : '',
+            fallbackLog,
+            'Archive built from a full source tar stream (tar-member-fastcdc-v1)',
+            dedup.stdout,
+            // Repeat at the end: the 512 KiB log cap keeps the tail only.
+            transferModeReason ? transferModeSummary('relay', transferModeReason) : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          stderr: '',
+        };
+        incrementalHandled = true;
       }
 
       if (!incrementalHandled) {

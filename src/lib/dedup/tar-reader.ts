@@ -1,17 +1,33 @@
 /**
- * Minimal pull-based GNU tar stream reader (for `tar -cf -` fetched from a
- * source server). Supports regular files, directories, symlinks, ustar prefix
- * names and GNU 'L'/'K' long-name/link-target pseudo-members. Data is yielded
- * lazily so a member's bytes can be streamed directly into chunking without
- * buffering the whole archive.
+ * Minimal pull-based tar stream reader (for `tar -cf -` fetched from a source
+ * host). Understands what GNU, BusyBox and BSD (libarchive) tar emit: ustar
+ * prefix names, GNU 'L'/'K' long-name/link-target pseudo-members and pax 'x'
+ * (per member) / 'g' (global) extended headers (path, linkpath, size, mtime,
+ * uid/gid, uname/gname). Names and link targets are also exposed as raw bytes
+ * so non-UTF-8 names survive byte for byte. Data is yielded lazily so a
+ * member's bytes can be streamed directly into chunking without buffering the
+ * whole archive.
  */
 import { TAR_BLOCK_SIZE } from './tar-writer';
 
-export type ParsedTarEntryType = 'file' | 'directory' | 'symlink' | 'other';
+export type ParsedTarEntryType =
+  | 'file'
+  | 'directory'
+  | 'symlink'
+  /** Typeflag '1': a hard link to an earlier member (data usually not repeated). */
+  | 'hardlink'
+  /** Character/block devices and fifos (typeflags '3', '4', '6'). */
+  | 'special'
+  | 'other';
 
 export type ParsedTarHeader = {
+  /** UTF-8 decode of `nameBytes` (lossy for non-UTF-8 names; use for display/matching). */
   name: string;
+  /** Exact member name bytes (after ustar prefix / GNU long name / pax path). */
+  nameBytes: Buffer;
   type: ParsedTarEntryType;
+  /** Raw typeflag character ('0' for a NUL typeflag). */
+  typeflag: string;
   size: number;
   mode: number;
   uid: number;
@@ -20,12 +36,24 @@ export type ParsedTarHeader = {
   uname: string;
   gname: string;
   linkname: string;
+  /** Exact link target bytes (symlinks and hard links). */
+  linknameBytes: Buffer;
+  /** True when the member is a sparse file (GNU 'S' or pax GNU.sparse.*). */
+  sparse: boolean;
 };
 
 export type ParsedTarMember = {
   header: ParsedTarHeader;
-  /** Exactly `header.size` data bytes (empty for non-regular members). */
+  /** Exactly `header.size` data bytes (empty for members without data). */
   data: AsyncIterable<Buffer>;
+};
+
+export type TarMembersOptions = {
+  /**
+   * Keep reading after an all-zero block (like `tar -i`): trailing record
+   * padding is consumed to EOF and concatenated archives are read as one.
+   */
+  ignoreZeros?: boolean;
 };
 
 class ByteReader {
@@ -125,11 +153,15 @@ function isZeroBlock(block: Buffer): boolean {
   return true;
 }
 
-function decodeStringField(block: Buffer, offset: number, length: number): string {
+function rawStringField(block: Buffer, offset: number, length: number): Buffer {
   const field = block.subarray(offset, offset + length);
   let end = field.indexOf(0);
   if (end < 0) end = field.length;
-  return field.subarray(0, end).toString('utf8');
+  return Buffer.from(field.subarray(0, end));
+}
+
+function decodeStringField(block: Buffer, offset: number, length: number): string {
+  return rawStringField(block, offset, length).toString('utf8');
 }
 
 function decodeNumericField(block: Buffer, offset: number, length: number): number {
@@ -183,9 +215,29 @@ function verifyChecksum(block: Buffer): void {
   }
 }
 
+function entryTypeForFlag(typeflag: string): ParsedTarEntryType {
+  switch (typeflag) {
+    case '0':
+    case '7':
+      return 'file';
+    case '5':
+      return 'directory';
+    case '2':
+      return 'symlink';
+    case '1':
+      return 'hardlink';
+    case '3':
+    case '4':
+    case '6':
+      return 'special';
+    default:
+      return 'other';
+  }
+}
+
 function parseHeader(block: Buffer): ParsedTarHeader {
   verifyChecksum(block);
-  let name = decodeStringField(block, 0, 100);
+  let nameBytes = rawStringField(block, 0, 100);
   const mode = decodeNumericField(block, 100, 8) & 0o7777;
   const uid = decodeNumericField(block, 108, 8);
   const gid = decodeNumericField(block, 116, 8);
@@ -195,95 +247,232 @@ function parseHeader(block: Buffer): ParsedTarHeader {
     throw new Error('Invalid tar header: negative numeric field');
   }
   const typeflag = block[156] === 0 ? '0' : String.fromCharCode(block[156]!);
-  const linkname = decodeStringField(block, 157, 100);
+  const linknameBytes = rawStringField(block, 157, 100);
   // POSIX ustar prefix field (GNU magic uses that area for atime/ctime).
   const magic = block.subarray(257, 263).toString('latin1');
   if (magic === 'ustar\0') {
-    const prefix = decodeStringField(block, 345, 155);
-    if (prefix) name = `${prefix}/${name}`;
+    const prefix = rawStringField(block, 345, 155);
+    if (prefix.length > 0) nameBytes = Buffer.concat([prefix, Buffer.from('/'), nameBytes]);
   }
   const uname = decodeStringField(block, 265, 32);
   const gname = decodeStringField(block, 297, 32);
-  const type: ParsedTarEntryType =
-    typeflag === '0' || typeflag === '7'
-      ? 'file'
-      : typeflag === '5'
-        ? 'directory'
-        : typeflag === '2'
-          ? 'symlink'
-          : 'other';
-  return { name, type, size, mode, uid, gid, mtime, uname, gname, linkname };
+  return {
+    name: nameBytes.toString('utf8'),
+    nameBytes,
+    type: entryTypeForFlag(typeflag),
+    typeflag,
+    size,
+    mode,
+    uid,
+    gid,
+    mtime,
+    uname,
+    gname,
+    linkname: linknameBytes.toString('utf8'),
+    linknameBytes,
+    sparse: typeflag === 'S',
+  };
 }
 
-function decodeLongPayload(bytes: Buffer): string {
+function stripTrailingNuls(bytes: Buffer): Buffer {
   let end = bytes.length;
   while (end > 0 && bytes[end - 1] === 0) end -= 1;
-  return bytes.subarray(0, end).toString('utf8');
+  return bytes.subarray(0, end);
 }
 
-function shouldSkipHeaderType(block: Buffer): 'long-name' | 'long-link' | null {
+function longHeaderKind(block: Buffer): 'long-name' | 'long-link' | null {
   const flag = block[156];
   if (flag === 0x4c) return 'long-name'; // 'L'
   if (flag === 0x4b) return 'long-link'; // 'K'
   return null;
 }
 
+const MAX_EXTENSION_PAYLOAD = 4 * 1024 * 1024;
+
+type PaxRecords = Map<string, Buffer>;
+
+/** Parse pax extended header records (`"<len> <key>=<value>\n"`, values kept as bytes). */
+export function parsePaxRecords(payload: Buffer): PaxRecords {
+  const records: PaxRecords = new Map();
+  let pos = 0;
+  while (pos < payload.length) {
+    if (payload[pos] === 0) break; // trailing NUL padding
+    const space = payload.indexOf(0x20, pos);
+    if (space < 0) throw new Error('Invalid pax header: missing record length');
+    const lengthText = payload.subarray(pos, space).toString('latin1');
+    if (!/^\d+$/.test(lengthText)) {
+      throw new Error(`Invalid pax header: bad record length ${JSON.stringify(lengthText)}`);
+    }
+    const length = Number(lengthText);
+    const end = pos + length;
+    if (length <= space - pos + 1 || end > payload.length || payload[end - 1] !== 0x0a) {
+      throw new Error('Invalid pax header: truncated record');
+    }
+    const record = payload.subarray(space + 1, end - 1);
+    const eq = record.indexOf(0x3d);
+    if (eq <= 0) throw new Error('Invalid pax header: record without key');
+    const key = record.subarray(0, eq).toString('utf8');
+    records.set(key, Buffer.from(record.subarray(eq + 1)));
+    pos = end;
+  }
+  return records;
+}
+
+function paxInteger(value: Buffer, key: string): number {
+  const text = value.toString('latin1').trim();
+  if (!/^\d+$/.test(text)) {
+    throw new Error(`Invalid pax header: ${key}=${JSON.stringify(text)}`);
+  }
+  const parsed = Number(text);
+  if (!Number.isSafeInteger(parsed)) throw new Error(`Invalid pax header: ${key} overflow`);
+  return parsed;
+}
+
+function paxSeconds(value: Buffer): number {
+  const text = value.toString('latin1').trim();
+  const match = /^(-?)(\d+)(?:\.(\d*))?$/.exec(text);
+  if (!match) throw new Error(`Invalid pax header: mtime=${JSON.stringify(text)}`);
+  const whole = Number(match[2]);
+  if (!Number.isSafeInteger(whole)) throw new Error('Invalid pax header: mtime overflow');
+  if (match[1] !== '-') return whole;
+  // floor() for negative fractional times, like parseTarMtimeSeconds.
+  return -whole - (match[3] && /[1-9]/.test(match[3]) ? 1 : 0);
+}
+
+function applyPaxRecords(
+  header: ParsedTarHeader,
+  records: PaxRecords,
+  options: { global: boolean }
+): void {
+  for (const [key, value] of records) {
+    if (key.startsWith('GNU.sparse.')) {
+      header.sparse = true;
+      continue;
+    }
+    switch (key) {
+      case 'path':
+        if (options.global) break;
+        header.nameBytes = stripTrailingNuls(value);
+        header.name = header.nameBytes.toString('utf8');
+        break;
+      case 'linkpath':
+        if (options.global) break;
+        header.linknameBytes = stripTrailingNuls(value);
+        header.linkname = header.linknameBytes.toString('utf8');
+        break;
+      case 'size':
+        header.size = paxInteger(value, key);
+        break;
+      case 'mtime':
+        header.mtime = paxSeconds(value);
+        break;
+      case 'uid':
+        header.uid = paxInteger(value, key);
+        break;
+      case 'gid':
+        header.gid = paxInteger(value, key);
+        break;
+      case 'uname':
+        header.uname = value.toString('utf8');
+        break;
+      case 'gname':
+        header.gname = value.toString('utf8');
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+function padding(size: number): number {
+  return (TAR_BLOCK_SIZE - (size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+}
+
 /** Parse members from a tar byte stream. The stream is closed on early exit. */
 export async function* tarMembers(
-  source: AsyncIterable<Uint8Array>
+  source: AsyncIterable<Uint8Array>,
+  options: TarMembersOptions = {}
 ): AsyncGenerator<ParsedTarMember, void, void> {
   const reader = new ByteReader(source);
+  const readExtension = async (block: Buffer, label: string): Promise<Buffer> => {
+    const size = decodeNumericField(block, 124, 12);
+    if (size < 0 || size > MAX_EXTENSION_PAYLOAD) {
+      throw new Error(`Invalid tar ${label} header`);
+    }
+    const payload = await reader.readExact(size);
+    const pad = padding(size);
+    if (pad > 0) await reader.skip(pad);
+    return payload;
+  };
   try {
-    let pendingLongName: string | null = null;
-    let pendingLongLink: string | null = null;
+    let pendingLongName: Buffer | null = null;
+    let pendingLongLink: Buffer | null = null;
+    let pendingPax: PaxRecords | null = null;
+    let globalPax: PaxRecords | null = null;
     for (;;) {
       const block = await reader.readExactOrEof(TAR_BLOCK_SIZE);
       if (!block) return;
-      if (isZeroBlock(block)) return;
+      if (isZeroBlock(block)) {
+        if (options.ignoreZeros) continue;
+        return;
+      }
       verifyChecksum(block);
-      const longKind = shouldSkipHeaderType(block);
+      const longKind = longHeaderKind(block);
       if (longKind) {
-        const size = decodeNumericField(block, 124, 12);
-        if (size < 0 || size > 4 * 1024 * 1024) {
-          throw new Error('Invalid tar long-name header');
-        }
-        const payload = decodeLongPayload(await reader.readExact(size));
-        const pad = (TAR_BLOCK_SIZE - (size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
-        if (pad > 0) await reader.skip(pad);
-        if (longKind === 'long-name') pendingLongName = payload;
-        else pendingLongLink = payload;
+        const payload = stripTrailingNuls(await readExtension(block, 'long-name'));
+        if (longKind === 'long-name') pendingLongName = Buffer.from(payload);
+        else pendingLongLink = Buffer.from(payload);
         continue;
       }
+      const flag = block[156];
+      if (flag === 0x78 /* 'x' */ || flag === 0x58 /* 'X' (old Solaris) */) {
+        pendingPax = parsePaxRecords(await readExtension(block, 'pax'));
+        continue;
+      }
+      if (flag === 0x67 /* 'g' */) {
+        const records = parsePaxRecords(await readExtension(block, 'pax global'));
+        globalPax = new Map([...(globalPax ?? new Map()), ...records]);
+        continue;
+      }
+
       const header = parseHeader(block);
-      if (pendingLongName !== null) header.name = pendingLongName;
-      if (pendingLongLink !== null) header.linkname = pendingLongLink;
+      if (pendingLongName !== null) {
+        header.nameBytes = pendingLongName;
+        header.name = pendingLongName.toString('utf8');
+      }
+      if (pendingLongLink !== null) {
+        header.linknameBytes = pendingLongLink;
+        header.linkname = pendingLongLink.toString('utf8');
+      }
+      if (globalPax) applyPaxRecords(header, globalPax, { global: true });
+      if (pendingPax) applyPaxRecords(header, pendingPax, { global: false });
       pendingLongName = null;
       pendingLongLink = null;
-
-      // Skip PAX/extension headers (not produced with --format=gnu, tolerated anyway).
-      const flag = block[156];
-      if (flag === 0x78 || flag === 0x67) {
-        await reader.skip(header.size + ((TAR_BLOCK_SIZE - (header.size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE));
-        continue;
-      }
+      pendingPax = null;
 
       const size = header.size;
+      // Regular files carry data; so does a hard link written with its data
+      // (pax allows it) and any other member whose header declares a size.
+      // Directories/symlinks never carry data in practice; skip any payload.
+      const yieldsData =
+        header.type === 'file' ||
+        header.type === 'hardlink' ||
+        header.type === 'other';
       let remaining = size;
-      const data: AsyncIterable<Buffer> =
-        header.type === 'file'
-          ? (async function* () {
-              while (remaining > 0) {
-                const chunk = await reader.readSlice(Math.min(remaining, 256 * 1024));
-                if (!chunk) {
-                  throw new Error(`Unexpected end of tar stream in member ${header.name}`);
-                }
-                remaining -= chunk.length;
-                yield chunk;
+      const data: AsyncIterable<Buffer> = yieldsData
+        ? (async function* () {
+            while (remaining > 0) {
+              const chunk = await reader.readSlice(Math.min(remaining, 256 * 1024));
+              if (!chunk) {
+                throw new Error(`Unexpected end of tar stream in member ${header.name}`);
               }
-            })()
-          : (async function* () {
-              // Non-file members carry no data in our archives; skip any payload.
-            })();
+              remaining -= chunk.length;
+              yield chunk;
+            }
+          })()
+        : (async function* () {
+            // No data for this member type.
+          })();
       yield { header, data };
       // If the consumer stopped reading this member's data, drain the rest so
       // the next header is found at the right offset.
@@ -291,7 +480,7 @@ export async function* tarMembers(
         await reader.skip(remaining);
         remaining = 0;
       }
-      const pad = (TAR_BLOCK_SIZE - (size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+      const pad = padding(size);
       if (pad > 0) await reader.skip(pad);
     }
   } finally {
