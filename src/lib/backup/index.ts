@@ -8,6 +8,19 @@ import {
   type LandLocalFileArtifactResult,
 } from '@/lib/backup/land-file';
 import { landDedupArtifact } from '@/lib/backup/dedup-landing';
+import {
+  createIncrementalPathProducer,
+  incrementalDestinationKey,
+  normalizeIncrementalSourcePath,
+} from '@/lib/backup/incremental-dedup-path';
+import {
+  IncrementalSourceFallbackError,
+  createLocalPathSourceAdapter,
+  createServerPathSourceAdapter,
+  probeGnuRemoteTools,
+  type PathSourceAdapter,
+  type PathSourceListing,
+} from '@/lib/backup/incremental-path-source';
 import { configHasDedupHistory } from '@/lib/backup/dedup-history';
 import {
   isChunkManifestArtifactPath,
@@ -1615,7 +1628,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       }
     }
 
-    let backupResult: { stdout: string; stderr: string };
+    let backupResult: { stdout: string; stderr: string } = { stdout: '', stderr: '' };
     let usedMethod: string = 'rsync';
     let mailboxPending = false;
     let artifactSha256: string | undefined;
@@ -2226,142 +2239,321 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       };
     } else if (useEncryptedLand || useDedup) {
       // Path (or any remaining) source → single archive → land (or chunk-land)
-      let localSourceDir: string | null = null;
-      let pathTmpDir: string | null = null;
+      let incrementalHandled = false;
+      let fallbackLog = '';
 
-      if (sourceKind === 'local') {
-        localSourceDir = expandLocalPath(config.sourcePath);
-      } else if (sourceKind === 'server' && config.server) {
-        if (!sourceSsh) {
-          sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
+      // Deduplicated local/server path backups transmit only new/changed files
+      // and build the tar stream from a deterministic member producer (no
+      // full-tree temp dir or archive file). S3 sources keep the temp-dir path.
+      if (
+        useDedup &&
+        sourceType === 'path' &&
+        (sourceKind === 'local' || sourceKind === 'server')
+      ) {
+        const archiveBase = slugifyArchiveBase(config.name || 'backup');
+        const archiveName = `${archiveBase}.tar.gz`;
+        const isLinkedCopy = Boolean(config.copyOfConfigId);
+        const rootName = stableArchiveRootName(
+          isLinkedCopy
+            ? config.linkedCopy?.parentSourcePath ?? config.sourcePath
+            : config.sourcePath,
+          archiveBase
+        );
+        let adapter: PathSourceAdapter | null = null;
+        if (sourceKind === 'local') {
+          adapter = createLocalPathSourceAdapter({
+            rootPath: expandLocalPath(config.sourcePath),
+          });
+        } else if (sourceKind === 'server' && config.server) {
+          if (!sourceSsh) {
+            sourceSsh = await connectToServer(
+              normalizeServer(config.server),
+              sshConnectOptions
+            );
+          }
+          const probe = await probeGnuRemoteTools(async (command, probeOptions) => {
+            const result = await sourceSsh!.execCommand(command, {
+              signal: probeOptions?.signal ?? signal,
+            });
+            return { code: result.code, stdout: result.stdout, stderr: result.stderr };
+          }, config.sourcePath, signal);
+          if (!probe.ok) {
+            signal.throwIfAborted();
+            const detail =
+              probe.kind === 'tools'
+                ? ` (needs GNU find and tar): ${probe.reason}`
+                : `: ${probe.reason}`;
+            fallbackLog = `Incremental source listing unavailable${detail}; using full transfer`;
+          } else {
+            const privateKey = await resolvePrivateKeyForServer(
+              normalizeServer(config.server)
+            );
+            const { path: keyPath, cleanup: cleanupKeyFile } =
+              await writeTemporarySshIdentityFile(privateKey);
+            cleanupIdentity = cleanupKeyFile;
+            adapter = createServerPathSourceAdapter({
+              remotePath: config.sourcePath,
+              target: {
+                username: config.server.username,
+                host: config.server.host,
+                port: config.server.port,
+                identityKeyPath: keyPath,
+              },
+            });
+          }
         }
-        const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
-        const { path: keyPath, cleanup: cleanupKeyFile } =
-          await writeTemporarySshIdentityFile(privateKey);
-        cleanupIdentity = cleanupKeyFile;
-        pathTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-path-'));
-        encryptTmpPaths.push(pathTmpDir);
-        localSourceDir = path.join(
-          pathTmpDir,
-          stableArchiveRootName(config.sourcePath, slugifyArchiveBase(config.name || 'backup'))
-        );
-        await fs.mkdir(localSourceDir, { recursive: true });
-        await pullPathFromServer({
-          ssh: sourceSsh,
-          server: config.server,
-          remotePath: config.sourcePath,
-          localDestination: localSourceDir,
-          keyPath,
+        let listing: PathSourceListing | null = null;
+        if (adapter) {
+          signal.throwIfAborted();
+          try {
+            listing = await adapter.list({ excludePatterns, signal });
+            signal.throwIfAborted();
+          } catch (error) {
+            signal.throwIfAborted();
+            if (error instanceof IncrementalSourceFallbackError) {
+              fallbackLog = `Incremental source listing unavailable: ${error.reason}; using full transfer`;
+              listing = null;
+              if (cleanupIdentity) {
+                await cleanupIdentity().catch(() => {});
+                cleanupIdentity = undefined;
+              }
+            } else {
+              throw error;
+            }
+          }
+        }
+        if (adapter && listing) {
+          signal.throwIfAborted();
+          const catalogSourceKind = isLinkedCopy
+            ? `linked-copy:${config.copyOfConfigId}`
+            : sourceKind;
+          const catalogSourceServerId =
+            !isLinkedCopy && sourceKind === 'server'
+              ? config.serverId ?? config.server?.id ?? null
+              : null;
+          const catalogSourcePath = isLinkedCopy
+            ? normalizeIncrementalSourcePath(
+                sourceKind,
+                config.linkedCopy?.parentDestinationPath ?? config.sourcePath
+              )
+            : normalizeIncrementalSourcePath(sourceKind, config.sourcePath);
+          const incremental = createIncrementalPathProducer({
+            configId: config.id,
+            rootName,
+            destinationKey: incrementalDestinationKey(config),
+            adapter,
+            listing,
+            excludePatterns,
+            sourceKind: catalogSourceKind,
+            sourceServerId: catalogSourceServerId,
+            sourcePath: catalogSourcePath,
+            bandwidthLimitKbps,
+          });
+          const dedup = await landDedupArtifact({
+            members: incremental.factory,
+            archiveName,
+            destinationKind,
+            localDestination,
+            remoteDestination,
+            destinationServer: config.destinationServer,
+            destSsh,
+            s3DestProfile,
+            s3DestinationPrefix,
+            configId: config.id,
+            destinationPath: config.destinationPath,
+            destinationPeer: config.destinationPeer,
+            peerPrefix: peerPrefix || '',
+            historyId,
+            encrypt: useEncryptedLand,
+            bandwidthLimitKbps,
+            signal,
+          });
+          const catalogWarning = await incremental
+            .commitCatalog()
+            .catch((error: unknown) =>
+              `Incremental catalog write failed: ${
+                error instanceof Error ? error.message : String(error)
+              }`
+            );
+          const landed = dedup;
+          dedupRunStats = {
+            packedSize: dedup.packedSize,
+            newStoredBytes: dedup.stats.newStoredBytes,
+          };
+          if (landed.cleanupDestIdentity) {
+            cleanupDestIdentity = landed.cleanupDestIdentity;
+          }
+          destSsh = landed.destSsh;
+          usedMethod = `path-${landed.usedMethod}${useEncryptedLand ? '-age' : ''}`;
+          artifactPath = landed.artifactPath;
+          mailboxPending = Boolean(landed.mailboxPending);
+          artifactSha256 = landed.artifactSha256;
+          landProvenance = landProvenanceOf(landed);
+          if (sourceKind === 'server' && destinationKind === 'server') {
+            transferMode = 'relay';
+            transferModeReason = S2S_RELAY_REASON_DEDUP;
+          }
+          backupResult = {
+            stdout: [
+              transferModeReason
+                ? transferModeSummary('relay', transferModeReason)
+                : '',
+              useEncryptedLand ? `Encryption: age` : '',
+              'Archive built from source listing (tar-member-fastcdc-v1)',
+              catalogWarning || '',
+              landed.stdout,
+              // Repeat at the end: the 512 KiB log cap keeps the tail only.
+              transferModeReason
+                ? transferModeSummary('relay', transferModeReason)
+                : '',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+            stderr: '',
+          };
+          incrementalHandled = true;
+        }
+      }
+
+      if (!incrementalHandled) {
+        let localSourceDir: string | null = null;
+        let pathTmpDir: string | null = null;
+
+        if (sourceKind === 'local') {
+          localSourceDir = expandLocalPath(config.sourcePath);
+        } else if (sourceKind === 'server' && config.server) {
+          if (!sourceSsh) {
+            sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
+          }
+          const privateKey = await resolvePrivateKeyForServer(normalizeServer(config.server));
+          const { path: keyPath, cleanup: cleanupKeyFile } =
+            await writeTemporarySshIdentityFile(privateKey);
+          cleanupIdentity = cleanupKeyFile;
+          pathTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-path-'));
+          encryptTmpPaths.push(pathTmpDir);
+          localSourceDir = path.join(
+            pathTmpDir,
+            stableArchiveRootName(config.sourcePath, slugifyArchiveBase(config.name || 'backup'))
+          );
+          await fs.mkdir(localSourceDir, { recursive: true });
+          await pullPathFromServer({
+            ssh: sourceSsh,
+            server: config.server,
+            remotePath: config.sourcePath,
+            localDestination: localSourceDir,
+            keyPath,
+            excludePatterns,
+            bandwidthLimitKbps,
+            signal,
+          });
+        } else if (sourceKind === 's3' && s3SourceProfile) {
+          pathTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-s3src-'));
+          encryptTmpPaths.push(pathTmpDir);
+          localSourceDir = path.join(
+            pathTmpDir,
+            stableArchiveRootName(config.sourcePath, slugifyArchiveBase(config.name || 'backup'))
+          );
+          await fs.mkdir(localSourceDir, { recursive: true });
+          await downloadPrefix(s3SourceProfile, normalizeS3Prefix(config.sourcePath), localSourceDir, {
+            signal,
+          });
+        } else {
+          throw new Error('Unsupported source for encrypted path backup');
+        }
+
+        const archiveBase = slugifyArchiveBase(config.name || 'backup');
+        const packed = await packLocalPathArchive({
+          hashSource: unchangedSkipEnabled,
+          sourcePath: localSourceDir!,
+          archiveBaseName: archiveBase,
+          // With dedup the chunks are encrypted individually; the packed archive stays plain.
+          enableEncryption: useEncryptedLand && !useDedup,
           excludePatterns,
-          bandwidthLimitKbps,
           signal,
         });
-      } else if (sourceKind === 's3' && s3SourceProfile) {
-        pathTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-s3src-'));
-        encryptTmpPaths.push(pathTmpDir);
-        localSourceDir = path.join(
-          pathTmpDir,
-          stableArchiveRootName(config.sourcePath, slugifyArchiveBase(config.name || 'backup'))
-        );
-        await fs.mkdir(localSourceDir, { recursive: true });
-        await downloadPrefix(s3SourceProfile, normalizeS3Prefix(config.sourcePath), localSourceDir, {
-          signal,
-        });
-      } else {
-        throw new Error('Unsupported source for encrypted path backup');
-      }
+        encryptTmpPaths.push(packed.tmpDir);
 
-      const archiveBase = slugifyArchiveBase(config.name || 'backup');
-      const packed = await packLocalPathArchive({
-        hashSource: unchangedSkipEnabled,
-        sourcePath: localSourceDir!,
-        archiveBaseName: archiveBase,
-        // With dedup the chunks are encrypted individually; the packed archive stays plain.
-        enableEncryption: useEncryptedLand && !useDedup,
-        excludePatterns,
-        signal,
-      });
-      encryptTmpPaths.push(packed.tmpDir);
-
-      signal.throwIfAborted();
-      let landed: LandLocalFileArtifactResult;
-      if (useDedup) {
-        const dedup = await landDedupArtifact({
-          localFilePath: packed.localPath,
-          archiveName: packed.archiveName,
-          destinationKind,
-          localDestination,
-          remoteDestination,
-          destinationServer: config.destinationServer,
-          destSsh,
-          s3DestProfile,
-          s3DestinationPrefix,
-          configId: config.id,
-          destinationPath: config.destinationPath,
-          destinationPeer: config.destinationPeer,
-          peerPrefix: peerPrefix || '',
-          historyId,
-          encrypt: useEncryptedLand,
-          bandwidthLimitKbps,
-          signal,
-        });
-        landed = dedup;
-        dedupRunStats = {
-          packedSize: dedup.packedSize,
-          newStoredBytes: dedup.stats.newStoredBytes,
+        signal.throwIfAborted();
+        let landed: LandLocalFileArtifactResult;
+        if (useDedup) {
+          const dedup = await landDedupArtifact({
+            localFilePath: packed.localPath,
+            archiveName: packed.archiveName,
+            destinationKind,
+            localDestination,
+            remoteDestination,
+            destinationServer: config.destinationServer,
+            destSsh,
+            s3DestProfile,
+            s3DestinationPrefix,
+            configId: config.id,
+            destinationPath: config.destinationPath,
+            destinationPeer: config.destinationPeer,
+            peerPrefix: peerPrefix || '',
+            historyId,
+            encrypt: useEncryptedLand,
+            bandwidthLimitKbps,
+            signal,
+          });
+          landed = dedup;
+          dedupRunStats = {
+            packedSize: dedup.packedSize,
+            newStoredBytes: dedup.stats.newStoredBytes,
+          };
+        } else {
+          landed = await landLocalFileArtifact({
+            localFilePath: packed.localPath,
+            archiveName: packed.archiveName,
+            destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
+            localDestination,
+            remoteDestination,
+            destinationServer: config.destinationServer,
+            destSsh,
+            s3DestProfile,
+            s3DestinationPrefix,
+            destinationPeer: config.destinationPeer,
+            peerPrefix: peerPrefix || '',
+            clearStalePeerDeletes: true,
+            bandwidthLimitKbps,
+            unchangedSkip: unchangedSkipFor(packed.encrypted, packed.sourceSha256),
+            knownSha256: packed.artifactSha256,
+            signal,
+          });
+        }
+        if (landed.cleanupDestIdentity) {
+          cleanupDestIdentity = landed.cleanupDestIdentity;
+        }
+        destSsh = landed.destSsh;
+        usedMethod = useDedup
+          ? `path-${landed.usedMethod}${useEncryptedLand ? '-age' : ''}`
+          : `path-${landed.usedMethod}-age`;
+        artifactPath = landed.artifactPath;
+        mailboxPending = Boolean(landed.mailboxPending);
+        artifactSha256 = landed.artifactSha256;
+        landProvenance = landProvenanceOf(landed);
+        if (sourceKind === 'server' && destinationKind === 'server') {
+          transferMode = 'relay';
+          transferModeReason = useDedup ? S2S_RELAY_REASON_DEDUP : S2S_RELAY_REASON_ENCRYPTED;
+        }
+        backupResult = {
+          stdout: [
+            transferModeReason
+              ? transferModeSummary('relay', transferModeReason)
+              : '',
+            useEncryptedLand ? `Encryption: age` : '',
+            fallbackLog,
+            packed.selfTest ? formatArchiveSelfTest(packed.selfTest) : '',
+            landed.stdout,
+            // Repeat at the end: the 512 KiB log cap keeps the tail only.
+            transferModeReason
+              ? transferModeSummary('relay', transferModeReason)
+              : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          stderr: '',
         };
-      } else {
-        landed = await landLocalFileArtifact({
-          localFilePath: packed.localPath,
-          archiveName: packed.archiveName,
-          destinationKind: destinationKind as 'local' | 'server' | 's3' | 'peer',
-          localDestination,
-          remoteDestination,
-          destinationServer: config.destinationServer,
-          destSsh,
-          s3DestProfile,
-          s3DestinationPrefix,
-          destinationPeer: config.destinationPeer,
-          peerPrefix: peerPrefix || '',
-          clearStalePeerDeletes: true,
-          bandwidthLimitKbps,
-          unchangedSkip: unchangedSkipFor(packed.encrypted, packed.sourceSha256),
-          knownSha256: packed.artifactSha256,
-          signal,
-        });
       }
-      if (landed.cleanupDestIdentity) {
-        cleanupDestIdentity = landed.cleanupDestIdentity;
-      }
-      destSsh = landed.destSsh;
-      usedMethod = useDedup
-        ? `path-${landed.usedMethod}${useEncryptedLand ? '-age' : ''}`
-        : `path-${landed.usedMethod}-age`;
-      artifactPath = landed.artifactPath;
-      mailboxPending = Boolean(landed.mailboxPending);
-      artifactSha256 = landed.artifactSha256;
-      landProvenance = landProvenanceOf(landed);
-      if (sourceKind === 'server' && destinationKind === 'server') {
-        transferMode = 'relay';
-        transferModeReason = useDedup ? S2S_RELAY_REASON_DEDUP : S2S_RELAY_REASON_ENCRYPTED;
-      }
-      backupResult = {
-        stdout: [
-          transferModeReason
-            ? transferModeSummary('relay', transferModeReason)
-            : '',
-          useEncryptedLand ? `Encryption: age` : '',
-          packed.selfTest ? formatArchiveSelfTest(packed.selfTest) : '',
-          landed.stdout,
-          // Repeat at the end: the 512 KiB log cap keeps the tail only.
-          transferModeReason
-            ? transferModeSummary('relay', transferModeReason)
-            : '',
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        stderr: '',
-      };
     } else if (sourceKind === 'local' && destinationKind === 'local' && localDestination) {
       const localSource = expandLocalPath(config.sourcePath);
       backupResult = await localPathCopy(
@@ -3027,6 +3219,10 @@ async function executeLinkedCopyWithSignal(
     parentName: parent.parentConfig.name,
     parentHistoryId: parent.parentRun.id,
     parentArtifactPath: parent.parentRun.artifactPath,
+    parentSourcePath:
+      parent.parentSnapshot?.sourcePath ?? parent.parentConfig.sourcePath,
+    parentDestinationPath:
+      parent.parentSnapshot?.destinationPath ?? parent.parentConfig.destinationPath,
   };
 
   // Instance archives are passphrase-wrapped, not age-vault encrypted: the copy

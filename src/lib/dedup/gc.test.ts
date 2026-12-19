@@ -883,3 +883,34 @@ describe('gcChunkStore', () => {
     await expect(fs.stat(freshTmp)).resolves.toBeTruthy();
   });
 });
+
+describe('isMergeableSmallPack', () => {
+  test('never classifies a pack that hit MAX_INDEX_ENTRIES as a small mergeable pack', async () => {
+    const { isMergeableSmallPack } = await import('./gc');
+    const { MAX_INDEX_ENTRIES } = await import('./pack-index');
+    expect(
+      isMergeableSmallPack({ packSize: 1024, chunkCount: 4, packTargetBytes: 16 * 1024 })
+    ).toBe(true);
+    expect(
+      isMergeableSmallPack({
+        packSize: 1024,
+        chunkCount: MAX_INDEX_ENTRIES - 1,
+        packTargetBytes: 16 * 1024,
+      })
+    ).toBe(true);
+    expect(
+      isMergeableSmallPack({
+        packSize: 1024,
+        chunkCount: MAX_INDEX_ENTRIES,
+        packTargetBytes: 16 * 1024,
+      })
+    ).toBe(false);
+    expect(
+      isMergeableSmallPack({
+        packSize: 8 * 1024,
+        chunkCount: 4,
+        packTargetBytes: 16 * 1024,
+      })
+    ).toBe(false);
+  });
+});

@@ -251,8 +251,18 @@ describe('dedup path backups', () => {
     expect(history.totalSize).toBeGreaterThan(0);
     expect(history.transferredSize).toBeGreaterThan(0);
     expect(history.logOutput).toContain('Deduplicated storage:');
+    expect(history.logOutput).toContain('Archive built from source listing (tar-member-fastcdc-v1)');
+    expect(history.logOutput).toContain('Incremental source:');
+    expect(history.logOutput).toContain('2 files fetched');
     expect(history.logOutput).toContain('Archive: path-dedup.tar.gz');
     expect(history.logOutput).toContain('Size:');
+    expect(
+      (
+        await fs.stat(
+          path.join(root, 'cache', 'dedup-catalog', 'cfg-path-dedup.json.gz')
+        )
+      ).isFile()
+    ).toBe(true);
     expect((await fs.stat(path.join(destDir, CHUNK_STORE_DIR))).isDirectory()).toBe(
       true
     );
@@ -261,6 +271,7 @@ describe('dedup path backups', () => {
     );
     expect(manifest1.archive).toBe('path-dedup.tar.gz');
     expect(manifest1.encryption).toBeNull();
+    expect(manifest1.chunker.algorithm).toBe('tar-member-fastcdc-v1');
     const files1 = await storeFilesUnder(destDir);
     expect(files1.some((name) => name.startsWith('packs/') && name.endsWith('.pack'))).toBe(
       true
@@ -283,6 +294,8 @@ describe('dedup path backups', () => {
     expect(newIds.length).toBeLessThan(manifest2.chunks.length);
     expect(history2.transferredSize!).toBeLessThan(history.totalSize!);
     expect(history2.totalSize).toBeGreaterThan(0);
+    expect(history2.logOutput).toContain('1 files fetched');
+    expect(history2.logOutput).toContain('1 reused from catalog');
 
     // Restore the path tree from the manifest.
     const restoreTarget = path.join(root, 'path-restore');
@@ -399,6 +412,7 @@ describe('dedup path backups', () => {
     const manifest = parseChunkManifest(await fs.readFile(history.artifactPath!));
     expect(manifest.encryption).toBe('age');
     expect(manifest.archive).toBe('encrypted-dedup.tar.gz');
+    expect(manifest.chunker.algorithm).toBe('tar-member-fastcdc-v1');
     expect(manifest.rawSize).toBeUndefined();
     const files = await storeFilesUnder(destDir);
     const packFiles = files.filter((name) => name.startsWith('packs/'));
@@ -541,7 +555,7 @@ describe('dedup path backups', () => {
     expect(firstHistory.artifactRemoved).toBe(true);
     const thirdHistory = await readHistory('hist-ret-dedup-3');
     expect(thirdHistory.status).toBe('success');
-    expect(thirdHistory.logOutput).toContain('Chunk GC: removed');
+    expect(thirdHistory.logOutput).toContain('Chunk GC:');
     expect(thirdHistory.logOutput).toContain('pack');
   });
 });
@@ -645,6 +659,72 @@ describe('linked copies with dedup', () => {
         await fs.rm(tree.tempDir, { recursive: true, force: true });
       }
     }
+  });
+
+  test('linked copy from a versioned path parent keeps a stable dedup catalog across parent versions', async () => {
+    const { readDedupCatalog } = await import('@/lib/dedup/catalog');
+    const sourceDir = path.join(root, 'parent-versioned-src');
+    const parentDest = path.join(storageRoot, 'parent-versioned-dest');
+    const copyDest = path.join(storageRoot, 'copy-versioned-dedup-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'stable.bin'), makeData(51, 300 * 1024));
+    await fs.writeFile(path.join(sourceDir, 'note.txt'), 'v1\n');
+
+    const parent = baseConfig({
+      id: 'cfg-parent-versioned',
+      name: 'Parent versioned',
+      sourcePath: sourceDir,
+      destinationPath: parentDest,
+      enableDedup: false,
+      enableVersioning: true,
+      versionsToKeep: 5,
+    });
+    const run1 = await runBackup(parent, 'hist-parent-versioned-1');
+    expect(run1.status).toBe('success');
+
+    const copy = baseConfig({
+      id: 'cfg-copy-versioned-dedup',
+      name: 'Copy versioned dedup',
+      copyOfConfigId: parent.id,
+      sourcePath: 'linked-copy',
+      destinationPath: copyDest,
+      enableDedup: true,
+      enabled: false,
+    });
+    await insertConfig(copy);
+    await insertHistory('hist-copy-versioned-1', copy.id, copy);
+    await executeLinkedCopy(copy, 'hist-copy-versioned-1', {
+      parentConfig: parent,
+      parentSnapshot: buildRestoreSnapshot(parent),
+      parentRun: { id: run1.id, artifactPath: run1.artifactPath!, artifactSha256: run1.artifactSha256 },
+    });
+    const copy1 = await readHistory('hist-copy-versioned-1');
+    expect(copy1.status).toBe('success');
+    expect(copy1.logOutput).toContain('2 files fetched');
+    const catalogPath = path.join(root, 'cache', 'dedup-catalog', `${copy.id}.json.gz`);
+    const catalog1 = await readDedupCatalog(copy.id);
+    expect(catalog1.status).toBe('ok');
+    if (catalog1.status === 'ok') {
+      expect(catalog1.catalog.sourceKind).toBe(`linked-copy:${parent.id}`);
+      expect(catalog1.catalog.sourcePath).toBe(path.resolve(parentDest));
+      expect(catalog1.catalog.rootName).toBe('parent-versioned-src');
+    }
+    expect((await fs.stat(catalogPath)).isFile()).toBe(true);
+
+    await fs.writeFile(path.join(sourceDir, 'note.txt'), 'v2\n');
+    const run2 = await runBackup(parent, 'hist-parent-versioned-2');
+    expect(run2.artifactPath).not.toBe(run1.artifactPath);
+    await insertHistory('hist-copy-versioned-2', copy.id, copy);
+    await executeLinkedCopy(copy, 'hist-copy-versioned-2', {
+      parentConfig: parent,
+      parentSnapshot: buildRestoreSnapshot(parent),
+      parentRun: { id: run2.id, artifactPath: run2.artifactPath!, artifactSha256: run2.artifactSha256 },
+    });
+    const copy2 = await readHistory('hist-copy-versioned-2');
+    expect(copy2.status).toBe('success');
+    expect(copy2.logOutput).not.toContain('catalog reset');
+    expect(copy2.logOutput).toContain('Incremental source: 2 entries listed');
+    expect(copy2.logOutput).toContain('Deduplicated storage:');
   });
 });
 

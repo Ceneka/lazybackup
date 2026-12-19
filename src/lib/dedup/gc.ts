@@ -34,6 +34,7 @@ import {
 } from './manifest';
 import {
   MAX_INDEX_BYTES,
+  MAX_INDEX_ENTRIES,
   MAX_PACK_BYTES,
   PACK_TARGET_BYTES,
   isEncryptedIndexName,
@@ -47,6 +48,7 @@ import {
 import {
   buildPackIndex,
   createPackBuilder,
+  shouldSealPack,
   type PackBuilder,
   type SealedPack,
 } from './pack-builder';
@@ -55,6 +57,23 @@ import type { ChunkStore, StoreObjectInfo } from './store';
 const INDEX_READ_CONCURRENCY = 8;
 const DEFAULT_REPACK_MAX_READ_BYTES = 256 * 1024 * 1024; // 256 MiB
 const SMALL_PACK_MIN_COUNT = 8;
+
+/**
+ * Whether a pack may be consolidated as a small pack. Packs that already hit
+ * the 65,536-entry index cap are never treated as mergeable small packs: they
+ * are bounded by entry count, not target bytes, and merging them would just
+ * rewrite a full index.
+ */
+export function isMergeableSmallPack(options: {
+  packSize: number;
+  chunkCount: number;
+  packTargetBytes: number;
+}): boolean {
+  return (
+    options.packSize < options.packTargetBytes / 4 &&
+    options.chunkCount < MAX_INDEX_ENTRIES
+  );
+}
 
 export type GcIdentitiesProvider =
   | string[]
@@ -512,7 +531,17 @@ export async function gcChunkStore(
           list.push(candidate);
           deadByMode.set(encrypted, list);
         }
-        if (pack.size < packTargetBytes / 4) {
+        const indexChunkCount = packIndexes.reduce(
+          (sum, entry) => sum + entry.index.chunks.length,
+          0
+        );
+        if (
+          isMergeableSmallPack({
+            packSize: pack.size,
+            chunkCount: indexChunkCount,
+            packTargetBytes,
+          })
+        ) {
           const list = smallByMode.get(encrypted) ?? [];
           list.push(candidate);
           smallByMode.set(encrypted, list);
@@ -630,7 +659,7 @@ export async function gcChunkStore(
               throw new Error('Internal error: mixed encryption modes in one repack pack');
             }
             await builder.append(id, bytes);
-            if (builder.size >= packTargetBytes) await sealCurrent();
+            if (shouldSealPack(builder, packTargetBytes)) await sealCurrent();
           };
 
           for (const group of selectedByMode) {

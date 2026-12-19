@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'crypto';
-import { CHUNKER_V1, chunkStream } from './chunker';
+import { CHUNKER_TAR_MEMBER_V1, CHUNKER_V1, chunkStream } from './chunker';
 
 function makeDeterministicData(size = 2 * 1024 * 1024 + 32768): Buffer {
   let state = 0x12345678;
@@ -34,12 +34,21 @@ function makeDeterministicData(size = 2 * 1024 * 1024 + 32768): Buffer {
 }
 
 async function* chunksFrom(data: Buffer, pieceSize: number): AsyncGenerator<Buffer> {
+  yield* chunksFromWithParams(data, pieceSize, CHUNKER_V1);
+}
+
+async function* chunksFromWithParams(
+  data: Buffer,
+  pieceSize: number,
+  params: typeof CHUNKER_V1 | typeof CHUNKER_TAR_MEMBER_V1
+): AsyncGenerator<Buffer> {
   for await (const chunk of chunkStream(
     (async function* () {
       for (let offset = 0; offset < data.length; offset += pieceSize) {
         yield data.subarray(offset, Math.min(offset + pieceSize, data.length));
       }
-    })()
+    })(),
+    params
   )) {
     yield chunk;
   }
@@ -102,6 +111,89 @@ describe('FastCDC chunker v1', () => {
       }
       expect(ids).toEqual(reference);
     }
+  });
+
+  test('tar-member algorithm id accepts the same FastCDC params and rejects unknown ids', async () => {
+    expect(CHUNKER_TAR_MEMBER_V1).toEqual({
+      algorithm: 'tar-member-fastcdc-v1',
+      min: 64 * 1024,
+      avg: 128 * 1024,
+      max: 512 * 1024,
+    });
+    const data = makeDeterministicData(300 * 1024);
+    const ids = async (params = CHUNKER_TAR_MEMBER_V1) => {
+      const out: string[] = [];
+      for await (const chunk of chunksFromWithParams(data, 4096, params)) {
+        out.push(createHash('sha256').update(chunk).digest('hex'));
+      }
+      return out;
+    };
+    const v1Ids = await ids(CHUNKER_V1);
+    const memberIds = await ids(CHUNKER_TAR_MEMBER_V1);
+    expect(memberIds).toEqual(v1Ids);
+    await expect(
+      ids({ ...CHUNKER_V1, algorithm: 'unknown-chunker' } as typeof CHUNKER_V1)
+    ).rejects.toThrow(/Unsupported chunker algorithm/);
+  });
+
+  test('chunking each tar member independently forces a cut at every member end', async () => {
+    const memberA = Buffer.alloc(300 * 1024);
+    const memberB = Buffer.alloc(300 * 1024);
+    for (let i = 0; i < memberA.length; i += 1) {
+      memberA[i] = (i * 31 + 7) & 0xff;
+      memberB[i] = (i * 17 + 3) & 0xff;
+    }
+    const chunkMember = async (bytes: Buffer): Promise<Buffer[]> => {
+      const out: Buffer[] = [];
+      for await (const chunk of chunkStream(
+        (async function* () {
+          yield bytes;
+        })(),
+        CHUNKER_TAR_MEMBER_V1
+      )) {
+        out.push(chunk);
+      }
+      return out;
+    };
+    const aChunks = await chunkMember(memberA);
+    const bChunks = await chunkMember(memberB);
+    expect(aChunks.length).toBeGreaterThan(0);
+    expect(bChunks.length).toBeGreaterThan(0);
+    expect(aChunks.at(-1)!.length).toBeLessThanOrEqual(CHUNKER_TAR_MEMBER_V1.max);
+    expect(Buffer.concat(aChunks).equals(memberA)).toBe(true);
+    expect(Buffer.concat(bChunks).equals(memberB)).toBe(true);
+
+    // Two short members: each is its own single chunk even though together
+    // they exceed min (chunking the concatenated stream would not force a cut).
+    const shortA = Buffer.from('short member A');
+    const shortB = Buffer.from('short member B');
+    const shortChunks = async (bytes: Buffer) => {
+      const out: Buffer[] = [];
+      for await (const chunk of chunkStream(
+        (async function* () {
+          yield bytes;
+        })(),
+        CHUNKER_TAR_MEMBER_V1
+      )) {
+        out.push(chunk);
+      }
+      return out;
+    };
+    expect((await shortChunks(shortA)).map((c) => c.toString())).toEqual(['short member A']);
+    expect((await shortChunks(shortB)).map((c) => c.toString())).toEqual(['short member B']);
+
+    // Changing a neighbour member does not alter the chunks of an unchanged member.
+    const big = Buffer.alloc(700 * 1024);
+    for (let i = 0; i < big.length; i += 1) big[i] = (i * 13 + 5) & 0xff;
+    const beforeIds = (await chunkMember(big)).map((c) =>
+      createHash('sha256').update(c).digest('hex')
+    );
+    const neighbour = Buffer.from('neighbour changed');
+    await chunkMember(neighbour);
+    const afterIds = (await chunkMember(big)).map((c) =>
+      createHash('sha256').update(c).digest('hex')
+    );
+    expect(afterIds).toEqual(beforeIds);
   });
 
   test('input shorter than min is a single chunk and empty input emits nothing', async () => {

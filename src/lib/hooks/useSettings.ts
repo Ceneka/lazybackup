@@ -193,6 +193,7 @@ export function useSettings() {
         trimmedLogs: number
         trimmedRestoreLogs: number
         deletedAuditRows: number
+        deletedDedupCatalogs?: number
         vacuumed: boolean
         durationMs: number
       }

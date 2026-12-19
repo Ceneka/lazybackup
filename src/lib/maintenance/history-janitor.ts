@@ -1,4 +1,8 @@
 import { parseRestoreSnapshot } from '@/lib/backup/restore-snapshot';
+import { dedupCatalogRootFromEnv } from '@/lib/dedup/catalog';
+import type { Dirent } from 'fs';
+import fs from 'fs/promises';
+import path from 'path';
 import {
   auditLog,
   backupConfigs,
@@ -49,6 +53,7 @@ export type MaintenancePassResult = {
   trimmedLogs: number;
   trimmedRestoreLogs: number;
   deletedAuditRows: number;
+  deletedDedupCatalogs: number;
   checkpointed: boolean;
   vacuumed: boolean;
   vacuumDurationMs: number | null;
@@ -62,6 +67,8 @@ export type MaintenancePassOptions = {
   retention?: Partial<HistoryRetentionSettings>;
   /** Skip VACUUM (tests that do not care about it). Defaults to true. */
   vacuum?: boolean;
+  /** Override the dedup-catalog directory (tests); undefined uses the instance cache. */
+  dedupCatalogDir?: string | null;
 };
 
 async function resolveDatabase(database?: MaintenanceDatabase): Promise<MaintenanceDatabase> {
@@ -335,6 +342,45 @@ async function trimOldLogsInTable(
   return trimmed;
 }
 
+/**
+ * Delete dedup catalogs whose backup config no longer exists (cascade deletes
+ * from server/S3/Git/peer removal skip the explicit per-config cleanup).
+ */
+async function pruneOrphanDedupCatalogs(
+  database: MaintenanceDatabase,
+  catalogDir: string | null
+): Promise<number> {
+  if (!catalogDir) return 0;
+  let entries: Dirent[];
+  try {
+    entries = (await fs.readdir(catalogDir, { withFileTypes: true })) as Dirent[];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw error;
+  }
+  const rows = await database
+    .select({ id: backupConfigs.id })
+    .from(backupConfigs);
+  const existing = new Set(rows.map((row) => row.id));
+  let deleted = 0;
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const match = /^(.+)\.json\.gz$/.exec(entry.name);
+    if (!match) continue;
+    const configId = match[1]!;
+    if (existing.has(configId)) continue;
+    try {
+      await fs.unlink(path.join(catalogDir, entry.name));
+      deleted += 1;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.warn(`Maintenance: could not remove orphan dedup catalog ${entry.name}:`, error);
+      }
+    }
+  }
+  return deleted;
+}
+
 async function pruneAuditLog(database: MaintenanceDatabase, now: Date): Promise<number> {
   const cutoff = new Date(now.getTime() - AUDIT_LOG_RETENTION_DAYS * DAY_MS);
   const deleted = await database
@@ -390,6 +436,12 @@ export async function runMaintenancePass(
   const trimmedLogs = await trimOldLogsInTable(database, now, backupHistory);
   const trimmedRestoreLogs = await trimOldLogsInTable(database, now, restoreRuns);
   const deletedAuditRows = await pruneAuditLog(database, now);
+  const deletedDedupCatalogs = await pruneOrphanDedupCatalogs(
+    database,
+    options.dedupCatalogDir === undefined
+      ? dedupCatalogRootFromEnv()
+      : options.dedupCatalogDir
+  );
 
   let checkpointed = false;
   let vacuumed = false;
@@ -400,7 +452,8 @@ export async function runMaintenancePass(
     deletedRestoreRuns > 0 ||
     trimmedLogs > 0 ||
     trimmedRestoreLogs > 0 ||
-    deletedAuditRows > 0
+    deletedAuditRows > 0 ||
+    deletedDedupCatalogs > 0
   ) {
     try {
       await database.run(sql.raw('PRAGMA wal_checkpoint(TRUNCATE)'));
@@ -446,6 +499,7 @@ export async function runMaintenancePass(
     trimmedLogs,
     trimmedRestoreLogs,
     deletedAuditRows,
+    deletedDedupCatalogs,
     checkpointed,
     vacuumed,
     vacuumDurationMs,
@@ -456,10 +510,11 @@ export async function runMaintenancePass(
     deletedRestoreRuns > 0 ||
     trimmedLogs > 0 ||
     trimmedRestoreLogs > 0 ||
-    deletedAuditRows > 0
+    deletedAuditRows > 0 ||
+    deletedDedupCatalogs > 0
   ) {
     console.log(
-      `🧹 Maintenance: deleted ${deletedHistoryRows} history row(s), deleted ${deletedRestoreRuns} restore row(s), trimmed ${trimmedLogs} log(s), trimmed ${trimmedRestoreLogs} restore log(s), deleted ${deletedAuditRows} audit row(s) in ${result.durationMs} ms` +
+      `🧹 Maintenance: deleted ${deletedHistoryRows} history row(s), deleted ${deletedRestoreRuns} restore row(s), trimmed ${trimmedLogs} log(s), trimmed ${trimmedRestoreLogs} restore log(s), deleted ${deletedAuditRows} audit row(s), removed ${deletedDedupCatalogs} orphan dedup catalog(s) in ${result.durationMs} ms` +
         (vacuumed ? ` (VACUUM ${vacuumDurationMs} ms)` : '')
     );
   }

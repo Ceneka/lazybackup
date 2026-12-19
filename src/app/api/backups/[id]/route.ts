@@ -29,6 +29,7 @@ import { attachLastValidation } from '@/lib/backup/validate';
 import { getLatestRun, listLatestRunsByConfig } from '@/lib/backup/latest-run';
 import { formatCronExpression } from '@/lib/cron/format';
 import { buildUpcomingEntry } from '@/lib/cron/next';
+import { removeDedupCatalog } from '@/lib/dedup/catalog';
 import { db } from '@/lib/db';
 import { backupConfigs } from '@/lib/db/schema';
 import { scheduleBackup, stopBackup } from '@/lib/scheduler';
@@ -337,6 +338,13 @@ export async function DELETE(
 
     // Delete the backup configuration
     await db.delete(backupConfigs).where(eq(backupConfigs.id, id));
+
+    try {
+      await removeDedupCatalog(id);
+      for (const copy of copies) await removeDedupCatalog(copy.id);
+    } catch (catalogError) {
+      console.warn('Failed to remove dedup source catalog:', catalogError);
+    }
 
     try {
       const { markBackupDestinationSummaryDirty } = await import(

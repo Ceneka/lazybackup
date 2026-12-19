@@ -8,8 +8,9 @@
  * - a pattern with `/` matches the path from the transfer root when it starts
  *   with `/`, and a path suffix at a component boundary otherwise;
  * - a trailing `/` matches directories only;
- * - `*`/`?`/`[...]` stop at `/`, `**` crosses directories and a leading `**/`
- *   matches zero or more directories;
+ * - `*`/`?`/`[...]` stop at `/`, `**` crosses directories; a leading
+ *   double-star slash matches zero or more directories, a mid-pattern one at
+ *   least one directory;
  * - a trailing `/***` matches the directory and everything under it;
  * - excluding a directory skips its whole subtree.
  */
@@ -80,10 +81,18 @@ function translateWildcards(pattern: string): string {
         stars += 1;
         i += 1;
       }
-      if (stars >= 2 && pattern[i + 1] === '/' && out.endsWith('/')) {
-        // `a/**/b` matches zero or more intermediate directories: `a/b` too.
-        out = `${out.slice(0, -1)}/(?:.*/)?`;
+      if (stars >= 2 && pattern[i + 1] === '/') {
         i += 1;
+        if (out === '') {
+          // Leading `**/x` matches `x` at the transfer root too.
+          out += '(?:.+/)?';
+        } else if (out.endsWith('/')) {
+          // Mid-pattern `a/**/b`: rsync requires at least one directory, so
+          // `a/x/b` and `a/x/y/b` match but `a/b` does not.
+          out += '.+/';
+        } else {
+          out += '.*/';
+        }
       } else {
         out += stars >= 2 ? '.*' : '[^/]*';
       }

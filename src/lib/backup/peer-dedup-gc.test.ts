@@ -476,6 +476,14 @@ describe('dedup Bro Space peer chunk GC', () => {
       destinationPath: base,
       versionsToKeep: 1,
     });
+    const readManifestFor = async (historyId: string, artifactPath: string) => {
+      const rel = artifactPath.slice(`peer://${peer.id}/${base}/`.length);
+      return parseChunkManifest(
+        await fs.readFile(
+          path.join(peerDedupManifestsDir(peer.id, base), ...rel.split('/'))
+        )
+      );
+    };
     const history1 = await runBackup(config, 'hist-gc-dead-1');
     expect(history1.status).toBe('success');
     const staged1 = await listStagedObjects(peer.id);
@@ -488,9 +496,13 @@ describe('dedup Bro Space peer chunk GC', () => {
     const oldManifestKey = history1.artifactPath!.slice(`peer://${peer.id}/`.length);
     expect(oldPacks).toHaveLength(1);
     expect(oldIndexes).toHaveLength(oldPacks.length);
+    const manifest1 = await readManifestFor(history1.id, history1.artifactPath!);
     await backdateCatalogIndexes(peer.id, base);
 
-    // Completely different data: the new manifest shares no chunks with old.
+    // Completely different data AND a changed root folder mtime so only the
+    // shared 1024-zero end-marker chunk is reused from run 1.
+    const oldRootTime = new Date(1_600_000_000_000);
+    await fs.utimes(sourceDir, oldRootTime, oldRootTime);
     await fs.writeFile(
       path.join(sourceDir, 'big.bin'),
       makeIncompressible(99, 420 * 1024)
@@ -498,58 +510,39 @@ describe('dedup Bro Space peer chunk GC', () => {
     await fs.writeFile(path.join(sourceDir, 'small.txt'), 'version two\n');
     const history2 = await runBackup(config, 'hist-gc-dead-2');
     expect(history2.status).toBe('success');
-    expect(history2.logOutput).toContain('Chunk GC:');
-    expect(history2.logOutput).not.toContain('repacked');
+    expect(history2.logOutput).not.toContain('Chunk GC:');
+    const manifest2 = await readManifestFor(history2.id, history2.artifactPath!);
 
-    // Old run's manifest was pruned by version retention (tombstoned). Its
-    // staged copies were never pulled; GC removed the dead staged pack/index.
+    // Old run's manifest was pruned by version retention (tombstoned). Run 1's
+    // pack stays live because incremental member chunking reuses the shared
+    // end-marker chunk; run 2's new file chunks get their own new pack.
     const deletes = await db.select().from(peerDeletes);
     const deleteKeys = deletes.map((row) => row.objectKey).sort();
     expect(deleteKeys).toContain(oldManifestKey);
-    expect(deleteKeys).toContain(oldPacks[0]!);
-    expect(deleteKeys).toContain(oldIndexes[0]!);
-    expect(await stagedObjectExists(peer.id, oldPacks[0]!)).toBe(false);
-    expect(await stagedObjectExists(peer.id, oldIndexes[0]!)).toBe(false);
-
-    // Catalog: dead index and pruned manifest copies are gone, live copies stay.
+    expect(deleteKeys).not.toContain(oldPacks[0]!);
+    expect(await stagedObjectExists(peer.id, oldPacks[0]!)).toBe(true);
     const indexDir = peerDedupIndexDir(peer.id, base);
     const remainingIndexes = (await fs.readdir(indexDir)).sort();
-    const manifest2Rel = history2.artifactPath!.slice(
-      `peer://${peer.id}/${base}/`.length
-    );
-    const catalogManifest2 = path.join(
-      peerDedupManifestsDir(peer.id, base),
-      ...manifest2Rel.split('/')
-    );
-    const liveManifest = parseChunkManifest(await fs.readFile(catalogManifest2));
     expect(remainingIndexes).toEqual(
-      liveManifest.packs.map((packId) => `${packId}.idx.age`).sort()
+      manifest2.packs.map((packId) => `${packId}.idx.age`).sort()
     );
-    const deletedIndexName = path.posix.basename(oldIndexes[0]!);
-    expect(remainingIndexes).not.toContain(deletedIndexName);
+    const pack2Id = manifest2.packs.find((id) => !manifest1.packs.includes(id));
+    expect(pack2Id).toBeTruthy();
 
-    // Current-run reuse: run 3 reuses old chunks from run 2's live pack and
-    // adds a new pack; retention prunes run 2's manifest while the current
-    // run's manifest is still not in history. The reused pack must stay live.
+    // Current-run reuse: run 3 reuses big.bin's chunks from run 2's live pack
+    // and adds a new pack for the changed small.txt.
     await backdateCatalogIndexes(peer.id, base);
     await fs.writeFile(path.join(sourceDir, 'small.txt'), 'version three\n');
     const history3 = await runBackup(config, 'hist-gc-dead-3');
     expect(history3.status).toBe('success');
-    const manifest3Rel = history3.artifactPath!.slice(
-      `peer://${peer.id}/${base}/`.length
-    );
-    const catalogManifest3 = path.join(
-      peerDedupManifestsDir(peer.id, base),
-      ...manifest3Rel.split('/')
-    );
-    const manifest3 = parseChunkManifest(await fs.readFile(catalogManifest3));
-    const manifest2Packs = liveManifest.packs;
-    expect(manifest3.packs.some((packId) => manifest2Packs.includes(packId))).toBe(
+    const manifest3 = await readManifestFor(history3.id, history3.artifactPath!);
+    expect(manifest3.packs.some((packId) => manifest2.packs.includes(packId))).toBe(
       true
     );
-    expect(manifest3.packs.some((packId) => !manifest2Packs.includes(packId))).toBe(
+    expect(manifest3.packs.some((packId) => !manifest2.packs.includes(packId))).toBe(
       true
     );
+    const pack3Id = manifest3.packs.find((id) => !manifest2.packs.includes(id))!;
     const deletesAfter3 = await db.select().from(peerDeletes);
     const deleteKeySet = new Set(deletesAfter3.map((row) => row.objectKey));
     for (const packId of manifest3.packs) {
@@ -560,13 +553,42 @@ describe('dedup Bro Space peer chunk GC', () => {
         deleteKeySet.has(`${base}/.lazybackup-chunks/index/${packId}.idx.age`)
       ).toBe(false);
     }
-    // Old live pack's catalog index survived too.
-    expect(
-      await fs
-        .stat(path.join(indexDir, `${manifest2Packs[0]}.idx.age`))
-        .then(() => true)
-        .catch(() => false)
-    ).toBe(true);
+
+    // Run 4 changes every file and the root mtime: run 2 and run 3 packs become
+    // dead and GC tombstones/deletes them (staged copies + catalog indexes).
+    await backdateCatalogIndexes(peer.id, base);
+    const newRootTime = new Date(1_600_000_010_000);
+    await fs.utimes(sourceDir, newRootTime, newRootTime);
+    await fs.writeFile(
+      path.join(sourceDir, 'big.bin'),
+      makeIncompressible(123, 430 * 1024)
+    );
+    await fs.writeFile(path.join(sourceDir, 'small.txt'), 'version four\n');
+    const history4 = await runBackup(config, 'hist-gc-dead-4');
+    expect(history4.status).toBe('success');
+    expect(history4.logOutput).toContain('Chunk GC:');
+    expect(history4.logOutput).not.toContain('repacked');
+    const manifest4 = await readManifestFor(history4.id, history4.artifactPath!);
+    expect(manifest4.packs).not.toContain(pack2Id!);
+    expect(manifest4.packs).not.toContain(pack3Id);
+    const deadPackKeys = [pack2Id!, pack3Id].map(
+      (id) => `${base}/.lazybackup-chunks/packs/${id}.pack`
+    );
+    const deadIndexKeys = [pack2Id!, pack3Id].map(
+      (id) => `${base}/.lazybackup-chunks/index/${id}.idx.age`
+    );
+    const deletesAfter4 = new Set(
+      (await db.select().from(peerDeletes)).map((row) => row.objectKey)
+    );
+    for (const key of [...deadPackKeys, ...deadIndexKeys]) {
+      expect(deletesAfter4.has(key)).toBe(true);
+    }
+    for (const key of deadPackKeys) {
+      expect(await stagedObjectExists(peer.id, key)).toBe(false);
+    }
+    expect((await fs.readdir(indexDir)).sort()).toEqual(
+      manifest4.packs.map((packId) => `${packId}.idx.age`).sort()
+    );
   }, 30_000);
 
   test('an open recall blocks GC deletion of the pack and its index until the recall closes', async () => {
@@ -579,40 +601,65 @@ describe('dedup Bro Space peer chunk GC', () => {
       destinationPath: base,
       versionsToKeep: 1,
     });
+    const readManifestFor = async (artifactPath: string) => {
+      const rel = artifactPath.slice(`peer://${peer.id}/${base}/`.length);
+      return parseChunkManifest(
+        await fs.readFile(
+          path.join(peerDedupManifestsDir(peer.id, base), ...rel.split('/'))
+        )
+      );
+    };
     const history1 = await runBackup(config, 'hist-gc-recall-1');
-    const staged1 = await listStagedObjects(peer.id);
-    const oldPackKey = staged1.find((o) =>
-      o.key.includes('/.lazybackup-chunks/packs/')
-    )!.key;
-    const oldIndexKey = staged1.find((o) =>
-      o.key.includes('/.lazybackup-chunks/index/')
-    )!.key;
-    // Simulate an in-flight restore recall for the old pack.
+    const manifest1 = await readManifestFor(history1.artifactPath!);
+    await backdateCatalogIndexes(peer.id, base);
+
+    // Run 2 changes every file and the root mtime; its new file chunks land in
+    // a new pack (the old pack stays live only for the shared end marker).
+    const oldRootTime = new Date(1_600_000_000_000);
+    await fs.utimes(sourceDir, oldRootTime, oldRootTime);
+    await fs.writeFile(
+      path.join(sourceDir, 'big.bin'),
+      makeIncompressible(88, 420 * 1024)
+    );
+    await fs.writeFile(path.join(sourceDir, 'small.txt'), 'version two\n');
+    const history2 = await runBackup(config, 'hist-gc-recall-2');
+    expect(history2.status).toBe('success');
+    const manifest2 = await readManifestFor(history2.artifactPath!);
+    const pack2Id = manifest2.packs.find((id) => !manifest1.packs.includes(id))!;
+    expect(pack2Id).toBeTruthy();
+    const oldPackKey = `${base}/.lazybackup-chunks/packs/${pack2Id}.pack`;
+    const oldIndexKey = `${base}/.lazybackup-chunks/index/${pack2Id}.idx.age`;
+    expect(await stagedObjectExists(peer.id, oldPackKey)).toBe(true);
+    // Simulate an in-flight restore recall for run 2's pack.
     await db.insert(peerRecalls).values({
       id: 'recall-open-pack',
       peerId: peer.id,
       objectKey: oldPackKey,
-      historyId: history1.id,
+      historyId: history2.id,
       status: 'pending',
       expiresAt: new Date(Date.now() + 3600_000),
       createdAt: new Date(),
     });
     await backdateCatalogIndexes(peer.id, base);
 
+    // Run 3 changes everything again, pruning run 2's manifest; run 2's pack
+    // is now dead but its recall is open, so GC must leave pack and index.
+    const newRootTime = new Date(1_600_000_010_000);
+    await fs.utimes(sourceDir, newRootTime, newRootTime);
     await fs.writeFile(
       path.join(sourceDir, 'big.bin'),
-      makeIncompressible(88, 420 * 1024)
+      makeIncompressible(89, 420 * 1024)
     );
-    const history2 = await runBackup(config, 'hist-gc-recall-2');
-    expect(history2.status).toBe('success');
+    await fs.writeFile(path.join(sourceDir, 'small.txt'), 'version three\n');
+    const history3 = await runBackup(config, 'hist-gc-recall-3');
+    expect(history3.status).toBe('success');
 
-    const deletesAfter2 = (await db.select().from(peerDeletes)).map(
+    const deletesAfter3 = (await db.select().from(peerDeletes)).map(
       (row) => row.objectKey
     );
-    expect(deletesAfter2).not.toContain(oldPackKey);
-    expect(deletesAfter2).not.toContain(oldIndexKey);
+    expect(deletesAfter3).not.toContain(oldPackKey);
+    expect(deletesAfter3).not.toContain(oldIndexKey);
     expect(await stagedObjectExists(peer.id, oldPackKey)).toBe(true);
-    expect(await stagedObjectExists(peer.id, oldIndexKey)).toBe(true);
     expect(
       await fs
         .stat(path.join(peerDedupIndexDir(peer.id, base), path.posix.basename(oldIndexKey)))
@@ -627,9 +674,9 @@ describe('dedup Bro Space peer chunk GC', () => {
         ...config,
         enableDedup: true,
       },
-      artifactPath: history2.artifactPath!,
+      artifactPath: history3.artifactPath!,
       dedupHistoryUsed: true,
-      historyId: history2.id,
+      historyId: history3.id,
     });
     const deletesAfterClose = (await db.select().from(peerDeletes)).map(
       (row) => row.objectKey
@@ -637,7 +684,12 @@ describe('dedup Bro Space peer chunk GC', () => {
     expect(deletesAfterClose).toContain(oldPackKey);
     expect(deletesAfterClose).toContain(oldIndexKey);
     expect(await stagedObjectExists(peer.id, oldPackKey)).toBe(false);
-    expect(await stagedObjectExists(peer.id, oldIndexKey)).toBe(false);
+    expect(
+      await fs
+        .stat(path.join(peerDedupIndexDir(peer.id, base), path.posix.basename(oldIndexKey)))
+        .then(() => true)
+        .catch(() => false)
+    ).toBe(false);
   }, 30_000);
 });
 

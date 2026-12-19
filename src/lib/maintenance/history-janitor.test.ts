@@ -155,7 +155,7 @@ async function remainingRestoreIds(database: MaintenanceDatabase): Promise<strin
 }
 
 function pass(database: MaintenanceDatabase, retention: { retentionDays: number; keepPerBackup: number }) {
-  return runMaintenancePass({ database, now: NOW, retention, vacuum: false });
+  return runMaintenancePass({ database, now: NOW, retention, vacuum: false, dedupCatalogDir: null });
 }
 
 describe('runMaintenancePass - history pruning safety', () => {
@@ -298,7 +298,7 @@ describe('runMaintenancePass - history pruning safety', () => {
     await insertHistory(database, { id: 'newer', configId: 'cfg-1', daysOld: 5 });
     await insertHistory(database, { id: 'fresh', configId: 'cfg-1', daysOld: 1 });
 
-    const result = await runMaintenancePass({ database, now: NOW, vacuum: false });
+    const result = await runMaintenancePass({ database, now: NOW, vacuum: false, dedupCatalogDir: null });
 
     expect(result.retentionDays).toBe(10);
     expect(result.keepPerBackup).toBe(1);
@@ -495,5 +495,45 @@ describe('runMaintenancePass - audit log', () => {
     expect(result.deletedAuditRows).toBe(1);
     const rows = await database.select({ id: schema.auditLog.id }).from(schema.auditLog);
     expect(rows.map((row) => row.id)).toEqual(['fresh-audit']);
+  });
+});
+
+
+describe('runMaintenancePass - orphan dedup catalogs', () => {
+  test('removes catalogs whose config id no longer exists and keeps live ones', async () => {
+    const { database, dir } = await makeDb();
+    await insertConfig(database, 'cfg-keep');
+    const catalogDir = path.join(dir, 'cache', 'dedup-catalog');
+    await fs.mkdir(path.join(catalogDir, 'nested.json.gz'), { recursive: true });
+    await fs.writeFile(path.join(catalogDir, 'cfg-keep.json.gz'), 'keep');
+    await fs.writeFile(path.join(catalogDir, 'cfg-gone.json.gz'), 'orphan');
+    await fs.writeFile(path.join(catalogDir, 'notes.txt'), 'unrelated');
+
+    const result = await runMaintenancePass({
+      database,
+      now: NOW,
+      vacuum: false,
+      retention: { retentionDays: 0, keepPerBackup: 0 },
+      dedupCatalogDir: catalogDir,
+    });
+
+    expect(result.deletedDedupCatalogs).toBe(1);
+    expect((await fs.readdir(catalogDir)).sort()).toEqual([
+      'cfg-keep.json.gz',
+      'nested.json.gz',
+      'notes.txt',
+    ]);
+  });
+
+  test('missing catalog directory is a no-op', async () => {
+    const { database, dir } = await makeDb();
+    const result = await runMaintenancePass({
+      database,
+      now: NOW,
+      vacuum: false,
+      retention: { retentionDays: 0, keepPerBackup: 0 },
+      dedupCatalogDir: path.join(dir, 'missing'),
+    });
+    expect(result.deletedDedupCatalogs).toBe(0);
   });
 });

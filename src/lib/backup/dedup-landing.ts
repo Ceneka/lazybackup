@@ -31,7 +31,10 @@ import {
   landChunkedArtifact,
   type ChunkStore,
   type LandChunkedArtifactStats,
+  type MemberItem,
+  type MemberProducerContext,
 } from '@/lib/dedup';
+import { keyFingerprintForChunkKey } from '@/lib/dedup/catalog';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { normalizeS3Prefix } from './destination';
@@ -45,9 +48,23 @@ type PeerRow = typeof peers.$inferSelect;
 
 export type LandDedupArtifactResult = LandLocalFileArtifactResult & {
   stats: LandChunkedArtifactStats;
-  /** Size of the packed `.gz` archive before chunking (the logical backup size). */
+  /** Logical backup size before chunking (`.tar.gz` file or raw tar stream bytes). */
   packedSize: number;
   manifestRelPath: string;
+};
+
+/**
+ * Factory for the member-stream input (incremental path backups). It receives
+ * the chunk-key fingerprint so the local catalog can reset when it changes.
+ */
+export type DedupLandingMembersFactory = (info: {
+  keyFingerprint: string;
+  encrypted: boolean;
+}) => {
+  produce: (
+    ctx: MemberProducerContext
+  ) => AsyncIterable<MemberItem> | Promise<AsyncIterable<MemberItem>>;
+  extraLog?: () => string | string[] | null | undefined;
 };
 
 function normalizeServer(server: ServerRow): Server {
@@ -113,7 +130,9 @@ function s3VersionRelDir(basePrefix: string, versionPrefix: string): string {
  * `landLocalFileArtifact`-shaped result whose artifact path is the manifest.
  */
 export async function landDedupArtifact(options: {
-  localFilePath: string;
+  localFilePath?: string;
+  /** Alternative to localFilePath: produce tar members directly (incremental path). */
+  members?: DedupLandingMembersFactory;
   archiveName: string;
   destinationKind: 'local' | 'server' | 's3' | 'peer';
   localDestination?: string | null;
@@ -136,6 +155,9 @@ export async function landDedupArtifact(options: {
   signal?: AbortSignal;
 }): Promise<LandDedupArtifactResult> {
   const { destinationKind, archiveName } = options;
+  if (Boolean(options.localFilePath) === Boolean(options.members)) {
+    throw new Error('landDedupArtifact requires exactly one of localFilePath or members');
+  }
   options.signal?.throwIfAborted();
   const pathIssue = dedupDestinationPathIssue(destinationKind, options.destinationPath);
   if (pathIssue) {
@@ -253,17 +275,38 @@ export async function landDedupArtifact(options: {
       throw new Error(`Unsupported destination kind: ${destinationKind}`);
     }
 
-    const landed = await landChunkedArtifact({
-      localFilePath: options.localFilePath,
-      archiveName,
-      store: store!,
-      manifestRelPath,
-      encryption,
-      identities: decryptIdentities,
-      bandwidthLimitKbps: options.bandwidthLimitKbps ?? null,
-      signal: options.signal,
+    const memberInput = options.members?.({
+      keyFingerprint: keyFingerprintForChunkKey(encryption?.chunkKey ?? null),
+      encrypted: encryption !== null,
     });
-    const { size: packedSize } = await fs.stat(options.localFilePath);
+    const landed = memberInput
+      ? await landChunkedArtifact({
+          archiveName,
+          store: store!,
+          manifestRelPath,
+          encryption,
+          identities: decryptIdentities,
+          bandwidthLimitKbps: options.bandwidthLimitKbps ?? null,
+          signal: options.signal,
+          input: {
+            kind: 'members',
+            produce: memberInput.produce,
+            extraLog: memberInput.extraLog,
+          },
+        })
+      : await landChunkedArtifact({
+          localFilePath: options.localFilePath!,
+          archiveName,
+          store: store!,
+          manifestRelPath,
+          encryption,
+          identities: decryptIdentities,
+          bandwidthLimitKbps: options.bandwidthLimitKbps ?? null,
+          signal: options.signal,
+        });
+    const packedSize = memberInput
+      ? landed.stats.rawBytes
+      : (await fs.stat(options.localFilePath!)).size;
     const mailboxPending =
       destinationKind === 'peer' && options.historyId
         ? (await countUnackedPeerRunObjects(options.historyId)) > 0

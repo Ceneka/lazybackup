@@ -303,6 +303,40 @@ describe('manifest parse/serialize', () => {
     expect(() => parseChunkManifest(JSON.stringify(badBase64))).toThrow();
   });
 
+  test('accepts tar-member-fastcdc-v1 with exact params and rejects wrong ones', () => {
+    const memberManifest = plainManifest({
+      chunker: {
+        algorithm: 'tar-member-fastcdc-v1',
+        min: 65536,
+        avg: 131072,
+        max: 524288,
+      },
+    });
+    const bytes = serializeChunkManifest(memberManifest);
+    expect(parseChunkManifest(bytes)).toEqual(memberManifest);
+    const raw = JSON.parse(bytes.toString('utf8'));
+    const reject = (mutate: (value: any) => void) => {
+      const copy = structuredClone(raw);
+      mutate(copy);
+      expect(() => parseChunkManifest(JSON.stringify(copy))).toThrow();
+    };
+    reject((v) => {
+      v.chunker.min = 32768;
+    });
+    reject((v) => {
+      v.chunker.avg = 262144;
+    });
+    reject((v) => {
+      v.chunker.max = 1048576;
+    });
+    reject((v) => {
+      v.chunker.algorithm = 'tar-member-fastcdc-v2';
+    });
+    reject((v) => {
+      v.chunker.extra = true;
+    });
+  });
+
   test('rejects malformed JSON', () => {
     expect(() => parseChunkManifest('{not json')).toThrow(/Invalid chunk manifest/);
   });

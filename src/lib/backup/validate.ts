@@ -23,6 +23,7 @@ import {
   listLocalDockerVolumes,
 } from '@/lib/docker/volumes';
 import { connectToServer, testServerBackupCapabilities } from '@/lib/ssh';
+import { probeGnuRemoteTools } from '@/lib/backup/incremental-path-source';
 import { probeSourceCanReachDest } from '@/lib/ssh/ephemeral';
 import { CronJob } from 'cron';
 import * as fs from 'fs/promises';
@@ -663,6 +664,19 @@ export async function validateBackupConfig(
   if (sourceKind === 'server' && config.server) {
     const result = await deps.testServerBackupCapabilities(normalizeServer(config.server));
     sourceCapabilities = result;
+    const incrementalEligible = Boolean(config.enableDedup) && sourceType === 'path';
+    let sourcePathSsh: Awaited<ReturnType<typeof deps.connectToServer>> | null = null;
+    let incrementalProbe: Awaited<ReturnType<typeof probeGnuRemoteTools>> | null = null;
+    if (result.success && sourceType === 'path') {
+      sourcePathSsh = await deps.connectToServer(normalizeServer(config.server)).catch(() => null);
+      if (incrementalEligible && sourcePathSsh) {
+        const ssh = sourcePathSsh;
+        incrementalProbe = await probeGnuRemoteTools(async (command, probeOptions) => {
+          const probe = await ssh.execCommand(command, { signal: probeOptions?.signal });
+          return { code: probe.code, stdout: probe.stdout ?? '', stderr: probe.stderr ?? '' };
+        }, config.sourcePath);
+      }
+    }
     if (!result.success) {
       push(
         checks,
@@ -671,22 +685,54 @@ export async function validateBackupConfig(
         'fail',
         result.message || 'Could not connect to source server'
       );
-    } else if (!result.rsyncAvailable && !result.scpAvailable) {
+    } else if (
+      !result.rsyncAvailable &&
+      !result.scpAvailable &&
+      incrementalProbe?.ok !== true
+    ) {
+      const detail =
+        incrementalProbe && !incrementalProbe.ok
+          ? `; incremental mode unavailable: ${incrementalProbe.reason}`
+          : '';
       push(
         checks,
         'source-ssh',
         'Source SSH',
         'fail',
-        result.message || 'No rsync or scp available for transfers'
+        (result.message || 'No rsync or scp available for transfers') + detail
       );
     } else {
       push(
         checks,
         'source-ssh',
         'Source SSH',
-        result.rsyncAvailable ? 'pass' : 'warn',
+        result.rsyncAvailable || incrementalProbe?.ok === true ? 'pass' : 'warn',
         result.message || 'Connected'
       );
+    }
+
+    if (incrementalEligible && result.success) {
+      if (incrementalProbe?.ok) {
+        push(
+          checks,
+          'source-incremental',
+          'Incremental source',
+          'pass',
+          'GNU find and GNU tar available; incremental transfers enabled'
+        );
+      } else {
+        const reason =
+          incrementalProbe && !incrementalProbe.ok
+            ? incrementalProbe.reason
+            : 'could not connect to source';
+        push(
+          checks,
+          'source-incremental',
+          'Incremental source',
+          'warn',
+          `Incremental mode unavailable (${reason}); runs fall back to full transfer`
+        );
+      }
     }
 
     if (sourceType === 'docker_volume') {
@@ -704,7 +750,7 @@ export async function validateBackupConfig(
     }
 
     if (sourceType === 'path' && result.success) {
-      const ssh = await deps.connectToServer(normalizeServer(config.server)).catch(() => null);
+      const ssh = sourcePathSsh;
       if (ssh) {
         try {
           const probe = await ssh.execCommand(

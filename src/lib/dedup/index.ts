@@ -1,5 +1,6 @@
 export {
   CHUNKER_V1,
+  CHUNKER_TAR_MEMBER_V1,
   chunkStream,
   type ChunkerParams,
 } from './chunker';
@@ -112,15 +113,20 @@ export {
   PackBuilder,
   buildPackIndex,
   createPackBuilder,
+  shouldSealPack,
   type SealedPack,
 } from './pack-builder';
 export {
   assertArchiveChunkCount,
   landChunkedArtifact,
   type LandChunkedArtifactEncryption,
+  type LandChunkedArtifactMembersInput,
   type LandChunkedArtifactOptions,
   type LandChunkedArtifactResult,
   type LandChunkedArtifactStats,
+  type MemberChunkRef,
+  type MemberItem,
+  type MemberProducerContext,
 } from './land';
 export {
   materializeChunkedArtifact,
@@ -134,3 +140,31 @@ export {
   type GcIdentitiesProvider,
   type GcRecipientsProvider,
 } from './gc';
+export {
+  DEDUP_CATALOG_ALGORITHM,
+  DEDUP_CATALOG_MISMATCH_LABEL,
+  DEDUP_CATALOG_VERSION,
+  dedupCatalogMismatch,
+  dedupCatalogSchema,
+  emptyDedupCatalog,
+  normalizeDedupCatalogExcludePatterns,
+  readDedupCatalog,
+  writeDedupCatalog,
+  removeDedupCatalog,
+  keyFingerprintForChunkKey,
+  type DedupCatalog,
+  type DedupCatalogChunkRef,
+  type DedupCatalogExpected,
+  type DedupCatalogFileEntry,
+  type DedupCatalogMismatch,
+  type DedupCatalogSourceIdentity,
+} from './catalog';
+export {
+  TAR_BLOCK_SIZE,
+  TAR_END_OF_ARCHIVE_BYTES,
+  buildTarHeaderBlocks,
+  tarEntryArchiveName,
+  tarMemberBytes,
+  type TarEntry,
+  type TarMemberType,
+} from './tar-writer';
