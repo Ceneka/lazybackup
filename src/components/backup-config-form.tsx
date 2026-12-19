@@ -2218,6 +2218,30 @@ export function BackupConfigForm({
                       : " on the source host"
                   }. Prefer this over Docker volume backups for live databases.`}
             </p>
+            {formData.sourceKind === "local" &&
+              formData.dbEngine !== "sqlite" &&
+              formData.dbClient === "native" && (
+                <Alert className="border-amber-500/40 bg-amber-500/10">
+                  <AlertTriangleIcon className="h-4 w-4" />
+                  <AlertTitle>The official image has no pg_dump or mysqldump</AlertTitle>
+                  <AlertDescription>
+                    A native dump on this host only works if LazyBackup runs
+                    from source or a custom image with the client installed. If
+                    the database runs on the same machine, add that machine as
+                    a{" "}
+                    <Link
+                      href="/servers/new"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline underline-offset-2"
+                    >
+                      Server over SSH
+                    </Link>{" "}
+                    (its LAN IP or 172.17.0.1, not localhost, which is the
+                    container) and pick it as the source.
+                  </AlertDescription>
+                </Alert>
+              )}
           </div>
         )}
 
