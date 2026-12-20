@@ -480,9 +480,31 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   A deduplicated parent copied into a deduplicated destination streams once
   into the copy's landing (whose manifest is written only after the verified
   stream ended); the copy's chunker, manifest name and content hash are the
-  same as with staging. Path and Git restores still stage the archive (and the
-  extracted tree). A Bro Space restore still needs its whole packs in a local
-  temp store; only the rebuilt archive is no longer staged.
+  same as with staging. Path restores stage the archive *and* its extracted
+  tree, so `auto` stages them only when the temp dir has room for both
+  (stored archive + raw tar size). In stream mode the first pass is a full
+  safety check (the same member rules as the staged extraction: types,
+  absolute paths, `..`, paths through symlinks, link targets, plus a required
+  end-of-archive marker) that also detects the layout (one root folder, one
+  file, or a flat tree); the second pass re-emits a clean tar (root folder
+  stripped, raw name bytes kept, symlinks escaping the tree dropped as the
+  staged flow and its `rsync --safe-links` do) into `tar -xf -` on this host,
+  gzip over SSH into `tar -xzf -` on a server, or one S3 object per regular
+  file (directories and symlinks are not objects, hard links are re-read from
+  their target's object, large files go up as bounded multipart uploads). A
+  target that does not exist yet is extracted into a sibling
+  `.<name>.lazybackup-restore-XXXXXX` dir and renamed only after tar exited 0
+  **and** the pass ended with the archive's end marker; any failure removes
+  the temp dir. An existing folder is merged in place (files not in the
+  backup are kept); a failure there leaves it partially restored and the
+  error says so. A single-file backup goes through a temp file next to the
+  target path. Hard links stay hard links (the staged rsync copy stores them
+  as separate files). Git mirror restores in stream mode run the strict check
+  over one pass, then `tar -xzf -` from a second pass; restores onto a server
+  (both modes) stream the archive over SSH stdin into `tar -xzf -`, with no
+  archive written to the server's `/tmp`. A Bro Space restore still needs its
+  whole packs in a local temp store; only the rebuilt archive is no longer
+  staged.
 - **Single writer:** only one LazyBackup instance may own a destination base
   (the same rule as every other backup). Two instances sharing a base can
   delete each other's packs during GC.

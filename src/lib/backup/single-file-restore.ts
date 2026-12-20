@@ -34,7 +34,7 @@ export async function isSingleFileRestoreTree(treePath: string): Promise<boolean
   return Boolean(stat?.isFile());
 }
 
-function targetIsDirectoryError(target: string): Error {
+export function targetIsDirectoryError(target: string): Error {
   return new Error(
     `Restore target ${target} is a directory, but this backup holds a single file; choose the file path to restore to`
   );

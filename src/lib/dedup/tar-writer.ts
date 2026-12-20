@@ -293,6 +293,80 @@ export function buildTarHeaderBlocks(entry: TarEntry, rootName: string): Buffer[
   return blocks;
 }
 
+/** One pax extended-header record (`"<len> <key>=<value>\n"`). */
+function paxRecord(key: string, value: string): Buffer {
+  const body = ` ${key}=${value}\n`;
+  const bodyLength = Buffer.byteLength(body, 'utf8');
+  let length = bodyLength + 1;
+  while (String(length).length + bodyLength !== length) {
+    length = String(length).length + bodyLength;
+  }
+  return Buffer.from(`${length}${body}`, 'utf8');
+}
+
+/**
+ * Header blocks for an arbitrary member given its exact name/link bytes
+ * (used to re-emit members read from another archive, e.g. a streamed path
+ * restore). Typeflags: '0' file, '1' hard link, '2' symlink, '5' directory.
+ * Long names/link targets use GNU 'K'/'L'; optional pax records (e.g. a
+ * sub-second `mtime`) go into a pax 'x' header placed before them.
+ */
+export function buildRawTarHeaderBlocks(member: {
+  nameBytes: Buffer;
+  typeflag: '0' | '1' | '2' | '5';
+  linkBytes?: Buffer | null;
+  size: number;
+  mode: number;
+  uid: number;
+  gid: number;
+  mtime: number;
+  uname: string;
+  gname: string;
+  pax?: Array<[string, string]>;
+}): Buffer[] {
+  if (member.nameBytes.length === 0 || member.nameBytes.includes(0)) {
+    failTar('member name is empty or contains a NUL byte');
+  }
+  const linkBytes = member.linkBytes ?? null;
+  if (linkBytes && linkBytes.includes(0)) failTar('link target contains a NUL byte');
+  const blocks: Buffer[] = [];
+  if (member.pax && member.pax.length > 0) {
+    const payload = Buffer.concat(member.pax.map(([key, value]) => paxRecord(key, value)));
+    blocks.push(
+      buildHeaderBlock({
+        name: 'PaxHeaders/lazybackup',
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        size: payload.length,
+        mtime: 0,
+        typeflag: 'x',
+      })
+    );
+    const padded = Buffer.alloc(Math.ceil(payload.length / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE);
+    payload.copy(padded);
+    blocks.push(padded);
+  }
+  if (linkBytes && linkBytes.length > 100) blocks.push(...buildGnuLongHeader('K', linkBytes));
+  if (member.nameBytes.length > 100) blocks.push(...buildGnuLongHeader('L', member.nameBytes));
+  blocks.push(
+    buildHeaderBlock({
+      name: member.nameBytes.length > 100 ? member.nameBytes.subarray(0, 100) : member.nameBytes,
+      mode: member.mode,
+      uid: member.uid,
+      gid: member.gid,
+      size: member.typeflag === '0' ? member.size : 0,
+      mtime: member.mtime,
+      typeflag: member.typeflag,
+      linkname:
+        linkBytes && linkBytes.length > 100 ? linkBytes.subarray(0, 100) : linkBytes ?? undefined,
+      uname: member.uname,
+      gname: member.gname,
+    })
+  );
+  return blocks;
+}
+
 function isZeroBytes(bytes: Uint8Array): boolean {
   for (let i = 0; i < bytes.length; i += 1) {
     if (bytes[i] !== 0) return false;

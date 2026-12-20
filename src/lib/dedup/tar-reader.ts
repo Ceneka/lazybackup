@@ -40,6 +40,10 @@ export type ParsedTarHeader = {
   linknameBytes: Buffer;
   /** True when the member is a sparse file (GNU 'S' or pax GNU.sparse.*). */
   sparse: boolean;
+  /** Raw pax `mtime` value (may carry sub-second digits) when a pax header set it. */
+  paxMtime?: string;
+  /** Raw pax `atime` value when a pax header set it. */
+  paxAtime?: string;
 };
 
 export type ParsedTarMember = {
@@ -54,6 +58,12 @@ export type TarMembersOptions = {
    * padding is consumed to EOF and concatenated archives are read as one.
    */
   ignoreZeros?: boolean;
+  /**
+   * Called once when parsing stops normally: `marker` at an all-zero block
+   * (end-of-archive marker), `eof` when the stream ended at a header boundary
+   * without one.
+   */
+  onEnd?: (reason: 'marker' | 'eof') => void;
 };
 
 class ByteReader {
@@ -365,7 +375,14 @@ function applyPaxRecords(
         break;
       case 'mtime':
         header.mtime = paxSeconds(value);
+        header.paxMtime = value.toString('latin1').trim();
         break;
+      case 'atime': {
+        // Informational only (restores pass it on); never fail a parse on it.
+        const text = value.toString('latin1').trim();
+        if (/^-?\d+(?:\.\d*)?$/.test(text)) header.paxAtime = text;
+        break;
+      }
       case 'uid':
         header.uid = paxInteger(value, key);
         break;
@@ -411,9 +428,13 @@ export async function* tarMembers(
     let globalPax: PaxRecords | null = null;
     for (;;) {
       const block = await reader.readExactOrEof(TAR_BLOCK_SIZE);
-      if (!block) return;
+      if (!block) {
+        options.onEnd?.('eof');
+        return;
+      }
       if (isZeroBlock(block)) {
         if (options.ignoreZeros) continue;
+        options.onEnd?.('marker');
         return;
       }
       verifyChecksum(block);

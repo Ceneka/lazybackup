@@ -43,9 +43,19 @@ import {
 import {
   fileRestoreInput,
   lazyReadable,
+  restoreInputStreamOptions,
   type RestoreArtifactInput,
   type RestoreArtifactStreamInput,
 } from '@/lib/backup/restore-input';
+import {
+  buildGitRemoteExtractCommand,
+  createS3RestoreSink,
+  restorePathStreamLocal,
+  restorePathStreamRemote,
+  restorePathStreamS3,
+  scanPathRestoreArchive,
+} from '@/lib/backup/path-stream-restore';
+import { streamFileToCommandInput, streamFileToRemoteCommand } from '@/lib/ssh/stream-command';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
@@ -65,7 +75,6 @@ import {
 } from '@/lib/database';
 import {
   cleanupLocalDockerTmpDir,
-  cleanupRemoteDir,
   DockerVolumeArchiveError,
   packDockerVolume,
   packDockerVolumeLocal,
@@ -105,13 +114,13 @@ import {
   parseS3ArtifactPath,
   uploadDirectory,
   uploadFile,
+  withS3Client,
   type S3ProfileConfig,
 } from '@/lib/s3';
 import {
   connectToServer,
   getBackupTransportCapabilities,
   pullFileFromRemote,
-  pushFileToRemote,
   resolvePrivateKeyForServer,
   resolvePrivateKeyForSshKeyId,
   writeTemporarySshIdentityFile,
@@ -135,8 +144,6 @@ import {
   formatRshArgument,
   runRsync,
   runScp,
-  remotePathShellWord,
-  shellSingleQuote,
   sshCliArgv,
   sshUserHost,
 } from '@/lib/ssh/rsync';
@@ -4359,6 +4366,11 @@ export async function resolveRestoreArtifactInput(
      * linked copy). An explicit `DEDUP_ARCHIVE_STAGING` still wins.
      */
     autoMode?: 'decide' | 'stream';
+    /**
+     * Temp bytes the staged flow needs (default: the archive, ×2 for an
+     * encrypted download). Path restores also extract a tree next to it.
+     */
+    stageEstimateBytes?: (source: { storedBytes: number; rawSize: number }) => number;
   }
 ): Promise<ResolvedRestoreArtifactInput> {
   options.signal?.throwIfAborted();
@@ -4409,7 +4421,12 @@ export async function resolveRestoreArtifactInput(
         setting,
         tmpFreeBytes: usage?.freeBytes ?? null,
         // Staging writes the plain archive (plus an `.age` copy for downloads).
-        estimateBytes: source.storedBytes * (reencrypt ? 2 : 1),
+        estimateBytes: options.stageEstimateBytes
+          ? options.stageEstimateBytes({
+              storedBytes: source.storedBytes,
+              rawSize: source.rawSize,
+            })
+          : source.storedBytes * (reencrypt ? 2 : 1),
         tmpDir,
         purpose,
         streamPasses,
@@ -5337,153 +5354,287 @@ async function restorePathBackupUnlocked(
   const endpoints = await loadRestoreEndpointRows(config, effective);
 
   let tempDir: string | null = null;
+  let resolvedInput: ResolvedRestoreArtifactInput | null = null;
+  let artifactModeLog: string | null = null;
   const transferLines: string[] = [];
 
   try {
     signal?.throwIfAborted();
     livePhase('resolving artifact');
     liveLog(`Resolving restore artifact for path ${targetPath}…`);
-    const resolvedTree = await resolveLocalPathRestoreTree({
-      artifactPath: historyEntry.artifactPath,
-      destinationKind: effective.destinationKind,
-      destinationS3Profile: endpoints.destinationS3Profile,
-      destinationPeer: endpoints.destinationPeer,
-      destinationServer: endpoints.destinationServer,
-      enableDedup: effective.enableDedup,
-      expectedSha256: historyEntry.artifactSha256,
-      historyId: historyEntry.id,
-      signal,
-    });
-    const treePath = resolvedTree.treePath;
-    tempDir = resolvedTree.tempDir;
+    let treePath = '';
+    let streamInput: RestoreArtifactStreamInput | null = null;
+    if (isChunkManifestArtifactPath(historyEntry.artifactPath, effective.enableDedup)) {
+      // Deduplicated: stream the archive from the chunk store (verify pass,
+      // then a tar pass into the target), or stage + extract as before when
+      // the temp dir clearly has room for the archive and its tree.
+      resolvedInput = await resolveRestoreArtifactInput({
+        artifactPath: historyEntry.artifactPath,
+        destinationKind: effective.destinationKind,
+        destinationS3Profile: endpoints.destinationS3Profile,
+        destinationPeer: endpoints.destinationPeer,
+        destinationServer: endpoints.destinationServer,
+        enableDedup: effective.enableDedup,
+        expectedSha256: historyEntry.artifactSha256,
+        historyId: historyEntry.id,
+        purpose: 'restore',
+        streamPasses: 'archive check pass, then extract pass',
+        stageEstimateBytes: ({ storedBytes, rawSize }) => storedBytes + rawSize,
+        signal,
+      });
+      artifactModeLog = resolvedInput.modeLog;
+      if (artifactModeLog) liveLog(artifactModeLog);
+      if (resolvedInput.input.kind === 'stream') {
+        streamInput = resolvedInput.input;
+      } else {
+        const extracted = await extractTarGzArchive(resolvedInput.input.path, signal);
+        tempDir = extracted.tempDir;
+        treePath = extracted.treePath;
+        await resolvedInput.dispose();
+        resolvedInput = null;
+      }
+    } else {
+      const resolvedTree = await resolveLocalPathRestoreTree({
+        artifactPath: historyEntry.artifactPath,
+        destinationKind: effective.destinationKind,
+        destinationS3Profile: endpoints.destinationS3Profile,
+        destinationPeer: endpoints.destinationPeer,
+        destinationServer: endpoints.destinationServer,
+        enableDedup: effective.enableDedup,
+        expectedSha256: historyEntry.artifactSha256,
+        historyId: historyEntry.id,
+        signal,
+      });
+      treePath = resolvedTree.treePath;
+      tempDir = resolvedTree.tempDir;
+    }
     signal?.throwIfAborted();
-    // A single-file source restores to the exact target path (its parent is
-    // created, not the target), instead of a directory tree.
-    const singleFile = await isSingleFileRestoreTree(treePath);
-    if (singleFile) transferLines.push('Single-file backup: restored to the exact target path');
 
-    if (host.kind === 'local' && singleFile) {
-      const dest = assertRestorableLocalTarget(targetPath, {
-        protectedPaths: [effective.destinationKind === 'local' ? effective.destinationPath : null],
+    if (streamInput) {
+      // Pass 1: full safety check + layout over one complete pass; nothing
+      // touches the target before it ended cleanly.
+      livePhase('checking archive');
+      liveLog('Checking the archive (full pass before anything is written)…');
+      const scan = await scanPathRestoreArchive(streamInput.open(signal), {
+        allowExternalSymlinks: true,
+        signal,
       });
-      livePhase('restoring path');
-      liveLog(`Restoring local file ${dest}…`);
-      const copied = await restoreSingleFileLocal(treePath, dest, { signal });
       signal?.throwIfAborted();
-      transferLines.push(
-        `Local restore: ${treePath} → ${dest}`,
-        copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
-        copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
-      );
-    } else if (host.kind === 'local') {
-      const dest = assertRestorableLocalTarget(targetPath, {
-        protectedPaths: [effective.destinationKind === 'local' ? effective.destinationPath : null],
-      });
-      livePhase('restoring path');
-      liveLog(`Restoring local path ${dest}…`);
-      const copied = await localPathCopy(
-        treePath,
-        dest,
-        [],
-        undefined,
-        undefined,
-        undefined,
-        signal
-      );
-      signal?.throwIfAborted();
-      transferLines.push(
-        `Local restore: ${treePath} → ${dest}`,
-        copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
-        copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
-      );
-    } else if (host.kind === 'server') {
-      const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
-      const serverConfig = normalizeServer(targetServer);
-      const serverTargetPath = remoteTargetPath ?? targetPath;
-      let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
-      let cleanupIdentity: (() => Promise<void>) | undefined;
-      try {
-        livePhase('connecting to target host');
-        ssh = await connectToServer(
-          serverConfig,
-          signal ? { signal } : undefined
-        );
-        const privateKey = await resolvePrivateKeyForServer(serverConfig);
-        const { path: keyPath, cleanup: cleanupKeyFile } =
-          await writeTemporarySshIdentityFile(privateKey);
-        cleanupIdentity = cleanupKeyFile;
-        signal?.throwIfAborted();
+      const what = scan.layout.kind === 'file' ? 'file' : 'path';
+      if (host.kind === 'local') {
+        const dest = assertRestorableLocalTarget(targetPath, {
+          protectedPaths: [effective.destinationKind === 'local' ? effective.destinationPath : null],
+        });
         livePhase('restoring path');
-        liveLog(`Restoring path to ${targetServer.name}:${serverTargetPath}…`);
-        const push = singleFile
-          ? await restoreSingleFileToServer({
-              ssh,
-              server: targetServer,
-              file: treePath,
-              target: serverTargetPath,
-              keyPath,
-              ...(await getBackupTransportCapabilities(ssh)),
-              knownHostsPath: ensureKnownHostsFile,
-              signal,
-            })
-          : await pushPathToServer({
-              ssh,
-              server: targetServer,
-              localSource: treePath,
-              remoteDestination: serverTargetPath,
-              keyPath,
-              excludePatterns: [],
-              signal,
-            });
-        signal?.throwIfAborted();
-        transferLines.push(
-          `Remote restore: ${treePath} → ${targetServer.host}:${serverTargetPath}`,
-          `Host: ${targetServer.name}`,
-          `Transfer: ${push.method}`,
-          push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
-          push.stderr?.trim() ? `--- push stderr ---\n${push.stderr.trim()}` : ''
-        );
-      } finally {
-        await cleanupIdentity?.();
-        ssh?.dispose();
-      }
-    } else if (host.kind === 's3') {
-      if (!endpoints.sourceS3Profile) {
-        throw restoreRequestError(
-          'Source S3 profile is missing; cannot restore path backup',
-          'destination-missing'
-        );
-      }
-      const profile = toS3ProfileConfig(endpoints.sourceS3Profile);
-      const prefix = normalizeS3Prefix(targetPath);
-      livePhase('restoring path');
-      liveLog(`Restoring path to s3://${profile.bucket}/${prefix}…`);
-      signal?.throwIfAborted();
-      if (singleFile) {
-        const uploaded = await restoreSingleFileToS3(profile, treePath, targetPath, {
+        liveLog(`Restoring local ${what} ${dest}…`);
+        const restored = await restorePathStreamLocal({
+          input: streamInput,
+          scan,
+          target: dest,
           signal,
-          uploadFile,
+          runTar: (o) =>
+            restoreTransportDeps.streamFileToCommandInput({ ...o, label: 'tar extract' }),
         });
         signal?.throwIfAborted();
-        transferLines.push(
-          `S3 restore: ${treePath} → ${formatS3ArtifactPath(profile.bucket, uploaded.key)}`,
-          'Files: 1',
-          `Total size: ${uploaded.size} bytes`
+        transferLines.push(...restored.lines);
+      } else if (host.kind === 'server') {
+        const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
+        const serverConfig = normalizeServer(targetServer);
+        const serverTargetPath = remoteTargetPath ?? targetPath;
+        let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
+        let cleanupIdentity: (() => Promise<void>) | undefined;
+        try {
+          livePhase('connecting to target host');
+          ssh = await connectToServer(serverConfig, signal ? { signal } : undefined);
+          const privateKey = await resolvePrivateKeyForServer(serverConfig);
+          const { path: keyPath, cleanup: cleanupKeyFile } =
+            await writeTemporarySshIdentityFile(privateKey);
+          cleanupIdentity = cleanupKeyFile;
+          signal?.throwIfAborted();
+          livePhase('restoring path');
+          liveLog(`Restoring ${what} to ${targetServer.name}:${serverTargetPath}…`);
+          const restored = await restorePathStreamRemote({
+            ssh,
+            target: {
+              username: targetServer.username,
+              host: targetServer.host,
+              port: targetServer.port,
+              identityKeyPath: keyPath,
+            },
+            targetLabel: `${targetServer.host}:${serverTargetPath}`,
+            targetPath: serverTargetPath,
+            input: streamInput,
+            scan,
+            signal,
+            streamToRemote: (o) => restoreTransportDeps.streamFileToRemoteCommand(o),
+          });
+          signal?.throwIfAborted();
+          transferLines.push(`Host: ${targetServer.name}`, ...restored.lines);
+        } finally {
+          await cleanupIdentity?.();
+          ssh?.dispose();
+        }
+      } else if (host.kind === 's3') {
+        if (!endpoints.sourceS3Profile) {
+          throw restoreRequestError(
+            'Source S3 profile is missing; cannot restore path backup',
+            'destination-missing'
+          );
+        }
+        const profile = normalizeS3ProfileFields(toS3ProfileConfig(endpoints.sourceS3Profile));
+        livePhase('restoring path');
+        liveLog(`Restoring path to s3://${profile.bucket}/${normalizeS3Prefix(targetPath)}…`);
+        const input = streamInput;
+        const restored = await withS3Client(profile, (client) =>
+          restorePathStreamS3({
+            input,
+            scan,
+            bucket: profile.bucket,
+            targetPath,
+            sink: createS3RestoreSink(client, profile.bucket, signal),
+            signal,
+          })
         );
-      } else {
-        const uploaded = await uploadDirectory(profile, treePath, prefix, { signal });
         signal?.throwIfAborted();
         transferLines.push(
-          `S3 restore: ${treePath} → ${formatS3ArtifactPath(profile.bucket, prefix)}`,
-          `Files: ${uploaded.fileCount}`,
-          `Total size: ${uploaded.totalSize} bytes`
+          `S3 restore: tar stream → ${formatS3ArtifactPath(profile.bucket, restored.firstKey)}`,
+          ...restored.lines
+        );
+      } else {
+        throw restoreRequestError(
+          `Unsupported restore host kind: ${host.kind}`,
+          'not-restorable'
         );
       }
     } else {
-      throw restoreRequestError(
-        `Unsupported restore host kind: ${host.kind}`,
-        'not-restorable'
-      );
+      // A single-file source restores to the exact target path (its parent is
+      // created, not the target), instead of a directory tree.
+      const singleFile = await isSingleFileRestoreTree(treePath);
+      if (singleFile) transferLines.push('Single-file backup: restored to the exact target path');
+
+      if (host.kind === 'local' && singleFile) {
+        const dest = assertRestorableLocalTarget(targetPath, {
+          protectedPaths: [effective.destinationKind === 'local' ? effective.destinationPath : null],
+        });
+        livePhase('restoring path');
+        liveLog(`Restoring local file ${dest}…`);
+        const copied = await restoreSingleFileLocal(treePath, dest, { signal });
+        signal?.throwIfAborted();
+        transferLines.push(
+          `Local restore: ${treePath} → ${dest}`,
+          copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
+          copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
+        );
+      } else if (host.kind === 'local') {
+        const dest = assertRestorableLocalTarget(targetPath, {
+          protectedPaths: [effective.destinationKind === 'local' ? effective.destinationPath : null],
+        });
+        livePhase('restoring path');
+        liveLog(`Restoring local path ${dest}…`);
+        const copied = await localPathCopy(
+          treePath,
+          dest,
+          [],
+          undefined,
+          undefined,
+          undefined,
+          signal
+        );
+        signal?.throwIfAborted();
+        transferLines.push(
+          `Local restore: ${treePath} → ${dest}`,
+          copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
+          copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
+        );
+      } else if (host.kind === 'server') {
+        const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
+        const serverConfig = normalizeServer(targetServer);
+        const serverTargetPath = remoteTargetPath ?? targetPath;
+        let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
+        let cleanupIdentity: (() => Promise<void>) | undefined;
+        try {
+          livePhase('connecting to target host');
+          ssh = await connectToServer(
+            serverConfig,
+            signal ? { signal } : undefined
+          );
+          const privateKey = await resolvePrivateKeyForServer(serverConfig);
+          const { path: keyPath, cleanup: cleanupKeyFile } =
+            await writeTemporarySshIdentityFile(privateKey);
+          cleanupIdentity = cleanupKeyFile;
+          signal?.throwIfAborted();
+          livePhase('restoring path');
+          liveLog(`Restoring path to ${targetServer.name}:${serverTargetPath}…`);
+          const push = singleFile
+            ? await restoreSingleFileToServer({
+                ssh,
+                server: targetServer,
+                file: treePath,
+                target: serverTargetPath,
+                keyPath,
+                ...(await getBackupTransportCapabilities(ssh)),
+                knownHostsPath: ensureKnownHostsFile,
+                signal,
+              })
+            : await pushPathToServer({
+                ssh,
+                server: targetServer,
+                localSource: treePath,
+                remoteDestination: serverTargetPath,
+                keyPath,
+                excludePatterns: [],
+                signal,
+              });
+          signal?.throwIfAborted();
+          transferLines.push(
+            `Remote restore: ${treePath} → ${targetServer.host}:${serverTargetPath}`,
+            `Host: ${targetServer.name}`,
+            `Transfer: ${push.method}`,
+            push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
+            push.stderr?.trim() ? `--- push stderr ---\n${push.stderr.trim()}` : ''
+          );
+        } finally {
+          await cleanupIdentity?.();
+          ssh?.dispose();
+        }
+      } else if (host.kind === 's3') {
+        if (!endpoints.sourceS3Profile) {
+          throw restoreRequestError(
+            'Source S3 profile is missing; cannot restore path backup',
+            'destination-missing'
+          );
+        }
+        const profile = toS3ProfileConfig(endpoints.sourceS3Profile);
+        const prefix = normalizeS3Prefix(targetPath);
+        livePhase('restoring path');
+        liveLog(`Restoring path to s3://${profile.bucket}/${prefix}…`);
+        signal?.throwIfAborted();
+        if (singleFile) {
+          const uploaded = await restoreSingleFileToS3(profile, treePath, targetPath, {
+            signal,
+            uploadFile,
+          });
+          signal?.throwIfAborted();
+          transferLines.push(
+            `S3 restore: ${treePath} → ${formatS3ArtifactPath(profile.bucket, uploaded.key)}`,
+            'Files: 1',
+            `Total size: ${uploaded.size} bytes`
+          );
+        } else {
+          const uploaded = await uploadDirectory(profile, treePath, prefix, { signal });
+          signal?.throwIfAborted();
+          transferLines.push(
+            `S3 restore: ${treePath} → ${formatS3ArtifactPath(profile.bucket, prefix)}`,
+            `Files: ${uploaded.fileCount}`,
+            `Total size: ${uploaded.totalSize} bytes`
+          );
+        }
+      } else {
+        throw restoreRequestError(
+          `Unsupported restore host kind: ${host.kind}`,
+          'not-restorable'
+        );
+      }
     }
 
     const log = [
@@ -5492,7 +5643,7 @@ async function restorePathBackupUnlocked(
       `Restore host: ${host.kind}`,
       `Target path: ${targetPath}`,
       `Artifact: ${historyEntry.artifactPath}`,
-      tempDir ? 'Materialized artifact on this host for restore' : '',
+      artifactModeLog ?? (tempDir ? 'Materialized artifact on this host for restore' : ''),
       ...transferLines,
       'Restore completed successfully.',
     ]
@@ -5507,8 +5658,18 @@ async function restorePathBackupUnlocked(
     if (tempDir) {
       await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
+    await resolvedInput?.dispose();
   }
 }
+
+/**
+ * Streaming transports used by path/Git restores. Tests replace members on
+ * their own (cache-busted) module instance instead of mocking modules.
+ */
+export const restoreTransportDeps = {
+  streamFileToRemoteCommand,
+  streamFileToCommandInput,
+};
 
 /**
  * Restore a Git bare-mirror archive into a directory (this host or an SSH dest).
@@ -5611,14 +5772,14 @@ async function restoreGitRepoBackupUnlocked(
     host.kind === 'server' ? assertRestorableRemoteTarget(targetPath) : null;
   const endpoints = await loadRestoreEndpointRows(config, effective);
 
-  let tempDir: string | null = null;
+  let resolvedArtifact: ResolvedRestoreArtifactInput | null = null;
   const transferLines: string[] = [];
 
   try {
     signal?.throwIfAborted();
     livePhase('resolving artifact');
     liveLog(`Resolving restore artifact for Git mirror ${targetPath}…`);
-    const resolvedArtifact = await resolveLocalRestoreArtifact({
+    resolvedArtifact = await resolveRestoreArtifactInput({
       artifactPath: historyEntry.artifactPath,
       destinationKind: effective.destinationKind,
       destinationS3Profile: endpoints.destinationS3Profile,
@@ -5627,17 +5788,38 @@ async function restoreGitRepoBackupUnlocked(
       enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
+      purpose: 'restore',
+      streamPasses: 'archive check pass, then extract pass',
       signal,
     });
-    const localPath = resolvedArtifact.localPath;
-    tempDir = resolvedArtifact.tempDir;
+    const input = resolvedArtifact.input;
+    const inputLabel = input.kind === 'file' ? input.path : input.label;
+    if (resolvedArtifact.modeLog) {
+      liveLog(resolvedArtifact.modeLog);
+      transferLines.push(resolvedArtifact.modeLog);
+    }
     signal?.throwIfAborted();
 
     // The mirror archive is extracted as root on this host or an SSH target.
-    // Apply the same member checks as path restores before any extraction.
+    // Apply the same member checks as path restores before any extraction; a
+    // stream input is checked over one complete pass, then read again.
+    if (input.kind === 'file') {
+      await assertSafeTarGzArchive(input.path, { signal });
+    } else {
+      livePhase('checking archive');
+      await scanPathRestoreArchive(input.open(signal), {
+        allowExternalSymlinks: false,
+        ignoreZeros: true,
+        signal,
+      });
+    }
     signal?.throwIfAborted();
-    await assertSafeTarGzArchive(localPath, { signal });
-    signal?.throwIfAborted();
+    const partialMirror = (target: string, error: unknown) =>
+      new Error(
+        `Git mirror extraction into ${target} failed; it may hold a partially restored mirror: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
 
     if (host.kind === 'local') {
       const dest = assertRestorableLocalTarget(targetPath, {
@@ -5646,20 +5828,37 @@ async function restoreGitRepoBackupUnlocked(
       livePhase('extracting Git mirror');
       liveLog(`Extracting Git mirror into ${dest}…`);
       await fs.mkdir(dest, { recursive: true });
-      await execFileAsync(
-        'tar',
-        ['-xzf', localPath, '-C', dest],
-        signal ? { signal } : undefined
-      );
+      try {
+        if (input.kind === 'file') {
+          await execFileAsync(
+            'tar',
+            ['-xzf', input.path, '-C', dest],
+            signal ? { signal } : undefined
+          );
+        } else {
+          await restoreTransportDeps.streamFileToCommandInput({
+            argv: ['tar', '-xzf', '-', '-C', dest],
+            inputStream: input.open(signal),
+            inputLabel: input.label,
+            signal,
+            label: 'tar extract',
+          });
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        throw partialMirror(dest, error);
+      }
       signal?.throwIfAborted();
-      transferLines.push(`Local Git restore: ${localPath} → ${dest}`);
+      transferLines.push(
+        `Local Git restore: ${inputLabel} → ${dest}`,
+        input.kind === 'stream' ? 'Transfer: tar stream (no temporary archive)' : ''
+      );
     } else if (host.kind === 'server') {
       const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
       const serverConfig = normalizeServer(targetServer);
       const serverTargetPath = remoteTargetPath ?? targetPath;
       let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
       let cleanupIdentity: (() => Promise<void>) | undefined;
-      let remoteTmpDir: string | null = null;
       try {
         livePhase('connecting to target host');
         ssh = await connectToServer(
@@ -5673,61 +5872,33 @@ async function restoreGitRepoBackupUnlocked(
         await ensureRemoteDirectory(ssh, serverTargetPath);
         signal?.throwIfAborted();
 
-        const mktemp = await ssh.execCommand(
-          'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" mktemp -d /tmp/lazybackup-git-XXXXXX',
-          signal ? { signal } : undefined
-        );
-        if (
-          (mktemp.code !== 0 && mktemp.code !== null && mktemp.code !== undefined) ||
-          !mktemp.stdout.trim()
-        ) {
-          throw new Error(
-            `Failed to create remote temp directory: ${mktemp.stderr || mktemp.stdout}`
-          );
-        }
-        remoteTmpDir = mktemp.stdout.trim();
-        const remoteTar = `${remoteTmpDir}/git-mirror.tar.gz`;
-        const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(ssh);
-        signal?.throwIfAborted();
-        livePhase('uploading Git mirror');
-        liveLog(`Uploading Git mirror to ${targetServer.name}…`);
-        const pushed = await pushFileToRemote({
-          localPath,
-          remotePath: remoteTar,
-          username: targetServer.username,
-          host: targetServer.host,
-          port: targetServer.port,
-          identityKeyPath: keyPath,
-          rsyncAvailable,
-          scpAvailable,
-          signal,
-        });
-        signal?.throwIfAborted();
+        // The archive goes over SSH stdin straight into tar: nothing is
+        // written to the target server's /tmp.
         livePhase('extracting Git mirror');
-        const extract = await ssh.execCommand(
-          `tar -xzf ${shellSingleQuote(remoteTar)} -C ${remotePathShellWord(serverTargetPath)}`,
-          signal ? { signal } : undefined
-        );
-        if (
-          extract.signal ||
-          (extract.code !== 0 && extract.code !== null && extract.code !== undefined)
-        ) {
-          throw restoreRetargetHostError(
-            targetServer.name,
-            extract.stderr || extract.stdout || `exit ${extract.code}`
-          );
+        liveLog(`Streaming Git mirror to ${targetServer.name}…`);
+        let extracted: { stderr: string };
+        try {
+          extracted = await restoreTransportDeps.streamFileToRemoteCommand({
+            username: targetServer.username,
+            host: targetServer.host,
+            port: targetServer.port,
+            identityKeyPath: keyPath,
+            remoteCommand: buildGitRemoteExtractCommand(serverTargetPath),
+            ...restoreInputStreamOptions(input, signal),
+            signal,
+          });
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          throw restoreRetargetHostError(targetServer.name, partialMirror(serverTargetPath, error));
         }
         signal?.throwIfAborted();
         transferLines.push(
-          `Remote Git restore: ${localPath} → ${targetServer.host}:${serverTargetPath}`,
+          `Remote Git restore: ${inputLabel} → ${targetServer.host}:${serverTargetPath}`,
           `Host: ${targetServer.name}`,
-          `Transfer: ${pushed.method}`,
-          extract.stdout?.trim() ? `--- tar stdout ---\n${extract.stdout.trim()}` : ''
+          'Transfer: tar stream over SSH (no temporary archive on the target)',
+          extracted.stderr?.trim() ? `--- tar stderr ---\n${extracted.stderr.trim()}` : ''
         );
       } finally {
-        if (remoteTmpDir && ssh) {
-          await cleanupRemoteDir(ssh, remoteTmpDir).catch(() => {});
-        }
         await cleanupIdentity?.();
         ssh?.dispose();
       }
@@ -5746,9 +5917,7 @@ async function restoreGitRepoBackupUnlocked(
   } catch (error) {
     throw translateRestoreWriteError(error, targetPath);
   } finally {
-    if (tempDir) {
-      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
-    }
+    await resolvedArtifact?.dispose();
   }
 }
 

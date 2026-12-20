@@ -3,7 +3,7 @@ import fs, { createWriteStream } from 'fs';
 import os from 'os';
 import path from 'path';
 import { pipeline } from 'stream/promises';
-import { createGzip } from 'zlib';
+import { createGzip, gunzipSync } from 'zlib';
 import { pack } from 'tar-stream';
 
 process.env.NEXT_RUNTIME = 'nodejs';
@@ -74,7 +74,27 @@ mock.module('@/lib/ssh', () => ({
   resolvePrivateKeyForSshKeyId: async () => null,
 }));
 
-const { restoreGitRepoBackup } = await import(`./index.ts?real=${Date.now()}`);
+const indexModule = await import(`./index.ts?real=${Date.now()}`);
+const { restoreGitRepoBackup, restoreTransportDeps } = indexModule;
+
+type StreamCall = { remoteCommand: string; inputPath?: string; bytes: Buffer };
+const streamCalls: StreamCall[] = [];
+restoreTransportDeps.streamFileToRemoteCommand = async (options: {
+  remoteCommand: string;
+  inputPath?: string;
+  inputStream?: NodeJS.ReadableStream;
+}) => {
+  let bytes: Buffer;
+  if (options.inputPath) {
+    bytes = await fs.promises.readFile(options.inputPath);
+  } else {
+    const parts: Buffer[] = [];
+    for await (const chunk of options.inputStream as AsyncIterable<Buffer>) parts.push(chunk);
+    bytes = Buffer.concat(parts);
+  }
+  streamCalls.push({ remoteCommand: options.remoteCommand, inputPath: options.inputPath, bytes });
+  return { stderr: '' };
+};
 
 async function writeGitArchive(archivePath: string): Promise<void> {
   const archive = pack();
@@ -97,8 +117,45 @@ afterAll(async () => {
   mock.module('@/lib/ssh', () => freshSsh);
 });
 
+async function landDedupGitArchive(archive: string, destDir: string) {
+  const { landChunkedArtifact, createLocalChunkStore, chunkManifestName } = await import(
+    '@/lib/dedup'
+  );
+  const landed = await landChunkedArtifact({
+    localFilePath: archive,
+    archiveName: 'mirror.tar.gz',
+    store: createLocalChunkStore({ baseDir: destDir }),
+    manifestRelPath: chunkManifestName('mirror.tar.gz'),
+    encryption: null,
+  });
+  return {
+    artifactPath: path.join(destDir, landed.manifestRelPath),
+    artifactSha256: landed.manifestSha256,
+  };
+}
+
+function resetCalls() {
+  commands.length = 0;
+  commandOptions.length = 0;
+  pushedPaths.length = 0;
+  streamCalls.length = 0;
+}
+
+async function withStaging<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
+  const previous = process.env.DEDUP_ARCHIVE_STAGING;
+  if (value === undefined) delete process.env.DEDUP_ARCHIVE_STAGING;
+  else process.env.DEDUP_ARCHIVE_STAGING = value;
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.DEDUP_ARCHIVE_STAGING;
+    else process.env.DEDUP_ARCHIVE_STAGING = previous;
+  }
+}
+
 describe('remote Git restore', () => {
-  test('pushes to a mktemp dir instead of clobbering targetPath/git-mirror.tar.gz', async () => {
+  test('streams the archive over SSH stdin into tar (no remote temp file, no push)', async () => {
+    resetCalls();
     const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lbtest-git-remote-'));
     const archive = path.join(root, 'mirror.tar.gz');
     await writeGitArchive(archive);
@@ -125,28 +182,146 @@ describe('remote Git restore', () => {
       });
 
       expect(result.targetPath).toBe('/srv/restore');
-      expect(pushedPaths).toEqual(['/tmp/lazybackup-git-TEST/git-mirror.tar.gz']);
-      expect(pushedPaths[0]).not.toBe('/srv/restore/git-mirror.tar.gz');
+      expect(pushedPaths).toEqual([]);
+      expect(commands.some((command) => command.includes('mktemp'))).toBe(false);
+      expect(commands.join('\n')).not.toContain('/tmp/lazybackup-git');
+      expect(streamCalls).toHaveLength(1);
+      expect(streamCalls[0]!.remoteCommand).toContain("tar -xzf - -C '/srv/restore'");
+      expect(streamCalls[0]!.inputPath).toBe(archive);
+      expect(streamCalls[0]!.bytes.equals(await fs.promises.readFile(archive))).toBe(true);
+      expect(result.log).toContain('Transfer: tar stream over SSH (no temporary archive on the target)');
+    } finally {
+      await fs.promises.rm(root, { recursive: true, force: true });
+    }
+  });
 
-      // Extract runs against the temp archive and the temp dir is removed.
-      expect(
-        commands.some(
-          (command) =>
-            command.includes("tar -xzf '/tmp/lazybackup-git-TEST/git-mirror.tar.gz'") &&
-            command.includes("-C '/srv/restore'")
-        )
-      ).toBe(true);
-      expect(
-        commands.some((command) => command.includes("rm -rf '/tmp/lazybackup-git-TEST'"))
-      ).toBe(true);
-      const mktempIndex = commands.findIndex((command) => command.includes('mktemp -d'));
-      const extractIndex = commands.findIndex((command) =>
-        command.includes("tar -xzf '/tmp/lazybackup-git-TEST/git-mirror.tar.gz'")
+  test('a deduplicated mirror streams from the chunk store in both modes', async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lbtest-git-remote-dedup-'));
+    const archive = path.join(root, 'mirror.tar.gz');
+    await writeGitArchive(archive);
+    const landed = await landDedupGitArchive(archive, path.join(root, 'dest'));
+    historyFixture = {
+      id: 'h-git-remote-dedup',
+      status: 'success',
+      artifactPath: landed.artifactPath,
+      artifactSha256: landed.artifactSha256,
+      backupConfig: {
+        sourceType: 'git_repo',
+        sourceKind: 'git',
+        sourcePath: 'git-mirror',
+        destinationKind: 'local',
+        destinationPath: path.join(root, 'dest'),
+        enableDedup: true,
+      },
+    };
+    try {
+      for (const mode of ['stream', 'stage'] as const) {
+        resetCalls();
+        const result = await withStaging(mode, () =>
+          restoreGitRepoBackup('h-git-remote-dedup', {
+            confirm: true,
+            targetPath: '/srv/restore',
+            targetServerId: 's2',
+            allowRetarget: true,
+          })
+        );
+        expect(result.log).toContain(
+          mode === 'stream'
+            ? 'Deduplicated restore: streaming the archive from the chunk store'
+            : 'Deduplicated restore: staging the archive'
+        );
+        expect(pushedPaths).toEqual([]);
+        expect(commands.some((command) => command.includes('mktemp'))).toBe(false);
+        expect(streamCalls).toHaveLength(1);
+        expect(streamCalls[0]!.remoteCommand).toContain("tar -xzf - -C '/srv/restore'");
+        expect(Boolean(streamCalls[0]!.inputPath)).toBe(mode === 'stage');
+        expect(
+          gunzipSync(streamCalls[0]!.bytes).equals(
+            gunzipSync(await fs.promises.readFile(archive))
+          )
+        ).toBe(true);
+      }
+    } finally {
+      await fs.promises.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('a deduplicated mirror restores locally from two stream passes', async () => {
+    resetCalls();
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lbtest-git-local-dedup-'));
+    const archive = path.join(root, 'mirror.tar.gz');
+    await writeGitArchive(archive);
+    const landed = await landDedupGitArchive(archive, path.join(root, 'dest'));
+    historyFixture = {
+      id: 'h-git-local-dedup',
+      status: 'success',
+      artifactPath: landed.artifactPath,
+      artifactSha256: landed.artifactSha256,
+      backupConfig: {
+        sourceType: 'git_repo',
+        sourceKind: 'git',
+        sourcePath: 'git-mirror',
+        destinationKind: 'local',
+        destinationPath: path.join(root, 'dest'),
+        enableDedup: true,
+      },
+    };
+    const target = path.join(root, 'restored');
+    try {
+      const result = await withStaging('stream', () =>
+        restoreGitRepoBackup('h-git-local-dedup', {
+          confirm: true,
+          targetPath: target,
+          allowRetarget: true,
+        })
       );
-      expect(mktempIndex).toBeGreaterThanOrEqual(0);
-      expect(extractIndex).toBeGreaterThanOrEqual(0);
-      expect(commandOptions[mktempIndex]).toEqual({ signal: controller.signal });
-      expect(commandOptions[extractIndex]).toEqual({ signal: controller.signal });
+      expect(result.log).toContain('Transfer: tar stream (no temporary archive)');
+      expect(
+        await fs.promises.readFile(path.join(target, 'mirror.git', 'HEAD'), 'utf8')
+      ).toBe('ref: refs/heads/main');
+      expect(streamCalls).toEqual([]);
+    } finally {
+      await fs.promises.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('an unsafe deduplicated mirror fails the check pass before the target exists', async () => {
+    resetCalls();
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lbtest-git-unsafe-dedup-'));
+    const archive = path.join(root, 'mirror.tar.gz');
+    const tar = pack();
+    const writing = pipeline(tar, createGzip(), createWriteStream(archive));
+    tar.entry({ type: 'directory', name: 'mirror.git/' });
+    tar.entry({ type: 'symlink', name: 'mirror.git/hooks', linkname: '/etc' });
+    tar.finalize();
+    await writing;
+    const landed = await landDedupGitArchive(archive, path.join(root, 'dest'));
+    historyFixture = {
+      id: 'h-git-unsafe-dedup',
+      status: 'success',
+      artifactPath: landed.artifactPath,
+      artifactSha256: landed.artifactSha256,
+      backupConfig: {
+        sourceType: 'git_repo',
+        sourceKind: 'git',
+        sourcePath: 'git-mirror',
+        destinationKind: 'local',
+        destinationPath: path.join(root, 'dest'),
+        enableDedup: true,
+      },
+    };
+    const target = path.join(root, 'restored');
+    try {
+      await expect(
+        withStaging('stream', () =>
+          restoreGitRepoBackup('h-git-unsafe-dedup', {
+            confirm: true,
+            targetPath: target,
+            allowRetarget: true,
+          })
+        )
+      ).rejects.toThrow(/absolute target/);
+      await expect(fs.promises.lstat(target)).rejects.toThrow();
     } finally {
       await fs.promises.rm(root, { recursive: true, force: true });
     }

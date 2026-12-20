@@ -13,7 +13,7 @@ export type TarMember = {
   linkTarget?: string;
 };
 
-function safeArchivePath(raw: string, label: string): string {
+export function safeArchivePath(raw: string, label: string): string {
   if (!raw || raw.includes('\0') || raw.includes('\\')) {
     throw new Error(`Unsafe tar ${label}: invalid path encoding`);
   }
