@@ -57,26 +57,3 @@ export function preflightThresholdBytes(lastSuccessBytes: number | null | undefi
   if (!Number.isFinite(last) || last <= 0) return PREFLIGHT_MIN_FREE_BYTES;
   return Math.max(PREFLIGHT_MIN_FREE_BYTES, Math.ceil(last * 2));
 }
-
-/** A preflight warning is due when free space is under the threshold. */
-export function isLowOnDiskSpace(
-  freeBytes: number,
-  lastSuccessBytes: number | null | undefined
-): boolean {
-  return freeBytes < preflightThresholdBytes(lastSuccessBytes);
-}
-
-/** One `Low disk space:` line (never fails a run, only warns in the log). */
-export function formatLowDiskSpaceLine(options: {
-  path: string;
-  freeBytes: number;
-  lastSuccessBytes: number | null | undefined;
-}): string {
-  const threshold = preflightThresholdBytes(options.lastSuccessBytes);
-  const last = Number(options.lastSuccessBytes);
-  const basis =
-    Number.isFinite(last) && last > 0
-      ? `2× the last successful run (${formatDiskBytes(last)})`
-      : 'the 1 GB minimum reserve';
-  return `Low disk space: ${options.path} has ${formatDiskBytes(options.freeBytes)} free, below ${formatDiskBytes(threshold)} (${basis}).`;
-}

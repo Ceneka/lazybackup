@@ -20,6 +20,7 @@
 | `DEDUP_ARCHIVE_STAGING` | `auto` | How deduplicated Docker volume and database backups feed the chunk store. `auto` streams the dump/volume tar straight into chunks (the host temp dir only holds ~2 packs, ~34 MiB) and stages the whole `.gz` in the temp dir first only when it has at least max(2 × the backup's last successful run, that size + 1 GiB) free. Staging lets the dump finish at source speed instead of upload speed (shorter source transaction). `stream` always streams; `stage` always stages (the pre-streaming behaviour). Each run logs its decision. The same setting governs **restores, downloads and deduplicated linked copies** of deduplicated backups: `auto` stages the rebuilt archive in the temp dir only when it has room for max(2 × the archive, archive + 1 GiB) (2 × the archive for encrypted downloads, which also write the `.age` copy) and otherwise streams it from the chunk store (database/volume restores read it twice: a verification pass, then the restore pass); a deduplicated copy into a deduplicated destination always streams in `auto`. Path and Git restores stream the same way (a full safety check pass, then a tar stream into the target); `auto` stages a path restore only when the temp dir also has room for the extracted copy. |
 | `DEDUP_INDEX_CACHE_DIR` | `<instance data dir>/cache/dedup-index` | Local cache of the pack indexes of deduplicated **S3 and SSH** destinations (`<root>/<configId>/<sha256(destination)>/`), so landing, chunk GC and restore planning re-download only new indexes instead of one GET per pack every time. Costs about 0.1% of the deduplicated data stored on those destinations. Entries are byte-for-byte copies (encrypted indexes stay encrypted), validated against the live listing (size, S3 ETag, modification time) and pruned when the destination no longer has them; a corrupt entry is dropped and re-read automatically. Deleting a backup removes its cache; the maintenance janitor removes caches of deleted backups and destinations unused for 30 days. Deleting the directory manually is safe (the next run re-downloads). Without a file `DATABASE_URL` (and no override) there is no cache. |
 | `DEDUP_INDEX_CACHE` | on | Set `off` to disable the index cache (every operation re-downloads every index, as before); the next maintenance pass then removes any leftover cache directories. |
+| `TMPDIR` | `/tmp` | Standard Unix variable: this host's temp directory (`os.tmpdir()`). It holds staged archives, the local SQLite snapshot, relayed transfers and the packs a deduplicated run is uploading; see [Temp directory](#temp-directory-tmpdir) for what still uses it and how to move it to a larger disk. |
 | `BUN_BINARY` | first `bun` on `PATH` | Bun executable used for SQLite snapshots when the app runs under Node. |
 | `PEER_LOCK_QUEUE_MAX` | `8` | Per-peer concurrent transfer slots; extra waiters get `429`. |
 | `DISABLE_UPDATE_CHECK` | unset (`false`) | Set `true` to stop **all** outbound update requests. LazyBackup only ever contacts GitHub for this: `api.github.com/.../releases/latest` and `raw.githubusercontent.com/.../security/advisories.json` (one check per ~24 h, 5 s timeout, shared by dashboard, Status, Settings and metrics). No telemetry, analytics or other callbacks. |
@@ -43,6 +44,27 @@ These live in SQLite (settings KV), not in the environment:
 
 ## Disk space
 
-- Each backup run logs a `Low disk space: …` warning (never fails the run) when the host temp directory or a local destination has less free space than `max(1 GiB, 2 × the config's last successful run size)`.
+- Each backup run logs a `Low disk space: …` warning (never fails the run), one line per tight filesystem, saying what the space is for and how to fix it. What is checked depends on the run:
+  - **Host temp dir**, only when the run uses it: runs that stage an archive, snapshot or relay there (see below) need `max(1 GiB, 2 × the last successful run)` (a local SQLite source counts its database file too); deduplicated runs that stream need only 256 MiB (up to three packs of at most 64 MiB, normally ~16 MiB each); runs that never write there (plain rsync folder transfers, volume/database dumps written in place to an unencrypted local destination) skip the check.
+  - **Local destination**: deduplicated backups need `max(1 GiB, 2 × the new data stored by the last run)` (manifest + new packs), plain folder trees `max(1 GiB, 2 × the bytes changed last run)`, archives `max(1 GiB, 2 × the last run)`; 1 GiB without history.
+  - When the temp dir and the local destination are on the same filesystem, both needs are added up and reported in one line.
+  - A server SQLite source warns in the dump output when its snapshot directory (`${TMPDIR:-/tmp}` on that server) has less free space than the database file.
 - Status warns when `BACKUP_STORAGE_PATH` or `os.tmpdir()` is under 10% or 5 GiB free, and fails the check under 2% or 1 GiB.
 - The dashboard storage card shows free/total for the storage filesystem, and Prometheus exposes `lazybackup_storage_free_bytes` and `lazybackup_storage_total_bytes` (statfs at scrape).
+
+### Temp directory (TMPDIR)
+
+LazyBackup writes its host temp files under `os.tmpdir()`, which follows the standard `TMPDIR` variable (default `/tmp`, often a small tmpfs). Deduplicated backups stream into the chunk store and keep only the packs being uploaded there, but these still use the temp dir:
+
+- non-deduplicated Docker volume and database backups to S3, Bro Space, an SSH destination or with encryption (the archive is staged before it is uploaded; an unencrypted local destination is written in place instead);
+- local SQLite sources (a database-sized snapshot, deduplicated or not);
+- non-deduplicated Git and instance backups (the archive), encrypted folder backups (the archive, plus a copy of the folder for SSH and S3 sources), server → server folder transfers that fall back to a relay, server → S3 and S3 → SSH/S3 folder transfers;
+- `DEDUP_ARCHIVE_STAGING=stage` (or `auto` when the temp dir clearly has room);
+- restores and downloads of deduplicated backups that choose to stage, every restore of a non-deduplicated backup that must be downloaded or decrypted first, and linked copies into a non-deduplicated destination.
+
+To move it, point `TMPDIR` at a larger disk:
+
+- bare metal: `TMPDIR=/data/tmp bun run start`, or `Environment=TMPDIR=/data/tmp` in the systemd unit;
+- Docker: `-e TMPDIR=/data/tmp` with a volume mounted at `/data/tmp`, or simply mount a volume at `/tmp`.
+
+The directory must exist and be writable. Status shows the temp dir and its free space, and the startup crash-leftover sweep follows it. SSH control sockets (`lbcm-*`) also live there; when the `TMPDIR` path is too long for a Unix socket (about 100 bytes) they fall back to the SSH temp directory automatically. On a **server source**, the SQLite snapshot goes to that server's `${TMPDIR:-/tmp}`: set `TMPDIR` for the SSH user (for example in `/etc/environment`, which `pam_env` applies to SSH commands on most distributions) to move it.

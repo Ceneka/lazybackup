@@ -648,17 +648,38 @@ export function archiveFileNameForDatabase(
 }
 
 /**
+ * One stderr warning (never fatal) when the snapshot dir has less free space
+ * than the database file. POSIX/BusyBox tools only; any failing probe skips it.
+ */
+const SQLITE_SNAPSHOT_SPACE_WARNING =
+  'WARNING: low space for the SQLite snapshot: %s has %s MiB free but the database is %s MiB; the backup may fail. Point TMPDIR at a larger disk on that host (for an SSH source, e.g. in /etc/environment).';
+
+function sqliteSnapshotSpaceCheck(quotedDb: string): string {
+  return [
+    `sz=$({ stat -c %s ${quotedDb} || wc -c < ${quotedDb}; } 2>/dev/null | tr -d ' \t')`,
+    `; fk=$(df -Pk "$tdir" 2>/dev/null | awk 'NR==2 {print $4}')`,
+    `; if [ -n "$sz" ] && [ -n "$fk" ] && [ "$sz" -eq "$sz" ] 2>/dev/null && [ "$fk" -eq "$fk" ] 2>/dev/null && [ "$fk" -lt $(( (sz + 1023) / 1024 )) ]; then printf ${shellSingleQuote(
+      `${SQLITE_SNAPSHOT_SPACE_WARNING}\n`
+    )} "$tdir" "$((fk / 1024))" "$((sz / 1048576))" >&2; fi`,
+  ].join(' ');
+}
+
+/**
  * SQLite pack pipeline. `.backup`/`VACUUM INTO` can only write a file, so a
- * temporary snapshot of the database's size is unavoidable on the source; it is
- * removed on every exit path. The compressed archive itself goes to `redirect`
- * (a file, or stdout when streamed to the LazyBackup host).
+ * temporary snapshot of the database's size is unavoidable on the source; it
+ * goes to `${TMPDIR:-/tmp}` (warned when that looks too small) and is removed
+ * on every exit path, including a killed run. The compressed archive itself
+ * goes to `redirect` (a file, or stdout when streamed to the LazyBackup host).
  */
 function buildPackSqliteScript(dbPath: string, redirect: string): string {
   assertValidSqlitePath(dbPath);
   const quotedDb = shellSingleQuote(dbPath.trim());
   return [
     REMOTE_STANDARD_PATH,
-    'tmp=$(mktemp /tmp/lazybackup-sqlite-XXXXXX)',
+    'tdir="${TMPDIR:-/tmp}" tmp=',
+    `; trap '[ -z "$tmp" ] || rm -f "$tmp"; exit 143' HUP INT TERM`,
+    `; ${sqliteSnapshotSpaceCheck(quotedDb)}`,
+    '; tmp=$(mktemp "$tdir/lazybackup-sqlite-XXXXXX") || exit 1',
     `; if command -v sqlite3 >/dev/null 2>&1; then sqlite3 ${quotedDb} ".backup $tmp"; else echo ${shellSingleQuote(
       'WARNING: sqlite3 is not installed on the source host; falling back to cp of the live SQLite file. The backup can be inconsistent if the database is being written. Install sqlite3 for a consistent snapshot.'
     )} >&2; cp ${quotedDb} "$tmp"; fi`,

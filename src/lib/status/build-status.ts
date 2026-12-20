@@ -443,7 +443,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
             level === 'critical'
               ? 'Host temp directory is almost full'
               : 'Host temp directory is running low',
-          detail: `${tmp.path} has ${free} free. Volume/database archives and S3/Bro transfers stage here first.`,
+          detail: `${tmp.path} has ${free} free. Non-deduplicated archives, local SQLite snapshots and relayed transfers stage here first (deduplicated runs only keep a few packs); set TMPDIR to move it.`,
           href: '/settings?tab=maintenance#maintenance',
         })
       }

@@ -611,6 +611,93 @@ describe('sqlite dump engine', () => {
   });
 });
 
+describe('sqlite snapshot temp dir', () => {
+  test('snapshots under ${TMPDIR:-/tmp} with a trap and a space check', () => {
+    const cmd = buildPackSqliteStreamCommand('/var/lib/app/data.db');
+    expect(cmd).toContain('tdir="${TMPDIR:-/tmp}"');
+    expect(cmd).toContain('mktemp "$tdir/lazybackup-sqlite-XXXXXX") || exit 1');
+    expect(cmd).not.toContain('mktemp /tmp/lazybackup-sqlite');
+    expect(cmd).toContain(`trap '[ -z "$tmp" ] || rm -f "$tmp"; exit 143' HUP INT TERM`);
+    expect(cmd).toContain('df -Pk "$tdir"');
+    expect(cmd).toContain('WARNING: low space for the SQLite snapshot');
+    // The check runs before the snapshot is written.
+    expect(cmd.indexOf('df -Pk')).toBeLessThan(cmd.indexOf('mktemp'));
+  });
+
+  /** Run the stream command with a shell-function `df` stub (functions beat PATH). */
+  async function runSqliteStream(options: { dfBody: string; tmpDir: string; db: string }) {
+    const script = `df() { ${options.dfBody}; }; ${buildPackSqliteStreamCommand(options.db)}`;
+    return spawnSync('sh', ['-c', script], {
+      env: { ...process.env, TMPDIR: options.tmpDir },
+    });
+  }
+
+  async function withSqliteDb<T>(fn: (dir: string, db: string, snapDir: string) => Promise<T>) {
+    const { Database } = await import('bun:sqlite');
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-sqlite-tmpdir-'));
+    try {
+      const db = path.join(dir, 'app.db');
+      const handle = new Database(db);
+      handle.run('CREATE TABLE t(x TEXT)');
+      handle.run("INSERT INTO t VALUES ('hello')");
+      handle.close();
+      const snapDir = path.join(dir, 'snap-tmp');
+      await fs.mkdir(snapDir);
+      return await fn(dir, db, snapDir);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  test('warns once on stderr when the snapshot dir is smaller than the database', async () => {
+    await withSqliteDb(async (dir, db, snapDir) => {
+      const dfArgs = path.join(dir, 'df-args');
+      const result = await runSqliteStream({
+        db,
+        tmpDir: snapDir,
+        // 0 KiB available: always below the database size.
+        dfBody: `printf '%s\\n' "$*" > '${dfArgs}'; printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nfake 10 10 0 100%% /x\\n'`,
+      });
+      expect(result.status).toBe(0);
+      const stderr = result.stderr.toString();
+      expect(stderr.match(/WARNING: low space for the SQLite snapshot/g)).toHaveLength(1);
+      expect(stderr).toContain(`${snapDir} has 0 MiB free`);
+      expect((await fs.readFile(dfArgs, 'utf8')).trim()).toBe(`-Pk ${snapDir}`);
+      // Never fatal: the archive is still produced and the snapshot removed.
+      expect(gunzipSync(result.stdout).length).toBeGreaterThan(0);
+      expect(await fs.readdir(snapDir)).toEqual([]);
+    });
+  });
+
+  test('stays quiet with room or when df fails', async () => {
+    await withSqliteDb(async (_dir, db, snapDir) => {
+      const roomy = await runSqliteStream({
+        db,
+        tmpDir: snapDir,
+        dfBody: `printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nfake 99999999 1 99999998 1%% /x\\n'`,
+      });
+      expect(roomy.status).toBe(0);
+      expect(roomy.stderr.toString()).not.toContain('low space');
+      const broken = await runSqliteStream({ db, tmpDir: snapDir, dfBody: 'return 1' });
+      expect(broken.status).toBe(0);
+      expect(broken.stderr.toString()).not.toContain('low space');
+      expect(gunzipSync(broken.stdout).length).toBeGreaterThan(0);
+      expect(await fs.readdir(snapDir)).toEqual([]);
+    });
+  });
+
+  test('a missing TMPDIR fails the run instead of snapshotting nowhere', async () => {
+    await withSqliteDb(async (dir, db) => {
+      const result = await runSqliteStream({
+        db,
+        tmpDir: path.join(dir, 'does-not-exist'),
+        dfBody: 'return 1',
+      });
+      expect(result.status).not.toBe(0);
+    });
+  });
+});
+
 const execFileAsync = promisify(execFile);
 
 async function sqlite3Available(): Promise<boolean> {

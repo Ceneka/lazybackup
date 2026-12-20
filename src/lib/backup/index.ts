@@ -1612,14 +1612,6 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       destinationServer: config.destinationServer,
     });
 
-    // Preflight only: warn in the log when this host (or a local destination)
-    // cannot hold twice the last successful run. Never aborts a backup.
-    diskSpaceLog = await buildDiskSpacePreflightWarning({
-      id: config.id,
-      destinationKind,
-      destinationPath: config.destinationPath,
-    }).catch(() => '');
-
     const isPeerDestination = destinationKind === 'peer';
     // Instance archives are protected by their passphrase wrap; never age-vault encrypted.
     const enableEncryption =
@@ -1627,6 +1619,33 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         ? false
         : Boolean(config.enableEncryption) || isPeerDestination;
     const useEncryptedLand = enableEncryption;
+
+    // Preflight only: warn in the log when this host's temp dir (only when the
+    // run stages or streams there) or a local destination looks too small for
+    // this run. Never aborts a backup.
+    diskSpaceLog = await buildDiskSpacePreflightWarning(
+      {
+        id: config.id,
+        destinationKind,
+        destinationPath: config.destinationPath,
+      },
+      {
+        shape: {
+          sourceType,
+          sourceKind,
+          destinationKind,
+          dedup: useDedup,
+          encrypted: enableEncryption,
+          dbEngine: config.dbEngine,
+          linkedCopy: Boolean(config.copyOfConfigId),
+          dedupArchiveStaging: parseDedupArchiveStaging(process.env[DEDUP_ARCHIVE_STAGING_ENV]),
+        },
+        sqliteSourcePath:
+          sourceType === 'database' && sourceKind === 'local' && config.dbEngine === 'sqlite'
+            ? config.sourcePath
+            : null,
+      }
+    ).catch(() => '');
     // Bro/S3: skip the upload when the archive is unchanged since the last delivery.
     const unchangedSkipEnabled =
       !useDedup &&

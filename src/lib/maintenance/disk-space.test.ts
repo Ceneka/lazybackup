@@ -10,10 +10,10 @@ import {
   buildDiskSpacePreflightWarning,
   diskSpaceInfo,
   diskSpaceLevel,
-  formatLowDiskSpaceLine,
-  isLowOnDiskSpace,
   lastSuccessfulRunSizeBytes,
+  lastSuccessfulRunSizes,
   preflightThresholdBytes,
+  type DiskDeviceFn,
   type DiskStatfsFn,
   type MaintenanceDatabase,
 } from './disk-space';
@@ -42,7 +42,9 @@ beforeAll(async () => {
       config_id TEXT NOT NULL,
       start_time INTEGER NOT NULL,
       status TEXT NOT NULL,
-      total_size INTEGER
+      total_size INTEGER,
+      transferred_size INTEGER,
+      artifact_size INTEGER
     );
   `);
   database = drizzle(dbClient, { schema }) as MaintenanceDatabase;
@@ -83,24 +85,6 @@ describe('preflight thresholds', () => {
     expect(preflightThresholdBytes(100 * 1024 * 1024)).toBe(GIB);
     expect(preflightThresholdBytes(3 * GIB)).toBe(6 * GIB);
   });
-
-  test('isLowOnDiskSpace compares free bytes against the threshold', () => {
-    expect(isLowOnDiskSpace(GIB - 1, null)).toBe(true);
-    expect(isLowOnDiskSpace(GIB, null)).toBe(false);
-    expect(isLowOnDiskSpace(5 * GIB, 3 * GIB)).toBe(true);
-    expect(isLowOnDiskSpace(6 * GIB, 3 * GIB)).toBe(false);
-  });
-
-  test('formats one Low disk space line with the basis', () => {
-    expect(
-      formatLowDiskSpaceLine({ path: '/tmp', freeBytes: GIB / 2, lastSuccessBytes: 2 * GIB })
-    ).toBe(
-      'Low disk space: /tmp has 512 MB free, below 4 GB (2× the last successful run (2 GB)).'
-    );
-    expect(
-      formatLowDiskSpaceLine({ path: '/tmp', freeBytes: GIB / 2, lastSuccessBytes: null })
-    ).toContain('the 1 GB minimum reserve');
-  });
 });
 
 describe('diskSpaceInfo (injected statfs)', () => {
@@ -119,33 +103,162 @@ describe('diskSpaceInfo (injected statfs)', () => {
   });
 });
 
+/** Distinct st_dev per path prefix so temp dir and destination can differ. */
+const separateDevices: DiskDeviceFn = async (dir) => (dir.includes('lb-dest') ? 2 : 1);
+const sameDevice: DiskDeviceFn = async () => 1;
+
 describe('buildDiskSpacePreflightWarning', () => {
-  test('warns for the temp dir and a local destination when space is tight', async () => {
+  let destDir: string;
+  beforeAll(async () => {
+    destDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-dest-'));
+  });
+  afterAll(async () => {
+    await fs.rm(destDir, { recursive: true, force: true });
+  });
+
+  const stagedArchive = {
+    sourceType: 'database',
+    sourceKind: 'server',
+    destinationKind: 'local',
+    dedup: false,
+    encrypted: true,
+    dbEngine: 'postgres',
+  } as const;
+
+  test('warns for the temp dir and a local destination on separate disks', async () => {
     const warning = await buildDiskSpacePreflightWarning(
-      { id: 'cfg-1', destinationKind: 'local', destinationPath: os.tmpdir() },
-      { database, tmpDir: os.tmpdir(), statfn: statfsWith(GIB / 2, 100 * GIB) }
+      { id: 'cfg-none', destinationKind: 'local', destinationPath: destDir },
+      {
+        shape: stagedArchive,
+        database,
+        tmpDir: os.tmpdir(),
+        statfn: statfsWith(GIB / 2, 100 * GIB),
+        devfn: separateDevices,
+      }
     );
     const lines = warning.split('\n');
     expect(lines).toHaveLength(2);
     for (const line of lines) {
       expect(line.startsWith('Low disk space: ')).toBe(true);
     }
+    expect(lines[0]).toContain('stages its archive there before uploading');
+    expect(lines[1]).toContain('the destination needs room');
+  });
+
+  test('one summed line when the temp dir and the destination share a disk', async () => {
+    const warning = await buildDiskSpacePreflightWarning(
+      { id: 'cfg-none', destinationKind: 'local', destinationPath: destDir },
+      {
+        shape: stagedArchive,
+        database,
+        tmpDir: os.tmpdir(),
+        // 1.5 GiB free: enough for either need alone (1 GiB), not both.
+        statfn: statfsWith(1.5 * GIB, 100 * GIB),
+        devfn: sameDevice,
+      }
+    );
+    expect(warning.split('\n')).toHaveLength(1);
+    expect(warning).toContain('below 2 GB');
+    expect(warning).toContain('temp dir and destination share this disk');
+    const roomy = await buildDiskSpacePreflightWarning(
+      { id: 'cfg-none', destinationKind: 'local', destinationPath: destDir },
+      { shape: stagedArchive, database, statfn: statfsWith(3 * GIB, 100 * GIB), devfn: sameDevice }
+    );
+    expect(roomy).toBe('');
   });
 
   test('does not warn with enough space', async () => {
     const warning = await buildDiskSpacePreflightWarning(
-      { id: 'cfg-1', destinationKind: 'local', destinationPath: os.tmpdir() },
-      { database, tmpDir: os.tmpdir(), statfn: statfsWith(10 * GIB, 100 * GIB) }
+      { id: 'cfg-none', destinationKind: 'local', destinationPath: destDir },
+      { database, tmpDir: os.tmpdir(), statfn: statfsWith(10 * GIB, 100 * GIB), devfn: separateDevices }
     );
     expect(warning).toBe('');
   });
 
   test('only checks the temp dir for non-local destinations', async () => {
     const warning = await buildDiskSpacePreflightWarning(
-      { id: 'cfg-1', destinationKind: 's3', destinationPath: 'prefix/' },
+      { id: 'cfg-none', destinationKind: 's3', destinationPath: 'prefix/' },
       { database, tmpDir: os.tmpdir(), statfn: statfsWith(GIB / 2, 100 * GIB) }
     );
     expect(warning.split('\n')).toHaveLength(1);
+  });
+
+  test('a streamed dedup dump of a huge database only needs 256 MiB of temp', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    await database.run(sql`
+      insert into backup_history (id, config_id, start_time, status, total_size, transferred_size, artifact_size)
+      values (${'big-1'}, ${'cfg-big'}, ${now}, ${'success'}, ${100 * GIB}, ${GIB / 4}, ${GIB / 4})
+    `);
+    const shape = {
+      sourceType: 'database',
+      sourceKind: 'server',
+      destinationKind: 's3',
+      dedup: true,
+      encrypted: false,
+      dbEngine: 'postgres',
+      dedupArchiveStaging: 'auto',
+    } as const;
+    // 10 GiB free used to warn (below 2 × 100 GiB); streaming needs 256 MiB.
+    expect(
+      await buildDiskSpacePreflightWarning(
+        { id: 'cfg-big', destinationKind: 's3' },
+        { shape, database, statfn: statfsWith(10 * GIB, 100 * GIB) }
+      )
+    ).toBe('');
+    const tight = await buildDiskSpacePreflightWarning(
+      { id: 'cfg-big', destinationKind: 's3' },
+      { shape, database, statfn: statfsWith(100 * 1024 * 1024, 100 * GIB) }
+    );
+    expect(tight).toContain('below 256 MB; this deduplicated run keeps the packs');
+    // A dedup local destination grows by artifactSize, not 2 × the dump.
+    expect(
+      await buildDiskSpacePreflightWarning(
+        { id: 'cfg-big', destinationKind: 'local', destinationPath: destDir },
+        {
+          shape: { ...shape, destinationKind: 'local' },
+          database,
+          statfn: statfsWith(2 * GIB, 100 * GIB),
+          devfn: separateDevices,
+        }
+      )
+    ).toBe('');
+  });
+
+  test('runs that never stage here skip the temp dir', async () => {
+    const warning = await buildDiskSpacePreflightWarning(
+      { id: 'cfg-none', destinationKind: 'server', destinationPath: '/srv/x' },
+      {
+        shape: {
+          sourceType: 'path',
+          sourceKind: 'local',
+          destinationKind: 'server',
+          dedup: false,
+          encrypted: false,
+        },
+        database,
+        statfn: statfsWith(1, 100 * GIB),
+      }
+    );
+    expect(warning).toBe('');
+  });
+
+  test('a local SQLite source counts its file size for the snapshot', async () => {
+    const dbFile = path.join(destDir, 'big.db');
+    await fs.writeFile(dbFile, Buffer.alloc(4096));
+    const shape = {
+      sourceType: 'database',
+      sourceKind: 'local',
+      destinationKind: 's3',
+      dedup: true,
+      encrypted: false,
+      dbEngine: 'sqlite',
+    } as const;
+    const statfn: DiskStatfsFn = async () => ({ bavail: GIB / 2, bsize: 1, blocks: 100 * GIB });
+    const warning = await buildDiskSpacePreflightWarning(
+      { id: 'cfg-none', destinationKind: 's3' },
+      { shape, sqliteSourcePath: dbFile, database, statfn }
+    );
+    expect(warning).toContain('this run writes a SQLite snapshot there first');
   });
 });
 
@@ -161,5 +274,11 @@ describe('lastSuccessfulRunSizeBytes', () => {
 
     expect(await lastSuccessfulRunSizeBytes('cfg-1', database)).toBe(222);
     expect(await lastSuccessfulRunSizeBytes('cfg-2', database)).toBeNull();
+    expect(await lastSuccessfulRunSizes('cfg-1', database)).toEqual({
+      totalSize: 222,
+      transferredSize: null,
+      artifactSize: null,
+    });
+    expect(await lastSuccessfulRunSizes('cfg-2', database)).toBeNull();
   });
 });

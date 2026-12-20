@@ -6,7 +6,17 @@ import { backupHistory } from '@/lib/db/schema';
 import { and, desc, eq } from 'drizzle-orm';
 import fs from 'fs/promises';
 import os from 'os';
-import { formatLowDiskSpaceLine, isLowOnDiskSpace } from './disk-plan';
+import {
+  destinationNeed,
+  formatDestinationLowDiskLine,
+  formatSharedLowDiskLine,
+  formatTempLowDiskLine,
+  planRunDiskUse,
+  tempDirNeed,
+  type LastRunSizes,
+  type RunDiskPlan,
+  type RunDiskShape,
+} from './run-disk-plan';
 
 export {
   PREFLIGHT_MIN_FREE_BYTES,
@@ -16,9 +26,7 @@ export {
   STATUS_WARN_FREE_RATIO,
   diskSpaceLevel,
   formatDiskBytes,
-  formatLowDiskSpaceLine,
   isDiskSpaceCritical,
-  isLowOnDiskSpace,
   preflightThresholdBytes,
 } from './disk-plan';
 export type { DiskSpaceLevel } from './disk-plan';
@@ -83,10 +91,30 @@ export async function lastSuccessfulRunSizeBytes(
 
 const STORAGE_PATH = () => process.env.BACKUP_STORAGE_PATH || './backups';
 
+/** Sizes of the config's most recent successful run (one query), or null. */
+export async function lastSuccessfulRunSizes(
+  configId: string,
+  database?: MaintenanceDatabase
+): Promise<LastRunSizes | null> {
+  const db = database ?? ((await import('@/lib/db')).db as MaintenanceDatabase);
+  const row = await db.query.backupHistory.findFirst({
+    where: and(eq(backupHistory.configId, configId), eq(backupHistory.status, 'success')),
+    orderBy: [desc(backupHistory.startTime)],
+    columns: { totalSize: true, transferredSize: true, artifactSize: true },
+  });
+  return row ?? null;
+}
+
+export type DiskDeviceFn = (dir: string) => Promise<number | bigint | null>;
+
+const defaultDiskDevice: DiskDeviceFn = async (dir) => (await fs.stat(dir)).dev;
+
 /**
- * Preflight for a backup run: statfs the host temp dir (staging for archives)
- * and, for a local destination, its filesystem. Returns one `Low disk space:`
- * line per tight filesystem, or an empty string.
+ * Preflight for a backup run. The run's shape decides how it uses this host's
+ * temp dir (none / stream / stage, see `planRunDiskUse`) and how much a local
+ * destination grows. Returns one `Low disk space:` line per tight filesystem
+ * (one line when the temp dir and the destination share it), or an empty
+ * string. Warning only: never fails a run.
  */
 export async function buildDiskSpacePreflightWarning(
   config: {
@@ -95,38 +123,81 @@ export async function buildDiskSpacePreflightWarning(
     destinationPath?: string | null;
   },
   options: {
+    /** Run shape; omitted → treated as a staged archive (the conservative rule). */
+    shape?: RunDiskShape;
+    /** Local SQLite source file: its size estimates the snapshot in the temp dir. */
+    sqliteSourcePath?: string | null;
     database?: MaintenanceDatabase;
     statfn?: DiskStatfsFn;
+    devfn?: DiskDeviceFn;
     tmpDir?: string;
   } = {}
 ): Promise<string> {
-  let lastSuccessBytes: number | null = null;
+  let last: LastRunSizes | null = null;
   try {
-    lastSuccessBytes = await lastSuccessfulRunSizeBytes(config.id, options.database);
+    last = await lastSuccessfulRunSizes(config.id, options.database);
   } catch {
     // The preflight never fails a run.
   }
+  const plan: RunDiskPlan = options.shape
+    ? planRunDiskUse(options.shape)
+    : { temp: 'stage', stage: 'archive', destination: 'archive' };
 
-  const targets: Array<{ label: string; dir: string }> = [
-    { label: 'temp dir', dir: options.tmpDir ?? os.tmpdir() },
-  ];
-  if (config.destinationKind === 'local' && config.destinationPath?.trim()) {
-    targets.push({
-      label: 'destination',
-      dir: resolveLocalBackupPath(config.destinationPath.trim()),
-    });
+  let sqliteSnapshotBytes: number | null = null;
+  if (plan.stage === 'sqlite-snapshot' && options.sqliteSourcePath?.trim()) {
+    sqliteSnapshotBytes = await fs
+      .stat(options.sqliteSourcePath.trim())
+      .then((st) => st.size)
+      .catch(() => null);
+  }
+
+  const tempNeed = tempDirNeed(plan, last, { sqliteSnapshotBytes });
+  const destinationDir =
+    config.destinationKind === 'local' && config.destinationPath?.trim()
+      ? resolveLocalBackupPath(config.destinationPath.trim())
+      : null;
+  const destNeed = destinationDir ? destinationNeed(plan, last) : null;
+
+  const [tempUsage, destUsage] = await Promise.all([
+    tempNeed ? diskSpaceInfo(options.tmpDir ?? os.tmpdir(), options.statfn) : null,
+    destinationDir ? diskSpaceInfo(destinationDir, options.statfn) : null,
+  ]);
+
+  if (tempNeed && tempUsage && destNeed && destUsage) {
+    const devfn = options.devfn ?? defaultDiskDevice;
+    const [tempDev, destDev] = await Promise.all([
+      devfn(tempUsage.path).catch(() => null),
+      devfn(destUsage.path).catch(() => null),
+    ]);
+    if (tempDev != null && destDev != null && String(tempDev) === String(destDev)) {
+      if (tempUsage.freeBytes >= tempNeed.bytes + destNeed.bytes) return '';
+      return formatSharedLowDiskLine({
+        path: tempUsage.path,
+        freeBytes: tempUsage.freeBytes,
+        temp: tempNeed,
+        destination: destNeed,
+        plan,
+      });
+    }
   }
 
   const lines: string[] = [];
-  for (const target of targets) {
-    const usage = await diskSpaceInfo(target.dir, options.statfn);
-    if (!usage) continue;
-    if (!isLowOnDiskSpace(usage.freeBytes, lastSuccessBytes)) continue;
+  if (tempNeed && tempUsage && tempUsage.freeBytes < tempNeed.bytes) {
     lines.push(
-      formatLowDiskSpaceLine({
-        path: usage.path,
-        freeBytes: usage.freeBytes,
-        lastSuccessBytes,
+      formatTempLowDiskLine({
+        path: tempUsage.path,
+        freeBytes: tempUsage.freeBytes,
+        need: tempNeed,
+        plan,
+      })
+    );
+  }
+  if (destNeed && destUsage && destUsage.freeBytes < destNeed.bytes) {
+    lines.push(
+      formatDestinationLowDiskLine({
+        path: destUsage.path,
+        freeBytes: destUsage.freeBytes,
+        need: destNeed,
       })
     );
   }

@@ -504,7 +504,14 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   the temp dir); when the listing is unavailable, local/SSH path sources
   stream one full `tar -cf -` instead (full-tar fallback, no staging). S3
   path sources stream changed objects as members too; archive linked copies
-  into a non-deduplicated destination still stage their archive.
+  into a non-deduplicated destination still stage their archive. The run's
+  disk preflight knows this: a streamed deduplicated run only warns
+  (`Low disk space: …`) when the temp dir has less than 256 MiB free (up to
+  three packs of at most 64 MiB in flight), and a local destination is
+  checked against twice the new data the last run stored (manifest + new
+  packs) rather than twice the archive. The temp dir is `os.tmpdir()`
+  (`TMPDIR`); see [Temp directory](configuration.md#temp-directory-tmpdir)
+  to move it.
 - **Restore, download and linked copies:** the manifest is planned first
   (manifest hash, sealed metadata, every chunk resolved to a pack range;
   missing chunks, unreadable indexes or missing identities fail here, before a
