@@ -110,6 +110,23 @@ export {
   type SshChunkStreamFile,
 } from './store-ssh';
 export {
+  DEDUP_INDEX_CACHE_DIR_ENV,
+  DEDUP_INDEX_CACHE_ENV,
+  INDEX_CACHE_MARKER,
+  INDEX_CACHE_MAX_IDLE_MS,
+  IndexCachedChunkStore,
+  createIndexCachedChunkStore,
+  dedupIndexCacheRootFromEnv,
+  indexCacheIdentityHash,
+  indexCacheLogLine,
+  isDedupIndexCacheDisabled,
+  readIndexDecoded,
+  removeDedupIndexCache,
+  type DedupIndexCacheIdentity,
+  type IndexCacheStats,
+  type IndexCachedChunkStoreOptions,
+} from './index-cache';
+export {
   PackBuilder,
   buildPackIndex,
   createPackBuilder,

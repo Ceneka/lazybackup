@@ -505,6 +505,32 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   archive written to the server's `/tmp`. A Bro Space restore still needs its
   whole packs in a local temp store; only the rebuilt archive is no longer
   staged.
+- **Index cache (S3/SSH):** landing, chunk GC/repack and restore planning
+  need every pack index of the destination. For S3 and SSH destinations
+  LazyBackup keeps a byte-for-byte copy of each index (ciphertext stays
+  ciphertext for `.idx.age`) in
+  `<instance data dir>/cache/dedup-index/<configId>/<sha256(destination)>/`
+  (`DEDUP_INDEX_CACHE_DIR` overrides the root, `DEDUP_INDEX_CACHE=off`
+  disables it). The destination identity is `s3` + endpoint + region +
+  bucket + base prefix, or `ssh` + server id + host + port + base path. A
+  cached file is named `<index>~<size>~<token>` (token = hash of the listed
+  S3 ETag and modification time) and is used only when it matches the live
+  listing, so a run still lists `index/` but downloads only new or changed
+  indexes. Indexes this instance uploads are written through to the cache and
+  adopted on the next listing; deleted indexes are deleted through; entries
+  missing from a complete listing are pruned (never after a listing error).
+  A cached index that fails to decrypt, parse or match its pack size is
+  dropped and re-read from the destination once, so a damaged cache can
+  never break a backup or restore. Pack listings are never cached, so a
+  cached index can never make a chunk look present when its pack is gone.
+  Each run logs `Index cache: N indexes (C cached, D downloaded, P pruned)`
+  (GC: `Chunk GC index cache: … ; manifests read: M (size)`; restores in the
+  `Deduplicated restore: …` lines). The cache costs about 0.1% of the stored
+  data; deleting a backup removes its directory and the maintenance janitor
+  removes caches of deleted backups and destinations unused for 30 days.
+  Local destinations are already local and Bro Space keeps its own catalog,
+  so neither uses this cache. Manifests are not cached (non-versioned
+  destinations rewrite them in place).
 - **Single writer:** only one LazyBackup instance may own a destination base
   (the same rule as every other backup). Two instances sharing a base can
   delete each other's packs during GC.

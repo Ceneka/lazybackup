@@ -221,6 +221,7 @@ export async function GET(
       enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
+      configId: historyEntry.configId,
       decrypt: false,
       purpose: 'download',
       streamPasses: 'single pass',

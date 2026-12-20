@@ -155,7 +155,7 @@ async function remainingRestoreIds(database: MaintenanceDatabase): Promise<strin
 }
 
 function pass(database: MaintenanceDatabase, retention: { retentionDays: number; keepPerBackup: number }) {
-  return runMaintenancePass({ database, now: NOW, retention, vacuum: false, dedupCatalogDir: null });
+  return runMaintenancePass({ database, now: NOW, retention, vacuum: false, dedupCatalogDir: null, dedupIndexCacheDir: null });
 }
 
 describe('runMaintenancePass - history pruning safety', () => {
@@ -298,7 +298,7 @@ describe('runMaintenancePass - history pruning safety', () => {
     await insertHistory(database, { id: 'newer', configId: 'cfg-1', daysOld: 5 });
     await insertHistory(database, { id: 'fresh', configId: 'cfg-1', daysOld: 1 });
 
-    const result = await runMaintenancePass({ database, now: NOW, vacuum: false, dedupCatalogDir: null });
+    const result = await runMaintenancePass({ database, now: NOW, vacuum: false, dedupCatalogDir: null, dedupIndexCacheDir: null });
 
     expect(result.retentionDays).toBe(10);
     expect(result.keepPerBackup).toBe(1);
@@ -515,6 +515,7 @@ describe('runMaintenancePass - orphan dedup catalogs', () => {
       vacuum: false,
       retention: { retentionDays: 0, keepPerBackup: 0 },
       dedupCatalogDir: catalogDir,
+      dedupIndexCacheDir: null,
     });
 
     expect(result.deletedDedupCatalogs).toBe(1);
@@ -533,7 +534,78 @@ describe('runMaintenancePass - orphan dedup catalogs', () => {
       vacuum: false,
       retention: { retentionDays: 0, keepPerBackup: 0 },
       dedupCatalogDir: path.join(dir, 'missing'),
+      dedupIndexCacheDir: null,
     });
     expect(result.deletedDedupCatalogs).toBe(0);
+  });
+});
+
+describe('runMaintenancePass - dedup index cache', () => {
+  const HASH_A = 'a'.repeat(64);
+  const HASH_B = 'b'.repeat(64);
+
+  async function makeCacheDir(root: string, configId: string, hash: string, lastUsed: Date) {
+    const dir = path.join(root, configId, hash);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, `${'c'.repeat(64)}.idx~10~tok`), 'x'.repeat(10));
+    const marker = path.join(dir, '.last-used');
+    await fs.writeFile(marker, '');
+    await fs.utimes(marker, lastUsed, lastUsed);
+    return dir;
+  }
+
+  test('removes orphan config dirs and destination dirs idle for more than 30 days', async () => {
+    const { database, dir } = await makeDb();
+    await insertConfig(database, 'cfg-live');
+    const root = path.join(dir, 'cache', 'dedup-index');
+    await makeCacheDir(root, 'cfg-live', HASH_A, new Date(NOW.getTime() - 2 * DAY_MS));
+    await makeCacheDir(root, 'cfg-live', HASH_B, new Date(NOW.getTime() - 31 * DAY_MS));
+    await makeCacheDir(root, 'cfg-gone', HASH_A, new Date(NOW.getTime() - DAY_MS));
+
+    const result = await runMaintenancePass({
+      database,
+      now: NOW,
+      vacuum: false,
+      retention: { retentionDays: 0, keepPerBackup: 0 },
+      dedupCatalogDir: null,
+      dedupIndexCacheDir: root,
+    });
+
+    expect(result.deletedDedupIndexCaches).toBe(2);
+    expect(await fs.readdir(root)).toEqual(['cfg-live']);
+    expect(await fs.readdir(path.join(root, 'cfg-live'))).toEqual([HASH_A]);
+  });
+
+  test('DEDUP_INDEX_CACHE=off removes every cache dir; a missing root is a no-op', async () => {
+    const { database, dir } = await makeDb();
+    await insertConfig(database, 'cfg-live');
+    const root = path.join(dir, 'cache', 'dedup-index');
+    await makeCacheDir(root, 'cfg-live', HASH_A, NOW);
+    const previous = process.env.DEDUP_INDEX_CACHE;
+    process.env.DEDUP_INDEX_CACHE = 'off';
+    try {
+      const result = await runMaintenancePass({
+        database,
+        now: NOW,
+        vacuum: false,
+        retention: { retentionDays: 0, keepPerBackup: 0 },
+        dedupCatalogDir: null,
+        dedupIndexCacheDir: root,
+      });
+      expect(result.deletedDedupIndexCaches).toBe(1);
+      expect(await fs.readdir(root)).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.DEDUP_INDEX_CACHE;
+      else process.env.DEDUP_INDEX_CACHE = previous;
+    }
+    const missing = await runMaintenancePass({
+      database,
+      now: NOW,
+      vacuum: false,
+      retention: { retentionDays: 0, keepPerBackup: 0 },
+      dedupCatalogDir: null,
+      dedupIndexCacheDir: path.join(dir, 'missing'),
+    });
+    expect(missing.deletedDedupIndexCaches).toBe(0);
   });
 });

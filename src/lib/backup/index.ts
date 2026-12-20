@@ -3854,6 +3854,7 @@ async function executeLinkedCopyArchive(
       destinationServer: parentEndpoints.destinationServer,
       expectedSha256: parent.parentRun.artifactSha256,
       historyId: parent.parentRun.id,
+      configId: parent.parentConfig.id,
       enableDedup: parent.parentSnapshot?.enableDedup === true,
       signal,
     };
@@ -4140,6 +4141,8 @@ export async function resolveLocalRestoreArtifact(options: {
   decrypt?: boolean;
   expectedSha256?: string | null;
   historyId?: string | null;
+  /** Owning backup config (S3/SSH dedup index cache scope). */
+  configId?: string | null;
   signal?: AbortSignal;
   /**
    * Mailbox peer: never block 15 minutes. If the object is not staged and the
@@ -4166,6 +4169,7 @@ export async function resolveLocalRestoreArtifact(options: {
         decrypt: options.decrypt !== false,
         enableDedup: options.enableDedup,
         historyId: options.historyId ?? null,
+        configId: options.configId ?? null,
         signal: options.signal,
       });
       return { localPath: materialized.localPath, tempDir: materialized.tempDir };
@@ -4354,6 +4358,10 @@ export type ResolvedRestoreArtifactInput = {
  * `file` input. `decrypt:false` (download) re-encrypts an encrypted manifest
  * on the fly as `<archive>.age`.
  */
+function joinModeLog(...lines: Array<string | null | undefined>): string {
+  return lines.filter(Boolean).join('\n');
+}
+
 export async function resolveRestoreArtifactInput(
   options: Parameters<typeof resolveLocalRestoreArtifact>[0] & {
     /** Log subject: `restore` (default), `download`, `linked copy`. */
@@ -4398,9 +4406,11 @@ export async function resolveRestoreArtifactInput(
     decrypt: options.decrypt !== false,
     enableDedup: options.enableDedup,
     historyId: options.historyId ?? null,
+    configId: options.configId ?? null,
     signal: options.signal,
   });
   let handedOff = false;
+  const indexCacheLog = source.indexCacheLog;
   try {
     const reencrypt = source.encrypted && options.decrypt === false;
     const tmpDir = os.tmpdir();
@@ -4443,7 +4453,7 @@ export async function resolveRestoreArtifactInput(
       return {
         input: fileRestoreInput(staged.localPath),
         tempDir: staged.tempDir,
-        modeLog: decision.logLine,
+        modeLog: joinModeLog(decision.logLine, indexCacheLog),
         dispose: async () => {
           await fs.rm(staged.tempDir, { recursive: true, force: true }).catch(() => {});
         },
@@ -4474,7 +4484,7 @@ export async function resolveRestoreArtifactInput(
     return {
       input,
       tempDir: null,
-      modeLog: decision.logLine,
+      modeLog: joinModeLog(decision.logLine, indexCacheLog),
       dispose: () => source.dispose(),
     };
   } finally {
@@ -4554,6 +4564,8 @@ export async function resolveLocalPathRestoreTree(options: {
   enableDedup?: boolean | null;
   expectedSha256?: string | null;
   historyId?: string | null;
+  /** Owning backup config (S3/SSH dedup index cache scope). */
+  configId?: string | null;
   signal?: AbortSignal;
 }): Promise<{ treePath: string; tempDir: string | null }> {
   options.signal?.throwIfAborted();
@@ -4574,6 +4586,7 @@ export async function resolveLocalPathRestoreTree(options: {
         decrypt: true,
         enableDedup: options.enableDedup,
         historyId: options.historyId ?? null,
+        configId: options.configId ?? null,
         signal: options.signal,
       });
       localPath = materialized.localPath;
@@ -4861,6 +4874,7 @@ async function restoreDockerVolumeBackupUnlocked(
     enableDedup: effective.enableDedup,
     expectedSha256: historyEntry.artifactSha256,
     historyId: historyEntry.id,
+    configId: historyEntry.configId,
     purpose: 'restore',
     streamPasses: 'archive check pass, then extract pass',
     signal,
@@ -5125,6 +5139,7 @@ async function restoreDatabaseBackupUnlocked(
       enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
+      configId: historyEntry.configId,
       purpose: 'restore',
       streamPasses: isSqliteRestore
         ? 'single pass into a temp file next to the target, renamed only after the size check'
@@ -5377,6 +5392,7 @@ async function restorePathBackupUnlocked(
         enableDedup: effective.enableDedup,
         expectedSha256: historyEntry.artifactSha256,
         historyId: historyEntry.id,
+        configId: historyEntry.configId,
         purpose: 'restore',
         streamPasses: 'archive check pass, then extract pass',
         stageEstimateBytes: ({ storedBytes, rawSize }) => storedBytes + rawSize,
@@ -5403,6 +5419,7 @@ async function restorePathBackupUnlocked(
         enableDedup: effective.enableDedup,
         expectedSha256: historyEntry.artifactSha256,
         historyId: historyEntry.id,
+        configId: historyEntry.configId,
         signal,
       });
       treePath = resolvedTree.treePath;
@@ -5788,6 +5805,7 @@ async function restoreGitRepoBackupUnlocked(
       enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
+      configId: historyEntry.configId,
       purpose: 'restore',
       streamPasses: 'archive check pass, then extract pass',
       signal,

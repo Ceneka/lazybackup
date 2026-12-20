@@ -52,6 +52,7 @@ import {
   type PackBuilder,
   type SealedPack,
 } from './pack-builder';
+import { readIndexDecoded } from './index-cache';
 import type { ChunkStore, StoreObjectInfo } from './store';
 
 const INDEX_READ_CONCURRENCY = 8;
@@ -302,22 +303,30 @@ export async function gcChunkStore(
         const packId = packIdFromIndexName(name)!;
         const encrypted = isEncryptedIndexName(name);
         try {
-          let bytes: Uint8Array = await store.readIndex(name, signal);
-          if (encrypted) {
-            if (!identities || identities.length === 0) {
-              throw new Error('age identities are required to decrypt this index');
-            }
-            bytes = await decryptAgeBytes(bytes, identities);
-            if (bytes.byteLength > MAX_INDEX_BYTES) {
-              throw new Error(
-                `Chunk index ${name} exceeds maximum size of ${MAX_INDEX_BYTES} bytes`
-              );
-            }
-          }
-          const index = parseChunkIndex(bytes, {
-            packId,
-            encryption: encrypted ? 'age' : 'none',
-          });
+          // A cached copy that fails to decrypt/parse is dropped and re-read once.
+          const index = await readIndexDecoded(
+            store,
+            name,
+            async (raw) => {
+              let bytes: Uint8Array = raw;
+              if (encrypted) {
+                if (!identities || identities.length === 0) {
+                  throw new Error('age identities are required to decrypt this index');
+                }
+                bytes = await decryptAgeBytes(bytes, identities);
+                if (bytes.byteLength > MAX_INDEX_BYTES) {
+                  throw new Error(
+                    `Chunk index ${name} exceeds maximum size of ${MAX_INDEX_BYTES} bytes`
+                  );
+                }
+              }
+              return parseChunkIndex(bytes, {
+                packId,
+                encryption: encrypted ? 'age' : 'none',
+              });
+            },
+            signal
+          );
           return {
             ok: true,
             value: { info, name, packId, encrypted, index },

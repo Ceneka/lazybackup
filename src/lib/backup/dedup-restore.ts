@@ -17,12 +17,14 @@ import {
   MAX_INDEX_BYTES,
   MAX_MANIFEST_BYTES,
   assertSafeManifestRelPath,
+  createIndexCachedChunkStore,
   createLocalChunkStore,
   createS3ChunkStore,
   createSshChunkStore,
   deriveLocalManifestLocation,
   deriveRemoteManifestLocation,
   deriveS3ManifestLocation,
+  indexCacheLogLine,
   indexFileName,
   isChunkManifestName,
   isChunkMissingError,
@@ -88,6 +90,8 @@ export type MaterializeDedupArtifactOptions = {
   enableDedup?: boolean | null;
   /** Run history id (peer recalls/retry context). */
   historyId?: string | null;
+  /** Backup config that owns the run (scopes the S3/SSH index cache; none without it). */
+  configId?: string | null;
   signal?: AbortSignal;
 };
 
@@ -757,6 +761,8 @@ export type DedupArtifactSource = {
   open: (signal?: AbortSignal) => Readable;
   /** Release the S3 lease / SSH session / identity file / peer temp store. */
   dispose: () => Promise<void>;
+  /** `Index cache: …` line for S3/SSH destinations (null for local/peer). */
+  indexCacheLog?: string | null;
 };
 
 /**
@@ -855,7 +861,19 @@ export async function openDedupArtifactSource(
       manifest = parseManifestOrThrow(manifestBytes, artifactPath);
       const location = deriveS3ManifestLocation(parsed.key, manifest.store);
       if (!location) throw invalidStoreLocation(artifactPath, manifest.store);
-      store = createS3ChunkStore({ profile, prefix: location.base });
+      store = createIndexCachedChunkStore(
+        createS3ChunkStore({ profile, prefix: location.base }),
+        {
+          configId: options.configId ?? null,
+          identity: {
+            kind: 's3',
+            endpoint: profile.endpoint,
+            region: profile.region,
+            bucket: profile.bucket,
+            prefix: location.base,
+          },
+        }
+      );
       manifestRelPath = location.manifestRelPath;
     } else if (kind === 'server') {
       const server = assertServerDestPullable(options.destinationServer);
@@ -900,16 +918,28 @@ export async function openDedupArtifactSource(
       manifest = parseManifestOrThrow(manifestBytes, artifactPath);
       const location = deriveRemoteManifestLocation(artifactPath, manifest.store);
       if (!location) throw invalidStoreLocation(artifactPath, manifest.store);
-      store = createSshChunkStore({
-        session: ssh,
-        basePath: location.base,
-        commandTarget: {
-          username: server.username,
-          host: server.host,
-          port: server.port,
-          identityKeyPath: identity.path,
-        },
-      });
+      store = createIndexCachedChunkStore(
+        createSshChunkStore({
+          session: ssh,
+          basePath: location.base,
+          commandTarget: {
+            username: server.username,
+            host: server.host,
+            port: server.port,
+            identityKeyPath: identity.path,
+          },
+        }),
+        {
+          configId: options.configId ?? null,
+          identity: {
+            kind: 'ssh',
+            serverId: server.id,
+            host: server.host,
+            port: server.port,
+            basePath: location.base,
+          },
+        }
+      );
       manifestRelPath = location.manifestRelPath;
     } else if (kind === 'peer') {
       const prepared = await preparePeerDedupStore(options, artifactPath);
@@ -957,6 +987,7 @@ export async function openDedupArtifactSource(
         return plan.open({ signal, mapError });
       },
       dispose,
+      indexCacheLog: indexCacheLogLine(store),
     };
   } catch (error) {
     await dispose();

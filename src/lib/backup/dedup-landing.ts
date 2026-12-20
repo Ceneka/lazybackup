@@ -23,11 +23,13 @@ import {
 } from '@/lib/crypto/keys';
 import {
   chunkManifestName,
+  createIndexCachedChunkStore,
   createLocalChunkStore,
   createS3ChunkStore,
   createSshChunkStore,
   dedupDestinationPathIssue,
   deriveChunkKey,
+  indexCacheLogLine,
   landChunkedArtifact,
   type ChunkStore,
   type LandChunkedArtifactStats,
@@ -226,16 +228,28 @@ export async function landDedupArtifact(options: {
       const destKey = await resolvePrivateKeyForServer(server);
       const identity = await writeTemporarySshIdentityFile(destKey);
       cleanupDestIdentity = identity.cleanup;
-      store = createSshChunkStore({
-        session: destSsh,
-        basePath,
-        commandTarget: {
-          username: server.username,
-          host: server.host,
-          port: server.port,
-          identityKeyPath: identity.path,
-        },
-      });
+      store = createIndexCachedChunkStore(
+        createSshChunkStore({
+          session: destSsh,
+          basePath,
+          commandTarget: {
+            username: server.username,
+            host: server.host,
+            port: server.port,
+            identityKeyPath: identity.path,
+          },
+        }),
+        {
+          configId: options.configId,
+          identity: {
+            kind: 'ssh',
+            serverId: server.id,
+            host: server.host,
+            port: server.port,
+            basePath,
+          },
+        }
+      );
       const dest = options.remoteDestination.replace(/\/+$/, '') || '/';
       artifactPath = dest === '/' ? `/${manifestName}` : `${dest}/${manifestName}`;
       usedMethod = 'dedup-push';
@@ -246,7 +260,19 @@ export async function landDedupArtifact(options: {
       const basePrefix = normalizeS3Prefix(options.destinationPath);
       const relDir = s3VersionRelDir(basePrefix, options.s3DestinationPrefix);
       manifestRelPath = relDir ? `${relDir}/${manifestName}` : manifestName;
-      store = createS3ChunkStore({ profile: options.s3DestProfile, prefix: basePrefix });
+      store = createIndexCachedChunkStore(
+        createS3ChunkStore({ profile: options.s3DestProfile, prefix: basePrefix }),
+        {
+          configId: options.configId,
+          identity: {
+            kind: 's3',
+            endpoint: options.s3DestProfile.endpoint,
+            region: options.s3DestProfile.region,
+            bucket: options.s3DestProfile.bucket,
+            prefix: basePrefix,
+          },
+        }
+      );
       const key = joinS3Key(options.s3DestinationPrefix, manifestName);
       artifactPath = formatS3ArtifactPath(options.s3DestProfile.bucket, key);
       usedMethod = 'dedup-s3';
@@ -332,8 +358,10 @@ export async function landDedupArtifact(options: {
       destinationKind === 'peer' && options.historyId
         ? (await countUnackedPeerRunObjects(options.historyId)) > 0
         : undefined;
+    const cacheLine = indexCacheLogLine(store);
     const stdout = [
       landed.log,
+      ...(cacheLine ? [cacheLine] : []),
       `Archive: ${archiveName}`,
       `Size: ${packedSize} bytes`,
       ...(destinationKind === 'peer' && options.destinationPeer

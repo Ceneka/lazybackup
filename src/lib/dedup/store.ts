@@ -36,6 +36,8 @@ export type StoreObjectInfo = {
   name: string;
   size: number;
   mtimeMs: number;
+  /** S3 ETag as listed (quotes kept); absent for local/SSH/peer listings. */
+  etag?: string;
 };
 
 export type ChunkStore = {
@@ -59,6 +61,11 @@ export type ChunkStore = {
   ): Promise<Uint8Array[]>;
   deletePacks(packIds: string[], signal?: AbortSignal): Promise<void>;
   deleteIndexes(names: string[], signal?: AbortSignal): Promise<void>;
+  /**
+   * Optional (index cache): drop the locally cached copy of `name` when the
+   * last read was served from it. True means "re-read it from the store".
+   */
+  evictCachedIndex?(name: string): Promise<boolean>;
   /** Optional pre-filter: drop packs that must not be deleted right now (e.g. open recall). */
   filterDeletablePackIds?(
     packIds: string[],

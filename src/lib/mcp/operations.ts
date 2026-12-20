@@ -456,6 +456,13 @@ export async function deleteBackupOp(
       console.warn('Failed to remove dedup source catalog:', catalogError)
     }
     try {
+      const { removeDedupIndexCache } = await import('@/lib/dedup/index-cache')
+      await removeDedupIndexCache(id)
+      for (const copy of copies) await removeDedupIndexCache(copy.id)
+    } catch (cacheError) {
+      console.warn('Failed to remove dedup index cache:', cacheError)
+    }
+    try {
       const { markBackupDestinationSummaryDirty } = await import(
         '@/lib/backup/storage-stats'
       )

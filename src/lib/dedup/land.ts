@@ -54,6 +54,7 @@ import {
   type PackBuilder,
   type SealedPack,
 } from './pack-builder';
+import { readIndexDecoded } from './index-cache';
 import type { ChunkStore } from './store';
 
 const INDEX_READ_CONCURRENCY = 8;
@@ -375,27 +376,36 @@ export async function landChunkedArtifact(
         return ignore(`pack ${packId}.pack is missing`);
       }
       try {
-        let bytes: Uint8Array = await store.readIndex(name, options.signal);
-        if (encrypted) {
-          if (!decryptIdentities || decryptIdentities.length === 0) {
-            throw new Error('age identities are required to decrypt the index');
-          }
-          bytes = await decryptAgeBytes(bytes, decryptIdentities);
-          if (bytes.byteLength > MAX_INDEX_BYTES) {
-            throw new Error(
-              `Chunk index ${name} exceeds maximum size of ${MAX_INDEX_BYTES} bytes`
-            );
-          }
-        }
-        const index = parseChunkIndex(bytes, {
-          packId,
-          encryption: encrypted ? 'age' : 'none',
-        });
-        if (index.packSize !== pack.size) {
-          return ignore(
-            `packSize ${index.packSize} does not match pack size ${pack.size}`
-          );
-        }
+        // A cached copy that fails any check is dropped and re-read once.
+        const index = await readIndexDecoded(
+          store,
+          name,
+          async (raw) => {
+            let bytes: Uint8Array = raw;
+            if (encrypted) {
+              if (!decryptIdentities || decryptIdentities.length === 0) {
+                throw new Error('age identities are required to decrypt the index');
+              }
+              bytes = await decryptAgeBytes(bytes, decryptIdentities);
+              if (bytes.byteLength > MAX_INDEX_BYTES) {
+                throw new Error(
+                  `Chunk index ${name} exceeds maximum size of ${MAX_INDEX_BYTES} bytes`
+                );
+              }
+            }
+            const parsed = parseChunkIndex(bytes, {
+              packId,
+              encryption: encrypted ? 'age' : 'none',
+            });
+            if (parsed.packSize !== pack.size) {
+              throw new Error(
+                `packSize ${parsed.packSize} does not match pack size ${pack.size}`
+              );
+            }
+            return parsed;
+          },
+          options.signal
+        );
         return { index };
       } catch (error) {
         if (options.signal?.aborted) throw error;

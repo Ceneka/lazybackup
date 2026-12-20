@@ -255,6 +255,8 @@ describe('dedup path backups', () => {
     expect(history.logOutput).toContain('Incremental source:');
     expect(history.logOutput).toContain('2 files fetched');
     expect(history.logOutput).toContain('Archive: path-dedup.tar.gz');
+    // Local chunk stores are already local: no index cache line.
+    expect(history.logOutput).not.toContain('Index cache:');
     expect(history.logOutput).toContain('Size:');
     expect(
       (

@@ -65,7 +65,7 @@ export type S3ChunkStoreOptions = {
   label?: string;
 };
 
-type ListedObject = { key: string; size: number; lastModifiedMs: number };
+type ListedObject = { key: string; size: number; lastModifiedMs: number; etag?: string };
 
 type BoundedBody = {
   transformToWebStream?: () => ReadableStream<Uint8Array>;
@@ -329,10 +329,18 @@ export class S3ChunkStore implements ChunkStore {
           key: obj.Key,
           size: obj.Size ?? 0,
           lastModifiedMs: obj.LastModified?.getTime() ?? 0,
+          ...(obj.ETag ? { etag: obj.ETag } : {}),
         });
       }
       for (const cp of result.CommonPrefixes ?? []) {
         if (cp.Prefix) commonPrefixes.push(cp.Prefix);
+      }
+      if (result.IsTruncated && !result.NextContinuationToken) {
+        // A partial listing must never look complete (GC orphan detection and
+        // the index cache prune both rely on it).
+        throw new Error(
+          `S3 listing of ${prefix || '/'} in ${this.label} was truncated without a continuation token`
+        );
       }
       continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
     } while (continuationToken);
@@ -371,7 +379,12 @@ export class S3ChunkStore implements ChunkStore {
     const result: StoreObjectInfo[] = [];
     for (const obj of objects) {
       if (!isSafeIndexName(obj.key)) continue;
-      result.push({ name: obj.key, size: obj.size, mtimeMs: obj.lastModifiedMs });
+      result.push({
+        name: obj.key,
+        size: obj.size,
+        mtimeMs: obj.lastModifiedMs,
+        ...(obj.etag ? { etag: obj.etag } : {}),
+      });
     }
     result.sort((a, b) => a.name.localeCompare(b.name));
     return result;

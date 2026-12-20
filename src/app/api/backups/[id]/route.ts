@@ -30,6 +30,7 @@ import { getLatestRun, listLatestRunsByConfig } from '@/lib/backup/latest-run';
 import { formatCronExpression } from '@/lib/cron/format';
 import { buildUpcomingEntry } from '@/lib/cron/next';
 import { removeDedupCatalog } from '@/lib/dedup/catalog';
+import { removeDedupIndexCache } from '@/lib/dedup/index-cache';
 import { db } from '@/lib/db';
 import { backupConfigs } from '@/lib/db/schema';
 import { scheduleBackup, stopBackup } from '@/lib/scheduler';
@@ -344,6 +345,13 @@ export async function DELETE(
       for (const copy of copies) await removeDedupCatalog(copy.id);
     } catch (catalogError) {
       console.warn('Failed to remove dedup source catalog:', catalogError);
+    }
+
+    try {
+      await removeDedupIndexCache(id);
+      for (const copy of copies) await removeDedupIndexCache(copy.id);
+    } catch (cacheError) {
+      console.warn('Failed to remove dedup index cache:', cacheError);
     }
 
     try {

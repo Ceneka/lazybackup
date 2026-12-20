@@ -194,6 +194,7 @@ export function useSettings() {
         trimmedRestoreLogs: number
         deletedAuditRows: number
         deletedDedupCatalogs?: number
+        deletedDedupIndexCaches?: number
         vacuumed: boolean
         durationMs: number
       }
@@ -205,6 +206,10 @@ export function useSettings() {
         `${data.trimmedLogs + data.trimmedRestoreLogs} log${data.trimmedLogs + data.trimmedRestoreLogs === 1 ? "" : "s"} trimmed`,
         `${data.deletedAuditRows} audit row${data.deletedAuditRows === 1 ? "" : "s"} pruned`,
       ]
+      const staleCaches = (data.deletedDedupCatalogs ?? 0) + (data.deletedDedupIndexCaches ?? 0)
+      if (staleCaches > 0) {
+        parts.push(`${staleCaches} stale dedup cache${staleCaches === 1 ? "" : "s"} removed`)
+      }
       toast.success(`Maintenance finished in ${Math.round(data.durationMs / 1000)}s`, {
         description: `${parts.join(" · ")}${data.vacuumed ? " · database compacted" : ""}`,
       })
