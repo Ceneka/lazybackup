@@ -261,7 +261,7 @@ describe('dedup path backups', () => {
     expect(
       (
         await fs.stat(
-          path.join(root, 'cache', 'dedup-catalog', 'cfg-path-dedup.json.gz')
+          path.join(root, 'cache', 'dedup-catalog', 'cfg-path-dedup.ndjson.gz')
         )
       ).isFile()
     ).toBe(true);
@@ -703,7 +703,7 @@ describe('linked copies with dedup', () => {
     const copy1 = await readHistory('hist-copy-versioned-1');
     expect(copy1.status).toBe('success');
     expect(copy1.logOutput).toContain('2 files fetched');
-    const catalogPath = path.join(root, 'cache', 'dedup-catalog', `${copy.id}.json.gz`);
+    const catalogPath = path.join(root, 'cache', 'dedup-catalog', `${copy.id}.ndjson.gz`);
     const catalog1 = await readDedupCatalog(copy.id);
     expect(catalog1.status).toBe('ok');
     if (catalog1.status === 'ok') {

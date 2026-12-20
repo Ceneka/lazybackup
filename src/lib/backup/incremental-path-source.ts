@@ -22,6 +22,7 @@ import {
   type StreamSpawn,
 } from '@/lib/ssh/stream-command';
 import { tarMembers, type ParsedTarHeader } from '@/lib/dedup/tar-reader';
+import { compareUtf8 } from '@/lib/dedup/utf8-order';
 import type { TarEntry } from '@/lib/dedup/tar-writer';
 
 export type PathSourceEntry = Omit<TarEntry, 'mtime'> & {
@@ -105,13 +106,9 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** UTF-8 byte order of relPath (no per-entry Buffer). */
 function sortEntriesByRelPath(entries: PathSourceEntry[]): PathSourceEntry[] {
-  const keyed = entries.map((entry) => ({
-    entry,
-    key: Buffer.from(entry.relPath, 'utf8'),
-  }));
-  keyed.sort((a, b) => Buffer.compare(a.key, b.key));
-  return keyed.map((item) => item.entry);
+  return entries.sort((a, b) => compareUtf8(a.relPath, b.relPath));
 }
 
 function normalizeRelPathFromFind(raw: string): string {

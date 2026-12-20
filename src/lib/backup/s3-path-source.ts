@@ -21,6 +21,7 @@
  */
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import path from 'path';
+import { compareUtf8 } from '@/lib/dedup/utf8-order';
 import { createExcludeMatcher } from '@/lib/backup/exclude-patterns';
 import {
   confinedS3DownloadPath,
@@ -288,9 +289,7 @@ export function buildS3SourceListing(input: {
     if (isDirExcluded(dir)) continue;
     entries.push(dirEntry(dir, dirMtime(dir)));
   }
-  entries.sort((a, b) =>
-    Buffer.compare(Buffer.from(a.relPath, 'utf8'), Buffer.from(b.relPath, 'utf8'))
-  );
+  entries.sort((a, b) => compareUtf8(a.relPath, b.relPath));
 
   const notes: string[] = [];
   if (duplicates.length > 0) {

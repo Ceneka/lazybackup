@@ -9,25 +9,28 @@
  */
 import path from 'path';
 import {
-  DEDUP_CATALOG_ALGORITHM,
   DEDUP_CATALOG_MISMATCH_LABEL,
-  DEDUP_CATALOG_VERSION,
+  DedupCatalogCorruptError,
+  dedupCatalogHeader,
   dedupCatalogMismatch,
-  emptyDedupCatalog,
+  dedupCatalogRefModeForRecordBytes,
   normalizeDedupCatalogExcludePatterns,
-  readDedupCatalog,
-  writeDedupCatalog,
-  type DedupCatalog,
-  type DedupCatalogChunkRef,
+  openDedupCatalogReader,
+  openDedupCatalogWriter,
   type DedupCatalogExpected,
-  type DedupCatalogFileEntry,
+  type DedupCatalogFileMeta,
+  type DedupCatalogHeader,
   type DedupCatalogLocationOptions,
+  type DedupCatalogReader,
+  type DedupCatalogWriter,
 } from '@/lib/dedup/catalog';
 import type {
-  MemberChunkRef,
+  MemberChunkRefSink,
   MemberItem,
   MemberProducerContext,
 } from '@/lib/dedup/land';
+import { RefArena } from '@/lib/dedup/ref-arena';
+import { compareUtf8 } from '@/lib/dedup/utf8-order';
 import {
   TAR_END_OF_ARCHIVE_BYTES,
   parseTarMtimeSeconds,
@@ -132,7 +135,7 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-function catalogMetadata(entry: PathSourceEntry): Omit<DedupCatalogFileEntry, 'chunks'> {
+function catalogMetadata(entry: PathSourceEntry): DedupCatalogFileMeta {
   return {
     size: entry.size,
     mtime: entry.mtime,
@@ -148,7 +151,7 @@ function catalogMetadata(entry: PathSourceEntry): Omit<DedupCatalogFileEntry, 'c
 
 function fileMetadataMatches(
   entry: PathSourceEntry,
-  stored: DedupCatalogFileEntry
+  stored: DedupCatalogFileMeta
 ): boolean {
   return (
     entry.size === stored.size &&
@@ -188,17 +191,32 @@ function fetchedMetadataMatches(
   );
 }
 
-function toReuseChunks(chunks: readonly DedupCatalogChunkRef[]): MemberChunkRef[] {
-  return chunks.map((chunk) => ({
-    id: chunk.id,
-    rawSize: chunk.rawSize,
-    plainSha256: chunk.plainSha256,
-  }));
+const ACTION_HEADER = 0;
+const ACTION_REUSE = 1;
+const ACTION_FETCH = 2;
+
+/** Index of `relPath` in the sorted `paths`, or -1. */
+function sortedIndexOf(paths: readonly string[], relPath: string): number {
+  let low = 0;
+  let high = paths.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const order = compareUtf8(paths[mid]!, relPath);
+    if (order === 0) return mid;
+    if (order < 0) low = mid + 1;
+    else high = mid - 1;
+  }
+  return -1;
 }
 
-type PlannedEntry = {
-  entry: PathSourceEntry;
-  action: 'header' | 'reuse' | 'fetch';
+/** Everything the commit needs, kept compact (entries are the listing's own objects). */
+type CatalogCommitState = {
+  header: DedupCatalogHeader;
+  ordered: readonly PathSourceEntry[];
+  refStart: Uint32Array;
+  refCount: Uint32Array;
+  arena: RefArena;
+  excluded: ReadonlySet<string>;
 };
 
 export function createIncrementalPathProducer(
@@ -211,7 +229,7 @@ export function createIncrementalPathProducer(
   let reusedFiles = 0;
   let skippedSpecial = 0;
   let hardlinkedFiles = 0;
-  let catalogForCommit: DedupCatalog | null = null;
+  let commitState: CatalogCommitState | null = null;
 
   const strict = options.strict === true;
   const strictFail = (message: string): never => {
@@ -242,315 +260,345 @@ export function createIncrementalPathProducer(
       ),
       excludePatterns: normalizeDedupCatalogExcludePatterns(options.excludePatterns),
     };
-    const read = await readDedupCatalog(options.configId, options.catalog ?? {});
-    let baseCatalog: DedupCatalog;
-    if (read.status === 'ok') {
-      const mismatch = dedupCatalogMismatch(read.catalog, expected);
-      if (mismatch) {
-        addWarning(
-          `catalog reset (${DEDUP_CATALOG_MISMATCH_LABEL[mismatch]}); fetching all files`
-        );
-        baseCatalog = emptyDedupCatalog(expected);
-      } else {
-        baseCatalog = read.catalog;
-      }
-    } else if (read.status === 'corrupt') {
-      addWarning(`catalog unreadable (${read.reason}); fetching all files`);
-      baseCatalog = emptyDedupCatalog(expected);
-    } else if (read.status === 'missing') {
-      addWarning('catalog not found; fetching all files');
-      baseCatalog = emptyDedupCatalog(expected);
-    } else {
-      addWarning('catalog disabled (no instance data directory); fetching all files');
-      baseCatalog = emptyDedupCatalog(expected);
-    }
-    ctx.signal.throwIfAborted();
+    const recordBytes = ctx.packedRefBytes;
+    const refMode = dedupCatalogRefModeForRecordBytes(recordBytes);
+    const header = dedupCatalogHeader(expected, refMode);
 
-    const listing = options.listing;
-    const vanishedDuringListing = listing.vanishedDuringListing ?? 0;
-    if (vanishedDuringListing > 0 && strict) {
-      strictFail(`${vanishedDuringListing} entries vanished during listing`);
-    }
-    if (listing.skippedSpecial > 0 && strict) {
-      strictFail(`${listing.skippedSpecial} special files (socket/fifo/device) cannot be stored`);
-    }
-    if (vanishedDuringListing > 0) {
-      addWarning(`${vanishedDuringListing} entries vanished during listing; skipped`);
-    }
-    skippedSpecial = listing.skippedSpecial;
-    hardlinkedFiles = 0;
-    const ordered: PathSourceEntry[] = [];
-    if (listing.root.type === 'd') {
-      ordered.push(listing.root);
-      listedCount = listing.entries.length;
-    } else {
-      ordered.push(listing.root);
-      listedCount = 1;
-    }
-    if (listing.root.type === 'f' && listing.root.nlink > 1) hardlinkedFiles += 1;
-    const sortedEntries = listing.entries
-      .map((entry) => ({ entry, key: Buffer.from(entry.relPath, 'utf8') }))
-      .sort((a, b) => Buffer.compare(a.key, b.key))
-      .map((item) => item.entry);
-    for (const entry of sortedEntries) {
-      if (entry.type === 'f' && entry.nlink > 1) hardlinkedFiles += 1;
-    }
-    ordered.push(...sortedEntries);
-
-    const plan: PlannedEntry[] = [];
-    const nextFiles: Record<string, DedupCatalogFileEntry> = {};
-    const fetchRelPaths: string[] = [];
-    for (const entry of ordered) {
-      if (entry.type !== 'f') {
-        plan.push({ entry, action: 'header' });
-        continue;
-      }
-      const stored = baseCatalog.files[entry.relPath];
-      if (
-        stored &&
-        fileMetadataMatches(entry, stored) &&
-        stored.chunks.length > 0 &&
-        stored.chunks.every((chunk) => ctx.hasChunk(chunk.id))
-      ) {
-        plan.push({ entry, action: 'reuse' });
-        nextFiles[entry.relPath] = stored;
-        reusedFiles += 1;
-        continue;
-      }
-      plan.push({ entry, action: 'fetch' });
-      fetchRelPaths.push(entry.relPath);
-    }
-
-    const fetchIndexByPath = new Map(
-      fetchRelPaths.map((relPath, index) => [relPath, index])
-    );
-    const fetchCompletion: { summary: PathSourceFetchSummary | null } = { summary: null };
-    let fetchIterator: AsyncIterator<PathSourceFetchedFile> | null = null;
-    if (fetchRelPaths.length > 0) {
-      fetchIterator = options.adapter
-        .fetch(fetchRelPaths, {
-          signal: ctx.signal,
-          bandwidthLimitKbps: options.bandwidthLimitKbps ?? null,
-          onWarning: (message) => addWarning(message),
-          onCompletion: (summary) => {
-            fetchCompletion.summary = {
-              vanishedPaths: [...summary.vanishedPaths],
-              changedPaths: [...summary.changedPaths],
-            };
-          },
-        })
-        [Symbol.asyncIterator]();
-    }
-    let peeked: IteratorResult<PathSourceFetchedFile> | null = null;
-    const peekFetch = async (): Promise<IteratorResult<PathSourceFetchedFile>> => {
-      if (!fetchIterator) {
-        return { done: true, value: undefined };
-      }
-      if (peeked === null) peeked = await fetchIterator.next();
-      return peeked;
-    };
-
-    const missingFromStream = new Map<string, string>();
-    const producerChanged = new Map<string, string>();
-    let nextFetchIndex = 0;
+    // Open the stored catalog (header only); file lines are streamed below.
+    let reader: DedupCatalogReader | null = null;
+    let catalogWarning: string | null = null;
+    const opened = await openDedupCatalogReader(options.configId, options.catalog ?? {});
     try {
-      for (const planned of plan) {
-        ctx.signal.throwIfAborted();
-        const entry = planned.entry;
-        if (planned.action === 'header') {
+      if (opened.status === 'ok') {
+        const mismatch =
+          dedupCatalogMismatch(opened.reader.header, expected) ??
+          (opened.reader.header.refMode !== refMode ? 'key' : null);
+        if (mismatch) {
+          catalogWarning = `catalog reset (${DEDUP_CATALOG_MISMATCH_LABEL[mismatch]}); fetching all files`;
+          await opened.reader.close();
+        } else {
+          reader = opened.reader;
+        }
+      } else if (opened.status === 'legacy') {
+        catalogWarning = `catalog reset (${opened.reason}); fetching all files`;
+      } else if (opened.status === 'corrupt') {
+        catalogWarning = `catalog unreadable (${opened.reason}); fetching all files`;
+      } else if (opened.status === 'missing') {
+        catalogWarning = 'catalog not found; fetching all files';
+      } else {
+        catalogWarning = 'catalog disabled (no instance data directory); fetching all files';
+      }
+      ctx.signal.throwIfAborted();
+
+      const listing = options.listing;
+      const vanishedDuringListing = listing.vanishedDuringListing ?? 0;
+      if (vanishedDuringListing > 0 && strict) {
+        strictFail(`${vanishedDuringListing} entries vanished during listing`);
+      }
+      if (listing.skippedSpecial > 0 && strict) {
+        strictFail(`${listing.skippedSpecial} special files (socket/fifo/device) cannot be stored`);
+      }
+      skippedSpecial = listing.skippedSpecial;
+      hardlinkedFiles = 0;
+      const ordered: PathSourceEntry[] = [listing.root];
+      listedCount = listing.root.type === 'd' ? listing.entries.length : 1;
+      if (listing.root.type === 'f' && listing.root.nlink > 1) hardlinkedFiles += 1;
+      const sortedEntries = [...listing.entries].sort((a, b) =>
+        compareUtf8(a.relPath, b.relPath)
+      );
+      for (const entry of sortedEntries) {
+        if (entry.type === 'f' && entry.nlink > 1) hardlinkedFiles += 1;
+        ordered.push(entry);
+      }
+
+      // Plan with a merge-join of the sorted listing and the sorted catalog
+      // stream. Reused refs go straight into the arena; nothing is keyed by path.
+      const count = ordered.length;
+      const actions = new Uint8Array(count);
+      const refStart = new Uint32Array(count);
+      const refCount = new Uint32Array(count);
+      const arena = new RefArena(recordBytes);
+      const plan = async (catalog: DedupCatalogReader | null): Promise<void> => {
+        reusedFiles = 0;
+        arena.truncate(0);
+        refStart.fill(0);
+        refCount.fill(0);
+        let head = catalog ? await catalog.nextFile() : null;
+        for (let index = 0; index < count; index += 1) {
+          if ((index & 1023) === 0) ctx.signal.throwIfAborted();
+          const entry = ordered[index]!;
+          if (entry.type !== 'f') {
+            actions[index] = ACTION_HEADER;
+            continue;
+          }
+          while (head && compareUtf8(head.relPath, entry.relPath) < 0) {
+            head = await catalog!.nextFile();
+          }
+          if (head && head.relPath === entry.relPath && fileMetadataMatches(entry, head)) {
+            const start = arena.length;
+            let allPresent = true;
+            await catalog!.readRefs((records) => {
+              if (!allPresent) return;
+              for (let offset = 0; offset < records.byteLength; offset += recordBytes) {
+                if (!ctx.hasChunkId(records, offset + 4)) {
+                  allPresent = false;
+                  return;
+                }
+              }
+              arena.pushRecords(records);
+            });
+            head = await catalog!.nextFile();
+            if (allPresent && arena.length > start) {
+              actions[index] = ACTION_REUSE;
+              refStart[index] = start;
+              refCount[index] = arena.length - start;
+              reusedFiles += 1;
+              continue;
+            }
+            arena.truncate(start);
+          }
+          actions[index] = ACTION_FETCH;
+        }
+        // Read to the trailer: a truncated or tampered catalog reuses nothing.
+        while (head) head = await catalog!.nextFile();
+      };
+      if (reader) {
+        try {
+          await plan(reader);
+        } catch (error) {
+          if (!(error instanceof DedupCatalogCorruptError)) throw error;
+          catalogWarning = `catalog unreadable (${error.message}); fetching all files`;
+          await plan(null);
+        } finally {
+          await reader.close();
+          reader = null;
+        }
+      } else {
+        await plan(null);
+      }
+      if (catalogWarning) addWarning(catalogWarning);
+      if (vanishedDuringListing > 0) {
+        addWarning(`${vanishedDuringListing} entries vanished during listing; skipped`);
+      }
+      ctx.signal.throwIfAborted();
+
+      const fetchRelPaths: string[] = [];
+      for (let index = 0; index < count; index += 1) {
+        if (actions[index] === ACTION_FETCH) fetchRelPaths.push(ordered[index]!.relPath);
+      }
+
+      const fetchCompletion: { summary: PathSourceFetchSummary | null } = { summary: null };
+      let fetchIterator: AsyncIterator<PathSourceFetchedFile> | null = null;
+      if (fetchRelPaths.length > 0) {
+        fetchIterator = options.adapter
+          .fetch(fetchRelPaths, {
+            signal: ctx.signal,
+            bandwidthLimitKbps: options.bandwidthLimitKbps ?? null,
+            onWarning: (message) => addWarning(message),
+            onCompletion: (summary) => {
+              fetchCompletion.summary = {
+                vanishedPaths: [...summary.vanishedPaths],
+                changedPaths: [...summary.changedPaths],
+              };
+            },
+          })
+          [Symbol.asyncIterator]();
+      }
+      let peeked: IteratorResult<PathSourceFetchedFile> | null = null;
+      const peekFetch = async (): Promise<IteratorResult<PathSourceFetchedFile>> => {
+        if (!fetchIterator) {
+          return { done: true, value: undefined };
+        }
+        if (peeked === null) peeked = await fetchIterator.next();
+        return peeked;
+      };
+
+      const missingFromStream = new Map<string, string>();
+      const producerChanged = new Map<string, string>();
+      const pushChunkRef: MemberChunkRefSink = (rawSize, id, idOffset, plain, plainOffset) => {
+        arena.push(rawSize, id, idOffset, plain, plainOffset);
+      };
+      let nextFetchIndex = 0;
+      try {
+        for (let index = 0; index < count; index += 1) {
+          ctx.signal.throwIfAborted();
+          const entry = ordered[index]!;
+          const action = actions[index];
+          if (action === ACTION_HEADER) {
+            yield {
+              kind: 'bytes',
+              data: tarMemberBytes(entry, options.rootName),
+            };
+            continue;
+          }
+          if (action === ACTION_REUSE) {
+            for (const records of arena.segments(refStart[index]!, refCount[index]!)) {
+              yield { kind: 'reusePacked', records };
+            }
+            continue;
+          }
+
+          const expectedPath = fetchRelPaths[nextFetchIndex];
+          if (expectedPath !== entry.relPath) {
+            throw new Error(
+              `Internal error: fetch plan mismatch (${entry.relPath} vs ${String(expectedPath)})`
+            );
+          }
+          let fetched: PathSourceFetchedFile | null = null;
+          while (true) {
+            const next = await peekFetch();
+            if (next.done) {
+              if (strict) strictFail(`${entry.relPath} is missing (not present in the fetched stream)`);
+              missingFromStream.set(entry.relPath, 'not present in the fetched stream');
+              nextFetchIndex += 1;
+              break;
+            }
+            const item = next.value;
+            const itemIndex =
+              item.relPath === expectedPath
+                ? nextFetchIndex
+                : sortedIndexOf(fetchRelPaths, item.relPath);
+            if (itemIndex < 0) {
+              throw new Error(
+                `Source fetch returned unrequested path ${JSON.stringify(item.relPath)}`
+              );
+            }
+            if (itemIndex < nextFetchIndex) {
+              throw new Error(
+                `Source fetch returned out-of-order path ${JSON.stringify(item.relPath)} (expected ${JSON.stringify(entry.relPath)})`
+              );
+            }
+            if (itemIndex > nextFetchIndex) {
+              if (strict) strictFail(`${entry.relPath} is missing (not present in the fetched stream)`);
+              missingFromStream.set(entry.relPath, 'not present in the fetched stream');
+              nextFetchIndex += 1;
+              break;
+            }
+            peeked = null;
+            nextFetchIndex += 1;
+            if (item.kind === 'missing') {
+              if (strict) strictFail(`${entry.relPath} is missing (${item.reason})`);
+              missingFromStream.set(entry.relPath, item.reason);
+            } else {
+              fetched = item;
+            }
+            break;
+          }
+          if (!fetched) continue;
+
+          const listed = entry;
+          const actual = fetched.kind === 'file' ? fetched.entry : listed;
+          const actualSize = actual.size;
+          const metadataChanged = !fetchedMetadataMatches(listed, actual);
+          if (strict && metadataChanged) {
+            strictFail(`${entry.relPath} changed after it was listed`);
+          }
+          const tarEntry: TarEntry = {
+            relPath: listed.relPath,
+            type: 'f',
+            size: actualSize,
+            mtime: actual.mtime,
+            mode: actual.mode,
+            uid: actual.uid,
+            gid: actual.gid,
+            uname: actual.uname,
+            gname: actual.gname,
+            linkTarget: '',
+          };
+          let streamMismatch = false;
+          fetchedFiles += 1;
+          fetchedBytes += actualSize;
+          const start = arena.length;
           yield {
             kind: 'bytes',
-            data: tarMemberBytes(entry, options.rootName),
+            data: tarMemberBytes(tarEntry, options.rootName, fetched.data, {
+              onStreamMismatch: () => {
+                streamMismatch = true;
+              },
+            }),
+            onChunkRef: pushChunkRef,
           };
-          continue;
-        }
-        if (planned.action === 'reuse') {
-          const stored = nextFiles[entry.relPath]!;
-          yield {
-            kind: 'reuse',
-            chunks: toReuseChunks(stored.chunks),
-          };
-          continue;
+          // Land consumed the member's bytes (reporting each chunk) before resuming us.
+          if (arena.length > start) {
+            refStart[index] = start;
+            refCount[index] = arena.length - start;
+          }
+          if (strict && (streamMismatch || actualSize !== listed.size)) {
+            strictFail(`${entry.relPath} changed while being read`);
+          }
+          if (streamMismatch) {
+            producerChanged.set(entry.relPath, 'content changed');
+          } else if (actualSize !== listed.size) {
+            producerChanged.set(entry.relPath, `size changed (${listed.size} -> ${actualSize})`);
+          } else if (metadataChanged) {
+            producerChanged.set(entry.relPath, 'metadata changed');
+          }
         }
 
-        const expectedPath = fetchRelPaths[nextFetchIndex];
-        if (expectedPath !== entry.relPath) {
-          throw new Error(
-            `Internal error: fetch plan mismatch (${entry.relPath} vs ${String(expectedPath)})`
+        // Drive the fetch iterator to done: this drains the remote tar stream,
+        // awaits process completion and evaluates exit code/stderr before the
+        // manifest is written. Errors here fail the run and commit no catalog.
+        if (fetchIterator) {
+          while (true) {
+            const next = await peekFetch();
+            if (next.done) break;
+            const item = peeked!.value;
+            peeked = null;
+            if (item.kind === 'file') {
+              for await (const _chunk of item.data) {
+                // discard unexpected payload
+              }
+            }
+            throw new Error(
+              `Source fetch returned unexpected item for ${JSON.stringify(item.relPath)}`
+            );
+          }
+        }
+
+        ctx.signal.throwIfAborted();
+        const adapterChanged = new Set(fetchCompletion.summary?.changedPaths ?? []);
+        const vanished = new Set(fetchCompletion.summary?.vanishedPaths ?? []);
+        if (strict && (adapterChanged.size > 0 || vanished.size > 0)) {
+          const first = [...vanished, ...adapterChanged][0];
+          strictFail(
+            `${vanished.size} files vanished and ${adapterChanged.size} changed while being read (first: ${first})`
           );
         }
-        let fetched: PathSourceFetchedFile | null = null;
-        while (true) {
-          const next = await peekFetch();
-          if (next.done) {
-            if (strict) strictFail(`${entry.relPath} is missing (not present in the fetched stream)`);
-            missingFromStream.set(entry.relPath, 'not present in the fetched stream');
-            nextFetchIndex += 1;
-            break;
+        const excluded = new Set([...adapterChanged, ...producerChanged.keys()]);
+        for (const [relPath, reason] of missingFromStream) {
+          if (!vanished.has(relPath) && !adapterChanged.has(relPath)) {
+            addWarning(`warning: ${relPath} is missing (${reason}); skipped`);
           }
-          const item = next.value;
-          const itemIndex = fetchIndexByPath.get(item.relPath);
-          if (itemIndex === undefined) {
-            throw new Error(
-              `Source fetch returned unrequested path ${JSON.stringify(item.relPath)}`
-            );
-          }
-          if (itemIndex < nextFetchIndex) {
-            throw new Error(
-              `Source fetch returned out-of-order path ${JSON.stringify(item.relPath)} (expected ${JSON.stringify(entry.relPath)})`
-            );
-          }
-          if (itemIndex > nextFetchIndex) {
-            if (strict) strictFail(`${entry.relPath} is missing (not present in the fetched stream)`);
-            missingFromStream.set(entry.relPath, 'not present in the fetched stream');
-            nextFetchIndex += 1;
-            break;
-          }
-          peeked = null;
-          nextFetchIndex += 1;
-          if (item.kind === 'missing') {
-            if (strict) strictFail(`${entry.relPath} is missing (${item.reason})`);
-            missingFromStream.set(entry.relPath, item.reason);
-          } else {
-            fetched = item;
-          }
-          break;
         }
-        if (!fetched) continue;
+        for (const [relPath, reason] of producerChanged) {
+          if (!adapterChanged.has(relPath)) {
+            addWarning(
+              `warning: ${relPath} changed while being read (${reason}); it will be fetched again next run`
+            );
+          }
+        }
 
-        const listed = entry;
-        const actual = fetched.kind === 'file' ? fetched.entry : listed;
-        const actualSize = actual.size;
-        const metadataChanged = !fetchedMetadataMatches(listed, actual);
-        if (strict && metadataChanged) {
-          strictFail(`${entry.relPath} changed after it was listed`);
-        }
-        const tarEntry: TarEntry = {
-          relPath: listed.relPath,
-          type: 'f',
-          size: actualSize,
-          mtime: actual.mtime,
-          mode: actual.mode,
-          uid: actual.uid,
-          gid: actual.gid,
-          uname: actual.uname,
-          gname: actual.gname,
-          linkTarget: '',
-        };
-        let streamMismatch = false;
-        let memberChunks: MemberChunkRef[] | null = null;
-        fetchedFiles += 1;
-        fetchedBytes += actualSize;
+        const endMarker = Buffer.alloc(TAR_END_OF_ARCHIVE_BYTES);
         yield {
           kind: 'bytes',
-          data: tarMemberBytes(tarEntry, options.rootName, fetched.data, {
-            onStreamMismatch: () => {
-              streamMismatch = true;
-            },
-          }),
-          onChunks: (chunks) => {
-            memberChunks = chunks;
-          },
+          data: (async function* () {
+            yield endMarker;
+          })(),
         };
-        // Land consumed the member's bytes and invoked onChunks before resuming us.
-        const chunks = memberChunks as MemberChunkRef[] | null;
-        if (chunks && chunks.length > 0) {
-          nextFiles[entry.relPath] = {
-            ...catalogMetadata(listed),
-            chunks: chunks.map((chunk) => ({
-              id: chunk.id,
-              rawSize: chunk.rawSize,
-              plainSha256: chunk.plainSha256,
-            })),
-          };
-        }
-        if (strict && (streamMismatch || actualSize !== listed.size)) {
-          strictFail(`${entry.relPath} changed while being read`);
-        }
-        if (streamMismatch) {
-          producerChanged.set(entry.relPath, 'content changed');
-        } else if (actualSize !== listed.size) {
-          producerChanged.set(entry.relPath, `size changed (${listed.size} -> ${actualSize})`);
-        } else if (metadataChanged) {
-          producerChanged.set(entry.relPath, 'metadata changed');
-        }
-      }
 
-      // Drive the fetch iterator to done: this drains the remote tar stream,
-      // awaits process completion and evaluates exit code/stderr before the
-      // manifest is written. Errors here fail the run and commit no catalog.
-      if (fetchIterator) {
-        while (true) {
-          const next = await peekFetch();
-          if (next.done) break;
-          const item = peeked!.value;
-          peeked = null;
-          if (item.kind === 'file') {
-            for await (const _chunk of item.data) {
-              // discard unexpected payload
-            }
+        commitState = { header, ordered, refStart, refCount, arena, excluded };
+      } finally {
+        if (fetchIterator) {
+          try {
+            await fetchIterator.return?.();
+          } catch {
+            // Fetch cleanup errors are not run errors.
           }
-          throw new Error(
-            `Source fetch returned unexpected item for ${JSON.stringify(item.relPath)}`
-          );
         }
       }
-
-      ctx.signal.throwIfAborted();
-      const adapterChanged = new Set(fetchCompletion.summary?.changedPaths ?? []);
-      const vanished = new Set(fetchCompletion.summary?.vanishedPaths ?? []);
-      if (strict && (adapterChanged.size > 0 || vanished.size > 0)) {
-        const first = [...vanished, ...adapterChanged][0];
-        strictFail(
-          `${vanished.size} files vanished and ${adapterChanged.size} changed while being read (first: ${first})`
-        );
-      }
-      const allChanged = new Set([...adapterChanged, ...producerChanged.keys()]);
-      for (const relPath of allChanged) {
-        delete nextFiles[relPath];
-      }
-      for (const [relPath, reason] of missingFromStream) {
-        if (!vanished.has(relPath) && !adapterChanged.has(relPath)) {
-          addWarning(`warning: ${relPath} is missing (${reason}); skipped`);
-        }
-      }
-      for (const [relPath, reason] of producerChanged) {
-        if (!adapterChanged.has(relPath)) {
-          addWarning(
-            `warning: ${relPath} changed while being read (${reason}); it will be fetched again next run`
-          );
-        }
-      }
-
-      const endMarker = Buffer.alloc(TAR_END_OF_ARCHIVE_BYTES);
-      yield {
-        kind: 'bytes',
-        data: (async function* () {
-          yield endMarker;
-        })(),
-      };
     } finally {
-      if (fetchIterator) {
-        try {
-          await fetchIterator.return?.();
-        } catch {
-          // Fetch cleanup errors are not run errors.
-        }
-      }
+      if (reader) await reader.close();
     }
-
-    catalogForCommit = {
-      version: DEDUP_CATALOG_VERSION,
-      algorithm: DEDUP_CATALOG_ALGORITHM,
-      sourceKind: expected.sourceKind,
-      sourceServerId: expected.sourceServerId,
-      sourcePath: expected.sourcePath,
-      excludePatterns: [...expected.excludePatterns],
-      rootName: expected.rootName,
-      destinationKey: expected.destinationKey,
-      keyFingerprint: expected.keyFingerprint,
-      files: nextFiles,
-    };
   }
 
   const factory: DedupLandingMembersFactory = ({ keyFingerprint }) => ({
@@ -572,11 +620,34 @@ export function createIncrementalPathProducer(
   return {
     factory,
     async commitCatalog(): Promise<string | null> {
-      if (!catalogForCommit) return null;
+      const state = commitState;
+      if (!state) return null;
+      commitState = null;
+      let writer: DedupCatalogWriter | null = null;
       try {
-        await writeDedupCatalog(options.configId, catalogForCommit, options.catalog ?? {});
+        writer = await openDedupCatalogWriter(
+          options.configId,
+          state.header,
+          options.catalog ?? {}
+        );
+        if (!writer) return null;
+        const { ordered, refStart, refCount, arena, excluded } = state;
+        for (let index = 0; index < ordered.length; index += 1) {
+          const refs = refCount[index]!;
+          if (refs === 0) continue;
+          const entry = ordered[index]!;
+          if (excluded.has(entry.relPath)) continue;
+          await writer.addFile(
+            entry.relPath,
+            catalogMetadata(entry),
+            refs,
+            arena.segments(refStart[index]!, refs)
+          );
+        }
+        await writer.commit();
         return null;
       } catch (error) {
+        if (writer) await writer.abort().catch(() => {});
         const message = error instanceof Error ? error.message : String(error);
         return `Incremental catalog write failed: ${message}`;
       }

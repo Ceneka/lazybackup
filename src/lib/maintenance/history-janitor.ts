@@ -1,5 +1,9 @@
 import { parseRestoreSnapshot } from '@/lib/backup/restore-snapshot';
-import { dedupCatalogRootFromEnv } from '@/lib/dedup/catalog';
+import {
+  dedupCatalogConfigIdFromFileName,
+  dedupCatalogRootFromEnv,
+  sweepStaleDedupCatalogTemps,
+} from '@/lib/dedup/catalog';
 import {
   INDEX_CACHE_MARKER,
   INDEX_CACHE_MAX_IDLE_MS,
@@ -358,7 +362,8 @@ async function trimOldLogsInTable(
  */
 async function pruneOrphanDedupCatalogs(
   database: MaintenanceDatabase,
-  catalogDir: string | null
+  catalogDir: string | null,
+  now: Date
 ): Promise<number> {
   if (!catalogDir) return 0;
   let entries: Dirent[];
@@ -375,10 +380,9 @@ async function pruneOrphanDedupCatalogs(
   let deleted = 0;
   for (const entry of entries) {
     if (!entry.isFile()) continue;
-    const match = /^(.+)\.json\.gz$/.exec(entry.name);
-    if (!match) continue;
-    const configId = match[1]!;
-    if (existing.has(configId)) continue;
+    // `<id>.ndjson.gz` (v3) and the unreleased v2 `<id>.json.gz`.
+    const configId = dedupCatalogConfigIdFromFileName(entry.name);
+    if (configId === null || existing.has(configId)) continue;
     try {
       await fs.unlink(path.join(catalogDir, entry.name));
       deleted += 1;
@@ -387,6 +391,12 @@ async function pruneOrphanDedupCatalogs(
         console.warn(`Maintenance: could not remove orphan dedup catalog ${entry.name}:`, error);
       }
     }
+  }
+  // Temp files of a catalog write interrupted by a crash (writes take seconds).
+  try {
+    deleted += await sweepStaleDedupCatalogTemps(catalogDir, now);
+  } catch (error) {
+    console.warn('Maintenance: could not sweep stale dedup catalog temp files:', error);
   }
   return deleted;
 }
@@ -514,7 +524,8 @@ export async function runMaintenancePass(
     database,
     options.dedupCatalogDir === undefined
       ? dedupCatalogRootFromEnv()
-      : options.dedupCatalogDir
+      : options.dedupCatalogDir,
+    now
   );
   let deletedDedupIndexCaches = 0;
   try {

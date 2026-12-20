@@ -84,18 +84,56 @@ export type MemberChunkRef = {
   plainSha256: string;
 };
 
+/** Bytes of the little-endian `rawSize` prefix of a packed chunk ref. */
+export const PACKED_REF_SIZE_BYTES = 4;
+/** Packed ref when the id IS the plaintext sha256 (unencrypted): rawSize u32 LE + id. */
+export const PACKED_REF_ID_BYTES = PACKED_REF_SIZE_BYTES + 32;
+/** Packed ref with a keyed id (encrypted): rawSize u32 LE + id + plaintext sha256. */
+export const PACKED_REF_ID_SHA256_BYTES = PACKED_REF_SIZE_BYTES + 64;
+export type PackedRefBytes = typeof PACKED_REF_ID_BYTES | typeof PACKED_REF_ID_SHA256_BYTES;
+
+/**
+ * Called once per chunk of a `bytes` member, in order, right after the chunk
+ * was recorded. The id/plaintext digest bytes are borrowed (valid only during
+ * the call): copy them.
+ */
+export type MemberChunkRefSink = (
+  rawSize: number,
+  id: Uint8Array,
+  idOffset: number,
+  plainSha256: Uint8Array,
+  plainOffset: number
+) => void;
+
 export type MemberItem =
   | { kind: 'reuse'; chunks: MemberChunkRef[] }
+  | {
+      /**
+       * Reused chunks as packed refs in the context's `packedRefBytes` layout
+       * (validated like `reuse`). A file may span several items.
+       */
+      kind: 'reusePacked';
+      records: Uint8Array;
+    }
   | {
       kind: 'bytes';
       data: AsyncIterable<Uint8Array>;
       /** Receives the refs of the chunks produced from this member (in order). */
       onChunks?: (chunks: MemberChunkRef[]) => void;
+      /** Binary alternative to `onChunks` (no per-chunk objects). */
+      onChunkRef?: MemberChunkRefSink;
     };
 
 export type MemberProducerContext = {
   /** True when a chunk id is already at the destination or written earlier this run. */
   hasChunk: (id: string) => boolean;
+  /** Same as `hasChunk` for the raw 32-byte id at `bytes[offset..]` (no hex). */
+  hasChunkId: (bytes: Uint8Array, offset?: number) => boolean;
+  /**
+   * Layout of `reusePacked` records: 36 bytes when ids are the plaintext
+   * sha256 (unencrypted), 68 when ids are keyed HMACs (encrypted).
+   */
+  packedRefBytes: PackedRefBytes;
   /** Aborts when the run is cancelled or landing fails. */
   signal: AbortSignal;
 };
@@ -447,6 +485,13 @@ export async function landChunkedArtifact(
     const slot = table.findHex(id);
     return slot >= 0 && isKnownEntry(slot);
   };
+  const hasChunkId = (bytes: Uint8Array, offset = 0): boolean => {
+    const slot = table.find(bytes, offset);
+    return slot >= 0 && isKnownEntry(slot);
+  };
+  const packedRefBytes: PackedRefBytes = encrypted
+    ? PACKED_REF_ID_SHA256_BYTES
+    : PACKED_REF_ID_BYTES;
 
   const controller = new AbortController();
   const externalSignal = options.signal;
@@ -644,8 +689,20 @@ export async function landChunkedArtifact(
     }
   };
 
+  const validatePackedRecords = (records: Uint8Array): void => {
+    if (!(records instanceof Uint8Array) || records.byteLength % packedRefBytes !== 0) {
+      throw new Error(
+        `Invalid reused chunk records: length must be a multiple of ${packedRefBytes} bytes`
+      );
+    }
+  };
+
   /** Chunk one independent unit (member bytes for tar-member mode) and record it. */
-  const consumeChunk = async (chunk: Buffer): Promise<MemberChunkRef> => {
+  const consumeChunk = async (
+    chunk: Buffer,
+    onChunkRef?: MemberChunkRefSink,
+    wantRef = true
+  ): Promise<MemberChunkRef | null> => {
     signal.throwIfAborted();
     if (uploadError) throw uploadError;
 
@@ -669,6 +726,12 @@ export async function landChunkedArtifact(
     chunkEntries.push(slot);
     assertArchiveChunkCount(chunkEntries.length);
     markSeen(slot);
+    if (onChunkRef) {
+      const key = table.keyLocation(slot);
+      // Unencrypted ids are the plaintext sha256; keyed ids carry it separately.
+      if (encrypted) onChunkRef(chunk.length, key.bytes, key.offset, digest!, 0);
+      else onChunkRef(chunk.length, key.bytes, key.offset, key.bytes, key.offset);
+    }
 
     if (!isKnownEntry(slot)) {
       table.setU8(0, slot, table.getU8(0, slot) | FLAG_NEW);
@@ -696,7 +759,7 @@ export async function landChunkedArtifact(
         }
       });
     }
-    return { id, rawSize: chunk.length, plainSha256 };
+    return wantRef ? { id, rawSize: chunk.length, plainSha256 } : null;
   };
 
   let source: Readable | null = null;
@@ -709,6 +772,8 @@ export async function landChunkedArtifact(
     if (input?.kind === 'members') {
       members = await input.produce({
         hasChunk: hasChunkHex,
+        hasChunkId,
+        packedRefBytes,
         signal,
       });
     } else if (streamInput) {
@@ -772,12 +837,41 @@ export async function landChunkedArtifact(
             assertArchiveChunkCount(chunkEntries.length);
             markSeen(slot);
           }
-        } else if (item.kind === 'bytes') {
-          const refs: MemberChunkRef[] = [];
-          for await (const chunk of chunkStream(item.data, CHUNKER_TAR_MEMBER_V1)) {
-            refs.push(await consumeChunk(chunk));
+        } else if (item.kind === 'reusePacked') {
+          const records = item.records;
+          validatePackedRecords(records);
+          const plainOffset =
+            packedRefBytes === PACKED_REF_ID_BYTES ? PACKED_REF_SIZE_BYTES : PACKED_REF_SIZE_BYTES + 32;
+          const view = new DataView(records.buffer, records.byteOffset, records.byteLength);
+          for (let offset = 0; offset < records.byteLength; offset += packedRefBytes) {
+            signal.throwIfAborted();
+            if (uploadError) throw uploadError;
+            const rawSize = view.getUint32(offset, true);
+            if (rawSize < 1 || rawSize > chunkerParams.max) {
+              throw new Error(
+                `Invalid reused chunk size for ${Buffer.from(records.subarray(offset + 4, offset + 36)).toString('hex')}: ${rawSize}`
+              );
+            }
+            const slot = table.find(records, offset + PACKED_REF_SIZE_BYTES);
+            if (slot < 0 || !isKnownEntry(slot)) {
+              throw new Error(
+                `Reused chunk ${Buffer.from(records.subarray(offset + 4, offset + 36)).toString('hex')} is not present in the destination`
+              );
+            }
+            contentHash.update(records.subarray(offset + plainOffset, offset + plainOffset + 32));
+            rawBytes += rawSize;
+            chunkEntries.push(slot);
+            assertArchiveChunkCount(chunkEntries.length);
+            markSeen(slot);
           }
-          item.onChunks?.(refs);
+        } else if (item.kind === 'bytes') {
+          const sink = item.onChunkRef;
+          const refs: MemberChunkRef[] | null = item.onChunks ? [] : null;
+          for await (const chunk of chunkStream(item.data, CHUNKER_TAR_MEMBER_V1)) {
+            const ref = await consumeChunk(chunk, sink, refs !== null);
+            if (refs && ref) refs.push(ref);
+          }
+          if (refs) item.onChunks?.(refs);
         } else {
           throw new Error(
             `Unsupported member item kind: ${String((item as { kind?: unknown }).kind)}`

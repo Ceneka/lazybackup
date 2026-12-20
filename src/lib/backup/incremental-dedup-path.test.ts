@@ -4,9 +4,14 @@ import * as age from 'age-encryption';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { gunzipSync } from 'zlib';
+import { gunzipSync, gzipSync } from 'zlib';
 import { generateAgeKeyPair } from '@/lib/crypto/age';
-import { keyFingerprintForChunkKey, readDedupCatalog } from '@/lib/dedup/catalog';
+import {
+  emptyDedupCatalog,
+  keyFingerprintForChunkKey,
+  readDedupCatalog,
+  writeDedupCatalog,
+} from '@/lib/dedup/catalog';
 import { CHUNKER_TAR_MEMBER_V1 } from '@/lib/dedup/chunker';
 import { deriveChunkKey } from '@/lib/dedup/chunk-id';
 import { landChunkedArtifact, type LandChunkedArtifactEncryption } from '@/lib/dedup/land';
@@ -450,7 +455,7 @@ describe('incremental deduplicated path producer + member landing', () => {
     expect(changedKey.landed.log).toContain('catalog reset (encryption key or recipients changed)');
     expect(adapter.fetchCalls[2]).toEqual(['one.txt', 'two.txt']);
 
-    const catalogPath = path.join(catalogDir, 'cfg-inc.json.gz');
+    const catalogPath = path.join(catalogDir, 'cfg-inc.ndjson.gz');
     await fs.writeFile(catalogPath, 'corrupt catalog');
     const corrupt = await runIncremental({
       store,
@@ -615,6 +620,166 @@ describe('incremental deduplicated path producer + member landing', () => {
     expect(await store.listManifests()).toEqual([]);
   });
 
+  test('reusePacked records are validated like reuse refs', async () => {
+    const dir = await tempDir();
+    const store = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });
+    const land = (records: Uint8Array) =>
+      landChunkedArtifact({
+        input: {
+          kind: 'members',
+          produce: async function* (ctx) {
+            expect(ctx.packedRefBytes).toBe(36);
+            yield { kind: 'reusePacked', records };
+          },
+        },
+        archiveName: 'tree.tar.gz',
+        store,
+        manifestRelPath: chunkManifestName('tree.tar.gz'),
+        encryption: null,
+      }).catch((err: unknown) => err as Error);
+    expect((await land(new Uint8Array(35))).message).toMatch(/multiple of 36/);
+    const zeroSize = new Uint8Array(36);
+    expect((await land(zeroSize)).message).toMatch(/Invalid reused chunk size/);
+    const unknown = new Uint8Array(36);
+    new DataView(unknown.buffer).setUint32(0, 10, true);
+    unknown.fill(0xab, 4);
+    expect((await land(unknown)).message).toMatch(/not present in the destination/);
+    expect(await store.listManifests()).toEqual([]);
+  });
+
+  test('UTF-8 ordered names (non-ASCII, surrogate pairs, integer-like) are reused through the merge-join', async () => {
+    const dir = await tempDir();
+    const store = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });
+    const catalogDir = path.join(dir, 'catalog');
+    const names = ['42', '7', '10', 'B', 'a', 'é.txt', '.txt', '�', '\u{1F600}.txt', 'dir/\u{10000}', 'dir/￿', '日本/x'];
+    const files = new Map<string, FakeFile>(
+      names.map((name, index) => [
+        name,
+        { data: Buffer.from(`content ${index}`), mtime: '1700000090.0', ctime: '1700000090.0', ino: String(900 + index), mode: 0o644, uid: 1000, gid: 1000, uname: 'alice', gname: 'staff' },
+      ])
+    );
+    const adapter = createFakeAdapter(files);
+    const first = await runIncremental({ store, adapter, catalogDir, encryption: null });
+    expect(first.commitWarning).toBeNull();
+    const second = await runIncremental({ store, adapter, catalogDir, encryption: null });
+    expect(adapter.fetchCalls).toHaveLength(1);
+    expect(second.landed.log).toContain(`0 files fetched (0 B), ${names.length} reused from catalog`);
+    const catalog = await readDedupCatalog('cfg-inc', { catalogDir });
+    expect(catalog.status === 'ok' && Object.keys(catalog.catalog.files).sort()).toEqual([...names].sort());
+  });
+
+  test('a legacy v2 catalog resets once and is removed; a tampered v3 trailer refetches everything', async () => {
+    const dir = await tempDir();
+    const store = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });
+    const catalogDir = path.join(dir, 'catalog');
+    await fs.mkdir(catalogDir, { recursive: true });
+    const legacyPath = path.join(catalogDir, 'cfg-inc.json.gz');
+    await fs.writeFile(legacyPath, gzipSync(JSON.stringify({ version: 2, files: {} })));
+    const files = new Map<string, FakeFile>([
+      ['one.txt', { data: Buffer.from('one'), mtime: '1700000095.0', ctime: '1700000095.0', ino: '95', mode: 0o644, uid: 1000, gid: 1000, uname: 'alice', gname: 'staff' }],
+      ['two.txt', { data: Buffer.from('two'), mtime: '1700000096.0', ctime: '1700000096.0', ino: '96', mode: 0o644, uid: 1000, gid: 1000, uname: 'alice', gname: 'staff' }],
+    ]);
+    const adapter = createFakeAdapter(files);
+    const first = await runIncremental({ store, adapter, catalogDir, encryption: null });
+    expect(first.landed.log).toContain('catalog reset (older catalog format (v2)); fetching all files');
+    expect(adapter.fetchCalls[0]).toEqual(['one.txt', 'two.txt']);
+    expect(await fs.readdir(catalogDir)).toEqual(['cfg-inc.ndjson.gz']);
+
+    const second = await runIncremental({ store, adapter, catalogDir, encryption: null });
+    expect(second.landed.log).toContain('0 files fetched (0 B), 2 reused from catalog');
+    expect(adapter.fetchCalls).toHaveLength(1);
+
+    // Valid gzip, valid lines, wrong trailer: nothing is reused.
+    const catalogPath = path.join(catalogDir, 'cfg-inc.ndjson.gz');
+    const lines = gunzipSync(await fs.readFile(catalogPath)).toString('utf8').trimEnd().split('\n');
+    lines[lines.length - 1] = JSON.stringify({ end: true, files: 3, refs: 99 });
+    await fs.writeFile(catalogPath, gzipSync(`${lines.join('\n')}\n`));
+    const third = await runIncremental({ store, adapter, catalogDir, encryption: null });
+    expect(third.landed.log).toContain('catalog unreadable (line 4: trailer does not match');
+    expect(third.landed.log).toContain('2 files fetched');
+    expect(third.landed.log).toContain(', 0 reused from catalog');
+    expect(adapter.fetchCalls[1]).toEqual(['one.txt', 'two.txt']);
+    expect((await readDedupCatalog('cfg-inc', { catalogDir })).status).toBe('ok');
+  });
+
+  test('a reused file with continuation lines and more refs than an arena page is yielded whole and re-catalogued', async () => {
+    const dir = await tempDir();
+    const catalogDir = path.join(dir, 'catalog');
+    const meta = { mtime: '1700000100.0', ctime: '1700000100.0', ino: '100', mode: 0o644, uid: 1000, gid: 1000, uname: 'alice', gname: 'staff' };
+    const bigCount = 70_000; // > 65,536 (continuation line) and > 32,768 (arena page)
+    const chunks = Array.from({ length: bigCount }, (_, i) => {
+      const id = createHash('sha256').update(`chunk-${i}`).digest('hex');
+      return { id, rawSize: (i % 4096) + 1, plainSha256: id };
+    });
+    const small = [{ ...chunks[0]! }];
+    const catalog = emptyDedupCatalog({
+      rootName: 'tree',
+      destinationKey: 'local:/dest',
+      keyFingerprint: 'plain',
+      sourceKind: 'local',
+      sourceServerId: null,
+      sourcePath: '/src/tree',
+      excludePatterns: [],
+    });
+    catalog.files['big.bin'] = { ...meta, size: 123, chunks };
+    catalog.files['small.txt'] = { ...meta, size: 1, chunks: small };
+    await writeDedupCatalog('cfg-big', catalog, { catalogDir });
+
+    const listing: PathSourceListing = {
+      root: fakeEntry('', 'd'),
+      entries: [
+        { ...fakeEntry('small.txt', 'f'), ...meta, size: 1 },
+        { ...fakeEntry('big.bin', 'f'), ...meta, size: 123 },
+      ],
+      skippedSpecial: 0,
+      vanishedDuringListing: 0,
+    };
+    const adapter = createFakeAdapter(new Map());
+    const producer = createIncrementalPathProducer({
+      configId: 'cfg-big',
+      rootName: 'tree',
+      destinationKey: 'local:/dest',
+      adapter,
+      listing,
+      excludePatterns: [],
+      sourcePath: '/src/tree',
+      catalog: { catalogDir },
+    });
+    const factory = producer.factory({ keyFingerprint: 'plain', encrypted: false });
+    const lookedUp: number[] = [];
+    const items: string[] = [];
+    const reused: Buffer[] = [];
+    for await (const item of factory.produce({
+      hasChunk: () => {
+        throw new Error('hex lookup must not be used');
+      },
+      hasChunkId: (bytes, offset = 0) => {
+        lookedUp.push(bytes[offset]!);
+        return true;
+      },
+      packedRefBytes: 36,
+      signal: new AbortController().signal,
+    })) {
+      items.push(item.kind);
+      if (item.kind === 'reusePacked') reused.push(Buffer.from(item.records));
+      if (item.kind === 'bytes') for await (const _ of item.data) void _;
+    }
+    expect(lookedUp).toHaveLength(bigCount + 1);
+    expect(adapter.fetchCalls).toEqual([]);
+    // root header, big.bin in 3 arena segments, small.txt, end marker
+    expect(items).toEqual(['bytes', 'reusePacked', 'reusePacked', 'reusePacked', 'reusePacked', 'bytes']);
+    const all = Buffer.concat(reused);
+    expect(all.byteLength).toBe((bigCount + 1) * 36);
+    for (const index of [0, 32_767, 32_768, 65_535, 65_536, bigCount - 1]) {
+      expect(all.readUInt32LE(index * 36)).toBe(chunks[index]!.rawSize);
+      expect(all.subarray(index * 36 + 4, index * 36 + 36).toString('hex')).toBe(chunks[index]!.id);
+    }
+    expect(await producer.commitCatalog()).toBeNull();
+    const reread = await readDedupCatalog('cfg-big', { catalogDir });
+    expect(reread.status === 'ok' && reread.catalog.files['big.bin']!.chunks).toEqual(chunks);
+    expect(reread.status === 'ok' && reread.catalog.files['small.txt']!.chunks).toEqual(small);
+  });
+
   test('pack sealing also triggers at the index entry cap', () => {
     expect(shouldSealPack({ size: 1, entryCount: 1 }, 1024)).toBe(false);
     expect(shouldSealPack({ size: 1024, entryCount: 1 }, 1024)).toBe(true);
@@ -743,7 +908,7 @@ describe('incremental producer fetch completion and error policy', () => {
       expect(error).toBeInstanceOf(Error);
       expect(await store.listManifests()).toEqual([]);
       await expect(
-        fs.stat(path.join(catalogDir, 'cfg-inc.json.gz'))
+        fs.stat(path.join(catalogDir, 'cfg-inc.ndjson.gz'))
       ).rejects.toThrow();
     }
     expect(await store.listManifests()).toEqual([]);

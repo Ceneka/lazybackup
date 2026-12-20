@@ -43,11 +43,11 @@ versioning, history) works unchanged.
   (no temporary copy)` and uses the **full-tar fallback** described below. S3
   path sources are incremental too (see **S3 sources** below).
   The per-backup catalog lives on this host at
-  `<instanceDataDir>/cache/dedup-catalog/<configId>.json.gz` (reset when the
+  `<instanceDataDir>/cache/dedup-catalog/<configId>.ndjson.gz` (reset when the
   destination, archive root, chunker, chunk key, source identity or exclude
   patterns change; deleted with the backup config) and is written atomically
   only after the manifest lands. It never holds file contents, only metadata
-  and chunk ids. Source identity fields are `sourceKind`, `sourceServerId`
+  and chunk ids; see **Incremental catalog** below for its format. Source identity fields are `sourceKind`, `sourceServerId`
   (server id or null), normalized `sourcePath`, and normalized sorted
   `excludePatterns`; a linked copy uses the stable identity
   `linked-copy:<parentConfigId>` + the parent's destination base path (not the
@@ -205,6 +205,53 @@ run vs ~2–4 MiB, and fetch ~1.4–1.7× faster than a fresh clone). Running
 ~31–54%; gating it behind the >16-pack threshold keeps the cost occasional
 while bounding mirror growth. Prefer the persistent mirror (default when
 `DATABASE_URL` is a file) for Git backups with dedup enabled.
+
+## Incremental catalog
+
+The catalog is a local cache on the LazyBackup host, not part of the
+destination format: deleting it only makes the next run read every file again.
+It lives at `<instanceDataDir>/cache/dedup-catalog/<configId>.ndjson.gz` and is
+gzip'd newline-delimited JSON (several gzip members, one per ~4 MiB of lines;
+`zcat` reads it):
+
+```text
+{"format":"lazybackup-dedup-catalog","version":3,"algorithm":"tar-member-fastcdc-v1","refMode":"id","sourceKind":"local","sourceServerId":null,"sourcePath":"/srv/data","excludePatterns":["*.log"],"rootName":"data","destinationKey":"local:/backups/data","keyFingerprint":"plain"}
+{"path":"docs/a.txt","size":5,"mtime":"1700000000.123456789","ctime":"1700000000.123456789","ino":"42","mode":420,"uid":1000,"gid":1000,"uname":"alice","gname":"staff","refs":2,"data":"<base64>"}
+{"more":"<base64>"}
+{"end":true,"files":1,"refs":2}
+```
+
+- **Header:** the catalog identity (see above) plus `refMode`. A chunk ref is
+  packed as `rawSize` (u32 little-endian) + the 32-byte chunk id (36 bytes,
+  `refMode: "id"`, unencrypted: the id is the plaintext sha256), or + the
+  32-byte plaintext sha256 as well (68 bytes, `refMode: "id+sha256"`,
+  encrypted: ids are keyed HMACs).
+- **File lines:** one per regular file of the last successful run, in strictly
+  increasing UTF-8 byte order of `path` (the order the run lists the source),
+  with the metadata that must match for reuse, the file's total `refs` and the
+  first ≤ 65,536 packed refs in base64 `data`. A file with more refs continues
+  on `{"more":…}` lines of ≤ 65,536 refs each, so no line exceeds a few MB
+  (lines over 8 MiB are refused).
+- **Trailer:** file and ref counts, checked on top of gzip's CRC, so a
+  truncated or edited catalog is detected.
+- **Reading and memory:** a run streams the catalog (gunzip → bounded line
+  splitter) and merge-joins it with its sorted listing, so neither file is ever
+  held whole: no per-file map, no JSON object per ref. Only the refs of files
+  it reuses are kept, packed (36 or 68 bytes each) until they are landed, and
+  the refs of fetched files join them as they are chunked; the new catalog is
+  written from that buffer and the listing after the manifest landed (temp file
+  → fsync → rename, 0600). Any parse error, order or count mismatch, over-long
+  line, bad base64 length or missing trailer discards the whole catalog (the
+  run logs `catalog unreadable (…); fetching all files`).
+- **Size:** there is no file-size cliff; the only bound is 4,194,304 refs per
+  catalog (and per file), the same cap a single archive manifest has. About
+  48–92 bytes of base64 per chunk ref plus the metadata per file; a 1M-file,
+  4M-chunk tree is a ~140 MB catalog unencrypted (~270 MB encrypted).
+- **Older catalogs:** the v2 single-JSON `<configId>.json.gz` of development
+  builds is not read; a run that finds one logs `catalog reset (older catalog
+  format (v2)); fetching all files` and the first v3 write removes it. Config
+  delete and the maintenance janitor remove both names and stale catalog temp
+  files (`.<name>.<hex>.tmp`, older than 1 h).
 
 ## Layout
 

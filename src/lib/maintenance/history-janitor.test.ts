@@ -505,9 +505,20 @@ describe('runMaintenancePass - orphan dedup catalogs', () => {
     await insertConfig(database, 'cfg-keep');
     const catalogDir = path.join(dir, 'cache', 'dedup-catalog');
     await fs.mkdir(path.join(catalogDir, 'nested.json.gz'), { recursive: true });
-    await fs.writeFile(path.join(catalogDir, 'cfg-keep.json.gz'), 'keep');
-    await fs.writeFile(path.join(catalogDir, 'cfg-gone.json.gz'), 'orphan');
+    await fs.mkdir(path.join(catalogDir, 'nested.ndjson.gz'), { recursive: true });
+    await fs.writeFile(path.join(catalogDir, 'cfg-keep.ndjson.gz'), 'keep');
+    await fs.writeFile(path.join(catalogDir, 'cfg-keep.json.gz'), 'keep legacy');
+    await fs.writeFile(path.join(catalogDir, 'cfg-gone.ndjson.gz'), 'orphan');
+    await fs.writeFile(path.join(catalogDir, 'cfg-gone-legacy.json.gz'), 'orphan legacy');
     await fs.writeFile(path.join(catalogDir, 'notes.txt'), 'unrelated');
+    // Temp files of interrupted writes: swept after 1 h, fresh ones kept.
+    const staleTemp = '.cfg-keep.ndjson.gz.0123456789ab.tmp';
+    const freshTemp = '.cfg-keep.ndjson.gz.ba9876543210.tmp';
+    await fs.writeFile(path.join(catalogDir, staleTemp), 'partial');
+    await fs.writeFile(path.join(catalogDir, freshTemp), 'partial');
+    const twoHoursAgo = new Date(NOW.getTime() - 2 * 60 * 60 * 1000);
+    await fs.utimes(path.join(catalogDir, staleTemp), twoHoursAgo, twoHoursAgo);
+    await fs.utimes(path.join(catalogDir, freshTemp), NOW, NOW);
 
     const result = await runMaintenancePass({
       database,
@@ -518,10 +529,13 @@ describe('runMaintenancePass - orphan dedup catalogs', () => {
       dedupIndexCacheDir: null,
     });
 
-    expect(result.deletedDedupCatalogs).toBe(1);
+    expect(result.deletedDedupCatalogs).toBe(3);
     expect((await fs.readdir(catalogDir)).sort()).toEqual([
+      '.cfg-keep.ndjson.gz.ba9876543210.tmp',
       'cfg-keep.json.gz',
+      'cfg-keep.ndjson.gz',
       'nested.json.gz',
+      'nested.ndjson.gz',
       'notes.txt',
     ]);
   });
