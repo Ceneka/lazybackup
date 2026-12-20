@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   chooseDedupArchiveMode,
+  chooseDedupRestoreMode,
   dedupStagingRequiredBytes,
   parseDedupArchiveStaging,
 } from './dedup-archive-mode';
@@ -104,5 +105,77 @@ describe('chooseDedupArchiveMode', () => {
     });
     expect(forcedStream.mode).toBe('stream');
     expect(forcedStream.logLine).toContain('DEDUP_ARCHIVE_STAGING=stream');
+  });
+});
+
+describe('chooseDedupRestoreMode', () => {
+  const restoreBase = {
+    tmpDir: '/tmp',
+    purpose: 'restore',
+    streamPasses: 'verify pass, then restore pass',
+  };
+
+  test('the env knob forces either mode (same knob as backups)', () => {
+    const stream = chooseDedupRestoreMode({
+      ...restoreBase,
+      setting: 'stream',
+      tmpFreeBytes: 100 * GIB,
+      estimateBytes: GIB,
+    });
+    expect(stream.mode).toBe('stream');
+    expect(stream.logLine).toBe(
+      'Deduplicated restore: streaming the archive from the chunk store (verify pass, then restore pass; no temporary archive; DEDUP_ARCHIVE_STAGING=stream)'
+    );
+    const stage = chooseDedupRestoreMode({
+      ...restoreBase,
+      setting: 'stage',
+      tmpFreeBytes: 0,
+      estimateBytes: GIB,
+    });
+    expect(stage.mode).toBe('stage');
+    expect(stage.logLine).toBe(
+      'Deduplicated restore: staging the archive in /tmp first (DEDUP_ARCHIVE_STAGING=stage)'
+    );
+  });
+
+  test('auto stages only when the temp dir clearly has room for the estimate', () => {
+    const roomy = chooseDedupRestoreMode({
+      ...restoreBase,
+      setting: 'auto',
+      tmpFreeBytes: 10 * GIB,
+      estimateBytes: GIB,
+    });
+    expect(roomy.mode).toBe('stage');
+    const tight = chooseDedupRestoreMode({
+      ...restoreBase,
+      setting: 'auto',
+      tmpFreeBytes: 1.5 * GIB,
+      estimateBytes: GIB,
+    });
+    expect(tight.mode).toBe('stream');
+    expect(tight.logLine).toContain('/tmp free 1.5 GB < 2 GB needed');
+  });
+
+  test('unknown free space streams; an empty archive still decides on space', () => {
+    expect(
+      chooseDedupRestoreMode({ ...restoreBase, setting: 'auto', tmpFreeBytes: null, estimateBytes: GIB })
+        .mode
+    ).toBe('stream');
+    expect(
+      chooseDedupRestoreMode({ ...restoreBase, setting: 'auto', tmpFreeBytes: 10 * GIB, estimateBytes: 0 })
+        .mode
+    ).toBe('stage');
+  });
+
+  test('download log line names its purpose and single pass', () => {
+    const decision = chooseDedupRestoreMode({
+      tmpDir: '/tmp',
+      purpose: 'download',
+      streamPasses: 'single pass',
+      setting: 'stream',
+      tmpFreeBytes: null,
+      estimateBytes: GIB,
+    });
+    expect(decision.logLine.startsWith('Deduplicated download: streaming the archive from the chunk store (single pass;')).toBe(true);
   });
 });

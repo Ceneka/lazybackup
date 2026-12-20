@@ -132,6 +132,11 @@ export {
 } from './land';
 export {
   materializeChunkedArtifact,
+  planChunkedArtifact,
+  writeChunkedArtifactPlan,
+  type ChunkedArtifactPlan,
+  type OpenChunkedArtifactOptions,
+  type PlanChunkedArtifactOptions,
   type MaterializeChunkedArtifactOptions,
   type MaterializeChunkedArtifactResult,
 } from './materialize';

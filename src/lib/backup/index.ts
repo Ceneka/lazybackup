@@ -31,7 +31,21 @@ import { configHasDedupHistory } from '@/lib/backup/dedup-history';
 import {
   isChunkManifestArtifactPath,
   materializeDedupArtifact,
+  openDedupArtifactSource,
+  stageDedupArtifactSource,
 } from '@/lib/backup/dedup-restore';
+import {
+  isSingleFileRestoreTree,
+  restoreSingleFileLocal,
+  restoreSingleFileToS3,
+  restoreSingleFileToServer,
+} from '@/lib/backup/single-file-restore';
+import {
+  fileRestoreInput,
+  lazyReadable,
+  type RestoreArtifactInput,
+  type RestoreArtifactStreamInput,
+} from '@/lib/backup/restore-input';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
@@ -60,8 +74,14 @@ import {
   restoreDockerVolume,
   restoreDockerVolumeLocal,
 } from '@/lib/docker/volumes';
-import { decryptLocalFile, isAgeEncryptedPath, stripAgeExtension } from '@/lib/crypto/files';
-import { requireDecryptIdentities } from '@/lib/crypto/keys';
+import {
+  ageEncryptedFileName,
+  decryptLocalFile,
+  encryptReadableStream,
+  isAgeEncryptedPath,
+  stripAgeExtension,
+} from '@/lib/crypto/files';
+import { requireDecryptIdentities, requireEncryptRecipients } from '@/lib/crypto/keys';
 import {
   buildDiskSpacePreflightWarning,
   diskSpaceInfo,
@@ -69,6 +89,7 @@ import {
 } from '@/lib/maintenance/disk-space';
 import {
   chooseDedupArchiveMode,
+  chooseDedupRestoreMode,
   DEDUP_ARCHIVE_STAGING_ENV,
   parseDedupArchiveStaging,
   type DedupArchiveModeDecision,
@@ -205,6 +226,7 @@ import { exec, execFile } from 'child_process';
 import { eq } from 'drizzle-orm';
 import * as fs from 'fs/promises';
 import * as os from 'os';
+import { Transform, pipeline as streamPipeline } from 'stream';
 import * as path from 'path';
 import { promisify } from 'util';
 import { parseRsyncOutput } from '../utils/rsync-parser';
@@ -3797,6 +3819,7 @@ async function executeLinkedCopyArchive(
   };
 
   let resolvedTempDir: string | null = null;
+  let resolvedInput: ResolvedRestoreArtifactInput | null = null;
   const tempPaths: string[] = [];
   let destSsh: Awaited<ReturnType<typeof connectToServer>> | null = null;
   let cleanupDestIdentity: (() => Promise<void>) | undefined;
@@ -3816,7 +3839,7 @@ async function executeLinkedCopyArchive(
     // artifactSha256 and decrypts `.age` with the vault when the parent encrypted.
     // The endpoint comes from the parent run's snapshot: `artifactPath` is
     // run-scoped, so a parent edited after that run must not redirect the pull.
-    const resolved = await resolveLocalRestoreArtifact({
+    const parentResolveOptions = {
       artifactPath: parent.parentRun.artifactPath,
       destinationKind: parentDestination.destinationKind,
       destinationS3Profile: parentEndpoints.destinationS3Profile,
@@ -3826,9 +3849,38 @@ async function executeLinkedCopyArchive(
       historyId: parent.parentRun.id,
       enableDedup: parent.parentSnapshot?.enableDedup === true,
       signal,
-    });
-    resolvedTempDir = resolved.tempDir;
-    const archiveName = path.basename(resolved.localPath);
+    };
+    // Deduplicated parent → deduplicated copy: stream the parent's
+    // materialized archive straight into the copy's chunk store (no temp
+    // archive). The copy's landing writes its manifest only after the
+    // verified stream ended, so one pass is enough. A copy without dedup
+    // needs a file for landLocalFileArtifact and keeps staging.
+    let localArchivePath: string | null = null;
+    let parentStream: RestoreArtifactStreamInput | null = null;
+    let archiveName: string;
+    if (
+      useDedup &&
+      isChunkManifestArtifactPath(parent.parentRun.artifactPath, parentResolveOptions.enableDedup)
+    ) {
+      resolvedInput = await resolveRestoreArtifactInput({
+        ...parentResolveOptions,
+        purpose: 'linked copy',
+        streamPasses: "single pass into the copy's chunk store",
+        autoMode: 'stream',
+      });
+      if (resolvedInput.input.kind === 'file') {
+        localArchivePath = resolvedInput.input.path;
+        archiveName = path.basename(localArchivePath);
+      } else {
+        parentStream = resolvedInput.input;
+        archiveName = parentStream.label;
+      }
+    } else {
+      const resolved = await resolveLocalRestoreArtifact(parentResolveOptions);
+      resolvedTempDir = resolved.tempDir;
+      localArchivePath = resolved.localPath;
+      archiveName = path.basename(resolved.localPath);
+    }
 
     const timestamp = formatVersionTimestamp(new Date(), await getAppTimezone());
     const prepared = await prepareBackupDestination(copyConfig, timestamp, {
@@ -3851,8 +3903,27 @@ async function executeLinkedCopyArchive(
     let archiveEncrypted = false;
     if (useDedup) {
       signal.throwIfAborted();
+      let streamedBytes = 0;
+      const stream = parentStream;
       const dedup = await landDedupArtifact({
-        localFilePath: resolved.localPath,
+        ...(stream
+          ? {
+              stream: {
+                open: ({ signal: landSignal }: { signal: AbortSignal }) => {
+                  const counter = new Transform({
+                    transform(chunk: Buffer, _encoding, callback) {
+                      streamedBytes += chunk.length;
+                      callback(null, chunk);
+                    },
+                  });
+                  // pipeline forwards a materialize error into the landing.
+                  streamPipeline(stream.open(landSignal), counter, () => {});
+                  return counter;
+                },
+                bytes: () => streamedBytes,
+              },
+            }
+          : { localFilePath: localArchivePath! }),
         archiveName,
         destinationKind,
         localDestination: prepared.localDestination,
@@ -3878,7 +3949,7 @@ async function executeLinkedCopyArchive(
         hashSource: unchangedSkipEnabled,
         enableEncryption,
         archiveName,
-        localPath: resolved.localPath,
+        localPath: localArchivePath!,
         signal,
       });
       tempPaths.push(...materialized.tmpPaths);
@@ -3972,6 +4043,7 @@ async function executeLinkedCopyArchive(
         buildLinkedCopyLogHeader(linkInfo),
         [
           `Archive: ${materialized?.archiveName ?? archiveName}`,
+          resolvedInput?.modeLog ?? '',
           archiveEncrypted ? 'Encryption: age' : '',
           bandwidthLog,
           sshConnectLog.join('\n'),
@@ -4035,6 +4107,7 @@ async function executeLinkedCopyArchive(
     if (resolvedTempDir) {
       await fs.rm(resolvedTempDir, { recursive: true, force: true }).catch(() => {});
     }
+    await resolvedInput?.dispose();
     for (const p of tempPaths) {
       await fs.rm(p, { recursive: true, force: true }).catch(() => {});
     }
@@ -4253,6 +4326,142 @@ export async function resolveLocalRestoreArtifact(options: {
       await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
     throw error;
+  }
+}
+
+export type ResolvedRestoreArtifactInput = {
+  input: RestoreArtifactInput;
+  /** Temp dir holding a staged/downloaded file (removed by `dispose`). */
+  tempDir: string | null;
+  /** `Deduplicated …: streaming/staging …` line for deduplicated artifacts. */
+  modeLog: string | null;
+  /** Release temp files and the chunk-store source; always call in `finally`. */
+  dispose: () => Promise<void>;
+};
+
+/**
+ * Like {@link resolveLocalRestoreArtifact}, but a deduplicated artifact may be
+ * streamed from its chunk store instead of staged in `os.tmpdir()` (decided
+ * after planning, so no index is read twice; same `DEDUP_ARCHIVE_STAGING`
+ * knob as backups). Non-deduplicated artifacts behave exactly as today as a
+ * `file` input. `decrypt:false` (download) re-encrypts an encrypted manifest
+ * on the fly as `<archive>.age`.
+ */
+export async function resolveRestoreArtifactInput(
+  options: Parameters<typeof resolveLocalRestoreArtifact>[0] & {
+    /** Log subject: `restore` (default), `download`, `linked copy`. */
+    purpose?: string;
+    /** Stream passes named in the log line. */
+    streamPasses?: string;
+    /**
+     * `stream`: in `auto` mode always stream (single-pass consumers whose
+     * output only commits after the stream ended cleanly, e.g. a deduplicated
+     * linked copy). An explicit `DEDUP_ARCHIVE_STAGING` still wins.
+     */
+    autoMode?: 'decide' | 'stream';
+  }
+): Promise<ResolvedRestoreArtifactInput> {
+  options.signal?.throwIfAborted();
+  if (!isChunkManifestArtifactPath(options.artifactPath, options.enableDedup)) {
+    const resolved = await resolveLocalRestoreArtifact(options);
+    return {
+      input: fileRestoreInput(resolved.localPath),
+      tempDir: resolved.tempDir,
+      modeLog: null,
+      dispose: async () => {
+        if (resolved.tempDir) {
+          await fs.rm(resolved.tempDir, { recursive: true, force: true }).catch(() => {});
+        }
+      },
+    };
+  }
+
+  const source = await openDedupArtifactSource({
+    artifactPath: options.artifactPath,
+    destinationKind: options.destinationKind || 'local',
+    destinationS3Profile: options.destinationS3Profile,
+    destinationPeer: options.destinationPeer,
+    destinationServer: options.destinationServer,
+    expectedSha256: options.expectedSha256 ?? null,
+    decrypt: options.decrypt !== false,
+    enableDedup: options.enableDedup,
+    historyId: options.historyId ?? null,
+    signal: options.signal,
+  });
+  let handedOff = false;
+  try {
+    const reencrypt = source.encrypted && options.decrypt === false;
+    const tmpDir = os.tmpdir();
+    const setting = parseDedupArchiveStaging(process.env[DEDUP_ARCHIVE_STAGING_ENV]);
+    const purpose = options.purpose ?? 'restore';
+    const streamPasses = options.streamPasses ?? 'verify pass, then restore pass';
+    let decision: DedupArchiveModeDecision;
+    if (setting === 'auto' && options.autoMode === 'stream') {
+      const reason = 'single pass; nothing is committed before the verified stream ended';
+      decision = {
+        mode: 'stream',
+        reason,
+        logLine: `Deduplicated ${purpose}: streaming the archive from the chunk store (${streamPasses}; no temporary archive; ${reason})`,
+      };
+    } else {
+      const usage = setting === 'auto' ? await diskSpaceInfo(tmpDir).catch(() => null) : null;
+      decision = chooseDedupRestoreMode({
+        setting,
+        tmpFreeBytes: usage?.freeBytes ?? null,
+        // Staging writes the plain archive (plus an `.age` copy for downloads).
+        estimateBytes: source.storedBytes * (reencrypt ? 2 : 1),
+        tmpDir,
+        purpose,
+        streamPasses,
+      });
+    }
+
+    if (decision.mode === 'stage') {
+      handedOff = true;
+      const staged = await stageDedupArtifactSource(source, {
+        artifactPath: options.artifactPath,
+        decrypt: options.decrypt,
+        signal: options.signal,
+      });
+      return {
+        input: fileRestoreInput(staged.localPath),
+        tempDir: staged.tempDir,
+        modeLog: decision.logLine,
+        dispose: async () => {
+          await fs.rm(staged.tempDir, { recursive: true, force: true }).catch(() => {});
+        },
+      };
+    }
+
+    let input: RestoreArtifactStreamInput;
+    if (reencrypt) {
+      const recipients = await requireEncryptRecipients();
+      input = {
+        kind: 'stream',
+        label: ageEncryptedFileName(source.archiveName),
+        size: null,
+        rawSize: null,
+        open: (signal) =>
+          lazyReadable(() => encryptReadableStream(source.open(signal), recipients)),
+      };
+    } else {
+      input = {
+        kind: 'stream',
+        label: source.archiveName,
+        size: source.emittedBytes,
+        rawSize: source.rawSize,
+        open: (signal) => source.open(signal),
+      };
+    }
+    handedOff = true;
+    return {
+      input,
+      tempDir: null,
+      modeLog: decision.logLine,
+      dispose: () => source.dispose(),
+    };
+  } finally {
+    if (!handedOff) await source.dispose();
   }
 }
 
@@ -4626,7 +4835,7 @@ async function restoreDockerVolumeBackupUnlocked(
   signal?.throwIfAborted();
   livePhase('resolving artifact');
   liveLog(`Resolving restore artifact for volume ${targetVolume}…`);
-  const resolvedArtifact = await resolveLocalRestoreArtifact({
+  const resolvedArtifact = await resolveRestoreArtifactInput({
     artifactPath: historyEntry.artifactPath,
     destinationKind: effective.destinationKind,
     destinationS3Profile: endpoints.destinationS3Profile,
@@ -4635,17 +4844,22 @@ async function restoreDockerVolumeBackupUnlocked(
     enableDedup: effective.enableDedup,
     expectedSha256: historyEntry.artifactSha256,
     historyId: historyEntry.id,
+    purpose: 'restore',
+    streamPasses: 'archive check pass, then extract pass',
     signal,
   });
-  const artifactPath = resolvedArtifact.localPath;
-  const downloadTempDir = resolvedArtifact.tempDir;
+  const restoreInput = resolvedArtifact.input;
+  const artifactLogLine =
+    resolvedArtifact.modeLog ??
+    (resolvedArtifact.tempDir ? 'Materialized artifact on this host for restore' : '');
+  if (resolvedArtifact.modeLog) liveLog(resolvedArtifact.modeLog);
 
   try {
     signal?.throwIfAborted();
     if (host.kind === 'local') {
       livePhase('restoring volume');
       liveLog(`Restoring volume ${targetVolume}…`);
-      const restored = await restoreDockerVolumeLocal(targetVolume, artifactPath, {
+      const restored = await restoreDockerVolumeLocal(targetVolume, restoreInput, {
         signal,
       });
       signal?.throwIfAborted();
@@ -4654,7 +4868,7 @@ async function restoreDockerVolumeBackupUnlocked(
         '',
         `Volume: ${targetVolume}`,
         `Artifact: ${historyEntry.artifactPath}`,
-        downloadTempDir ? 'Materialized artifact on this host for restore' : '',
+        artifactLogLine,
         'Transfer: streamed into the volume (no temp copy on disk)',
         restored.stderr?.trim() ? `--- extract stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',
@@ -4691,7 +4905,7 @@ async function restoreDockerVolumeBackupUnlocked(
         restored = await restoreDockerVolume({
           ssh,
           volumeName: targetVolume,
-          inputPath: artifactPath,
+          input: restoreInput,
           target: {
             username: targetServer.username,
             host: targetServer.host,
@@ -4714,7 +4928,7 @@ async function restoreDockerVolumeBackupUnlocked(
         `Volume: ${targetVolume}`,
         `Host: ${targetServer.name} (${targetServer.host})`,
         `Artifact: ${historyEntry.artifactPath}`,
-        downloadTempDir ? 'Materialized artifact on this host for restore' : '',
+        artifactLogLine,
         'Transfer: streamed over SSH (no temp space used on the host)',
         restored.stderr?.trim() ? `--- extract stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',
@@ -4737,9 +4951,7 @@ async function restoreDockerVolumeBackupUnlocked(
     }
     throw translateRestoreWriteError(error, targetVolume);
   } finally {
-    if (downloadTempDir) {
-      await fs.rm(downloadTempDir, { recursive: true, force: true }).catch(() => {});
-    }
+    await resolvedArtifact.dispose();
   }
 }
 
@@ -4880,13 +5092,14 @@ async function restoreDatabaseBackupUnlocked(
       : targetDatabase;
 
   const endpoints = await loadRestoreEndpointRows(config, effective);
-  let downloadTempDir: string | null = null;
+  let resolvedArtifact: ResolvedRestoreArtifactInput | null = null;
 
   try {
     signal?.throwIfAborted();
     livePhase('resolving artifact');
     liveLog(`Resolving restore artifact for database ${targetDatabase}…`);
-    const resolvedArtifact = await resolveLocalRestoreArtifact({
+    const isSqliteRestore = (effective.dbEngine || config.dbEngine) === 'sqlite';
+    resolvedArtifact = await resolveRestoreArtifactInput({
       artifactPath: historyEntry.artifactPath,
       destinationKind: effective.destinationKind,
       destinationS3Profile: endpoints.destinationS3Profile,
@@ -4895,10 +5108,17 @@ async function restoreDatabaseBackupUnlocked(
       enableDedup: effective.enableDedup,
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
+      purpose: 'restore',
+      streamPasses: isSqliteRestore
+        ? 'single pass into a temp file next to the target, renamed only after the size check'
+        : 'gzip verify pass, then load pass',
       signal,
     });
-    const artifactPath = resolvedArtifact.localPath;
-    downloadTempDir = resolvedArtifact.tempDir;
+    const restoreInput = resolvedArtifact.input;
+    const artifactLogLine =
+      resolvedArtifact.modeLog ??
+      (resolvedArtifact.tempDir ? 'Materialized artifact on this host for restore' : '');
+    if (resolvedArtifact.modeLog) liveLog(resolvedArtifact.modeLog);
     signal?.throwIfAborted();
 
     const connection = resolveDbRestoreConnection({
@@ -4925,7 +5145,7 @@ async function restoreDatabaseBackupUnlocked(
     if (host.kind === 'local') {
       livePhase('loading database');
       liveLog(`Restoring database ${dbConn.database} (${dbConn.engine})…`);
-      const restored = await restoreDatabaseLocal(dbConn, artifactPath, { signal });
+      const restored = await restoreDatabaseLocal(dbConn, restoreInput, { signal });
       signal?.throwIfAborted();
       const log = [
         LOG_SECTION.restore,
@@ -4934,7 +5154,7 @@ async function restoreDatabaseBackupUnlocked(
         `Database: ${dbConn.database}`,
         `Client: ${dbConn.client}`,
         `Artifact: ${historyEntry.artifactPath}`,
-        downloadTempDir ? 'Materialized artifact on this host for restore' : '',
+        artifactLogLine,
         restored.stdout?.trim() ? `--- restore stdout ---\n${restored.stdout.trim()}` : '',
         restored.stderr?.trim() ? `--- restore stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',
@@ -4969,7 +5189,7 @@ async function restoreDatabaseBackupUnlocked(
         restored = await restoreDatabaseRemote({
           ssh,
           conn: dbConn,
-          inputPath: artifactPath,
+          input: restoreInput,
           target: {
             username: targetServer.username,
             host: targetServer.host,
@@ -4994,7 +5214,7 @@ async function restoreDatabaseBackupUnlocked(
         `Client: ${dbConn.client}`,
         `Host: ${targetServer.name} (${targetServer.host})`,
         `Artifact: ${historyEntry.artifactPath}`,
-        downloadTempDir ? 'Materialized artifact on this host for restore' : '',
+        artifactLogLine,
         'Transfer: streamed over SSH (no temp archive on the host)',
         restored.stderr?.trim() ? `--- restore stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',
@@ -5011,9 +5231,7 @@ async function restoreDatabaseBackupUnlocked(
   } catch (error) {
     throw translateRestoreWriteError(error, targetDatabase);
   } finally {
-    if (downloadTempDir) {
-      await fs.rm(downloadTempDir, { recursive: true, force: true }).catch(() => {});
-    }
+    await resolvedArtifact?.dispose();
   }
 }
 
@@ -5139,8 +5357,25 @@ async function restorePathBackupUnlocked(
     const treePath = resolvedTree.treePath;
     tempDir = resolvedTree.tempDir;
     signal?.throwIfAborted();
+    // A single-file source restores to the exact target path (its parent is
+    // created, not the target), instead of a directory tree.
+    const singleFile = await isSingleFileRestoreTree(treePath);
+    if (singleFile) transferLines.push('Single-file backup: restored to the exact target path');
 
-    if (host.kind === 'local') {
+    if (host.kind === 'local' && singleFile) {
+      const dest = assertRestorableLocalTarget(targetPath, {
+        protectedPaths: [effective.destinationKind === 'local' ? effective.destinationPath : null],
+      });
+      livePhase('restoring path');
+      liveLog(`Restoring local file ${dest}…`);
+      const copied = await restoreSingleFileLocal(treePath, dest, { signal });
+      signal?.throwIfAborted();
+      transferLines.push(
+        `Local restore: ${treePath} → ${dest}`,
+        copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
+        copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
+      );
+    } else if (host.kind === 'local') {
       const dest = assertRestorableLocalTarget(targetPath, {
         protectedPaths: [effective.destinationKind === 'local' ? effective.destinationPath : null],
       });
@@ -5180,15 +5415,26 @@ async function restorePathBackupUnlocked(
         signal?.throwIfAborted();
         livePhase('restoring path');
         liveLog(`Restoring path to ${targetServer.name}:${serverTargetPath}…`);
-        const push = await pushPathToServer({
-          ssh,
-          server: targetServer,
-          localSource: treePath,
-          remoteDestination: serverTargetPath,
-          keyPath,
-          excludePatterns: [],
-          signal,
-        });
+        const push = singleFile
+          ? await restoreSingleFileToServer({
+              ssh,
+              server: targetServer,
+              file: treePath,
+              target: serverTargetPath,
+              keyPath,
+              ...(await getBackupTransportCapabilities(ssh)),
+              knownHostsPath: ensureKnownHostsFile,
+              signal,
+            })
+          : await pushPathToServer({
+              ssh,
+              server: targetServer,
+              localSource: treePath,
+              remoteDestination: serverTargetPath,
+              keyPath,
+              excludePatterns: [],
+              signal,
+            });
         signal?.throwIfAborted();
         transferLines.push(
           `Remote restore: ${treePath} → ${targetServer.host}:${serverTargetPath}`,
@@ -5213,13 +5459,26 @@ async function restorePathBackupUnlocked(
       livePhase('restoring path');
       liveLog(`Restoring path to s3://${profile.bucket}/${prefix}…`);
       signal?.throwIfAborted();
-      const uploaded = await uploadDirectory(profile, treePath, prefix, { signal });
-      signal?.throwIfAborted();
-      transferLines.push(
-        `S3 restore: ${treePath} → ${formatS3ArtifactPath(profile.bucket, prefix)}`,
-        `Files: ${uploaded.fileCount}`,
-        `Total size: ${uploaded.totalSize} bytes`
-      );
+      if (singleFile) {
+        const uploaded = await restoreSingleFileToS3(profile, treePath, targetPath, {
+          signal,
+          uploadFile,
+        });
+        signal?.throwIfAborted();
+        transferLines.push(
+          `S3 restore: ${treePath} → ${formatS3ArtifactPath(profile.bucket, uploaded.key)}`,
+          'Files: 1',
+          `Total size: ${uploaded.size} bytes`
+        );
+      } else {
+        const uploaded = await uploadDirectory(profile, treePath, prefix, { signal });
+        signal?.throwIfAborted();
+        transferLines.push(
+          `S3 restore: ${treePath} → ${formatS3ArtifactPath(profile.bucket, prefix)}`,
+          `Files: ${uploaded.fileCount}`,
+          `Total size: ${uploaded.totalSize} bytes`
+        );
+      }
     } else {
       throw restoreRequestError(
         `Unsupported restore host kind: ${host.kind}`,

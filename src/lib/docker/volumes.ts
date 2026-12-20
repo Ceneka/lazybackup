@@ -6,6 +6,10 @@ import type { Writable } from 'stream';
 import { promisify } from 'util';
 import { assertSafeTarGzArchiveStreaming } from '@/lib/backup/archive-safety';
 import {
+  restoreInputStreamOptions,
+  type RestoreArtifactInput,
+} from '@/lib/backup/restore-input';
+import {
   ArchiveSelfTestError,
   createArtifactInspector,
   type ArtifactInspection,
@@ -331,12 +335,17 @@ export class DockerVolumeArchiveError extends Error {
  * as "partially restored".
  */
 async function assertSafeDockerVolumeArchive(
-  archivePath: string,
+  input: RestoreArtifactInput,
   signal?: AbortSignal
 ): Promise<void> {
   signal?.throwIfAborted();
   try {
-    await assertSafeTarGzArchiveStreaming(archivePath, { signal });
+    // A stream input is one full pass over the chunk store: the restore only
+    // starts after it ended cleanly (including the final size/content check).
+    await assertSafeTarGzArchiveStreaming(
+      input.kind === 'file' ? input.path : input.open(signal),
+      { signal }
+    );
     signal?.throwIfAborted();
   } catch (error) {
     if (signal?.aborted) throw error;
@@ -356,16 +365,17 @@ async function assertSafeDockerVolumeArchive(
 export async function restoreDockerVolume(options: {
   ssh: SshSession;
   volumeName: string;
-  inputPath: string;
+  /** Local archive file, or a reopenable stream (verify pass, then extract pass). */
+  input: RestoreArtifactInput;
   target: SshCommandTarget;
   signal?: AbortSignal;
   spawnImpl?: StreamSpawn;
 }): Promise<RestoreDockerVolumeResult> {
-  const { ssh, volumeName, inputPath, target } = options;
+  const { ssh, volumeName, input, target } = options;
   assertValidDockerVolumeName(volumeName);
   // Always validate here (not in a caller) so no future caller can skip it.
   options.signal?.throwIfAborted();
-  await assertSafeDockerVolumeArchive(inputPath, options.signal);
+  await assertSafeDockerVolumeArchive(input, options.signal);
   options.signal?.throwIfAborted();
   await assertDockerAvailable(ssh);
 
@@ -373,7 +383,7 @@ export async function restoreDockerVolume(options: {
     const streamed = await streamFileToRemoteCommand({
       ...target,
       remoteCommand: buildRestoreDockerVolumeCommand(volumeName),
-      inputPath,
+      ...restoreInputStreamOptions(input, options.signal),
       signal: options.signal,
       spawnImpl: options.spawnImpl,
     });
@@ -630,7 +640,7 @@ export async function streamDockerVolumeLocal(
 /** Stream a local archive into a named volume on this host (creates it if missing). */
 export async function restoreDockerVolumeLocal(
   volumeName: string,
-  localTarPath: string,
+  input: RestoreArtifactInput,
   options?: {
     runShell?: DockerShellRunner;
     signal?: AbortSignal;
@@ -639,14 +649,14 @@ export async function restoreDockerVolumeLocal(
 ): Promise<{ stderr: string }> {
   assertValidDockerVolumeName(volumeName);
   options?.signal?.throwIfAborted();
-  await assertSafeDockerVolumeArchive(localTarPath, options?.signal);
+  await assertSafeDockerVolumeArchive(input, options?.signal);
   options?.signal?.throwIfAborted();
   await assertLocalDockerAvailable(options?.runShell ?? execLocalSh);
 
   try {
     const streamed = await streamFileToCommandInput({
       argv: ['sh', '-c', buildRestoreDockerVolumeCommand(volumeName)],
-      inputPath: localTarPath,
+      ...restoreInputStreamOptions(input, options?.signal),
       signal: options?.signal,
       spawnImpl: options?.spawnImpl,
       label: 'Docker volume restore',

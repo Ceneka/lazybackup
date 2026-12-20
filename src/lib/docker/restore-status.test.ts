@@ -70,7 +70,7 @@ describe('restoreDockerVolume exit status', () => {
       const error = await restoreDockerVolume({
         ssh: ssh as never,
         volumeName: 'vol',
-        inputPath,
+        input: { kind: 'file', path: inputPath },
         target,
         spawnImpl,
       }).catch((err: unknown) => err);
@@ -104,7 +104,7 @@ describe('restoreDockerVolume archive safety', () => {
         restoreDockerVolume({
           ssh: ssh as never,
           volumeName: 'vol',
-          inputPath,
+          input: { kind: 'file', path: inputPath },
           target,
           signal: controller.signal,
           spawnImpl: () => new FakeChild() as unknown as StreamChildProcess,
@@ -135,7 +135,7 @@ describe('restoreDockerVolume archive safety', () => {
       const error = await restoreDockerVolume({
         ssh: ssh as never,
         volumeName: 'vol',
-        inputPath,
+        input: { kind: 'file', path: inputPath },
         target,
         spawnImpl,
       }).catch((err: unknown) => err);

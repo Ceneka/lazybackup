@@ -1,4 +1,4 @@
-import { loadRestoreEndpointRows, resolveLocalRestoreArtifact } from '@/lib/backup';
+import { loadRestoreEndpointRows, resolveRestoreArtifactInput } from '@/lib/backup';
 import {
   canDownloadBackup,
   contentDispositionAttachment,
@@ -6,6 +6,7 @@ import {
   downloadFilenameForLocalPath,
 } from '@/lib/backup/restore-eligibility';
 import { httpStatusForRestoreError } from '@/lib/backup/restore-errors';
+import type { RestoreArtifactStreamInput } from '@/lib/backup/restore-input';
 import {
   READ_ONLY_DOWNLOAD_DENIED,
   authAllowsWrite,
@@ -60,6 +61,31 @@ function streamFile(
   return new NextResponse(webStream, { headers });
 }
 
+/**
+ * Stream a deduplicated artifact straight from its chunk store (no temp
+ * archive). Backpressure flows through the web-stream bridge; the client
+ * disconnecting cancels the pass, and a failure after the first byte errors
+ * the body so the download fails instead of looking complete.
+ */
+function streamInput(
+  input: RestoreArtifactStreamInput,
+  headers: HeadersInit,
+  signal: AbortSignal,
+  onClose: () => void
+): NextResponse {
+  const nodeStream = input.open(signal);
+  let closed = false;
+  const finish = () => {
+    if (closed) return;
+    closed = true;
+    onClose();
+  };
+  nodeStream.once('close', finish);
+  nodeStream.once('error', finish);
+  const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+  return new NextResponse(webStream, { headers });
+}
+
 // GET /api/history/[id]/download — stream the restore artifact (session)
 export async function GET(
   request: NextRequest,
@@ -67,7 +93,11 @@ export async function GET(
 ) {
   const { id } = await params;
   const cleanupPaths: string[] = [];
+  let disposeResolved: (() => Promise<void>) | null = null;
   const cleanup = async () => {
+    const dispose = disposeResolved;
+    disposeResolved = null;
+    await dispose?.().catch(() => {});
     for (const dir of cleanupPaths) {
       await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
@@ -182,7 +212,7 @@ export async function GET(
       );
     }
 
-    const resolved = await resolveLocalRestoreArtifact({
+    const resolved = await resolveRestoreArtifactInput({
       artifactPath: historyEntry.artifactPath,
       destinationKind: effective.destinationKind,
       destinationS3Profile: endpoints.destinationS3Profile,
@@ -192,11 +222,30 @@ export async function GET(
       expectedSha256: historyEntry.artifactSha256,
       historyId: historyEntry.id,
       decrypt: false,
+      purpose: 'download',
+      streamPasses: 'single pass',
       signal: request.signal,
     });
-    if (resolved.tempDir) cleanupPaths.push(resolved.tempDir);
+    disposeResolved = resolved.dispose;
+    if (resolved.modeLog) console.info(`Download ${id}: ${resolved.modeLog}`);
 
-    let filePath = resolved.localPath;
+    if (resolved.input.kind === 'stream') {
+      const input = resolved.input;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': contentDispositionAttachment(
+          downloadFilenameForLocalPath(input.label, false)
+        ),
+      };
+      // Only when exact (unencrypted manifests); a re-encrypted stream's length
+      // is unknown until it ends.
+      if (input.size != null) headers['Content-Length'] = String(input.size);
+      return streamInput(input, headers, request.signal, () => {
+        void cleanup();
+      });
+    }
+
+    let filePath = resolved.input.path;
     const st = await fs.stat(filePath);
     if (st.isDirectory()) {
       const packed = await packDirectoryTarGz(filePath);

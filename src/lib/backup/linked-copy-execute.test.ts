@@ -305,6 +305,100 @@ describe('executeLinkedCopy', () => {
     expect(stats.logOutput).toContain('Bandwidth limit: 0.5 MB/s');
   });
 
+  test('dedup parent → dedup copy streams with no temp archive and the same content as staging', async () => {
+    const { landChunkedArtifact } = await import('@/lib/dedup/land');
+    const { createLocalChunkStore } = await import('@/lib/dedup/store');
+    const { chunkManifestName, parseChunkManifest } = await import('@/lib/dedup/manifest');
+    const { gzipSync } = await import('zlib');
+    const fsDefault = (await import('fs/promises')).default;
+
+    const parentDest = path.join(tmpRoot, 'parent-db');
+    const archiveName = 'app.sql.gz';
+    const sql = Buffer.from(
+      Array.from({ length: 40_000 }, (_, i) => `INSERT INTO t VALUES (${i}, '${(i * 7919) % 104729}');\n`).join('')
+    );
+    const gzPath = path.join(tmpRoot, archiveName);
+    await fs.writeFile(gzPath, gzipSync(sql));
+    const landed = await landChunkedArtifact({
+      localFilePath: gzPath,
+      archiveName,
+      store: createLocalChunkStore({ baseDir: parentDest }),
+      manifestRelPath: chunkManifestName(archiveName),
+      encryption: null,
+      packTargetBytes: 256 * 1024,
+    });
+    await fs.rm(gzPath);
+    const parentManifestPath = path.join(parentDest, chunkManifestName(archiveName));
+    const parent = parentConfig(parentDest, {
+      sourceType: 'database',
+      dbEngine: 'postgres',
+      dbClient: 'native',
+      dbUser: 'app',
+      sourcePath: 'app',
+      enableDedup: true,
+    });
+    const parentSnapshot = { ...buildRestoreSnapshot(parent), enableDedup: true };
+
+    const runCopy = async (destName: string, staging: string | undefined) => {
+      const prev = process.env.DEDUP_ARCHIVE_STAGING;
+      if (staging === undefined) delete process.env.DEDUP_ARCHIVE_STAGING;
+      else process.env.DEDUP_ARCHIVE_STAGING = staging;
+      const created: string[] = [];
+      const realMkdtemp = fsDefault.mkdtemp;
+      fsDefault.mkdtemp = (async (prefix: string, ...rest: unknown[]) => {
+        created.push(prefix);
+        return (realMkdtemp as (...args: unknown[]) => Promise<string>)(prefix, ...rest);
+      }) as typeof fsDefault.mkdtemp;
+      updateSuccess.mockClear();
+      updateFailure.mockClear();
+      try {
+        const copyDest = path.join(tmpRoot, destName);
+        await executeLinkedCopy(
+          copyConfig({ destinationPath: copyDest, enableDedup: true, sourceType: 'database' }),
+          `hist-${destName}`,
+          {
+            parentConfig: parent,
+            parentSnapshot,
+            parentRun: {
+              id: 'hist-parent-dedup',
+              artifactPath: parentManifestPath,
+              artifactSha256: landed.manifestSha256,
+            },
+          }
+        );
+        expect(updateFailure).not.toHaveBeenCalled();
+        const stats = updateSuccess.mock.calls[0]![1] as { logOutput?: string; artifactPath?: string };
+        const manifest = parseChunkManifest(await fs.readFile(stats.artifactPath!));
+        return { manifest, stats, created, artifactPath: stats.artifactPath! };
+      } finally {
+        fsDefault.mkdtemp = realMkdtemp;
+        if (prev === undefined) delete process.env.DEDUP_ARCHIVE_STAGING;
+        else process.env.DEDUP_ARCHIVE_STAGING = prev;
+      }
+    };
+
+    const streamed = await runCopy('copy-stream', undefined);
+    const staged = await runCopy('copy-stage', 'stage');
+
+    // `lazybackup-dedup-` is the staged archive dir; the copy's own landing
+    // uses `lazybackup-dedup-land-` for its ~2 pack temps in both modes.
+    const stagedArchiveDir = (prefix: string) => path.basename(prefix) === 'lazybackup-dedup-';
+    expect(streamed.created.some(stagedArchiveDir)).toBe(false);
+    expect(staged.created.some(stagedArchiveDir)).toBe(true);
+    expect(streamed.stats.logOutput).toContain(
+      'Deduplicated linked copy: streaming the archive from the chunk store'
+    );
+    expect(staged.stats.logOutput).toContain('Deduplicated linked copy: staging the archive');
+    expect(path.basename(streamed.artifactPath)).toBe(chunkManifestName(archiveName));
+    expect(path.basename(staged.artifactPath)).toBe(chunkManifestName(archiveName));
+    expect(streamed.manifest.chunker).toEqual(staged.manifest.chunker);
+    expect(streamed.manifest.contentSha256).toBe(staged.manifest.contentSha256);
+    expect(streamed.manifest.rawSize).toBe(staged.manifest.rawSize);
+    expect(streamed.manifest.chunks).toEqual(staged.manifest.chunks);
+    const parentManifest = parseChunkManifest(await fs.readFile(parentManifestPath));
+    expect(streamed.manifest.contentSha256).toBe(parentManifest.contentSha256);
+  });
+
   test('an instance parent is skipped with a failed run, never vault-encrypted', async () => {
     const parent = parentConfig(tmpRoot, {
       sourceType: 'lazybackup_instance',

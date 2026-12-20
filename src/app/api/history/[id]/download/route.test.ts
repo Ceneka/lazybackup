@@ -12,6 +12,7 @@ mock.restore();
 type Row = Record<string, unknown> | null;
 let historyFixture: Row = null;
 let captured: Record<string, unknown> | null = null;
+let resolveOverride: ((options: Record<string, unknown>) => Promise<unknown>) | null = null;
 
 const realAuth = await import(`../../../../../lib/auth/index.ts?real=${Date.now()}`);
 
@@ -37,9 +38,15 @@ mock.module('@/lib/db', () => ({
 }));
 
 mock.module('@/lib/backup', () => ({
-  resolveLocalRestoreArtifact: async (options: Record<string, unknown>) => {
+  resolveRestoreArtifactInput: async (options: Record<string, unknown>) => {
     captured = options;
-    return { localPath: options.artifactPath as string, tempDir: null };
+    if (resolveOverride) return resolveOverride(options);
+    return {
+      input: { kind: 'file', path: options.artifactPath as string },
+      tempDir: null,
+      modeLog: null,
+      dispose: async () => {},
+    };
   },
   loadRestoreEndpointRows: async () => ({
     destinationServer: null,
@@ -51,6 +58,13 @@ mock.module('@/lib/backup', () => ({
 }));
 
 const { buildRestoreSnapshot } = await import('@/lib/backup/restore-snapshot');
+const { restoreRequestError } = await import('@/lib/backup/restore-errors');
+const { lazyReadable } = await import('@/lib/backup/restore-input');
+const { encryptReadableStream } = await import('@/lib/crypto/files');
+const { generateAgeKeyPair } = await import('@/lib/crypto/age');
+const age = await import('age-encryption');
+const { Readable } = await import('stream');
+const { gzipSync } = await import('zlib');
 const { GET } = await import('@/app/api/history/[id]/download/route');
 
 function request(id: string): NextRequest {
@@ -167,6 +181,157 @@ describe('GET /api/history/[id]/download', () => {
       expect(captured?.destinationPeer).toBeNull();
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GET /api/history/[id]/download (deduplicated stream mode)', () => {
+  const dedupHistory = (id: string) => ({
+    id,
+    status: 'success',
+    artifactPath: '/backups/app/db.sql.gz.chunks.json',
+    artifactSha256: null,
+    artifactRemoved: false,
+    configSnapshot: null,
+    backupConfig: {
+      sourceType: 'database',
+      sourceKind: 'local',
+      sourcePath: 'app',
+      enableDedup: true,
+      destinationKind: 'local',
+      destinationPath: '/backups/app',
+      destinationServerId: null,
+      destinationServer: null,
+      destinationS3ProfileId: null,
+      destinationS3Profile: null,
+      destinationPeerId: null,
+      destinationPeer: null,
+      serverId: null,
+      server: null,
+      sourceS3ProfileId: null,
+      sourceS3Profile: null,
+    },
+  });
+
+  test('streams the materialized bytes with an exact Content-Length and disposes', async () => {
+    const gz = Buffer.concat([gzipSync(Buffer.from('a'.repeat(5000))), gzipSync(Buffer.from('b'))]);
+    let disposed = 0;
+    historyFixture = dedupHistory('h-stream');
+    resolveOverride = async () => ({
+      input: {
+        kind: 'stream',
+        label: 'db.sql.gz',
+        size: gz.length,
+        rawSize: 5001,
+        open: () => Readable.from([gz.subarray(0, 100), gz.subarray(100)]),
+      },
+      tempDir: null,
+      modeLog: 'Deduplicated download: streaming …',
+      dispose: async () => {
+        disposed += 1;
+      },
+    });
+    try {
+      const res = await GET(request('h-stream'), { params: Promise.resolve({ id: 'h-stream' }) });
+      const body = Buffer.from(await res.arrayBuffer());
+      expect(res.status).toBe(200);
+      expect(body.equals(gz)).toBe(true);
+      expect(res.headers.get('content-length')).toBe(String(gz.length));
+      expect(res.headers.get('content-disposition')).toContain('db.sql.gz');
+      expect(captured?.decrypt).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(disposed).toBe(1);
+    } finally {
+      resolveOverride = null;
+    }
+  });
+
+  test('an encrypted manifest streams as .age that decrypts to the same gzip', async () => {
+    const gz = gzipSync(Buffer.from('secret dump\n'.repeat(10_000)));
+    const { identity, recipient } = await generateAgeKeyPair();
+    historyFixture = dedupHistory('h-age');
+    resolveOverride = async () => ({
+      input: {
+        kind: 'stream',
+        label: 'db.sql.gz.age',
+        size: null,
+        rawSize: null,
+        open: () => lazyReadable(() => encryptReadableStream(Readable.from([gz]), [recipient])),
+      },
+      tempDir: null,
+      modeLog: null,
+      dispose: async () => {},
+    });
+    try {
+      const res = await GET(request('h-age'), { params: Promise.resolve({ id: 'h-age' }) });
+      const body = new Uint8Array(await res.arrayBuffer());
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-length')).toBeNull();
+      expect(res.headers.get('content-disposition')).toContain('db.sql.gz.age');
+      const decrypter = new age.Decrypter();
+      decrypter.addIdentity(identity);
+      const plain = Buffer.from(await decrypter.decrypt(body));
+      expect(plain.equals(gz)).toBe(true);
+    } finally {
+      resolveOverride = null;
+    }
+  });
+
+  test('a planning error keeps the JSON error response', async () => {
+    historyFixture = dedupHistory('h-plan');
+    resolveOverride = async () => {
+      throw restoreRequestError(
+        'Chunk abc referenced by db.sql.gz.chunks.json is missing from local /backups/app',
+        'artifact-missing'
+      );
+    };
+    try {
+      const res = await GET(request('h-plan'), { params: Promise.resolve({ id: 'h-plan' }) });
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      const json = (await res.json()) as { error: string };
+      expect(json.error).toContain('is missing from');
+    } finally {
+      resolveOverride = null;
+    }
+  });
+
+  test('a mid-stream failure errors the body instead of ending it cleanly', async () => {
+    historyFixture = dedupHistory('h-mid');
+    let disposed = 0;
+    resolveOverride = async () => ({
+      input: {
+        kind: 'stream',
+        label: 'db.sql.gz',
+        size: 1_000_000,
+        rawSize: null,
+        open: () => {
+          let sent = false;
+          return new Readable({
+            read() {
+              if (!sent) {
+                sent = true;
+                this.push(Buffer.alloc(1000, 1));
+                return;
+              }
+              this.destroy(new Error('Chunk integrity check failed: chunk x'));
+            },
+          });
+        },
+      },
+      tempDir: null,
+      modeLog: null,
+      dispose: async () => {
+        disposed += 1;
+      },
+    });
+    try {
+      const res = await GET(request('h-mid'), { params: Promise.resolve({ id: 'h-mid' }) });
+      expect(res.status).toBe(200);
+      await expect(res.arrayBuffer()).rejects.toBeDefined();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(disposed).toBe(1);
+    } finally {
+      resolveOverride = null;
     }
   });
 });

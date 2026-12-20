@@ -640,7 +640,7 @@ describe.skipIf(!hasSqlite3)('sqlite live dump', () => {
       expect(packed.archivePath.endsWith('.sqlite.gz')).toBe(true);
       await restoreDatabaseLocal(
         { engine: 'sqlite', client: 'native', user: 'sqlite', database: restored },
-        packed.archivePath
+        { kind: 'file', path: packed.archivePath }
       );
       const { stdout } = await execFileAsync('sqlite3', [restored, 'SELECT x FROM t;']);
       expect(stdout.trim()).toBe('1');

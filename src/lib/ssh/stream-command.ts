@@ -114,6 +114,20 @@ type StreamingRunOptions = {
    */
   outputStream?: Writable;
   inputPath?: string;
+  /**
+   * Already-open stream piped into stdin (mutually exclusive with
+   * `inputPath`); e.g. a deduplicated artifact materialized on the fly. An
+   * error on it kills the command and fails the run with that error.
+   */
+  inputStream?: Readable;
+  /** Label for `inputStream` in error messages. */
+  inputLabel?: string;
+  /**
+   * On an input read failure, only close stdin instead of killing the command
+   * (for commands that refuse an incomplete input on their own and must run
+   * their cleanup). The run still fails with the input error.
+   */
+  keepRunningOnInputError?: boolean;
   /** Small stdin payload (mutually exclusive with `inputPath`). */
   stdinData?: string | Buffer;
   signal?: AbortSignal;
@@ -191,8 +205,12 @@ async function runStreaming(
   if (options.outputPath && options.outputStream) {
     throw new Error(`${options.label} failed: outputPath and outputStream are mutually exclusive`);
   }
+  if (options.inputPath && options.inputStream) {
+    options.inputStream.destroy();
+    throw new Error(`${options.label} failed: inputPath and inputStream are mutually exclusive`);
+  }
   const wantsStdin =
-    Boolean(options.inputPath) || options.stdinData !== undefined;
+    Boolean(options.inputPath || options.inputStream) || options.stdinData !== undefined;
   const wantsStdout = Boolean(options.outputPath || options.outputStream);
   let child: StreamChildProcess;
   try {
@@ -207,6 +225,7 @@ async function runStreaming(
   } catch (error) {
     // A custom spawn implementation may throw synchronously (invalid argv,
     // already-aborted signal).
+    options.inputStream?.destroy();
     throw new Error(`${options.label} failed: ${errorMessage(error)}`);
   }
   child.stderr?.on('data', (chunk: unknown) => stderr.onChunk(chunk));
@@ -248,7 +267,9 @@ async function runStreaming(
   // exists; the bytes are then lost.
   let inputReadError: Error | null = null;
   let outputWriteError: Error | null = null;
-  const input = options.inputPath ? createReadStream(options.inputPath) : null;
+  const input: Readable | null = options.inputPath
+    ? createReadStream(options.inputPath)
+    : (options.inputStream ?? null);
   input?.once('error', (error) => {
     if (!isPipeClosedError(error)) inputReadError = error;
   });
@@ -352,6 +373,7 @@ async function runStreaming(
     // error below names the local cause instead of the SIGTERM it produces.
     task.done.catch(() => {
       if (exited) return;
+      if (task.kind === 'stdin' && options.keepRunningOnInputError && inputReadError) return;
       try {
         child.kill();
       } catch {
@@ -402,7 +424,9 @@ async function runStreaming(
   // Local causes first: our own kill would otherwise mask them with SIGTERM.
   if (byteLimitError) return fail(errorMessage(byteLimitError));
   if (inputReadError) {
-    return fail(`cannot read ${options.inputPath}: ${errorMessage(inputReadError)}`);
+    return fail(
+      `cannot read ${options.inputPath ?? options.inputLabel ?? 'the input stream'}: ${errorMessage(inputReadError)}`
+    );
   }
   if (outputWriteError) {
     return fail(`local write failed: ${errorMessage(outputWriteError)}`);
@@ -503,17 +527,25 @@ export async function streamCommandOutputToStream(options: {
 /** Run `argv` with `inputPath` streamed into its stdin (backpressure-aware). */
 export async function streamFileToCommandInput(options: {
   argv: string[];
-  inputPath: string;
+  /** Exactly one of `inputPath` / `inputStream`. */
+  inputPath?: string;
+  inputStream?: Readable;
+  inputLabel?: string;
+  keepRunningOnInputError?: boolean;
   signal?: AbortSignal;
   spawnImpl?: StreamSpawn;
   label?: string;
 }): Promise<{ stderr: string }> {
   if (!options.argv.length) {
+    options.inputStream?.destroy();
     throw new Error('Command argv is empty');
   }
   const result = await runStreaming({
     argv: options.argv,
     inputPath: options.inputPath,
+    inputStream: options.inputStream,
+    inputLabel: options.inputLabel,
+    keepRunningOnInputError: options.keepRunningOnInputError,
     signal: options.signal,
     spawnImpl: options.spawnImpl,
     label: options.label || 'Command',
@@ -808,15 +840,28 @@ export async function streamCommandOutput(
 export async function streamFileToRemoteCommand(
   options: SshCommandTarget & {
     remoteCommand: string;
-    inputPath: string;
+    /** Exactly one of `inputPath` / `inputStream`. */
+    inputPath?: string;
+    inputStream?: Readable;
+    inputLabel?: string;
+    keepRunningOnInputError?: boolean;
     signal?: AbortSignal;
     spawnImpl?: StreamSpawn;
   }
 ): Promise<{ stderr: string }> {
-  const argv = await buildSshCommandArgv(options, options.remoteCommand);
+  let argv: string[];
+  try {
+    argv = await buildSshCommandArgv(options, options.remoteCommand);
+  } catch (error) {
+    options.inputStream?.destroy();
+    throw error;
+  }
   const result = await runStreaming({
     argv,
     inputPath: options.inputPath,
+    inputStream: options.inputStream,
+    inputLabel: options.inputLabel,
+    keepRunningOnInputError: options.keepRunningOnInputError,
     signal: options.signal,
     spawnImpl: options.spawnImpl,
     label: 'SSH command',

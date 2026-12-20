@@ -84,3 +84,41 @@ export function chooseDedupArchiveMode(options: {
   const reason = `${tmpDir} free ${formatDiskBytes(free)} ≥ ${formatDiskBytes(required)} needed`;
   return { mode: 'stage', reason, logLine: stageLine(reason) };
 }
+
+/**
+ * Pick how a deduplicated restore / download / linked copy reads its archive
+ * (same `DEDUP_ARCHIVE_STAGING` knob as backups, so `stream` forces streaming
+ * in both directions):
+ *
+ * - `stream`: the materialized bytes are read straight from the chunk store
+ *   (restores read it twice: a full verification pass, then the restore pass).
+ * - `stage`: the archive is written to the temp dir first (today's flow, one
+ *   chunk-store read). Only when the temp dir clearly has room for
+ *   `estimateBytes`: the temp bytes the staged flow needs (stored bytes, ×2
+ *   for an encrypted download that writes plain + `.age`).
+ */
+export function chooseDedupRestoreMode(options: {
+  setting: DedupArchiveStagingSetting;
+  tmpFreeBytes: number | null;
+  estimateBytes: number;
+  tmpDir: string;
+  /** Log prefix subject: `restore`, `download`, `linked copy`. */
+  purpose: string;
+  /** Stream passes for the log line, e.g. `verify pass, then restore pass`. */
+  streamPasses: string;
+}): DedupArchiveModeDecision {
+  const decision = chooseDedupArchiveMode({
+    setting: options.setting,
+    tmpFreeBytes: options.tmpFreeBytes,
+    // Restores always know their size; an empty archive needs no staging.
+    estimateBytes: Math.max(1, options.estimateBytes),
+    tmpDir: options.tmpDir,
+    what: 'archive',
+  });
+  const label = `Deduplicated ${options.purpose}`;
+  const logLine =
+    decision.mode === 'stream'
+      ? `${label}: streaming the archive from the chunk store (${options.streamPasses}; no temporary archive; ${decision.reason})`
+      : `${label}: staging the archive in ${options.tmpDir} first (${decision.reason})`;
+  return { ...decision, logLine };
+}

@@ -413,10 +413,10 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   upload in 4 MiB chunks). If any needed pack is not ready, restore/download
   returns HTTP 202 with `Waiting for <friend> to send X of Y packs`; ready
   spools are consumed only once every pack is ready, then a small local temp
-  store materializes the archive exactly like local/S3/SSH destinations
-  (verifying the manifest, chunk hashes and content hash). `decrypt: false`
-  downloads re-encrypt to `<archive>.age`; temp files and consumed spools are
-  removed on success and failure.
+  store materializes (stages or streams) the archive exactly like local/S3/SSH
+  destinations (verifying the manifest, chunk hashes and content hash).
+  `decrypt: false` downloads re-encrypt to `<archive>.age`; temp files and
+  consumed spools are removed on success and failure.
 - **Peer GC:** after the normal history-driven peer retention, when the config
   uses dedup or has dedup history, `gcChunkStore` runs on the peer chunk store
   with `repack: false` (repacking would mean recalling packs) and the usual 1 h
@@ -457,7 +457,32 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   the temp dir); when the listing is unavailable, local/SSH path sources
   stream one full `tar -cf -` instead (full-tar fallback, no staging). S3
   path sources stream changed objects as members too; archive linked copies
-  still stage their archive.
+  into a non-deduplicated destination still stage their archive.
+- **Restore, download and linked copies:** the manifest is planned first
+  (manifest hash, sealed metadata, every chunk resolved to a pack range;
+  missing chunks, unreadable indexes or missing identities fail here, before a
+  byte is read), then the archive is either staged in the temp dir (one read
+  of the chunk store) or **streamed** from it. `DEDUP_ARCHIVE_STAGING` decides
+  as for backups: `auto` stages only when the temp dir has at least
+  max(2 × the stored archive, archive + 1 GiB) free (2 × for an encrypted
+  download, which writes plain + `.age`); one `Deduplicated restore|download|linked copy: …`
+  line names the decision. The stream verifies every chunk before emitting it
+  and holds the last chunk back until the total raw size and `contentSha256`
+  matched, so a failed stream always delivers fewer bytes than the archive.
+  Database (non-SQLite) and Docker volume restores read the stream twice:
+  a complete verification pass (streaming gunzip / tar member check, read to
+  the end), then the load/extract pass; nothing touches the target before the
+  first pass succeeded. SQLite restores use one pass into the temp file next
+  to the target, renamed only when the decompressed size equals the manifest's
+  raw size. Downloads stream with backpressure (`Content-Length` only when
+  exact, i.e. unencrypted; encrypted manifests are re-encrypted on the fly to
+  `<archive>.age`), and an error after the first byte breaks the response.
+  A deduplicated parent copied into a deduplicated destination streams once
+  into the copy's landing (whose manifest is written only after the verified
+  stream ended); the copy's chunker, manifest name and content hash are the
+  same as with staging. Path and Git restores still stage the archive (and the
+  extracted tree). A Bro Space restore still needs its whole packs in a local
+  temp store; only the rebuilt archive is no longer staged.
 - **Single writer:** only one LazyBackup instance may own a destination base
   (the same rule as every other backup). Two instances sharing a base can
   delete each other's packs during GC.

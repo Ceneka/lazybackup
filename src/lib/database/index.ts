@@ -1,6 +1,7 @@
 import { shellSingleQuote } from '@/lib/ssh/rsync';
 import {
   streamCommandOutputToStream,
+  streamFileToCommandInput,
   streamFileToRemoteCommand,
   streamRemoteCommandToFile,
   streamRemoteCommandToStream,
@@ -9,6 +10,12 @@ import {
 } from '@/lib/ssh/stream-command';
 import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
+import {
+  restoreInputStreamOptions,
+  verifyGzipRestoreInput,
+  type RestoreArtifactInput,
+  type RestoreArtifactStreamInput,
+} from '@/lib/backup/restore-input';
 import {
   ArchiveSelfTestError,
   createArtifactInspector,
@@ -550,10 +557,12 @@ export function buildRestoreDatabaseCommand(
  */
 export function buildRestoreDatabaseStreamCommand(
   conn: DatabaseConnection,
-  options?: { passwordFile?: string }
+  options?: { passwordFile?: string; expectedRawBytes?: number | null }
 ): string {
   if (conn.engine === 'sqlite') {
-    return buildRestoreSqliteStreamCommand(conn.database);
+    return buildRestoreSqliteStreamCommand(conn.database, {
+      expectedRawBytes: options?.expectedRawBytes,
+    });
   }
   assertValidDatabaseName(conn.database);
   const restorePart = buildRestoreClientPart(conn, options?.passwordFile);
@@ -844,8 +853,18 @@ export async function packSqliteSnapshotLocal(
  * The decompressed database still needs a temp file next to the target for the
  * atomic rename, so the target host needs free space equal to the database.
  */
-function buildRestoreSqliteScript(dbPath: string, source: string): string {
+function buildRestoreSqliteScript(
+  dbPath: string,
+  source: string,
+  expectedRawBytes?: number | null
+): string {
   assertValidSqlitePath(dbPath);
+  if (
+    expectedRawBytes != null &&
+    (!Number.isSafeInteger(expectedRawBytes) || expectedRawBytes < 0)
+  ) {
+    throw new Error(`Invalid expected SQLite restore size: ${expectedRawBytes}`);
+  }
   const target = dbPath.trim();
   const quotedDb = shellSingleQuote(target);
   const sourceArg = source ? ` ${source}` : '';
@@ -859,10 +878,21 @@ function buildRestoreSqliteScript(dbPath: string, source: string): string {
   // Decompress next to the target and rename only on success. Writing the
   // archive straight over the live file truncates it even when gzip fails
   // halfway, destroying the database the restore was supposed to fix.
+  // A single-pass stream restore also requires the decompressed size to match
+  // the manifest's raw size before the rename: the deduplicated stream holds
+  // its last chunk back until every check passed, so a failed stream that
+  // closed stdin at a gzip member boundary can never look complete.
+  const sizeGate =
+    expectedRawBytes != null
+      ? ` && { sz=$(wc -c < "$tmp" | tr -d ' \t'); [ "$sz" = "${expectedRawBytes}" ] || { echo "lazybackup: restored SQLite stream is incomplete ($sz of ${expectedRawBytes} bytes)" >&2; false; }; }`
+      : '';
   return [
     `${REMOTE_STANDARD_PATH} mkdir -p "$(dirname -- ${quotedDb})"`,
+    // A killed restore (cancel) must not leave the database-sized temp file
+    // next to the target.
+    `&& tmp= && trap '[ -z "$tmp" ] || rm -f "$tmp"; exit 143' HUP INT TERM`,
     `&& tmp=$(mktemp ${tempTemplate})`,
-    `&& { gzip -dc${sourceArg} > "$tmp" && mv -f "$tmp" ${quotedDb} && rm -f ${staleSidecars}; ec=$?`,
+    `&& { gzip -dc${sourceArg} > "$tmp"${sizeGate} && mv -f "$tmp" ${quotedDb} && rm -f ${staleSidecars}; ec=$?`,
     `; [ "$ec" -eq 0 ] || rm -f "$tmp"; exit "$ec"; }`,
   ].join(' ');
 }
@@ -871,9 +901,15 @@ export function buildRestoreSqliteCommand(dbPath: string, archiveFilePath: strin
   return buildRestoreSqliteScript(dbPath, shellSingleQuote(archiveFilePath));
 }
 
-/** Restore SQLite from a gzip stream on stdin (temp snapshot next to target). */
-export function buildRestoreSqliteStreamCommand(dbPath: string): string {
-  return buildRestoreSqliteScript(dbPath, '');
+/**
+ * Restore SQLite from a gzip stream on stdin (temp snapshot next to target).
+ * `expectedRawBytes` (decompressed size) gates the rename when known.
+ */
+export function buildRestoreSqliteStreamCommand(
+  dbPath: string,
+  options?: { expectedRawBytes?: number | null }
+): string {
+  return buildRestoreSqliteScript(dbPath, '', options?.expectedRawBytes);
 }
 
 export function buildSqliteTestCommand(dbPath: string): string {
@@ -1521,10 +1557,14 @@ export async function streamDatabaseDumpRemote(options: {
 
 export async function restoreDatabaseLocal(
   conn: DatabaseConnection,
-  archiveFilePath: string,
-  options?: { signal?: AbortSignal }
+  input: RestoreArtifactInput,
+  options?: { signal?: AbortSignal; spawnImpl?: StreamSpawn }
 ): Promise<{ stdout: string; stderr: string }> {
   options?.signal?.throwIfAborted();
+  if (input.kind === 'stream') {
+    return restoreDatabaseLocalFromStream(conn, input, options);
+  }
+  const archiveFilePath = input.path;
   if (conn.engine === 'sqlite') {
     const cmd = buildRestoreDatabaseCommand(conn, archiveFilePath);
     const result = await runArgv(
@@ -1572,6 +1612,79 @@ export async function restoreDatabaseLocal(
 }
 
 /**
+ * Local restore from a reopenable stream (deduplicated artifact, no staged
+ * archive). Non-SQLite: one full gunzip verification pass, then the load pass
+ * through the same status-checked pipeline as remote restores (password via a
+ * 0600 file). SQLite: one pass into the temp file next to the target, renamed
+ * only when the decompressed size matches the manifest's raw size.
+ */
+async function restoreDatabaseLocalFromStream(
+  conn: DatabaseConnection,
+  input: RestoreArtifactStreamInput,
+  options?: { signal?: AbortSignal; spawnImpl?: StreamSpawn }
+): Promise<{ stdout: string; stderr: string }> {
+  const signal = options?.signal;
+  try {
+    if (conn.engine === 'sqlite' && input.rawSize == null) {
+      // No commit gate available: verify the whole stream first.
+      await verifyGzipStreamInput(input, signal);
+    } else if (conn.engine !== 'sqlite') {
+      await verifyGzipStreamInput(input, signal);
+    }
+    signal?.throwIfAborted();
+    const run = (command: string) =>
+      streamFileToCommandInput({
+        argv: ['/bin/sh', '-c', command],
+        ...restoreInputStreamOptions(input, signal),
+        signal,
+        spawnImpl: options?.spawnImpl,
+        label: 'Database restore',
+        // SQLite: closing stdin is enough (the size gate refuses the rename and
+        // the script removes its temp file); killing could race the cleanup.
+        keepRunningOnInputError: conn.engine === 'sqlite',
+      });
+    const streamed =
+      conn.engine === 'sqlite'
+        ? await run(
+            buildRestoreDatabaseStreamCommand(conn, { expectedRawBytes: input.rawSize })
+          )
+        : await withLocalPasswordFile(conn, (passwordFile) =>
+            run(buildRestoreDatabaseStreamCommand(conn, { passwordFile }))
+          );
+    return { stdout: '', stderr: streamed.stderr };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new Error(
+      `Failed to restore database ${conn.database}: ${
+        error instanceof Error ? error.message : 'Command failed'
+      }`
+    );
+  }
+}
+
+/**
+ * Verification pass over a stream input: full streaming gunzip (concatenated
+ * members accepted) read to the end, so the chunk store's final size/content
+ * check also ran. Nothing has touched the target yet.
+ */
+async function verifyGzipStreamInput(
+  input: RestoreArtifactStreamInput,
+  signal?: AbortSignal
+): Promise<void> {
+  try {
+    await verifyGzipRestoreInput(input, signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw new Error(
+      `archive failed the gzip integrity check: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+  signal?.throwIfAborted();
+}
+
+/**
  * Fail early when a local dump is not a complete gzip. `gzip` is already a
  * dependency of local database restores; if the binary is missing, skip the
  * pre-check (the streamed remote command still propagates decompressor errors).
@@ -1605,26 +1718,33 @@ async function assertLocalGzipArchive(
 export async function restoreDatabaseRemote(options: {
   ssh: SshSession;
   conn: DatabaseConnection;
-  inputPath: string;
+  /** Local dump file, or a reopenable stream (verify pass, then load pass). */
+  input: RestoreArtifactInput;
   target: SshCommandTarget;
   signal?: AbortSignal;
   spawnImpl?: StreamSpawn;
 }): Promise<{ stderr: string }> {
-  const { ssh, conn, inputPath, target } = options;
+  const { ssh, conn, input, target } = options;
   try {
     options.signal?.throwIfAborted();
-    if (conn.engine !== 'sqlite') {
-      await assertLocalGzipArchive(inputPath, options.signal);
-      options.signal?.throwIfAborted();
+    if (input.kind === 'file') {
+      if (conn.engine !== 'sqlite') {
+        await assertLocalGzipArchive(input.path, options.signal);
+        options.signal?.throwIfAborted();
+      }
+    } else if (conn.engine !== 'sqlite' || input.rawSize == null) {
+      await verifyGzipStreamInput(input, options.signal);
     }
+    const expectedRawBytes = input.kind === 'stream' ? input.rawSize : null;
     const streamed =
       conn.engine === 'sqlite'
         ? await streamFileToRemoteCommand({
             ...target,
-            remoteCommand: buildRestoreDatabaseStreamCommand(conn),
-            inputPath,
+            remoteCommand: buildRestoreDatabaseStreamCommand(conn, { expectedRawBytes }),
+            ...restoreInputStreamOptions(input, options.signal),
             signal: options.signal,
             spawnImpl: options.spawnImpl,
+            keepRunningOnInputError: input.kind === 'stream',
           })
         : await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
             const remoteCommand = buildRestoreDatabaseStreamCommand(conn, {
@@ -1633,7 +1753,7 @@ export async function restoreDatabaseRemote(options: {
             return streamFileToRemoteCommand({
               ...target,
               remoteCommand,
-              inputPath,
+              ...restoreInputStreamOptions(input, options.signal),
               signal: options.signal,
               spawnImpl: options.spawnImpl,
             });

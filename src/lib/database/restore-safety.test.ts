@@ -54,7 +54,7 @@ describe('sqlite restore is not atomic today', () => {
       await fs.writeFile(liveDb, precious);
       await writeTruncatedGzip(corrupt);
 
-      await expect(restoreDatabaseLocal(sqliteConn(liveDb), corrupt)).rejects.toThrow();
+      await expect(restoreDatabaseLocal(sqliteConn(liveDb), { kind: 'file', path: corrupt })).rejects.toThrow();
 
       // The failed restore must leave the original database untouched.
       const after = await fs.readFile(liveDb, 'utf8');
@@ -150,7 +150,7 @@ describe('remote restore exit status', () => {
         restoreDatabaseRemote({
           ssh: ssh as never,
           conn: postgresConn(),
-          inputPath: archivePath,
+          input: { kind: 'file', path: archivePath },
           target: {
             username: 'deploy',
             host: '10.0.0.5',
@@ -189,7 +189,7 @@ describe('remote restore exit status', () => {
         restoreDatabaseRemote({
           ssh: ssh as never,
           conn: postgresConn(),
-          inputPath: archivePath,
+          input: { kind: 'file', path: archivePath },
           target: {
             username: 'deploy',
             host: '10.0.0.5',
@@ -233,7 +233,7 @@ describe('remote restore exit status', () => {
       const result = await restoreDatabaseRemote({
         ssh: ssh as never,
         conn: postgresConn(),
-        inputPath: archivePath,
+        input: { kind: 'file', path: archivePath },
         target: {
           username: 'deploy',
           host: '10.0.0.5',
