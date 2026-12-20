@@ -33,6 +33,7 @@ import { pipeline } from 'stream/promises';
 import { gunzipSync } from 'zlib';
 import { encryptLocalFile } from '@/lib/crypto/files';
 import { CHUNKER_TAR_MEMBER_V1 } from './chunker';
+import { ChunkTable, NO_VALUE, createParseGarbageHint } from './chunk-table';
 import { mapWithConcurrency } from './concurrency';
 import {
   MAX_MANIFEST_BYTES,
@@ -40,7 +41,9 @@ import {
   assertSafeManifestRelPath,
   parseChunkManifest,
   parseSealedChunkMetadata,
+  summarizeChunkManifest,
   type ChunkManifest,
+  type ChunkManifestSummary,
 } from './manifest';
 import {
   MAX_INDEX_BYTES,
@@ -48,7 +51,6 @@ import {
   isSafeIndexName,
   packIdFromIndexName,
   parseChunkIndex,
-  type ChunkIndex,
 } from './pack-index';
 import {
   ChunkMissingError,
@@ -81,7 +83,8 @@ export type OpenChunkedArtifactOptions = {
 };
 
 export type ChunkedArtifactPlan = {
-  manifest: ChunkManifest;
+  /** The manifest without its chunk list (the plan keeps compact ids instead). */
+  manifest: ChunkManifestSummary;
   archiveName: string;
   encrypted: boolean;
   /** Plaintext bytes after gunzip (sealed for encrypted manifests). */
@@ -104,21 +107,42 @@ export type MaterializeChunkedArtifactOptions = PlanChunkedArtifactOptions & {
 export type MaterializeChunkedArtifactResult = {
   localPath: string;
   archiveName: string;
-  manifest: ChunkManifest;
+  manifest: ChunkManifestSummary;
 };
-
-type ChunkLocation = { packId: string; offset: number; length: number };
 
 type UnreadableIndex = { name: string; error: string };
 
-type PlannedBlob = { id: string; offsetInRange: number; length: number };
+// Chunk table columns of a plan: one entry per unique manifest chunk id.
+/** Sorted position of the first index (in name order) holding the chunk, or NO_VALUE. */
+const COL_INDEX = 0;
+const COL_OFFSET = 1;
+const COL_LENGTH = 2;
 
-type PlannedRange = {
-  packId: string;
-  offset: number;
-  length: number;
-  blobs: PlannedBlob[];
+/**
+ * Compact plan: unique ids + locations in `table`, the manifest order as
+ * entry numbers, and merged pack ranges as typed columns. Range `r` covers
+ * manifest positions `first[r]..end[r]-1`, consecutive blobs of one pack.
+ */
+type PlannedChunks = {
+  table: ChunkTable;
+  /** Table entry of each manifest position. */
+  positions: Uint32Array;
+  /** Pack id of each sorted index position. */
+  indexPackIds: string[];
+  rangeCount: number;
+  rangeIndex: Uint32Array;
+  rangeOffset: Uint32Array;
+  rangeLength: Uint32Array;
+  rangeFirst: Uint32Array;
+  rangeEnd: Uint32Array;
 };
+
+function growUint32(array: Uint32Array<ArrayBuffer>, minLength: number): Uint32Array<ArrayBuffer> {
+  if (array.length >= minLength) return array;
+  const next = new Uint32Array(Math.max(minLength, array.length * 2));
+  next.set(array);
+  return next;
+}
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -139,35 +163,22 @@ async function decryptAgeBytes(
 }
 
 /**
- * Read + verify the manifest and resolve every chunk to a pack range. Throws
- * every planning error (missing chunk, unreadable index, missing identities,
- * invalid manifest) before any byte is emitted.
+ * Parse the verified manifest bytes, unseal encrypted metadata and fold the
+ * chunk list into a table (unique ids, locations unresolved) plus the manifest
+ * order as entry numbers. The parsed id strings die with this call.
  */
-export async function planChunkedArtifact(
-  options: PlanChunkedArtifactOptions
-): Promise<ChunkedArtifactPlan> {
-  const { store, manifestRelPath, expectedManifestSha256, identities } = options;
-  options.signal?.throwIfAborted();
-  assertSafeManifestRelPath(manifestRelPath);
-
-  const manifestBytes =
-    options.manifestBytes ??
-    (await store.readManifest(manifestRelPath, options.signal));
-  if (manifestBytes.byteLength > MAX_MANIFEST_BYTES) {
-    throw new Error(
-      `Chunk manifest ${manifestRelPath} exceeds maximum size of ${MAX_MANIFEST_BYTES} bytes`
-    );
-  }
-  const actualManifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
-  if (expectedManifestSha256 != null) {
-    const expected = expectedManifestSha256.trim().toLowerCase();
-    if (expected !== actualManifestSha256) {
-      throw new Error(
-        `Chunk manifest integrity check failed for ${manifestRelPath}: expected sha256 ${expected}, got ${actualManifestSha256}`
-      );
-    }
-  }
-
+async function loadPlanManifest(
+  manifestBytes: Uint8Array,
+  manifestRelPath: string,
+  identities: string[] | undefined
+): Promise<{
+  summary: ChunkManifestSummary;
+  encrypted: boolean;
+  expectedContentSha256: string;
+  expectedRawSize: number;
+  table: ChunkTable;
+  positions: Uint32Array;
+}> {
   let manifest: ChunkManifest;
   try {
     manifest = parseChunkManifest(manifestBytes);
@@ -210,12 +221,72 @@ export async function planChunkedArtifact(
     expectedRawSize = manifest.rawSize!;
   }
 
+  const chunkCount = manifest.chunks.length;
+  const table = new ChunkTable({
+    u32Columns: [NO_VALUE, 0, 0],
+    expectedEntries: chunkCount,
+  });
+  const positions = new Uint32Array(chunkCount);
+  for (let position = 0; position < chunkCount; position += 1) {
+    positions[position] = table.insertHex(manifest.chunks[position]!);
+  }
+  return {
+    summary: summarizeChunkManifest(manifest),
+    encrypted,
+    expectedContentSha256,
+    expectedRawSize,
+    table,
+    positions,
+  };
+}
+
+/**
+ * Read + verify the manifest and resolve every chunk to a pack range. Throws
+ * every planning error (missing chunk, unreadable index, missing identities,
+ * invalid manifest) before any byte is emitted.
+ */
+export async function planChunkedArtifact(
+  options: PlanChunkedArtifactOptions
+): Promise<ChunkedArtifactPlan> {
+  const { store, manifestRelPath, expectedManifestSha256, identities } = options;
+  options.signal?.throwIfAborted();
+  assertSafeManifestRelPath(manifestRelPath);
+
+  const manifestBytes =
+    options.manifestBytes ??
+    (await store.readManifest(manifestRelPath, options.signal));
+  if (manifestBytes.byteLength > MAX_MANIFEST_BYTES) {
+    throw new Error(
+      `Chunk manifest ${manifestRelPath} exceeds maximum size of ${MAX_MANIFEST_BYTES} bytes`
+    );
+  }
+  const actualManifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
+  if (expectedManifestSha256 != null) {
+    const expected = expectedManifestSha256.trim().toLowerCase();
+    if (expected !== actualManifestSha256) {
+      throw new Error(
+        `Chunk manifest integrity check failed for ${manifestRelPath}: expected sha256 ${expected}, got ${actualManifestSha256}`
+      );
+    }
+  }
+
+  // The manifest's hex ids are folded into a compact table inside the helper
+  // and dropped: the plan never keeps one string per chunk.
+  const {
+    summary,
+    encrypted,
+    expectedContentSha256,
+    expectedRawSize,
+    table,
+    positions,
+  } = await loadPlanManifest(manifestBytes, manifestRelPath, identities);
+  const chunkCount = positions.length;
+  const garbageHint = createParseGarbageHint();
+  garbageHint(manifestBytes.byteLength);
+
   // Resolve chunk ids to pack ranges through the indexes of this manifest's
   // mode. Unreadable indexes are tolerated unless an id ends up unresolved.
-  const manifestIdSet = new Set(manifest.chunks);
-  const locations = new Map<string, ChunkLocation>();
-  const unreadable: UnreadableIndex[] = [];
-
+  // Index workers fill locations right after parsing and keep nothing else.
   const [packs, indexes] = await Promise.all([
     store.listPacks(options.signal),
     store.listIndexes(options.signal),
@@ -226,17 +297,15 @@ export async function planChunkedArtifact(
     .filter((info) => isSafeIndexName(info.name) && isEncryptedIndexName(info.name) === encrypted)
     .slice()
     .sort((a, b) => a.name.localeCompare(b.name));
+  const indexPackIds = relevantIndexes.map((info) => packIdFromIndexName(info.name)!);
 
-  type IndexOutcome =
-    | { ok: true; packId: string; index: ChunkIndex }
-    | { ok: false; name: string; error: string };
   const outcomes = await mapWithConcurrency(
     relevantIndexes,
     INDEX_READ_CONCURRENCY,
-    async (info): Promise<IndexOutcome> => {
+    async (info, position): Promise<UnreadableIndex | null> => {
       options.signal?.throwIfAborted();
       const name = info.name;
-      const packId = packIdFromIndexName(name)!;
+      const packId = indexPackIds[position]!;
       try {
         if (!packById.has(packId)) {
           throw new Error(`pack ${packId}.pack is missing`);
@@ -272,32 +341,36 @@ export async function planChunkedArtifact(
           },
           options.signal
         );
-        return { ok: true, packId, index };
+        garbageHint(info.size);
+        // First index in name order wins, whatever order the workers finish in.
+        for (const [id, offset, length] of index.chunks) {
+          const entry = table.findHex(id);
+          if (entry < 0) continue;
+          const current = table.getU32(COL_INDEX, entry);
+          if (current !== NO_VALUE && current < position) continue;
+          table.setU32(COL_INDEX, entry, position);
+          table.setU32(COL_OFFSET, entry, offset);
+          table.setU32(COL_LENGTH, entry, length);
+        }
+        return null;
       } catch (error) {
         if (options.signal?.aborted) throw error;
-        return { ok: false, name, error: describeError(error) };
+        return { name, error: describeError(error) };
       }
     }
   );
+  const unreadable: UnreadableIndex[] = outcomes.filter(
+    (outcome): outcome is UnreadableIndex => outcome !== null
+  );
 
-  for (const outcome of outcomes) {
-    if (!outcome.ok) {
-      unreadable.push({ name: outcome.name, error: outcome.error });
-      continue;
-    }
-    for (const [id, offset, length] of outcome.index.chunks) {
-      if (!manifestIdSet.has(id) || locations.has(id)) continue;
-      locations.set(id, { packId: outcome.packId, offset, length });
-    }
-  }
-
-  const missingId = manifest.chunks.find((id) => !locations.has(id));
-  if (missingId) {
-    let message = chunkMissingMessage(missingId, manifestRelPath, store.label);
+  for (let position = 0; position < chunkCount; position += 1) {
+    const entry = positions[position]!;
+    if (table.getU32(COL_INDEX, entry) !== NO_VALUE) continue;
+    let message = chunkMissingMessage(table.keyHex(entry), manifestRelPath, store.label);
     if (unreadable.length > 0) {
       const details = unreadable
         .slice(0, 3)
-        .map((entry) => `${entry.name}: ${entry.error}`)
+        .map((item) => `${item.name}: ${item.error}`)
         .join('; ');
       const suffix =
         unreadable.length > 3 ? `; … (${unreadable.length - 3} more)` : '';
@@ -306,33 +379,55 @@ export async function planChunkedArtifact(
     throw new Error(message);
   }
 
-  const ranges: PlannedRange[] = [];
+  let rangeIndex = new Uint32Array(Math.min(chunkCount, 1024));
+  let rangeOffset = new Uint32Array(rangeIndex.length);
+  let rangeLength = new Uint32Array(rangeIndex.length);
+  let rangeFirst = new Uint32Array(rangeIndex.length);
+  let rangeEnd = new Uint32Array(rangeIndex.length);
+  let rangeCount = 0;
   let storedBytes = 0;
-  for (const id of manifest.chunks) {
-    const loc = locations.get(id)!;
-    storedBytes += loc.length;
-    const last = ranges[ranges.length - 1];
+  for (let position = 0; position < chunkCount; position += 1) {
+    const entry = positions[position]!;
+    const index = table.getU32(COL_INDEX, entry);
+    const offset = table.getU32(COL_OFFSET, entry);
+    const length = table.getU32(COL_LENGTH, entry);
+    storedBytes += length;
+    const last = rangeCount - 1;
     if (
-      last &&
-      last.packId === loc.packId &&
-      loc.offset === last.offset + last.length &&
-      last.length + loc.length <= MAX_READ_RANGE_BYTES
+      last >= 0 &&
+      rangeIndex[last] === index &&
+      offset === rangeOffset[last]! + rangeLength[last]! &&
+      rangeLength[last]! + length <= MAX_READ_RANGE_BYTES
     ) {
-      last.blobs.push({
-        id,
-        offsetInRange: last.length,
-        length: loc.length,
-      });
-      last.length += loc.length;
-    } else {
-      ranges.push({
-        packId: loc.packId,
-        offset: loc.offset,
-        length: loc.length,
-        blobs: [{ id, offsetInRange: 0, length: loc.length }],
-      });
+      rangeLength[last] = rangeLength[last]! + length;
+      rangeEnd[last] = position + 1;
+      continue;
     }
+    if (rangeCount === rangeIndex.length) {
+      rangeIndex = growUint32(rangeIndex, rangeCount + 1);
+      rangeOffset = growUint32(rangeOffset, rangeCount + 1);
+      rangeLength = growUint32(rangeLength, rangeCount + 1);
+      rangeFirst = growUint32(rangeFirst, rangeCount + 1);
+      rangeEnd = growUint32(rangeEnd, rangeCount + 1);
+    }
+    rangeIndex[rangeCount] = index;
+    rangeOffset[rangeCount] = offset;
+    rangeLength[rangeCount] = length;
+    rangeFirst[rangeCount] = position;
+    rangeEnd[rangeCount] = position + 1;
+    rangeCount += 1;
   }
+  const planned: PlannedChunks = {
+    table,
+    positions,
+    indexPackIds,
+    rangeCount,
+    rangeIndex: rangeIndex.subarray(0, rangeCount),
+    rangeOffset: rangeOffset.subarray(0, rangeCount),
+    rangeLength: rangeLength.subarray(0, rangeCount),
+    rangeFirst: rangeFirst.subarray(0, rangeCount),
+    rangeEnd: rangeEnd.subarray(0, rangeCount),
+  };
 
   const concurrency = Math.max(
     1,
@@ -342,9 +437,9 @@ export async function planChunkedArtifact(
   const open = (openOptions?: OpenChunkedArtifactOptions): Readable =>
     openPlannedStream({
       store,
-      manifest,
+      manifest: summary,
       manifestRelPath,
-      ranges,
+      planned,
       encrypted,
       identities,
       expectedRawSize,
@@ -355,8 +450,8 @@ export async function planChunkedArtifact(
     });
 
   return {
-    manifest,
-    archiveName: manifest.archive,
+    manifest: summary,
+    archiveName: summary.archive,
     encrypted,
     rawSize: expectedRawSize,
     contentSha256: expectedContentSha256,
@@ -368,9 +463,9 @@ export async function planChunkedArtifact(
 
 function openPlannedStream(ctx: {
   store: ChunkStore;
-  manifest: ChunkManifest;
+  manifest: ChunkManifestSummary;
   manifestRelPath: string;
-  ranges: PlannedRange[];
+  planned: PlannedChunks;
   encrypted: boolean;
   identities?: string[];
   expectedRawSize: number;
@@ -383,13 +478,14 @@ function openPlannedStream(ctx: {
     store,
     manifest,
     manifestRelPath,
-    ranges,
+    planned,
     encrypted,
     identities,
     expectedRawSize,
     expectedContentSha256,
     concurrency,
   } = ctx;
+  const { table, positions, indexPackIds } = planned;
   const memberChunker = manifest.chunker.algorithm === CHUNKER_TAR_MEMBER_V1.algorithm;
   // Internal controller: aborts in-flight range reads when the consumer
   // destroys the stream or the caller's signal fires.
@@ -448,11 +544,13 @@ function openPlannedStream(ctx: {
     // Held back until the final size/content checks pass (see file header).
     let heldBack: Buffer | null = null;
 
-    const processChunk = async (id: string, bytes: Uint8Array): Promise<void> => {
+    const processChunk = async (entry: number, bytes: Uint8Array): Promise<void> => {
       throwIfStopped();
+      // Hex only for messages: the plan keeps binary ids.
+      const id = (): string => table.keyHex(entry);
       if (bytes.byteLength > MAX_STORED_CHUNK_BYTES) {
         throw new Error(
-          `Chunk integrity check failed: stored chunk ${id} in ${manifestRelPath} is too large (${bytes.byteLength} bytes; limit ${MAX_STORED_CHUNK_BYTES})`
+          `Chunk integrity check failed: stored chunk ${id()} in ${manifestRelPath} is too large (${bytes.byteLength} bytes; limit ${MAX_STORED_CHUNK_BYTES})`
         );
       }
       let gzipBytes: Buffer;
@@ -461,7 +559,7 @@ function openPlannedStream(ctx: {
           gzipBytes = await decryptAgeBytes(bytes, identities!);
         } catch (error) {
           throw new Error(
-            `Chunk integrity check failed: chunk ${id} in ${manifestRelPath} could not be decrypted: ${describeError(error)}`
+            `Chunk integrity check failed: chunk ${id()} in ${manifestRelPath} could not be decrypted: ${describeError(error)}`
           );
         }
       } else {
@@ -471,7 +569,7 @@ function openPlannedStream(ctx: {
       const remainingRaw = expectedRawSize - totalRawBytes;
       if (remainingRaw <= 0) {
         throw new Error(
-          `Chunked artifact integrity check failed for ${manifestRelPath}: chunk ${id} exceeds expected raw size ${expectedRawSize}`
+          `Chunked artifact integrity check failed for ${manifestRelPath}: chunk ${id()} exceeds expected raw size ${expectedRawSize}`
         );
       }
       const maxOutputLength = Math.min(manifest.chunker.max, remainingRaw);
@@ -480,7 +578,7 @@ function openPlannedStream(ctx: {
         rawBytes = gunzipSync(gzipBytes, { maxOutputLength });
       } catch (error) {
         throw new Error(
-          `Chunk integrity check failed: chunk ${id} in ${manifestRelPath} is not a valid gzip member within the size limit: ${describeError(error)}`
+          `Chunk integrity check failed: chunk ${id()} in ${manifestRelPath} is not a valid gzip member within the size limit: ${describeError(error)}`
         );
       }
 
@@ -488,16 +586,16 @@ function openPlannedStream(ctx: {
       if (!encrypted || memberChunker) {
         rawDigest = createHash('sha256').update(rawBytes).digest();
       }
-      if (!encrypted && rawDigest!.toString('hex') !== id) {
+      if (!encrypted && !table.keyEqualsBytes(entry, rawDigest!)) {
         throw new Error(
-          `Chunk integrity check failed: chunk ${id} in ${manifestRelPath} does not match its sha256 (${rawDigest!.toString('hex')})`
+          `Chunk integrity check failed: chunk ${id()} in ${manifestRelPath} does not match its sha256 (${rawDigest!.toString('hex')})`
         );
       }
 
       const chunkLength = rawBytes.length;
       if (totalRawBytes + chunkLength > expectedRawSize) {
         throw new Error(
-          `Chunked artifact integrity check failed for ${manifestRelPath}: chunk ${id} exceeds expected raw size ${expectedRawSize}`
+          `Chunked artifact integrity check failed for ${manifestRelPath}: chunk ${id()} exceeds expected raw size ${expectedRawSize}`
         );
       }
       if (memberChunker) {
@@ -517,22 +615,24 @@ function openPlannedStream(ctx: {
 
     const startRead = (index: number) => {
       if (prefetched.has(index)) return;
-      const range = ranges[index]!;
+      const packId = indexPackIds[planned.rangeIndex[index]!]!;
+      const rangeOffset = planned.rangeOffset[index]!;
+      const rangeLength = planned.rangeLength[index]!;
       const promise = Promise.resolve().then(async () => {
         const results = await store.readPackRanges(
-          range.packId,
-          [{ offset: range.offset, length: range.length }],
+          packId,
+          [{ offset: rangeOffset, length: rangeLength }],
           signal
         );
         if (results.length !== 1) {
           throw new Error(
-            `Chunk integrity check failed: pack ${range.packId} range ${range.offset}+${range.length} returned ${results.length} ranges`
+            `Chunk integrity check failed: pack ${packId} range ${rangeOffset}+${rangeLength} returned ${results.length} ranges`
           );
         }
         const bytes = results[0]!;
-        if (bytes.byteLength !== range.length) {
+        if (bytes.byteLength !== rangeLength) {
           throw new Error(
-            `Chunk integrity check failed: pack ${range.packId} range ${range.offset}+${range.length} returned ${bytes.byteLength} bytes (expected ${range.length})`
+            `Chunk integrity check failed: pack ${packId} range ${rangeOffset}+${rangeLength} returned ${bytes.byteLength} bytes (expected ${rangeLength})`
           );
         }
         return bytes;
@@ -544,11 +644,15 @@ function openPlannedStream(ctx: {
     };
 
     try {
-      for (let index = 0; index < ranges.length; index += 1) {
+      const rangeCount = planned.rangeCount;
+      for (let index = 0; index < rangeCount; index += 1) {
         throwIfStopped();
-        const prefetchEnd = Math.min(ranges.length, index + concurrency);
+        const prefetchEnd = Math.min(rangeCount, index + concurrency);
         for (let next = index; next < prefetchEnd; next += 1) startRead(next);
-        const range = ranges[index]!;
+        const packId = indexPackIds[planned.rangeIndex[index]!]!;
+        const rangeOffset = planned.rangeOffset[index]!;
+        const first = planned.rangeFirst[index]!;
+        const end = planned.rangeEnd[index]!;
         const promise = prefetched.get(index)!;
         let bytes: Uint8Array;
         try {
@@ -556,22 +660,22 @@ function openPlannedStream(ctx: {
         } catch (error) {
           throwIfStopped();
           if (error instanceof ChunkMissingError || isChunkMissingError(error)) {
-            throw missingChunkError(range.blobs[0]!.id);
+            throw missingChunkError(table.keyHex(positions[first]!));
           }
           throw error;
         }
         prefetched.delete(index);
-        for (const blob of range.blobs) {
-          const slice = bytes.subarray(
-            blob.offsetInRange,
-            blob.offsetInRange + blob.length
-          );
-          if (slice.byteLength !== blob.length) {
+        for (let position = first; position < end; position += 1) {
+          const entry = positions[position]!;
+          const blobLength = table.getU32(COL_LENGTH, entry);
+          const offsetInRange = table.getU32(COL_OFFSET, entry) - rangeOffset;
+          const slice = bytes.subarray(offsetInRange, offsetInRange + blobLength);
+          if (slice.byteLength !== blobLength) {
             throw new Error(
-              `Chunk integrity check failed: pack ${range.packId} returned a short slice for chunk ${blob.id} (expected ${blob.length} bytes, got ${slice.byteLength})`
+              `Chunk integrity check failed: pack ${packId} returned a short slice for chunk ${table.keyHex(entry)} (expected ${blobLength} bytes, got ${slice.byteLength})`
             );
           }
-          await processChunk(blob.id, slice);
+          await processChunk(entry, slice);
         }
       }
 

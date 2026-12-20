@@ -34,9 +34,13 @@ export {
   parseSealedChunkMetadata,
   sealedChunkMetadataSchema,
   serializeChunkManifest,
+  serializeChunkManifestFromIds,
   serializeSealedChunkMetadata,
   stripChunkManifestSuffix,
+  summarizeChunkManifest,
   type ChunkManifest,
+  type ChunkManifestIdSource,
+  type ChunkManifestSummary,
   type SealedChunkMetadata,
 } from './manifest';
 export {

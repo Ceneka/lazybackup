@@ -310,6 +310,9 @@ export function parseChunkManifest(input: Uint8Array | string): ChunkManifest {
       );
     }
   }
+  const fast = parseChunkManifestFast(raw);
+  if (fast) return fast;
+  // The schema decides (and words the error) whenever the fast path refuses.
   const result = chunkManifestSchema.safeParse(raw);
   if (!result.success) {
     const issues = result.error.issues
@@ -320,11 +323,118 @@ export function parseChunkManifest(input: Uint8Array | string): ChunkManifest {
   return result.data;
 }
 
+/**
+ * Same result as `chunkManifestSchema.safeParse(raw)` when it returns a
+ * manifest, without running Zod over millions of chunk ids: the ids are
+ * checked here and the schema validates every other field against a short
+ * prefix of `chunks` that keeps the `packs.length <= chunks.length` rule
+ * intact. Returns null whenever anything fails, so the caller's full schema
+ * parse produces the exact error. A differential test pins the equivalence.
+ */
+function parseChunkManifestFast(raw: unknown): ChunkManifest | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (Object.getPrototypeOf(raw) !== Object.prototype) return null;
+  const object = raw as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(object, 'chunks')) return null;
+  if (!Object.prototype.hasOwnProperty.call(object, 'packs')) return null;
+  const chunks = object.chunks;
+  const packs = object.packs;
+  if (!Array.isArray(chunks) || chunks.length < 1 || chunks.length > MAX_MANIFEST_CHUNKS) {
+    return null;
+  }
+  if (!Array.isArray(packs) || packs.length > chunks.length) return null;
+  for (let i = 0; i < chunks.length; i += 1) {
+    const id: unknown = chunks[i];
+    if (typeof id !== 'string' || !HEX64_RE.test(id)) return null;
+  }
+  const prefix = chunks.slice(0, Math.max(1, packs.length));
+  const result = chunkManifestSchema.safeParse({ ...object, chunks: prefix });
+  if (!result.success) return null;
+  // Same key position as the schema output (the key already exists).
+  result.data.chunks = chunks as string[];
+  return result.data;
+}
+
 export function serializeChunkManifest(manifest: ChunkManifest): Buffer {
   const parsed = chunkManifestSchema.parse(manifest);
   // No trailing newline: SSH manifest reads return exact bytes via the binary
   // stream path, and a stable serialization keeps the manifest sha verifiable.
   return Buffer.from(JSON.stringify(parsed, null, 2), 'utf8');
+}
+
+/** Ordered chunk ids for {@link serializeChunkManifestFromIds} (no string per id). */
+export type ChunkManifestIdSource = {
+  count: number;
+  hexAt(index: number): string;
+  /** Write the 64 lowercase hex characters of id `index` into `out[offset..]`. */
+  writeHexAt(index: number, out: Uint8Array, offset: number): void;
+};
+
+/** Manifest without its `chunks` list: what long-lived restore state keeps. */
+export type ChunkManifestSummary = Omit<ChunkManifest, 'chunks'> & { chunkCount: number };
+
+export function summarizeChunkManifest(manifest: ChunkManifest): ChunkManifestSummary {
+  const { chunks, ...rest } = manifest;
+  return { ...rest, chunkCount: chunks.length };
+}
+
+const MANIFEST_ID_LINE_BYTES = 4 + 1 + 64 + 1; // `    "<hex>"`
+const MANIFEST_ID_SEPARATOR_BYTES = 2; // `,\n`
+
+/**
+ * Byte-identical to `serializeChunkManifest({ ...header, chunks })`, but the
+ * ids are written straight into the output buffer: no `string[]` of ids and no
+ * schema copy of millions of entries. Every header field goes through the
+ * same schema (with a short id prefix that keeps the packs/chunks length rule).
+ */
+export function serializeChunkManifestFromIds(
+  header: Omit<ChunkManifest, 'chunks'>,
+  ids: ChunkManifestIdSource
+): Buffer {
+  const count = ids.count;
+  if (!Number.isInteger(count) || count < 1 || count > MAX_MANIFEST_CHUNKS) {
+    assertManifestChunkCount(count);
+    // count === 0: the schema reports the empty list like serializeChunkManifest.
+    chunkManifestSchema.parse({ ...header, chunks: [] });
+    throw new Error(`Invalid chunk manifest chunk count: ${count}`);
+  }
+  const packCount = Array.isArray(header.packs) ? header.packs.length : 0;
+  const prefixLength = Math.min(count, Math.max(1, packCount));
+  const prefixIds: string[] = [];
+  for (let i = 0; i < prefixLength; i += 1) prefixIds.push(ids.hexAt(i));
+  const parsed = chunkManifestSchema.parse({ ...header, chunks: prefixIds });
+  const firstId = prefixIds[0]!;
+  parsed.chunks = [firstId];
+  const text = JSON.stringify(parsed, null, 2);
+  const marker = `"chunks": [\n    "${firstId}"\n  ]`;
+  const at = text.indexOf(marker);
+  if (at < 0 || text.indexOf(marker, at + 1) >= 0) {
+    throw new Error('Internal error: cannot locate the chunk list in the manifest');
+  }
+  const head = Buffer.from(`${text.slice(0, at)}"chunks": [\n`, 'utf8');
+  const tail = Buffer.from(`\n  ]${text.slice(at + marker.length)}`, 'utf8');
+  const bodyLength =
+    count * MANIFEST_ID_LINE_BYTES + (count - 1) * MANIFEST_ID_SEPARATOR_BYTES;
+  const out = Buffer.allocUnsafe(head.length + bodyLength + tail.length);
+  head.copy(out, 0);
+  let offset = head.length;
+  for (let i = 0; i < count; i += 1) {
+    if (i > 0) {
+      out[offset] = 0x2c; // ,
+      out[offset + 1] = 0x0a; // \n
+      offset += 2;
+    }
+    out[offset] = 0x20;
+    out[offset + 1] = 0x20;
+    out[offset + 2] = 0x20;
+    out[offset + 3] = 0x20;
+    out[offset + 4] = 0x22; // "
+    ids.writeHexAt(i, out, offset + 5);
+    out[offset + 69] = 0x22;
+    offset += MANIFEST_ID_LINE_BYTES;
+  }
+  tail.copy(out, offset);
+  return out;
 }
 
 export function parseSealedChunkMetadata(input: Uint8Array | string): SealedChunkMetadata {

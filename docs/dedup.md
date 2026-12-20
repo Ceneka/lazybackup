@@ -531,6 +531,23 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   Local destinations are already local and Bro Space keeps its own catalog,
   so neither uses this cache. Manifests are not cached (non-versioned
   destinations rewrite them in place).
+- **Memory:** landing, restore planning and chunk GC keep chunk ids as
+  32-byte binary keys in compact tables, not as JS strings. Approximate
+  steady memory per chunk: **landing** ~55 bytes per chunk id known to the
+  run (every chunk in the destination's indexes of the run's mode, plus the
+  archive's new chunks) + 4 bytes per chunk of the archive; **restore/download
+  plan** ~55 bytes per unique manifest chunk + 4 bytes per manifest position
+  (+ a few bytes per merged pack range), kept for the whole (reopenable)
+  plan; **GC** ~55 bytes per live chunk id (all manifests together) plus one
+  small record per index. So a destination with 8M chunks needs roughly
+  0.5 GB for landing or GC instead of several GB. What still dominates is
+  transient: parsing one manifest's JSON costs roughly 250 bytes per chunk
+  while it is parsed (a 4M-chunk manifest is ~290 MB of JSON), and up to 8
+  indexes are parsed at a time; the parsed strings are dropped right after
+  their ids are folded into a table, and LazyBackup asks Bun for a full
+  collection every ~32 MiB of parsed JSON so that garbage does not pile up.
+  Repack holds at most its read budget (`repackMaxReadBytes`) of staged pack
+  entries.
 - **Single writer:** only one LazyBackup instance may own a destination base
   (the same rule as every other backup). Two instances sharing a base can
   delete each other's packs during GC.

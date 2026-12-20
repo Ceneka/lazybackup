@@ -37,8 +37,10 @@ import {
   parseChunkIndex,
   parseChunkManifest,
   readBoundedS3Body,
+  summarizeChunkManifest,
   type ChunkIndex,
   type ChunkManifest,
+  type ChunkManifestSummary,
   type ChunkStore,
 } from '@/lib/dedup';
 import { readFileBounded } from '@/lib/dedup/store';
@@ -159,7 +161,7 @@ function derivePeerManifestLocation(
 type PreparedPeerDedup = {
   tempDir: string;
   manifestBytes: Uint8Array;
-  manifest: ChunkManifest;
+  manifest: ChunkManifestSummary;
   manifestRelPath: string;
   store: ChunkStore;
   identities: string[] | undefined;
@@ -587,7 +589,7 @@ async function preparePeerDedupStore(
     return {
       tempDir,
       manifestBytes,
-      manifest,
+      manifest: summarizeChunkManifest(manifest),
       manifestRelPath,
       store: localStore,
       identities,
@@ -745,7 +747,8 @@ function mapMaterializeError(error: unknown, artifactPath: string): Error {
 
 export type DedupArtifactSource = {
   archiveName: string;
-  manifest: ChunkManifest;
+  /** The manifest without its chunk list (the plan keeps compact ids). */
+  manifest: ChunkManifestSummary;
   /** Stored blob bytes one pass reads from the chunk store. */
   storedBytes: number;
   /** Plaintext size after gunzip (sealed for encrypted manifests). */
@@ -804,7 +807,9 @@ export async function openDedupArtifactSource(
 
   try {
     let manifestBytes: Uint8Array;
-    let manifest: ChunkManifest;
+    // Summaries only: the plan re-parses the verified bytes into compact ids,
+    // so no parsed chunk list lives beside it during planning or streaming.
+    let manifest: ChunkManifestSummary;
     let manifestRelPath: string;
 
     if (kind === 'local') {
@@ -825,7 +830,7 @@ export async function openDedupArtifactSource(
         throw error;
       }
       verifyManifestBytes(manifestBytes, artifactPath, options.expectedSha256);
-      manifest = parseManifestOrThrow(manifestBytes, artifactPath);
+      manifest = summarizeChunkManifest(parseManifestOrThrow(manifestBytes, artifactPath));
       const location = deriveLocalManifestLocation(manifestPath, manifest.store);
       if (!location) throw invalidStoreLocation(artifactPath, manifest.store);
       store = createLocalChunkStore({ baseDir: location.base });
@@ -858,7 +863,7 @@ export async function openDedupArtifactSource(
         options.signal
       );
       verifyManifestBytes(manifestBytes, artifactPath, options.expectedSha256);
-      manifest = parseManifestOrThrow(manifestBytes, artifactPath);
+      manifest = summarizeChunkManifest(parseManifestOrThrow(manifestBytes, artifactPath));
       const location = deriveS3ManifestLocation(parsed.key, manifest.store);
       if (!location) throw invalidStoreLocation(artifactPath, manifest.store);
       store = createIndexCachedChunkStore(
@@ -915,7 +920,7 @@ export async function openDedupArtifactSource(
         await fs.rm(probeDir, { recursive: true, force: true }).catch(() => {});
       }
       verifyManifestBytes(manifestBytes, artifactPath, options.expectedSha256);
-      manifest = parseManifestOrThrow(manifestBytes, artifactPath);
+      manifest = summarizeChunkManifest(parseManifestOrThrow(manifestBytes, artifactPath));
       const location = deriveRemoteManifestLocation(artifactPath, manifest.store);
       if (!location) throw invalidStoreLocation(artifactPath, manifest.store);
       store = createIndexCachedChunkStore(

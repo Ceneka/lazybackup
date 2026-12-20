@@ -23,6 +23,7 @@ import { assertAgeRecipient } from '@/lib/crypto/age';
 import { createBandwidthGate } from './bandwidth';
 import { CHUNKER_TAR_MEMBER_V1, CHUNKER_V1, chunkStream } from './chunker';
 import { keyedChunkId } from './chunk-id';
+import { ChunkTable, NO_VALUE, Uint32List, createParseGarbageHint } from './chunk-table';
 import { mapWithConcurrency } from './concurrency';
 import {
   CHUNK_MANIFEST_FORMAT,
@@ -33,7 +34,7 @@ import {
   assertSafeManifestRelPath,
   chunkManifestName,
   chunkStoreRelPathForManifest,
-  serializeChunkManifest,
+  serializeChunkManifestFromIds,
   serializeSealedChunkMetadata,
   type ChunkManifest,
 } from './manifest';
@@ -45,7 +46,6 @@ import {
   isSafeIndexName,
   packIdFromIndexName,
   parseChunkIndex,
-  type ChunkIndex,
 } from './pack-index';
 import {
   buildPackIndex,
@@ -295,6 +295,15 @@ function describeError(error: unknown): string {
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
+// Chunk table columns used by landing (one entry per chunk id known this run).
+/** Sorted position of the index holding the smallest pack id with this chunk, or NO_VALUE. */
+const COL_EXISTING = 0;
+/** 1-based ordinal (in `newPackIds`) of the pack this run wrote the chunk into, or 0. */
+const COL_NEW_PACK = 1;
+/** Flags (Uint8 column 0). */
+const FLAG_SEEN = 1;
+const FLAG_NEW = 2;
+
 export async function landChunkedArtifact(
   options: LandChunkedArtifactOptions
 ): Promise<LandChunkedArtifactResult> {
@@ -348,9 +357,9 @@ export async function landChunkedArtifact(
   // Resolve existing chunks from the pack indexes of the run's mode (plain for
   // plain runs, age-encrypted for encrypted runs). A bad index is ignored with
   // a log line so its chunks are simply re-uploaded, never referenced.
-  const warnings: string[] = [];
-  const existingIds = new Set<string>();
-  const existingPackByChunk = new Map<string, string>();
+  // Each worker folds its index into the compact table right after parsing and
+  // keeps nothing else; a chunk in several packs keeps the smallest pack id.
+  const table = new ChunkTable({ u32Columns: [NO_VALUE, 0], u8Columns: 1 });
   const packList = await store.listPacks(options.signal);
   const indexList = await store.listIndexes(options.signal);
   options.signal?.throwIfAborted();
@@ -359,12 +368,12 @@ export async function landChunkedArtifact(
     .filter((info) => isSafeIndexName(info.name) && isEncryptedIndexName(info.name) === encrypted)
     .slice()
     .sort((a, b) => a.name.localeCompare(b.name));
+  const indexPackIds = relevantIndexes.map((info) => packIdFromIndexName(info.name)!);
+  const garbageHint = createParseGarbageHint();
   const indexScan = await mapWithConcurrency(
     relevantIndexes,
     INDEX_READ_CONCURRENCY,
-    async (
-      info
-    ): Promise<{ index: ChunkIndex } | { warning: string } | null> => {
+    async (info, position): Promise<{ warning: string } | null> => {
       options.signal?.throwIfAborted();
       const name = info.name;
       const packId = packIdFromIndexName(name)!;
@@ -406,27 +415,38 @@ export async function landChunkedArtifact(
           },
           options.signal
         );
-        return { index };
+        garbageHint(info.size);
+        // Synchronous: concurrent workers never interleave inside this loop.
+        for (const entry of index.chunks) {
+          const slot = table.insertHex(entry[0]);
+          if (table.inserted) {
+            table.setU32(COL_EXISTING, slot, position);
+            continue;
+          }
+          const previous = table.getU32(COL_EXISTING, slot);
+          if (previous === NO_VALUE || packId < indexPackIds[previous]!) {
+            table.setU32(COL_EXISTING, slot, position);
+          }
+        }
+        return null;
       } catch (error) {
         if (options.signal?.aborted) throw error;
         return ignore(describeError(error));
       }
     }
   );
+  const warnings: string[] = [];
   for (const scanned of indexScan) {
-    if (!scanned) continue;
-    if ('warning' in scanned) {
-      warnings.push(scanned.warning);
-      continue;
-    }
-    for (const [id] of scanned.index.chunks) {
-      existingIds.add(id);
-      const previous = existingPackByChunk.get(id);
-      if (!previous || scanned.index.pack < previous) {
-        existingPackByChunk.set(id, scanned.index.pack);
-      }
-    }
+    if (scanned) warnings.push(scanned.warning);
   }
+  /** True when the chunk is at the destination or was written earlier this run. */
+  const isKnownEntry = (slot: number): boolean =>
+    table.getU32(COL_EXISTING, slot) !== NO_VALUE ||
+    (table.getU8(0, slot) & FLAG_NEW) !== 0;
+  const hasChunkHex = (id: string): boolean => {
+    const slot = table.findHex(id);
+    return slot >= 0 && isKnownEntry(slot);
+  };
 
   const controller = new AbortController();
   const externalSignal = options.signal;
@@ -450,11 +470,18 @@ export async function landChunkedArtifact(
   let stagingDir: string | null = null;
   let packCounter = 0;
   const packState: { current: PackBuilder | null } = { current: null };
-  const newPackByChunk = new Map<string, string>();
+  const newPackIds: string[] = [];
 
-  const seenNew = new Set<string>();
-  const seenAll = new Set<string>();
-  const chunkIds: string[] = [];
+  /** Table entry of every chunk of the archive, in manifest order. */
+  const chunkEntries = new Uint32List();
+  let uniqueChunks = 0;
+  const markSeen = (slot: number): void => {
+    const flags = table.getU8(0, slot);
+    if ((flags & FLAG_SEEN) === 0) {
+      table.setU8(0, slot, flags | FLAG_SEEN);
+      uniqueChunks += 1;
+    }
+  };
   const contentHash = createHash('sha256');
   let rawBytes = 0;
   let newChunks = 0;
@@ -571,7 +598,13 @@ export async function landChunkedArtifact(
 
   const sealAndSchedulePack = async (builder: PackBuilder): Promise<void> => {
     const sealed = await builder.seal();
-    for (const [id] of sealed.entries) newPackByChunk.set(id, sealed.packId);
+    newPackIds.push(sealed.packId);
+    const ordinal = newPackIds.length;
+    for (const [id] of sealed.entries) {
+      const slot = table.findHex(id);
+      if (slot < 0) throw new Error(`Internal error: chunk ${id} is not tracked`);
+      table.setU32(COL_NEW_PACK, slot, ordinal);
+    }
     schedulePackUpload(sealed);
   };
 
@@ -632,12 +665,13 @@ export async function landChunkedArtifact(
     const id = encrypted
       ? keyedChunkId(options.encryption!.chunkKey, chunk)
       : plainSha256;
-    chunkIds.push(id);
-    assertArchiveChunkCount(chunkIds.length);
-    seenAll.add(id);
+    const slot = table.insertHex(id);
+    chunkEntries.push(slot);
+    assertArchiveChunkCount(chunkEntries.length);
+    markSeen(slot);
 
-    if (!(existingIds.has(id) || seenNew.has(id))) {
-      seenNew.add(id);
+    if (!isKnownEntry(slot)) {
+      table.setU8(0, slot, table.getU8(0, slot) | FLAG_NEW);
       newChunks += 1;
       newRawBytes += chunk.length;
 
@@ -674,7 +708,7 @@ export async function landChunkedArtifact(
     let members: AsyncIterable<MemberItem> | null = null;
     if (input?.kind === 'members') {
       members = await input.produce({
-        hasChunk: (id) => existingIds.has(id) || seenNew.has(id),
+        hasChunk: hasChunkHex,
         signal,
       });
     } else if (streamInput) {
@@ -726,16 +760,17 @@ export async function landChunkedArtifact(
             signal.throwIfAborted();
             if (uploadError) throw uploadError;
             validateMemberChunkRef(ref);
-            if (!existingIds.has(ref.id) && !seenNew.has(ref.id)) {
+            const slot = table.findHex(ref.id);
+            if (slot < 0 || !isKnownEntry(slot)) {
               throw new Error(
                 `Reused chunk ${ref.id} is not present in the destination`
               );
             }
             contentHash.update(Buffer.from(ref.plainSha256, 'hex'));
             rawBytes += ref.rawSize;
-            chunkIds.push(ref.id);
-            assertArchiveChunkCount(chunkIds.length);
-            seenAll.add(ref.id);
+            chunkEntries.push(slot);
+            assertArchiveChunkCount(chunkEntries.length);
+            markSeen(slot);
           }
         } else if (item.kind === 'bytes') {
           const refs: MemberChunkRef[] = [];
@@ -773,13 +808,31 @@ export async function landChunkedArtifact(
     if (uploadError) throw uploadError;
     signal.throwIfAborted();
 
-    const manifestPackSet = new Set<string>();
-    for (const id of chunkIds) {
-      const packId = newPackByChunk.get(id) ?? existingPackByChunk.get(id);
-      if (!packId) {
-        throw new Error(`Internal error: chunk ${id} has no recorded pack location`);
+    // `packs` hint: the pack holding each chunk (this run's pack first, else
+    // the smallest existing pack id), sorted and unique.
+    const usedNewPacks = new Uint8Array(newPackIds.length + 1);
+    const usedExisting = new Uint8Array(indexPackIds.length);
+    for (let i = 0; i < chunkEntries.length; i += 1) {
+      const slot = chunkEntries.get(i);
+      const newPack = table.getU32(COL_NEW_PACK, slot);
+      if (newPack !== 0) {
+        usedNewPacks[newPack] = 1;
+        continue;
       }
-      manifestPackSet.add(packId);
+      const existing = table.getU32(COL_EXISTING, slot);
+      if (existing === NO_VALUE) {
+        throw new Error(
+          `Internal error: chunk ${table.keyHex(slot)} has no recorded pack location`
+        );
+      }
+      usedExisting[existing] = 1;
+    }
+    const manifestPackSet = new Set<string>();
+    for (let ordinal = 1; ordinal < usedNewPacks.length; ordinal += 1) {
+      if (usedNewPacks[ordinal]) manifestPackSet.add(newPackIds[ordinal - 1]!);
+    }
+    for (let position = 0; position < usedExisting.length; position += 1) {
+      if (usedExisting[position]) manifestPackSet.add(indexPackIds[position]!);
     }
     const manifestPacks = [...manifestPackSet].sort();
 
@@ -799,10 +852,9 @@ export async function landChunkedArtifact(
       },
       store: chunkStoreRelPathForManifest(manifestRelPath),
       packs: manifestPacks,
-      chunks: chunkIds,
     };
 
-    let manifest: ChunkManifest;
+    let manifest: Omit<ChunkManifest, 'chunks'>;
     if (encrypted) {
       const encrypter = new age.Encrypter();
       for (const recipient of options.encryption!.recipients) {
@@ -823,14 +875,18 @@ export async function landChunkedArtifact(
       };
     }
 
-    const manifestBytes = serializeChunkManifest(manifest);
+    const manifestBytes = serializeChunkManifestFromIds(manifest, {
+      count: chunkEntries.length,
+      hexAt: (index) => table.keyHex(chunkEntries.get(index)),
+      writeHexAt: (index, out, offset) =>
+        table.writeKeyHex(chunkEntries.get(index), out, offset),
+    });
     const manifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
     signal.throwIfAborted();
     await store.putManifest(manifestRelPath, manifestBytes, signal);
 
-    const uniqueChunks = seenAll.size;
     const stats: LandChunkedArtifactStats = {
-      chunks: chunkIds.length,
+      chunks: chunkEntries.length,
       uniqueChunks,
       newChunks,
       reusedChunks: uniqueChunks - newChunks,

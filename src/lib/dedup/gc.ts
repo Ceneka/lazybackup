@@ -25,6 +25,7 @@ import * as age from 'age-encryption';
 import fs from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
+import { ChunkTable, NO_VALUE, createParseGarbageHint } from './chunk-table';
 import { mapWithConcurrency } from './concurrency';
 import {
   MAX_MANIFEST_BYTES,
@@ -42,7 +43,6 @@ import {
   packFileName,
   packIdFromIndexName,
   parseChunkIndex,
-  type ChunkIndex,
   type PackRange,
 } from './pack-index';
 import {
@@ -148,31 +148,54 @@ async function decryptAgeBytes(bytes: Uint8Array, identities: string[]): Promise
   return Buffer.from(plain as Uint8Array);
 }
 
+/** What GC keeps of a parsed index: its entries are folded into the live table. */
 type ParsedIndex = {
   info: StoreObjectInfo;
   name: string;
   packId: string;
   encrypted: boolean;
-  index: ChunkIndex;
+  packSize: number;
+  chunkCount: number;
 };
 
 type IndexOutcome =
   | { ok: true; value: ParsedIndex }
   | { ok: false; name: string; error: string };
 
-type CanonicalLocation = {
-  packId: string;
-  offset: number;
-  length: number;
-};
+// Live table columns: one entry per chunk id referenced by a manifest.
+/** Sorted position of the index giving the canonical location, or NO_VALUE. */
+const COL_CANON_INDEX = 0;
+const COL_CANON_OFFSET = 1;
+const COL_CANON_LENGTH = 2;
 
 type RepackCandidate = {
   pack: StoreObjectInfo;
   encrypted: boolean;
-  entries: Array<{ id: string; offset: number; length: number }>;
+  /** Live-table entries whose canonical location is this pack (any order). */
+  liveEntries: Uint32Array;
   liveBytes: number;
   indexNames: string[];
 };
+
+/** Add every chunk id of one manifest to the live set; the parsed manifest dies here. */
+async function addManifestToLiveSet(
+  store: ChunkStore,
+  relPath: string,
+  live: ChunkTable,
+  signal?: AbortSignal
+): Promise<number> {
+  const bytes = await store.readManifest(relPath, signal);
+  if (bytes.byteLength > MAX_MANIFEST_BYTES) {
+    throw new Error(
+      `Chunk manifest ${relPath} exceeds maximum size of ${MAX_MANIFEST_BYTES} bytes`
+    );
+  }
+  const manifest = parseChunkManifest(bytes);
+  if (manifestStoreResolvesToStore(relPath, manifest.store)) {
+    for (const id of manifest.chunks) live.insertHex(id);
+  }
+  return bytes.byteLength;
+}
 
 type StagedPack = {
   sealed: SealedPack;
@@ -228,19 +251,15 @@ export async function gcChunkStore(
     return skipped(`Failed to list manifests in ${store.label}: ${describeError(error)}`);
   }
 
-  const liveIds = new Set<string>();
+  // Live ids in a compact table, one manifest at a time. Columns hold each
+  // id's canonical location: the smallest pack id among existing packs that
+  // contain it (first index in name order on a tie).
+  const liveIds = new ChunkTable({ u32Columns: [NO_VALUE, 0, 0] });
+  const garbageHint = createParseGarbageHint();
   for (const relPath of manifestPaths) {
     signal?.throwIfAborted();
     try {
-      const bytes = await store.readManifest(relPath, signal);
-      if (bytes.byteLength > MAX_MANIFEST_BYTES) {
-        throw new Error(
-          `Chunk manifest ${relPath} exceeds maximum size of ${MAX_MANIFEST_BYTES} bytes`
-        );
-      }
-      const manifest = parseChunkManifest(bytes);
-      if (!manifestStoreResolvesToStore(relPath, manifest.store)) continue;
-      for (const id of manifest.chunks) liveIds.add(id);
+      garbageHint(await addManifestToLiveSet(store, relPath, liveIds, signal));
     } catch (error) {
       if (signal?.aborted) throw abortError(signal);
       return skipped(
@@ -264,6 +283,9 @@ export async function gcChunkStore(
   }
   indexInfos = indexInfos.slice().sort((a, b) => a.name.localeCompare(b.name));
   const packById = new Map(packs.map((pack) => [pack.name, pack]));
+  const positionPackIds = indexInfos.map((info) =>
+    isSafeIndexName(info.name) ? packIdFromIndexName(info.name)! : ''
+  );
 
   const hasEncryptedIndexes = indexInfos.some(
     (info) => isSafeIndexName(info.name) && isEncryptedIndexName(info.name)
@@ -294,7 +316,7 @@ export async function gcChunkStore(
     outcomes = await mapWithConcurrency(
       indexInfos,
       INDEX_READ_CONCURRENCY,
-      async (info): Promise<IndexOutcome> => {
+      async (info, position): Promise<IndexOutcome> => {
         signal?.throwIfAborted();
         const name = info.name;
         if (!isSafeIndexName(name)) {
@@ -327,9 +349,35 @@ export async function gcChunkStore(
             },
             signal
           );
+          garbageHint(info.size);
+          if (packById.has(packId)) {
+            // Fold into the canonical columns now (synchronous, so workers
+            // never interleave): smallest pack id wins, then the earlier
+            // index in name order, exactly as a sequential scan would.
+            for (const [id, offset, length] of index.chunks) {
+              const entry = liveIds.findHex(id);
+              if (entry < 0) continue;
+              const current = liveIds.getU32(COL_CANON_INDEX, entry);
+              if (current !== NO_VALUE) {
+                const currentPackId = positionPackIds[current]!;
+                if (packId > currentPackId) continue;
+                if (packId === currentPackId && position > current) continue;
+              }
+              liveIds.setU32(COL_CANON_INDEX, entry, position);
+              liveIds.setU32(COL_CANON_OFFSET, entry, offset);
+              liveIds.setU32(COL_CANON_LENGTH, entry, length);
+            }
+          }
           return {
             ok: true,
-            value: { info, name, packId, encrypted, index },
+            value: {
+              info,
+              name,
+              packId,
+              encrypted,
+              packSize: index.packSize,
+              chunkCount: index.chunks.length,
+            },
           };
         } catch (error) {
           if (signal?.aborted) throw error;
@@ -355,39 +403,42 @@ export async function gcChunkStore(
   for (const entry of parsed) {
     const pack = packById.get(entry.packId);
     if (!pack) continue;
-    if (entry.index.packSize !== pack.size) {
+    if (entry.packSize !== pack.size) {
       return skipped(
-        `Chunk index ${entry.name} in ${store.label} does not match pack ${packFileName(entry.packId)} size (${entry.index.packSize} vs ${pack.size})`
+        `Chunk index ${entry.name} in ${store.label} does not match pack ${packFileName(entry.packId)} size (${entry.packSize} vs ${pack.size})`
       );
     }
   }
 
-  const canonicalById = new Map<string, CanonicalLocation>();
-  for (const entry of parsed) {
-    if (!packById.has(entry.packId)) continue;
-    for (const [id, offset, length] of entry.index.chunks) {
-      if (!liveIds.has(id)) continue;
-      const current = canonicalById.get(id);
-      if (!current || entry.packId < current.packId) {
-        canonicalById.set(id, { packId: entry.packId, offset, length });
+  let missingCount = 0;
+  let smallestMissing = -1;
+  const liveBytesByPosition = new Float64Array(indexInfos.length);
+  for (let entry = 0; entry < liveIds.size; entry += 1) {
+    const position = liveIds.getU32(COL_CANON_INDEX, entry);
+    if (position === NO_VALUE) {
+      missingCount += 1;
+      if (smallestMissing < 0 || liveIds.compareKeys(entry, smallestMissing) < 0) {
+        smallestMissing = entry;
       }
+      continue;
     }
+    liveBytesByPosition[position] += liveIds.getU32(COL_CANON_LENGTH, entry);
   }
-
-  const missingLive: string[] = [];
-  for (const id of liveIds) {
-    if (!canonicalById.has(id)) missingLive.push(id);
-  }
-  if (missingLive.length > 0) {
-    missingLive.sort();
+  if (missingCount > 0) {
     return skipped(
-      `Referenced chunks missing from ${store.label}: ${missingLive.length} live chunk(s) have no usable pack location (e.g. ${missingLive[0]})`
+      `Referenced chunks missing from ${store.label}: ${missingCount} live chunk(s) have no usable pack location (e.g. ${liveIds.keyHex(smallestMissing)})`
     );
   }
 
+  // Per-pack canonical live bytes. Ascending index positions give the same
+  // pack order as inserting canonical locations during a sequential scan
+  // (a chunk's first index in name order is its canonical one).
   const packLiveBytes = new Map<string, number>();
-  for (const loc of canonicalById.values()) {
-    packLiveBytes.set(loc.packId, (packLiveBytes.get(loc.packId) ?? 0) + loc.length);
+  for (let position = 0; position < liveBytesByPosition.length; position += 1) {
+    const bytes = liveBytesByPosition[position]!;
+    if (bytes <= 0) continue;
+    const packId = positionPackIds[position]!;
+    packLiveBytes.set(packId, (packLiveBytes.get(packId) ?? 0) + bytes);
   }
   for (const [packId, live] of packLiveBytes) {
     const pack = packById.get(packId);
@@ -500,19 +551,50 @@ export async function gcChunkStore(
     const repackNotes: string[] = [];
     let stagingDir: string | null = null;
     try {
-      // Canonical live entries grouped by pack, sorted by offset.
-      const canonicalEntriesByPack = new Map<
-        string,
-        Array<{ id: string; offset: number; length: number }>
-      >();
-      for (const [id, loc] of canonicalById) {
-        const list = canonicalEntriesByPack.get(loc.packId) ?? [];
-        list.push({ id, offset: loc.offset, length: loc.length });
-        canonicalEntriesByPack.set(loc.packId, list);
+      // Canonical live entries grouped by pack (counting sort over packs);
+      // a candidate sorts its own group by offset when it is copied.
+      const packOrdinals = new Map<string, number>();
+      const ordinalByPosition = new Uint32Array(positionPackIds.length);
+      for (let position = 0; position < positionPackIds.length; position += 1) {
+        const packId = positionPackIds[position]!;
+        let ordinal = packOrdinals.get(packId);
+        if (ordinal === undefined) {
+          ordinal = packOrdinals.size;
+          packOrdinals.set(packId, ordinal);
+        }
+        ordinalByPosition[position] = ordinal;
       }
-      for (const list of canonicalEntriesByPack.values()) {
-        list.sort((a, b) => a.offset - b.offset || a.id.localeCompare(b.id));
+      const groupStart = new Uint32Array(packOrdinals.size + 1);
+      for (let entry = 0; entry < liveIds.size; entry += 1) {
+        groupStart[ordinalByPosition[liveIds.getU32(COL_CANON_INDEX, entry)]! + 1] += 1;
       }
+      for (let ordinal = 0; ordinal < packOrdinals.size; ordinal += 1) {
+        groupStart[ordinal + 1] += groupStart[ordinal]!;
+      }
+      const grouped = new Uint32Array(liveIds.size);
+      const fill = groupStart.slice(0, packOrdinals.size);
+      for (let entry = 0; entry < liveIds.size; entry += 1) {
+        const ordinal = ordinalByPosition[liveIds.getU32(COL_CANON_INDEX, entry)]!;
+        grouped[fill[ordinal]!] = entry;
+        fill[ordinal] += 1;
+      }
+      /** A candidate's canonical entries by offset (then id): one pack's worth at a time. */
+      const sortedEntries = (
+        candidate: RepackCandidate
+      ): Array<{ entry: number; offset: number; length: number }> => {
+        const list = Array.from(candidate.liveEntries, (entry) => ({
+          entry,
+          offset: liveIds.getU32(COL_CANON_OFFSET, entry),
+          length: liveIds.getU32(COL_CANON_LENGTH, entry),
+        }));
+        list.sort((a, b) => a.offset - b.offset || liveIds.compareKeys(a.entry, b.entry));
+        return list;
+      };
+      const canonicalEntriesOf = (packId: string): Uint32Array => {
+        const ordinal = packOrdinals.get(packId);
+        if (ordinal === undefined) return new Uint32Array(0);
+        return grouped.subarray(groupStart[ordinal]!, groupStart[ordinal + 1]!);
+      };
 
       const deadByMode = new Map<boolean, RepackCandidate[]>();
       const smallByMode = new Map<boolean, RepackCandidate[]>();
@@ -525,13 +607,16 @@ export async function gcChunkStore(
         const modes = new Set(packIndexes.map((entry) => entry.encrypted));
         if (modes.size !== 1) continue;
         const encrypted = packIndexes[0]!.encrypted;
-        const entries = canonicalEntriesByPack.get(pack.name) ?? [];
-        const entryBytes = entries.reduce((sum, entry) => sum + entry.length, 0);
+        const liveEntries = canonicalEntriesOf(pack.name);
+        let entryBytes = 0;
+        for (const entry of liveEntries) {
+          entryBytes += liveIds.getU32(COL_CANON_LENGTH, entry);
+        }
         if (entryBytes !== live) continue;
         const candidate: RepackCandidate = {
           pack,
           encrypted,
-          entries,
+          liveEntries,
           liveBytes: live,
           indexNames: packIndexes.map((entry) => entry.name),
         };
@@ -541,7 +626,7 @@ export async function gcChunkStore(
           deadByMode.set(encrypted, list);
         }
         const indexChunkCount = packIndexes.reduce(
-          (sum, entry) => sum + entry.index.chunks.length,
+          (sum, entry) => sum + entry.chunkCount,
           0
         );
         if (
@@ -675,7 +760,7 @@ export async function gcChunkStore(
             signal?.throwIfAborted();
             for (const candidate of group.candidates) {
               signal?.throwIfAborted();
-              const entries = candidate.entries;
+              const entries = sortedEntries(candidate);
               const ranges: PackRange[] = [];
               for (let i = 0; i < entries.length; ) {
                 const first = entries[i]!;
@@ -728,11 +813,11 @@ export async function gcChunkStore(
                   const slice = bytes.subarray(cursor, cursor + entry.length);
                   if (slice.byteLength !== entry.length) {
                     throw new Error(
-                      `Internal error: short slice for chunk ${entry.id} in pack ${packFileName(candidate.pack.name)}`
+                      `Internal error: short slice for chunk ${liveIds.keyHex(entry.entry)} in pack ${packFileName(candidate.pack.name)}`
                     );
                   }
                   await appendBlob(
-                    entry.id,
+                    liveIds.keyHex(entry.entry),
                     slice,
                     group.encrypted,
                     group.recipients
@@ -796,15 +881,16 @@ export async function gcChunkStore(
               uploaded.push(staged.sealed);
             }
 
-            const uploadedIds = new Set<string>();
+            const uploadedIds = new ChunkTable();
             for (const sealed of uploaded) {
-              for (const [id] of sealed.entries) uploadedIds.add(id);
+              for (const [id] of sealed.entries) uploadedIds.insertHex(id);
             }
             for (const candidate of effectiveCandidates) {
-              for (const entry of candidate.entries) {
-                if (!uploadedIds.has(entry.id)) {
+              for (const { entry } of sortedEntries(candidate)) {
+                const key = liveIds.keyLocation(entry);
+                if (uploadedIds.find(key.bytes, key.offset) < 0) {
                   throw new Error(
-                    `Repack did not write chunk ${entry.id} from pack ${packFileName(candidate.pack.name)}`
+                    `Repack did not write chunk ${liveIds.keyHex(entry)} from pack ${packFileName(candidate.pack.name)}`
                   );
                 }
               }

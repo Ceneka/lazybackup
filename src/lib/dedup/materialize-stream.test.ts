@@ -189,7 +189,11 @@ describe('planChunkedArtifact + open', () => {
     const fx = await landFixture({ chunker: 'fastcdc', encrypted: false, size: 3 * 1024 * 1024 });
     const plan = await planChunkedArtifact({ store: fx.store, manifestRelPath: fx.manifestRelPath });
     // Corrupt the pack holding a chunk in the middle of the manifest.
-    const middleId = plan.manifest.chunks[Math.floor(plan.manifest.chunks.length / 2)]!;
+    const chunkIds = parseChunkManifest(
+      await fx.store.readManifest(fx.manifestRelPath)
+    ).chunks;
+    expect(plan.manifest.chunkCount).toBe(chunkIds.length);
+    const middleId = chunkIds[Math.floor(chunkIds.length / 2)]!;
     const packsDir = path.join(fx.baseDir, CHUNK_STORE_DIR, 'packs');
     let corrupted = false;
     for (const name of await fs.readdir(packsDir)) {
@@ -282,7 +286,7 @@ describe('planChunkedArtifact + open', () => {
     });
     expect(error.message).toBe('restore cancelled');
     await new Promise((resolve) => setTimeout(resolve, 80));
-    expect(counters.started).toBeLessThan(plan.manifest.chunks.length);
+    expect(counters.started).toBeLessThan(plan.manifest.chunkCount);
     expect(counters.settled).toBe(counters.started);
   });
 
@@ -312,7 +316,7 @@ describe('planChunkedArtifact + open', () => {
       });
     });
     await new Promise((resolve) => setTimeout(resolve, 150));
-    const totalRanges = plan.manifest.chunks.length; // ≥ ranges (one chunk per small pack or more)
+    const totalRanges = plan.manifest.chunkCount; // ≥ ranges (one chunk per small pack or more)
     expect(totalRanges).toBeGreaterThan(concurrency + 4);
     // Blocked on the first pushes: only the current ranges + `concurrency` ahead.
     expect(counters.started).toBeLessThanOrEqual(concurrency + 3);
