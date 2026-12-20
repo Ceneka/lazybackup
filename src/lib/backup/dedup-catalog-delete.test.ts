@@ -1,6 +1,6 @@
 /**
  * Deleting a backup config (REST route and MCP) removes its dedup catalog
- * under both names: `<id>.ndjson.gz` (v3) and the unreleased `<id>.json.gz`,
+ * under both names: `<id>.ndjson.gz` (v3) and the v0.9.1 (v2) `<id>.json.gz`,
  * for the config and its linked copies. Real DB: this file mocks `@/lib/db`
  * with its own client and restores it afterwards.
  */

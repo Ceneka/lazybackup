@@ -380,7 +380,7 @@ async function pruneOrphanDedupCatalogs(
   let deleted = 0;
   for (const entry of entries) {
     if (!entry.isFile()) continue;
-    // `<id>.ndjson.gz` (v3) and the unreleased v2 `<id>.json.gz`.
+    // `<id>.ndjson.gz` (v3) and the v2 `<id>.json.gz` written by v0.9.1.
     const configId = dedupCatalogConfigIdFromFileName(entry.name);
     if (configId === null || existing.has(configId)) continue;
     try {

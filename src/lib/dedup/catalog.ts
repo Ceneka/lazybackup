@@ -31,9 +31,9 @@
  * count violation, over-long line, bad base64 length or missing trailer makes
  * the whole catalog corrupt (the run resets it and fetches everything).
  *
- * The v2 single-JSON catalog (`<configId>.json.gz`) never shipped in a
- * release; it is not read (a run that finds one resets) and the first v3 write
- * removes it.
+ * The v2 single-JSON catalog (`<configId>.json.gz`, written by v0.9.1) is
+ * not converted: a run that finds one resets (one full fetch) and the first v3
+ * write removes it.
  */
 import { createHash, randomBytes } from 'crypto';
 import type { Dirent } from 'fs';
@@ -185,7 +185,7 @@ export function resolveDedupCatalogPath(
   return root ? path.join(root, `${id}${CATALOG_SUFFIX}`) : null;
 }
 
-/** Path of the unreleased v2 catalog (`<id>.json.gz`), removed on sight. */
+/** Path of the v2 catalog written by v0.9.1 (`<id>.json.gz`), removed by the first v3 write. */
 export function resolveLegacyDedupCatalogPath(
   configId: string,
   options: DedupCatalogLocationOptions = {}
@@ -631,7 +631,7 @@ export type DedupCatalogOpenResult =
   | { status: 'ok'; reader: DedupCatalogReader }
   | { status: 'missing' }
   | { status: 'disabled' }
-  /** Only the unreleased v2 file exists: reset (it is removed by the next write). */
+  /** Only the v0.9.1 (v2) file exists: reset (it is removed by the next write). */
   | { status: 'legacy'; reason: string }
   | { status: 'corrupt'; reason: string };
 

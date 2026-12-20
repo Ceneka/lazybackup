@@ -247,8 +247,8 @@ gzip'd newline-delimited JSON (several gzip members, one per ~4 MiB of lines;
   catalog (and per file), the same cap a single archive manifest has. About
   48–92 bytes of base64 per chunk ref plus the metadata per file; a 1M-file,
   4M-chunk tree is a ~140 MB catalog unencrypted (~270 MB encrypted).
-- **Older catalogs:** the v2 single-JSON `<configId>.json.gz` of development
-  builds is not read; a run that finds one logs `catalog reset (older catalog
+- **Older catalogs:** the v2 single-JSON `<configId>.json.gz` written by
+  v0.9.1 is not converted; a run that finds one logs `catalog reset (older catalog
   format (v2)); fetching all files` and the first v3 write removes it. Config
   delete and the maintenance janitor remove both names and stale catalog temp
   files (`.<name>.<hex>.tmp`, older than 1 h).
