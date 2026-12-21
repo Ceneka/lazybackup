@@ -476,8 +476,15 @@ describe('restorePathStreamRemote', () => {
     );
     const names = await tarNames(streamed[0]!.bytes);
     expect(names[0]).toBe('5:./');
-    expect(names).toContain('0:a.txt');
-    expect(names).toContain('1:hard.txt->a.txt');
+    // System tar stores whichever name of the hard-link pair readdir yields
+    // first as the file and the other as a link to it (filesystem-dependent).
+    const hardPair =
+      names.includes('0:a.txt') && names.includes('1:hard.txt->a.txt')
+        ? 'a.txt first'
+        : names.includes('0:hard.txt') && names.includes('1:a.txt->hard.txt')
+          ? 'hard.txt first'
+          : null;
+    expect(hardPair).not.toBeNull();
     expect(names).toContain('2:sub/up.lnk->../a.txt');
     expect(names.some((name) => name.includes('app/'))).toBe(false);
     expect(result.lines).toContain('Transfer: tar stream over SSH (no temporary archive)');
