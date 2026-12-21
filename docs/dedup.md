@@ -577,14 +577,33 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   dropped and re-read from the destination once, so a damaged cache can
   never break a backup or restore. Pack listings are never cached, so a
   cached index can never make a chunk look present when its pack is gone.
+  Chunk GC also needs the chunk ids of every retained manifest. For each
+  manifest it keeps a small binary entry in `manifests/` under the same
+  directory, named `<sha256(relPath)[:40]>~<size>~<token>` (token = hash of
+  the listed S3 ETag and modification time, plus the inode on SSH, which a
+  rewrite through temp + `mv` changes). The entry holds a header (magic,
+  manifest size and sha256, whether the manifest's `store` resolves to this
+  store, id count, rel path), the raw 32-byte chunk ids and a sha256 of
+  everything before it. It is built only from a manifest that parsed exactly
+  as GC requires, used only when it matches the live manifest listing and
+  its checksum, and otherwise dropped, re-read from the destination and
+  rewritten atomically; entries for manifests that left a complete listing
+  are pruned. So after the first pass GC downloads only manifests that are
+  new or changed since the last run (usually one per run) and parses no JSON
+  for the others. SSH hosts without `stat -c` list manifests without a size
+  and are never cached. Restore planning reads one manifest and needs all of
+  it, so it keeps reading the manifest itself.
   Each run logs `Index cache: N indexes (C cached, D downloaded, P pruned)`
-  (GC: `Chunk GC index cache: … ; manifests read: M (size)`; restores in the
-  `Deduplicated restore: …` lines). The cache costs about 0.1% of the stored
-  data; deleting a backup removes its directory and the maintenance janitor
+  (GC: `Chunk GC index cache: … ; manifests read: D downloaded (size), C from
+  cache (size not downloaded)`; restores in the `Deduplicated restore: …`
+  lines). The cache costs about 0.1% of the stored data, plus 32 bytes per
+  chunk of each retained manifest (about 0.025% of each retained archive);
+  deleting a backup removes its directory and the maintenance janitor
   removes caches of deleted backups and destinations unused for 30 days.
   Local destinations are already local and Bro Space keeps its own catalog,
-  so neither uses this cache. Manifests are not cached (non-versioned
-  destinations rewrite them in place).
+  so neither uses this cache. Manifest bytes themselves are never cached;
+  only GC's chunk-id entries are, revalidated against every listing because
+  non-versioned destinations rewrite manifests in place.
 - **Memory:** landing, restore planning and chunk GC keep chunk ids as
   32-byte binary keys in compact tables, not as JS strings. Approximate
   steady memory per chunk: **landing** ~55 bytes per chunk id known to the

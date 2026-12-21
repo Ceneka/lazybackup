@@ -25,7 +25,7 @@ import * as age from 'age-encryption';
 import fs from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
-import { ChunkTable, NO_VALUE, createParseGarbageHint } from './chunk-table';
+import { CHUNK_ID_BYTES, ChunkTable, NO_VALUE, createParseGarbageHint } from './chunk-table';
 import { mapWithConcurrency } from './concurrency';
 import {
   MAX_MANIFEST_BYTES,
@@ -177,13 +177,25 @@ type RepackCandidate = {
   indexNames: string[];
 };
 
-/** Add every chunk id of one manifest to the live set; the parsed manifest dies here. */
+/**
+ * Add every chunk id of one manifest to the live set; the parsed manifest
+ * dies here. Returns the manifest JSON bytes parsed (garbage hint). Stores
+ * with a manifest cache (S3/SSH) hand over binary ids, often without a
+ * download or a JSON parse.
+ */
 async function addManifestToLiveSet(
   store: ChunkStore,
   relPath: string,
   live: ChunkTable,
   signal?: AbortSignal
 ): Promise<number> {
+  if (store.readManifestLiveChunkIds) {
+    const { ids, parsedBytes } = await store.readManifestLiveChunkIds(relPath, signal);
+    for (let offset = 0; offset < ids.byteLength; offset += CHUNK_ID_BYTES) {
+      live.insert(ids, offset);
+    }
+    return parsedBytes;
+  }
   const bytes = await store.readManifest(relPath, signal);
   if (bytes.byteLength > MAX_MANIFEST_BYTES) {
     throw new Error(

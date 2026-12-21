@@ -188,14 +188,22 @@ function joinGcLines(...lines: string[]): string {
 }
 
 /**
- * Remote (S3/SSH) GC: index cache counters plus how many manifest bytes GC
- * read (manifests are not cached; the number sizes a possible follow-up).
+ * Remote (S3/SSH) GC: index cache counters plus how many manifests GC took
+ * from the local manifest cache vs downloaded (and their bytes).
  */
 function formatGcCacheLine(store: IndexCachedChunkStore): string {
   const stats = store.indexCacheStats();
-  if (stats.listed === 0 && stats.manifestReads === 0) return '';
+  if (stats.listed === 0 && stats.manifestReads === 0 && stats.manifestCached === 0) return '';
   const cache = store.indexCacheLogLine().replace(/^Index cache: /, '');
-  return `Chunk GC index cache: ${cache}; manifests read: ${stats.manifestReads} (${formatGcBytes(stats.manifestBytes)})`;
+  const extras: string[] = [];
+  if (stats.manifestPruned > 0) extras.push(`${stats.manifestPruned} pruned`);
+  if (stats.manifestHealed > 0) extras.push(`${stats.manifestHealed} re-read after a bad cached copy`);
+  const extra = extras.length > 0 ? `, ${extras.join(', ')}` : '';
+  return (
+    `Chunk GC index cache: ${cache}; manifests read: ${stats.manifestReads} downloaded ` +
+    `(${formatGcBytes(stats.manifestBytes)}), ${stats.manifestCached} from cache ` +
+    `(${formatGcBytes(stats.manifestCachedBytes)} not downloaded${extra})`
+  );
 }
 
 /** GC options shared by local/server/S3: identities are resolved lazily only when `.idx.age` exists. */

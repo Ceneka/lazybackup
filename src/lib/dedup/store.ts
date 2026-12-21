@@ -38,6 +38,18 @@ export type StoreObjectInfo = {
   mtimeMs: number;
   /** S3 ETag as listed (quotes kept); absent for local/SSH/peer listings. */
   etag?: string;
+  /** Inode number (SSH manifest listings); a rename onto the name changes it. */
+  inode?: number;
+};
+
+/** What chunk GC needs from one manifest (see `readManifestLiveChunkIds`). */
+export type ManifestLiveChunkIds = {
+  /** Byte size of the manifest. */
+  manifestSize: number;
+  /** Concatenated 32-byte chunk ids to keep alive (empty when the manifest's `store` is elsewhere). */
+  ids: Uint8Array;
+  /** Manifest JSON bytes parsed by this call (0 when served from a local cache). */
+  parsedBytes: number;
 };
 
 export type ChunkStore = {
@@ -81,6 +93,20 @@ export type ChunkStore = {
   readManifest(relPath: string, signal?: AbortSignal): Promise<Uint8Array>;
   /** Relative manifest paths at depth 1 and 2, excluding the chunk store dir. */
   listManifests(signal?: AbortSignal): Promise<string[]>;
+  /**
+   * Optional: the same manifests as `listManifests` with size/mtime (and ETag
+   * on S3, inode on SSH), `name` being the rel path. Size 0 means unknown.
+   */
+  listManifestInfos?(signal?: AbortSignal): Promise<StoreObjectInfo[]>;
+  /**
+   * Optional (manifest cache): the chunk ids one manifest keeps alive, read
+   * and validated exactly like `parseChunkManifest` + `manifestStoreResolvesToStore`
+   * would, possibly from a local cache entry instead of the store.
+   */
+  readManifestLiveChunkIds?(
+    relPath: string,
+    signal?: AbortSignal
+  ): Promise<ManifestLiveChunkIds>;
   /** Remove stale temp objects. Returns the number removed. */
   sweepTemp(olderThanMs: number, signal?: AbortSignal): Promise<number>;
   /** Release cached clients / resources. Idempotent. */

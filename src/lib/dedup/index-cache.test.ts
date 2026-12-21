@@ -106,7 +106,7 @@ async function setup() {
 
 async function cacheFiles(cacheDir: string): Promise<string[]> {
   return (await fs.readdir(cacheDir).catch(() => [] as string[]))
-    .filter((name) => name !== '.last-used')
+    .filter((name) => name !== '.last-used' && name !== 'manifests')
     .sort();
 }
 
@@ -449,7 +449,11 @@ const PROFILE = {
   forcePathStyle: true,
 };
 
-function s3Store(fake: FakeS3Client, cacheRoot: string): IndexCachedChunkStore {
+function s3Store(
+  fake: FakeS3Client,
+  cacheRoot: string,
+  env: NodeJS.ProcessEnv = ENV_ON
+): IndexCachedChunkStore {
   return createIndexCachedChunkStore(
     createS3ChunkStore({
       profile: PROFILE,
@@ -460,7 +464,7 @@ function s3Store(fake: FakeS3Client, cacheRoot: string): IndexCachedChunkStore {
       configId: 'cfg-s3',
       identity: { kind: 's3', ...PROFILE, prefix: 'backups/job' },
       rootDir: cacheRoot,
-      env: ENV_ON,
+      env,
     }
   );
 }
@@ -599,6 +603,84 @@ describe('index cache over S3 (fake client)', () => {
   });
 });
 
+describe('manifest cache over S3 (fake client)', () => {
+  test('GC downloads only new manifests, prunes deleted ones, heals and matches an uncached GC', async () => {
+    const dir = await tempDir();
+    const cacheRoot = path.join(dir, 'cache');
+    const fake = new FakeS3Client();
+    const shared = randomBytes(600 * 1024);
+    const manifestDir = path.join(
+      cacheRoot,
+      'cfg-s3',
+      indexCacheIdentityHash({ kind: 's3', ...PROFILE, prefix: 'backups/job' }),
+      'manifests'
+    );
+    const landRun = async (archive: string, data: Buffer) => {
+      const store = s3Store(fake, cacheRoot);
+      await land(store, await gzFile(dir, archive, data), archive);
+      await store.dispose();
+    };
+    const gc = async (target: FakeS3Client = fake, env: NodeJS.ProcessEnv = ENV_ON) => {
+      const store = s3Store(target, cacheRoot, env);
+      const result = await gcChunkStore({ store, minAgeMs: 0 });
+      await store.dispose();
+      expect(result.skipped).toBe(false);
+      return { result, stats: store.indexCacheStats() };
+    };
+
+    await landRun('a.gz', Buffer.concat([shared, randomBytes(1024 * 1024)]));
+    await landRun('b.gz', shared);
+
+    // First GC downloads both manifests and caches their ids.
+    fake.manifestGets = 0;
+    const first = await gc();
+    expect(first.stats).toMatchObject({ manifestListed: 2, manifestReads: 2, manifestCached: 0 });
+    expect(fake.manifestGets).toBe(2);
+    expect((await fs.readdir(manifestDir)).length).toBe(2);
+
+    // Nothing changed: zero manifest downloads.
+    fake.manifestGets = 0;
+    const second = await gc();
+    expect(fake.manifestGets).toBe(0);
+    expect(second.stats).toMatchObject({ manifestReads: 0, manifestCached: 2 });
+
+    // A new run: only its manifest is downloaded.
+    await landRun('c.gz', Buffer.concat([shared, randomBytes(200 * 1024)]));
+    fake.manifestGets = 0;
+    const third = await gc();
+    expect(fake.manifestGets).toBe(1);
+    expect(third.stats).toMatchObject({ manifestReads: 1, manifestCached: 2 });
+
+    // Retention drops manifest a: its entry is pruned, and the cached GC does
+    // exactly what an uncached GC does on an identical copy of the bucket.
+    fake.objects.delete(`backups/job/${chunkManifestName('a.gz')}`);
+    const twin = new FakeS3Client();
+    for (const [key, obj] of fake.objects) twin.objects.set(key, { ...obj });
+    fake.manifestGets = 0;
+    const cached = await gc();
+    const plain = await gc(twin, { DEDUP_INDEX_CACHE: 'off' });
+    expect(fake.manifestGets).toBe(0);
+    expect(twin.manifestGets).toBe(2);
+    expect(cached.stats).toMatchObject({ manifestReads: 0, manifestCached: 2, manifestPruned: 1 });
+    expect(plain.stats).toMatchObject({ manifestReads: 2, manifestCached: 0 });
+    expect(cached.result).toEqual(plain.result);
+    expect(cached.result.deletedPacks + cached.result.repackedPacks).toBeGreaterThan(0);
+    expect([...fake.objects.keys()].sort()).toEqual([...twin.objects.keys()].sort());
+    expect((await fs.readdir(manifestDir)).length).toBe(2);
+
+    // A corrupted entry heals: dropped, re-downloaded once, rewritten.
+    const [victim] = await fs.readdir(manifestDir);
+    await fs.writeFile(path.join(manifestDir, victim!), Buffer.from('garbage'));
+    fake.manifestGets = 0;
+    const healed = await gc();
+    expect(fake.manifestGets).toBe(1);
+    expect(healed.stats).toMatchObject({ manifestHealed: 1, manifestReads: 1, manifestCached: 1 });
+    fake.manifestGets = 0;
+    await gc();
+    expect(fake.manifestGets).toBe(0);
+  });
+});
+
 /** Minimal remote host fake: every command runs with `sh -c` in a temp HOME. */
 function createFakeRemote(homeDir: string) {
   const streamCalls: string[] = [];
@@ -699,5 +781,67 @@ describe('index cache over SSH (sh fake remote)', () => {
 
     expect((await restore(makeStore(), landed1, path.join(dir, 'out'))).equals(data)).toBe(true);
     expect(indexReads()).toBe(before);
+  });
+
+  test('second GC reads zero manifests over SSH; a rewritten manifest is a miss', async () => {
+    const dir = await tempDir();
+    const homeDir = path.join(dir, 'home');
+    await fs.mkdir(homeDir, { recursive: true });
+    const cacheRoot = path.join(dir, 'cache');
+    const remote = createFakeRemote(homeDir);
+    const identity: DedupIndexCacheIdentity = {
+      kind: 'ssh',
+      serverId: 'srv-1',
+      host: 'example.test',
+      port: 22,
+      basePath: '~/backups',
+    };
+    const makeStore = () =>
+      createIndexCachedChunkStore(
+        createSshChunkStore({
+          session: remote.session,
+          basePath: '~/backups',
+          commandTarget: {
+            username: 'backup',
+            host: 'example.test',
+            port: 22,
+            identityKeyPath: '/tmp/fake-identity',
+          },
+          streamFile: remote.streamFile,
+        }),
+        { configId: 'cfg-ssh', identity, rootDir: cacheRoot, env: ENV_ON }
+      );
+    const manifestReads = () =>
+      remote.streamCalls.filter((c) => c.includes('.chunks.json')).length;
+    const runGc = async () => {
+      const store = makeStore();
+      const result = await gcChunkStore({ store, minAgeMs: 0 });
+      expect(result.skipped).toBe(false);
+      return store.indexCacheStats();
+    };
+
+    const data = randomBytes(500 * 1024);
+    await land(makeStore(), await gzFile(dir, 'a.gz', data), 'a.gz');
+    await land(makeStore(), await gzFile(dir, 'b.gz', data), 'b.gz');
+
+    const infos = await createSshChunkStore({
+      session: remote.session,
+      basePath: '~/backups',
+      commandTarget: { username: 'backup', host: 'example.test', port: 22, identityKeyPath: '/x' },
+      streamFile: remote.streamFile,
+    }).listManifestInfos();
+    expect(infos.map((info) => info.name)).toEqual(['a.gz.chunks.json', 'b.gz.chunks.json']);
+    expect(infos.every((info) => info.size > 0 && typeof info.inode === 'number')).toBe(true);
+
+    const before = manifestReads();
+    expect(await runGc()).toMatchObject({ manifestReads: 2, manifestCached: 0 });
+    expect(manifestReads()).toBe(before + 2);
+    expect(await runGc()).toMatchObject({ manifestReads: 0, manifestCached: 2 });
+    expect(manifestReads()).toBe(before + 2);
+
+    // Same archive name landed again (non-versioned destination): the
+    // temp + mv rewrite changes the inode/mtime, so only that one is re-read.
+    await land(makeStore(), await gzFile(dir, 'b2.gz', randomBytes(300 * 1024)), 'b.gz');
+    expect(await runGc()).toMatchObject({ manifestReads: 1, manifestCached: 1, manifestPruned: 1 });
   });
 });

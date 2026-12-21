@@ -562,6 +562,9 @@ describe('runMaintenancePass - dedup index cache', () => {
     const dir = path.join(root, configId, hash);
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(path.join(dir, `${'c'.repeat(64)}.idx~10~tok`), 'x'.repeat(10));
+    // Manifest chunk-id entries live in a subdir and age out with the destination dir.
+    await fs.mkdir(path.join(dir, 'manifests'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'manifests', `${'d'.repeat(40)}~10~${'e'.repeat(20)}`), 'x');
     const marker = path.join(dir, '.last-used');
     await fs.writeFile(marker, '');
     await fs.utimes(marker, lastUsed, lastUsed);
@@ -588,6 +591,7 @@ describe('runMaintenancePass - dedup index cache', () => {
     expect(result.deletedDedupIndexCaches).toBe(2);
     expect(await fs.readdir(root)).toEqual(['cfg-live']);
     expect(await fs.readdir(path.join(root, 'cfg-live'))).toEqual([HASH_A]);
+    expect(await fs.readdir(path.join(root, 'cfg-live', HASH_A, 'manifests'))).toHaveLength(1);
   });
 
   test('DEDUP_INDEX_CACHE=off removes every cache dir; a missing root is a no-op', async () => {

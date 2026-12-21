@@ -573,13 +573,26 @@ export class S3ChunkStore implements ChunkStore {
   }
 
   async listManifests(signal?: AbortSignal): Promise<string[]> {
+    return (await this.listManifestInfos(signal)).map((info) => info.name);
+  }
+
+  /** Manifests at depth 1 and 2 with size, LastModified and ETag (sorted by rel path). */
+  async listManifestInfos(signal?: AbortSignal): Promise<StoreObjectInfo[]> {
     signal?.throwIfAborted();
     const rootPrefix = this.basePrefix ? `${this.basePrefix}/` : '';
     const root = await this.listAll(rootPrefix, '/', signal);
-    const manifests = new Set<string>();
+    const manifests = new Map<string, StoreObjectInfo>();
+    const add = (rel: string, obj: ListedObject) => {
+      manifests.set(rel, {
+        name: rel,
+        size: obj.size,
+        mtimeMs: obj.lastModifiedMs,
+        ...(obj.etag ? { etag: obj.etag } : {}),
+      });
+    };
     for (const obj of root.objects) {
       const rel = obj.key.slice(rootPrefix.length);
-      if (rel && !rel.includes('/') && isChunkManifestName(rel)) manifests.add(rel);
+      if (rel && !rel.includes('/') && isChunkManifestName(rel)) add(rel, obj);
     }
     for (const commonPrefix of root.commonPrefixes) {
       const childName = commonPrefix.slice(rootPrefix.length).replace(/\/+$/, '');
@@ -597,11 +610,13 @@ export class S3ChunkStore implements ChunkStore {
         if (!obj.key.startsWith(childPrefix)) continue;
         const rel = obj.key.slice(childPrefix.length);
         if (rel && !rel.includes('/') && isChunkManifestName(rel)) {
-          manifests.add(`${childName}/${rel}`);
+          add(`${childName}/${rel}`, obj);
         }
       }
     }
-    return [...manifests].sort();
+    return [...manifests.values()].sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+    );
   }
 
   async sweepTemp(olderThanMs: number, signal?: AbortSignal): Promise<number> {

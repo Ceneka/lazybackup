@@ -120,6 +120,20 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Rel path of a `find . -maxdepth 2` manifest line, or null when it must be ignored. */
+function manifestRelFromFindPath(rawLine: string): string | null {
+  let rel = rawLine;
+  if (rel.startsWith('./')) rel = rel.slice(2);
+  const segments = rel.split('/');
+  if (segments.length < 1 || segments.length > 2) return null;
+  if (segments.some((s) => !s || s === '.' || s === '..')) return null;
+  if (segments[0] === CHUNK_STORE_DIR) return null;
+  if (segments.length === 2 && segments[0]!.startsWith('.')) return null;
+  const baseName = segments[segments.length - 1]!;
+  if (!isChunkManifestName(baseName)) return null;
+  return segments.length === 2 ? `${segments[0]}/${baseName}` : baseName;
+}
+
 export class SshChunkStore implements ChunkStore {
   readonly label: string;
   readonly basePath: string;
@@ -560,18 +574,52 @@ export class SshChunkStore implements ChunkStore {
     const manifests = new Set<string>();
     for (const rawLine of result.stdout.split('\n')) {
       if (!rawLine) continue;
-      let rel = rawLine;
-      if (rel.startsWith('./')) rel = rel.slice(2);
-      const segments = rel.split('/');
-      if (segments.length < 1 || segments.length > 2) continue;
-      if (segments.some((s) => !s || s === '.' || s === '..')) continue;
-      if (segments[0] === CHUNK_STORE_DIR) continue;
-      if (segments.length === 2 && segments[0]!.startsWith('.')) continue;
-      const baseName = segments[segments.length - 1]!;
-      if (!isChunkManifestName(baseName)) continue;
-      manifests.add(segments.length === 2 ? `${segments[0]}/${baseName}` : baseName);
+      const rel = manifestRelFromFindPath(rawLine);
+      if (rel) manifests.add(rel);
     }
     return [...manifests].sort();
+  }
+
+  /**
+   * Manifests with size, mtime and inode (`stat -c '%s %Y %i %n'`, GNU and
+   * BusyBox). A host without `stat -c` (or an unparsable line) falls back to
+   * names with size 0, which the manifest cache never trusts.
+   */
+  async listManifestInfos(signal?: AbortSignal): Promise<StoreObjectInfo[]> {
+    signal?.throwIfAborted();
+    const baseWord = remotePathShellWord(this.basePath);
+    const result = await this.exec(
+      `if [ -d ${baseWord} ]; then cd ${baseWord} && ` +
+        `find . -maxdepth 2 -type f -name '*.chunks.json' -exec stat -c '%s %Y %i %n' {} +; fi`,
+      { signal }
+    );
+    if (result.code === 0) {
+      const infos = new Map<string, StoreObjectInfo>();
+      let parsed = true;
+      for (const line of result.stdout.split('\n')) {
+        if (!line) continue;
+        const match = /^(\d+) (\d+(?:\.\d+)?) (\d+) (.*)$/.exec(line);
+        if (!match) {
+          parsed = false;
+          break;
+        }
+        const rel = manifestRelFromFindPath(match[4]!);
+        if (!rel) continue;
+        infos.set(rel, {
+          name: rel,
+          size: Number(match[1]),
+          mtimeMs: Math.round(Number(match[2]) * 1000),
+          inode: Number(match[3]),
+        });
+      }
+      if (parsed) {
+        return [...infos.values()].sort((a, b) =>
+          a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+        );
+      }
+    }
+    const now = Date.now();
+    return (await this.listManifests(signal)).map((name) => ({ name, size: 0, mtimeMs: now }));
   }
 
   private async sweepTempDir(

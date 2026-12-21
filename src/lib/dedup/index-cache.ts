@@ -18,20 +18,38 @@
  * `<indexName>~<size>~put` and adopted on the next read when the listed size
  * matches. Every cache I/O failure is a miss, never an error.
  *
- * Packs, manifests and everything else pass through unchanged: pack listings
- * stay fresh, so a stale/corrupt cached index can never make a chunk look
- * present when its pack is missing (`packById` checks in land/GC/materialize).
+ * Packs and raw manifest reads pass through unchanged: pack listings stay
+ * fresh, so a stale/corrupt cached index can never make a chunk look present
+ * when its pack is missing (`packById` checks in land/GC/materialize).
  * Callers parse indexes through {@link readIndexDecoded}, which drops a cached
  * entry that fails to parse/decrypt and re-reads it from the store once.
+ *
+ * Manifests: chunk GC reads every retained manifest after every run only to
+ * collect its chunk ids. `readManifestLiveChunkIds` keeps those ids (binary,
+ * `manifest-cache.ts` format, checksummed) under `<cache dir>/manifests/`,
+ * named `<sha256(relPath)[:40]>~<size>~<token(ETag|mtime|inode)>`, validated
+ * against the manifest listing taken by `listManifests`/`listManifestInfos`
+ * and pruned after it. A missing, stale or corrupt entry is a store read.
  */
 import { createHash, randomBytes } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { expandLocalPath, instanceDataDir } from '@/lib/backup/local-paths';
+import { MAX_MANIFEST_BYTES } from './manifest';
+import {
+  MANIFEST_CACHE_SUBDIR,
+  MAX_MANIFEST_CACHE_ENTRY_BYTES,
+  decodeManifestCacheEntry,
+  manifestCacheEntryFromBytes,
+  manifestCacheStem,
+  writeManifestCacheEntryFile,
+  type ManifestCacheEntry,
+} from './manifest-cache';
 import { MAX_INDEX_BYTES, isSafeIndexName } from './pack-index';
 import {
   readFileBounded,
   type ChunkStore,
+  type ManifestLiveChunkIds,
   type StoreObjectInfo,
 } from './store';
 import type { PackRange } from './pack-index';
@@ -75,9 +93,18 @@ export type IndexCacheStats = {
   pruned: number;
   /** Cached entries that failed to parse/decrypt and were re-read from the store. */
   healed: number;
-  /** readManifest calls / bytes (measurement only; manifests are never cached). */
+  /** Manifest reads from the store (raw `readManifest` and cache misses) and their bytes. */
   manifestReads: number;
   manifestBytes: number;
+  /** Manifests in the last manifest listing. */
+  manifestListed: number;
+  /** `readManifestLiveChunkIds` calls served from the cache, and those manifests' sizes. */
+  manifestCached: number;
+  manifestCachedBytes: number;
+  /** Manifest cache entries removed after a listing (gone, changed or invalid). */
+  manifestPruned: number;
+  /** Corrupt manifest cache entries dropped and re-read from the store. */
+  manifestHealed: number;
 };
 
 function isDisabledValue(raw: string | undefined): boolean {
@@ -165,8 +192,11 @@ function isMissing(error: unknown): boolean {
 }
 
 function cacheToken(info: StoreObjectInfo): string {
+  // The inode suffix only exists on SSH manifest listings, so index tokens
+  // (and therefore existing index cache entries) are unchanged.
+  const inode = info.inode !== undefined ? `|${info.inode}` : '';
   return createHash('sha256')
-    .update(`${info.etag ?? ''}|${Math.round(info.mtimeMs)}`, 'utf8')
+    .update(`${info.etag ?? ''}|${Math.round(info.mtimeMs)}${inode}`, 'utf8')
     .digest('hex')
     .slice(0, 20);
 }
@@ -179,6 +209,23 @@ function parseCacheFileName(
   const [name, sizeText, token] = parts as [string, string, string];
   if (!isSafeIndexName(name) || !/^\d+$/.test(sizeText) || !token) return null;
   return { name, size: Number(sizeText), token };
+}
+
+function parseManifestCacheFileName(
+  fileName: string
+): { stem: string; size: number; token: string } | null {
+  const parts = fileName.split('~');
+  if (parts.length !== 3) return null;
+  const [stem, sizeText, token] = parts as [string, string, string];
+  if (!/^[0-9a-f]{40}$/.test(stem) || !/^\d+$/.test(sizeText) || !/^[0-9a-f]{20}$/.test(token)) {
+    return null;
+  }
+  return { stem, size: Number(sizeText), token };
+}
+
+/** A listed manifest whose entry can be validated (real size, within caps). */
+function isCacheableManifestInfo(info: StoreObjectInfo | undefined): info is StoreObjectInfo {
+  return Boolean(info && info.size > 0 && info.size <= MAX_MANIFEST_BYTES);
 }
 
 /** True when `info` can be validated by the cache (real size and within caps). */
@@ -203,6 +250,8 @@ export class IndexCachedChunkStore implements ChunkStore {
   /** Why the cache is off (log line), when it is. */
   readonly disabledReason: string | null;
   private listed: Map<string, StoreObjectInfo> | null = null;
+  private manifestListed: Map<string, StoreObjectInfo> | null = null;
+  private manifestDirReady: Promise<boolean> | null = null;
   private readonly servedFromCache = new Set<string>();
   private dirReady: Promise<boolean> | null = null;
   private readonly stats: IndexCacheStats = {
@@ -213,6 +262,11 @@ export class IndexCachedChunkStore implements ChunkStore {
     healed: 0,
     manifestReads: 0,
     manifestBytes: 0,
+    manifestListed: 0,
+    manifestCached: 0,
+    manifestCachedBytes: 0,
+    manifestPruned: 0,
+    manifestHealed: 0,
   };
 
   constructor(inner: ChunkStore, options: IndexCachedChunkStoreOptions) {
@@ -354,7 +408,7 @@ export class IndexCachedChunkStore implements ChunkStore {
     }
     const now = Date.now();
     for (const entry of entries) {
-      if (entry === INDEX_CACHE_MARKER) continue;
+      if (entry === INDEX_CACHE_MARKER || entry === MANIFEST_CACHE_SUBDIR) continue;
       const fullPath = path.join(this.cacheDir, entry);
       if (entry.startsWith(TEMP_PREFIX)) {
         try {
@@ -498,8 +552,177 @@ export class IndexCachedChunkStore implements ChunkStore {
     return bytes;
   }
 
-  listManifests(signal?: AbortSignal): Promise<string[]> {
-    return this.inner.listManifests(signal);
+  async listManifests(signal?: AbortSignal): Promise<string[]> {
+    if (!this.cacheDir || !this.inner.listManifestInfos) {
+      return this.inner.listManifests(signal);
+    }
+    return (await this.listManifestInfos(signal)).map((info) => info.name);
+  }
+
+  /** Manifest listing with object info; remembered for cache hits, then prunes the cache. */
+  async listManifestInfos(signal?: AbortSignal): Promise<StoreObjectInfo[]> {
+    // A listing error propagates before any prune: never prune on a failure.
+    const list = this.inner.listManifestInfos
+      ? await this.inner.listManifestInfos(signal)
+      : (await this.inner.listManifests(signal)).map((name) => ({
+          name,
+          size: 0,
+          mtimeMs: Date.now(),
+        }));
+    const listed = new Map(list.map((info) => [info.name, info]));
+    this.manifestListed = listed;
+    this.stats.manifestListed = list.length;
+    if (this.cacheDir && (await this.ensureManifestDir())) {
+      signal?.throwIfAborted();
+      await this.pruneManifests(listed);
+    }
+    return list;
+  }
+
+  /**
+   * The chunk ids one manifest keeps alive. Served from the local entry when
+   * it matches the last manifest listing (rel path, size, ETag/mtime/inode)
+   * and passes its checksum; otherwise the manifest is read from the store,
+   * parsed exactly like chunk GC always did, and the entry (re)written.
+   */
+  async readManifestLiveChunkIds(
+    relPath: string,
+    signal?: AbortSignal
+  ): Promise<ManifestLiveChunkIds> {
+    signal?.throwIfAborted();
+    const info = this.manifestListed?.get(relPath);
+    const fileName = isCacheableManifestInfo(info)
+      ? `${manifestCacheStem(relPath)}~${info.size}~${cacheToken(info)}`
+      : null;
+    const dir = this.manifestCacheDir();
+    const usable = Boolean(dir && fileName && info && (await this.ensureManifestDir()));
+    if (usable) {
+      const entry = await this.readManifestEntry(dir!, fileName!, relPath, info!.size);
+      if (entry) {
+        this.stats.manifestCached += 1;
+        this.stats.manifestCachedBytes += entry.manifestSize;
+        return { manifestSize: entry.manifestSize, ids: entry.ids, parsedBytes: 0 };
+      }
+    }
+    const bytes = await this.inner.readManifest(relPath, signal);
+    this.stats.manifestReads += 1;
+    this.stats.manifestBytes += bytes.byteLength;
+    const entry = manifestCacheEntryFromBytes(relPath, bytes);
+    if (usable && bytes.byteLength === info!.size) {
+      await this.writeManifestEntry(dir!, fileName!, entry);
+    }
+    return { manifestSize: entry.manifestSize, ids: entry.ids, parsedBytes: bytes.byteLength };
+  }
+
+  private manifestCacheDir(): string | null {
+    return this.cacheDir ? path.join(this.cacheDir, MANIFEST_CACHE_SUBDIR) : null;
+  }
+
+  private ensureManifestDir(): Promise<boolean> {
+    const dir = this.manifestCacheDir();
+    if (!dir) return Promise.resolve(false);
+    if (!this.manifestDirReady) {
+      this.manifestDirReady = (async () => {
+        if (!(await this.ensureDir())) return false;
+        try {
+          await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+          return true;
+        } catch (error) {
+          console.warn(
+            `Dedup manifest cache: cannot use ${dir}: ${error instanceof Error ? error.message : String(error)}`
+          );
+          return false;
+        }
+      })();
+    }
+    return this.manifestDirReady;
+  }
+
+  /** A verified entry, or null (missing = miss; unreadable/corrupt = dropped + miss). */
+  private async readManifestEntry(
+    dir: string,
+    fileName: string,
+    relPath: string,
+    manifestSize: number
+  ): Promise<ManifestCacheEntry | null> {
+    const fullPath = path.join(dir, fileName);
+    let bytes: Buffer;
+    try {
+      bytes = await readFileBounded(
+        fullPath,
+        MAX_MANIFEST_CACHE_ENTRY_BYTES,
+        `Cached chunk manifest ids ${fileName}`
+      );
+    } catch (error) {
+      if (isMissing(error)) return null;
+      await this.dropManifestEntry(fullPath);
+      return null;
+    }
+    try {
+      return decodeManifestCacheEntry(bytes, { relPath, manifestSize });
+    } catch {
+      await this.dropManifestEntry(fullPath);
+      return null;
+    }
+  }
+
+  private async dropManifestEntry(fullPath: string): Promise<void> {
+    this.stats.manifestHealed += 1;
+    await fs.unlink(fullPath).catch(() => {});
+  }
+
+  private async writeManifestEntry(
+    dir: string,
+    fileName: string,
+    entry: ManifestCacheEntry
+  ): Promise<void> {
+    const tempPath = path.join(dir, `${TEMP_PREFIX}${process.pid}-${randomBytes(8).toString('hex')}`);
+    try {
+      await writeManifestCacheEntryFile(tempPath, entry);
+      await fs.rename(tempPath, path.join(dir, fileName));
+    } catch {
+      await fs.unlink(tempPath).catch(() => {});
+    }
+  }
+
+  /** Drop entries the complete manifest listing no longer matches, and old temps. */
+  private async pruneManifests(listed: Map<string, StoreObjectInfo>): Promise<void> {
+    const dir = this.manifestCacheDir();
+    if (!dir) return;
+    let entries: string[];
+    try {
+      entries = await fs.readdir(dir);
+    } catch {
+      return;
+    }
+    const byStem = new Map<string, StoreObjectInfo>();
+    for (const info of listed.values()) {
+      if (isCacheableManifestInfo(info)) byStem.set(manifestCacheStem(info.name), info);
+    }
+    const now = Date.now();
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry);
+      if (entry.startsWith(TEMP_PREFIX)) {
+        try {
+          const stat = await fs.stat(fullPath);
+          if (now - stat.mtimeMs >= TEMP_MAX_AGE_MS) await fs.unlink(fullPath);
+        } catch {
+          // Gone or unreadable: nothing to do.
+        }
+        continue;
+      }
+      const parsed = parseManifestCacheFileName(entry);
+      const info = parsed ? byStem.get(parsed.stem) : undefined;
+      if (parsed && info && parsed.size === info.size && parsed.token === cacheToken(info)) {
+        continue;
+      }
+      try {
+        await fs.rm(fullPath, { recursive: true, force: true });
+        this.stats.manifestPruned += 1;
+      } catch {
+        // Concurrent prune / read: a later miss re-reads it.
+      }
+    }
   }
 
   sweepTemp(olderThanMs: number, signal?: AbortSignal): Promise<number> {
