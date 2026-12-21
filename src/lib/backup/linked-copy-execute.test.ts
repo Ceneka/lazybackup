@@ -42,7 +42,7 @@ mock.module('./history', () => ({
   updateBackupHistoryFailure: updateFailure,
 }));
 
-const { executeLinkedCopy, linkedCopyParentDestination } = await import(
+const { executeLinkedCopy, linkedCopyParentDestination, diskPreflightDeps } = await import(
   `./index.ts?real=${Date.now()}`
 );
 import type { BackupConfigWithEndpoints } from './index';
@@ -204,6 +204,38 @@ describe('executeLinkedCopy', () => {
     expect(stats.logOutput).toContain('Linked copy of "Daily web" (run hist-parent-db)');
     expect(stats.logOutput).toContain('Parent artifact:');
     expect(stats.fileCount).toBe(1);
+  });
+
+  test('archive copy aborts on the disk preflight, sized from the parent run', async () => {
+    const GIB = 1024 * 1024 * 1024;
+    const artifact = path.join(tmpRoot, 'big.sql.gz');
+    const copyDest = path.join(tmpRoot, 'copy-big');
+    await fs.writeFile(artifact, Buffer.from('compressed-dump-bytes'));
+    diskPreflightDeps.statfn = async () => ({ bavail: GIB, bsize: 1, blocks: 100 * GIB });
+    diskPreflightDeps.devfn = async () => 1;
+    try {
+      await expect(
+        executeLinkedCopy(copyConfig({ destinationPath: copyDest }), 'hist-copy-disk', {
+          parentConfig: parentConfig(tmpRoot, { sourceType: 'database', dbEngine: 'postgres' }),
+          parentSnapshot: null,
+          parentRun: {
+            id: 'hist-parent-big',
+            artifactPath: artifact,
+            artifactSha256: null,
+            totalSize: 6 * GIB,
+            artifactSize: 6 * GIB,
+          },
+        })
+      ).rejects.toThrow(/^Not enough disk space to start this run: .*\(destination\) has 1 GB free/);
+    } finally {
+      delete diskPreflightDeps.statfn;
+      delete diskPreflightDeps.devfn;
+    }
+    expect(updateSuccess).not.toHaveBeenCalled();
+    const [historyId, message] = updateFailure.mock.calls[0]!;
+    expect(historyId).toBe('hist-copy-disk');
+    expect(String(message)).toContain('needs about 6 GB');
+    expect(await fs.readdir(copyDest).catch(() => [])).toEqual([]);
   });
 
   test('archive copy failure is recorded on the copy history, not thrown away', async () => {

@@ -136,9 +136,15 @@ Long-running instances stay small without losing anything restorable:
 - **Crash leftovers** are swept at startup: plaintext temps in the host temp
   directory and aborted `.partial` archives under `BACKUP_STORAGE_PATH`, only
   when older than an hour and never following symlinks.
-- **Disk warnings**: every run logs `Low disk space: …` (without failing),
-  one line per tight filesystem, saying what the space is for and how to fix
-  it. The temp dir is only checked when the run writes there: staged archives,
+- **Disk warnings and aborts**: every run logs `Low disk space: …` (without
+  failing), one line per tight filesystem, saying what the space is for and
+  how to fix it. A run that is certain not to fit is refused before it starts
+  (before pre-backup commands): a whole archive must land on a filesystem of
+  this host (staged in the temp dir, or a non-deduplicated archive at a local
+  destination, summed when they share a disk) and the free space is below the
+  last run's archive. Deduplicated destinations, streams, folder trees, SQLite
+  snapshots and first runs never abort, the failure stays retryable, and
+  `DISK_PREFLIGHT=warn` keeps it warning-only. The temp dir is only checked when the run writes there: staged archives,
   local SQLite snapshots and relays need `max(1 GiB, 2 × the last successful
   run)`, streamed deduplicated runs 256 MiB, plain rsync transfers and dumps
   written in place nothing. A local destination is checked against twice the

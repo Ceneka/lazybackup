@@ -92,10 +92,19 @@ import {
 } from '@/lib/crypto/files';
 import { requireDecryptIdentities, requireEncryptRecipients } from '@/lib/crypto/keys';
 import {
-  buildDiskSpacePreflightWarning,
   diskSpaceInfo,
   lastSuccessfulRunSizeBytes,
+  runDiskSpacePreflight,
+  type DiskDeviceFn,
+  type DiskSpacePreflightResult,
+  type DiskStatfsFn,
 } from '@/lib/maintenance/disk-space';
+import {
+  DISK_PREFLIGHT_ENV,
+  parseDiskPreflightMode,
+  planLinkedCopyArchiveDiskUse,
+  type LastRunSizes,
+} from '@/lib/maintenance/run-disk-plan';
 import {
   chooseDedupArchiveMode,
   chooseDedupRestoreMode,
@@ -1468,6 +1477,27 @@ async function runConfiguredLifecycleHook(options: {
 /**
  * Execute a backup based on its configuration
  */
+/**
+ * Disk-preflight seams. Tests replace members on their own (cache-busted)
+ * module instance instead of mocking `fs`/`@/lib/db`.
+ */
+export const diskPreflightDeps: {
+  statfn?: DiskStatfsFn;
+  devfn?: DiskDeviceFn;
+  tmpDir?: string;
+  /** Overrides the config's last successful run sizes (executeBackup only). */
+  lastRunSizes?: (configId: string) => Promise<LastRunSizes | null>;
+} = {};
+
+function diskPreflightOptions() {
+  return {
+    mode: parseDiskPreflightMode(process.env[DISK_PREFLIGHT_ENV]),
+    ...(diskPreflightDeps.statfn ? { statfn: diskPreflightDeps.statfn } : {}),
+    ...(diskPreflightDeps.devfn ? { devfn: diskPreflightDeps.devfn } : {}),
+    ...(diskPreflightDeps.tmpDir ? { tmpDir: diskPreflightDeps.tmpDir } : {}),
+  };
+}
+
 export async function executeBackup(config: BackupConfigWithEndpoints, historyId: string): Promise<void> {
   let sourceSsh: Awaited<ReturnType<typeof connectToServer>> | null = null;
   let destSsh: Awaited<ReturnType<typeof connectToServer>> | null = null;
@@ -1487,7 +1517,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   let transferModeReason: string | null = null;
   /** One log line when this run is bandwidth-limited (empty otherwise). */
   let bandwidthLog = '';
-  /** One `Low disk space:` block when this host is tight on space (never fatal). */
+  /** One `Low disk space:` block when this host is tight on space (abort cases throw instead). */
   let diskSpaceLog = '';
   /** Linked copy run: names the parent run at the top of the log. */
   const linkedCopyLogHeader = config.linkedCopy
@@ -1620,16 +1650,21 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         : Boolean(config.enableEncryption) || isPeerDestination;
     const useEncryptedLand = enableEncryption;
 
-    // Preflight only: warn in the log when this host's temp dir (only when the
-    // run stages or streams there) or a local destination looks too small for
-    // this run. Never aborts a backup.
-    diskSpaceLog = await buildDiskSpacePreflightWarning(
+    // Disk preflight, before any pre-backup command or destination work: abort
+    // when a whole archive must land on a filesystem of this host that cannot
+    // hold it (1× the last archive); otherwise warn on the 2× rule.
+    // `DISK_PREFLIGHT=warn` keeps it warning-only.
+    const diskPreflight = await runDiskSpacePreflight(
       {
         id: config.id,
         destinationKind,
         destinationPath: config.destinationPath,
       },
       {
+        ...diskPreflightOptions(),
+        ...(diskPreflightDeps.lastRunSizes
+          ? { lastRun: await diskPreflightDeps.lastRunSizes(config.id) }
+          : {}),
         shape: {
           sourceType,
           sourceKind,
@@ -1645,7 +1680,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             ? config.sourcePath
             : null,
       }
-    ).catch(() => '');
+    ).catch((): DiskSpacePreflightResult => ({ warning: '', abort: null }));
+    if (diskPreflight.abort) throw new Error(diskPreflight.abort);
+    diskSpaceLog = diskPreflight.warning;
     // Bro/S3: skip the upload when the archive is unchanged since the last delivery.
     const unchangedSkipEnabled =
       !useDedup &&
@@ -3598,6 +3635,10 @@ export type LinkedCopyParentRun = {
     id: string;
     artifactPath: string;
     artifactSha256?: string | null;
+    /** Parent run's packed archive bytes (sizes the copy's disk preflight). */
+    totalSize?: number | null;
+    /** Parent run's stored artifact bytes (ciphertext, or manifest + new packs). */
+    artifactSize?: number | null;
   };
 };
 
@@ -3851,6 +3892,8 @@ async function executeLinkedCopyArchive(
   let cleanupDestIdentity: (() => Promise<void>) | undefined;
   let failedVersionCleanup: (() => Promise<void>) | null = null;
   let landed = false;
+  /** `Low disk space:` lines (abort cases throw instead). */
+  let diskSpaceLog = '';
 
   try {
     await assertTransferServersHaveKeys({
@@ -3860,6 +3903,36 @@ async function executeLinkedCopyArchive(
       destinationServer: copyConfig.destinationServer,
       enableEncryption,
     });
+
+    // Same disk preflight as executeBackup, sized from the PARENT run: the
+    // parent archive is pulled/decrypted into the temp dir unless it is a
+    // plain archive on this host, then landed with the copy's settings.
+    const diskPreflight = await runDiskSpacePreflight(
+      {
+        id: copyConfig.id,
+        destinationKind,
+        destinationPath: copyConfig.destinationPath,
+      },
+      {
+        ...diskPreflightOptions(),
+        lastRun: {
+          totalSize: parent.parentRun.totalSize ?? null,
+          artifactSize: parent.parentRun.artifactSize ?? null,
+          artifactPath: parent.parentRun.artifactPath,
+        },
+        plan: planLinkedCopyArchiveDiskUse({
+          parentDestinationKind: parentDestination.destinationKind,
+          parentArtifactPath: parent.parentRun.artifactPath,
+          parentDedup: parent.parentSnapshot?.enableDedup === true,
+          copyDestinationKind: destinationKind,
+          copyDedup: useDedup,
+          copyEncrypted: enableEncryption,
+          dedupArchiveStaging: parseDedupArchiveStaging(process.env[DEDUP_ARCHIVE_STAGING_ENV]),
+        }),
+      }
+    ).catch((): DiskSpacePreflightResult => ({ warning: '', abort: null }));
+    if (diskPreflight.abort) throw new Error(diskPreflight.abort);
+    diskSpaceLog = diskPreflight.warning;
 
     // Reuse the restore pipeline: local path as-is, S3 download, SSH pull; verifies
     // artifactSha256 and decrypts `.age` with the vault when the parent encrypted.
@@ -4072,6 +4145,7 @@ async function executeLinkedCopyArchive(
           `Archive: ${materialized?.archiveName ?? archiveName}`,
           resolvedInput?.modeLog ?? '',
           archiveEncrypted ? 'Encryption: age' : '',
+          diskSpaceLog,
           bandwidthLog,
           sshConnectLog.join('\n'),
           landedArtifact.stdout,
@@ -4103,6 +4177,7 @@ async function executeLinkedCopyArchive(
     await updateBackupHistoryFailure(historyId, failureMessage, {
       logOutput: [
         buildLinkedCopyLogHeader(linkInfo),
+        diskSpaceLog,
         bandwidthLog,
         sshConnectLog.join('\n'),
         cancellation?.message ?? '',

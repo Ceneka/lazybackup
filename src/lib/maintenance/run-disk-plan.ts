@@ -3,7 +3,10 @@
  * host's temp dir (`os.tmpdir()`, i.e. `TMPDIR`) and how much a local
  * destination is expected to grow. No fs/DB imports (unit-tested table).
  *
- * The preflight only warns; it never fails a run.
+ * The preflight warns when a filesystem looks tight (2× rule) and aborts a run
+ * only when a whole archive must be written to a filesystem on this host that
+ * cannot hold it even once (`archiveAbortNeeds` / `decideDiskAbort`);
+ * `DISK_PREFLIGHT=warn` restores warning-only behaviour.
  */
 import { PREFLIGHT_MIN_FREE_BYTES, formatDiskBytes, preflightThresholdBytes } from './disk-plan';
 
@@ -31,7 +34,8 @@ export type TempStageKind =
   | 'pull'
   | 's3-download'
   | 'instance'
-  | 'git';
+  | 'git'
+  | 'linked-copy';
 
 /** Basis for the local-destination growth estimate. */
 export type DestinationGrowth = 'dedup' | 'tree' | 'archive';
@@ -124,6 +128,8 @@ export type LastRunSizes = {
   totalSize?: number | null;
   transferredSize?: number | null;
   artifactSize?: number | null;
+  /** Tells an archive run (`.gz`/`.age`/`.chunks.json`) from a path tree. */
+  artifactPath?: string | null;
 };
 
 function positive(value: number | null | undefined): number | null {
@@ -216,6 +222,7 @@ const STAGE_WHAT: Record<TempStageKind, string> = {
   's3-download': 'downloads the S3 objects there first',
   instance: 'packs the instance archive there',
   git: 'packs the Git mirror archive there',
+  'linked-copy': "pulls, verifies and decrypts the parent run's archive there first",
 };
 
 const STAGE_FIX: Record<TempStageKind, string> = {
@@ -227,6 +234,7 @@ const STAGE_FIX: Record<TempStageKind, string> = {
   's3-download': 'Point TMPDIR at a larger disk or enable deduplicated storage.',
   instance: 'Point TMPDIR at a larger disk.',
   git: 'Point TMPDIR at a larger disk or enable deduplicated storage.',
+  'linked-copy': 'Point TMPDIR at a larger disk.',
 };
 
 function tempPurpose(plan: RunDiskPlan): { what: string; fix: string } {
@@ -275,4 +283,208 @@ export function formatSharedLowDiskLine(options: {
   const total = options.temp.bytes + options.destination.bytes;
   const { what, fix } = tempPurpose(options.plan);
   return `Low disk space: ${options.path} has ${formatDiskBytes(options.freeBytes)} free, below ${formatDiskBytes(total)} (temp dir and destination share this disk: ${formatDiskBytes(options.temp.bytes)} temp for ${options.temp.basis || 'packs in flight'} + ${formatDiskBytes(options.destination.bytes)} destination for ${options.destination.basis}); ${what}. ${fix.replace(/\.$/, '')}, or free space there.`;
+}
+
+// ---------------------------------------------------------------------------
+// Abort rule: never start a run that would surely fill a filesystem to 100%.
+// ---------------------------------------------------------------------------
+
+/** `DISK_PREFLIGHT=warn` turns the abort into a warning (escape hatch). */
+export const DISK_PREFLIGHT_ENV = 'DISK_PREFLIGHT';
+
+export type DiskPreflightMode = 'abort' | 'warn';
+
+export function parseDiskPreflightMode(value: string | null | undefined): DiskPreflightMode {
+  return value?.trim().toLowerCase() === 'warn' ? 'warn' : 'abort';
+}
+
+/**
+ * Temp-dir stages that write one whole archive (sized by the last packed
+ * archive). Trees (`relay`, `pull`, `s3-download`) are not archives, and a
+ * SQLite snapshot (`VACUUM INTO`) can be much smaller than the file.
+ */
+const WHOLE_ARCHIVE_STAGES: ReadonlySet<TempStageKind> = new Set<TempStageKind>([
+  'archive',
+  'dedup-stage',
+  'git',
+  'instance',
+  'linked-copy',
+]);
+
+const CHUNK_MANIFEST_SUFFIX = /\.chunks\.json$/i;
+const ARCHIVE_SUFFIX = /\.(gz|age)$/i;
+
+/**
+ * Last run's archive sizes, or nulls when the last run did not produce one
+ * (path tree, first run, legacy row without an artifact path). A deduplicated
+ * run's `totalSize` is its packed `.gz` archive, but its `artifactSize` is
+ * only the new packs, so it never sizes a plain archive at the destination.
+ */
+export function lastArchiveSizes(last: LastRunSizes | null): {
+  staged: number | null;
+  landed: number | null;
+} {
+  const artifactPath = last?.artifactPath?.trim() ?? '';
+  const manifest = CHUNK_MANIFEST_SUFFIX.test(artifactPath);
+  if (!last || (!manifest && !ARCHIVE_SUFFIX.test(artifactPath))) {
+    return { staged: null, landed: null };
+  }
+  const total = positive(last.totalSize);
+  return {
+    staged: total,
+    landed: manifest ? total : positive(last.artifactSize) ?? total,
+  };
+}
+
+/** Bytes that must fit, at 1× the estimate (null = this side never aborts). */
+export type ArchiveAbortNeeds = {
+  temp: number | null;
+  destination: number | null;
+};
+
+/**
+ * What the abort rule checks for a plan: a whole archive staged in the temp
+ * dir (`totalSize`) and/or a plain (non-dedup) archive written to a local
+ * destination (`artifactSize`, else `totalSize`). Deduplicated destinations,
+ * streams, trees, SQLite snapshots and first runs never abort.
+ */
+export function archiveAbortNeeds(
+  plan: RunDiskPlan,
+  last: LastRunSizes | null,
+  options: { localDestination: boolean }
+): ArchiveAbortNeeds {
+  const sizes = lastArchiveSizes(last);
+  const temp =
+    plan.temp === 'stage' && plan.stage && WHOLE_ARCHIVE_STAGES.has(plan.stage)
+      ? sizes.staged
+      : null;
+  const destination =
+    options.localDestination && plan.destination === 'archive' ? sizes.landed : null;
+  return { temp, destination };
+}
+
+export type DiskSide = { path: string; freeBytes: number };
+
+export type DiskAbortDecision = {
+  target: 'temp' | 'destination' | 'shared';
+  path: string;
+  freeBytes: number;
+  needBytes: number;
+};
+
+/**
+ * Abort when a filesystem's free space is below the archive bytes that must
+ * coexist on it: the staged plaintext and the destination archive are summed
+ * when both live on the same filesystem. Unknown free space (statfs failed)
+ * never aborts; neither does `DISK_PREFLIGHT=warn`.
+ */
+export function decideDiskAbort(input: {
+  needs: ArchiveAbortNeeds;
+  temp: DiskSide | null;
+  destination: DiskSide | null;
+  /** Temp dir and destination on one filesystem (null = unknown). */
+  sameDevice: boolean | null;
+  mode: DiskPreflightMode;
+}): DiskAbortDecision | null {
+  if (input.mode === 'warn') return null;
+  const { needs, temp, destination } = input;
+  if (needs.temp != null && needs.destination != null && temp && destination && input.sameDevice) {
+    const needBytes = needs.temp + needs.destination;
+    return temp.freeBytes < needBytes
+      ? { target: 'shared', path: temp.path, freeBytes: temp.freeBytes, needBytes }
+      : null;
+  }
+  if (needs.temp != null && temp && temp.freeBytes < needs.temp) {
+    return { target: 'temp', path: temp.path, freeBytes: temp.freeBytes, needBytes: needs.temp };
+  }
+  if (needs.destination != null && destination && destination.freeBytes < needs.destination) {
+    return {
+      target: 'destination',
+      path: destination.path,
+      freeBytes: destination.freeBytes,
+      needBytes: needs.destination,
+    };
+  }
+  return null;
+}
+
+const ABORT_STAGE_WHAT: Partial<Record<TempStageKind, string>> = {
+  archive: 'the archive this run stages there',
+  'dedup-stage': 'the archive this run stages there (DEDUP_ARCHIVE_STAGING=stage)',
+  git: 'the Git mirror archive this run stages there',
+  instance: 'the instance archive this run stages there',
+  'linked-copy': "the parent run's archive, pulled and decrypted there",
+};
+
+const ABORT_STAGE_DEDUP_FIX: Partial<Record<TempStageKind, string>> = {
+  archive: ', or enable deduplicated storage (it streams without a temporary archive)',
+  'dedup-stage': ', or unset DEDUP_ARCHIVE_STAGING so the run streams',
+  git: ', or enable deduplicated storage (it streams without a temporary archive)',
+  'linked-copy':
+    ', or enable deduplicated storage on the parent and this copy (they stream without a temporary archive)',
+};
+
+const ABORT_ESCAPE = 'Set DISK_PREFLIGHT=warn to only warn.';
+
+/** The one failure message of an aborted run (no `Low disk space:` line is added). */
+export function formatDiskAbortMessage(
+  decision: DiskAbortDecision,
+  plan: RunDiskPlan,
+  needs: ArchiveAbortNeeds
+): string {
+  const free = formatDiskBytes(decision.freeBytes);
+  const need = formatDiskBytes(decision.needBytes);
+  const kind = plan.stage ?? 'archive';
+  const tempWhat = ABORT_STAGE_WHAT[kind] ?? ABORT_STAGE_WHAT.archive!;
+  const tempFix = `Free space there, point TMPDIR at a larger disk (see docs/configuration.md)${
+    ABORT_STAGE_DEDUP_FIX[kind] ?? ''
+  }.`;
+  const head = `Not enough disk space to start this run: ${decision.path}`;
+  if (decision.target === 'temp') {
+    return `${head} (temp dir) has ${free} free, but ${tempWhat} needs about ${need} (the size of the last archive). ${tempFix} ${ABORT_ESCAPE}`;
+  }
+  if (decision.target === 'destination') {
+    const dedupFix =
+      kind === 'instance' ? '' : ', or enable deduplicated storage (it only stores new data)';
+    return `${head} (destination) has ${free} free, but the archive written there needs about ${need} (the size of the last archive). Free space there or tighten retention${dedupFix}. ${ABORT_ESCAPE}`;
+  }
+  return `${head} has ${free} free, but the temp dir and the destination share this disk and need ${need} together: ${formatDiskBytes(
+    needs.temp ?? 0
+  )} for ${tempWhat} + ${formatDiskBytes(needs.destination ?? 0)} for the archive written to the destination. ${tempFix} ${ABORT_ESCAPE}`;
+}
+
+/**
+ * Disk shape of an archive linked copy (`executeLinkedCopyArchive`): the
+ * parent's archive is used in place only when it is a plain archive on this
+ * host; otherwise it is pulled/decrypted/materialized into the temp dir. A
+ * dedup → dedup copy streams the parent's chunks (unless forced to stage).
+ */
+export function planLinkedCopyArchiveDiskUse(shape: {
+  parentDestinationKind: 'local' | 'server' | 's3' | 'peer';
+  parentArtifactPath: string;
+  parentDedup: boolean;
+  copyDestinationKind: 'local' | 'server' | 's3' | 'peer';
+  copyDedup: boolean;
+  copyEncrypted: boolean;
+  dedupArchiveStaging?: 'auto' | 'stream' | 'stage';
+}): RunDiskPlan {
+  const destination: DestinationGrowth = shape.copyDedup ? 'dedup' : 'archive';
+  const parentManifest =
+    shape.parentDedup && CHUNK_MANIFEST_SUFFIX.test(shape.parentArtifactPath.trim());
+  if (shape.copyDedup && parentManifest) {
+    return shape.dedupArchiveStaging === 'stage'
+      ? { temp: 'stage', stage: 'linked-copy', destination }
+      : { temp: 'stream', destination };
+  }
+  const parentEncrypted = /\.age$/i.test(shape.parentArtifactPath.trim());
+  const copyEncrypted = shape.copyEncrypted || shape.copyDestinationKind === 'peer';
+  if (
+    shape.parentDestinationKind !== 'local' ||
+    parentEncrypted ||
+    parentManifest ||
+    (!shape.copyDedup && copyEncrypted)
+  ) {
+    return { temp: 'stage', stage: 'linked-copy', destination };
+  }
+  return { temp: shape.copyDedup ? 'stream' : 'none', destination };
 }

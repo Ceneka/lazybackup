@@ -1,7 +1,13 @@
 import { describe, expect, test } from 'bun:test';
 import {
   STREAM_TEMP_MIN_FREE_BYTES,
+  archiveAbortNeeds,
+  decideDiskAbort,
   destinationNeed,
+  formatDiskAbortMessage,
+  lastArchiveSizes,
+  parseDiskPreflightMode,
+  planLinkedCopyArchiveDiskUse,
   formatDestinationLowDiskLine,
   formatSharedLowDiskLine,
   formatTempLowDiskLine,
@@ -216,5 +222,211 @@ describe('Low disk space lines', () => {
     expect(line.startsWith('Low disk space: /data has 2 GB free, below 4 GB (')).toBe(true);
     expect(line).toContain('temp dir and destination share this disk');
     expect(line.split('\n')).toHaveLength(1);
+  });
+});
+
+describe('abort rule', () => {
+  const archive = {
+    totalSize: 10 * GIB,
+    transferredSize: 10 * GIB,
+    artifactSize: 8 * GIB,
+    artifactPath: '/backups/app/app.sql.gz.age',
+  };
+  const needsFor = (shape: Partial<RunDiskShape>, last: Parameters<typeof archiveAbortNeeds>[1] = archive) =>
+    archiveAbortNeeds(planRunDiskUse({ ...base, ...shape }), last, {
+      localDestination: (shape.destinationKind ?? base.destinationKind) === 'local',
+    });
+
+  type AbortRow = [string, Partial<RunDiskShape>, { temp: number | null; destination: number | null }];
+  const abortRows: AbortRow[] = [
+    // --- qualifying: whole archive staged in the temp dir ---
+    ['postgres → S3 stages its archive', { ...db, sourceKind: 'server', destinationKind: 's3' }, { temp: 10 * GIB, destination: null }],
+    ['volume → server stages its archive', { ...vol, destinationKind: 'server' }, { temp: 10 * GIB, destination: null }],
+    ['postgres → peer stages its archive', { ...db, destinationKind: 'peer' }, { temp: 10 * GIB, destination: null }],
+    ['Git → S3 stages its archive', { sourceType: 'git_repo', sourceKind: 'git', destinationKind: 's3' }, { temp: 10 * GIB, destination: null }],
+    ['instance → S3 stages its archive', { sourceType: 'lazybackup_instance', destinationKind: 's3' }, { temp: 10 * GIB, destination: null }],
+    ['encrypted path → S3 stages its archive', { sourceKind: 'server', destinationKind: 's3', encrypted: true }, { temp: 10 * GIB, destination: null }],
+    ['dedup forced stage stages its archive', { ...db, destinationKind: 's3', dedup: true, dedupArchiveStaging: 'stage' }, { temp: 10 * GIB, destination: null }],
+    // --- qualifying: plain archive at a local destination ---
+    ['volume → local plain (in place)', { ...vol, sourceKind: 'server' }, { temp: null, destination: 8 * GIB }],
+    ['postgres → local encrypted (both)', { ...db, encrypted: true }, { temp: 10 * GIB, destination: 8 * GIB }],
+    ['Git → local (both)', { sourceType: 'git_repo', sourceKind: 'git' }, { temp: 10 * GIB, destination: 8 * GIB }],
+    ['local SQLite → local: destination archive only, never the snapshot', { ...sqlite }, { temp: null, destination: 8 * GIB }],
+    // --- never abort ---
+    ['dedup stream → S3', { ...db, destinationKind: 's3', dedup: true }, { temp: null, destination: null }],
+    ['dedup stream → local', { ...db, dedup: true }, { temp: null, destination: null }],
+    ['dedup forced stage → local: temp only, dedup destination never', { ...db, dedup: true, dedupArchiveStaging: 'stage' }, { temp: 10 * GIB, destination: null }],
+    ['dedup local SQLite snapshot', { ...sqlite, dedup: true, destinationKind: 's3' }, { temp: null, destination: null }],
+    ['plain rsync tree local → local', {}, { temp: null, destination: null }],
+    ['path relay server → server', { sourceKind: 'server', destinationKind: 'server' }, { temp: null, destination: null }],
+    ['path pull server → S3', { sourceKind: 'server', destinationKind: 's3' }, { temp: null, destination: null }],
+    ['S3 tree download → server', { sourceKind: 's3', destinationKind: 'server' }, { temp: null, destination: null }],
+  ];
+  for (const [name, shape, expected] of abortRows) {
+    test(name, () => {
+      expect(needsFor(shape)).toEqual(expected);
+    });
+  }
+
+  test('first run, or a last run that was a tree, never aborts', () => {
+    const shape = { ...db, encrypted: true };
+    expect(needsFor(shape, null)).toEqual({ temp: null, destination: null });
+    expect(
+      needsFor(shape, { totalSize: 10 * GIB, transferredSize: GIB, artifactPath: '/backups/tree' })
+    ).toEqual({ temp: null, destination: null });
+    expect(needsFor(shape, { totalSize: 10 * GIB })).toEqual({ temp: null, destination: null });
+  });
+
+  test('archive sizes: artifactSize at the destination, totalSize staged; manifests use totalSize', () => {
+    expect(lastArchiveSizes(archive)).toEqual({ staged: 10 * GIB, landed: 8 * GIB });
+    expect(lastArchiveSizes({ ...archive, artifactSize: null })).toEqual({
+      staged: 10 * GIB,
+      landed: 10 * GIB,
+    });
+    expect(
+      lastArchiveSizes({ ...archive, artifactSize: 10 * MIB, artifactPath: '/b/app.sql.gz.chunks.json' })
+    ).toEqual({ staged: 10 * GIB, landed: 10 * GIB });
+  });
+
+  const tmp = (freeBytes: number) => ({ path: '/tmp', freeBytes });
+  const dest = (freeBytes: number) => ({ path: '/backups', freeBytes });
+
+  test('1× threshold per filesystem', () => {
+    const needs = { temp: 10 * GIB, destination: null };
+    expect(
+      decideDiskAbort({ needs, temp: tmp(10 * GIB), destination: null, sameDevice: null, mode: 'abort' })
+    ).toBeNull();
+    expect(
+      decideDiskAbort({ needs, temp: tmp(10 * GIB - 1), destination: null, sameDevice: null, mode: 'abort' })
+    ).toEqual({ target: 'temp', path: '/tmp', freeBytes: 10 * GIB - 1, needBytes: 10 * GIB });
+  });
+
+  test('shared filesystem sums both archives; unknown device checks each side alone', () => {
+    const needs = { temp: 10 * GIB, destination: 8 * GIB };
+    const input = { needs, temp: tmp(15 * GIB), destination: dest(15 * GIB), mode: 'abort' as const };
+    expect(decideDiskAbort({ ...input, sameDevice: true })).toEqual({
+      target: 'shared',
+      path: '/tmp',
+      freeBytes: 15 * GIB,
+      needBytes: 18 * GIB,
+    });
+    expect(decideDiskAbort({ ...input, sameDevice: false })).toBeNull();
+    expect(decideDiskAbort({ ...input, sameDevice: null })).toBeNull();
+    expect(
+      decideDiskAbort({ ...input, destination: dest(7 * GIB), sameDevice: false })
+    ).toMatchObject({ target: 'destination', needBytes: 8 * GIB });
+  });
+
+  test('unknown free space and warn mode never abort', () => {
+    const needs = { temp: 10 * GIB, destination: 8 * GIB };
+    expect(
+      decideDiskAbort({ needs, temp: null, destination: null, sameDevice: null, mode: 'abort' })
+    ).toBeNull();
+    expect(
+      decideDiskAbort({ needs, temp: tmp(1), destination: dest(1), sameDevice: true, mode: 'warn' })
+    ).toBeNull();
+  });
+
+  test('DISK_PREFLIGHT parsing: only `warn` turns the abort off', () => {
+    expect(parseDiskPreflightMode(undefined)).toBe('abort');
+    expect(parseDiskPreflightMode('')).toBe('abort');
+    expect(parseDiskPreflightMode('abort')).toBe('abort');
+    expect(parseDiskPreflightMode(' WARN ')).toBe('warn');
+    expect(parseDiskPreflightMode('off')).toBe('abort');
+  });
+
+  test('messages name what, where, free vs needed and the fix', () => {
+    const plan = stage('archive', 'archive');
+    const needs = { temp: 10 * GIB, destination: 8 * GIB };
+    const temp = formatDiskAbortMessage(
+      { target: 'temp', path: '/tmp', freeBytes: 4 * GIB, needBytes: 10 * GIB },
+      plan,
+      needs
+    );
+    expect(temp).toBe(
+      'Not enough disk space to start this run: /tmp (temp dir) has 4 GB free, but the archive this run stages there needs about 10 GB (the size of the last archive). Free space there, point TMPDIR at a larger disk (see docs/configuration.md), or enable deduplicated storage (it streams without a temporary archive). Set DISK_PREFLIGHT=warn to only warn.'
+    );
+    const destination = formatDiskAbortMessage(
+      { target: 'destination', path: '/backups', freeBytes: 4 * GIB, needBytes: 8 * GIB },
+      plan,
+      needs
+    );
+    expect(destination).toContain('/backups (destination) has 4 GB free');
+    expect(destination).toContain('tighten retention');
+    expect(destination).not.toContain('TMPDIR');
+    const shared = formatDiskAbortMessage(
+      { target: 'shared', path: '/', freeBytes: 15 * GIB, needBytes: 18 * GIB },
+      plan,
+      needs
+    );
+    expect(shared).toContain('share this disk and need 18 GB together: 10 GB for the archive this run stages there + 8 GB');
+    const instance = formatDiskAbortMessage(
+      { target: 'temp', path: '/tmp', freeBytes: GIB, needBytes: 2 * GIB },
+      stage('instance', 'archive'),
+      needs
+    );
+    expect(instance).not.toContain('deduplicated');
+    const forcedStage = formatDiskAbortMessage(
+      { target: 'temp', path: '/tmp', freeBytes: GIB, needBytes: 2 * GIB },
+      stage('dedup-stage', 'dedup'),
+      needs
+    );
+    expect(forcedStage).toContain('unset DEDUP_ARCHIVE_STAGING');
+  });
+});
+
+describe('planLinkedCopyArchiveDiskUse', () => {
+  const copy = {
+    parentDestinationKind: 'local' as const,
+    parentArtifactPath: '/backups/db/app.sql.gz',
+    parentDedup: false,
+    copyDestinationKind: 'local' as const,
+    copyDedup: false,
+    copyEncrypted: false,
+  };
+  test('a plain local parent archive is used in place', () => {
+    expect(planLinkedCopyArchiveDiskUse(copy)).toEqual(none('archive'));
+    expect(planLinkedCopyArchiveDiskUse({ ...copy, copyDedup: true })).toEqual(stream());
+  });
+  test('remote, encrypted or deduplicated parents stage in the temp dir', () => {
+    const staged = stage('linked-copy', 'archive');
+    expect(planLinkedCopyArchiveDiskUse({ ...copy, parentDestinationKind: 's3' })).toEqual(staged);
+    expect(
+      planLinkedCopyArchiveDiskUse({ ...copy, parentArtifactPath: '/backups/db/app.sql.gz.age' })
+    ).toEqual(staged);
+    expect(
+      planLinkedCopyArchiveDiskUse({
+        ...copy,
+        parentDedup: true,
+        parentArtifactPath: '/backups/db/app.sql.gz.chunks.json',
+      })
+    ).toEqual(staged);
+    expect(planLinkedCopyArchiveDiskUse({ ...copy, copyEncrypted: true })).toEqual(staged);
+    expect(planLinkedCopyArchiveDiskUse({ ...copy, copyDestinationKind: 'peer' })).toEqual(staged);
+  });
+  test('dedup → dedup streams unless staging is forced', () => {
+    const dedup = {
+      ...copy,
+      parentDedup: true,
+      parentArtifactPath: '/backups/db/app.sql.gz.chunks.json',
+      copyDedup: true,
+    };
+    expect(planLinkedCopyArchiveDiskUse(dedup)).toEqual(stream());
+    expect(planLinkedCopyArchiveDiskUse({ ...dedup, dedupArchiveStaging: 'stage' })).toEqual(
+      stage('linked-copy', 'dedup')
+    );
+  });
+  test('a staged parent archive aborts on totalSize; a dedup copy destination never does', () => {
+    const last = { totalSize: 10 * GIB, artifactSize: 10 * GIB, artifactPath: 's3://b/app.sql.gz' };
+    const staged = planLinkedCopyArchiveDiskUse({ ...copy, parentDestinationKind: 's3' });
+    expect(archiveAbortNeeds(staged, last, { localDestination: true })).toEqual({
+      temp: 10 * GIB,
+      destination: 10 * GIB,
+    });
+    const dedupCopy = planLinkedCopyArchiveDiskUse({ ...copy, parentDestinationKind: 's3', copyDedup: true });
+    expect(archiveAbortNeeds(dedupCopy, last, { localDestination: true })).toEqual({
+      temp: 10 * GIB,
+      destination: null,
+    });
   });
 });

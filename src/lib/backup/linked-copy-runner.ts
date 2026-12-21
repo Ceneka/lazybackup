@@ -254,6 +254,8 @@ export async function prepareLinkedCopyRun(
         id: parentRun.id,
         artifactPath: parentRun.artifactPath!,
         artifactSha256: parentRun.artifactSha256,
+        totalSize: parentRun.totalSize,
+        artifactSize: parentRun.artifactSize,
       },
     },
     historyId: historyEntry.id,
