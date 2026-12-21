@@ -73,19 +73,15 @@ The image is multi-arch (`amd64`, `arm64`). `:latest` follows the
 
 ## Features
 
-- **Any direction.** Local, SSH servers, S3 (AWS, MinIO, R2, B2…), Git sources and Bro Space peers. Server → server transfers go direct over an ephemeral key, or relay through LazyBackup when the servers can't reach each other.
-- **Docker volumes and databases.** Postgres, MySQL, MariaDB and SQLite dumps (native client or `docker exec`), streamed straight to LazyBackup over SSH.
-- **Schedules and retention.** Cron with timezone support, versioned snapshots that hard-link unchanged files, count or smart daily/weekly/monthly (GFS) retention, and age-based cleanup.
-- **Linked copies (3-2-1).** After each successful run, copy its output to a second destination — local, SSH server, S3 or a friend's disk — with its own retention, history and restore. A failing copy never affects the parent.
-- **Verified archives.** Packed archives are stream-tested before encryption or upload; S3 uploads carry a SHA-256 checksum and are re-checked, and files pushed over SSH are re-hashed on the destination.
-- **Deduplicated storage.** On by default for new backups (except folders to a local or SSH destination, which keep the hard-linked mirror), **Deduplicate storage** stores Docker volumes, database dumps, Git mirrors and folder backups (packed as `.tar.gz`) as content-defined chunks in `.lazybackup-chunks/`, so later runs write only new blocks — works with age encryption and for local, SSH, S3 and Bro Space destinations (not LazyBackup instance backups). Restore and download rebuild the original archive transparently (from Bro Space by recalling the needed packs from your friend); unencrypted backups can be reassembled with `jq` + `cat` without LazyBackup ([recovery recipe](./docs/dedup.md#recovering-a-backup-without-lazybackup)).
-- **Bandwidth limit.** Optional per-backup cap in MB/s so a run does not saturate your upload link; restores are never throttled.
-- **Cancel and time limits.** Stop a hung or unwanted run from History, or set an optional per-backup run time limit; cancelled runs fail cleanly without paging, and SSH keepalives fail a blackholed transfer instead of hanging.
-- **Prometheus metrics.** `GET /api/metrics` exposes backup health (last run, failures, overdue, sizes) in Prometheus text format for alerting.
-- **One-click restore.** Restore paths, volumes, databases and Git mirrors from History, back to the source or onto a different host — as a background job with live log, current phase, and cancel.
-- **Encryption.** Optional [age](https://age-encryption.org) encryption with a key vault and recovery recipients.
-- **Bro Space.** Swap encrypted backup space with a friend using [LazyBro](./bro/) or another LazyBackup.
-- **Alerts and agents.** Failure webhooks (Discord, Telegram, ntfy, Slack…), Healthchecks-style success pings, and an MCP server for Claude, Cursor and other agents.
+- **No agent, any direction.** Nothing to install on your servers: LazyBackup reaches them over SSH from one place. Either side can be this host, an SSH server, S3 (AWS, MinIO, R2, B2…) or a Bro Space peer, and Git remotes work as sources. Server → server transfers go direct over an ephemeral key, or relay through LazyBackup when the servers can't reach each other.
+- **Docker volumes, databases and Git.** Named volumes, Postgres, MySQL, MariaDB and SQLite dumps (native client or `docker exec`) and Git mirrors. Volumes and dumps stream straight to LazyBackup over SSH, with no temp archive on the source (SQLite needs a short-lived snapshot there).
+- **Deduplicated storage that streams.** Each run stores only new content-defined chunks. It streams, so it needs no temporary archive, only about two 16 MiB packs of temp space, so a server with little free disk can still keep deduplicated backups. Folders, S3 prefixes and Git mirrors are incremental: only new or changed files are read. Works with age encryption and on local, SSH, S3 and Bro Space destinations, and unencrypted backups can be rebuilt by hand with `jq`, `tail` and `head` ([recovery recipe](./docs/dedup.md#recovering-a-backup-without-lazybackup)).
+- **Linked copies (3-2-1).** After each successful run, copy its output to a second destination (local, SSH server, S3 or a friend's disk) with its own retention, history and restore. A failing copy never affects the parent.
+- **Verified archives, safe restores.** Archives are stream-tested before encryption or upload; S3 uploads carry a SHA-256 checksum and files pushed over SSH are re-hashed on the destination. One-click restores from History go back to the source or onto another host: archives are verified in full before the target is touched, folders restore to a new location unless you confirm in place, and every restore runs in the background with a live log and Cancel.
+- **Encryption and Bro Space.** Optional [age](https://age-encryption.org) encryption with a key vault and recovery recipients. Swap encrypted backup space with a friend using [LazyBro](./bro/) or another LazyBackup.
+- **Built for agents.** An MCP server and API tokens (read only, read & write, or shell) let Claude, Cursor and other agents check status, validate and run backups.
+
+Also included: per-backup bandwidth limit, cancel and run time limits, cron with timezone, versioned snapshots that hard-link unchanged files, count or GFS (daily/weekly/monthly) retention, failure webhooks (Discord, Telegram, ntfy, Slack…) and success pings, Prometheus metrics, and a phone-friendly UI you can install on your home screen.
 
 [Full feature list →](./docs/features.md)
 
