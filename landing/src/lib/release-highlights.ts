@@ -26,22 +26,21 @@ export type ReleaseHighlights = {
 };
 
 export const lazybackupHighlights: ReleaseHighlights = {
-  version: "0.9.0",
-  label: "deduplicated storage · live restores",
+  version: "0.9.1",
+  label: "incremental dedup · dedup on by default",
   items: [
-    "Deduplicated storage",
-    "Cancelable restores with live logs",
-    "Overdue backup alerts",
-    "Audit log viewer",
-    "Storage for remote destinations",
+    "Incremental deduplicated folder backups",
+    "Deduplication on by default",
+    "Clearer SCP fallback errors",
+    "Gentler rsync-less transfers",
   ],
   summary:
-    "opt-in deduplicated storage that writes only new blocks (also to Bro Space), restores that run in the background with a live log and a Cancel button, alerts when a scheduled backup goes overdue, an audit log viewer, and storage totals for SSH, S3 and Bro destinations",
+    "incremental deduplicated folder backups that read only new or changed files, deduplicated storage on by default for new archive, S3 and Bro Space backups, and clearer, gentler transfers from servers without rsync",
   post: null,
 };
 
 export const lazybroHighlights: ReleaseHighlights = {
-  version: "0.9.0",
+  version: "0.9.1",
   label: "desktop app · back up your own folders",
   items: [
     "Desktop app with tray",

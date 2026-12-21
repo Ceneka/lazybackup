@@ -15,7 +15,6 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 - **Deduplicated Docker volume and database backups no longer need temp space for the whole archive** — the dump or volume tar is streamed straight into the chunk store, so the host only needs room for a couple of ~16 MiB packs instead of the full compressed archive in `/tmp` (local destinations had lost their direct write when dedup became the default). When `/tmp` clearly has room, the archive is still staged first so the dump finishes faster; each run logs which mode it used, and `DEDUP_ARCHIVE_STAGING=stream|stage` forces one.
 - **Deduplicated Git backups no longer build a temporary archive** — the updated mirror is streamed straight into the chunk store and files that did not change since the last run (old packfiles) are reused without being read, so a run needs only a couple of ~16 MiB packs of temp space. Restores and downloads are unchanged. The first deduplicated Git run after upgrading uploads most of the repository again once (the chunking format changes); older backups stay restorable. If the mirror changes while it is being read, the run fails instead of storing an inconsistent copy.
-- **Incremental deduplicated folder backups** — deduplicated path backups from this host or an SSH source now read only new or changed files and stream them into the chunk store, with no temporary copy of the folder or temporary archive. SSH sources need GNU find and GNU tar; otherwise the run says so and uses the previous full transfer.
 - **Deduplicated folder backups no longer stage a copy when the incremental listing is unavailable** — sources without GNU find/tar (BusyBox, BSD), single files, folders with non-UTF-8 file names or very large listings now stream one plain `tar` from the source (compressed on the wire when the source has gzip) straight into the chunk store, instead of copying the whole folder to `/tmp` and building a temporary archive. Such runs still read and send every file, but need only a couple of ~16 MiB packs of temp space; file names (including non-UTF-8 ones) are kept byte for byte, hard links are stored as regular files, and unchanged files reuse the same chunks as incremental runs. A single file on an SSH source, which previously failed in this mode, now works.
 - **Restoring and downloading deduplicated backups no longer needs temp space for the whole archive** — database and Docker volume restores read the archive straight from the chunk store: one full verification pass first (every chunk, the total size and the content hash), and only then the load or extract, so a damaged backup never touches the target. SQLite restores need a single pass (the restored file is only renamed into place when its size matches). Downloads stream the archive to the browser (encrypted backups are re-encrypted on the fly to `<archive>.age`; a failure mid-download breaks the download instead of producing a truncated file that looks complete), and a linked copy of a deduplicated backup into another deduplicated destination streams straight from one chunk store into the other. When `/tmp` clearly has room the archive is still staged first (one read of the chunk store instead of two); each restore or download logs which mode it used, and the same `DEDUP_ARCHIVE_STAGING=stream|stage` setting forces one.
 - **Restoring deduplicated folder and Git backups no longer needs temp space for the archive and its extracted copy** — a folder restore reads the backup twice straight from the chunk store: a full safety check first, then a tar stream into the target (this host, an SSH server or S3), with no archive or extracted tree in `/tmp`. A new target folder is written next to its final path and only renamed into place once the whole backup arrived, so a failed restore leaves nothing behind; restoring over an existing folder merges into it as before (and says so if it fails halfway). Single-file backups still land on the exact target path, and hard links are now kept as hard links. Git mirror restores stream the same way, and Git restores onto an SSH server (deduplicated or not) now stream the archive over SSH instead of uploading it to the server's `/tmp` first. When `/tmp` clearly has room for the archive and its extracted copy, the previous staged restore is used; `DEDUP_ARCHIVE_STAGING=stream|stage` forces one.
@@ -23,14 +22,23 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 - **Deduplicated backups to S3 and SSH no longer re-download every pack index on each run** — LazyBackup now keeps a local copy of the destination's chunk indexes (about 0.1% of the deduplicated data, under the instance data folder), so backups, chunk cleanup and restores download only indexes that are new since the last run instead of one request per pack every time. The cache checks itself against the destination listing and repairs a damaged entry by re-reading it; each run logs how many indexes came from the cache. `DEDUP_INDEX_CACHE=off` turns it off and `DEDUP_INDEX_CACHE_DIR` moves it.
 - **Incremental deduplicated backups stay incremental for very large folders, with little memory** — the local catalog that lets a run skip unchanged files is read and written as a stream (compact binary chunk refs, one line per file) instead of one big JSON document, so it has no size ceiling below the per-archive chunk limit (about 4 million chunks) and a run keeps only the compact refs of the files it reuses in memory: a folder with a million files and four million chunks plans in a few seconds within a few hundred MB, where the JSON catalog stopped being written past roughly 1.5 million chunks and every later run then read every file again. Folder backups that already ran incrementally on v0.9.1 read every file once more on their first run after upgrading, while the new catalog replaces the old one.
 - **Deduplicated backups, restores and chunk cleanup use much less memory on large destinations** — LazyBackup now keeps chunk ids in compact binary tables (about 55 bytes per chunk instead of several hundred), so a destination with millions of chunks needs hundreds of MB instead of gigabytes during a backup, a restore or the chunk cleanup that runs after every backup. Scanning pack indexes is also faster. Nothing changes on disk.
-
 - **Smarter low-disk-space warnings** — the `Low disk space:` line in a run's log now depends on what the run actually writes. Deduplicated runs that stream only warn when the temp dir has less than 256 MB free (instead of twice the whole dump), runs that never write there (plain folder rsync, dumps written in place to a local destination) no longer warn about it, and a local destination is checked against the new data the last run added (new deduplicated packs, or changed files for folder mirrors) instead of twice the whole backup. When the temp dir and the destination share a disk, one line reports what both need. Each line says what the space is for and how to fix it, for example by pointing `TMPDIR` at a larger disk (now documented, including for Docker). SQLite backups from an SSH server put their temporary snapshot in that server's `TMPDIR` (default `/tmp`) and warn in the log when it looks smaller than the database.
-
-- **Deduplicated storage is on by default for new backups** — Docker volumes, database dumps, Git mirrors and anything landing on S3 or Bro Space now start with **Deduplicate storage** ticked. Folders backed up to a local or SSH destination keep the browsable hard-linked mirror (dedup stays off there unless you tick it). Existing backups are unchanged, and API/MCP creates that omit `enableDedup` follow the same default.
 
 ### Fixed
 
 - **Restoring a folder backup whose source was a single file** no longer fails with rsync `Not a directory`: the file is written to the exact target path (its parent folder is created, an existing folder at that path is refused). Restores to S3 upload the file as the object at the target key.
+
+## [0.9.1] - 2026-12-19
+
+### Added
+
+- **Warning for native database dumps on this host** — the backup form now
+  explains that the official image ships without `pg_dump`/`mysqldump`, and
+  suggests adding the machine as an SSH server (its LAN IP or `172.17.0.1`, not
+  `localhost`) and using it as the source.
+
+### Fixed
+
 - **Server path backups without rsync on the source** (SCP fallback) no longer
   fail with a misleading "No files to copy, skipping backup". A source folder
   the SSH user cannot enter or list now fails with the remote error, the path
@@ -42,6 +50,22 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 - **Validate** now checks that a server source path is readable by the
   server's SSH user, not just that it exists, and expands `~/…` like the
   transfer does.
+- **SCP fallback no longer floods the source's sshd** — the rsync-less pull
+  copied every file at once, one SSH connection each, so `MaxStartups` and
+  OpenSSH 9.8+ `PerSourcePenalties` reset the connections and blocked this
+  host for a while (`kex_exchange_identification: Connection reset by peer`).
+  It now copies at most 4 files at a time and stops at the first error.
+
+### Changed
+
+- **Incremental deduplicated folder backups** — deduplicated path backups from
+  this host or an SSH source now read only new or changed files and stream them
+  into the chunk store, with no temporary copy of the folder and no temporary
+  archive. SSH sources need GNU find and GNU tar; otherwise the run says so and
+  uses the previous full transfer.
+- **Deduplicated storage is on by default for new backups** — Docker volumes, database dumps, Git mirrors and anything landing on S3 or Bro Space now start with **Deduplicate storage** ticked. Folders backed up to a local or SSH destination keep the browsable hard-linked mirror (dedup stays off there unless you tick it). Existing backups are unchanged, and API/MCP creates that omit `enableDedup` follow the same default.
+- **Dependencies** — minor and patch updates to the AWS S3 SDK, the MCP server
+  SDK, SimpleWebAuthn, lucide-react and LazyBro/landing packages.
 
 ## [0.9.0] - 2026-12-17
 
@@ -1091,7 +1115,7 @@ optional `remote_exec`.
    ignored) and opens a GitHub Release from that changelog section. Landing
    `/changelog` syncs on the next landing build.
 
-[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.9.1...HEAD
 [0.2.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.0
 [0.2.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.1
 [0.2.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.2
@@ -1114,3 +1138,4 @@ optional `remote_exec`.
 [0.8.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.8.0
 [0.8.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.8.1
 [0.9.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.9.0
+[0.9.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.9.1

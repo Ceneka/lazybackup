@@ -24,6 +24,35 @@ export const changelogEntries: readonly ChangelogEntry[] = [
     "sections": []
   },
   {
+    "id": "0-9-1",
+    "title": "0.9.1",
+    "date": "2026-12-19",
+    "sections": [
+      {
+        "heading": "Added",
+        "items": [
+          "Warning for native database dumps on this host — the backup form now explains that the official image ships without pg_dump/mysqldump, and suggests adding the machine as an SSH server (its LAN IP or 172.17.0.1, not localhost) and using it as the source."
+        ]
+      },
+      {
+        "heading": "Fixed",
+        "items": [
+          "Server path backups without rsync on the source (SCP fallback) no longer fail with a misleading \"No files to copy, skipping backup\". A source folder the SSH user cannot enter or list now fails with the remote error, the path and the SSH user (for example Cannot list source path /home/jan/site on Webserver (SSH user deploy): … Permission denied). A folder with no regular files explains that the fallback copies regular files only (no symlinks or empty folders) and suggests installing rsync on the source (#100).",
+          "Validate now checks that a server source path is readable by the server's SSH user, not just that it exists, and expands ~/… like the transfer does.",
+          "SCP fallback no longer floods the source's sshd — the rsync-less pull copied every file at once, one SSH connection each, so MaxStartups and OpenSSH 9.8+ PerSourcePenalties reset the connections and blocked this host for a while (kex_exchange_identification: Connection reset by peer). It now copies at most 4 files at a time and stops at the first error."
+        ]
+      },
+      {
+        "heading": "Changed",
+        "items": [
+          "Incremental deduplicated folder backups — deduplicated path backups from this host or an SSH source now read only new or changed files and stream them into the chunk store, with no temporary copy of the folder and no temporary archive. SSH sources need GNU find and GNU tar; otherwise the run says so and uses the previous full transfer.",
+          "Deduplicated storage is on by default for new backups — Docker volumes, database dumps, Git mirrors and anything landing on S3 or Bro Space now start with Deduplicate storage ticked. Folders backed up to a local or SSH destination keep the browsable hard-linked mirror (dedup stays off there unless you tick it). Existing backups are unchanged, and API/MCP creates that omit enableDedup follow the same default.",
+          "Dependencies — minor and patch updates to the AWS S3 SDK, the MCP server SDK, SimpleWebAuthn, lucide-react and LazyBro/landing packages."
+        ]
+      }
+    ]
+  },
+  {
     "id": "0-9-0",
     "title": "0.9.0",
     "date": "2026-12-17",
