@@ -12,6 +12,7 @@
 | [MCP and API tokens](./mcp.md) | Connecting agents, token permissions, Prometheus metrics |
 | [Notifications](./notifications.md) | Failure webhooks and success pings |
 | [HTTP API notes](./api.md) | Secret redaction, conventions, CSRF rules |
+| [Bun 1.5 AOT evaluation](./bun-1.5-aot.md) | Parked research note: experimental AOT results, image sizes and adoption checklist |
 
 Release notes live in [CHANGELOG.md](../CHANGELOG.md); contributor setup in
 [CONTRIBUTING.md](../CONTRIBUTING.md) and [AGENTS.md](../AGENTS.md).
