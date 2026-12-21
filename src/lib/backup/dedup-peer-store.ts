@@ -20,6 +20,7 @@ import {
   assertSafeIndexName,
   assertSafeManifestRelPath,
   createLocalChunkStore,
+  isChunkManifestName,
   isEncryptedIndexName,
   isSafeIndexName,
   parseChunkIndex,
@@ -612,16 +613,33 @@ export class PeerChunkStore implements ChunkStore {
     for (const row of rows) {
       signal?.throwIfAborted();
       if (!row.artifactPath) continue;
+      const baseName = row.artifactPath.split(/[\\/]/).filter(Boolean).pop() || '';
+      const looksManifest = isChunkManifestName(baseName);
       let dedup = false;
       if (row.configSnapshot) {
+        let snapshot: { enableDedup?: unknown };
         try {
-          const snapshot = JSON.parse(row.configSnapshot) as { enableDedup?: unknown };
-          dedup = snapshot.enableDedup === true;
-        } catch {
-          dedup = false;
+          snapshot = JSON.parse(row.configSnapshot) as { enableDedup?: unknown };
+        } catch (error) {
+          // Fail closed: an unreadable snapshot could belong to a dedup run
+          // whose manifest keeps packs alive; skipping it could let GC delete
+          // live data.
+          throw new Error(
+            `Cannot read config snapshot of history row for ${this.configId} in ${this.label}: ${
+              error instanceof Error ? error.message : String(error)
+            }`
+          );
         }
+        dedup = snapshot.enableDedup === true;
       }
-      if (!dedup) continue;
+      if (!dedup) {
+        if (looksManifest) {
+          throw new Error(
+            `Cannot classify deduplicated history artifact ${row.artifactPath} in ${this.label}; refusing to guess the live manifest set`
+          );
+        }
+        continue;
+      }
       const ref = parsePeerArtifactPath(row.artifactPath);
       if (!ref || ref.peerId !== this.peer.id) continue;
       if (!ref.objectKey.startsWith(prefix)) continue;

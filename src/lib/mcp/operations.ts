@@ -29,6 +29,7 @@ import {
 } from '@/lib/auth/permissions'
 import { writeAuditLog, type AuditActor } from '@/lib/auth/audit'
 import { attachLastValidation, validateBackupConfig } from '@/lib/backup/validate'
+import { verifyBackupDedup } from '@/lib/backup/dedup-verify'
 import {
   previewRetention,
   retentionPolicyFromConfig,
@@ -1030,6 +1031,31 @@ export async function validateBackupOp(_ctx: McpOpsContext, id: string) {
     ...result,
     at: validatedAt.toISOString(),
   })
+}
+
+/** Verify a backup's deduplicated chunk store; allowed for read_only tokens. */
+export async function verifyBackupOp(
+  _ctx: McpOpsContext,
+  id: string,
+  readData = false
+) {
+  const config = await db.query.backupConfigs.findFirst({
+    where: eq(backupConfigs.id, id),
+    with: {
+      destinationServer: true,
+      destinationS3Profile: true,
+      destinationPeer: true,
+    },
+  })
+  if (!config) return errorResult(`Backup not found: ${id}`)
+  try {
+    const result = await verifyBackupDedup(config, { readData })
+    return jsonResult(result)
+  } catch (error) {
+    return errorResult(
+      error instanceof Error ? error.message : 'Failed to verify deduplicated storage'
+    )
+  }
 }
 
 /** Operator safety posture; allowed for read_only tokens. */

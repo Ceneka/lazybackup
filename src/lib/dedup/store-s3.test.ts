@@ -53,6 +53,7 @@ class FakeS3Client {
   readonly objects = new Map<string, StoredObject>();
   pageSize = 1000;
   rejectChecksums = false;
+  headLengthOverride: number | null = null;
   checksumRejections = 0;
   checksumHeaderAttempts = 0;
   headCalls = 0;
@@ -204,8 +205,18 @@ class FakeS3Client {
       return { Errors: [] };
     }
     if (command instanceof HeadObjectCommand) {
+      this.calls.push('HeadObject');
       this.headCalls += 1;
-      throw new Error('HEAD requests are not expected for chunk uploads');
+      const obj = this.objects.get(command.input.Key);
+      if (!obj) {
+        throw Object.assign(new Error('NotFound'), {
+          name: 'NotFound',
+          $metadata: { httpStatusCode: 404 },
+        });
+      }
+      return {
+        ContentLength: this.headLengthOverride ?? obj.body.length,
+      };
     }
     throw new Error(`Unexpected S3 command: ${command?.constructor?.name}`);
   }
@@ -240,7 +251,7 @@ async function writePackFile(dir: string, name: string, bytes: Buffer): Promise<
 }
 
 describe('S3ChunkStore with in-memory fake client', () => {
-  test('put/list/read/delete packs and indexes, checksum fallback, pagination, no HEAD', async () => {
+  test('put/list/read/delete packs and indexes, checksum fallback size check, pagination', async () => {
     const dir = await tempDir();
     const fake = new FakeS3Client();
     fake.pageSize = 2;
@@ -267,9 +278,10 @@ describe('S3ChunkStore with in-memory fake client', () => {
 
     await store.putPack(idB, await writePackFile(dir, 'b.pack', bytesB));
     await store.putPack(idC, await writePackFile(dir, 'c.pack', bytesC));
-    // Decision remembered: no further checksum attempts.
+    // Decision remembered: no further checksum attempts; each checksum-less
+    // upload is size-checked with HEAD.
     expect(fake.checksumHeaderAttempts).toBe(1);
-    expect(fake.headCalls).toBe(0);
+    expect(fake.headCalls).toBe(3);
 
     const indexABytes = Buffer.from('{"index":"a"}');
     const indexBBytes = Buffer.from('{"index":"b"}');
@@ -574,6 +586,28 @@ describe('S3ChunkStore with in-memory fake client', () => {
     expect(fake.destroyCalls).toBe(1);
     await store.dispose();
     expect(fake.destroyCalls).toBe(1);
+  });
+
+  test('checks upload size with HEAD even when the checksum header was accepted', async () => {
+    const dir = await tempDir();
+    const fake = new FakeS3Client();
+    const { store } = makeStore(fake, 'headcheck');
+    const bytes = Buffer.from('head-check-pack');
+    const id = sha256(bytes);
+    const file = await writePackFile(dir, 'head.pack', bytes);
+    await store.putPack(id, file);
+    expect(fake.headCalls).toBe(1);
+
+    fake.headLengthOverride = bytes.length - 1;
+    const other = Buffer.from('another-pack-bytes');
+    await expect(
+      store.putPack(sha256(other), await writePackFile(dir, 'other.pack', other))
+    ).rejects.toThrow(/S3 upload verification failed/);
+
+    fake.headLengthOverride = null;
+    await expect(
+      store.putIndex(indexFileName(id, false), Buffer.from('{"index":true}'))
+    ).resolves.toBeUndefined();
   });
 
   test('land + materialize round-trip through the fake S3 store', async () => {

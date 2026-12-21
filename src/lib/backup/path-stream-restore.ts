@@ -400,9 +400,11 @@ export async function scanPathRestoreArchive(
         if (member.kind === 'file') fileSize = size;
       }
     }
-    if (!options.ignoreZeros && endReason !== 'marker') {
+    if (endReason !== 'marker') {
       // Pass 2 commits only after the end marker; an archive without one
-      // would look like a stream cut at a member boundary.
+      // would look like a stream cut at a member boundary. With ignoreZeros
+      // the reader skips zero blocks to EOF and still reports whether one was
+      // present.
       throw new Error('archive has no end-of-archive marker (truncated?)');
     }
     // The rest of the pass (record padding, the chunk store's final check).

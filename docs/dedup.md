@@ -15,7 +15,10 @@ archive there).
 
 Restore and download rebuild the original `.sql.gz`/`.sqlite.gz`/`.tar.gz`
 archive transparently, so the rest of LazyBackup (restore targets, retargeting,
-versioning, history) works unchanged.
+versioning, history) works unchanged. A read-only **Verify** check inspects the
+store without restoring it (see [Verifying a store](#verifying-a-store)); for
+the threat model and how the design compares with restic, Borg, Kopia and
+others see [Trust model and comparison](./dedup-trust.md).
 
 ## Scope
 
@@ -626,8 +629,65 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   delete each other's packs during GC.
 - **Integrity at rest:** a blob corrupted or swapped at the destination is
   detected when a restore reads that chunk, not when a later backup reuses its
-  id. Schedule periodic test restores (Status warns when the last successful
-  restore is older than 90 days).
+  id. Run **Verify** (quick or deep) from the backup page, MCP
+  `verify_backup`, or `GET /api/backups/:id/verify?readData=1` to check the
+  whole store before a restore needs it; deep verification reads every pack
+  once and checks its SHA-256 and every chunk blob. Schedule periodic test
+  restores too (Status warns when the last successful restore is older than
+  90 days).
+
+## Verifying a store
+
+**Verify** is a read-only integrity check of a deduplicated destination. It is
+available from the **Verify** button on the backup page, the MCP tool
+`verify_backup` (allowed for `read_only` API tokens), and
+`GET /api/backups/:id/verify` (`?readData=1` for the deep check). It never
+deletes or rewrites destination objects; the local index/manifest caches may
+self-heal as usual.
+
+- **Quick check** (default): lists manifests, packs and indexes; verifies every
+  manifest parses, its `store` field matches its location, its sealed metadata
+  decrypts when encrypted, and its SHA-256 matches the run history
+  (`artifactSha256`) when a live dedup run exists under the current destination
+  base; reports history manifests missing from the destination;
+  decrypts/parses every index (including `.idx.age`), checks its
+  `packSize` against the listed pack, and confirms every chunk referenced by
+  any manifest resolves to an existing pack. It reads metadata and indexes
+  only, not pack data.
+- **Deep check** (`readData=1`): everything above, plus reads every pack once
+  and checks `sha256(pack bytes) == packId`; then decodes every chunk blob its
+  indexes describe: unencrypted blobs must decompress and match their plaintext
+  SHA-256 chunk id; encrypted blobs must pass age AEAD and decompress to a
+  valid gzip member. It catches bit rot, truncation, swapped blobs, tampered
+  plain indexes and tampered manifests before a restore is attempted. It does
+  not recompute each manifest's `contentSha256` (restores do) and does not
+  repair anything.
+- **Report:** `ok` is false when any error is found; issues carry `severity`
+  (`error` / `warning`), a `code`, a message and a few examples. Missing or
+  corrupt live data, unreadable/invalid manifests or indexes, manifest hash
+  mismatches and missing history manifests are errors. Orphan packs (no index),
+  indexes whose pack is missing, and packs not referenced by any manifest are
+  warnings (GC cleans them after the grace period).
+- **Encrypted stores** need age identities from the vault to decrypt indexes
+  and chunk blobs; a missing identity is reported as `identities-missing`.
+- **Bro Space peers** are not supported by Verify yet (their manifests/indexes
+  live in the sender catalog and packs are fetched on demand); a restore still
+  verifies every pack and chunk it pulls.
+
+The run history is the manifest trust anchor: each successful dedup run stores
+the manifest's SHA-256 in `artifactSha256`, and restores/downloads check it too.
+Runs whose artifact lives outside the current destination base are counted as
+`ignoredHistoryRuns` and not checked. If the destination has never used dedup
+(`enableDedup` off and no dedup history), Verify returns `supported: false`
+with a reason.
+
+Uploads to the chunk store are verified before the manifest is written: local
+packs/indexes/manifests are fsynced (and their directory synced) before
+rename; S3 sends `ChecksumSHA256` and HEAD-checks the uploaded object's size
+(write-only credentials that cannot HEAD are tolerated); SSH checks the
+uploaded temp file's byte size and, when the remote host has `sha256sum` or
+`shasum -a 256`, its SHA-256 before the atomic rename (hosts with neither tool
+still get the size check).
 
 ## Recovering a backup without LazyBackup
 

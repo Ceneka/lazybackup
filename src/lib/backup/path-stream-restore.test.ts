@@ -217,6 +217,14 @@ describe('scanPathRestoreArchive', () => {
     await expect(
       scanPathRestoreArchive(Readable.from([gzipSync(tar)]), { allowExternalSymlinks: true })
     ).rejects.toThrow(/end-of-archive marker/);
+    // Git restores use ignoreZeros (raw extraction) but still require a
+    // zero end-of-archive block; a stream cut at a member boundary must fail.
+    await expect(
+      scanPathRestoreArchive(Readable.from([gzipSync(tar)]), {
+        allowExternalSymlinks: false,
+        ignoreZeros: true,
+      })
+    ).rejects.toThrow(/end-of-archive marker/);
   });
 
   test('a failing pass fails the scan', async () => {

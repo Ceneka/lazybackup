@@ -28,6 +28,7 @@ const READ_TOOLS = [
   'get_backup',
   'validate_backup',
   'preview_retention',
+  'verify_backup',
   'list_history',
   'get_history',
   'list_servers',

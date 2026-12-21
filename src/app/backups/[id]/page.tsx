@@ -23,6 +23,7 @@ import { CancelRunButton } from "@/components/history-cancel-button"
 import { QueryState } from "@/components/ui/query-state"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
 import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
+import { DedupVerifyButton } from "@/components/dedup-verify-dialog"
 import {
   deliveryErrorFor,
   deriveDeliveryState,
@@ -847,6 +848,10 @@ export default function BackupDetailPage() {
                     <ShieldCheckIcon />
                     Validate
                   </LoadingButton>
+
+                  {backup.enableDedup || storage?.dedup ? (
+                    <DedupVerifyButton backupId={backup.id} />
+                  ) : null}
 
                   <DetailActionLink href={`/backups/${backup.id}/edit`}>
                     <PencilIcon />

@@ -11,6 +11,11 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Verify deduplicated storage** — a read-only **Verify** action on the backup page, MCP `verify_backup`, and `GET /api/backups/:id/verify` check a deduplicated destination without restoring it. The quick check parses every manifest (matching its SHA-256 against the run history when present), decrypts and parses every pack index, checks pack sizes and confirms every referenced chunk resolves to an existing pack; `readData=1` (deep check) also reads every pack once and verifies its SHA-256 and every chunk blob (unencrypted chunks must match their plaintext SHA-256 id, encrypted chunks must pass age authentication and decompress). Missing or corrupt live data is an error; orphan packs/indexes and unreferenced packs are warnings. Verification never changes the destination; Bro Space peer destinations are not supported yet, and it reports problems without repairing them. See `docs/dedup-trust.md` for the trust model and comparison with restic, Borg, Kopia, Duplicacy and Duplicati.
+- **Upload verification for deduplicated S3 and SSH stores** — S3 pack/index/manifest uploads are now HEAD-checked for size even when the provider accepts the checksum header (write-only credentials that cannot HEAD are tolerated), and SSH uploads verify the temp file's byte size and (when the remote has `sha256sum` or `shasum -a 256`) its SHA-256 before the atomic rename, so a truncated or corrupted upload fails the run before the manifest is written. Local pack/index/manifest writes also sync the parent directory after the atomic rename.
+
 ### Changed
 
 - **Deduplicated Docker volume and database backups no longer need temp space for the whole archive** — the dump or volume tar is streamed straight into the chunk store, so the host only needs room for a couple of ~16 MiB packs instead of the full compressed archive in `/tmp` (local destinations had lost their direct write when dedup became the default). When `/tmp` clearly has room, the archive is still staged first so the dump finishes faster; each run logs which mode it used, and `DEDUP_ARCHIVE_STAGING=stream|stage` forces one.

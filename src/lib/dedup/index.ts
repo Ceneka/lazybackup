@@ -169,6 +169,13 @@ export {
   type GcRecipientsProvider,
 } from './gc';
 export {
+  verifyChunkStore,
+  type DedupVerifyIssue,
+  type DedupVerifyIssueCode,
+  type DedupVerifyResult,
+  type VerifyChunkStoreOptions,
+} from './verify';
+export {
   DEDUP_CATALOG_ALGORITHM,
   DEDUP_CATALOG_MISMATCH_LABEL,
   DEDUP_CATALOG_VERSION,

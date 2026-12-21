@@ -7,12 +7,15 @@
  * Packs are streamed with a single PutObject (`ContentLength` + `ChecksumSHA256` from the
  * pack id); indexes and manifests are small PutObject calls with checksums.
  * Providers that reject checksum headers are retried once without them and the
- * decision is remembered for the rest of the store's lifetime. Pack reads use
- * one bounded Range GetObject per requested range.
+ * decision is remembered for the rest of the store's lifetime. Every upload is
+ * size-checked with HEAD before it is considered stored (write-only
+ * credentials that cannot HEAD are tolerated). Pack reads use one bounded Range
+ * GetObject per requested range.
  */
 import {
   DeleteObjectsCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   type S3Client,
@@ -207,6 +210,32 @@ export class S3ChunkStore implements ChunkStore {
     return joinS3Key(this.basePrefix, relPath);
   }
 
+  private async verifyUploadedSize(
+    key: string,
+    expectedSize: number,
+    description: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const { client } = await this.getClient();
+    let head: { ContentLength?: number } = {};
+    try {
+      head = await client.send(
+        new HeadObjectCommand({ Bucket: this.profile.bucket, Key: key }),
+        { abortSignal: signal }
+      );
+    } catch (error) {
+      const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata
+        ?.httpStatusCode;
+      if (status === 403) return;
+      throw error;
+    }
+    if (typeof head.ContentLength === 'number' && head.ContentLength !== expectedSize) {
+      throw new Error(
+        `S3 upload verification failed for ${description}: expected ${expectedSize} bytes, the object has ${head.ContentLength}`
+      );
+    }
+  }
+
   private async putBytes(
     key: string,
     bytes: Uint8Array,
@@ -243,10 +272,16 @@ export class S3ChunkStore implements ChunkStore {
         // headers instead of paying a rejected request first.
         this.checksumDisabled = true;
         await send(false);
-        return;
+      } else {
+        throw error;
       }
-      throw error;
     }
+    await this.verifyUploadedSize(
+      key,
+      bytes.byteLength,
+      `s3://${this.profile.bucket}/${key}`,
+      signal
+    );
   }
 
   async putPack(
@@ -297,10 +332,16 @@ export class S3ChunkStore implements ChunkStore {
           retry?.body.destroy();
           throw retryError;
         }
-        return;
+      } else {
+        throw error;
       }
-      throw error;
     }
+    await this.verifyUploadedSize(
+      key,
+      stat.size,
+      `pack ${packName} (s3://${this.profile.bucket}/${key})`,
+      signal
+    );
   }
 
   private async listAll(

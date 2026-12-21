@@ -75,7 +75,7 @@ The image is multi-arch (`amd64`, `arm64`). `:latest` follows the
 
 - **No agent, any direction.** Nothing to install on your servers: LazyBackup reaches them over SSH from one place. Either side can be this host, an SSH server, S3 (AWS, MinIO, R2, B2…) or a Bro Space peer, and Git remotes work as sources. Server → server transfers go direct over an ephemeral key, or relay through LazyBackup when the servers can't reach each other.
 - **Docker volumes, databases and Git.** Named volumes, Postgres, MySQL, MariaDB and SQLite dumps (native client or `docker exec`) and Git mirrors. Volumes and dumps stream straight to LazyBackup over SSH, with no temp archive on the source (SQLite needs a short-lived snapshot there).
-- **Deduplicated storage that streams.** Each run stores only new content-defined chunks. It streams, so it needs no temporary archive, only about two 16 MiB packs of temp space, so a server with little free disk can still keep deduplicated backups. Folders, S3 prefixes and Git mirrors are incremental: only new or changed files are read. Works with age encryption and on local, SSH, S3 and Bro Space destinations, and unencrypted backups can be rebuilt by hand with `jq`, `tail` and `head` ([recovery recipe](./docs/dedup.md#recovering-a-backup-without-lazybackup)).
+- **Deduplicated storage that streams.** Each run stores only new content-defined chunks. It streams, so it needs no temporary archive, only about two 16 MiB packs of temp space, so a server with little free disk can still keep deduplicated backups. Folders, S3 prefixes and Git mirrors are incremental: only new or changed files are read. A read-only **Verify** check (quick metadata check or deep read of every pack and chunk hash) is available from the backup page, MCP and the API ([trust model and comparison](./docs/dedup-trust.md)). Works with age encryption and on local, SSH, S3 and Bro Space destinations, and unencrypted backups can be rebuilt by hand with `jq`, `tail` and `head` ([recovery recipe](./docs/dedup.md#recovering-a-backup-without-lazybackup)).
 - **Linked copies (3-2-1).** After each successful run, copy its output to a second destination (local, SSH server, S3 or a friend's disk) with its own retention, history and restore. A failing copy never affects the parent.
 - **Verified archives, safe restores.** Archives are stream-tested before encryption or upload; S3 uploads carry a SHA-256 checksum and files pushed over SSH are re-hashed on the destination. One-click restores from History go back to the source or onto another host: archives are verified in full before the target is touched, folders restore to a new location unless you confirm in place, and every restore runs in the background with a live log and Cancel.
 - **Encryption and Bro Space.** Optional [age](https://age-encryption.org) encryption with a key vault and recovery recipients. Swap encrypted backup space with a friend using [LazyBro](./bro/) or another LazyBackup.
@@ -101,6 +101,7 @@ Read the full [hardening checklist](./SECURITY.md#hardening-checklist) before pu
 [Security](./SECURITY.md) ·
 [Docker volumes](./docs/docker-volumes.md) ·
 [Deduplicated storage](./docs/dedup.md) ·
+[Dedup trust model](./docs/dedup-trust.md) ·
 [Bro Space](./docs/bro-space.md) ·
 [MCP & API tokens](./docs/mcp.md) ·
 [Notifications](./docs/notifications.md) ·

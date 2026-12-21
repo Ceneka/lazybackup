@@ -6,6 +6,7 @@ import type { S3Client } from '@aws-sdk/client-s3';
 import {
   confinedS3DownloadPath,
   listLocalFilesForS3Upload,
+  listObjectsUnderPrefixWithClient,
   listVersionPrefixesWithClient,
 } from './index';
 
@@ -97,6 +98,7 @@ function fakeVersionClient(
     commonPrefixes?: string[];
     contents?: Array<{ Key: string; LastModified: Date; Size: number }>;
     nextToken?: string;
+    truncated?: boolean;
   }
 ): { client: S3Client; requests: ListInput[] } {
   const requests: ListInput[] = [];
@@ -108,7 +110,7 @@ function fakeVersionClient(
       return {
         CommonPrefixes: (page.commonPrefixes ?? []).map((Prefix) => ({ Prefix })),
         Contents: page.contents ?? [],
-        IsTruncated: Boolean(page.nextToken),
+        IsTruncated: page.truncated ?? Boolean(page.nextToken),
         NextContinuationToken: page.nextToken,
       };
     },
@@ -183,5 +185,58 @@ describe('listVersionPrefixesWithClient', () => {
     expect(requests.filter((request) => request.Prefix === 'backups/2026-01-01_00-00-00/')).toEqual(
       []
     );
+  });
+});
+
+describe('S3 listing truncation safety', () => {
+  test('rejects a truncated version listing without a continuation token', async () => {
+    const { client } = fakeVersionClient(() => ({
+      commonPrefixes: ['backups/2026-01-01_00-00-00/'],
+      truncated: true,
+    }));
+    await expect(
+      listVersionPrefixesWithClient(client, 'bucket', 'backups')
+    ).rejects.toThrow(/truncated without a continuation token/);
+  });
+
+  test('rejects a repeated continuation token', async () => {
+    const { client } = fakeVersionClient((input) => ({
+      commonPrefixes: ['backups/2026-01-01_00-00-00/'],
+      truncated: true,
+      nextToken: input.ContinuationToken ? 'same-token' : 'same-token',
+    }));
+    await expect(
+      listVersionPrefixesWithClient(client, 'bucket', 'backups')
+    ).rejects.toThrow(/repeated a continuation token/);
+  });
+
+  test('rejects a truncated object listing without a continuation token', async () => {
+    const client = {
+      send: async () => ({
+        Contents: [{ Key: 'backups/job/a.txt', Size: 1, LastModified: new Date() }],
+        IsTruncated: true,
+      }),
+    } as unknown as S3Client;
+    await expect(
+      listObjectsUnderPrefixWithClient(client, 'bucket', 'backups/job')
+    ).rejects.toThrow(/truncated without a continuation token/);
+  });
+
+  test('rejects a repeated object-listing continuation token', async () => {
+    let calls = 0;
+    const client = {
+      send: async () => {
+        calls += 1;
+        return {
+          Contents: [],
+          IsTruncated: true,
+          NextContinuationToken: 'loop',
+        };
+      },
+    } as unknown as S3Client;
+    await expect(
+      listObjectsUnderPrefixWithClient(client, 'bucket', 'backups/job')
+    ).rejects.toThrow(/repeated a continuation token/);
+    expect(calls).toBe(2);
   });
 });

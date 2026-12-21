@@ -153,6 +153,24 @@ export type S3SendClient = {
   send(command: any, options?: { abortSignal?: AbortSignal }): Promise<any>;
 };
 
+
+function nextS3ContinuationToken(
+  result: { IsTruncated?: boolean; NextContinuationToken?: string },
+  seenTokens: Set<string>,
+  label: string
+): string | undefined {
+  if (!result.IsTruncated) return undefined;
+  const token = result.NextContinuationToken;
+  if (!token) {
+    throw new Error(`S3 listing of ${label} was truncated without a continuation token`);
+  }
+  if (seenTokens.has(token)) {
+    throw new Error(`S3 listing of ${label} repeated a continuation token`);
+  }
+  seenTokens.add(token);
+  return token;
+}
+
 /**
  * List every object under `prefix/` (folder markers ending in `/` skipped).
  * Shared by `downloadPrefix` and the incremental S3 path source so both see
@@ -169,6 +187,7 @@ export async function listObjectsUnderPrefixWithClient(
   const objects: S3ObjectInfo[] = [];
 
   let continuationToken: string | undefined;
+  const seenTokens = new Set<string>();
   do {
     options?.signal?.throwIfAborted();
     const result = await client.send(
@@ -188,7 +207,11 @@ export async function listObjectsUnderPrefixWithClient(
         etag: obj.ETag ?? '',
       });
     }
-    continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
+    continuationToken = nextS3ContinuationToken(
+      result,
+      seenTokens,
+      listPrefix || '/'
+    );
   } while (continuationToken);
 
   return objects;
@@ -215,6 +238,7 @@ export async function listVersionPrefixesWithClient(
   const versions: Array<{ name: string; prefix: string; lastModifiedMs: number }> = [];
 
   let continuationToken: string | undefined;
+  const seenTokens = new Set<string>();
   do {
     const result = await client.send(
       new ListObjectsV2Command({
@@ -238,7 +262,11 @@ export async function listVersionPrefixesWithClient(
         lastModifiedMs: 0,
       });
     }
-    continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
+    continuationToken = nextS3ContinuationToken(
+      result,
+      seenTokens,
+      listPrefix || '/'
+    );
   } while (continuationToken);
 
   const unparsed = versions.filter((version) => parseVersionDirName(version.name) === null);

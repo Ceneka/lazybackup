@@ -17,7 +17,7 @@
  * objects whose age cannot be determined. `sweepTemp` falls back to `find
  * -mmin`.
  */
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import fs from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -56,6 +56,36 @@ import {
 
 const REMOTE_STANDARD_PATH =
   'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH";';
+
+
+/**
+ * Shell lines that verify an uploaded temp file's exact byte size and (when
+ * the remote host has `sha256sum` or `shasum -a 256`) its SHA-256 before the
+ * atomic rename. BusyBox hosts without either tool still get the size check;
+ * a mismatch removes the temp file via the trap and fails the upload.
+ */
+function uploadVerificationLines(size: number, sha256Hex: string): string[] {
+  return [
+    `size=$(wc -c < "$tmp" | tr -d ' ')`,
+    `if [ "$size" != "${size}" ]; then printf 'uploaded size mismatch (expected ${size} bytes, got %s)\\n' "$size" >&2; exit 45; fi`,
+    `sum=""`,
+    `if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$tmp"); elif command -v shasum >/dev/null 2>&1; then sum=$(shasum -a 256 "$tmp"); fi`,
+    `if [ -n "$sum" ]; then sum=\${sum%% *}; if [ "$sum" != "${sha256Hex}" ]; then printf 'uploaded sha256 mismatch (expected ${sha256Hex})\\n' >&2; exit 46; fi; fi`,
+  ];
+}
+
+/** The SSH stdout collector appends this marker when it hits its 64 MiB cap. */
+function assertListingComplete(
+  result: ChunkSshCommandResult,
+  description: string,
+  label: string
+): void {
+  if (result.stdout.trimEnd().endsWith('…(output truncated)')) {
+    throw new Error(
+      `Failed to list ${description} in ${label}: remote listing output was truncated`
+    );
+  }
+}
 
 const DELETE_BATCH_SIZE = 500;
 const READ_BATCH_RANGES = 128;
@@ -206,6 +236,7 @@ export class SshChunkStore implements ChunkStore {
     const result = await this.exec(statCommand, { signal });
     const items: StoreObjectInfo[] = [];
     if (result.code === 0) {
+      assertListingComplete(result, description, this.label);
       let parsed = true;
       for (const line of result.stdout.split('\n')) {
         if (!line) continue;
@@ -230,10 +261,11 @@ export class SshChunkStore implements ChunkStore {
       }
     }
 
-    // Hosts without `stat -c`: list names only. Size is reported as 0 and the
-    // mtime as "now" so GC never deletes an object it cannot prove is old.
+    // Hosts without `stat -c`: get exact sizes with `wc -c` (POSIX, BusyBox
+    // and GNU). mtime is reported as "now" so GC never deletes an object it
+    // cannot prove is old.
     const fallback = await this.exec(
-      `if [ -d ${dirWord} ]; then cd ${dirWord} && find . -maxdepth 1 -type f; fi`,
+      `if [ -d ${dirWord} ]; then cd ${dirWord} && find . -maxdepth 1 -type f -exec wc -c {} +; fi`,
       { signal }
     );
     if (fallback.code !== 0) {
@@ -241,15 +273,19 @@ export class SshChunkStore implements ChunkStore {
         `Failed to list ${description} in ${this.label}: ${describeResult(fallback)}`
       );
     }
+    assertListingComplete(fallback, description, this.label);
     const now = Date.now();
     const fallbackItems: StoreObjectInfo[] = [];
     for (const rawLine of fallback.stdout.split('\n')) {
       if (!rawLine) continue;
-      let name = rawLine;
+      const match = /^\s*(\d+)\s+(.*)$/.exec(rawLine);
+      if (!match) continue;
+      let name = match[2]!;
+      if (name === 'total') continue;
       if (name.startsWith('./')) name = name.slice(2);
       const mapped = mapName(name);
       if (!mapped) continue;
-      fallbackItems.push({ name: mapped, size: 0, mtimeMs: now });
+      fallbackItems.push({ name: mapped, size: Number(match[1]), mtimeMs: now });
     }
     fallbackItems.sort((a, b) => a.name.localeCompare(b.name));
     return fallbackItems;
@@ -287,6 +323,7 @@ export class SshChunkStore implements ChunkStore {
     const tempName = `.tmp-${randomBytes(12).toString('hex')}`;
     const lines = [
       'set -e',
+      REMOTE_STANDARD_PATH,
       'umask 077',
       `store=${storeWord}`,
       'mkdir -p "$store/packs" "$store/index"',
@@ -294,6 +331,7 @@ export class SshChunkStore implements ChunkStore {
       `final="$store/packs/${packName}"`,
       `trap 'rm -f "$tmp"' 0`,
       'cat > "$tmp"',
+      ...uploadVerificationLines(stat.size, packId),
       'mv -f "$tmp" "$final"',
     ];
     const result = await this.exec(lines.join('\n'), {
@@ -312,8 +350,10 @@ export class SshChunkStore implements ChunkStore {
     assertSafeIndexName(name);
     const storeWord = remotePathShellWord(this.storeDirRemote);
     const tempName = `.tmp-${randomBytes(12).toString('hex')}`;
+    const sha256Hex = createHash('sha256').update(bytes).digest('hex');
     const lines = [
       'set -e',
+      REMOTE_STANDARD_PATH,
       'umask 077',
       `store=${storeWord}`,
       'mkdir -p "$store/index"',
@@ -321,6 +361,7 @@ export class SshChunkStore implements ChunkStore {
       `final="$store/index/${name}"`,
       `trap 'rm -f "$tmp"' 0`,
       'cat > "$tmp"',
+      ...uploadVerificationLines(bytes.byteLength, sha256Hex),
       'mv -f "$tmp" "$final"',
     ];
     const result = await this.exec(lines.join('\n'), {
@@ -510,14 +551,17 @@ export class SshChunkStore implements ChunkStore {
       dirRemote,
       `.${path.posix.basename(relPath)}.${randomBytes(6).toString('hex')}.tmp`
     );
+    const sha256Hex = createHash('sha256').update(bytes).digest('hex');
     const command = [
       'set -e',
+      REMOTE_STANDARD_PATH,
       'umask 077',
       `tmp=${remotePathShellWord(tmpRemote)}`,
       `final=${remotePathShellWord(finalRemote)}`,
       `trap 'rm -f "$tmp"' 0`,
       `mkdir -p ${remotePathShellWord(dirRemote)}`,
       'cat > "$tmp"',
+      ...uploadVerificationLines(bytes.byteLength, sha256Hex),
       'mv -f "$tmp" "$final"',
     ].join('\n');
     const result = await this.exec(command, { stdin: Buffer.from(bytes), signal });
@@ -571,6 +615,7 @@ export class SshChunkStore implements ChunkStore {
         `Failed to list chunk manifests in ${this.label}: ${describeResult(result)}`
       );
     }
+    assertListingComplete(result, 'chunk manifests', this.label);
     const manifests = new Set<string>();
     for (const rawLine of result.stdout.split('\n')) {
       if (!rawLine) continue;
@@ -594,6 +639,7 @@ export class SshChunkStore implements ChunkStore {
       { signal }
     );
     if (result.code === 0) {
+      assertListingComplete(result, 'chunk manifests', this.label);
       const infos = new Map<string, StoreObjectInfo>();
       let parsed = true;
       for (const line of result.stdout.split('\n')) {
@@ -636,6 +682,7 @@ export class SshChunkStore implements ChunkStore {
     const now = Date.now();
     const oldNames: string[] = [];
     if (result.code === 0) {
+      assertListingComplete(result, 'temp files', this.label);
       for (const line of result.stdout.split('\n')) {
         if (!line) continue;
         const space = line.indexOf(' ');

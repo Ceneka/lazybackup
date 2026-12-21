@@ -6,6 +6,7 @@ import { createHash } from 'crypto';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { eq } from 'drizzle-orm';
 
 process.env.NEXT_RUNTIME = 'nodejs';
 
@@ -314,6 +315,34 @@ describe('PeerChunkStore', () => {
     expect(Buffer.from(await store.readIndex(`${packId}.idx.age`))).toEqual(
       Buffer.from(encryptedIndex)
     );
+  });
+
+  test('listManifests fails closed on an unreadable or unclassifiable history snapshot', async () => {
+    const { peer } = await insertPeer('p_gc_failclosed');
+    await insertConfig('cfg_gc_failclosed', peer.id);
+    const base = 'backups/gc';
+    const manifestKey = `${base}/app.tar.gz.chunks.json`;
+    await db.insert(backupHistory).values({
+      id: 'h_corrupt_snapshot',
+      configId: 'cfg_gc_failclosed',
+      startTime: new Date(),
+      status: 'success',
+      artifactPath: `peer://${peer.id}/${manifestKey}`,
+      configSnapshot: '{not-json',
+    });
+    const store = new PeerChunkStore({
+      peer,
+      base,
+      historyId: 'h_corrupt_snapshot',
+      configId: 'cfg_gc_failclosed',
+    });
+    await expect(store.listManifests()).rejects.toThrow(/Cannot read config snapshot/);
+
+    await db
+      .update(backupHistory)
+      .set({ configSnapshot: null })
+      .where(eq(backupHistory.id, 'h_corrupt_snapshot'));
+    await expect(store.listManifests()).rejects.toThrow(/Cannot classify/);
   });
 
   test('direct: uploads through the injected client seam and tracks acked rows', async () => {

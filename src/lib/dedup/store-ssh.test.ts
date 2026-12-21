@@ -297,6 +297,129 @@ describe('SshChunkStore with a real sh fake remote', () => {
     await expect(fs.stat(path.join(packsDir, 'unrelated.tmp'))).resolves.toBeTruthy();
   });
 
+  test('listings fail loudly when remote output was truncated', async () => {
+    const truncatedSession: ChunkSshSession = {
+      async execCommand() {
+        return {
+          code: 0,
+          stdout: './abc\n…(output truncated)',
+          stderr: '',
+        };
+      },
+    };
+    const store = createSshChunkStore({
+      session: truncatedSession,
+      basePath: '~/dest',
+      commandTarget: TARGET,
+      streamFile: async () => ({ bytes: 0 }),
+    });
+    await expect(store.listPacks()).rejects.toThrow(/listing output was truncated/);
+    await expect(store.listManifests()).rejects.toThrow(/listing output was truncated/);
+  });
+
+  test('falls back to wc -c sizes when the remote has no stat -c', async () => {
+    const dir = await tempDir();
+    const homeDir = path.join(dir, 'home');
+    await fs.mkdir(homeDir, { recursive: true });
+    const fake = createFakeRemote(homeDir);
+    const store = createSshChunkStore({
+      session: fake.session,
+      basePath: '~/dest',
+      commandTarget: TARGET,
+      streamFile: fake.streamFile,
+    });
+    const pack = makePack(21, 96);
+    await store.putPack(pack.packId, await writePackSource(dir, 'wc.tmp', pack.bytes));
+    const indexName = indexFileName(pack.packId, false);
+    const indexBytes = Buffer.from('{"wc":true}');
+    await store.putIndex(indexName, indexBytes);
+
+    const noStatSession: ChunkSshSession = {
+      async execCommand(command, options) {
+        if (command.includes('stat -c')) {
+          return { code: 1, stdout: '', stderr: 'stat: invalid option' };
+        }
+        return fake.session.execCommand(command, options);
+      },
+    };
+    const fallbackStore = createSshChunkStore({
+      session: noStatSession,
+      basePath: '~/dest',
+      commandTarget: TARGET,
+      streamFile: fake.streamFile,
+    });
+    const packs = await fallbackStore.listPacks();
+    expect(packs).toEqual([
+      expect.objectContaining({ name: pack.packId, size: pack.bytes.length }),
+    ]);
+    const indexes = await fallbackStore.listIndexes();
+    expect(indexes).toEqual([
+      expect.objectContaining({ name: indexName, size: indexBytes.length }),
+    ]);
+  });
+
+  test('putPack rejects a truncated remote upload before the atomic rename', async () => {
+    const dir = await tempDir();
+    const homeDir = path.join(dir, 'home');
+    await fs.mkdir(homeDir, { recursive: true });
+    const fake = createFakeRemote(homeDir);
+    const truncatedSession: ChunkSshSession = {
+      async execCommand(command, options) {
+        if (command.includes('cat > "$tmp"') && options?.stdinPath) {
+          const full = await fs.readFile(options.stdinPath);
+          const truncatedPath = path.join(dir, 'truncated.bin');
+          await fs.writeFile(truncatedPath, full.subarray(0, Math.max(0, full.length - 3)));
+          return fake.session.execCommand(command, { ...options, stdinPath: truncatedPath });
+        }
+        return fake.session.execCommand(command, options);
+      },
+    };
+    const store = createSshChunkStore({
+      session: truncatedSession,
+      basePath: '~/dest',
+      commandTarget: TARGET,
+      streamFile: fake.streamFile,
+    });
+    const pack = makePack(7, 128);
+    await expect(
+      store.putPack(pack.packId, await writePackSource(dir, 'p.tmp', pack.bytes))
+    ).rejects.toThrow(/uploaded size mismatch/);
+    const packsDir = path.join(homeDir, 'dest', '.lazybackup-chunks', 'packs');
+    expect(await fs.readdir(packsDir).catch(() => [])).toEqual([]);
+  });
+
+  test.skipIf(!Bun.which('sha256sum') && !Bun.which('shasum'))(
+    'putIndex rejects a remote upload whose bytes changed before the rename',
+    async () => {
+      const dir = await tempDir();
+      const homeDir = path.join(dir, 'home');
+      await fs.mkdir(homeDir, { recursive: true });
+      const fake = createFakeRemote(homeDir);
+      const corruptedSession: ChunkSshSession = {
+        async execCommand(command, options) {
+          if (command.includes('cat > "$tmp"') && options?.stdin !== undefined) {
+            const bytes = Buffer.from(options.stdin as Uint8Array);
+            bytes[0] ^= 0x01;
+            return fake.session.execCommand(command, { ...options, stdin: bytes });
+          }
+          return fake.session.execCommand(command, options);
+        },
+      };
+      const store = createSshChunkStore({
+        session: corruptedSession,
+        basePath: '~/dest',
+        commandTarget: TARGET,
+        streamFile: fake.streamFile,
+      });
+      const name = indexFileName('a'.repeat(64), false);
+      await expect(store.putIndex(name, Buffer.from('{"index":true}'))).rejects.toThrow(
+        /uploaded sha256 mismatch/
+      );
+      const indexDir = path.join(homeDir, 'dest', '.lazybackup-chunks', 'index');
+      expect(await fs.readdir(indexDir).catch(() => [])).toEqual([]);
+    }
+  );
+
   test('readPackRanges batches constant-size scripts with stdin lines; caps and integrity errors', async () => {
     const dir = await tempDir();
     const homeDir = path.join(dir, 'home');

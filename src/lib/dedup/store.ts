@@ -179,6 +179,31 @@ function isNodeMissingError(error: unknown): boolean {
   );
 }
 
+
+/** Best-effort fsync of a directory after a rename (durability across power loss). */
+async function syncDirectory(dirPath: string): Promise<void> {
+  try {
+    const handle = await fs.open(dirPath, 'r');
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (
+      code !== 'EINVAL' &&
+      code !== 'ENOTSUP' &&
+      code !== 'EISDIR' &&
+      code !== 'EPERM' &&
+      code !== 'EACCES' &&
+      code !== 'EROFS'
+    ) {
+      throw error;
+    }
+  }
+}
+
 function randomTempName(): string {
   return `.tmp-${process.pid}-${randomBytes(8).toString('hex')}`;
 }
@@ -342,6 +367,7 @@ export class LocalChunkStore implements ChunkStore {
       signal?.throwIfAborted();
       await fs.rename(tempPath, finalPath);
       tempCreated = false;
+      await syncDirectory(this.packsDir);
     } catch (error) {
       if (tempCreated) await fs.unlink(tempPath).catch(() => {});
       throw error;
@@ -367,6 +393,7 @@ export class LocalChunkStore implements ChunkStore {
       signal?.throwIfAborted();
       await fs.rename(tempPath, finalPath);
       tempCreated = false;
+      await syncDirectory(this.indexDir);
     } catch (error) {
       if (tempCreated) await fs.unlink(tempPath).catch(() => {});
       throw error;
@@ -480,6 +507,7 @@ export class LocalChunkStore implements ChunkStore {
       signal?.throwIfAborted();
       await fs.rename(tempPath, finalPath);
       tempCreated = false;
+      await syncDirectory(dir);
     } catch (error) {
       if (tempCreated) await fs.unlink(tempPath).catch(() => {});
       throw error;

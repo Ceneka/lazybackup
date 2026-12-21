@@ -435,7 +435,16 @@ class FakeS3Client {
       for (const o of command.input.Delete?.Objects ?? []) if (o.Key) this.objects.delete(o.Key);
       return { Errors: [] };
     }
-    if (command instanceof HeadObjectCommand) throw new Error('unexpected HEAD');
+    if (command instanceof HeadObjectCommand) {
+      const obj = this.objects.get(command.input.Key);
+      if (!obj) {
+        throw Object.assign(new Error('NotFound'), {
+          name: 'NotFound',
+          $metadata: { httpStatusCode: 404 },
+        });
+      }
+      return { ContentLength: obj.body.length };
+    }
     throw new Error(`Unexpected S3 command ${command?.constructor?.name}`);
   }
 }

@@ -17,6 +17,26 @@ Unknown `/api/*` paths return JSON `404 { error }`. Unsupported methods on **sta
 `405 { error }` with an `Allow` header, and `OPTIONS` returns `204` + `Allow`; routes with dynamic
 segments keep Next.js's default empty `405`.
 
+## Verify deduplicated storage
+
+`GET /api/backups/:id/verify` is read-only (allowed for `read_only` tokens)
+and checks the backup's deduplicated destination without restoring it. It
+returns `{ supported, reason?, destinationKind, readData, checkedAt,
+expectedManifests, ignoredHistoryRuns, result }` where `result` is `null` when
+unsupported (no dedup history and dedup off, or a Bro Space peer destination).
+`result` carries `{ ok, readData, label, manifests: { count, references },
+indexes: { count }, packs: { count, bytes, orphans }, chunks: { live, missing },
+issues, errorCount, warningCount }`; each issue is `{ severity: "error" |
+"warning", code, message, object?, count?, examples? }`. The quick check parses
+every manifest (checking its SHA-256 against the run history when a live dedup
+run exists under the destination base), decrypts/parses every index, checks
+pack sizes and confirms every referenced chunk resolves. `?readData=1` also
+reads every pack once and verifies its SHA-256 and every chunk blob. Errors
+mean missing/corrupt live data or invalid metadata; orphan packs/indexes and
+unreferenced packs are warnings. Verification never writes to the destination
+(remote index/manifest caches may self-heal). Encrypted stores need the age
+identities in the vault.
+
 ## Retention preview
 
 `GET /api/backups/:id/retention-preview` is read-only, so `read_only` tokens may

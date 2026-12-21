@@ -61,7 +61,8 @@ export type TarMembersOptions = {
   /**
    * Called once when parsing stops normally: `marker` at an all-zero block
    * (end-of-archive marker), `eof` when the stream ended at a header boundary
-   * without one.
+   * without one. With `ignoreZeros`, zero blocks are skipped to EOF and the
+   * reason is `marker` only if at least one all-zero block was seen.
    */
   onEnd?: (reason: 'marker' | 'eof') => void;
 };
@@ -426,13 +427,15 @@ export async function* tarMembers(
     let pendingLongLink: Buffer | null = null;
     let pendingPax: PaxRecords | null = null;
     let globalPax: PaxRecords | null = null;
+    let sawZeroBlock = false;
     for (;;) {
       const block = await reader.readExactOrEof(TAR_BLOCK_SIZE);
       if (!block) {
-        options.onEnd?.('eof');
+        options.onEnd?.(sawZeroBlock ? 'marker' : 'eof');
         return;
       }
       if (isZeroBlock(block)) {
+        sawZeroBlock = true;
         if (options.ignoreZeros) continue;
         options.onEnd?.('marker');
         return;

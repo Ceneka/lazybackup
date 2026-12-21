@@ -199,6 +199,23 @@ export function registerLazyBackupTools(
   )
 
   server.registerTool(
+    'verify_backup',
+    {
+      title: 'Verify deduplicated storage',
+      description:
+        'Read-only: verify the deduplicated chunk store of a backup (manifests, indexes, pack sizes, every chunk resolves; readData=true reads every pack once and verifies its sha256 and every chunk blob). Allowed for read_only tokens.',
+      inputSchema: z.object({
+        id: z.string().describe('Backup config id'),
+        readData: z
+          .boolean()
+          .optional()
+          .describe('Read every pack once and verify pack hashes and chunk blobs (slow)'),
+      }),
+    },
+    async ({ id, readData }) => ops.verifyBackupOp(c, id, readData ?? false)
+  )
+
+  server.registerTool(
     'list_history',
     {
       title: 'List history',
