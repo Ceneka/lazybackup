@@ -3,7 +3,7 @@
 A Tauri 2 shell around the LazyBro agent. It adds what a Bun binary cannot: a
 system tray icon, a native window, single-instance handling and installers.
 
-The agent (`bro/src`, compiled with `bun build --compile`) stays the single source of
+The agent (`bro/src`, compiled with Bun AOT + trim) stays the single source of
 truth for pairing, sync and backup. The shell only spawns it, shows its web UI in a
 window, and stops it when the user quits.
 
@@ -69,23 +69,36 @@ bunx tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
 CI does the same when the `TAURI_SIGNING_PRIVATE_KEY` secret is empty (fork PRs).
 
-`bun run sidecar` alone compiles the agent for the host triple. To build for another
-target (the Tauri sidecar name must match the target triple):
+`bun run sidecar` alone compiles the agent for the host triple with Bun AOT +
+trim (requires Bun 1.5 or newer). AOT cannot cross-compile, so `--target` must
+match this machine; build each platform on a native runner:
 
 ```bash
+# On a matching native runner (for example Windows for x86_64-pc-windows-msvc):
 bun run scripts/prepare-sidecar.ts --target x86_64-pc-windows-msvc
 bun run tauri build --target x86_64-pc-windows-msvc
 ```
 
-Supported triples and their Bun targets:
+`--no-aot` keeps the old JIT cross-compile path for development only; releases
+never use it. Smoke-test the sidecar with
+`bun run ../scripts/smoke-binary.ts src-tauri/binaries/lazybro-<triple>[.exe]`.
 
-| Rust triple | Bun target |
-|---|---|
-| `x86_64-pc-windows-msvc` | `bun-windows-x64` |
-| `x86_64-apple-darwin` | `bun-darwin-x64` |
-| `aarch64-apple-darwin` | `bun-darwin-arm64` |
-| `x86_64-unknown-linux-gnu` | `bun-linux-x64` |
-| `aarch64-unknown-linux-gnu` | `bun-linux-arm64` |
+On Linux, the AppImage tool (`linuxdeploy`) runs `strip` and `patchelf` on every
+executable it packs, and both break an AOT binary. Build the AppImage with:
+
+```bash
+NO_STRIP=1 PATCHELF="$PWD/scripts/linuxdeploy-patchelf.sh" bun run build
+```
+
+Supported triples, their Bun targets and native CI runners:
+
+| Rust triple | Bun target | Native runner |
+|---|---|---|
+| `x86_64-pc-windows-msvc` | `bun-windows-x64` | `windows-latest` |
+| `x86_64-apple-darwin` | `bun-darwin-x64` | `macos-15-intel` |
+| `aarch64-apple-darwin` | `bun-darwin-arm64` | `macos-latest` |
+| `x86_64-unknown-linux-gnu` | `bun-linux-x64` | `ubuntu-22.04` |
+| `aarch64-unknown-linux-gnu` | `bun-linux-arm64` | `ubuntu-22.04-arm` |
 
 Development: `bun run dev` (rebuilds the sidecar, then runs `tauri dev`).
 
