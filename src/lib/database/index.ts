@@ -1277,6 +1277,13 @@ function collectStd(child: ChildProcess): {
   };
 }
 
+/** Stderr only: for a child whose stdout IS the backup data, never buffer or log it. */
+function collectStderr(child: ChildProcess): () => string {
+  const err: Buffer[] = [];
+  child.stderr?.on('data', (chunk: Buffer) => err.push(chunk));
+  return () => Buffer.concat(err).toString('utf8');
+}
+
 function waitChild(child: ChildProcess): Promise<number> {
   return new Promise((resolve, reject) => {
     child.on('error', reject);
@@ -1324,14 +1331,14 @@ async function pipeDumpToGzip(
     () => null,
     (error: unknown) => (error instanceof Error ? error : new Error(String(error)))
   );
-  const dumpStd = collectStd(dump);
-  const gzipStd = collectStd(gzip);
+  const dumpStderr = collectStderr(dump);
+  const gzipStderr = collectStderr(gzip);
   const [dumpCode, gzipCode] = await Promise.all([waitChild(dump), waitChild(gzip)]);
   const writeError = await outDone;
-  const stderr = `${dumpStd.stderr}${gzipStd.stderr}${
+  const stderr = `${dumpStderr()}${gzipStderr()}${
     writeError ? `\nFailed to write ${archivePath}: ${writeError.message}` : ''
   }`;
-  const stdout = `${dumpStd.stdout}${gzipStd.stdout}`;
+  const stdout = '';
   const code = dumpCode !== 0 ? dumpCode : gzipCode !== 0 ? gzipCode : writeError ? 1 : 0;
   // Producer command errors win over a self-test complaint about partial bytes.
   if (code !== 0 || writeError) return { stdout, stderr, code };

@@ -48,8 +48,22 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   `LAZYBRO_*` variables in the environment instead. Each platform builds on its own native runner; LazyBackup,
   its Docker image and the other CI jobs stay on Bun 1.4.5.
 
+### Security
+
+- **Database contents no longer end up in run logs** — a native PostgreSQL,
+  MySQL or MariaDB dump of a database on the LazyBackup host copied the dump
+  itself into the run log. Anyone who could open History could read it,
+  including `read_only` API tokens. Remote servers, `docker exec` dumps and
+  SQLite were not affected. Upgrading also removes the data from logs already
+  stored. Snapshots of the old database (`data.db.pre-*`) and earlier instance
+  backups may still contain it; delete the ones you do not need.
+
 ### Fixed
 
+- **A killed restore left a hidden folder next to its target** — if LazyBackup
+  was stopped by force in the middle of a folder restore on this host, the
+  half-extracted `.<name>.lazybackup-restore-*` folder stayed forever. It is now
+  removed at the next start.
 - **Selective restore could damage destination permissions/ownership or follow SSH symlinks** — selective restores of files and Docker volumes now apply a filtered tar that preserves uid/gid/mode/mtime and leaves the destination root and existing parent directories untouched (and restores the volume root/parents after extraction); hard links whose target is not selected become regular files with the target's content and metadata. SSH tree browsing, downloads and restores reject symlink path components, folder downloads use one remote tar stream instead of one exec per file, and S3-staged tree files use 0644/0755 instead of 0600. Destination metadata, index binding/removal (400 for removed runs, in-flight index cancellation) and multi-GB offset precision are covered by tests.
 - **Chunk cleanup could copy a corrupt chunk into a new pack** — before moving a chunk into a repacked pack, LazyBackup now verifies it; if the chunk is damaged the repack stops and the old packs stay untouched, instead of storing the bad chunk under a fresh valid pack hash. Run a deep Verify and Repair to salvage the healthy chunks.
 - **Restoring a folder backup whose source was a single file** no longer fails with rsync `Not a directory`: the file is written to the exact target path (its parent folder is created, an existing folder at that path is refused). Restores to S3 upload the file as the object at the target key.
