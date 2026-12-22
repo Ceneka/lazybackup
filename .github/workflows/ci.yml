@@ -149,7 +149,7 @@ jobs:
 
       - name: Smoke-test the compiled LazyBro sidecar
         working-directory: bro/desktop
-        run: bun run scripts/smoke-binary.ts src-tauri/binaries/lazybro-x86_64-unknown-linux-gnu
+        run: bun run ../scripts/smoke-binary.ts src-tauri/binaries/lazybro-x86_64-unknown-linux-gnu
 
       - name: Check Tauri shell formatting
         working-directory: bro/desktop/src-tauri
