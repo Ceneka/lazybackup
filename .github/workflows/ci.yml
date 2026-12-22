@@ -71,10 +71,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # LazyBro compiles with Bun 1.5 AOT (the app image/CI stay on 1.4.5).
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
 
       - name: Install LazyBro dependencies
         working-directory: bro
@@ -84,22 +85,13 @@ jobs:
         working-directory: bro
         run: bun test
 
-      # Unit tests run from source; this catches files the compiled binary
-      # cannot see (e.g. a runtime read next to import.meta.dir).
-      - name: Smoke-test the compiled LazyBro binary
+      # Unit tests run from source; this catches files/APIs the AOT-trimmed
+      # binary cannot see or load at runtime (UI, SQLite, age, tar/gzip, quit).
+      - name: Build and smoke-test the compiled LazyBro binary
         working-directory: bro
         run: |
-          set -euo pipefail
-          bun build --compile --outfile=/tmp/lazybro src/main.ts
-          export LAZYBRO_DATA_DIR="$(mktemp -d)" LAZYBRO_SHARE_DIR="$(mktemp -d)" LAZYBRO_PORT=47999
-          /tmp/lazybro > /tmp/lazybro.log 2>&1 &
-          for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:47999/ -o /tmp/ui.html; then break; fi
-            sleep 0.5
-          done
-          kill %1 || true
-          cat /tmp/lazybro.log
-          grep -q '<html' /tmp/ui.html
+          bun run scripts/build.ts
+          bun run scripts/smoke-binary.ts dist/lazybro-linux-x64
 
   # Type-checks the Tauri tray shell (bro/desktop). Same triggers as bro-test:
   # every PR runs it; a main push that only touches bro/** skips the whole
@@ -117,7 +109,8 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.5"
+          # Sidecar compiles with Bun 1.5 AOT (the app jobs stay on 1.4.5).
+          bun-version: "1.5.0"
 
       - name: Install Tauri Linux dependencies
         run: |
@@ -153,6 +146,10 @@ jobs:
       - name: Compile LazyBro sidecar for the host
         working-directory: bro/desktop
         run: bun run sidecar
+
+      - name: Smoke-test the compiled LazyBro sidecar
+        working-directory: bro/desktop
+        run: bun run scripts/smoke-binary.ts src-tauri/binaries/lazybro-x86_64-unknown-linux-gnu
 
       - name: Check Tauri shell formatting
         working-directory: bro/desktop/src-tauri

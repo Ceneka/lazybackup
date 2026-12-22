@@ -11,7 +11,63 @@ permissions:
   contents: read
 
 jobs:
+  # One native runner per target: Bun AOT cannot cross-compile. Each job builds
+  # with Bun 1.5 AOT + --trim, smoke-tests the real binary and uploads it.
+  compile:
+    name: Compile ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: bun-linux-x64
+            file: lazybro-linux-x64
+          - os: ubuntu-22.04-arm
+            target: bun-linux-arm64
+            file: lazybro-linux-arm64
+          - os: macos-latest
+            target: bun-darwin-arm64
+            file: lazybro-darwin-arm64
+          - os: macos-15-intel
+            target: bun-darwin-x64
+            file: lazybro-darwin-x64
+          - os: windows-latest
+            target: bun-windows-x64
+            file: lazybro-windows-x64.exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          # LazyBro binaries use Bun 1.5 AOT + trim (LazyBackup stays on 1.4.5).
+          bun-version: "1.5.0"
+      - name: Install LazyBro dependencies
+        working-directory: bro
+        run: bun install --frozen-lockfile
+      - name: Build LazyBro web UI
+        working-directory: bro
+        run: bun run build:ui
+      - name: Compile LazyBro binary (AOT + trim)
+        working-directory: bro
+        run: bun run scripts/build.ts --target ${{ matrix.target }}
+      - name: Smoke-test the compiled binary
+        working-directory: bro
+        run: bun run scripts/smoke-binary.ts dist/${{ matrix.file }}
+      - name: Upload compiled binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lazybro-bin-${{ matrix.target }}
+          path: bro/dist/${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: compile
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -20,16 +76,22 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Download compiled binaries
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          # Same Bun as the Dockerfile / ci.yml: a floating version changes the
-          # compiled-binary behavior between releases.
-          bun-version: "1.4.5"
-      - name: Install and compile
-        working-directory: bro
+          pattern: lazybro-bin-*
+          merge-multiple: true
+          path: bro/dist
+      - name: Verify all five binaries exist
         run: |
-          bun install --frozen-lockfile
-          bun run build
+          set -euo pipefail
+          for f in lazybro-linux-x64 lazybro-linux-arm64 lazybro-darwin-arm64 lazybro-darwin-x64 lazybro-windows-x64.exe; do
+            if [ ! -s "bro/dist/$f" ]; then
+              echo "::error::missing compiled binary bro/dist/$f"
+              exit 1
+            fi
+          done
+          ls -l bro/dist
       # Optional Windows code signing through the SignPath Foundation free OSS
       # program. Every step below is skipped until the maintainer sets
       # vars.SIGNPATH_ORGANIZATION_ID (secrets cannot be used in `if:`), so the

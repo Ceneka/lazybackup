@@ -29,11 +29,11 @@ permissions:
 
 jobs:
   # Tray app (bro/desktop): a Tauri 2 shell that runs the same LazyBro code as a
-  # sidecar. Each target builds on a native runner; x86_64 macOS is cross-compiled
-  # on the arm64 runner. Bundles are renamed to stable names and uploaded; the
-  # release job publishes them. The Windows NSIS installer is not code-signed yet.
-  # The updater artifacts (the bundle that the in-app updater downloads, plus its
-  # .sig) are signed with TAURI_SIGNING_PRIVATE_KEY when that secret is set.
+  # sidecar. Each target builds on a native runner (Bun AOT cannot cross-compile).
+  # Bundles are renamed to stable names and uploaded; the release job publishes
+  # them. The Windows NSIS installer is not code-signed yet. The updater artifacts
+  # (the bundle that the in-app updater downloads, plus its .sig) are signed with
+  # TAURI_SIGNING_PRIVATE_KEY when that secret is set.
   desktop:
     name: Desktop ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -57,7 +57,7 @@ jobs:
             tauri_bundles: app,dmg
             bundles: "dmg/*.dmg=LazyBro-macos-arm64.dmg"
             updater_bundles: "macos/*.app.tar.gz=LazyBro-macos-arm64.app.tar.gz macos/*.app.tar.gz.sig=LazyBro-macos-arm64.app.tar.gz.sig"
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             tauri_bundles: app,dmg
             bundles: "dmg/*.dmg=LazyBro-macos-x64.dmg"
@@ -78,7 +78,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: "1.4.5"
+          # LazyBro sidecar compiles with Bun 1.5 AOT (the app stays on 1.4.5).
+          bun-version: "1.5.0"
       - name: Install Tauri Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -110,6 +111,14 @@ jobs:
       - name: Compile LazyBro sidecar
         working-directory: bro/desktop
         run: bun run sidecar --target "$TARGET"
+      - name: Smoke-test the compiled sidecar
+        working-directory: bro/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=""
+          case "$TARGET" in *windows*) exe=".exe" ;; esac
+          bun run ../scripts/smoke-binary.ts "src-tauri/binaries/lazybro-${TARGET}${exe}"
       # Secrets cannot be used in `if:`, so the check goes through the environment.
       - name: Check updater signing key
         id: signing
