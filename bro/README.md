@@ -144,11 +144,29 @@ Once a day, LazyBro checks GitHub for a newer release (about 30 seconds after it
 
 ## Build binaries
 
+Requires Bun 1.5 or newer. The command-line binaries are compiled ahead of time
+with `--trim` (`bro/scripts/compile.ts`): no JIT, and only imported or embedded
+files are included.
+
 ```bash
+cd bro
+bun install
 bun run build
 ```
 
-Outputs go to `dist/`.
+Outputs go to `bro/dist/lazybro-<platform>-<arch>` (for example
+`lazybro-linux-x64`). By default only this machine's target is built: AOT cannot
+cross-compile. Build each target on a native runner for it and pass `--target`:
+
+```bash
+bun run build:ui
+bun run scripts/build.ts --target darwin-arm64
+```
+
+Targets: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`,
+`windows-x64` (or the `bun-…` names). A non-host target fails; `--no-aot` is a
+development-only escape hatch for a cross-compiled JIT build (releases never use
+it). Smoke-test a built binary with `bun run scripts/smoke-binary.ts <path>`.
 
 ## Web UI
 

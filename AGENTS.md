@@ -37,7 +37,7 @@ src/components/    # ui/*, page-layout, backup-config-form (From→To), connecti
 src/lib/auth/      # password hash, session cookie, isAuthorized, public-path list, permissions, CSRF/content guards
 src/lib/crypto/    # age encrypt/decrypt (streaming), key settings helpers
 src/lib/peer/      # Bro Space pairing, mailbox staging/recall, sync worker, reports, opaque store, per-peer lock
-bro/               # LazyBro outbound agent (Bun); see bro/README.md
+bro/               # LazyBro outbound agent (Bun; AOT+trim binaries via bro/scripts/compile.ts); see bro/README.md
 src/lib/backup/    # executeBackup, config-update (PUT merge), validate, restore*, encrypt-artifact, land-file, retention, storage-stats (cached)
 src/lib/dedup/     # content-defined chunker (fastcdc v1), pack store (local/SSH/S3), pack-index/pack-builder v1, manifest v2, chunk-id, land, materialize, gc+repack, manual-recovery test
 src/lib/api/       # resource-in-use, redact (strip secrets), method-allow (405 map)
@@ -160,7 +160,7 @@ docker compose up -d
 
 **End-to-end suite:** not in this repo. It is a separate repository checked out next to this one as `../lb-test-suite` (no GitHub remote yet). It builds a LazyBackup checkout and drives two real instances (`lb`, `lb-peer` for Bro Space), a real LazyBro client built from `bro/`, headless Chromium for UI checks, plus SSH, MinIO, Postgres, MariaDB and Docker-in-Docker, checking restored content byte for byte. Run it before calling a user-facing change verified: `cd ../lb-test-suite && LB_SOURCE=<this checkout> bin/lbt all` (about 12 min plus the image builds; `bin/lbt test tests/<file>` for one scenario, `LBT_KEEP=1` to keep the environment). New features get a scenario there; see its README ("Adding a scenario").
 
-CI publishes GHCR on `v*` tags only (`:latest` + `:vX.Y.Z`; amd64 and arm64 native, then a manifest — not on `main`). Docs/`LICENSE`/`landing` are skipped via `paths-ignore`; LazyBro has its own `bro-test` job. Startup: SQLite pragmas + pre-migration snapshot + migrate + fail interrupted runs + cron + storage warm via instrumentation. Healthcheck: `GET /api/health`.
+CI publishes GHCR on `v*` tags only (`:latest` + `:vX.Y.Z`; amd64 and arm64 native, then a manifest — not on `main`). Docs/`LICENSE`/`landing` are skipped via `paths-ignore`; LazyBro has its own `bro-test` job. LazyBro (`bro/` and its Tauri sidecar) compiles with **Bun 1.5.0 AOT + `--trim`** (`bro/scripts/compile.ts`, `build --compile --aot --trim`) on a native runner per target — AOT cannot cross-compile, so `publish-lazybro.yml` has a `compile` matrix and `lazybro-desktop.yml` uses `macos-15-intel` for x64; `--no-aot` is a development-only escape hatch. LazyBackup, its Dockerfile and the other CI jobs stay on Bun 1.4.5. `bro/scripts/smoke-binary.ts <path>` is the cross-platform binary smoke (UI, API, SQLite, age key file, own backup/restore tar+gzip+age against a fake host, `/api/quit`). Startup: SQLite pragmas + pre-migration snapshot + migrate + fail interrupted runs + cron + storage warm via instrumentation. Healthcheck: `GET /api/health`.
 
 ## Conventions
 

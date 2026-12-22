@@ -11,6 +11,15 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- **LazyBro binaries are compiled ahead of time with Bun 1.5** — the released
+  command-line binaries and the desktop app's bundled agent now use Bun's AOT
+  compiler with `--trim` instead of a JIT build (for example Linux x64 drops
+  from ~105 MiB to ~57 MiB and starts in ~16 ms instead of ~95 ms), with no
+  behaviour change. Each platform builds on its own native runner; LazyBackup,
+  its Docker image and the other CI jobs stay on Bun 1.4.5.
+
 ## [0.9.1] - 2026-12-19
 
 ### Added
