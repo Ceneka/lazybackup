@@ -14,6 +14,12 @@ The sender keeps a local catalog of the indexes and manifests it uploaded (never
 
 The hash is computed by the friend's app. This detects disk failures and lost objects, not a friend (or app) that lies; only a restore proves the data.
 
+## Instance recovery kit
+
+If you store a LazyBackup **instance backup** (with its required archive passphrase) on a Bro Space friend, you can rebuild a lost instance from that copy. On a locked instance (app password or passkey), open the friend's card in **Settings → Bro Space → Recovery kit** and confirm with your password or a passkey step-up. The kit starts with `lbrk1.` and contains the peer token needed to recreate that friend link, so keep it secret and store it together with the archive passphrase. Older pairs may first rotate the peer token and wait for the friend's LazyBro to pick it up before the kit is shown.
+
+On a **fresh install** (no friends, no backup configs), open `/recover`, paste the kit and wait for the friend's LazyBro to report its stored instance archives while this instance is reachable at the same address as before. Choose an archive (`lazybackup-instance-<timestamp>.tar.gz.age`) and fetch it (the friend's app uploads it; waiting can take up to 24 h while they are offline), then enter the archive passphrase. LazyBackup validates the archive, stages only the database (`data.db` plus any `-wal`/`-shm` sidecars) next to the live data file, and swaps it in on the next restart while keeping the previous database as `data.db.pre-restore-<timestamp>*`. Log in with the old app password and check your backups and friends. Limits: `/recover` refuses a non-fresh instance, needs the friend's app online at some point and the archive passphrase, and does not include key files that were referenced only by path (same as instance backups).
+
 ## LazyBro
 
 See [`bro/README.md`](../bro/README.md). Your friend installs LazyBro, pastes your invite, picks a folder, and leaves it running. If they’re offline for a bit, that’s fine — backups still succeed and catch up later.
