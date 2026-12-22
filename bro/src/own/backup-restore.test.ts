@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { createHash } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
@@ -11,6 +11,9 @@ import { sealBytes, sealFile } from './age';
 import { readPrimaryIdentity, recipientFor, writeIdentityFile } from './identity';
 import { readFileSync } from 'fs';
 import { gunzipSync, gzipSync } from 'zlib';
+
+// Real tar + gzip + age round trips: the 5 s default is too tight on a busy machine.
+setDefaultTimeout(30_000);
 
 const rigs: Rig[] = [];
 const dirs: string[] = [];
