@@ -335,3 +335,33 @@ export class RemoteExecPermissionError extends Error {
     this.name = 'RemoteExecPermissionError'
   }
 }
+
+export const RESTORE_TEST_IMAGE_DENIED =
+  'API tokens need the remote_exec permission to set a restore test image. The image runs containers on this host or the source server. Create a token with “Allow remote command execution” (or use a browser session).'
+
+/**
+ * A restore test image runs containers (arbitrary local/remote code), so
+ * setting or changing a non-empty image needs remote_exec. Clearing it or
+ * leaving it unchanged does not.
+ */
+export function restoreTestImageChangeRequiresRemoteExec(
+  incoming: string | null | undefined,
+  existing?: string | null
+): boolean {
+  if (incoming === undefined) return false
+  const next = (incoming ?? '').trim()
+  if (!next) return false
+  const prev = (existing ?? '').trim()
+  return next !== prev
+}
+
+export function assertCanSetRestoreTestImage(
+  auth: AuthPermissionView,
+  incoming: string | null | undefined,
+  existing?: string | null
+): void {
+  if (!restoreTestImageChangeRequiresRemoteExec(incoming, existing)) return
+  if (!authAllowsRemoteExec(auth)) {
+    throw new RemoteExecPermissionError(RESTORE_TEST_IMAGE_DENIED)
+  }
+}

@@ -12,6 +12,7 @@ import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { assertValidSqlitePath } from '@/lib/database';
 import { LINKED_COPY_SCHEDULE, LINKED_COPY_SOURCE_PATH } from './linked-copy';
 import { dedupDestinationPathIssue } from '@/lib/dedup/destination-path';
+import { isValidRestoreTestImage } from './restore-test/image';
 import { defaultEnableDedup } from './dedup-default';
 import { z } from 'zod';
 
@@ -111,6 +112,32 @@ const backupConfigFields = {
       z.coerce.number().int().min(1).max(10080).nullable()
     )
     .optional(),
+  /** Scheduled restore test interval in days (null/0 = off; 1–365). */
+  restoreTestIntervalDays: z
+    .preprocess(
+      (v) => (v === null || v === '' ? null : v),
+      z.coerce.number().int().min(0).max(365).nullable()
+    )
+    .optional(),
+  /** Optional Docker image for the disposable database restore test. */
+  restoreTestImage: z
+    .preprocess(
+      (v) =>
+        typeof v === 'string' && v.trim() === ''
+          ? null
+          : typeof v === 'string'
+            ? v.trim()
+            : v,
+      z
+        .string()
+        .max(512)
+        .refine((value) => isValidRestoreTestImage(value), {
+          message:
+            'Invalid Docker image reference (use name[:tag] or name@sha256:…)',
+        })
+        .nullable()
+    )
+    .optional(),
   enableVersioning: z.boolean(),
   versionsToKeep: z.coerce.number().min(1).max(100).nullable().optional(),
   /** 'count' keeps the newest N; 'gfs' keeps newest per day/week/month. */
@@ -201,6 +228,8 @@ const backupConfigObjectSchema = z.object({
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
   bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
   runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
+  restoreTestIntervalDays: backupConfigFields.restoreTestIntervalDays.default(null),
+  restoreTestImage: backupConfigFields.restoreTestImage.default(null),
   ...retentionPolicyFields,
 });
 
@@ -526,6 +555,8 @@ export const backupConfigSchema = backupConfigObjectSchema
       return {
         ...data,
         copyOfConfigId: data.copyOfConfigId!.trim(),
+        restoreTestIntervalDays: data.restoreTestIntervalDays ?? null,
+        restoreTestImage: data.restoreTestImage ?? null,
         sourceKind: 'local' as const,
         sourceType: 'path' as const,
         sourcePath: LINKED_COPY_SOURCE_PATH,
@@ -557,6 +588,8 @@ export const backupConfigSchema = backupConfigObjectSchema
     }
     return {
       ...data,
+      restoreTestIntervalDays: data.restoreTestIntervalDays ?? null,
+      restoreTestImage: data.restoreTestImage ?? null,
       copyOfConfigId: null,
       schedule: data.schedule!,
       sourceKind: isInstance ? ('local' as const) : isGit ? ('git' as const) : data.sourceKind,

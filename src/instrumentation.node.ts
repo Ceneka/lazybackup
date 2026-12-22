@@ -85,6 +85,26 @@ export async function registerNode(): Promise<void> {
     );
   }
 
+  // Restore tests also run in this process: fail leftover `running` rows.
+  // Containers/temp dirs from a crash are cleaned right after the temp sweep
+  // below (labeled for this instance only).
+  // (markInterruptedVerifyRuns already covered all verify_runs kinds.)
+
+  // Crash-clean stale restore-test containers (label = this instance only).
+  try {
+    const { cleanupLocalRestoreTestContainers } = await import(
+      './lib/backup/restore-test/command'
+    );
+    const removedContainers = await cleanupLocalRestoreTestContainers();
+    if (removedContainers > 0) {
+      console.log(
+        `🧹 Removed ${removedContainers} stale restore-test container(s)`
+      );
+    }
+  } catch (error) {
+    console.warn('Failed to clean stale restore-test containers:', error);
+  }
+
   // SSH keys generated in server/Git forms but never used are swept hourly.
   const { startProvisionalKeySweeper } = await import('./lib/ssh/provisional-keys');
   startProvisionalKeySweeper();

@@ -162,9 +162,9 @@ async function insertVerifyRun(
   values: {
     id: string;
     configId: string;
-    kind?: 'verify' | 'repair';
+    kind?: 'verify' | 'repair' | 'restore_test';
     readData?: boolean;
-    status?: 'running' | 'waiting' | 'ok' | 'problems' | 'failed';
+    status?: 'running' | 'waiting' | 'ok' | 'problems' | 'failed' | 'unavailable';
     daysOld?: number;
   }
 ) {
@@ -581,6 +581,49 @@ describe('runMaintenancePass - verify runs', () => {
     expect(remaining).not.toContain('r-01');
     expect(remaining).not.toContain('r-00');
     expect(remaining).toHaveLength(22);
+  });
+
+  test('keeps the latest restore test and latest successful restore test per config', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    for (let index = 0; index < 22; index += 1) {
+      await insertVerifyRun(database, {
+        id: `rt-${String(index).padStart(2, '0')}`,
+        configId: 'cfg-1',
+        kind: 'restore_test',
+        status: 'failed',
+        daysOld: 100 - index,
+      });
+    }
+    // Latest restore test failed, latest successful one is older than the top 20.
+    await insertVerifyRun(database, {
+      id: 'restore-latest-failed',
+      configId: 'cfg-1',
+      kind: 'restore_test',
+      status: 'failed',
+      daysOld: 1,
+    });
+    await insertVerifyRun(database, {
+      id: 'restore-old-ok',
+      configId: 'cfg-1',
+      kind: 'restore_test',
+      status: 'ok',
+      daysOld: 300,
+    });
+    await insertVerifyRun(database, {
+      id: 'restore-unavailable-old',
+      configId: 'cfg-1',
+      kind: 'restore_test',
+      status: 'unavailable',
+      daysOld: 500,
+    });
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+    const remaining = await remainingVerifyIds(database);
+    expect(remaining).toContain('restore-latest-failed');
+    expect(remaining).toContain('restore-old-ok');
+    expect(remaining).not.toContain('restore-unavailable-old');
+    expect(result.deletedVerifyRuns).toBeGreaterThan(0);
   });
 
   test('never deletes running or waiting rows', async () => {

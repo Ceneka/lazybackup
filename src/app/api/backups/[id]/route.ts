@@ -4,6 +4,7 @@ import {
   assertCanBackUpLocalSource,
   assertCanRetargetLifecycleCommands,
   assertCanSetLifecycleCommands,
+  assertCanSetRestoreTestImage,
   resolveAuth,
 } from '@/lib/auth';
 import {
@@ -176,6 +177,7 @@ export async function PUT(
     await assertParentCanKeepCopies({ id, destinationKind: candidate.destinationKind });
 
     assertCanSetLifecycleCommands(auth, input, existing);
+    assertCanSetRestoreTestImage(auth, input.restoreTestImage, existing.restoreTestImage);
     assertCanBackUpLocalSource(
       auth,
       localSourceChangeRequiresRemoteExec({ previous: existing, next: candidate })

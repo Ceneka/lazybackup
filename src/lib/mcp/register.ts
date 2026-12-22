@@ -387,6 +387,28 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
     )
 
     server.registerTool(
+      'test_restore',
+      {
+        title: 'Restore test',
+        description:
+          'Restore a backup run into a disposable target and check that it actually loads (database dumps load into a temporary container, archives extract to a temp dir, Git mirrors run git fsck, path trees are sampled and counted). Never writes to the source, destination, database or volume. Waits by default; pass wait=false to return {verifyId, status:"running"} and follow get_verification. Not available for read_only tokens.',
+        inputSchema: z.object({
+          id: z.string().describe('Backup config id'),
+          historyId: z
+            .string()
+            .optional()
+            .describe('Specific successful history run to test (default: latest successful run)'),
+          wait: z
+            .boolean()
+            .optional()
+            .describe('Wait for the restore test to finish (default true).'),
+        }),
+      },
+      async ({ id, historyId, wait }) =>
+        ops.testRestoreOp(c, id, historyId ?? null, wait !== false)
+    )
+
+    server.registerTool(
       'repair_backup',
       {
         title: 'Repair deduplicated storage',

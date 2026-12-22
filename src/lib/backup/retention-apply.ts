@@ -27,6 +27,7 @@ import {
 import { cleanupRemoteOldFiles } from '@/lib/ssh/ephemeral';
 import type { SshSession } from '@/lib/ssh/session';
 import { expandLocalPath } from './local-paths';
+import { waitForActiveRestoreTests } from './concurrent-run';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import {
@@ -402,6 +403,9 @@ export async function applyDestinationRetention(options: {
     pruneVersions && versionRetention.mode === 'gfs' ? await getAppTimezone() : undefined;
 
   try {
+    // A restore test reads the latest artifact; let it finish before retention
+    // or chunk GC deletes old versions. The backup waits, never fails.
+    await waitForActiveRestoreTests(config.id);
     if (destinationKind === 'local' && options.localDestination) {
       if (pruneVersions) {
         const baseDir = path.dirname(options.localDestination);
