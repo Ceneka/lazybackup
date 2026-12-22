@@ -13,7 +13,7 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ### Added
 
-- **Verify deduplicated storage** — a read-only **Verify** action on the backup page, MCP `verify_backup`, and `GET /api/backups/:id/verify` check a deduplicated destination without restoring it. The quick check parses every manifest (matching its SHA-256 against the run history when present), decrypts and parses every pack index, checks pack sizes and confirms every referenced chunk resolves to an existing pack; `readData=1` (deep check) also reads every pack once and verifies its SHA-256 and every chunk blob (unencrypted chunks must match their plaintext SHA-256 id, encrypted chunks must pass age authentication and decompress). Missing or corrupt live data is an error; orphan packs/indexes and unreferenced packs are warnings. Verification never changes the destination; Bro Space peer destinations are not supported yet, and it reports problems without repairing them. See `docs/dedup-trust.md` for the trust model and comparison with restic, Borg, Kopia, Duplicacy and Duplicati.
+- **Verify and repair deduplicated storage** — verify deduplicated backups in the background from the backup page, MCP (`verify_backup`, `repair_backup`, `get_verification`) or the API. A quick check confirms manifests, indexes and chunk locations; a deep check also reads every pack and verifies every chunk. Checks can be scheduled (quick weekly by default, deep opt-in under Settings → Data & maintenance), cancelled, send the failure webhook once per new set of problems, show in Status, metrics and History (Damaged badge), and run automatically after a backup when damaged runs exist. **Repair** salvages healthy chunks from damaged packs and drops damaged indexes so the next backup re-uploads missing data; it does not invent data. Both work on local, SSH, S3 and Bro Space (the friend checks its own disk; its app must be updated).
 - **Upload verification for deduplicated S3 and SSH stores** — S3 pack/index/manifest uploads are now HEAD-checked for size even when the provider accepts the checksum header (write-only credentials that cannot HEAD are tolerated), and SSH uploads verify the temp file's byte size and (when the remote has `sha256sum` or `shasum -a 256`) its SHA-256 before the atomic rename, so a truncated or corrupted upload fails the run before the manifest is written. Local pack/index/manifest writes also sync the parent directory after the atomic rename.
 
 ### Changed
@@ -38,6 +38,7 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ### Fixed
 
+- **Chunk cleanup could copy a corrupt chunk into a new pack** — before moving a chunk into a repacked pack, LazyBackup now verifies it; if the chunk is damaged the repack stops and the old packs stay untouched, instead of storing the bad chunk under a fresh valid pack hash. Run a deep Verify and Repair to salvage the healthy chunks.
 - **Restoring a folder backup whose source was a single file** no longer fails with rsync `Not a directory`: the file is written to the exact target path (its parent folder is created, an existing folder at that path is refused). Restores to S3 upload the file as the object at the target key.
 
 ## [0.9.1] - 2026-12-19

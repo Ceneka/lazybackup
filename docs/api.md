@@ -17,25 +17,70 @@ Unknown `/api/*` paths return JSON `404 { error }`. Unsupported methods on **sta
 `405 { error }` with an `Allow` header, and `OPTIONS` returns `204` + `Allow`; routes with dynamic
 segments keep Next.js's default empty `405`.
 
-## Verify deduplicated storage
+## Verify and repair deduplicated storage
 
-`GET /api/backups/:id/verify` is read-only (allowed for `read_only` tokens)
-and checks the backup's deduplicated destination without restoring it. It
-returns `{ supported, reason?, destinationKind, readData, checkedAt,
-expectedManifests, ignoredHistoryRuns, result }` where `result` is `null` when
-unsupported (no dedup history and dedup off, or a Bro Space peer destination).
-`result` carries `{ ok, readData, label, manifests: { count, references },
-indexes: { count }, packs: { count, bytes, orphans }, chunks: { live, missing },
-issues, errorCount, warningCount }`; each issue is `{ severity: "error" |
-"warning", code, message, object?, count?, examples? }`. The quick check parses
-every manifest (checking its SHA-256 against the run history when a live dedup
-run exists under the destination base), decrypts/parses every index, checks
-pack sizes and confirms every referenced chunk resolves. `?readData=1` also
-reads every pack once and verifies its SHA-256 and every chunk blob. Errors
-mean missing/corrupt live data or invalid metadata; orphan packs/indexes and
+Verification and repair run as background jobs (`kind` `verify` or `repair`,
+status `running` / `waiting` / `ok` / `problems` / `failed`). Quick checks
+verify manifests (including SHA-256 against the run history when a live dedup
+run exists under the destination base), decrypt and parse every index, check
+pack sizes and confirm every referenced chunk resolves; they also re-read
+packs previously reported damaged. Deep checks (`readData: true`) additionally
+read every pack once, verify `sha256(pack bytes) == packId` and decode every
+chunk blob (unencrypted: plaintext SHA-256 id; encrypted: age AEAD + gzip).
+Issues are `{ severity: "error" | "warning", code, message, object?, count?,
+examples? }`; missing/corrupt live data is an error, orphan packs/indexes and
 unreferenced packs are warnings. Verification never writes to the destination
 (remote index/manifest caches may self-heal). Encrypted stores need the age
 identities in the vault.
+
+- `GET /api/backups/:id/verify` — read-only summary (allowed for `read_only`
+  tokens): `{ runs, running, lastOk, lastDeepOk }`. `runs` are the newest 20
+  verify/repair rows without logs or full damage lists; `running` is the live
+  or `waiting` check snapshot with progress/phase when one exists.
+- `POST /api/backups/:id/verify` — body `{ readData?: boolean, wait?:
+  boolean }`. Starts a job and returns `202 { verifyId, status: "running" }`,
+  or waits and returns the finished run row with `wait: true`. Missing backup
+  → 404; unsupported destination/config → 400; another verify/repair job of
+  that configuration or a running backup of it → 409. Quick checks are allowed
+  for `read_only` tokens; `readData: true` (deep) is refused with 403 for them.
+- `POST /api/backups/:id/repair` — body `{ confirm: true }`; returns `202
+  { verifyId }` for the repair job. Missing `confirm: true` → 400; no finished
+  verification, no repairable damage, or a running backup, restore, linked
+  copy or other verify/repair job of that configuration → 409; `read_only`
+  tokens → 403. Requires write access and writes an audit entry (`repair_backup`).
+  Repair re-checks candidate packs, salvages healthy chunks into new packs and
+  deletes damaged indexes (packs stay for GC); peer repair re-uploads good
+  catalog indexes/manifests, drops damaged packs on the friend and only forgets
+  missing packs locally. The repair
+  run's result is `{ repair, verify }` where `verify` is the follow-up quick
+  check.
+- `GET /api/verifications/:id` — one run including its capped `logOutput` and
+  parsed `result`; while running it returns the live log (`liveLog: true`,
+  `livePhase`) and progress. `POST /api/verifications/:id/cancel` stops a run
+  active in this process (`200 { cancelled: true }`; waiting mailbox checks are
+  cancelled atomically). `404` when not active here/not found, `409` when
+  already finished.
+
+A verify result is `{ destinationKind, checkedAt, expectedManifests,
+ignoredHistoryRuns, ok, readData, label, manifests: { count, references },
+indexes: { count }, packs: { count, bytes, orphans }, chunks: { live,
+missing }, issues, errorCount, warningCount, damage }`, where `damage` is
+`{ packs, indexes, truncated, manifests: [{ relPath, missingChunks,
+damagedChunks }] }`. `triggeredBy` is `session`, `mcp`, an API token name,
+`schedule` or `after-run`. History rows expose `artifactDamage`
+(`{ missingChunks, damagedChunks, verifyRunId, detectedAt }` or null; null once
+the artifact is removed).
+
+**Bro Space peers** are supported. Metadata is checked from the sender catalog;
+the friend's app inspects its own disk (existence/size always, SHA-256 for deep
+checks or known-damaged packs), so a deep check transfers no backup data.
+Mailbox peers leave the run `waiting` until the friend syncs (it survives
+restarts and expires after 7 days as failed without a webhook); direct peers
+answer during the request (`POST /api/peers/store/check`). A mailbox peer must
+announce the `object-check` feature in its ping (`POST /api/peers/agent/ping`),
+otherwise the check fails with a clear update message. The friend computes the
+hash: this detects disk failures and lost objects, not a lying friend or app;
+only a restore proves the data.
 
 ## Retention preview
 
@@ -122,11 +167,13 @@ indexes under `<destination base>/.lazybackup-chunks/`. Restore and
 materialize the original `.tar.gz` / `.sql.gz` / `.sqlite.gz` from the chunks
 (a download of an encrypted backup returns `<archive>.age`). For Bro Space a
 run is delivered only once every tracked pack, index and manifest object is
-ACKed (pending runs show `mailboxPending`), and restore from a peer is not
-implemented yet. The `artifactSha256` in history is the SHA-256 of the
-manifest bytes. Linked copies treat a manifest as an archive and can dedup on
-their own destination. Format, manifest fields, GC and the manual recovery
-recipe are documented in [Deduplicated storage](./dedup.md).
+ACKed (pending runs show `mailboxPending`), and restores recall whole packs
+from the peer when they are not ready (see [Bro Space](./bro-space.md)). The
+`artifactSha256` in history is the SHA-256 of the manifest bytes. Linked copies
+treat a manifest as an archive and can dedup on their own destination. Verify
+and repair work on local, SSH, S3 and Bro Space destinations. Format, manifest
+fields, GC and the manual recovery recipe are documented in [Deduplicated
+storage](./dedup.md).
 
 ## Backup command hooks
 

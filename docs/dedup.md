@@ -15,18 +15,22 @@ archive there).
 
 Restore and download rebuild the original `.sql.gz`/`.sqlite.gz`/`.tar.gz`
 archive transparently, so the rest of LazyBackup (restore targets, retargeting,
-versioning, history) works unchanged. A read-only **Verify** check inspects the
-store without restoring it (see [Verifying a store](#verifying-a-store)); for
-the threat model and how the design compares with restic, Borg, Kopia and
-others see [Trust model and comparison](./dedup-trust.md).
+versioning, history) works unchanged. **Verify** inspects the store as a
+background or scheduled job without restoring it and **Repair** salvages intact
+data from damaged packs so the next backup can re-upload the rest (see
+[Verifying a store](#verifying-a-store) and
+[Repairing a store](#repairing-a-store)); for the threat model and how the
+design compares with restic, Borg, Kopia and others see
+[Trust model and comparison](./dedup-trust.md).
 
 ## Scope
 
 - **Destinations:** this host (local), SSH servers, S3 and Bro Space peers.
   **Not** LazyBackup instance backups. Bro Space destinations are always
   encrypted; their packs, indexes and manifest are staged/uploaded as separate
-  peer objects with sender-side delivery tracking, whole-pack recall restore
-  and tombstone-based chunk GC (see [Bro Space destinations](#bro-space-destinations)).
+  peer objects with sender-side delivery tracking, whole-pack recall restore,
+  tombstone-based chunk GC, and Verify/Repair where the friend checks its own
+  disk (see [Bro Space destinations](#bro-space-destinations)).
 - **Sources:** Docker volumes, database dumps, Git mirrors and path backups. A
   path backup with dedup is packed as a single `.tar.gz` archive before
   chunking, so it is no longer a browsable/rsync mirror at the destination
@@ -406,9 +410,12 @@ consolidate packs:
   packs of the same encryption mode exist. Plain and age-encrypted blobs are
   never mixed in one pack.
 - **Repack:** canonical live blobs are read with range reads (contiguous ranges
-  merged) and copied as-is into new packs — an encrypted blob is already a
-  self-contained age file, so there is no decrypt/re-encrypt — using the same
-  pack builder, target (16 MiB) and naming as landing. New indexes are
+  merged), verified (plaintext chunk hash or age AEAD + gzip member) and
+  copied as-is into new packs — an encrypted blob is already a self-contained
+  age file, so there is no decrypt/re-encrypt — using the same pack builder,
+  target (16 MiB) and naming as landing. A corrupt chunk aborts the whole
+  repack (logged in `repackSkippedReason`; old packs are left untouched)
+  instead of entering a new pack under a fresh valid hash. New indexes are
   age-encrypted to the current vault recipients for encrypted stores. At most
   `repackMaxReadBytes` (default 256 MiB) of pack data is read/re-written per GC
   run; `repack: false` disables repack and consolidation entirely. Recipients
@@ -432,19 +439,23 @@ are gone.
 ## Bro Space destinations
 
 Deduplicated storage works on Bro Space peers with the normal mailbox/direct
-protocols and no receiver changes: each run stages (mailbox) or uploads
-(direct) its packs, one index per pack and the manifest as separate objects
-under `<destinationPath>/.lazybackup-chunks/` and the version folder. A typical
-daily run adds about 3 objects (one pack, its index, the manifest).
+protocols; backup and restore need no receiver changes. Each run stages
+(mailbox) or uploads (direct) its packs, one index per pack and the manifest as
+separate objects under `<destinationPath>/.lazybackup-chunks/` and the version
+folder. A typical daily run adds about 3 objects (one pack, its index, the
+manifest). Verify needs a friend app that supports object checks (see
+[Verifying a store](#verifying-a-store)).
 
 - **Catalog:** the sender keeps `<BACKUP_STORAGE_PATH>/peers-dedup/<peerId>/<sha256(base)[0..16]>/`
   with copies of every index and manifest uploaded to that peer destination
   (never pack data). Pack indexes/manifests are read from there for landing,
   restore and GC; the catalog is removed with the peer and a removed manifest's
   copy is dropped with its version/history/config deletion.
-- **Delivery:** every staged/uploaded object is recorded in `peer_run_objects` for
-  the run. A mailbox run stays `mailboxPending` (delivery state `waiting`) and
-  fires the success ping only once every pack, index and manifest has been
+- **Delivery:** every staged/uploaded object is recorded in `peer_run_objects`
+  before it touches the mailbox or peer, so an interrupted run's objects are
+  tracked and removed by failed-run cleanup (unacknowledged direct uploads
+  included). A mailbox run stays `mailboxPending` (delivery state `waiting`)
+  and fires the success ping only once every pack, index and manifest has been
   verified and ACKed (in any order). History detail exposes
   `deliveryProgress: { delivered, total }` while waiting, and `GET /api/peers`
   counts pending runs (one dedup run is one pending backup, however many
@@ -483,6 +494,23 @@ daily run adds about 3 objects (one pack, its index, the manifest).
   end-of-archive marker, unchanged directory headers, unchanged files) keep the
   oldest pack holding them alive, so dead data sharing those packs is not
   reclaimed on the peer.
+- **Verify and repair:** Verify reads the sender catalog (manifests and parsed
+  indexes) against live history manifests, then asks the friend's app to
+  inspect each delivered object on its disk: existence and size for a quick
+  check, plus SHA-256 for a deep check or packs already known damaged. Mailbox
+  peers receive checks through `work` and answer `POST /api/peers/agent/check`;
+  direct peers use `POST /api/peers/store/check` synchronously. Only results
+  cross the link, never backup data. The friend's app must announce
+  `object-check` in its status ping (direct peers fail with the same clear
+  update message if the endpoint is missing). Repair on a peer re-uploads a
+  lost/damaged index or manifest from a good local catalog copy, deletes or
+  tombstones damaged packs and their indexes on the friend (skipping anything
+  under an open recall), and for a pack missing there only drops the local
+  catalog index so a disk that was not mounted can bring it back; nothing is
+  deleted on the friend for a missing pack. The next backup uploads the lost
+  chunks again. The hash is computed by the friend's program: this catches disk
+  failures and lost objects, not a lying friend or app; only a restore proves
+  the data.
 
 ## Operational notes
 
@@ -630,49 +658,94 @@ daily run adds about 3 objects (one pack, its index, the manifest).
 - **Integrity at rest:** a blob corrupted or swapped at the destination is
   detected when a restore reads that chunk, not when a later backup reuses its
   id. Run **Verify** (quick or deep) from the backup page, MCP
-  `verify_backup`, or `GET /api/backups/:id/verify?readData=1` to check the
-  whole store before a restore needs it; deep verification reads every pack
-  once and checks its SHA-256 and every chunk blob. Schedule periodic test
-  restores too (Status warns when the last successful restore is older than
-  90 days).
+  `verify_backup`, `POST /api/backups/:id/verify`, or on the schedule in
+  Settings → Data & maintenance (quick weekly by default, deep opt-in) to check
+  the whole store before a restore needs it; deep verification reads every pack
+  once and checks its SHA-256 and every chunk blob. Verify marks affected runs
+  **Damaged** in History; **Repair** salvages healthy chunks and lets the next
+  backup re-upload what was lost. Schedule periodic test restores too (Status
+  warns when the last successful restore is older than 90 days).
 
 ## Verifying a store
 
-**Verify** is a read-only integrity check of a deduplicated destination. It is
-available from the **Verify** button on the backup page, the MCP tool
-`verify_backup` (allowed for `read_only` API tokens), and
-`GET /api/backups/:id/verify` (`?readData=1` for the deep check). It never
-deletes or rewrites destination objects; the local index/manifest caches may
-self-heal as usual.
+**Verify** is an integrity check of a deduplicated destination. It runs as a
+background job: start it from the **Verify** button on the backup page, the
+MCP tool `verify_backup` (waits by default; `wait: false` returns
+`{ verifyId, status: "running" }`), or `POST /api/backups/:id/verify` (body
+`{ readData?: boolean, wait?: boolean }`; returns `202 { verifyId, status:
+"running" }`, or the finished row with `wait: true`). Jobs are recorded in
+`verify_runs`; follow one with `GET /api/verifications/:id` (live log and
+progress while running) and stop it with `POST /api/verifications/:id/cancel`.
+Verification is read-only to the destination; the local index/manifest caches
+may self-heal as usual.
 
 - **Quick check** (default): lists manifests, packs and indexes; verifies every
   manifest parses, its `store` field matches its location, its sealed metadata
   decrypts when encrypted, and its SHA-256 matches the run history
   (`artifactSha256`) when a live dedup run exists under the current destination
   base; reports history manifests missing from the destination;
-  decrypts/parses every index (including `.idx.age`), checks its
-  `packSize` against the listed pack, and confirms every chunk referenced by
-  any manifest resolves to an existing pack. It reads metadata and indexes
-  only, not pack data.
-- **Deep check** (`readData=1`): everything above, plus reads every pack once
-  and checks `sha256(pack bytes) == packId`; then decodes every chunk blob its
-  indexes describe: unencrypted blobs must decompress and match their plaintext
-  SHA-256 chunk id; encrypted blobs must pass age AEAD and decompress to a
-  valid gzip member. It catches bit rot, truncation, swapped blobs, tampered
-  plain indexes and tampered manifests before a restore is attempted. It does
-  not recompute each manifest's `contentSha256` (restores do) and does not
-  repair anything.
+  decrypts/parses every index (including `.idx.age`), checks its `packSize`
+  against the listed pack, and confirms every chunk referenced by any manifest
+  resolves to an existing pack. It reads metadata and indexes only, plus the
+  packs a previous finished check already found damaged, so known damage stays
+  visible until it is repaired. It cannot see a byte changed in place inside a
+  pack of the same size; a deep check can.
+- **Deep check** (`readData=true`): everything above, plus reads every pack
+  once and checks `sha256(pack bytes) == packId`; then decodes every chunk blob
+  its indexes describe: unencrypted blobs must decompress and match their
+  plaintext SHA-256 chunk id; encrypted blobs must pass age AEAD and decompress
+  to a valid gzip member. It catches bit rot, truncation, swapped blobs,
+  tampered plain indexes and tampered manifests before a restore is attempted.
+  It does not recompute each manifest's `contentSha256` (restores do) and does
+  not rebuild lost data.
 - **Report:** `ok` is false when any error is found; issues carry `severity`
   (`error` / `warning`), a `code`, a message and a few examples. Missing or
   corrupt live data, unreadable/invalid manifests or indexes, manifest hash
   mismatches and missing history manifests are errors. Orphan packs (no index),
   indexes whose pack is missing, and packs not referenced by any manifest are
-  warnings (GC cleans them after the grace period).
+  warnings (GC cleans them after the grace period). `result.damage` lists the
+  damaged packs and indexes (each confirmed by a second read where applicable)
+  and the affected manifests with their missing/damaged chunk counts. Runs
+  whose manifest cannot be restored as the store stands are marked **Damaged**
+  in History (`backup_history.artifact_damage`).
 - **Encrypted stores** need age identities from the vault to decrypt indexes
   and chunk blobs; a missing identity is reported as `identities-missing`.
-- **Bro Space peers** are not supported by Verify yet (their manifests/indexes
-  live in the sender catalog and packs are fetched on demand); a restore still
-  verifies every pack and chunk it pulls.
+- **Scheduling:** Settings → Data & maintenance → Deduplicated storage checks
+  has `dedupVerifyIntervalDays` (quick, default 7, 0 = off) and
+  `dedupDeepVerifyIntervalDays` (deep, default 0 = off, max 365). The first
+  tick runs 15 minutes after startup, then hourly; at most 2 checks/repairs run
+  at once, and extra due backups wait for the next tick. A config must have a
+  successful run; a deep check satisfies the quick schedule. A failed attempt
+  waits 24 hours before the next scheduled one. Manual checks return 409 while a
+  backup of that config is running or another verify/repair job of it is
+  active; a scheduled check that overlaps a backup waits and redoes its
+  metadata pass. A clean read or a repair clears damaged markers; after a
+  successful backup, if any run of that config is still marked damaged, a
+  quick check starts automatically (`after-run`) to clear the runs the new
+  backup healed.
+- **Bro Space peers:** metadata comes from the sender catalog and live history
+  manifests; the friend's app inspects its own disk (exists, size, and SHA-256
+  for deep checks or packs already known damaged), so a deep check transfers
+  no backup data. A mailbox check moves the run to `waiting` until the friend
+  syncs; the row survives restarts and expires after 7 days (failed, no
+  webhook). A direct peer answers during the request. The friend's app must
+  support object checks (it announces `object-check` in its ping); an older
+  app gets a clear error asking to update. Files still waiting for delivery
+  are skipped with a `peer-not-delivered` warning. The hash is computed by the
+  friend's program: this detects disk failures and lost objects, not a friend
+  or app that lies; only a restore proves the data.
+- **Access and notifications:** `read_only` API tokens may start quick checks
+  and read verification runs; deep checks (`readData=true`) and Repair are 403
+  for `read_only`. The failure webhook sends `backup.verify_failed` when a
+  check (or a repair's follow-up check) finishes with problems and the damage
+  differs from the previous finished check; repeating the same damage does not
+  re-alert. A scheduled check that keeps failing to complete alerts once after
+  no completed check of that kind landed for 3× its interval. Status shows a
+  check for problem backups and for old unchecked deduplicated backups when
+  scheduling is off; Prometheus exports `lazybackup_dedup_verify_problems` and
+  `lazybackup_last_verify_success_timestamp_seconds`. The maintenance janitor
+  keeps the newest 20 finished verify/repair rows per backup plus its latest
+  verify and latest deep verify (running/waiting rows are never pruned).
 
 The run history is the manifest trust anchor: each successful dedup run stores
 the manifest's SHA-256 in `artifactSha256`, and restores/downloads check it too.
@@ -688,6 +761,49 @@ rename; S3 sends `ChecksumSHA256` and HEAD-checks the uploaded object's size
 uploaded temp file's byte size and, when the remote host has `sha256sum` or
 `shasum -a 256`, its SHA-256 before the atomic rename (hosts with neither tool
 still get the size check).
+
+### Repairing a store
+
+**Repair** tries to make a damaged store consistent again. It only runs after
+a finished verification found repairable damage (damaged packs or indexes, or
+a peer manifest missing/corrupt): `POST /api/backups/:id/repair` body
+`{ confirm: true }` returns `202 { verifyId }` (ask `GET
+/api/verifications/:id` for the repair run), the MCP tool `repair_backup`
+(requires `confirm: true`, waits by default) does the same, and the backup
+page's Verify dialog offers **Repair** when damage is repairable. Without
+`confirm: true` the API answers 400; no finished check, no repairable damage,
+another verify/repair, or a running backup, restore or linked copy of that
+backup answers 409 with a readable reason. Repair is exclusive and audited
+(`repair_backup`).
+
+- **Local, SSH and S3:** repair re-checks every candidate pack (a pack that
+  turns out healthy is left untouched) and re-reads an unreadable index twice
+  before declaring it damaged. It copies every healthy chunk of a damaged pack
+  that has no other healthy copy into new packs. All new packs and then their
+  indexes are uploaded before any damaged index is deleted. Damaged packs are
+  never deleted by repair: they stay without an index and GC sweeps them after
+  the grace period. Missing age identities or recipients leave encrypted
+  candidates untouched and reported as skipped.
+- **No invented data:** chunks whose only copies are corrupt are counted as
+  lost. Old runs that need them stay marked **Damaged** as long as the loss
+  remains; the next backup re-uploads those chunks if the source still has
+  them (content-addressed chunks heal old runs), and a clean quick check or
+  repair clears the markers. If the source no longer has the data, the old run
+  cannot be restored.
+- **Bro Space:** repair does not salvage pack bytes from the friend. It
+  re-uploads missing/damaged indexes and manifests from a good sender-catalog
+  copy; for a damaged pack it drops the catalog index and deletes/tombstones
+  the pack and its indexes on the friend (an open recall skips the object); for
+  a pack missing on the friend it only drops the local catalog index and
+  deletes nothing there (the disk may simply not be mounted), so old runs can
+  still be restored if the files come back. The next backup uploads the lost
+  chunks again. A bad/missing local catalog copy or a missing live history row
+  is reported as skipped.
+- **After repair:** the same job runs a quick verification and stores both
+  results (`{ repair, verify }`); the run ends `ok` only when nothing remains,
+  otherwise `problems`. The GC/repack verifies every chunk it copies and aborts
+  the repack on a corrupt chunk, so a damaged blob can never be laundered into
+  a new pack.
 
 ## Recovering a backup without LazyBackup
 

@@ -104,7 +104,7 @@ const otherTools: readonly OtherTool[] = [
           "Encrypted chunks and indexes (age) when encryption is on.",
           "Incremental reads: folders, S3 prefixes and Git mirrors only read new or changed files.",
           "Streaming: no temporary archive or copy, about two 16 MiB packs of temp space.",
-          "A read-only verify check: quick structure check, or deep read of every pack hash and chunk blob.",
+          "Background verify checks (quick structure check, or deep read of every pack hash and chunk blob), scheduled checks, and repair that salvages healthy chunks so the next backup re-uploads the rest.",
           "Pruning after retention: unreferenced packs are deleted and sparse packs repacked.",
         ],
       },
@@ -125,7 +125,7 @@ const otherTools: readonly OtherTool[] = [
         title: "Where Restic or Borg are still better",
         items: [
           "A mature repository format with many years in production. LazyBackup's format is younger.",
-          "Repair tools (restic repair, borg check --repair); LazyBackup's verify reports problems but does not repair yet.",
+          "Pack headers that can rebuild a lost index from the pack itself; LazyBackup's indexes are separate files (Repair salvages from readable indexes or the Bro sender catalog).",
           "mount lets you browse snapshots as files.",
           "More storage backends through rclone.",
           "Desktop and laptop clients for Windows and macOS.",

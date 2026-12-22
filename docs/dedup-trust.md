@@ -24,12 +24,15 @@ resolves every chunk before emitting a byte, the last chunk held back until
 whenever any manifest, index, size or live chunk location is not fully
 understood.
 
-The biggest gap compared with mature tools was proactive verification: until
-now corruption at rest was only detected when a restore read the affected
-chunk. LazyBackup now has a read-only **Verify** check (UI, MCP `verify_backup`
-and `GET /api/backups/:id/verify`), including a deep mode that reads every pack
-once and verifies pack hashes and chunk blobs. See
-[Verifying a store](./dedup.md#verifying-a-store).
+Corruption at rest can be found before a restore needs it with **Verify**:
+quick checks read metadata and indexes (plus packs already known damaged),
+deep checks read every pack once and verify pack hashes and chunk blobs. Verify runs as a background job (backup
+page, MCP `verify_backup`, REST, or scheduled checks), and **Repair** salvages
+healthy chunks from damaged packs into fresh packs and retires damaged indexes
+so the next backup uploads missing chunks again. Both work on local, SSH, S3
+and Bro Space destinations. See
+[Verifying a store](./dedup.md#verifying-a-store) and
+[Repairing a store](./dedup.md#repairing-a-store).
 
 ## How it compares
 
@@ -39,9 +42,9 @@ once and verifies pack hashes and chunk blobs. See
 | **Chunk ids / keys** | Plain SHA-256 of raw chunk, or HMAC-SHA256 keyed from the active age identity + config id + recipients | SHA-256 of plaintext inside encrypted indexes/headers; file names are hash of ciphertext | Keyed MAC of plaintext used as object id | Content id from cryptographic hash; HMAC secret in repository format | HMAC id from random per-repo keys | SHA-256 in local DB; remote names/key per volume |
 | **Layout / index** | Packs (~16 MiB) + strict separate JSON index (`index/<packId>.idx[.age]`); manifest v2 per archive; no per-file tree | Packs (~16 MiB) with authenticated header at the end; encrypted JSON index; snapshots/trees | Append-only segment log (~500 MiB) with transactions, index/hints/integrity files; rebuildable | Blobs in packs with recoverable index at end of pack; index blobs; LAMS manifests | One file per chunk named by id; encrypted snapshot JSON per revision | `.dblock` zip volumes (≤50 MiB) with internal manifest; `.dindex`; `.dlist`; local SQLite index |
 | **Encryption / compression** | age (X25519 + ChaCha20-Poly1305) per blob and index; `sealed` age metadata; gzip level 6 fixed | AES-256-CTR + Poly1305-AES; repo v2 supports zstd levels | AES-256-CTR + HMAC/BLAKE2; Borg 2 AEAD modes; lz4/zstd/zlib/lzma/obfuscate | scrypt + AES-256-GCM envelope; AES-GCM/ChaCha20-Poly1305 chunks; optional zstd/s2 | AES-GCM per chunk/snapshot; LZ4 (optional zstd) | AES Crypt per volume; zip before encryption |
-| **Verification** | `Verify` quick (manifests, indexes, pack sizes, chunk resolution, manifest hashes vs history) and deep (`readData`: reads every pack, verifies pack SHA-256 and every chunk blob) | `check`; `check --read-data` / subsets; `repair index/snapshots/packs` | `borg check`; `--verify-data`; `--repair` | `snapshot verify`; `content verify`; sampled or full data; limited repair | `check`, `-files`, `-chunks`, fossils/resurrect/rewrite | sampled post-backup `test`; `--full-block-verification`; `repair`; RecoveryTool |
+| **Verification** | `Verify` and `Repair` as background jobs, cancelable and scheduled (quick weekly by default, deep opt-in). Quick checks manifests (hashes vs history), indexes, pack sizes and chunk resolution and re-reads packs already known damaged; deep (`readData`) also reads every pack, verifies pack SHA-256 and every chunk blob. Repair salvages healthy chunks into fresh packs and retires damaged indexes; on Bro Space the friend checks its own disk | `check`; `check --read-data` / subsets; `repair index/snapshots/packs` | `borg check`; `--verify-data`; `--repair` | `snapshot verify`; `content verify`; sampled or full data; limited repair | `check`, `-files`, `-chunks`, fossils/resurrect/rewrite | sampled post-backup `test`; `--full-block-verification`; `repair`; RecoveryTool |
 | **Locking / append-only** | Single-writer per destination documented, not enforced by a destination lock; no append-only/WORM/soft-delete yet | Repository locks with expiry; append-only via backend/object lock | Lock roster/exclusive lock; `--append-only` / `borg serve --append-only` | Owner lock + exclusive maintenance lock; safety delays; Object Lock/restricted keys | Lock-free with two-phase fossil prune; `-exclusive` assumes sole writer | Remote file locking; Object Lock/soft-delete/PITR options |
-| **GC / compaction** | Fail-closed mark-sweep; 1 h grace; index before pack; budgeted repack of dead/small packs; new objects before deleting old | `forget` + `prune` mark-sweep, repack, exclusive lock | Transactional compaction with refcounts; blocked by append-only | Full/quick maintenance with owner lock and safety delays | Fossil rename then second-phase prune | Retention + volume compaction; remote lock/soft-delete |
+| **GC / compaction** | Fail-closed mark-sweep; 1 h grace; index before pack; budgeted repack of dead/small packs that verifies every blob and aborts on corruption; new objects before deleting old | `forget` + `prune` mark-sweep, repack, exclusive lock | Transactional compaction with refcounts; blocked by append-only | Full/quick maintenance with owner lock and safety delays | Fossil rename then second-phase prune | Retention + volume compaction; remote lock/soft-delete |
 
 ### What LazyBackup shares or does better
 
@@ -70,14 +73,13 @@ once and verifies pack hashes and chunk blobs. See
 
 ### Where other tools are still ahead
 
-- **Repair:** restic (`repair index/snapshots/packs`), Borg (`check --repair`)
-  and Kopia can rebuild indexes or recover intact data from damaged packs.
-  LazyBackup's check reports problems but does not repair; losing an index
-  currently makes its chunks unlocatable (except from the Bro sender catalog or
-  the local index cache while the host survives).
 - **Pack self-description:** restic packs carry an authenticated header and
   Kopia can recover an index from the pack itself. LazyBackup indexes are
-  separate files; a redundant index or embedded header is future work (the
+  separate files. Repair can salvage chunks from packs whose index still parses
+  and can re-upload a lost index from the Bro sender catalog, but it cannot
+  rebuild an index from the pack bytes; a lost local index makes its chunks
+  unlocatable (except from the Bro catalog or local index cache while the host
+  survives). A redundant index or embedded header is future work (the
   destination format is frozen, so it needs a versioned extension).
 - **Locking and immutability:** restic/Borg locks, Borg's append-only mode,
   Kopia's maintenance owner/safety delays and Duplicati's Object Lock/soft-delete
@@ -141,12 +143,20 @@ outside the host's control) for confidentiality and integrity.
   at rest does not fail later runs that reuse it. Deep Verify and test restores
   are what detect it; restores always verify every chunk and the content hash.
 - Bro Space: the sender catalog records which packs/indexes were delivered, and
-  landing treats catalog entries as existing without listing the peer; if the
-  peer lost its data while the sender catalog survived, a later run can reuse
-  phantom chunks. Peer GC now fails closed if a history snapshot cannot be read
-  or a manifest cannot be classified, but a crash between staging/upload and
-  run tracking can leave an untracked peer object that GC does not discover.
-  Verify is not available for peer destinations yet.
+  landing treats catalog entries as existing without listing the peer. If the
+  friend loses its data while the sender catalog survives, landing can reuse
+  those chunks until Verify asks the friend's app to inspect its own disk and
+  Repair forgets the stale catalog indexes (the next backup then re-uploads the
+  chunks). Peer GC fails closed if a history snapshot cannot be read or a
+  manifest cannot be classified. Every staged or uploaded object is tracked in
+  `peer_run_objects` before it touches the mailbox or peer, and failed-run
+  cleanup removes unacknowledged direct uploads too, so an interrupted run does
+  not leave untracked objects behind. Verify and Repair work on peer
+  destinations: the friend checks its own disk and sends back size and (for
+  deep checks or known-damaged packs) SHA-256, so a deep check transfers no
+  backup data. The hash is computed by the friend's program: this detects disk
+  failures and lost objects, not a friend (or app) that lies. Only a restore
+  proves the data.
 - SSH destinations do not fsync uploaded files on the remote host; remote
   listing output is capped (64 MiB) and now fails loudly when truncated. Hosts
   without `stat -c` fall back to `wc -c` sizes with mtime "now" (GC stays
@@ -154,8 +164,11 @@ outside the host's control) for confidentiality and integrity.
   only.
 - Deep Verify validates pack hashes, every chunk blob and manifest hashes
   against history, but does not recompute each manifest's `contentSha256`
-  (restores do) and cannot repair anything; a tampered encrypted index can
-  still make Verify pass while the restore fails the content hash check.
+  (restores do); a tampered encrypted index can still make Verify pass while
+  the restore fails the content hash check. Repair does not invent data: chunks
+  with no healthy copy are lost until a later backup uploads them again from
+  the source, and an old run whose data is no longer in the source stays marked
+  Damaged.
 
 ### What Verify checks
 
@@ -163,9 +176,12 @@ outside the host's control) for confidentiality and integrity.
   manifest parses, its `store` matches its location, its sealed metadata
   decrypts when encrypted, and its SHA-256 matches the history row when one
   exists (and reports history manifests missing from the destination);
-  decrypts/parses every index, checks its pack size, and confirms
-  every chunk referenced by any manifest resolves to an existing pack. It does
-  not read pack data.
+  decrypts/parses every index, checks its pack size, and confirms every chunk
+  referenced by any manifest resolves to an existing pack. A quick check also
+  re-reads the packs already known to be damaged from the previous finished
+  check, so known damage stays visible until it is repaired. It does not read
+  other pack data, so it cannot see a byte changed in place within a pack of
+  the same size; that needs a deep check.
 - **Deep** (`readData=true`): everything above, plus reads every pack once and
   checks `sha256(pack bytes) == packId`, then decodes every chunk blob its
   indexes describe — unencrypted blobs must decompress and match their
@@ -173,19 +189,58 @@ outside the host's control) for confidentiality and integrity.
   to a valid gzip member. This catches bit rot, truncation, swapped blobs,
   tampered plain indexes and tampered manifests before a restore is attempted.
   It does not recompute each manifest's `contentSha256` (restores do that) and
-  cannot repair or recover damaged data.
+  cannot rebuild lost data.
 - Verification is read-only; it never deletes or rewrites destination objects
   (the local index/manifest caches may self-heal as usual). Orphan packs,
   indexes without a pack, and packs not referenced by any manifest are
   warnings; missing or corrupt live data is an error.
-- Bro Space peer destinations are not supported by Verify yet; restores verify
-  every pack and chunk they pull from the peer.
+- **Bro Space** peer destinations are supported. Metadata comes from the
+  sender catalog (and live history manifests); the friend's app inspects the
+  files on its disk: existence and size for a quick check, plus SHA-256 for a
+  deep check or a pack already known to be damaged. A mailbox check stays
+  `waiting` until the friend syncs, survives a restart and expires after 7 days
+  (failed, no alert); a direct peer answers synchronously. The friend's app
+  must support object checks (`object-check` in its ping); an older app gets a
+  clear error asking to update. Files not yet delivered are skipped with a
+  warning. Because the hash is computed by the friend's program, this detects
+  disk failures and lost objects, not a lying friend or app; only a restore
+  proves the data.
+
+### What Repair does
+
+Repair is available after a finished verification found repairable damage
+(damaged packs or indexes, or a peer manifest missing/corrupt). It runs as a
+background job and is exclusive with backups, restores and linked copies of
+that backup (409 while any is active). It never invents data.
+
+- **Local, SSH and S3:** it re-checks the candidate packs (healthy ones stay
+  untouched), re-reads unreadable indexes twice before declaring them bad, and
+  copies every healthy chunk that has no other healthy location out of damaged
+  packs into new packs. New packs and their indexes are uploaded before any
+  damaged index is deleted; damaged packs themselves are never deleted by
+  repair (they become orphans for GC). Chunks lost without a healthy copy are
+  reported; the next backup uploads them again if the source still has them,
+  and old runs that need them stay marked Damaged.
+- **Bro Space:** it re-uploads lost/damaged indexes and manifests from a good
+  sender-catalog copy, deletes/tombstones damaged packs and their indexes on
+  the friend (honouring open recalls), and for a pack missing on the friend
+  only forgets its catalog index locally — nothing is deleted there, in case
+  the friend's disk was not mounted. The next backup uploads missing chunks
+  again.
+- **GC safety:** repacking verifies every chunk before copying it into a new
+  pack; a corrupt chunk aborts the repack instead of being laundered into a
+  pack with a fresh valid hash. Run a deep Verify and Repair.
 
 ## Recommended practice
 
-- Enable failure webhooks and watch Status for failed runs.
-- Run **Verify** (deep) periodically — for example from MCP/API on a schedule —
-  and keep periodic test restores of the most important backups.
+- Enable failure webhooks and watch Status for failed runs; verification
+  problems also send `backup.verify_failed` once per new set of damage.
+- Turn on the scheduled deep check (Settings → Data & maintenance →
+  Deduplicated storage checks: quick weekly by default, deep off by default)
+  and keep periodic test restores of the most important backups. Deep checks
+  on S3 can incur egress cost, so pick an interval that fits.
+- After Verify finds damage, run Repair, then a new backup so lost chunks are
+  uploaded again.
 - Keep the instance database (run history with manifest hashes) and age vault
   backed up; encrypted backups need the matching identities from the vault.
 - Treat a verification error as urgent: stop retention/GC changes on that
