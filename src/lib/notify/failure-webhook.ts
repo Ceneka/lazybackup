@@ -465,6 +465,7 @@ export type RestoreFailureNotice = {
 };
 
 export type RestoreFailureNotifyOverrides = {
+  loadServerName?: (serverId: string) => Promise<string | null>;
   loadWebhook?: () => Promise<FailureWebhookConfig | null>;
   send?: (
     config: FailureWebhookConfig,
@@ -474,6 +475,20 @@ export type RestoreFailureNotifyOverrides = {
   logError?: (message: string, error?: unknown) => void;
   now?: () => Date;
 };
+
+async function defaultLoadServerName(serverId: string): Promise<string | null> {
+  const [{ db }, { servers }, { eq }] = await Promise.all([
+    import('@/lib/db'),
+    import('@/lib/db/schema'),
+    import('drizzle-orm'),
+  ]);
+  const [row] = await db
+    .select({ name: servers.name })
+    .from(servers)
+    .where(eq(servers.id, serverId))
+    .limit(1);
+  return row?.name?.trim() || null;
+}
 
 async function defaultLoadBackupName(configId: string): Promise<string | null> {
   try {
@@ -502,6 +517,7 @@ export async function notifyRestoreFailure(
   const send =
     overrides.send ?? ((config, payload) => postFailureWebhook(config, payload));
   const loadBackupName = overrides.loadBackupName ?? defaultLoadBackupName;
+  const loadServerName = overrides.loadServerName ?? defaultLoadServerName;
   const logError =
     overrides.logError ??
     ((message: string, error?: unknown) => {
@@ -516,9 +532,15 @@ export async function notifyRestoreFailure(
     if (!backupName && input.configId) {
       backupName = await loadBackupName(input.configId);
     }
-    const restoreTarget =
-      input.restoreTarget ??
-      (input.target ? formatRestoreTarget(input.target) : null);
+    let restoreTarget = input.restoreTarget ?? null;
+    if (!restoreTarget && input.target) {
+      const { serverId } = input.target;
+      // The alert must go out even when the name lookup fails: fall back to the id.
+      const serverName = serverId
+        ? await loadServerName(serverId).catch(() => null)
+        : null;
+      restoreTarget = formatRestoreTarget(input.target, serverName);
+    }
     const payload = buildRestoreFailedPayload({
       restoreId: input.restoreId ?? null,
       historyId: input.historyId,

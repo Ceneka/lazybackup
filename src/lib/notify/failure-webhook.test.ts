@@ -413,6 +413,7 @@ describe('restore.failed webhook payload', () => {
           bodyTemplate: '',
         }),
         loadBackupName: async () => 'Nightly',
+        loadServerName: async (id) => (id === 'srv-1' ? 'box' : null),
         send: async (_config, payload) => {
           sent.push({ event: payload.event, payload: payload as unknown as Record<string, unknown> });
           return { ok: true };
@@ -428,9 +429,47 @@ describe('restore.failed webhook payload', () => {
       historyId: 'h-2',
       configId: 'cfg-2',
       backupName: 'Nightly',
-      restoreTarget: 'srv-1 · /srv/app',
+      restoreTarget: 'box · /srv/app',
       errorMessage: 'disk full',
     });
+  });
+
+  test('notifyRestoreFailure falls back to the server id when the name lookup fails', async () => {
+    const targets: Array<string | undefined> = [];
+    const ok = await notifyRestoreFailure(
+      {
+        restoreId: 'r-6',
+        historyId: 'h-6',
+        configId: 'cfg-6',
+        errorMessage: 'boom',
+        target: {
+          hostKind: 'server',
+          serverId: 'srv-1',
+          path: '/srv/app',
+          database: null,
+          volume: null,
+          retargeted: false,
+        },
+      },
+      {
+        loadWebhook: async () => ({
+          url: 'https://hooks.example.com/x',
+          method: 'POST',
+          headersRaw: '',
+          bodyTemplate: '',
+        }),
+        loadBackupName: async () => 'Nightly',
+        loadServerName: async () => {
+          throw new Error('database is locked');
+        },
+        send: async (_config, payload) => {
+          targets.push(payload.restoreTarget);
+          return { ok: true };
+        },
+      }
+    );
+    expect(ok).toBe(true);
+    expect(targets).toEqual(['srv-1 · /srv/app']);
   });
 
   test('notifyRestoreFailure is silent without a webhook and never throws on failure', async () => {
