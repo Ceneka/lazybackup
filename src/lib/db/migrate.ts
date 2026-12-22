@@ -4,6 +4,7 @@ import {
   maybeSnapshotBeforeMigration,
   recordSchemaAppVersion,
 } from '@/lib/db/pre-migration-snapshot';
+import { scrubDumpDataFromLogs } from '@/lib/db/scrub-dump-logs';
 import { restrictSqliteFilePermissions } from '@/lib/db/sqlite-path';
 import { APP_VERSION } from '@/lib/app-version';
 import { sql } from 'drizzle-orm';
@@ -928,6 +929,8 @@ export async function runMigration() {
       CREATE INDEX IF NOT EXISTS idx_peer_checks_run_status
         ON peer_checks(verify_run_id, status)
     `);
+
+    await scrubDumpDataFromLogs(run);
 
     // Record the version that completed this migration pass. A failed or
     // interrupted migration keeps the old marker, so the next boot snapshots

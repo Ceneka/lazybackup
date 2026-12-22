@@ -2124,7 +2124,6 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
       let packInspection!: ArtifactInspection;
       let packBytes = 0;
-      let packStdout = '';
       let packStderr = '';
       let packLog: string;
       let landed: Awaited<ReturnType<typeof landLocalFileArtifact>>;
@@ -2222,7 +2221,6 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           });
           packInspection = streamed.produced.inspection;
           packBytes = streamed.produced.bytes;
-          packStdout = streamed.produced.stdout;
           packStderr = streamed.produced.stderr;
           packLog = remoteTarget
             ? `Streamed database dump from ${hostLabel} over SSH into deduplicated storage (no temp archive on the source or this host)`
@@ -2249,7 +2247,6 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             packedLocalPath = packed.archivePath;
             packInspection = packed.inspection;
             packBytes = (await fs.stat(packed.archivePath)).size;
-            packStdout = packed.stdout;
             packStderr = packed.stderr;
             packLog = `Packed database dump on this host (${dbConn.engine})`;
           } else {
@@ -2383,7 +2380,6 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             : '',
           landedEncrypted ? 'Encryption: age' : '',
           landed.stdout,
-          packStdout?.trim() ? `--- dump stdout ---\n${packStdout.trim()}` : '',
           dumpStderrLog,
           // Repeat at the end: the 512 KiB log cap keeps the tail only.
           transferModeReason

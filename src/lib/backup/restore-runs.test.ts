@@ -275,6 +275,33 @@ describe('withRestoreRun', () => {
 });
 
 describe('markInterruptedRestoreRuns', () => {
+  test('removes only the temp folders a killed restore left next to its target', async () => {
+    const parent = await fs.mkdtemp(path.join(dir, 'restore-parent-'));
+    const restoreTarget = path.join(parent, 'site');
+    const orphan = path.join(parent, '.site.lazybackup-restore-Ab12Cd');
+    const kept = [
+      '.other.lazybackup-restore-Ab12Cd',
+      '.site.lazybackup-restore-notours',
+      'site-data',
+    ];
+    await fs.mkdir(path.join(orphan, 'half'), { recursive: true });
+    for (const name of kept) await fs.mkdir(path.join(parent, name));
+    await fs.symlink(path.join(parent, 'site-data'), path.join(parent, '.site.lazybackup-restore-Zz99Zz'));
+    await startRestoreRun({
+      historyId: 'h-temps',
+      configId: 'cfg-3',
+      sourceType: 'path',
+      target: { ...target, path: restoreTarget },
+      database,
+    });
+
+    await markInterruptedRestoreRuns({ database, notifyFailure: async () => true });
+
+    expect((await fs.readdir(parent)).sort()).toEqual(
+      [...kept, '.site.lazybackup-restore-Zz99Zz'].sort()
+    );
+  });
+
   test('fails every running row and leaves finished ones alone', async () => {
     const now = new Date('2026-12-12T12:00:00.000Z');
     const runningId = await startRestoreRun({

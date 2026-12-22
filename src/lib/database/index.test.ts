@@ -956,6 +956,29 @@ describe('packDatabaseDumpRemote streams over ssh', () => {
 });
 
 describe('packDatabaseDumpLocal direct output', () => {
+  test('a native dump never returns the dumped data as command output', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-pg-stdout-'));
+    const previousPath = process.env.PATH;
+    try {
+      const script = '#!/bin/sh\necho "COPY users: secret-hash"\necho "pg_dump: note" >&2\n';
+      await fs.writeFile(path.join(dir, 'pg_dump'), script, { mode: 0o755 });
+      process.env.PATH = `${dir}:${previousPath}`;
+      const packed = await packDatabaseDumpLocal(
+        { engine: 'postgres', client: 'native', host: 'h', port: 5432, user: 'u', password: 'p', database: 'app' },
+        { outputPath: path.join(dir, 'app.sql.gz') }
+      );
+      // stdout/stderr end up in the run log, which is not protected like the backup is.
+      expect(packed.stdout).toBe('');
+      expect(packed.stderr).toBe('pg_dump: note\n');
+      expect(gunzipSync(await fs.readFile(packed.archivePath)).toString()).toBe(
+        'COPY users: secret-hash\n'
+      );
+    } finally {
+      process.env.PATH = previousPath;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('writes the dump to the caller path without creating a temp directory', async () => {
     const { Database } = await import('bun:sqlite');
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-sqlite-direct-'));

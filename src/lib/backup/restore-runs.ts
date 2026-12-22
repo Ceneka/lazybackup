@@ -482,6 +482,23 @@ export async function withRestoreRun<T extends { log?: string | null }>(
 }
 
 /**
+ * A streamed restore extracts next to its target and renames at the end. A
+ * killed process never reaches its cleanup, so drop those temp entries at
+ * startup, when no restore of this instance can be using them. Never throws.
+ */
+async function removeInterruptedRestoreTemps(target: string): Promise<void> {
+  try {
+    const { removeLocalRestoreTemps } = await import('./path-stream-restore');
+    const removed = await removeLocalRestoreTemps(target);
+    if (removed > 0) {
+      console.log(`Removed ${removed} temporary folder(s) of an interrupted restore`);
+    }
+  } catch (error) {
+    console.warn('Could not remove temporary folders of an interrupted restore:', error);
+  }
+}
+
+/**
  * No restore survives a process restart (the pipeline runs in this process).
  * At boot every `running` row is therefore failed, like interrupted backups.
  */
@@ -514,13 +531,17 @@ export async function markInterruptedRestoreRuns(
   // Each row transitions running → failed exactly once, so a restart never
   // duplicates this alert. Fire-and-forget; webhook failures never affect boot.
   for (const row of updated) {
+    const target = parseRestoreTargetSummary(row.targetSummary);
+    if (target?.hostKind === 'local' && target.path) {
+      await removeInterruptedRestoreTemps(target.path);
+    }
     fireRestoreFailureNotification(
       {
         restoreId: row.id,
         historyId: row.historyId ?? '',
         configId: row.configId,
         errorMessage: INTERRUPTED_RESTORE_MESSAGE,
-        target: parseRestoreTargetSummary(row.targetSummary) ?? undefined,
+        target: target ?? undefined,
         endedAt: now,
       },
       options.notifyFailure

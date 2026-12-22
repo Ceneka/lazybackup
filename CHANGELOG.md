@@ -24,6 +24,11 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 ### Changed
 
 - **Clearer database dump limits** — PostgreSQL dumps use `--no-owner --no-acl` and do not include ownership/privileges/ACLs, roles or cluster-global objects; MySQL/MariaDB dumps include scheduled events only when `SHOW EVENTS` succeeds (otherwise one warning names the needed `GRANT EVENT`).
+- **Docs: restore an instance by hand** — `docs/install.md` now has tested,
+  step-by-step instructions for rebuilding LazyBackup from a downloaded instance
+  archive. The old text left out moving the previous `data.db-wal`/`data.db-shm`
+  files away, which could bring the instance back empty. The docs also list the
+  extra privileges MySQL 8 needs for dumps and restores.
 - **Docs: instance recovery from a friend** — `docs/features.md`, `docs/usage.md` and `docs/bro-space.md` now document the `lbrk1.` recovery kit and `/recover` flow (fresh install, friend's running LazyBro at the same address, archive fetch and passphrase, staged database swap on restart, and its limits) alongside manual instance restore.
 - **Deduplicated Docker volume and database backups no longer need temp space for the whole archive** — the dump or volume tar is streamed straight into the chunk store, so the host only needs room for a couple of ~16 MiB packs instead of the full compressed archive in `/tmp` (local destinations had lost their direct write when dedup became the default). When `/tmp` clearly has room, the archive is still staged first so the dump finishes faster; each run logs which mode it used, and `DEDUP_ARCHIVE_STAGING=stream|stage` forces one.
 - **Deduplicated Git backups no longer build a temporary archive** — the updated mirror is streamed straight into the chunk store and files that did not change since the last run (old packfiles) are reused without being read, so a run needs only a couple of ~16 MiB packs of temp space. Restores and downloads are unchanged. The first deduplicated Git run after upgrading uploads most of the repository again once (the chunking format changes); older backups stay restorable. If the mirror changes while it is being read, the run fails instead of storing an inconsistent copy.
@@ -43,8 +48,22 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   `LAZYBRO_*` variables in the environment instead. Each platform builds on its own native runner; LazyBackup,
   its Docker image and the other CI jobs stay on Bun 1.4.5.
 
+### Security
+
+- **Database contents no longer end up in run logs** — a native PostgreSQL,
+  MySQL or MariaDB dump of a database on the LazyBackup host copied the dump
+  itself into the run log. Anyone who could open History could read it,
+  including `read_only` API tokens. Remote servers, `docker exec` dumps and
+  SQLite were not affected. Upgrading also removes the data from logs already
+  stored. Snapshots of the old database (`data.db.pre-*`) and earlier instance
+  backups may still contain it; delete the ones you do not need.
+
 ### Fixed
 
+- **A killed restore left a hidden folder next to its target** — if LazyBackup
+  was stopped by force in the middle of a folder restore on this host, the
+  half-extracted `.<name>.lazybackup-restore-*` folder stayed forever. It is now
+  removed at the next start.
 - **Selective restore could damage destination permissions/ownership or follow SSH symlinks** — selective restores of files and Docker volumes now apply a filtered tar that preserves uid/gid/mode/mtime and leaves the destination root and existing parent directories untouched (and restores the volume root/parents after extraction); hard links whose target is not selected become regular files with the target's content and metadata. SSH tree browsing, downloads and restores reject symlink path components, folder downloads use one remote tar stream instead of one exec per file, and S3-staged tree files use 0644/0755 instead of 0600. Destination metadata, index binding/removal (400 for removed runs, in-flight index cancellation) and multi-GB offset precision are covered by tests.
 - **Chunk cleanup could copy a corrupt chunk into a new pack** — before moving a chunk into a repacked pack, LazyBackup now verifies it; if the chunk is damaged the repack stops and the old packs stay untouched, instead of storing the bad chunk under a fresh valid pack hash. Run a deep Verify and Repair to salvage the healthy chunks.
 - **Restoring a folder backup whose source was a single file** no longer fails with rsync `Not a directory`: the file is written to the exact target path (its parent folder is created, an existing folder at that path is refused). Restores to S3 upload the file as the object at the target key.

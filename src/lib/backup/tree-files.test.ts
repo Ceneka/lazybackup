@@ -47,6 +47,12 @@ describe('tree path normalization', () => {
   });
 });
 
+/** BusyBox find (Alpine) has no -printf; the listing then retries with a portable script. */
+const findHasPrintf = await execFileAsync('find', ['/', '-maxdepth', '0', '-printf', '%y']).then(
+  () => true,
+  () => false
+);
+
 describe('SSH directory listing', () => {
   test('parses NUL-separated fields and runs the shell command locally', async () => {
     const root = await tempDir();
@@ -55,7 +61,7 @@ describe('SSH directory listing', () => {
     await fs.writeFile(path.join(root, 'line\nbreak.txt'), 'x');
     await fs.symlink('a b.txt', path.join(root, 'link'));
 
-    for (const fallback of [false, true]) {
+    for (const fallback of findHasPrintf ? [false, true] : [true]) {
       const command = buildSshListDirectoryCommand(root, '', fallback);
       const { stdout } = await execFileAsync('sh', ['-c', command]);
       const entries = parseSshDirectoryListing(stdout, '');
@@ -200,8 +206,10 @@ describe('tree selection restore safety and remote tar download', () => {
     await validateTreeSelection(loc, ['big']);
     expect(execCount() - before).toBe(1);
 
-    await listSshTreeDirectory(ssh, root, 'big');
-    expect(execCount() - before).toBe(2);
+    // One listing command, plus one portable retry where find lacks -printf.
+    const listed = await listSshTreeDirectory(ssh, root, 'big');
+    expect(listed).toHaveLength(120);
+    expect(execCount() - before).toBe(findHasPrintf ? 2 : 3);
 
     // The generated remote tar command runs through a real shell and handles
     // spaces, newlines, '#', ';' and a leading dash.

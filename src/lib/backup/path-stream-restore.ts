@@ -740,6 +740,22 @@ function siblingTempName(target: string): string {
   return `.${base.slice(0, 100)}${RESTORE_TEMP_MARKER}`;
 }
 
+/** Remove leftover sibling temp folders of a local target; symlinks and other names are kept. */
+export async function removeLocalRestoreTemps(target: string): Promise<number> {
+  const parent = path.dirname(target);
+  const prefix = siblingTempName(target);
+  const entries = await fs.readdir(parent, { withFileTypes: true }).catch(() => []);
+  let removed = 0;
+  for (const entry of entries) {
+    // mkdtemp appends exactly six characters to the prefix.
+    const suffix = entry.name.startsWith(prefix) ? entry.name.slice(prefix.length) : '';
+    if (!entry.isDirectory() || !/^[A-Za-z0-9]{6}$/.test(suffix)) continue;
+    await fs.rm(path.join(parent, entry.name), { recursive: true, force: true });
+    removed += 1;
+  }
+  return removed;
+}
+
 function partialRestoreError(target: string, error: unknown): Error {
   return new Error(
     `Restore into the existing ${target} failed after extraction started; it may be partially restored: ${errorMessage(error)}`
