@@ -42,6 +42,8 @@ import {
   type ChunkManifest,
   type ChunkManifestSummary,
   type ChunkStore,
+  type RawRangeReader,
+  type RawSizesSource,
 } from '@/lib/dedup';
 import { readFileBounded } from '@/lib/dedup/store';
 import { parsePeerArtifactPath } from '@/lib/peer/delivery-state';
@@ -749,6 +751,8 @@ export type DedupArtifactSource = {
   archiveName: string;
   /** The manifest without its chunk list (the plan keeps compact ids). */
   manifest: ChunkManifestSummary;
+  /** SHA-256 of the manifest bytes (anchors the plan). */
+  manifestSha256: string;
   /** Stored blob bytes one pass reads from the chunk store. */
   storedBytes: number;
   /** Plaintext size after gunzip (sealed for encrypted manifests). */
@@ -761,7 +765,12 @@ export type DedupArtifactSource = {
    * call is one verified pass over the chunk store; errors destroy the stream
    * with the same restore error a staged materialization would throw.
    */
-  open: (signal?: AbortSignal) => Readable;
+  open: (
+    signal?: AbortSignal,
+    options?: { onChunk?: (position: number, rawBytes: Buffer) => void }
+  ) => Readable;
+  /** Random-access reader over the uncompressed artifact (needs per-chunk raw sizes). */
+  createRawRangeReader: (rawSizes: RawSizesSource) => RawRangeReader;
   /** Release the S3 lease / SSH session / identity file / peer temp store. */
   dispose: () => Promise<void>;
   /** `Index cache: …` line for S3/SSH destinations (null for local/peer). */
@@ -979,18 +988,21 @@ export async function openDedupArtifactSource(
       identities,
       signal: options.signal,
     });
+    const manifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
     const mapError = (error: unknown) => mapMaterializeError(error, artifactPath);
     return {
       archiveName: plan.archiveName,
       manifest: plan.manifest,
+      manifestSha256,
       storedBytes: plan.storedBytes,
       rawSize: plan.rawSize,
       encrypted: plan.encrypted,
       emittedBytes: plan.emittedBytes,
-      open: (signal?: AbortSignal) => {
+      open: (signal?: AbortSignal, openOptions?: { onChunk?: (position: number, rawBytes: Buffer) => void }) => {
         if (disposed) throw new Error('Deduplicated artifact source was disposed');
-        return plan.open({ signal, mapError });
+        return plan.open({ signal, mapError, onChunk: openOptions?.onChunk });
       },
+      createRawRangeReader: (rawSizes: RawSizesSource) => plan.createRawRangeReader(rawSizes),
       dispose,
       indexCacheLog: indexCacheLogLine(store),
     };
