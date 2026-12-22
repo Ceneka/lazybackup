@@ -429,7 +429,10 @@ export async function resolveFileBrowserContext(
 export async function openContextArchiveHandle(
   ctx: FileBrowserContext,
   signal?: AbortSignal,
-  options: { neededChunkIndices?: readonly number[] } = {}
+  options: {
+    neededChunkIndices?: readonly number[];
+    lazyPeerPacks?: boolean;
+  } = {}
 ): Promise<ArchiveContentHandle> {
   if (isChunkManifestArtifactPath(ctx.artifactPath, ctx.effective.enableDedup)) {
     const source = await openDedupArtifactSource({
@@ -444,6 +447,7 @@ export async function openContextArchiveHandle(
       historyId: ctx.historyId,
       configId: ctx.configId,
       neededChunkIndices: options.neededChunkIndices,
+      lazyPacks: options.lazyPeerPacks,
       signal,
     });
     return {
@@ -512,7 +516,7 @@ async function runArchiveIndexBuild(
   signal: AbortSignal,
   onProgress: (progress: FileIndexProgress) => void
 ): Promise<void> {
-  const handle = await openContextArchiveHandle(ctx, signal);
+  const handle = await openContextArchiveHandle(ctx, signal, { lazyPeerPacks: true });
   try {
     await buildArchiveIndexFromHandle(handle, {
       historyId: ctx.historyId,

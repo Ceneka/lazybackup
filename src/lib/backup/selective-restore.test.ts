@@ -522,6 +522,55 @@ describe('file browser + selective restore for a deduplicated archive', () => {
     expect((await fs.readFile(path.join(targetDir, 'config.php'))).equals(backup.small)).toBe(true);
   });
 
+  test('non-UTF-8 member names stay byte-exact through dedup selective restore', async () => {
+    const caseDir = await tempDir();
+    const sourceDir = path.join(caseDir, 'source');
+    const appDir = path.join(sourceDir, 'app');
+    await fs.mkdir(appDir, { recursive: true });
+    const rawName = Buffer.concat([Buffer.from('bad-'), Buffer.from([0xff]), Buffer.from('.txt')]);
+    const rawPath = Buffer.concat([Buffer.from(`${appDir}/`, 'utf8'), rawName]);
+    await fs.writeFile(rawPath, 'raw-bytes-name\n');
+    const tarPath = path.join(caseDir, 'app.tar.gz');
+    await execFileAsync('tar', ['-czf', tarPath, '-C', sourceDir, 'app']);
+    const destDir = path.join(caseDir, 'dest');
+    await fs.mkdir(destDir, { recursive: true });
+    const store = createLocalChunkStore({ baseDir: destDir });
+    const landed = await landChunkedArtifact({
+      localFilePath: tarPath,
+      archiveName: 'app.tar.gz',
+      store,
+      manifestRelPath: 'app.tar.gz.chunks.json',
+      encryption: null,
+    });
+    const manifestPath = path.join(destDir, 'app.tar.gz.chunks.json');
+    await insertRun({
+      id: 'h-nonutf8',
+      configId: 'cfg-nonutf8',
+      name: 'Non UTF8',
+      sourcePath: appDir,
+      destinationPath: destDir,
+      artifactPath: manifestPath,
+      artifactSha256: landed.manifestSha256,
+      enableDedup: true,
+    });
+    const ready = await waitForListingReady('h-nonutf8');
+    if (ready.status !== 'ready') return;
+    const entry = ready.entries.find((item) => item.name.startsWith('bad-'))!;
+    expect(entry).toBeTruthy();
+    const targetDir = path.join(caseDir, 'restore');
+    await fs.mkdir(targetDir, { recursive: true });
+    await restorePathBackup('h-nonutf8', {
+      confirm: true,
+      allowRetarget: true,
+      targetPath: targetDir,
+      includePaths: [entry.path],
+    });
+    const names = await fs.readdir(targetDir, { encoding: 'buffer' });
+    expect(names.map((name) => name.toString('hex'))).toContain(rawName.toString('hex'));
+    const restoredPath = Buffer.concat([Buffer.from(`${targetDir}/`, 'utf8'), rawName]);
+    expect((await fs.readFile(restoredPath)).toString()).toBe('raw-bytes-name\n');
+  });
+
   test('encrypted dedup archive works through the vault and rejects corrupt chunks before writing', async () => {
     const caseDir = await tempDir();
     const backup = await buildDedupBackup({

@@ -316,7 +316,10 @@ export async function buildArchiveIndexFromHandle(
 
 export type OpenArchiveHandle = (
   signal?: AbortSignal,
-  options?: { neededChunkIndices?: readonly number[] }
+  options?: {
+    neededChunkIndices?: readonly number[];
+    lazyPeerPacks?: boolean;
+  }
 ) => Promise<ArchiveContentHandle>;
 
 /** Map raw artifact byte ranges to manifest chunk positions using raw sizes. */
@@ -402,7 +405,7 @@ export async function ensureArchiveIndexWithHandle(
   openHandle: OpenArchiveHandle
 ): Promise<void> {
   if (await archiveIndexIsCurrent(params)) return;
-  const handle = await openHandle(params.signal);
+  const handle = await openHandle(params.signal, { lazyPeerPacks: true });
   try {
     await buildArchiveIndexFromHandle(handle, params);
   } finally {
@@ -576,6 +579,8 @@ export function archiveEntryTypeForApi(
   return 'file';
 }
 
+type StagedPath = string | Buffer;
+
 type StageWriter = {
   treeDir: string;
   mode: SelectionStageMode;
@@ -583,7 +588,7 @@ type StageWriter = {
   warnings: string[];
   result: SelectionStageResult;
   symlinkPaths: Set<string>;
-  dirModes: Array<{ path: string; mode: number; mtime: number }>;
+  dirModes: Array<{ path: StagedPath; mode: number; mtime: number }>;
   deferredHardlinks: Array<{ path: string; target: string }>;
 };
 
@@ -601,15 +606,74 @@ function relativeDest(treeDir: string, relPath: string): string {
   return confineRelativePath(treeDir, relPath);
 }
 
-async function assertNoSymlinkAncestors(treeDir: string, relPath: string): Promise<void> {
-  const parts = relPath.split('/');
-  let current = treeDir;
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    current = path.join(current, parts[i]!);
+/** Destination path using exact raw path bytes for non-UTF-8 archive names. */
+function relativeDestFor(
+  treeDir: string,
+  relPath: string,
+  relBytes?: Buffer
+): StagedPath {
+  if (!relBytes) return relativeDest(treeDir, relPath);
+  if (relBytes.length === 0 || relBytes.includes(0)) {
+    throw restoreRequestError('Invalid empty entry path', 'not-restorable');
+  }
+  // relBytes is already normalized (no absolute path, no `..`, no `.` segments).
+  for (const segment of relBytes.toString('latin1').split('/')) {
+    if (!segment || segment === '.' || segment === '..') {
+      throw restoreRequestError('Invalid entry path', 'not-restorable');
+    }
+  }
+  const base = treeDir.endsWith(path.sep) ? treeDir : `${treeDir}${path.sep}`;
+  return Buffer.concat([Buffer.from(base, 'utf8'), relBytes]);
+}
+
+function parentOfPath(target: StagedPath): StagedPath {
+  if (typeof target === 'string') return path.dirname(target);
+  const idx = target.lastIndexOf(0x2f);
+  return idx > 0 ? target.subarray(0, idx) : target;
+}
+
+function rawPathKey(relPath: string, relBytes?: Buffer): string {
+  return (relBytes ?? Buffer.from(relPath, 'utf8')).toString('latin1');
+}
+
+function rawAncestorKeys(relPath: string, relBytes?: Buffer): string[] {
+  const segments = relBytes
+    ? relBytes.toString('latin1').split('/')
+    : relPath.split('/');
+  const keys: string[] = [];
+  for (let i = 1; i < segments.length; i += 1) {
+    keys.push(segments.slice(0, i).join('/'));
+  }
+  return keys;
+}
+
+async function assertNoSymlinkAncestors(
+  treeDir: string,
+  relPath: string,
+  relBytes?: Buffer
+): Promise<void> {
+  if (!relBytes) {
+    const parts = relPath.split('/');
+    let current = treeDir;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      current = path.join(current, parts[i]!);
+      const st = await fs.lstat(current).catch(() => null);
+      if (st?.isSymbolicLink()) {
+        throw new Error(
+          `Unsafe archive: path ${JSON.stringify(relPath)} goes through symlink ${JSON.stringify(parts.slice(0, i + 1).join('/'))}`
+        );
+      }
+    }
+    return;
+  }
+  const segments = relBytes.toString('latin1').split('/');
+  let current: Buffer = Buffer.from(treeDir, 'utf8');
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    current = Buffer.concat([current, Buffer.from(path.sep), Buffer.from(segments[i]!, 'latin1')]);
     const st = await fs.lstat(current).catch(() => null);
     if (st?.isSymbolicLink()) {
       throw new Error(
-        `Unsafe archive: path ${JSON.stringify(relPath)} goes through symlink ${JSON.stringify(parts.slice(0, i + 1).join('/'))}`
+        `Unsafe archive: path ${JSON.stringify(relPath)} goes through symlink ${JSON.stringify(segments.slice(0, i + 1).join('/'))}`
       );
     }
   }
@@ -639,11 +703,14 @@ function validateSymlinkTarget(
   return { ok: true, target };
 }
 
-function assertPathThroughSymlink(state: StageWriter, relPath: string): void {
+function assertPathThroughSymlink(
+  state: StageWriter,
+  relPath: string,
+  relBytes?: Buffer
+): void {
   if (state.symlinkPaths.size === 0) return;
-  const parts = relPath.split('/');
-  for (let i = 1; i < parts.length; i += 1) {
-    if (state.symlinkPaths.has(parts.slice(0, i).join('/'))) {
+  for (const key of rawAncestorKeys(relPath, relBytes)) {
+    if (state.symlinkPaths.has(key)) {
       throw new Error(
         `Unsafe archive member "${relPath}": path goes through a symlink`
       );
@@ -655,11 +722,12 @@ async function writeStagedDirectory(
   state: StageWriter,
   relPath: string,
   mode: number,
-  mtime: number
+  mtime: number,
+  relBytes?: Buffer
 ): Promise<void> {
-  assertPathThroughSymlink(state, relPath);
-  const dest = relativeDest(state.treeDir, relPath);
-  await assertNoSymlinkAncestors(state.treeDir, relPath);
+  assertPathThroughSymlink(state, relPath, relBytes);
+  const dest = relativeDestFor(state.treeDir, relPath, relBytes);
+  await assertNoSymlinkAncestors(state.treeDir, relPath, relBytes);
   const existing = await fs.lstat(dest).catch(() => null);
   if (existing?.isSymbolicLink()) {
     throw new Error(`Refusing to write through symlink at ${relPath}`);
@@ -677,11 +745,12 @@ async function writeStagedFile(
   mode: number,
   mtime: number,
   data: AsyncIterable<Buffer> | Buffer,
-  size?: number
+  size?: number,
+  relBytes?: Buffer
 ): Promise<void> {
-  assertPathThroughSymlink(state, relPath);
-  const dest = relativeDest(state.treeDir, relPath);
-  await assertNoSymlinkAncestors(state.treeDir, relPath);
+  assertPathThroughSymlink(state, relPath, relBytes);
+  const dest = relativeDestFor(state.treeDir, relPath, relBytes);
+  await assertNoSymlinkAncestors(state.treeDir, relPath, relBytes);
   const existing = await fs.lstat(dest).catch(() => null);
   if (existing?.isSymbolicLink()) {
     throw new Error(`Refusing to write through symlink at ${relPath}`);
@@ -689,9 +758,26 @@ async function writeStagedFile(
   if (existing?.isDirectory()) {
     throw new Error(`Cannot restore file ${relPath}: a directory exists at that path`);
   }
-  await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o755 });
+  await fs.mkdir(parentOfPath(dest), { recursive: true, mode: 0o755 });
   if (Buffer.isBuffer(data)) {
     await fs.writeFile(dest, data, { mode: 0o600 });
+  } else if (typeof dest !== 'string') {
+    // Bun's createWriteStream rejects Buffer paths; write through a FileHandle.
+    const source = data instanceof Readable ? data : Readable.from(data);
+    const handle = await fs.open(dest, 'w', 0o600);
+    try {
+      for await (const chunk of source) {
+        state.signal?.throwIfAborted();
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset);
+          offset += bytesWritten;
+        }
+      }
+    } finally {
+      await handle.close().catch(() => {});
+    }
   } else {
     const source = data instanceof Readable ? data : Readable.from(data);
     const output = createWriteStream(dest, { mode: 0o600 });
@@ -709,7 +795,8 @@ async function writeStagedSymlink(
   relPath: string,
   mode: number,
   mtime: number,
-  targetBytes: Buffer
+  targetBytes: Buffer,
+  relBytes?: Buffer
 ): Promise<void> {
   const check = validateSymlinkTarget(relPath, targetBytes, state.mode);
   if (!check.ok) {
@@ -718,17 +805,17 @@ async function writeStagedSymlink(
     );
     return;
   }
-  assertPathThroughSymlink(state, relPath);
-  const dest = relativeDest(state.treeDir, relPath);
-  await assertNoSymlinkAncestors(state.treeDir, relPath);
-  await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o755 });
+  assertPathThroughSymlink(state, relPath, relBytes);
+  const dest = relativeDestFor(state.treeDir, relPath, relBytes);
+  await assertNoSymlinkAncestors(state.treeDir, relPath, relBytes);
+  await fs.mkdir(parentOfPath(dest), { recursive: true, mode: 0o755 });
   const existing = await fs.lstat(dest).catch(() => null);
   if (existing) await fs.rm(dest, { recursive: true, force: true });
   await fs.symlink(check.target, dest);
   const date = new Date(Math.max(0, mtime) * 1000);
   await fs.lutimes(dest, date, date).catch(() => {});
   void mode;
-  state.symlinkPaths.add(relPath);
+  state.symlinkPaths.add(rawPathKey(relPath, relBytes));
   state.result.symlinks += 1;
 }
 
@@ -869,33 +956,44 @@ export async function stageArchiveSelectionFromRawRanges(
       }
       return null;
     };
-    const deferred: Array<{ entry: ArchiveIndexEntry; targetPath: string }> = [];
+    const deferred: Array<{
+      entry: ArchiveIndexEntry;
+      targetPath: string;
+      targetBytes: Buffer;
+    }> = [];
     const writeEntry = async (entry: ArchiveIndexEntry): Promise<void> => {
       params.signal?.throwIfAborted();
       const relPath = entry.path;
+      const relBytes = entry.pathB64 ? archiveEntryPathBytes(entry) : undefined;
       if (entry.type === 'dir') {
-        await writeStagedDirectory(state, relPath, entry.mode, entry.mtime);
+        await writeStagedDirectory(state, relPath, entry.mode, entry.mtime, relBytes);
         return;
       }
       if (entry.type === 'symlink') {
         const targetBytes = archiveEntryLinkTargetBytes(entry);
-        await writeStagedSymlink(state, relPath, entry.mode, entry.mtime, targetBytes);
+        await writeStagedSymlink(
+          state,
+          relPath,
+          entry.mode,
+          entry.mtime,
+          targetBytes,
+          relBytes
+        );
         return;
       }
       if (entry.type === 'hardlink') {
-        const targetPath = archiveEntryLinkTargetBytes(entry).toString('utf8');
-        const normalizedTarget = normalizeArchivePathBytes(
-          archiveEntryLinkTargetBytes(entry)
-        ).toString('utf8');
-        const targetSelected = isPathSelected(normalizedTarget, params.includePaths);
+        const linkBytes = archiveEntryLinkTargetBytes(entry);
+        const targetBytes = normalizeArchivePathBytes(linkBytes);
+        const targetPath = targetBytes.toString('utf8');
+        const targetSelected = isPathSelected(targetPath, params.includePaths);
         if (targetSelected) {
-          deferred.push({ entry, targetPath: normalizedTarget });
+          deferred.push({ entry, targetPath, targetBytes });
           return;
         }
-        const targetEntry = await findEntry(normalizedTarget);
+        const targetEntry = await findEntry(targetPath);
         if (!targetEntry || targetEntry.type !== 'file') {
           throw new Error(
-            `Cannot restore hard link ${relPath}: target ${normalizedTarget} is not available in the backup`
+            `Cannot restore hard link ${relPath}: target ${targetPath} is not available in the backup`
           );
         }
         await writeStagedFile(
@@ -904,10 +1002,10 @@ export async function stageArchiveSelectionFromRawRanges(
           entry.mode,
           entry.mtime,
           rawSource.read(targetEntry.dataStart, targetEntry.size, params.signal),
-          targetEntry.size
+          targetEntry.size,
+          relBytes
         );
         state.result.materializedHardlinks.push(relPath);
-        void targetPath;
         return;
       }
       if (entry.type !== 'file') {
@@ -921,7 +1019,8 @@ export async function stageArchiveSelectionFromRawRanges(
         entry.mode,
         entry.mtime,
         rawSource.read(entry.dataStart, entry.size, params.signal),
-        entry.size
+        entry.size,
+        relBytes
       );
     };
 
@@ -939,12 +1038,13 @@ export async function stageArchiveSelectionFromRawRanges(
     // Resolve hard links whose target was selected (it should now be staged).
     for (const item of deferred) {
       params.signal?.throwIfAborted();
-      const targetDest = relativeDest(treeDir, item.targetPath);
+      const targetDest = relativeDestFor(treeDir, item.targetPath, item.targetBytes);
       const targetStat = await fs.lstat(targetDest).catch(() => null);
+      const entryBytes = item.entry.pathB64 ? archiveEntryPathBytes(item.entry) : undefined;
       if (targetStat?.isFile() && !targetStat.isSymbolicLink()) {
-        const dest = relativeDest(treeDir, item.entry.path);
-        await assertNoSymlinkAncestors(treeDir, item.entry.path);
-        await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o755 });
+        const dest = relativeDestFor(treeDir, item.entry.path, entryBytes);
+        await assertNoSymlinkAncestors(treeDir, item.entry.path, entryBytes);
+        await fs.mkdir(parentOfPath(dest), { recursive: true, mode: 0o755 });
         const existing = await fs.lstat(dest).catch(() => null);
         if (existing) await fs.rm(dest, { recursive: true, force: true });
         await fs.link(targetDest, dest);
@@ -963,7 +1063,8 @@ export async function stageArchiveSelectionFromRawRanges(
           item.entry.mode,
           item.entry.mtime,
           rawSource.read(targetEntry.dataStart, targetEntry.size, params.signal),
-          targetEntry.size
+          targetEntry.size,
+          entryBytes
         );
         state.result.materializedHardlinks.push(item.entry.path);
       }
@@ -996,7 +1097,9 @@ export async function stageArchiveSelectionSequential(
   let endReason: 'marker' | 'eof' | null = null;
   const deferred: Array<{
     relPath: string;
+    relBytes?: Buffer;
     targetPath: string;
+    targetBytes: Buffer;
     mode: number;
     mtime: number;
   }> = [];
@@ -1015,6 +1118,7 @@ export async function stageArchiveSelectionSequential(
         continue;
       }
       const relPath = mapped.path;
+      const relBytes = mapped.pathB64 ? mapped.bytes : undefined;
       if (!memberIsSelected(relPath, params.includePaths)) {
         // tarMembers drains unread data on the next iteration.
         continue;
@@ -1022,7 +1126,7 @@ export async function stageArchiveSelectionSequential(
       const header: ParsedTarHeader = member.header;
       const type = archiveEntryTypeForIndex(header);
       if (type === 'dir') {
-        await writeStagedDirectory(state, relPath, header.mode, header.mtime);
+        await writeStagedDirectory(state, relPath, header.mode, header.mtime, relBytes);
         continue;
       }
       if (type === 'symlink') {
@@ -1031,16 +1135,20 @@ export async function stageArchiveSelectionSequential(
           relPath,
           header.mode,
           header.mtime,
-          header.linknameBytes
+          header.linknameBytes,
+          relBytes
         );
         continue;
       }
       if (type === 'hardlink') {
-        const targetPath = normalizeArchivePathBytes(header.linknameBytes).toString('utf8');
+        const targetBytes = normalizeArchivePathBytes(header.linknameBytes);
+        const targetPath = targetBytes.toString('utf8');
         if (isPathSelected(targetPath, params.includePaths)) {
           deferred.push({
             relPath,
+            relBytes,
             targetPath,
+            targetBytes,
             mode: header.mode,
             mtime: header.mtime,
           });
@@ -1061,7 +1169,8 @@ export async function stageArchiveSelectionSequential(
         header.mode,
         header.mtime,
         member.data as AsyncIterable<Buffer>,
-        header.size
+        header.size,
+        relBytes
       );
     }
     if (endReason !== 'marker') {
@@ -1070,16 +1179,16 @@ export async function stageArchiveSelectionSequential(
     await pass.drain();
     for (const item of deferred) {
       params.signal?.throwIfAborted();
-      const targetDest = relativeDest(treeDir, item.targetPath);
+      const targetDest = relativeDestFor(treeDir, item.targetPath, item.targetBytes);
       const targetStat = await fs.lstat(targetDest).catch(() => null);
       if (!targetStat?.isFile() || targetStat.isSymbolicLink()) {
         throw new Error(
           `Cannot restore hard link ${item.relPath}: target ${item.targetPath} is not available in the restored selection`
         );
       }
-      const dest = relativeDest(treeDir, item.relPath);
-      await assertNoSymlinkAncestors(treeDir, item.relPath);
-      await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o755 });
+      const dest = relativeDestFor(treeDir, item.relPath, item.relBytes);
+      await assertNoSymlinkAncestors(treeDir, item.relPath, item.relBytes);
+      await fs.mkdir(parentOfPath(dest), { recursive: true, mode: 0o755 });
       const existing = await fs.lstat(dest).catch(() => null);
       if (existing) await fs.rm(dest, { recursive: true, force: true });
       await fs.link(targetDest, dest);

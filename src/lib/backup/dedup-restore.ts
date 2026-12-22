@@ -101,6 +101,12 @@ export type MaterializeDedupArtifactOptions = {
    * resolved. On Bro Space peers only the packs holding them are recalled.
    */
   neededChunkIndices?: readonly number[];
+  /**
+   * Bro Space only: fetch packs on demand from `readPackRanges` instead of
+   * downloading every needed pack up front (used by archive index building so
+   * only packs holding requested tar headers are recalled).
+   */
+  lazyPacks?: boolean;
   signal?: AbortSignal;
 };
 
@@ -524,6 +530,133 @@ async function preparePeerDedupStore(
     const packDest = (packId: string) => path.join(packsDir, `${packId}.pack`);
     const packKey = (packId: string) =>
       joinPeerKey(storePrefix, 'packs', `${packId}.pack`);
+
+    const lazyPackMode = options.lazyPacks === true && !options.neededChunkIndices;
+    if (lazyPackMode) {
+      const packSizes = new Map<string, number>();
+      for (const entry of loaded.values()) {
+        packSizes.set(entry.packId, entry.index.packSize);
+      }
+      const packFetches = new Map<string, Promise<void>>();
+      const fetchPack = async (packId: string): Promise<void> => {
+        signal?.throwIfAborted();
+        const dest = packDest(packId);
+        await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+        const key = packKey(packId);
+        if (peer.transport === 'mailbox') {
+          if (await peerStaging.stagedObjectExists(peerId, key)) {
+            await fs.copyFile(peerStaging.peerStagingObjectPath(peerId, key), dest);
+          } else {
+            const recall = await peerRecall.ensureRecall({
+              peerId,
+              objectKey: key,
+              historyId: options.historyId ?? null,
+              expectedSha256: packId,
+            });
+            signal?.throwIfAborted();
+            if (recall.status === 'ready') {
+              await peerRecall.consumeRecallArtifact(recall.id, peerId, dest);
+            } else {
+              if (peer.status !== 'active') throw revokedError();
+              signal?.throwIfAborted();
+              throw new PeerRecallPendingError(
+                recall.id,
+                `Waiting for ${peer.name} to send pack ${packId.slice(0, 12)}…`
+              );
+            }
+          }
+        } else {
+          if (peer.status !== 'active') throw revokedError();
+          await peerClient.downloadPeerObject(peer, key, dest, { signal });
+        }
+        const actual = await sha256File(dest);
+        if (actual !== packId) {
+          await fs.rm(dest, { force: true }).catch(() => {});
+          throw restoreRequestError(
+            `Chunk pack ${packId} integrity check failed: expected sha256 ${packId}, got ${actual}`,
+            'not-restorable'
+          );
+        }
+        const expectedSize = packSizes.get(packId);
+        if (expectedSize != null) {
+          const st = await fs.stat(dest);
+          if (st.size !== expectedSize) {
+            await fs.rm(dest, { force: true }).catch(() => {});
+            throw restoreRequestError(
+              `Chunk pack ${packId} size ${st.size} does not match index packSize ${expectedSize}`,
+              'not-restorable'
+            );
+          }
+        }
+      };
+      const ensurePack = async (packId: string): Promise<void> => {
+        let pending = packFetches.get(packId);
+        if (!pending) {
+          pending = fetchPack(packId).catch((error) => {
+            packFetches.delete(packId);
+            throw error;
+          });
+          packFetches.set(packId, pending);
+        }
+        await pending;
+      };
+      const lazyStore: ChunkStore = {
+        label: localStore.label,
+        listPacks: async () => {
+          const packs: Array<{ name: string; size: number; mtimeMs: number }> = [];
+          for (const [name, size] of packSizes) {
+            packs.push({ name, size, mtimeMs: 0 });
+          }
+          return packs;
+        },
+        listIndexes: async () =>
+          [...loaded.values()].map((entry) => ({
+            name: entry.name,
+            size: entry.rawBytes.byteLength,
+            mtimeMs: 0,
+          })),
+        readIndex: async (name: string) => {
+          const entry = loaded.get(name);
+          if (!entry) throw new Error(`Chunk index ${name} is missing from ${label}`);
+          return entry.rawBytes;
+        },
+        readPackRanges: async (packId, ranges, rangeSignal) => {
+          await ensurePack(packId);
+          return localStore.readPackRanges(packId, ranges, rangeSignal);
+        },
+        putPack: async () => {
+          throw new Error('Peer lazy store is read-only');
+        },
+        putIndex: async () => {
+          throw new Error('Peer lazy store is read-only');
+        },
+        deletePacks: async () => {
+          throw new Error('Peer lazy store is read-only');
+        },
+        deleteIndexes: async () => {
+          throw new Error('Peer lazy store is read-only');
+        },
+        putManifest: async () => {
+          throw new Error('Peer lazy store is read-only');
+        },
+        readManifest: async () => {
+          throw new Error('Peer lazy store is read-only');
+        },
+        listManifests: async () => [],
+        sweepTemp: async () => 0,
+        dispose: async () => {
+          await localStore.dispose();
+        },
+      };
+      return {
+        tempDir,
+        manifestBytes,
+        manifest: summarizeChunkManifest(manifest),
+        manifestRelPath,
+        store: lazyStore,
+        identities,
+      };
+    }
 
     if (peer.transport === 'mailbox') {
       const stagedPackIds: string[] = [];
