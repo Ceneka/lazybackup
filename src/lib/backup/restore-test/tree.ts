@@ -239,9 +239,9 @@ export function compareRunCounts(input: CompareRunCountsInput): CompareRunCounts
       : convention.kind === 'files'
         ? (convention.files ?? 0) > 0
         : (convention.files ?? 0) > 1 || (convention.bytes ?? 0) > 0;
-  if (expectedHadFiles && input.files === 0 && input.symlinks === 0) {
+  if (expectedHadFiles && input.files === 0) {
     throw new Error(
-      'Stored path tree is empty: the backup run recorded files but the stored tree has none'
+      'Stored path tree is empty: the backup run recorded files but the stored tree has no regular files'
     );
   }
 
