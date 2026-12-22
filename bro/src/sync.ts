@@ -1,4 +1,8 @@
+import { createHash } from 'crypto';
+import { createReadStream } from 'fs';
 import fs from 'fs/promises';
+import { Writable } from 'stream';
+import { pipeline } from 'stream/promises';
 import pkg from '../package.json';
 import { objectsDir, saveConfig, type BroConfig } from './config';
 import { assertDiskRoom } from './disk';
@@ -21,8 +25,17 @@ import { safeRemoteFetch, type RemoteRequestInit } from './remote';
 
 export const PEER_CONTROL_JSON_LIMIT = 4 * 1024 * 1024;
 const CONTROL_TIMEOUT_MS = 30_000;
+export const OBJECT_CHECK_BUDGET_MS = 60_000;
+export const OBJECT_CHECK_BATCH_MAX = 100;
+const OBJECT_CHECK_FLUSH_MS = 10_000;
 
-export type SyncActivityKind = 'idle' | 'checking' | 'downloading' | 'uploading' | 'deleting';
+export type SyncActivityKind =
+  | 'idle'
+  | 'checking'
+  | 'verifying'
+  | 'downloading'
+  | 'uploading'
+  | 'deleting';
 
 /** What the loop is doing right now, for the status header. */
 export type SyncActivity = {
@@ -73,6 +86,13 @@ let status: SyncStatus = {
 
 /** Set by applyFailure during a pass: the host could not be reached. */
 let passFailed = false;
+
+/** Aborted on quit so an in-flight object hash stops reading the disk. */
+const shutdownController = new AbortController();
+
+export function abortSyncForShutdown(): void {
+  shutdownController.abort();
+}
 
 export function getSyncStatus(cfg: BroConfig): SyncStatus {
   return {
@@ -221,6 +241,187 @@ async function hostFetch(
       Authorization: `Bearer ${cfg.outboundToken}`,
     },
   });
+}
+
+export type ObjectCheck = {
+  id: string;
+  key: string;
+  hash: boolean;
+};
+
+export type ObjectCheckResult = {
+  id: string;
+  key: string;
+  exists: boolean;
+  size?: number;
+  sha256?: string;
+  error?: string;
+};
+
+export type SyncPassOptions = {
+  /** Test seam: time budget for host-requested object checks (default 60 s). */
+  checkBudgetMs?: number;
+  /** Test seam: clock for the check budget and batch flush timers. */
+  now?: () => number;
+  /** Abort object checks (shutdown or tests). */
+  signal?: AbortSignal;
+};
+
+function shortFsError(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  if (typeof code === 'string' && /^[A-Z0-9_]+$/.test(code)) return code;
+  const name = error instanceof Error ? error.name : '';
+  if (name === 'AbortError' || name === 'TimeoutError') return name;
+  return 'read failed';
+}
+
+async function sha256FileStreaming(filePath: string, signal: AbortSignal): Promise<string> {
+  const hash = createHash('sha256');
+  await pipeline(
+    createReadStream(filePath, { signal }),
+    new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        hash.update(chunk);
+        callback();
+      },
+    })
+  );
+  return hash.digest('hex');
+}
+
+function parseObjectCheck(raw: unknown): ObjectCheck | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !row.id) return null;
+  if (typeof row.key !== 'string' || !row.key) return null;
+  return { id: row.id, key: row.key, hash: row.hash === true };
+}
+
+async function checkStoredObject(
+  cfg: BroConfig,
+  check: ObjectCheck,
+  signal: AbortSignal
+): Promise<ObjectCheckResult> {
+  const base = { id: check.id, key: check.key };
+  let filePath: string;
+  try {
+    filePath = objectFilePath(cfg, check.key);
+  } catch {
+    return { ...base, exists: false, error: 'Invalid object key' };
+  }
+  signal.throwIfAborted();
+  let stat;
+  try {
+    stat = await fs.stat(filePath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { ...base, exists: false };
+    return { ...base, exists: true, error: shortFsError(error) };
+  }
+  if (!stat.isFile()) {
+    return { ...base, exists: true, size: stat.size, error: 'Not a regular file' };
+  }
+  if (!check.hash) {
+    return { ...base, exists: true, size: stat.size };
+  }
+  try {
+    signal.throwIfAborted();
+    const sha256 = await sha256FileStreaming(filePath, signal);
+    return { ...base, exists: true, size: stat.size, sha256 };
+  } catch (error) {
+    if (signal.aborted) throw error;
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { ...base, exists: false };
+    return { ...base, exists: true, size: stat.size, error: shortFsError(error) };
+  }
+}
+
+async function sendObjectCheckResults(
+  cfg: BroConfig,
+  results: ObjectCheckResult[]
+): Promise<boolean> {
+  if (results.length === 0) return true;
+  try {
+    const res = await hostFetch(cfg, '/api/peers/agent/check', {
+      method: 'POST',
+      signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ results }),
+    });
+    // Older hosts have no check endpoint: ignore silently.
+    if (res.status === 404 || res.status === 405) return false;
+    if (!res.ok) {
+      console.warn(`[lazybro] object check report failed (${res.status})`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn(
+      '[lazybro] object check report:',
+      err instanceof Error ? err.message : String(err)
+    );
+    return false;
+  }
+}
+
+/**
+ * Answer the host's on-disk object checks (verify). Runs last in a pass with a
+ * time budget so transfers and recalls are never delayed; unfinished checks
+ * stay with the host for the next pass. A reporting failure is best effort.
+ */
+async function runObjectChecks(
+  cfg: BroConfig,
+  checks: unknown,
+  options: SyncPassOptions = {}
+): Promise<void> {
+  if (!Array.isArray(checks) || checks.length === 0) return;
+  const budgetMs = options.checkBudgetMs ?? OBJECT_CHECK_BUDGET_MS;
+  const now = options.now ?? Date.now;
+  const signal = options.signal
+    ? AbortSignal.any([shutdownController.signal, options.signal])
+    : shutdownController.signal;
+  if (signal.aborted) return;
+
+  const startedAt = now();
+  let lastFlushAt = startedAt;
+  let processed = 0;
+  let batch: ObjectCheckResult[] = [];
+  const flush = async (): Promise<boolean> => {
+    if (batch.length === 0) return true;
+    const pending = batch;
+    batch = [];
+    lastFlushAt = now();
+    return sendObjectCheckResults(cfg, pending);
+  };
+
+  for (const raw of checks) {
+    if (signal.aborted) break;
+    const check = parseObjectCheck(raw);
+    if (!check) continue;
+    // Always let the first check of a pass finish, even when it exceeds the
+    // whole budget; otherwise a large object would never make progress.
+    if (processed > 0 && now() - startedAt >= budgetMs) break;
+    let result: ObjectCheckResult;
+    try {
+      result = await withSyncActivity({ kind: 'verifying', key: check.key }, () =>
+        checkStoredObject(cfg, check, signal)
+      );
+    } catch (error) {
+      if (signal.aborted) break;
+      result = {
+        id: check.id,
+        key: check.key,
+        exists: true,
+        error: shortFsError(error),
+      };
+    }
+    processed += 1;
+    batch.push(result);
+    if (batch.length >= OBJECT_CHECK_BATCH_MAX || now() - lastFlushAt >= OBJECT_CHECK_FLUSH_MS) {
+      if (!(await flush())) break;
+    }
+  }
+  if (batch.length > 0 && !signal.aborted) await flush();
 }
 
 /**
@@ -429,6 +630,7 @@ async function sendStatusReport(cfg: BroConfig): Promise<void> {
         lastSyncAt: status.lastSyncAt,
         lastError: status.lastError,
         appVersion: pkg.version,
+        features: ['object-check'],
       }),
     });
     if (res.status === 401 || res.status === 403) {
@@ -446,10 +648,10 @@ async function sendStatusReport(cfg: BroConfig): Promise<void> {
   }
 }
 
-async function runSyncOnce(cfg: BroConfig): Promise<SyncStatus> {
+async function runSyncOnce(cfg: BroConfig, options?: SyncPassOptions): Promise<SyncStatus> {
   passFailed = false;
   try {
-    await runSyncPass(cfg);
+    await runSyncPass(cfg, options);
   } finally {
     // Unpaired passes report no failure, so this also resets the backoff.
     status.consecutiveFailures = passFailed ? status.consecutiveFailures + 1 : 0;
@@ -458,7 +660,7 @@ async function runSyncOnce(cfg: BroConfig): Promise<SyncStatus> {
   return getSyncStatus(cfg);
 }
 
-async function runSyncPass(cfg: BroConfig): Promise<SyncStatus> {
+async function runSyncPass(cfg: BroConfig, options?: SyncPassOptions): Promise<SyncStatus> {
   if (!cfg.hostBaseUrl || !cfg.outboundToken) {
     status.hostReachable = false;
     status.authRevoked = false;
@@ -510,6 +712,7 @@ async function runSyncPass(cfg: BroConfig): Promise<SyncStatus> {
       recallChunkMaxBytes?: number;
       rotateToken?: unknown;
       inventory?: boolean;
+      checks?: ObjectCheck[];
     };
     applyRotatedToken(cfg, work);
     applyHostStoreFields(cfg, work);
@@ -666,6 +869,17 @@ async function runSyncPass(cfg: BroConfig): Promise<SyncStatus> {
     status.lastError = itemSummary.lastError;
 
     await sendStatusReport(cfg);
+
+    // Host-requested integrity checks go last so transfers and recalls are
+    // never delayed; a check or reporting failure is best effort.
+    try {
+      await runObjectChecks(cfg, work.checks, options);
+    } catch (err) {
+      console.warn(
+        '[lazybro] object checks:',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
   } catch (err) {
     // Reached but unexpected (bad work JSON, etc.): retryable, not offline.
     passFailed = true;

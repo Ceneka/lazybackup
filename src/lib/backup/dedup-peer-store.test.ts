@@ -22,11 +22,35 @@ process.env.BACKUP_STORAGE_PATH = storageRoot;
 // in a non-isolated `bun test` the shared singleton may already point at
 // another file's database or be closed by it.
 const realDbExports = { ...(await import('@/lib/db')) };
+const realPinned = { ...(await import('@/lib/net/pinned-fetch')) };
+const pinnedDeletes: string[] = [];
+let onPinnedDelete: ((key: string) => void) | null = null;
+mock.module('@/lib/net/pinned-fetch', () => ({
+  ...realPinned,
+  pinnedFetch: async (
+    rawUrl: string,
+    _policy: unknown,
+    init?: { method?: string }
+  ) => {
+    const url = new URL(rawUrl);
+    if (
+      url.pathname === '/api/peers/store' &&
+      (init?.method || 'GET').toUpperCase() === 'DELETE'
+    ) {
+      const key = url.searchParams.get('key') || '';
+      pinnedDeletes.push(key);
+      onPinnedDelete?.(key);
+      return Response.json({ deleted: 1 });
+    }
+    return Response.json({ error: 'not found' }, { status: 404 });
+  },
+}));
 const dbClient = createClient({ url: process.env.DATABASE_URL!, timeout: 5000 });
 const db = drizzle(dbClient, { schema: dbSchema });
 mock.module('@/lib/db', () => ({ db }));
 afterAll(() => {
   mock.module('@/lib/db', () => realDbExports);
+  mock.module('@/lib/net/pinned-fetch', () => realPinned);
   dbClient.close();
 });
 const { runMigration } = await import('@/lib/db/migrate');
@@ -40,6 +64,10 @@ const {
   peers,
 } = await import('@/lib/db/schema');
 const { PeerChunkStore } = await import('./dedup-peer-store');
+const { cleanupPeerRunObjectsForHistory, reconcilePeerRunObjectsAtStartup } = await import(
+  './dedup-peer-cleanup'
+);
+const { markInterruptedRunningBackups } = await import('./interrupted-runs');
 const {
   catalogBaseHash,
   peerDedupBaseDir,
@@ -159,6 +187,8 @@ beforeEach(async () => {
   await db.delete(peers);
   await fs.rm(path.join(storageRoot, 'peers-staging'), { recursive: true, force: true });
   await fs.rm(path.join(storageRoot, 'peers-dedup'), { recursive: true, force: true });
+  pinnedDeletes.length = 0;
+  onPinnedDelete = null;
 });
 
 describe('PeerChunkStore', () => {
@@ -495,6 +525,164 @@ describe('PeerChunkStore', () => {
       [indexKey, packKey].sort()
     );
     expect(await stagedObjectExists(peer.id, packKey)).toBe(false);
+  });
+
+  test('mailbox: a fast ACK during staging is not overwritten back to unacked', async () => {
+    const { peer } = await insertPeer('p_ack_race');
+    await insertConfig('cfg_ack_race', peer.id);
+    await insertHistory('h_ack_race', 'cfg_ack_race', null, {
+      snapshot: { enableDedup: true, destinationKind: 'peer', destinationPath: 'backups/ack' },
+    });
+    const store = new PeerChunkStore({
+      peer,
+      base: 'backups/ack',
+      historyId: 'h_ack_race',
+      configId: 'cfg_ack_race',
+    });
+    const internal = store as unknown as {
+      stageLocalFile(
+        objectKey: string,
+        localFilePath: string,
+        signal?: AbortSignal
+      ): Promise<void>;
+    };
+    const realStage = internal.stageLocalFile.bind(store);
+    internal.stageLocalFile = async (objectKey, localFilePath, signal) => {
+      await realStage(objectKey, localFilePath, signal);
+      // The host pulls and ACKs the staged object before putPack returns.
+      await db
+        .update(peerRunObjects)
+        .set({ acked: true })
+        .where(eq(peerRunObjects.objectKey, objectKey));
+    };
+    const packBytes = Buffer.from('ack-race-pack');
+    const { file, packId } = await writePack('ack-race.bin', packBytes);
+    await store.putPack(packId, file);
+
+    const rows = await db.select().from(peerRunObjects);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.acked).toBe(true);
+  });
+
+  test('crash between recording a put and staging is cleaned after a restart', async () => {
+    const { peer } = await insertPeer('p_crash_reg');
+    await insertConfig('cfg_crash_reg', peer.id);
+    const base = 'backups/crash-reg';
+    await insertHistory('h_crash_reg', 'cfg_crash_reg', null, {
+      status: 'running',
+      snapshot: { enableDedup: true, destinationKind: 'peer', destinationPath: base },
+    });
+    const store = new PeerChunkStore({
+      peer,
+      base,
+      historyId: 'h_crash_reg',
+      configId: 'cfg_crash_reg',
+    });
+    const packId = 'ab'.repeat(32);
+    const missing = path.join(root, 'missing-pack.bin');
+    await expect(store.putPack(packId, missing)).rejects.toThrow();
+
+    const packKey = `${base}/.lazybackup-chunks/packs/${packId}.pack`;
+    const rows = await db.select().from(peerRunObjects);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      historyId: 'h_crash_reg',
+      objectKey: packKey,
+      acked: false,
+    });
+    expect(await listStagedObjects(peer.id)).toEqual([]);
+
+    // Process crash: startup fails the running run, then reconciles its rows.
+    expect(await markInterruptedRunningBackups()).toBe(1);
+    const summary = await reconcilePeerRunObjectsAtStartup();
+    expect(summary.failedRunsCleaned).toBe(1);
+    expect(await db.select().from(peerRunObjects)).toHaveLength(0);
+    expect(await listStagedObjects(peer.id)).toEqual([]);
+  });
+
+  test('crash after staging but before the run finishes is cleaned at startup', async () => {
+    const { peer } = await insertPeer('p_crash_stage');
+    await insertConfig('cfg_crash_stage', peer.id);
+    const base = 'backups/crash-stage';
+    const manifestRel = '2026-03-01_00-00-00/app.tar.gz.chunks.json';
+    await insertHistory('h_crash_stage', 'cfg_crash_stage', null, {
+      status: 'running',
+      snapshot: { enableDedup: true, destinationKind: 'peer', destinationPath: base },
+    });
+    const store = new PeerChunkStore({
+      peer,
+      base,
+      historyId: 'h_crash_stage',
+      configId: 'cfg_crash_stage',
+    });
+    const packBytes = Buffer.from('crash-staged-pack');
+    const { file, packId } = await writePack('crash-staged.bin', packBytes);
+    const indexName = `${packId}.idx`;
+    await store.putPack(packId, file);
+    await store.putIndex(indexName, indexBytes(packId, packBytes.length));
+    await store.putManifest(manifestRel, Buffer.from('{"format":"lazybackup-chunks"}'));
+
+    const rows = await db.select().from(peerRunObjects);
+    expect(rows).toHaveLength(3);
+    expect(rows.every((row) => !row.acked)).toBe(true);
+    expect(await listStagedObjects(peer.id)).toHaveLength(3);
+    expect(
+      await exists(path.join(peerDedupIndexDir(peer.id, base), indexName))
+    ).toBe(true);
+
+    expect(await markInterruptedRunningBackups()).toBe(1);
+    const summary = await reconcilePeerRunObjectsAtStartup();
+    expect(summary.failedRunsCleaned).toBe(1);
+    expect(await db.select().from(peerRunObjects)).toHaveLength(0);
+    expect(await listStagedObjects(peer.id)).toEqual([]);
+    expect(
+      await fs.readdir(peerDedupBaseDir(peer.id, base)).catch(() => [])
+    ).toEqual([]);
+  });
+
+  test('failed direct upload is deleted remotely along with its tracking row', async () => {
+    const { peer } = await insertPeer('p_direct_fail', {
+      transport: 'direct',
+      remoteBaseUrl: 'http://host.test:3000',
+    });
+    await insertConfig('cfg_direct_fail', peer.id);
+    const base = 'backups/direct-fail';
+    await insertHistory('h_direct_fail', 'cfg_direct_fail', null, {
+      status: 'failed',
+      snapshot: { enableDedup: true, destinationKind: 'peer', destinationPath: base },
+    });
+    const remote = new Map<string, Buffer>();
+    onPinnedDelete = (key) => {
+      remote.delete(key);
+    };
+    const store = new PeerChunkStore({
+      peer,
+      base,
+      historyId: 'h_direct_fail',
+      configId: 'cfg_direct_fail',
+      client: {
+        uploadPeerObject: async (_peer, objectKey, localFilePath) => {
+          // Bytes reach the peer, then the response is lost (crash/failure).
+          remote.set(objectKey, await fs.readFile(localFilePath));
+          throw new Error('connection reset after upload');
+        },
+      },
+    });
+    const packBytes = Buffer.from('direct-fail-pack');
+    const { file, packId } = await writePack('direct-fail.bin', packBytes);
+    const packKey = `${base}/.lazybackup-chunks/packs/${packId}.pack`;
+    await expect(store.putPack(packId, file)).rejects.toThrow(/connection reset/);
+
+    expect(remote.has(packKey)).toBe(true);
+    const rows = await db.select().from(peerRunObjects);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.acked).toBe(false);
+
+    const result = await cleanupPeerRunObjectsForHistory('h_direct_fail');
+    expect(result.deletedRemote).toBe(1);
+    expect(pinnedDeletes).toContain(packKey);
+    expect(remote.has(packKey)).toBe(false);
+    expect(await db.select().from(peerRunObjects)).toHaveLength(0);
   });
 
   test('removing a peer deletes its dedup catalog directory and tracking rows', async () => {

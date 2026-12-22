@@ -316,7 +316,11 @@ export async function cleanupPeerRunObjectsForHistory(
           );
         }
 
-        if (row.acked) {
+        // Direct uploads have a tracking row before the remote object is
+        // stored, so an unacked row may still have reached the peer (crash or
+        // failed response after the bytes landed). Delete it there too; 404 is
+        // treated as already gone by the client.
+        if (row.acked || peer?.transport === 'direct') {
           const outcome = await deletePeerObjectKeys({
             peer,
             keys: [row.objectKey],

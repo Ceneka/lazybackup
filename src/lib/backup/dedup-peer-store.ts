@@ -308,15 +308,12 @@ export class PeerChunkStore implements ChunkStore {
     return false;
   }
 
-  private async recordPut(result: {
-    objectKey: string;
-    acked: boolean;
-  }): Promise<void> {
+  private async recordPut(objectKey: string, acked: boolean): Promise<void> {
     await recordPeerRunObject({
       historyId: this.historyId,
       peerId: this.peer.id,
-      objectKey: result.objectKey,
-      acked: result.acked,
+      objectKey,
+      acked,
     });
   }
 
@@ -361,32 +358,36 @@ export class PeerChunkStore implements ChunkStore {
     signal?.throwIfAborted();
     this.assertPeerActive();
     const objectKey = this.packKey(packId);
-    let acked: boolean;
+    // Track the object before touching the mailbox/peer so a crash mid-upload
+    // still leaves a row for the failed-run cleanup to find and remove.
+    await this.recordPut(objectKey, false);
     if (this.peer.transport === 'direct') {
       await this.client.uploadPeerObject(this.peer, objectKey, localFilePath, {
         sha256Hex: packId,
         bandwidthLimitKbps: this.bandwidthLimitKbps,
         signal,
       });
-      acked = true;
+      await this.recordPut(objectKey, true);
     } else {
+      // Mailbox ACKs can arrive while/right after staging; never overwrite an
+      // ACK that already flipped this row to acked.
       await this.stageLocalFile(objectKey, localFilePath, signal);
-      acked = false;
     }
     signal?.throwIfAborted();
-    await this.recordPut({ objectKey, acked });
   }
 
   async putIndex(name: string, bytes: Uint8Array, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     this.assertPeerActive();
     const objectKey = this.indexKey(name);
-    const acked =
-      this.peer.transport === 'direct'
-        ? await this.uploadBytes(objectKey, bytes, signal)
-        : await this.stageBytes(objectKey, bytes, signal);
+    await this.recordPut(objectKey, false);
+    if (this.peer.transport === 'direct') {
+      await this.uploadBytes(objectKey, bytes, signal);
+      await this.recordPut(objectKey, true);
+    } else {
+      await this.stageBytes(objectKey, bytes, signal);
+    }
     signal?.throwIfAborted();
-    await this.recordPut({ objectKey, acked });
     await writeCatalogIndex(this.peer.id, this.base, name, bytes);
   }
 
@@ -561,12 +562,14 @@ export class PeerChunkStore implements ChunkStore {
     this.assertPeerActive();
     assertSafeManifestRelPath(relPath);
     const objectKey = this.manifestKey(relPath);
-    const acked =
-      this.peer.transport === 'direct'
-        ? await this.uploadBytes(objectKey, bytes, signal)
-        : await this.stageBytes(objectKey, bytes, signal);
+    await this.recordPut(objectKey, false);
+    if (this.peer.transport === 'direct') {
+      await this.uploadBytes(objectKey, bytes, signal);
+      await this.recordPut(objectKey, true);
+    } else {
+      await this.stageBytes(objectKey, bytes, signal);
+    }
     signal?.throwIfAborted();
-    await this.recordPut({ objectKey, acked });
     await writeCatalogManifest(this.peer.id, this.base, relPath, bytes);
   }
 

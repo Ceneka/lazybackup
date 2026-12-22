@@ -163,6 +163,13 @@ describe('activityView', () => {
     expect(act.hint).toContain('Next try in 2 min.');
   });
 
+  test('verifying stored backups has its own activity line', () => {
+    const st = status({ activity: { kind: 'verifying', key: 'packs/a.pack' } });
+    const act = activityView(st, connectionView(st), NOW);
+    expect(act.activity).toBe('Verifying stored backups…');
+    expect(act.hint).toContain('confirm they are intact');
+  });
+
   test('pending pulls are counted in the backups', () => {
     const st = status({ pendingPulls: 2 });
     expect(activityView(st, connectionView(st), NOW).activity).toBe('Receiving 2 backups…');

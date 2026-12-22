@@ -73,6 +73,7 @@ When you’re connected, a short guided flow walks you through the folder, start
 
 - Keep LazyBro running (or let it start at login). Restores and new backups only move while it’s open.
 - The status header at the top tells you whether the connection is healthy, and shows what LazyBro is doing right now: checking in, downloading a backup (with progress), removing an old copy, or idle.
+- When your friend asks to verify their backups, LazyBro reads the files stored here from disk and reports their sizes and SHA-256 hashes. It never uploads backup contents for a check.
 - **Overview** lists the backups your friend has stored here. **My backups** backs up your own folders (see below). **Settings** holds the folder, start at login, transfer speed, your name, your backup key and disconnect. **About** has the version, the log file and Quit.
 - Your friend never sees the contents of what’s stored — only encrypted files.
 - If your friend’s LazyBackup is offline for a bit, LazyBro quietly retries.
