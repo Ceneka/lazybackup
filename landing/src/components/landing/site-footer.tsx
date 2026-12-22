@@ -13,6 +13,7 @@ const footerLinks = [
   { href: "/code-signing", label: "Code signing policy" },
   { href: "/blog", label: "Blog" },
   { href: "/changelog", label: "Changelog" },
+  { href: `${GITHUB_URL}#how-ai-is-used`, label: "How AI is used", external: true },
   { href: `${GITHUB_URL}#readme`, label: "Docs", external: true },
 ] as const;
 
@@ -27,6 +28,10 @@ export function SiteFooter() {
             wordmarkClassName="text-base text-slate-300"
           />
           <p>© {new Date().getFullYear()} Ceneka. MIT licensed.</p>
+          <p className="text-xs text-slate-600">
+            This site counts visits with Cloudflare Web Analytics, without
+            cookies. The app has no telemetry.
+          </p>
         </div>
         <div className="flex flex-wrap justify-center gap-x-8 gap-y-2">
           {footerLinks.map((link) => (
