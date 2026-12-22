@@ -180,7 +180,8 @@ describe('LazyBro object checks', () => {
     });
   });
 
-  test('a read error reports exists:true with a short error and no paths', async () => {
+  // Root (the Alpine CI container) can read a mode-000 file.
+  test.skipIf(process.getuid?.() === 0)('a read error reports exists:true with a short error and no paths', async () => {
     const file = await writeObject(cfg, 'secret.pack', Buffer.from('abc'));
     await fs.chmod(file, 0o000);
     try {
