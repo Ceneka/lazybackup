@@ -11,6 +11,7 @@ import {
   packDatabaseDumpLocal,
   resetBunBinaryCacheForTests,
   resolveBunBinary,
+  runningBunCli,
   snapshotSqliteLocal,
 } from './index';
 import {
@@ -72,6 +73,32 @@ async function simulateNodeRuntime(dir: string): Promise<{ bin: string; home: st
   resetBunBinaryCacheForTests();
   return { bin, home };
 }
+
+describe('runningBunCli', () => {
+  test('returns the running Bun CLI', () => {
+    expect(
+      runningBunCli({
+        bunVersion: '1.4.5',
+        standalone: false,
+        execPath: '/usr/local/bin/bun',
+      })
+    ).toBe('/usr/local/bin/bun');
+    expect(runningBunCli()).toBe(process.execPath);
+  });
+
+  test('returns null on Node and for compiled standalone executables', () => {
+    expect(runningBunCli({ standalone: false, execPath: '/usr/bin/node' })).toBeNull();
+    // A compiled AOT/JIT executable reports process.versions.bun, but its
+    // execPath is the app binary, not a `bun` CLI that can run `-e`.
+    expect(
+      runningBunCli({
+        bunVersion: '1.5.0',
+        standalone: true,
+        execPath: '/app/server-aot',
+      })
+    ).toBeNull();
+  });
+});
 
 describe('resolveBunBinary', () => {
   test('uses the running Bun executable under Bun', async () => {
