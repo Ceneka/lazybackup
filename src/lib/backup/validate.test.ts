@@ -493,3 +493,83 @@ describe('validateBackupConfig - incremental dedup source', () => {
     expect(check?.message).toContain('runs fall back to full transfer');
   });
 });
+
+
+describe('validateBackupConfig preserveMetadata check', () => {
+  async function withFakeLocalRsync<T>(
+    versionOutput: string,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-validate-rsync-'));
+    const previousPath = process.env.PATH;
+    try {
+      await fs.writeFile(
+        path.join(dir, 'rsync'),
+        `#!/bin/sh\necho '${versionOutput}'\n`,
+        { mode: 0o755 }
+      );
+      process.env.PATH = `${dir}${path.delimiter}${previousPath ?? ''}`;
+      return await fn();
+    } finally {
+      process.env.PATH = previousPath;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  test('fails the check with an actionable message when local rsync lacks ACLs/xattrs', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-validate-preserve-'));
+    const prev = process.env.BACKUP_STORAGE_PATH;
+    process.env.BACKUP_STORAGE_PATH = tmp;
+    try {
+      const result = await withFakeLocalRsync(
+        'rsync  version 3.0.9  protocol version 30\nCapabilities:\n  no ACLs, no xattrs',
+        () =>
+          validateBackupConfig(
+            baseConfig({
+              sourceKind: 'local',
+              destinationKind: 'local',
+              sourcePath: process.cwd(),
+              destinationPath: path.join(tmp, 'dest'),
+              preserveMetadata: true,
+            })
+          )
+      );
+      const check = result.checks.find((c) => c.id === 'preserve-metadata');
+      expect(check?.status).toBe('fail');
+      expect(check?.message).toContain('does not support ACLs and xattrs');
+      expect(check?.message).toContain('preserveMetadata');
+      expect(result.ok).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.BACKUP_STORAGE_PATH;
+      else process.env.BACKUP_STORAGE_PATH = prev;
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('passes when rsync reports ACLs and xattrs', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-validate-preserve-ok-'));
+    const prev = process.env.BACKUP_STORAGE_PATH;
+    process.env.BACKUP_STORAGE_PATH = tmp;
+    try {
+      const result = await withFakeLocalRsync(
+        'rsync  version 3.2.8  protocol version 31\nCapabilities:\n  ACLs, xattrs',
+        () =>
+          validateBackupConfig(
+            baseConfig({
+              sourceKind: 'local',
+              destinationKind: 'local',
+              sourcePath: process.cwd(),
+              destinationPath: path.join(tmp, 'dest'),
+              preserveMetadata: true,
+            })
+          )
+      );
+      const check = result.checks.find((c) => c.id === 'preserve-metadata');
+      expect(check?.status).toBe('pass');
+    } finally {
+      if (prev === undefined) delete process.env.BACKUP_STORAGE_PATH;
+      else process.env.BACKUP_STORAGE_PATH = prev;
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+});

@@ -53,6 +53,12 @@ import { remotePathShellWord, shellSingleQuote } from '@/lib/ssh/rsync';
 import type { SshCommandResult, SshExecOptions } from '@/lib/ssh/session';
 import { joinS3Key } from '@/lib/s3';
 import { isRestoreError } from './restore-errors';
+import {
+  captureLocalExistingDirMetadata,
+  captureRemoteExistingDirMetadata,
+  restoreLocalExistingDirMetadata,
+  restoreRemoteExistingDirMetadata,
+} from './restore-dir-metadata';
 
 const REMOTE_STANDARD_PATH =
   'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
@@ -634,7 +640,13 @@ function paxRecordsFor(header: ParsedTarHeader): Array<[string, string]> {
   return records;
 }
 
-function memberTarBlocks(member: RestoreMember): Buffer[] {
+export type PathRestoreMemberBlocksInput = Pick<
+  RestoreMember,
+  'kind' | 'relBytes' | 'header' | 'linkBytes'
+>;
+
+/** Raw header blocks re-emitting one restore member (root stripped, metadata kept). */
+export function buildPathRestoreMemberBlocks(member: PathRestoreMemberBlocksInput): Buffer[] {
   const { header } = member;
   let nameBytes = member.relBytes;
   let typeflag: '0' | '1' | '2' | '5';
@@ -691,7 +703,7 @@ export function createPathRestoreTarStream(
       state,
       signal: options.signal,
     })) {
-      for (const block of memberTarBlocks(member)) yield block;
+      for (const block of buildPathRestoreMemberBlocks(member)) yield block;
       if (member.kind !== 'file') continue;
       let written = 0;
       for await (const chunk of member.data) {
@@ -765,6 +777,10 @@ export async function restorePathStreamLocal(options: {
   target: string;
   signal?: AbortSignal;
   runTar?: LocalTarRunner;
+  /** Selective restore: default mode for a newly created target directory. */
+  newTargetDefaultMode?: number | null;
+  /** Selective restore: existing ancestor directories (relative) whose metadata must stay unchanged. */
+  preserveExistingDirPaths?: readonly string[];
 }): Promise<PathStreamRestoreResult> {
   const { input, scan, target, signal } = options;
   const runTar = options.runTar ?? defaultLocalTarRunner;
@@ -820,8 +836,12 @@ export async function restorePathStreamLocal(options: {
   }
 
   if (existing) {
+    const dirSnapshot = options.preserveExistingDirPaths
+      ? await captureLocalExistingDirMetadata(target, options.preserveExistingDirPaths)
+      : [];
     try {
       const { state, stderr } = await extract(target);
+      if (dirSnapshot.length > 0) await restoreLocalExistingDirMetadata(dirSnapshot);
       return resultLines(state, [
         `Local restore: tar stream → ${target}`,
         'Transfer: tar stream (no temporary archive)',
@@ -829,6 +849,7 @@ export async function restorePathStreamLocal(options: {
         stderr.trim() ? `--- tar stderr ---\n${stderr.trim()}` : '',
       ].filter(Boolean));
     } catch (error) {
+      if (dirSnapshot.length > 0) await restoreLocalExistingDirMetadata(dirSnapshot);
       if (signal?.aborted) throw error;
       throw partialRestoreError(target, error);
     }
@@ -845,6 +866,9 @@ export async function restorePathStreamLocal(options: {
     if (now) {
       throw new Error(`Restore target ${target} appeared during the restore; nothing was committed`);
     }
+    if (options.newTargetDefaultMode != null) {
+      await fs.chmod(tmp, options.newTargetDefaultMode & 0o7777);
+    }
     await fs.rename(tmp, target);
     committed = true;
     return resultLines(state, [
@@ -859,7 +883,10 @@ export async function restorePathStreamLocal(options: {
 }
 
 /** Remote shell snippets used by {@link restorePathStreamRemote} (exported for tests). */
-export function buildRemotePathRestoreCommands(targetPath: string) {
+export function buildRemotePathRestoreCommands(
+  targetPath: string,
+  options: { newTargetDefaultTreeMode?: number | null } = {}
+) {
   const target = remotePathShellWord(targetPath);
   const parentPath = path.posix.dirname(targetPath.replace(/\/+$/, '') || '/');
   const parent = remotePathShellWord(parentPath);
@@ -881,6 +908,9 @@ export function buildRemotePathRestoreCommands(targetPath: string) {
     commitTree: (tmp: string) =>
       `${REMOTE_STANDARD_PATH}; t=${target}; ` +
       `if [ -e "$t" ] || [ -L "$t" ]; then echo LB_TARGET_APPEARED; exit 3; fi; ` +
+      (options.newTargetDefaultTreeMode != null
+        ? `chmod ${(options.newTargetDefaultTreeMode & 0o7777).toString(8)} -- ${shellSingleQuote(tmp)} && `
+        : '') +
       `mv -- ${shellSingleQuote(tmp)} "$t"`,
     commitFile: (tmp: string) =>
       `${REMOTE_STANDARD_PATH}; t=${target}; ` +
@@ -909,11 +939,17 @@ export async function restorePathStreamRemote(options: {
   scan: PathRestoreScan;
   signal?: AbortSignal;
   streamToRemote?: typeof streamFileToRemoteCommand;
+  /** Selective restore: default mode for a newly created target directory. */
+  newTargetDefaultMode?: number | null;
+  /** Selective restore: existing ancestor directories (relative) whose metadata must stay unchanged. */
+  preserveExistingDirPaths?: readonly string[];
 }): Promise<PathStreamRestoreResult> {
   const { ssh, input, scan, targetPath, signal } = options;
   const streamToRemote = options.streamToRemote ?? streamFileToRemoteCommand;
   const layout = scan.layout;
-  const commands = buildRemotePathRestoreCommands(targetPath);
+  const commands = buildRemotePathRestoreCommands(targetPath, {
+    newTargetDefaultTreeMode: options.newTargetDefaultMode ?? null,
+  });
   const execOptions = signal ? { signal } : undefined;
 
   const prepared = await ssh.execCommand(
@@ -959,8 +995,19 @@ export async function restorePathStreamRemote(options: {
     stderr.trim() ? `--- tar stderr ---\n${stderr.trim()}` : '';
 
   if (targetIsDir) {
+    const dirSnapshot = options.preserveExistingDirPaths?.length
+      ? await captureRemoteExistingDirMetadata(
+          ssh,
+          targetPath,
+          options.preserveExistingDirPaths,
+          signal
+        ).catch(() => [])
+      : [];
     try {
       const { state, stderr } = await extract(remotePathShellWord(targetPath));
+      if (dirSnapshot.length > 0) {
+        await restoreRemoteExistingDirMetadata(ssh, dirSnapshot).catch(() => {});
+      }
       return resultLines(state, [
         `Remote restore: tar stream → ${options.targetLabel}`,
         'Transfer: tar stream over SSH (no temporary archive)',
@@ -968,6 +1015,9 @@ export async function restorePathStreamRemote(options: {
         stderrLine(stderr),
       ].filter(Boolean));
     } catch (error) {
+      if (dirSnapshot.length > 0) {
+        await restoreRemoteExistingDirMetadata(ssh, dirSnapshot, signal).catch(() => {});
+      }
       if (signal?.aborted) throw error;
       throw partialRestoreError(targetPath, error);
     }

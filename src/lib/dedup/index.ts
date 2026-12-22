@@ -160,7 +160,21 @@ export {
   type PlanChunkedArtifactOptions,
   type MaterializeChunkedArtifactOptions,
   type MaterializeChunkedArtifactResult,
+  type RawRangeReader,
+  type RawSizesSource,
 } from './materialize';
+export {
+  archiveIndexCacheRootFromEnv,
+  decodeRawSizes,
+  encodeRawSizes,
+  readRawSizesCache,
+  removeRawSizesCache,
+  resolveRawSizesPath,
+  storeRawSizesCacheBestEffort,
+  writeRawSizesCache,
+  type RawSizesCacheOptions,
+  type RawSizesSource as RawSizesCacheSource,
+} from './raw-sizes';
 export {
   gcChunkStore,
   type GcChunkStoreOptions,

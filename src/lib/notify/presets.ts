@@ -5,6 +5,8 @@ export const WEBHOOK_TAG_KEYS = [
   'backupName',
   'configId',
   'historyId',
+  'restoreId',
+  'restoreTarget',
   'errorMessage',
   'endedAt',
   'retryAttempts',

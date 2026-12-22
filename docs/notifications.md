@@ -5,7 +5,7 @@
 Under **Settings → Notifications**, configure a failure webhook:
 
 - **Method** — `GET`, `POST`, or `PUT`
-- **URL / headers / body** — support `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{errorMessage}}`, `{{endedAt}}`, `{{retryAttempts}}`, `{{title}}` — `Backup failed`, `Backup overdue`, `Backup verification found problems` or `Backup restore test failed`)
+- **URL / headers / body** — support `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{restoreId}}`, `{{restoreTarget}}`, `{{errorMessage}}`, `{{endedAt}}`, `{{retryAttempts}}`, `{{title}}` — `Backup failed`, `Backup overdue`, `Backup verification found problems`, `Backup restore test failed` or `Restore failed`)
 - **Presets** — Default JSON, Discord, Telegram, Gotify, Uptime Kuma (push), ntfy, Slack
 
 Empty body (POST/PUT) sends the built-in JSON:
@@ -21,9 +21,15 @@ Empty body (POST/PUT) sends the built-in JSON:
 }
 ```
 
+`restore.failed` payloads add `restoreId` and `restoreTarget`; `backup.overdue` has `historyId` (last run or `""`), and `backup.verify_failed` uses `historyId` for the verification run id.
+
 HTTPS is required (`http://` only for localhost/LAN). With `ALLOW_LAN_WEBHOOKS=true` (the default), plain LAN hostnames such as `http://ntfy:80`, `http://homeassistant:8123/hook` or `http://nas.lan/…` are accepted and checked after DNS: a private/CGNAT answer is allowed, a public one is refused. Set `ALLOW_LAN_WEBHOOKS=false` to require public HTTPS. Empty URL disables notifications. Use **Send test notification** to verify.
 
 **Scheduled retries defer alerts:** when a scheduled/catch-up/retry run fails and automatic retries are still available, the run record stays `failed` with a "retrying" warning and no webhook fires yet. The alert is sent once retries are exhausted, the error is not retryable, the config is disabled, or a retry can no longer be queued; `{{retryAttempts}}` reports how many retries ran. A later successful run (automatic retry or manual) marks the failed attempt **Recovered by retry** and sends no failure webhook. Retry chains survive a restart: if LazyBackup restarts while a retry is pending, startup re-arms future retries and queues overdue/pending ones shortly after boot through the same run queue with a small per-backup stagger; chains whose failure ended more than 24 hours ago (or whose config was disabled/deleted, a newer run already started, retries were exhausted, or the error is no longer retryable) resolve as exhausted and send one failure webhook per chain with `{{retryAttempts}}` unless another run already resolved the row. Manual runs, linked copies and restores notify immediately as before; operator cancels stay silent and time-limit cancels still notify immediately.
+
+## Failed restore alerts
+
+A restore job that finishes failed (from History/API or MCP `restore_history`) sends the same failure webhook with `event: "restore.failed"`. The payload includes the usual fields plus `restoreId` and a human `restoreTarget` (for example `box · /srv/app`, `database app`, or `S3 · prefix`), exposed as `{{restoreId}}` and `{{restoreTarget}}`; `{{title}}` is `Restore failed`, so the existing presets show the right heading. Fire-and-forget: a broken webhook never changes a restore's result. Notifications are **not** sent for a user cancel, a pending Bro recall (`waiting`, retried later) or synchronous 4xx validation errors before the job starts. Restore rows still `running` when LazyBackup starts are marked failed as interrupted and each sends one `restore.failed` on that transition (a later restart does not duplicate it).
 
 ## Verification failure alerts
 

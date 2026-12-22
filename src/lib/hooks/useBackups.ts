@@ -62,6 +62,8 @@ export interface Backup {
   enableEncryption?: boolean
   enableDedup?: boolean
   deleteExtraneous?: boolean
+  /** Plain path trees: keep ACLs, xattrs, hard links, sparse files and numeric ids. */
+  preserveMetadata?: boolean
   /** Optional transfer cap in KiB/s; null/undefined = unlimited. */
   bandwidthLimitKbps?: number | null
   /** Optional wall-clock limit in minutes; null/undefined = no limit. */

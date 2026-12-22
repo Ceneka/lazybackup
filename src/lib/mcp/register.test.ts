@@ -39,6 +39,7 @@ const READ_TOOLS = [
 ] as const
 
 const WRITE_TOOLS = [
+  'list_backup_files',
   'create_backup',
   'update_backup',
   'delete_backup',

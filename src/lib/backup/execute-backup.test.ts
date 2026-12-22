@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { spawnSync } from 'child_process';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -176,6 +177,80 @@ describe('executeBackup', () => {
 
     const secondLog = (updateSuccess.mock.calls[1]![1] as { logOutput?: string }).logOutput;
     expect(secondLog).toContain('Incremental: unchanged files hard-linked from');
+  });
+
+  test('preserveMetadata keeps hard links and xattrs on a local backup', async () => {
+    const sourceDir = path.join(tmpRoot, 'meta-src');
+    const destDir = path.join(tmpRoot, 'meta-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    const file = path.join(sourceDir, 'data.txt');
+    await fs.writeFile(file, 'metadata payload');
+    await fs.link(file, path.join(sourceDir, 'data-hardlink.txt'));
+
+    const setXattr = spawnSync('setfattr', [
+      '-n',
+      'user.lazybackup-test',
+      '-v',
+      'kept',
+      file,
+    ]);
+    const xattrSupported = setXattr.status === 0;
+
+    const config = baseLocalConfig({
+      sourcePath: sourceDir,
+      destinationPath: destDir,
+      preserveMetadata: true,
+    });
+    await executeBackup(config, 'hist-meta');
+
+    const target = path.join(destDir, 'data.txt');
+    const hardlink = path.join(destDir, 'data-hardlink.txt');
+    const targetStat = await fs.stat(target);
+    const linkStat = await fs.stat(hardlink);
+    expect(linkStat.ino).toBe(targetStat.ino);
+    expect(targetStat.nlink).toBeGreaterThanOrEqual(2);
+    expect(await fs.readFile(hardlink, 'utf8')).toBe('metadata payload');
+    if (xattrSupported) {
+      const value = spawnSync('getfattr', [
+        '--only-values',
+        '-n',
+        'user.lazybackup-test',
+        target,
+      ]);
+      expect(value.status).toBe(0);
+      expect(value.stdout.toString().trim()).toBe('kept');
+    }
+  });
+
+  test('preserveMetadata fails with an actionable error when local rsync lacks ACL/xattr support', async () => {
+    const fakeBin = path.join(tmpRoot, 'fake-bin');
+    await fs.mkdir(fakeBin, { recursive: true });
+    await fs.writeFile(
+      path.join(fakeBin, 'rsync'),
+      `#!/bin/sh\nprintf '%s\\n' 'rsync  version 3.0.9  protocol version 30' 'Capabilities:' '  no ACLs, no xattrs'\n`,
+      { mode: 0o755 }
+    );
+    const sourceDir = path.join(tmpRoot, 'meta-fail-src');
+    const destDir = path.join(tmpRoot, 'meta-fail-dest');
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.writeFile(path.join(sourceDir, 'a.txt'), 'x');
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath ?? ''}`;
+    try {
+      await expect(
+        executeBackup(
+          baseLocalConfig({
+            sourcePath: sourceDir,
+            destinationPath: destDir,
+            preserveMetadata: true,
+          }),
+          'hist-meta-fail'
+        )
+      ).rejects.toThrow(/preserveMetadata requires rsync with ACLs and xattrs support.*does not support ACLs and xattrs/);
+      expect(updateFailure).toHaveBeenCalled();
+    } finally {
+      process.env.PATH = previousPath;
+    }
   });
 
   test('local sqlite database dump lands through the archive path', async () => {

@@ -304,6 +304,47 @@ describe('runEphemeralDirectRsync option injection', () => {
     expect(rsyncCommand).toContain('backup@10.0.0.2:~/dest');
   });
 
+  test('direct rsync passes metadata flags only when preserveMetadata is enabled', async () => {
+    const commands: string[] = [];
+    const fakeSsh = {
+      putFile: async () => undefined,
+      execCommand: async (command: string) => {
+        commands.push(command);
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    } as unknown as SshSession;
+
+    await runEphemeralDirectRsync({
+      sourceSsh: fakeSsh,
+      sourcePath: '/srv/data',
+      destUsername: 'backup',
+      destHost: '10.0.0.2',
+      destPort: 22,
+      destPath: '/srv/dest',
+      ephemeralPrivateKeyPath: path.join(tmpDir, 'id_ed25519'),
+    });
+    const plain = commands.find((command) => command.includes('rsync -avz'))!;
+    for (const flag of ['-H', '-A', '-X', '-S', '--numeric-ids']) {
+      expect(plain.split(' ')).not.toContain(flag);
+    }
+
+    commands.length = 0;
+    await runEphemeralDirectRsync({
+      sourceSsh: fakeSsh,
+      sourcePath: '/srv/data',
+      destUsername: 'backup',
+      destHost: '10.0.0.2',
+      destPort: 22,
+      destPath: '/srv/dest',
+      ephemeralPrivateKeyPath: path.join(tmpDir, 'id_ed25519'),
+      preserveMetadata: true,
+    });
+    const kept = commands.find((command) => command.includes('rsync -avz'))!;
+    for (const flag of ['-H', '-A', '-X', '-S', '--numeric-ids']) {
+      expect(kept).toContain(` ${flag} `);
+    }
+  });
+
   test('direct rsync passes --bwlimit to the source-host rsync when limited', async () => {
     const commands: string[] = [];
     const fakeSsh = {

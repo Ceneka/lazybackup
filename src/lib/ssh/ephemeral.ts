@@ -11,6 +11,7 @@ import {
 } from '@/lib/backup/file-retention';
 import { assertSafePathString } from '@/lib/backup/local-paths';
 import { assertBandwidthLimitKbps } from '@/lib/backup/bandwidth';
+import { PRESERVE_METADATA_RSYNC_FLAGS } from '@/lib/backup/preserve-metadata';
 import { ensureKnownHostsFile, sshStrictHostKeyPinnedCliOptions } from './known-hosts';
 import {
   assertLinkDest,
@@ -288,6 +289,8 @@ export async function runEphemeralDirectRsync(options: {
   ephemeralPrivateKeyPath: string;
   excludePatterns?: string[];
   deleteExtraneous?: boolean;
+  /** Add -H -A -X -S --numeric-ids (hard links, ACLs, xattrs, sparse, numeric ids). */
+  preserveMetadata?: boolean;
   /** Previous version (`../<version>`) on the destination to hard-link from. */
   linkDest?: string | null;
   /** Cap the transfer in KiB/s (rsync --bwlimit). Omitted/null = unlimited. */
@@ -330,6 +333,9 @@ export async function runEphemeralDirectRsync(options: {
       })
     );
     const deleteArg = options.deleteExtraneous ? '--delete ' : '';
+    const metadataArg = options.preserveMetadata
+      ? `${PRESERVE_METADATA_RSYNC_FLAGS.join(' ')} `
+      : '';
     const linkDestArg = options.linkDest
       ? `${shellSingleQuote(`--link-dest=${assertLinkDest(options.linkDest)}`)} `
       : '';
@@ -337,7 +343,7 @@ export async function runEphemeralDirectRsync(options: {
       options.bandwidthLimitKbps != null
         ? `--bwlimit=${assertBandwidthLimitKbps(options.bandwidthLimitKbps)} `
         : '';
-    const rsyncCmd = `${REMOTE_STANDARD_PATH} rsync -avz --stats --safe-links ${bandwidthArg}${deleteArg}${linkDestArg}${excludeArgs} -e ${shellSingleQuote(`ssh ${sshOptsQuoted}`)} ${shellSingleQuote(sourceArg)} ${shellSingleQuote(destArg)}`;
+    const rsyncCmd = `${REMOTE_STANDARD_PATH} rsync -avz --stats --safe-links ${metadataArg}${bandwidthArg}${deleteArg}${linkDestArg}${excludeArgs} -e ${shellSingleQuote(`ssh ${sshOptsQuoted}`)} ${shellSingleQuote(sourceArg)} ${shellSingleQuote(destArg)}`;
 
     const result = await options.sourceSsh.execCommand(rsyncCmd);
     if (result.code !== 0 && result.code !== null && result.code !== undefined) {

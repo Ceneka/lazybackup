@@ -8,6 +8,10 @@ import {
   type WebhookHttpMethod,
   type WebhookTagKey,
 } from '@/lib/notify/presets';
+import {
+  formatRestoreTarget,
+  type RestoreTargetSummary,
+} from '@/lib/backup/restore-target-summary';
 
 export const FAILURE_WEBHOOK_URL_KEY = 'failureWebhookUrl';
 export const FAILURE_WEBHOOK_METHOD_KEY = 'failureWebhookMethod';
@@ -20,7 +24,8 @@ export type BackupWebhookEvent =
   | 'backup.failed'
   | 'backup.overdue'
   | 'backup.verify_failed'
-  | 'backup.restore_test_failed';
+  | 'backup.restore_test_failed'
+  | 'restore.failed';
 
 export type BackupFailedPayload = {
   event: BackupWebhookEvent;
@@ -31,6 +36,10 @@ export type BackupFailedPayload = {
   endedAt: string;
   /** Retries already performed in the chain before this alert (when deferred). */
   retryAttempts?: number;
+  /** restore.failed only: the restore attempt row id. */
+  restoreId?: string;
+  /** restore.failed only: human description of the restore target. */
+  restoreTarget?: string;
 };
 
 export type FailureWebhookConfig = {
@@ -137,12 +146,35 @@ export function buildRestoreTestFailedPayload(input: {
   };
 }
 
+export function buildRestoreFailedPayload(input: {
+  restoreId?: string | null;
+  historyId?: string | null;
+  errorMessage: string;
+  configId?: string | null;
+  backupName?: string | null;
+  restoreTarget?: string | null;
+  endedAt?: Date;
+}): BackupFailedPayload {
+  return {
+    event: 'restore.failed',
+    backupName: input.backupName ?? null,
+    configId: input.configId ?? null,
+    historyId: input.historyId ?? '',
+    restoreId: input.restoreId ?? '',
+    restoreTarget: input.restoreTarget ?? '',
+    errorMessage: input.errorMessage,
+    endedAt: (input.endedAt ?? new Date()).toISOString(),
+  };
+}
+
 export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKey, string> {
   return {
     event: payload.event,
     backupName: payload.backupName ?? '',
     configId: payload.configId ?? '',
     historyId: payload.historyId,
+    restoreId: payload.restoreId ?? '',
+    restoreTarget: payload.restoreTarget ?? '',
     errorMessage: payload.errorMessage,
     endedAt: payload.endedAt,
     retryAttempts:
@@ -154,6 +186,8 @@ export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKe
           ? 'Backup verification found problems'
           : payload.event === 'backup.restore_test_failed'
             ? 'Backup restore test failed'
+          : payload.event === 'restore.failed'
+            ? 'Restore failed'
             : 'Backup failed',
   };
 }
@@ -436,5 +470,97 @@ export async function notifyBackupFailure(input: {
     }
   } catch (error) {
     console.error('Failure webhook notify error:', error);
+  }
+}
+
+
+export type RestoreFailureNotice = {
+  restoreId?: string | null;
+  historyId: string;
+  configId: string;
+  errorMessage: string;
+  target?: RestoreTargetSummary | null;
+  restoreTarget?: string | null;
+  backupName?: string | null;
+  endedAt?: Date;
+};
+
+export type RestoreFailureNotifyOverrides = {
+  loadWebhook?: () => Promise<FailureWebhookConfig | null>;
+  send?: (
+    config: FailureWebhookConfig,
+    payload: BackupFailedPayload
+  ) => Promise<{ ok: boolean; error?: string }>;
+  loadBackupName?: (configId: string) => Promise<string | null>;
+  logError?: (message: string, error?: unknown) => void;
+  now?: () => Date;
+};
+
+async function defaultLoadBackupName(configId: string): Promise<string | null> {
+  try {
+    const { db } = await import('@/lib/db');
+    const { backupConfigs } = await import('@/lib/db/schema');
+    const { eq } = await import('drizzle-orm');
+    const row = await db.query.backupConfigs.findFirst({
+      where: eq(backupConfigs.id, configId),
+      columns: { name: true },
+    });
+    return row?.name ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fire the failure webhook for a failed restore (`event: 'restore.failed'`).
+ * Never throws; a broken/unconfigured webhook never changes a restore result.
+ */
+export async function notifyRestoreFailure(
+  input: RestoreFailureNotice,
+  overrides: RestoreFailureNotifyOverrides = {}
+): Promise<boolean> {
+  const loadWebhook = overrides.loadWebhook ?? loadFailureWebhookConfig;
+  const send =
+    overrides.send ?? ((config, payload) => postFailureWebhook(config, payload));
+  const loadBackupName = overrides.loadBackupName ?? defaultLoadBackupName;
+  const logError =
+    overrides.logError ??
+    ((message: string, error?: unknown) => {
+      if (error === undefined) console.error(message);
+      else console.error(message, error);
+    });
+  const now = overrides.now ?? (() => new Date());
+  try {
+    const webhook = await loadWebhook();
+    if (!webhook) return false;
+    let backupName = input.backupName ?? null;
+    if (!backupName && input.configId) {
+      backupName = await loadBackupName(input.configId);
+    }
+    const restoreTarget =
+      input.restoreTarget ??
+      (input.target ? formatRestoreTarget(input.target) : null);
+    const payload = buildRestoreFailedPayload({
+      restoreId: input.restoreId ?? null,
+      historyId: input.historyId,
+      configId: input.configId,
+      backupName,
+      restoreTarget,
+      errorMessage: input.errorMessage,
+      endedAt: input.endedAt ?? now(),
+    });
+    const result = await send(webhook, payload);
+    if (!result.ok) {
+      logError(
+        `Restore failure webhook failed for restore ${input.restoreId ?? '(unknown)'}: ${
+          result.error ?? 'unknown error'
+        }`
+      );
+      return false;
+    }
+    return true;
+  } catch (error) {
+    logError('Restore failure webhook notify error:', error);
+    return false;
   }
 }

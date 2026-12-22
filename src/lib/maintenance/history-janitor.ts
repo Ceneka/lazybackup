@@ -1,4 +1,5 @@
 import { parseRestoreSnapshot } from '@/lib/backup/restore-snapshot';
+import { sweepArchiveIndexCache } from '@/lib/backup/archive-index';
 import {
   dedupCatalogConfigIdFromFileName,
   dedupCatalogRootFromEnv,
@@ -68,6 +69,8 @@ export type MaintenancePassResult = {
   deletedDedupCatalogs: number;
   /** Dedup index cache dirs removed (orphan configs, idle destinations, cache disabled). */
   deletedDedupIndexCaches: number;
+  /** Archive file-browser indexes removed (deleted history rows, stale temps, LRU cap). */
+  deletedArchiveIndexes: number;
   checkpointed: boolean;
   vacuumed: boolean;
   vacuumDurationMs: number | null;
@@ -85,6 +88,8 @@ export type MaintenancePassOptions = {
   dedupCatalogDir?: string | null;
   /** Override the dedup index cache root (tests); undefined uses the env / instance cache. */
   dedupIndexCacheDir?: string | null;
+  /** Override the archive-index cache root (tests); undefined uses the instance cache. */
+  archiveIndexCacheDir?: string | null;
 };
 
 async function resolveDatabase(database?: MaintenanceDatabase): Promise<MaintenanceDatabase> {
@@ -642,6 +647,20 @@ export async function runMaintenancePass(
     }
   }
 
+  let deletedArchiveIndexes = 0;
+  try {
+    const liveHistory = await database
+      .select({ id: backupHistory.id })
+      .from(backupHistory);
+    deletedArchiveIndexes = await sweepArchiveIndexCache({
+      liveHistoryIds: new Set(liveHistory.map((row) => row.id)),
+      cacheRoot: options.archiveIndexCacheDir,
+      now,
+    });
+  } catch (error) {
+    console.warn('Maintenance: archive index cache cleanup failed:', error);
+  }
+
   let checkpointed = false;
   let vacuumed = false;
   let vacuumDurationMs: number | null = null;
@@ -702,6 +721,7 @@ export async function runMaintenancePass(
     deletedAuditRows,
     deletedDedupCatalogs,
     deletedDedupIndexCaches,
+    deletedArchiveIndexes,
     checkpointed,
     vacuumed,
     vacuumDurationMs,
@@ -715,7 +735,8 @@ export async function runMaintenancePass(
     trimmedRestoreLogs > 0 ||
     deletedAuditRows > 0 ||
     deletedDedupCatalogs > 0 ||
-    deletedDedupIndexCaches > 0
+    deletedDedupIndexCaches > 0 ||
+    deletedArchiveIndexes > 0
   ) {
     console.log(
       `🧹 Maintenance: deleted ${deletedHistoryRows} history row(s), deleted ${deletedRestoreRuns} restore row(s), deleted ${deletedVerifyRuns} verify row(s), trimmed ${trimmedLogs} log(s), trimmed ${trimmedRestoreLogs} restore log(s), deleted ${deletedAuditRows} audit row(s), removed ${deletedDedupCatalogs} orphan dedup catalog(s), removed ${deletedDedupIndexCaches} dedup index cache dir(s) in ${result.durationMs} ms` +

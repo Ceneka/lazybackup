@@ -153,6 +153,7 @@ type RestoreRequestPayload = {
   databaseName?: string
   targetPath?: string
   volumeName?: string
+  includePaths?: string[]
   retry?: boolean
   wait?: boolean
 }
@@ -166,6 +167,13 @@ type HistoryRestoreButtonProps = {
   /** Custom trigger (e.g. DetailActionButton). Defaults to a compact Button. */
   children?: ReactNode
   onRestored?: (result: HistoryRestoreResult) => void
+  /** Controlled open state (used by the file browser's "Restore selected…"). */
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+  /** Selective restore paths; shown in the dialog and sent as includePaths. */
+  includePaths?: string[]
+  /** Hide the default trigger when opened programmatically. */
+  hideTrigger?: boolean
 }
 
 export function HistoryRestoreButton({
@@ -175,12 +183,25 @@ export function HistoryRestoreButton({
   className,
   children,
   onRestored,
+  open: controlledOpen,
+  onOpenChange,
+  includePaths,
+  hideTrigger = false,
 }: HistoryRestoreButtonProps) {
   const restoreMutation = useRestoreBackupHistory()
   const serversQuery = useServers()
   const peersQuery = usePeers()
   const peers = peersQuery.data?.peers || []
-  const [open, setOpen] = useState(false)
+  const [internalOpen, setInternalOpen] = useState(false)
+  const open = controlledOpen ?? internalOpen
+  const setOpen = useCallback(
+    (next: boolean) => {
+      setInternalOpen(next)
+      onOpenChange?.(next)
+    },
+    [onOpenChange]
+  )
+  const selectedPaths = includePaths?.length ? includePaths : null
   const [activeRestoreId, setActiveRestoreId] = useState<string | null>(null)
   const activeRestoreQuery = useRestoreRun(activeRestoreId)
   const activeLiveLog = useLiveRunLog("restore", activeRestoreId)
@@ -547,6 +568,7 @@ export function HistoryRestoreButton({
       id: entry.id,
       allowRetarget: retargeting,
       targetServerId: selectedServerId || undefined,
+      ...(selectedPaths ? { includePaths: selectedPaths } : {}),
       ...(isDatabase
         ? { databaseName: requestedTarget || undefined }
         : isPath || isGit
@@ -611,6 +633,21 @@ export function HistoryRestoreButton({
     }
   }, [activeRestoreId, activeRestoreQuery.data])
 
+  // Reset the dialog form whenever it opens and clean up polling on close,
+  // including when the parent controls the open state.
+  useEffect(() => {
+    if (open) {
+      resetForm()
+    } else {
+      stopPolling()
+      endWaitingForBro()
+      setTimedOut(false)
+      setRestoreError(null)
+      setRestoredTarget(null)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open])
+
   if (!eligible) {
     return null
   }
@@ -628,37 +665,30 @@ export function HistoryRestoreButton({
   return (
     <AlertDialog
       open={open}
-      onOpenChange={(next) => {
-        if (next) {
-          resetForm()
-        } else {
-          stopPolling()
-          endWaitingForBro()
-          setTimedOut(false)
-          setRestoreError(null)
-          setRestoredTarget(null)
-        }
-        setOpen(next)
-      }}
+      onOpenChange={(next) => setOpen(next)}
     >
-      <AlertDialogTrigger asChild>
-        {children || (
-          <Button type="button" variant={variant} size={size} className={className}>
-            <RotateCcwIcon className={size === "sm" ? "h-3.5 w-3.5" : "h-4 w-4"} />
-            {label}
-          </Button>
-        )}
-      </AlertDialogTrigger>
+      {hideTrigger ? null : (
+        <AlertDialogTrigger asChild>
+          {children || (
+            <Button type="button" variant={variant} size={size} className={className}>
+              <RotateCcwIcon className={size === "sm" ? "h-3.5 w-3.5" : "h-4 w-4"} />
+              {label}
+            </Button>
+          )}
+        </AlertDialogTrigger>
+      )}
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>
-            {isDatabase
-              ? "Restore database dump?"
-              : isPath
-                ? "Restore path tree?"
-                : isGit
-                  ? "Restore Git mirror?"
-                  : "Restore Docker volume?"}
+            {selectedPaths
+              ? "Restore selected files?"
+              : isDatabase
+                ? "Restore database dump?"
+                : isPath
+                  ? "Restore path tree?"
+                  : isGit
+                    ? "Restore Git mirror?"
+                    : "Restore Docker volume?"}
           </AlertDialogTitle>
           <AlertDialogDescription>
             {isPeerRun
@@ -666,10 +696,12 @@ export function HistoryRestoreButton({
               : isDatabase
                 ? "This loads the .sql.gz dump into the target database using the backup’s connection settings. Existing objects may be overwritten or conflict depending on the dump contents. Credentials on a new host may not match — restore will fail clearly rather than using the original box."
                 : isPath
-                  ? "This copies the backed-up files back onto the target path (this host, an SSH host, or an S3 prefix). Choose a new location to keep the original untouched, or restore in place to overwrite it. Files at the target that are not in the backup are not deleted."
+                  ? selectedPaths
+                    ? "This restores only the selected files/folders, keeping their relative paths under the target path. Files at the target that are not selected are not deleted."
+                    : "This copies the backed-up files back onto the target path (this host, an SSH host, or an S3 prefix). Choose a new location to keep the original untouched, or restore in place to overwrite it. Files at the target that are not in the backup are not deleted."
                   : isGit
                     ? "This unpacks the bare Git mirror archive into the target directory (this host or an SSH dest). Existing files at that path may be overwritten."
-                    : "This uploads the backup archive to the target host and extracts it into the target volume. Existing files in that volume will be overwritten. Images, networks, and compose config are not restored."}
+                    : "This uploads the backup archive to the target host and extracts it into the selected paths of the target volume. Existing files in that volume will be overwritten. Images, networks, and compose config are not restored."}
           </AlertDialogDescription>
         </AlertDialogHeader>
 
@@ -791,6 +823,23 @@ export function HistoryRestoreButton({
             aria-label="Restore summary"
           >
             <p className="font-medium">{summaryParts.join(" · ")}</p>
+            {selectedPaths ? (
+              <div className="space-y-1 rounded border border-primary/20 bg-background/60 p-2">
+                <p className="font-medium">
+                  Selected files ({selectedPaths.length})
+                </p>
+                <ul className="max-h-28 space-y-0.5 overflow-auto break-all font-mono text-xs text-muted-foreground">
+                  {selectedPaths.slice(0, 12).map((item) => (
+                    <li key={item}>{item || "/"}</li>
+                  ))}
+                </ul>
+                {selectedPaths.length > 12 ? (
+                  <p className="text-xs text-muted-foreground">
+                    …and {selectedPaths.length - 12} more
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
             <p className="break-words text-muted-foreground">
               <span className="font-medium text-foreground">From</span>{" "}
               {sourceLabel}

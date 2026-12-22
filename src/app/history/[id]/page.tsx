@@ -1,6 +1,7 @@
 "use client"
 
 import { HistoryDownloadButton } from "@/components/history-download-button"
+import { HistoryFilesDialog } from "@/components/history-files-dialog"
 import { CancelRunButton } from "@/components/history-cancel-button"
 import { ArtifactDamageAlert } from "@/components/artifact-damage-badge"
 import { HistoryRetryBadge } from "@/components/history-retry-badge"
@@ -83,6 +84,7 @@ import {
   CopyIcon,
   FileIcon,
   FolderIcon,
+  FolderOpenIcon,
   HardDriveIcon,
   HistoryIcon,
   RotateCcwIcon,
@@ -260,7 +262,12 @@ export default function HistoryDetailPage() {
   const canRestore = eligibility ? canRestoreBackup(eligibility) : false
   const restoreBlockReason = eligibility ? restoreBlockedReason(eligibility) : null
 
-  const restoreSourceType = query.data?.backupConfig?.sourceType || "path"
+  const restoreSourceType =
+    eligibility?.sourceType || query.data?.backupConfig?.sourceType || "path"
+  const canBrowseFiles =
+    Boolean(query.data) &&
+    canRestore &&
+    (restoreSourceType === "path" || restoreSourceType === "docker_volume")
   const restoreLabel =
     restoreSourceType === "database"
       ? "Restore DB"
@@ -873,6 +880,23 @@ export default function HistoryDetailPage() {
 
                       {canRestore && query.data && (
                         <HistoryDownloadButton entry={query.data} />
+                      )}
+
+                      {canBrowseFiles && query.data && (
+                        <HistoryFilesDialog
+                          entry={query.data}
+                          onRestored={(result) =>
+                            setRestoreResult({
+                              ...result,
+                              at: new Date().toISOString(),
+                            })
+                          }
+                        >
+                          <DetailActionButton type="button" variant="ghost">
+                            <FolderOpenIcon />
+                            Browse files
+                          </DetailActionButton>
+                        </HistoryFilesDialog>
                       )}
 
                       {!canRestore && restoreBlockReason && (

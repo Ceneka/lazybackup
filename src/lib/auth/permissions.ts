@@ -18,6 +18,9 @@ export const LOCAL_SOURCE_REMOTE_EXEC_DENIED =
 export const READ_ONLY_DOWNLOAD_DENIED =
   'API token is read_only. Downloading backup contents requires a token without read_only (or a browser session).'
 
+export const READ_ONLY_FILES_DENIED =
+  'API token is read_only. Browsing or downloading backup files requires a token without read_only (or a browser session).'
+
 export const RESTORE_RETARGET_DENIED =
   'API tokens need the remote_exec permission to restore onto a different path, database, volume, or host. Restore in place (omit the target fields and allowRetarget) or use a token with remote_exec (or a browser session).'
 

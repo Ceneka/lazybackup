@@ -985,3 +985,98 @@ describe('backupConfigSchema null round-trip', () => {
     expect(parsed.onFailureCommands).toBe('notify.sh "$LB_ERROR"');
   });
 });
+
+
+describe('preserveMetadata validation', () => {
+  const pathBase = {
+    name: 'Tree',
+    sourceKind: 'server' as const,
+    serverId: 'srv1',
+    destinationKind: 'local' as const,
+    sourceType: 'path' as const,
+    sourcePath: '/srv/data',
+    destinationPath: '/backups/data',
+    schedule: '0 2 * * *',
+    enabled: true,
+    enableEncryption: false,
+    enableDedup: false,
+    deleteExtraneous: false,
+    enableVersioning: false,
+    enableFileRetention: false,
+  };
+
+  test('defaults false and accepts true for unencrypted non-dedup path local/server endpoints', () => {
+    const off = backupConfigSchema.parse(pathBase);
+    expect(off.preserveMetadata).toBe(false);
+    const on = backupConfigSchema.parse({ ...pathBase, preserveMetadata: true });
+    expect(on.preserveMetadata).toBe(true);
+  });
+
+  test('rejects dedup, encryption, non-path, S3 and peer destinations with clear messages', () => {
+    const dedup = backupConfigSchema.safeParse({ ...pathBase, preserveMetadata: true, enableDedup: true });
+    expect(dedup.success).toBe(false);
+    if (!dedup.success) {
+      expect(dedup.error.issues.some((i) => /preserveMetadata/.test(i.message) && /deduplicated/i.test(i.message))).toBe(true);
+    }
+    const encrypted = backupConfigSchema.safeParse({ ...pathBase, preserveMetadata: true, enableEncryption: true });
+    expect(encrypted.success).toBe(false);
+    if (!encrypted.success) {
+      expect(encrypted.error.issues.some((i) => /preserveMetadata/.test(i.message) && /encryption/i.test(i.message))).toBe(true);
+    }
+    const database = backupConfigSchema.safeParse({
+      ...pathBase,
+      sourceType: 'database',
+      sourcePath: 'appdb',
+      dbEngine: 'postgres',
+      dbClient: 'native',
+      dbUser: 'app',
+      preserveMetadata: true,
+    });
+    expect(database.success).toBe(false);
+    if (!database.success) {
+      expect(database.error.issues.some((i) => /only supported for path/i.test(i.message))).toBe(true);
+    }
+    const s3 = backupConfigSchema.safeParse({
+      ...pathBase,
+      sourceKind: 'local',
+      serverId: null,
+      destinationKind: 's3',
+      destinationS3ProfileId: 's3p1',
+      destinationPath: 'backups/data',
+      preserveMetadata: true,
+    });
+    expect(s3.success).toBe(false);
+    if (!s3.success) {
+      expect(s3.error.issues.some((i) => /local or SSH server destination/i.test(i.message))).toBe(true);
+    }
+    const peer = backupConfigSchema.safeParse({
+      ...pathBase,
+      sourceKind: 'local',
+      serverId: null,
+      destinationKind: 'peer',
+      destinationPeerId: 'peer1',
+      destinationPath: 'data',
+      preserveMetadata: true,
+    });
+    expect(peer.success).toBe(false);
+  });
+
+  test('rejects preserveMetadata on linked copies', () => {
+    const parsed = backupConfigSchema.safeParse({
+      name: 'Copy',
+      copyOfConfigId: 'parent-1',
+      destinationKind: 'local',
+      destinationPath: '/backups/copy',
+      enabled: true,
+      enableEncryption: false,
+      deleteExtraneous: false,
+      enableVersioning: false,
+      enableFileRetention: false,
+      preserveMetadata: true,
+    });
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues.some((i) => /Linked copies inherit metadata preservation/i.test(i.message))).toBe(true);
+    }
+  });
+});

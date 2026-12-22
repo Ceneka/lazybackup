@@ -67,6 +67,8 @@ import {
   databaseArtifactEngine,
   cleanupLocalDbTmpDir,
   connectionFromConfig,
+  probeMysqlEventsLocal,
+  probeMysqlEventsRemote,
   packDatabaseDumpLocal,
   packDatabaseDumpRemote,
   streamDatabaseDumpLocal,
@@ -148,15 +150,26 @@ import {
   uploadEphemeralCredentials,
 } from '@/lib/ssh/ephemeral';
 import {
+  assertLocalRsyncMetadataSupport,
+  assertRemoteRsyncMetadataSupport,
   buildFindCommand,
   buildRsyncArgv,
   buildScpArgv,
   formatRshArgument,
+  rsyncMetadataMissingRsyncError,
   runRsync,
   runScp,
   sshCliArgv,
   sshUserHost,
 } from '@/lib/ssh/rsync';
+import { preserveMetadataCombinationIssue } from './preserve-metadata';
+import {
+  captureLocalExistingDirMetadata,
+  captureRemoteExistingDirMetadata,
+  implicitParentSelectionPaths,
+  restoreLocalExistingDirMetadata,
+  restoreRemoteExistingDirMetadata,
+} from './restore-dir-metadata';
 import { ensureKnownHostsFile } from '@/lib/ssh/known-hosts';
 import { findLocalLinkDest, formatVersionTimestamp } from '@/lib/backup/version-dirs';
 import { findRemoteLinkDest } from '@/lib/backup/remote-version-dirs';
@@ -240,6 +253,7 @@ import {
   type LifecycleCommandStatus,
 } from './lifecycle-commands';
 import { exec, execFile } from 'child_process';
+import { createReadStream } from 'fs';
 import { eq } from 'drizzle-orm';
 import * as fs from 'fs/promises';
 import * as os from 'os';
@@ -259,6 +273,21 @@ import {
   probeFullTarRemoteSource,
   type FullTarSource,
 } from '@/lib/backup/full-tar-dedup-path';
+import {
+  normalizeSelectionPaths,
+  stageArchiveSelectionWithHandle,
+  type ArchiveContentHandle,
+  type BuildIndexParams,
+  type SelectionStageResult,
+} from '@/lib/backup/archive-content';
+import {
+  copyS3TreeSelection,
+  downloadS3TreeSelection,
+  expandRootTreeSelection,
+  runRsyncSelected,
+  validateTreeSelection,
+  type TreeLocation,
+} from '@/lib/backup/tree-files';
 
 /**
  * Stream or stage a deduplicated Docker volume / database archive: stage in
@@ -329,6 +358,8 @@ export type BackupConfigWithEndpoints = {
   /** Destination-side content-defined chunk deduplication. */
   enableDedup?: boolean | null;
   deleteExtraneous?: boolean | null;
+  /** Plain path trees: preserved hard links, ACLs, xattrs, sparse files and numeric ids. */
+  preserveMetadata?: boolean | null;
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null = unlimited. */
   bandwidthLimitKbps?: number | null;
   /** Optional wall-clock limit in minutes; null/undefined = no limit. */
@@ -597,7 +628,7 @@ async function sshRshForIdentity(port: number, keyPath: string): Promise<string>
   return formatRshArgument(await sshCliArgv({ port, keyPath }));
 }
 
-async function pullPathFromServer(options: {
+export async function pullPathFromServer(options: {
   ssh: Awaited<ReturnType<typeof connectToServer>>;
   server: ServerRow;
   remotePath: string;
@@ -609,10 +640,20 @@ async function pullPathFromServer(options: {
   linkDest?: string | null;
   /** Optional transfer cap in KiB/s. */
   bandwidthLimitKbps?: number | null;
+  /** Add rsync -H -A -X -S --numeric-ids and require ACL/xattr support on both ends. */
+  preserveMetadata?: boolean;
   /** Abort the transfer (run cancelled). */
   signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
+  const serverLabel = `source server ${
+    options.server.name?.trim() || options.server.host
+  }`;
+  if (options.preserveMetadata) {
+    if (!rsyncAvailable) throw rsyncMetadataMissingRsyncError(serverLabel);
+    await assertLocalRsyncMetadataSupport();
+    await assertRemoteRsyncMetadataSupport(options.ssh, serverLabel);
+  }
   const rsh = await sshRshForIdentity(options.server.port, options.keyPath);
   const remoteSource = `${sshUserHost(options.server.username, options.server.host)}:${options.remotePath}/`;
 
@@ -624,6 +665,7 @@ async function pullPathFromServer(options: {
         excludePatterns: options.excludePatterns,
         rsh,
         deleteExtraneous: options.deleteExtraneous,
+        preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
       }),
@@ -743,6 +785,7 @@ function assertServerDestPullable(
 async function pullServerDestinationArtifact(options: {
   artifactPath: string;
   destinationServer?: ServerRow | null;
+  preserveMetadata?: boolean;
   signal?: AbortSignal;
 }): Promise<{ localPath: string; tempDir: string }> {
   options.signal?.throwIfAborted();
@@ -780,6 +823,7 @@ async function pullServerDestinationArtifact(options: {
         localDestination: localPath,
         keyPath,
         excludePatterns: [],
+        preserveMetadata: options.preserveMetadata,
         signal: options.signal,
       });
       return { localPath, tempDir };
@@ -839,7 +883,7 @@ function restoreRetargetHostError(serverName: string, error: unknown): Error {
   );
 }
 
-async function pushPathToServer(options: {
+export async function pushPathToServer(options: {
   ssh: Awaited<ReturnType<typeof connectToServer>>;
   server: ServerRow;
   localSource: string;
@@ -851,10 +895,20 @@ async function pushPathToServer(options: {
   linkDest?: string | null;
   /** Optional transfer cap in KiB/s. */
   bandwidthLimitKbps?: number | null;
+  /** Add rsync -H -A -X -S --numeric-ids and require ACL/xattr support on both ends. */
+  preserveMetadata?: boolean;
   /** Abort the transfer (run cancelled). */
   signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
+  const serverLabel = `destination server ${
+    options.server.name?.trim() || options.server.host
+  }`;
+  if (options.preserveMetadata) {
+    if (!rsyncAvailable) throw rsyncMetadataMissingRsyncError(serverLabel);
+    await assertLocalRsyncMetadataSupport();
+    await assertRemoteRsyncMetadataSupport(options.ssh, serverLabel);
+  }
   await ensureRemoteDirectory(options.ssh, options.remoteDestination);
 
   const rsh = await sshRshForIdentity(options.server.port, options.keyPath);
@@ -871,6 +925,7 @@ async function pushPathToServer(options: {
         excludePatterns: options.excludePatterns,
         rsh,
         deleteExtraneous: options.deleteExtraneous,
+        preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
       }),
@@ -910,8 +965,10 @@ async function localPathCopy(
   deleteExtraneous?: boolean,
   linkDest?: string | null,
   bandwidthLimitKbps?: number | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  preserveMetadata?: boolean
 ): Promise<{ stdout: string; stderr: string }> {
+  if (preserveMetadata) await assertLocalRsyncMetadataSupport();
   await fs.mkdir(destinationPath, { recursive: true });
   const source = sourcePath.endsWith('/') ? sourcePath : `${sourcePath}/`;
   return runRsync(
@@ -920,6 +977,7 @@ async function localPathCopy(
       destinationPath,
       excludePatterns,
       deleteExtraneous,
+      preserveMetadata,
       linkDest,
       bandwidthLimitKbps,
     }),
@@ -981,6 +1039,7 @@ async function relayServerToServer(
     destPath: string;
     excludePatterns: string[];
     deleteExtraneous?: boolean;
+    preserveMetadata?: boolean;
     linkDest?: string | null;
     bandwidthLimitKbps?: number | null;
     sourceSsh: Awaited<ReturnType<typeof connectToServer>>;
@@ -1004,6 +1063,7 @@ async function relayServerToServer(
         localDestination: relayDir,
         keyPath: sourceKeyPath,
         excludePatterns: options.excludePatterns,
+        preserveMetadata: options.preserveMetadata,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
         signal: options.signal,
       });
@@ -1024,6 +1084,7 @@ async function relayServerToServer(
         keyPath: destKeyPath,
         excludePatterns: [],
         deleteExtraneous: options.deleteExtraneous,
+        preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
         signal: options.signal,
@@ -1057,6 +1118,8 @@ export async function transferServerToServer(
     destPath: string;
     excludePatterns: string[];
     deleteExtraneous?: boolean;
+    /** Preserve hard links/ACLs/xattrs/sparse/numeric ids on both rsync endpoints. */
+    preserveMetadata?: boolean;
     linkDest?: string | null;
     bandwidthLimitKbps?: number | null;
     /** Abort the relay legs (run cancelled); the direct remote rsync cannot be killed. */
@@ -1082,6 +1145,16 @@ export async function transferServerToServer(
   let credentials: { keyPath: string; knownHostsPath: string } | undefined;
 
   try {
+    if (options.preserveMetadata) {
+      await assertRemoteRsyncMetadataSupport(
+        sourceSsh,
+        `source server ${options.sourceServer.name?.trim() || options.sourceServer.host}`
+      );
+      await assertRemoteRsyncMetadataSupport(
+        destSsh,
+        `destination server ${options.destServer.name?.trim() || options.destServer.host}`
+      );
+    }
     await deps.ensureDir(destSsh, options.destPath);
 
     const finishRelay = async (
@@ -1163,6 +1236,7 @@ export async function transferServerToServer(
         ephemeralPrivateKeyPath: ephemeral.privateKeyPath,
         excludePatterns: options.excludePatterns,
         deleteExtraneous: options.deleteExtraneous,
+        preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
         remoteCredentials: credentials,
@@ -1711,6 +1785,18 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       destinationKind !== 's3' &&
       destinationKind !== 'peer' &&
       Boolean(config.deleteExtraneous);
+    const preserveMetadata = Boolean(config.preserveMetadata);
+    if (preserveMetadata) {
+      // Fail closed if an invalid combination somehow reached a run.
+      const issue = preserveMetadataCombinationIssue({
+        sourceType,
+        sourceKind,
+        destinationKind,
+        enableDedup: useDedup,
+        enableEncryption,
+      });
+      if (issue) throw new Error(issue);
+    }
 
     // Pre-backup commands (not applicable for S3, Git, or instance sources)
     if (
@@ -2044,6 +2130,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let landed: Awaited<ReturnType<typeof landLocalFileArtifact>>;
       let landedEncrypted = false;
       let selfTestLine = '';
+      let includeEvents = false;
+      let mysqlEventsWarning = '';
 
       try {
         let remoteTarget: SshCommandTarget | null = null;
@@ -2070,6 +2158,25 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           console.log(
             `Streaming database dump from ${hostLabel} over SSH (no temp archive on the source)`
           );
+        }
+
+        // MySQL/MariaDB `--events` needs the EVENT privilege; probe with the
+        // same client/host first and only add it when `SHOW EVENTS` works.
+        // A failed probe never fails the run: the dump proceeds and logs one
+        // warning explaining how to include events.
+        if (dbConn.engine === 'mysql' || dbConn.engine === 'mariadb') {
+          const probe = remoteTarget
+            ? await probeMysqlEventsRemote({
+                ssh: sourceSsh!,
+                conn: dbConn,
+                signal,
+              })
+            : await probeMysqlEventsLocal(dbConn, { signal });
+          includeEvents = probe.includeEvents;
+          if (probe.warning) {
+            mysqlEventsWarning = probe.warning;
+            liveLog(probe.warning);
+          }
         }
 
         const dedupLandOptions = {
@@ -2135,6 +2242,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             const packed = await packDatabaseDumpLocal(dbConn, {
               outputPath: directLanding?.outputPath,
               archiveName,
+              includeEvents,
               signal,
             });
             localDbTmpDir = packed.tmpDir;
@@ -2154,6 +2262,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               conn: dbConn,
               outputPath: directLanding?.outputPath ?? path.join(dumpTmpDir!, archiveName),
               archiveName,
+              includeEvents,
               target: remoteTarget,
               bandwidthLimitKbps,
               signal,
@@ -2264,6 +2373,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           `Client: ${dbConn.client}`,
           dedupMode?.logLine ?? null,
           packLog,
+          mysqlEventsWarning || null,
           `Packed size: ${packBytes} bytes`,
           selfTestLine || null,
           // A remote dump always streams through this host first, even when the
@@ -3101,7 +3211,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         deleteExtraneous,
         linkDest,
         bandwidthLimitKbps,
-        signal
+        signal,
+        preserveMetadata
       );
       usedMethod = 'local-rsync';
       artifactPath = localDestination;
@@ -3126,6 +3237,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         keyPath: destKeyPath,
         excludePatterns,
         deleteExtraneous,
+        preserveMetadata,
         linkDest,
         bandwidthLimitKbps,
         signal,
@@ -3149,6 +3261,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         keyPath,
         excludePatterns,
         deleteExtraneous,
+        preserveMetadata,
         linkDest,
         bandwidthLimitKbps,
         signal,
@@ -3180,6 +3293,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         destPath: remoteDestination,
         excludePatterns,
         deleteExtraneous,
+        preserveMetadata,
         linkDest,
         bandwidthLimitKbps,
         signal,
@@ -3756,6 +3870,10 @@ async function executeLinkedCopyWithSignal(
   const parentDestination = linkedCopyParentDestination(parent);
   const parentSourceType =
     parent.parentSnapshot?.sourceType ?? parent.parentConfig.sourceType ?? 'path';
+  const inheritedPreserveMetadata = Boolean(
+    parent.parentSnapshot?.preserveMetadata ??
+      parent.parentConfig.preserveMetadata
+  );
   const linkInfo: LinkedCopyLogInfo = {
     parentConfigId: parent.parentConfig.id,
     parentName: parent.parentConfig.name,
@@ -3811,8 +3929,19 @@ async function executeLinkedCopyWithSignal(
     );
     // The copy row's source fields are placeholders; the transfer config swaps
     // in the parent's destination tree as the From endpoint.
+    const copyPreserveMetadata =
+      inheritedPreserveMetadata &&
+      preserveMetadataCombinationIssue({
+        sourceType: 'path',
+        sourceKind: source.sourceKind,
+        destinationKind: copyConfig.destinationKind,
+        enableDedup: Boolean(copyConfig.enableDedup),
+        enableEncryption:
+          Boolean(copyConfig.enableEncryption) || copyConfig.destinationKind === 'peer',
+      }) === null;
     const transferConfig: BackupConfigWithEndpoints = {
       ...copyConfig,
+      preserveMetadata: copyPreserveMetadata,
       sourceKind: source.sourceKind,
       serverId: source.sourceKind === 'server' ? source.serverId : null,
       server: source.sourceKind === 'server' ? endpoints.destinationServer : null,
@@ -4232,6 +4361,8 @@ export async function resolveLocalRestoreArtifact(options: {
   destinationServer?: ServerRow | null;
   /** The run's snapshot enableDedup: a `.chunks.json` artifact is a manifest only when true. */
   enableDedup?: boolean | null;
+  /** Plain server tree artifact: keep ACLs/xattrs/hardlinks while pulling it. */
+  preserveMetadata?: boolean;
   /** When true (default), decrypt `.age` artifacts with the instance identity */
   decrypt?: boolean;
   expectedSha256?: string | null;
@@ -4383,6 +4514,7 @@ export async function resolveLocalRestoreArtifact(options: {
       const pulled = await pullServerDestinationArtifact({
         artifactPath: options.artifactPath,
         destinationServer: options.destinationServer,
+        preserveMetadata: options.preserveMetadata,
         signal: options.signal,
       });
       localPath = pulled.localPath;
@@ -4611,6 +4743,8 @@ export async function resolveLocalPathRestoreTree(options: {
   destinationServer?: ServerRow | null;
   /** The run's snapshot enableDedup: a `.chunks.json` artifact is a manifest only when true. */
   enableDedup?: boolean | null;
+  /** Plain path restore: keep ACLs/xattrs/hardlinks while moving the tree. */
+  preserveMetadata?: boolean;
   expectedSha256?: string | null;
   historyId?: string | null;
   /** Owning backup config (S3/SSH dedup index cache scope). */
@@ -4699,6 +4833,7 @@ export async function resolveLocalPathRestoreTree(options: {
     } else if (kind === 'peer' || kind === 'server') {
       const resolved = await resolveLocalRestoreArtifact({
         ...options,
+        preserveMetadata: options.preserveMetadata,
         decrypt: false,
       });
       localPath = resolved.localPath;
@@ -4768,6 +4903,721 @@ export async function resolveLocalPathRestoreTree(options: {
   }
 }
 
+async function classifyRestoreArtifactKind(input: {
+  artifactPath: string;
+  effective: EffectiveRestoreConfig;
+  endpoints: RestoreEndpointRows;
+  signal?: AbortSignal;
+}): Promise<'tree' | 'archive'> {
+  const { artifactPath, effective, endpoints, signal } = input;
+  if (isChunkManifestArtifactPath(artifactPath, effective.enableDedup)) return 'archive';
+  if (effective.sourceType === 'docker_volume' || effective.destinationKind === 'peer') {
+    return 'archive';
+  }
+  if (effective.destinationKind === 's3') {
+    const parsed = parseS3ArtifactPath(artifactPath);
+    if (!parsed) {
+      throw restoreRequestError(`Invalid S3 artifact path: ${artifactPath}`, 'artifact-missing');
+    }
+    return looksLikePathArchiveName(parsed.key) ? 'archive' : 'tree';
+  }
+  if (effective.destinationKind === 'local') {
+    const st = await fs.lstat(artifactPath).catch(() => null);
+    if (!st) {
+      throw restoreRequestError(
+        `Backup artifact not found on disk: ${artifactPath}`,
+        'artifact-missing'
+      );
+    }
+    return st.isDirectory() ? 'tree' : 'archive';
+  }
+  if (effective.destinationKind === 'server') {
+    const server = assertServerDestPullable(endpoints.destinationServer);
+    let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
+    try {
+      ssh = await connectToServer(
+        normalizeServer(server),
+        signal ? { signal } : undefined
+      );
+      const kind = await probeRemotePathKind(ssh, artifactPath);
+      if (kind === 'missing') {
+        throw restoreRequestError(
+          `Backup artifact not found on dest server: ${artifactPath}`,
+          'artifact-missing'
+        );
+      }
+      return kind === 'dir' ? 'tree' : 'archive';
+    } finally {
+      if (ssh) await ssh.disposeAsync().catch(() => {});
+    }
+  }
+  return 'archive';
+}
+
+function createRestoreArchiveHandleOpener(input: {
+  historyId: string;
+  configId: string;
+  artifactPath: string;
+  artifactSha256: string | null;
+  effective: EffectiveRestoreConfig;
+  endpoints: RestoreEndpointRows;
+}): (
+  signal?: AbortSignal,
+  options?: {
+    neededChunkIndices?: readonly number[];
+    lazyPeerPacks?: boolean;
+  }
+) => Promise<ArchiveContentHandle> {
+  return async (
+    signal?: AbortSignal,
+    options: {
+      neededChunkIndices?: readonly number[];
+      lazyPeerPacks?: boolean;
+    } = {}
+  ): Promise<ArchiveContentHandle> => {
+    if (isChunkManifestArtifactPath(input.artifactPath, input.effective.enableDedup)) {
+      const source = await openDedupArtifactSource({
+        artifactPath: input.artifactPath,
+        destinationKind: input.effective.destinationKind,
+        destinationS3Profile: input.endpoints.destinationS3Profile,
+        destinationPeer: input.endpoints.destinationPeer,
+        destinationServer: input.endpoints.destinationServer,
+        expectedSha256: input.artifactSha256,
+        decrypt: true,
+        enableDedup: input.effective.enableDedup,
+        historyId: input.historyId,
+        configId: input.configId,
+        neededChunkIndices: options.neededChunkIndices,
+        lazyPacks: options.lazyPeerPacks,
+        signal,
+      });
+      return {
+        kind: 'dedup',
+        source,
+        cleanup: async () => {
+          await source.dispose().catch(() => {});
+        },
+      };
+    }
+    const resolved = await resolveLocalRestoreArtifact({
+      artifactPath: input.artifactPath,
+      destinationKind: input.effective.destinationKind,
+      destinationS3Profile: input.endpoints.destinationS3Profile,
+      destinationPeer: input.endpoints.destinationPeer,
+      destinationServer: input.endpoints.destinationServer,
+      enableDedup: input.effective.enableDedup,
+      expectedSha256: input.artifactSha256,
+      historyId: input.historyId,
+      configId: input.configId,
+      decrypt: true,
+      signal,
+    });
+    return {
+      kind: 'file',
+      localPath: resolved.localPath,
+      tempDir: resolved.tempDir,
+      cleanup: async () => {
+        if (resolved.tempDir) {
+          await fs.rm(resolved.tempDir, { recursive: true, force: true }).catch(() => {});
+        }
+      },
+    };
+  };
+}
+
+async function openRestoreTreeLocation(input: {
+  artifactPath: string;
+  effective: EffectiveRestoreConfig;
+  endpoints: RestoreEndpointRows;
+  signal?: AbortSignal;
+}): Promise<{ loc: TreeLocation; cleanup: () => Promise<void> }> {
+  const { artifactPath, effective, endpoints, signal } = input;
+  if (effective.destinationKind === 'local') {
+    return {
+      loc: { kind: 'local', root: path.resolve(artifactPath) },
+      cleanup: async () => {},
+    };
+  }
+  if (effective.destinationKind === 's3') {
+    if (!endpoints.destinationS3Profile) {
+      throw restoreRequestError(
+        'Destination S3 profile is missing; cannot read the artifact',
+        'destination-missing'
+      );
+    }
+    const parsed = parseS3ArtifactPath(artifactPath);
+    if (!parsed) {
+      throw restoreRequestError(`Invalid S3 artifact path: ${artifactPath}`, 'artifact-missing');
+    }
+    return {
+      loc: {
+        kind: 's3',
+        profile: toS3ProfileConfig(endpoints.destinationS3Profile),
+        bucket: parsed.bucket,
+        prefix: normalizeS3Prefix(parsed.key),
+      },
+      cleanup: async () => {},
+    };
+  }
+  const server = assertServerDestPullable(endpoints.destinationServer);
+  const serverConfig = normalizeServer(server);
+  let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
+  let cleanupIdentity: (() => Promise<void>) | undefined;
+  try {
+    ssh = await connectToServer(serverConfig, signal ? { signal } : undefined);
+    const privateKey = await resolvePrivateKeyForServer(serverConfig);
+    const identity = await writeTemporarySshIdentityFile(privateKey);
+    cleanupIdentity = identity.cleanup;
+    const session = ssh;
+    const target: SshCommandTarget = {
+      username: serverConfig.username,
+      host: serverConfig.host,
+      port: serverConfig.port,
+      identityKeyPath: identity.path,
+    };
+    return {
+      loc: { kind: 'ssh', root: artifactPath, ssh: session, target },
+      cleanup: async () => {
+        await cleanupIdentity?.().catch(() => {});
+        await session.disposeAsync().catch(() => {});
+      },
+    };
+  } catch (error) {
+    await cleanupIdentity?.().catch(() => {});
+    if (ssh) await ssh.disposeAsync().catch(() => {});
+    throw error;
+  }
+}
+
+function selectiveCandidateRootName(
+  effective: EffectiveRestoreConfig,
+  config: BackupConfigWithEndpoints
+): string | null {
+  if (effective.sourceType !== 'path') return null;
+  return stableArchiveRootName(effective.sourcePath, slugifyArchiveBase(config.name || 'backup'));
+}
+
+async function stageSelectiveArchive(
+  input: {
+    historyId: string;
+    configId: string;
+    artifactPath: string;
+    artifactSha256: string | null;
+    effective: EffectiveRestoreConfig;
+    endpoints: RestoreEndpointRows;
+    candidateRootName: string | null;
+    selection: string[];
+    mode: 'path' | 'volume';
+    signal?: AbortSignal;
+    liveLog: (text: string) => void;
+  }
+): Promise<SelectionStageResult> {
+  const params: BuildIndexParams = {
+    historyId: input.historyId,
+    artifactPath: input.artifactPath,
+    artifactSha256: input.artifactSha256,
+    sourceType: input.effective.sourceType as 'path' | 'docker_volume',
+    candidateRootName: input.candidateRootName,
+    signal: input.signal,
+  };
+  const opener = createRestoreArchiveHandleOpener({
+    historyId: input.historyId,
+    configId: input.configId,
+    artifactPath: input.artifactPath,
+    artifactSha256: input.artifactSha256,
+    effective: input.effective,
+    endpoints: input.endpoints,
+  });
+  input.liveLog('Preparing the archive index for selective restore…');
+  return stageArchiveSelectionWithHandle(params, opener, input.selection, input.mode);
+}
+
+function defaultCreatedTargetMode(): number {
+  return 0o777 & ~process.umask();
+}
+
+async function assertLocalTreeRsyncMetadata(preserveMetadata: boolean): Promise<void> {
+  if (preserveMetadata) await assertLocalRsyncMetadataSupport();
+}
+
+async function assertRemoteTreeRsyncMetadata(
+  ssh: Awaited<ReturnType<typeof connectToServer>>,
+  label: string,
+  preserveMetadata: boolean
+): Promise<void> {
+  if (!preserveMetadata) return;
+  const { rsyncAvailable } = await getBackupTransportCapabilities(ssh);
+  if (!rsyncAvailable) throw rsyncMetadataMissingRsyncError(label);
+  await assertLocalRsyncMetadataSupport();
+  await assertRemoteRsyncMetadataSupport(ssh, label);
+}
+
+function pathSelectionFilteredInput(
+  staged: SelectionStageResult,
+  label: string
+): RestoreArtifactStreamInput {
+  return {
+    kind: 'stream',
+    label,
+    size: null,
+    rawSize: null,
+    open: () => createReadStream(staged.tarGzPath),
+  };
+}
+
+async function restorePathSelectionUnlocked(input: {
+  historyId: string;
+  historyEntry: {
+    id: string;
+    configId: string;
+    artifactPath: string | null;
+    artifactSha256?: string | null;
+  };
+  config: BackupConfigWithEndpoints;
+  effective: EffectiveRestoreConfig;
+  endpoints: RestoreEndpointRows;
+  host: ResolvedRestoreHost;
+  targetPath: string;
+  remoteTargetPath: string | null;
+  options: RestoreTargetOptions;
+  liveLog: (text: string) => void;
+  livePhase: (phase: string) => void;
+}): Promise<{ log: string; targetPath: string }> {
+  const {
+    historyEntry,
+    config,
+    effective,
+    endpoints,
+    host,
+    targetPath,
+    remoteTargetPath,
+    options,
+    liveLog,
+    livePhase,
+  } = input;
+  const signal = options.signal;
+  signal?.throwIfAborted();
+  const selection = normalizeSelectionPaths(options.includePaths);
+  const preserveMetadata = Boolean(effective.preserveMetadata);
+  const artifactPath = historyEntry.artifactPath!;
+  const artifactSha256 = historyEntry.artifactSha256 ?? null;
+  livePhase('resolving artifact');
+  liveLog(`Resolving restore artifact for path ${targetPath}…`);
+  const kind = await classifyRestoreArtifactKind({
+    artifactPath,
+    effective,
+    endpoints,
+    signal,
+  });
+  const transferLines: string[] = [];
+
+  if (kind === 'tree') {
+    const { loc, cleanup } = await openRestoreTreeLocation({
+      artifactPath,
+      effective,
+      endpoints,
+      signal,
+    });
+    let tempDir: string | null = null;
+    try {
+      await validateTreeSelection(loc, selection, signal);
+      const rsyncSelection = await expandRootTreeSelection(loc, selection, signal);
+      const preserveDirPaths = implicitParentSelectionPaths(rsyncSelection);
+      if (host.kind === 's3') {
+        if (!endpoints.sourceS3Profile) {
+          throw restoreRequestError(
+            'Source S3 profile is missing; cannot restore path backup',
+            'destination-missing'
+          );
+        }
+        if (loc.kind !== 's3') {
+          throw restoreRequestError(
+            'S3 source restore requires an S3 backup tree',
+            'not-restorable'
+          );
+        }
+        const targetProfile = normalizeS3ProfileFields(
+          toS3ProfileConfig(endpoints.sourceS3Profile)
+        );
+        const targetPrefix = normalizeS3Prefix(targetPath);
+        livePhase('restoring path');
+        liveLog(`Restoring selected paths to s3://${targetProfile.bucket}/${targetPrefix}…`);
+        const copied = await copyS3TreeSelection({
+          source: loc,
+          targetProfile,
+          targetBucket: targetProfile.bucket,
+          targetPrefix,
+          selection,
+          signal,
+        });
+        transferLines.push(
+          `S3 restore: ${loc.bucket}/${loc.prefix} → ${formatS3ArtifactPath(targetProfile.bucket, targetPrefix)}`,
+          `Files: ${copied.files}`,
+          `Total size: ${copied.bytes} bytes`
+        );
+      } else if (host.kind === 'local') {
+        const dest = assertRestorableLocalTarget(targetPath, {
+          protectedPaths: [
+            effective.destinationKind === 'local' ? effective.destinationPath : null,
+          ],
+        });
+        livePhase('restoring path');
+        liveLog(`Restoring selected paths to ${dest}…`);
+        if (loc.kind === 'local') {
+          await assertLocalTreeRsyncMetadata(preserveMetadata);
+          await fs.mkdir(dest, { recursive: true });
+          const dirSnap = await captureLocalExistingDirMetadata(dest, preserveDirPaths);
+          let copied: { stdout: string; stderr: string };
+          try {
+            copied = await runRsyncSelected({
+              sourcePath: loc.root,
+              destinationPath: dest,
+              paths: rsyncSelection,
+              preserveMetadata,
+              signal,
+            });
+          } finally {
+            await restoreLocalExistingDirMetadata(dirSnap);
+          }
+          transferLines.push(
+            `Local restore: ${loc.root} → ${dest}`,
+            copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
+            copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
+          );
+        } else if (loc.kind === 'ssh') {
+          const sourceLabel = `source server ${
+            endpoints.destinationServer?.name?.trim() || loc.target.host
+          }`;
+          await assertRemoteTreeRsyncMetadata(loc.ssh, sourceLabel, preserveMetadata);
+          await fs.mkdir(dest, { recursive: true });
+          const rsh = await sshRshForIdentity(loc.target.port, loc.target.identityKeyPath);
+          const remoteSource = `${sshUserHost(loc.target.username, loc.target.host)}:${loc.root.endsWith('/') ? loc.root : `${loc.root}/`}`;
+          const dirSnap = await captureLocalExistingDirMetadata(dest, preserveDirPaths);
+          let copied: { stdout: string; stderr: string };
+          try {
+            copied = await runRsyncSelected({
+              sourcePath: remoteSource,
+              destinationPath: dest,
+              paths: rsyncSelection,
+              rsh,
+              preserveMetadata,
+              signal,
+            });
+          } finally {
+            await restoreLocalExistingDirMetadata(dirSnap);
+          }
+          transferLines.push(
+            `Remote restore: ${remoteSource} → ${dest}`,
+            copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
+            copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
+          );
+        } else {
+          await assertLocalTreeRsyncMetadata(preserveMetadata);
+          await fs.mkdir(dest, { recursive: true });
+          tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tree-s3-'));
+          const downloaded = await downloadS3TreeSelection({
+            source: loc,
+            selection,
+            destDir: tempDir,
+            signal,
+          });
+          const dirSnap = await captureLocalExistingDirMetadata(dest, preserveDirPaths);
+          let copied: { stdout: string; stderr: string };
+          try {
+            copied = await runRsyncSelected({
+              sourcePath: tempDir,
+              destinationPath: dest,
+              paths: rsyncSelection,
+              preserveMetadata,
+              signal,
+            });
+          } finally {
+            await restoreLocalExistingDirMetadata(dirSnap);
+          }
+          transferLines.push(
+            `S3 restore: s3://${loc.bucket}/${loc.prefix} → ${dest}`,
+            `Files: ${downloaded.files}`,
+            `Total size: ${downloaded.bytes} bytes`,
+            copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
+            copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
+          );
+        }
+      } else if (host.kind === 'server') {
+        const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
+        const serverConfig = normalizeServer(targetServer);
+        const serverTargetPath = remoteTargetPath ?? targetPath;
+        let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
+        let cleanupIdentity: (() => Promise<void>) | undefined;
+        try {
+          livePhase('connecting to target host');
+          ssh = await connectToServer(serverConfig, signal ? { signal } : undefined);
+          const privateKey = await resolvePrivateKeyForServer(serverConfig);
+          const { path: keyPath, cleanup: cleanupKeyFile } =
+            await writeTemporarySshIdentityFile(privateKey);
+          cleanupIdentity = cleanupKeyFile;
+          livePhase('restoring path');
+          liveLog(`Restoring selected paths to ${targetServer.name}:${serverTargetPath}…`);
+          const targetLabel = `destination server ${
+            targetServer.name?.trim() || targetServer.host
+          }`;
+          if (loc.kind === 'local') {
+            await assertRemoteTreeRsyncMetadata(ssh, targetLabel, preserveMetadata);
+            await ensureRemoteDirectory(ssh, serverTargetPath);
+            const rsh = await sshRshForIdentity(serverConfig.port, keyPath);
+            const remoteDest = `${sshUserHost(serverConfig.username, serverConfig.host)}:${serverTargetPath}`;
+            const dirSnap = await captureRemoteExistingDirMetadata(
+              ssh,
+              serverTargetPath,
+              preserveDirPaths,
+              signal
+            ).catch(() => []);
+            let copied: { stdout: string; stderr: string };
+            try {
+              copied = await runRsyncSelected({
+                sourcePath: loc.root,
+                destinationPath: remoteDest,
+                paths: rsyncSelection,
+                rsh,
+                preserveMetadata,
+                signal,
+              });
+            } finally {
+              if (dirSnap.length > 0) {
+                await restoreRemoteExistingDirMetadata(ssh, dirSnap).catch(() => {});
+              }
+            }
+            transferLines.push(
+              `Remote restore: ${loc.root} → ${serverConfig.host}:${serverTargetPath}`,
+              `Host: ${targetServer.name}`,
+              copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
+              copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
+            );
+          } else {
+            await assertRemoteTreeRsyncMetadata(ssh, targetLabel, preserveMetadata);
+            tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tree-select-'));
+            if (loc.kind === 'ssh') {
+              const sourceLabel = `source server ${
+                endpoints.destinationServer?.name?.trim() || loc.target.host
+              }`;
+              await assertRemoteTreeRsyncMetadata(loc.ssh, sourceLabel, preserveMetadata);
+              const rsh = await sshRshForIdentity(loc.target.port, loc.target.identityKeyPath);
+              const remoteSource = `${sshUserHost(loc.target.username, loc.target.host)}:${loc.root.endsWith('/') ? loc.root : `${loc.root}/`}`;
+              await runRsyncSelected({
+                sourcePath: remoteSource,
+                destinationPath: tempDir,
+                paths: rsyncSelection,
+                rsh,
+                preserveMetadata,
+                signal,
+              });
+            } else {
+              await downloadS3TreeSelection({
+                source: loc,
+                selection,
+                destDir: tempDir,
+                signal,
+              });
+            }
+            // Relay: the second leg applies the SAME selection list from the
+            // staging directory, never copying the staging root's metadata.
+            await ensureRemoteDirectory(ssh, serverTargetPath);
+            const rshTarget = await sshRshForIdentity(serverConfig.port, keyPath);
+            const remoteDest = `${sshUserHost(serverConfig.username, serverConfig.host)}:${serverTargetPath}`;
+            const dirSnap = await captureRemoteExistingDirMetadata(
+              ssh,
+              serverTargetPath,
+              preserveDirPaths,
+              signal
+            ).catch(() => []);
+            let copied: { stdout: string; stderr: string };
+            try {
+              copied = await runRsyncSelected({
+                sourcePath: tempDir,
+                destinationPath: remoteDest,
+                paths: rsyncSelection,
+                rsh: rshTarget,
+                preserveMetadata,
+                signal,
+              });
+            } finally {
+              if (dirSnap.length > 0) {
+                await restoreRemoteExistingDirMetadata(ssh, dirSnap).catch(() => {});
+              }
+            }
+            transferLines.push(
+              `Remote restore: selected paths → ${targetServer.host}:${serverTargetPath}`,
+              `Host: ${targetServer.name}`,
+              copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
+              copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
+            );
+          }
+        } finally {
+          await cleanupIdentity?.();
+          ssh?.dispose();
+        }
+      } else {
+        throw restoreRequestError(
+          `Unsupported restore host kind: ${host.kind}`,
+          'not-restorable'
+        );
+      }
+    } finally {
+      if (tempDir) {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+      await cleanup().catch(() => {});
+    }
+  } else {
+    const candidateRootName = selectiveCandidateRootName(effective, config);
+    const staged = await stageSelectiveArchive({
+      historyId: historyEntry.id,
+      configId: historyEntry.configId,
+      artifactPath,
+      artifactSha256,
+      effective,
+      endpoints,
+      candidateRootName,
+      selection,
+      mode: 'path',
+      signal,
+      liveLog,
+    });
+    try {
+      for (const warning of staged.warnings) liveLog(`Warning: ${warning}`);
+      liveLog(
+        `Selective restore: ${selection.length} requested path(s), ${staged.files} file(s), ${staged.bytes} bytes prepared`
+      );
+      const filteredInput = pathSelectionFilteredInput(
+        staged,
+        `${slugifyArchiveBase(config.name || 'backup')}-selection.tar.gz`
+      );
+      livePhase('checking archive');
+      liveLog('Checking the selected archive (full pass before anything is written)…');
+      const rawScan = await scanPathRestoreArchive(filteredInput.open(signal), {
+        allowExternalSymlinks: true,
+        signal,
+      });
+      const scan = { ...rawScan, layout: { kind: 'flat' as const } };
+      signal?.throwIfAborted();
+      const newTargetMode = defaultCreatedTargetMode();
+      if (host.kind === 'local') {
+        const dest = assertRestorableLocalTarget(targetPath, {
+          protectedPaths: [
+            effective.destinationKind === 'local' ? effective.destinationPath : null,
+          ],
+        });
+        livePhase('restoring path');
+        liveLog(`Restoring selected paths to ${dest}…`);
+        const restored = await restorePathStreamLocal({
+          input: filteredInput,
+          scan,
+          target: dest,
+          signal,
+          newTargetDefaultMode: newTargetMode,
+          preserveExistingDirPaths: implicitParentSelectionPaths(selection),
+          runTar: (o) =>
+            restoreTransportDeps.streamFileToCommandInput({ ...o, label: 'tar extract' }),
+        });
+        transferLines.push(
+          `Local restore: selected paths → ${dest}`,
+          ...restored.lines
+        );
+      } else if (host.kind === 'server') {
+        const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
+        const serverConfig = normalizeServer(targetServer);
+        const serverTargetPath = remoteTargetPath ?? targetPath;
+        let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
+        let cleanupIdentity: (() => Promise<void>) | undefined;
+        try {
+          livePhase('connecting to target host');
+          ssh = await connectToServer(serverConfig, signal ? { signal } : undefined);
+          const privateKey = await resolvePrivateKeyForServer(serverConfig);
+          const { path: keyPath, cleanup: cleanupKeyFile } =
+            await writeTemporarySshIdentityFile(privateKey);
+          cleanupIdentity = cleanupKeyFile;
+          livePhase('restoring path');
+          liveLog(`Restoring selected paths to ${targetServer.name}:${serverTargetPath}…`);
+          const restored = await restorePathStreamRemote({
+            ssh,
+            target: {
+              username: targetServer.username,
+              host: targetServer.host,
+              port: targetServer.port,
+              identityKeyPath: keyPath,
+            },
+            targetLabel: `${targetServer.host}:${serverTargetPath}`,
+            targetPath: serverTargetPath,
+            input: filteredInput,
+            scan,
+            signal,
+            newTargetDefaultMode: newTargetMode,
+            preserveExistingDirPaths: implicitParentSelectionPaths(selection),
+            streamToRemote: (o) => restoreTransportDeps.streamFileToRemoteCommand(o),
+          });
+          signal?.throwIfAborted();
+          transferLines.push(
+            `Host: ${targetServer.name}`,
+            ...restored.lines
+          );
+        } finally {
+          await cleanupIdentity?.();
+          ssh?.dispose();
+        }
+      } else if (host.kind === 's3') {
+        if (!endpoints.sourceS3Profile) {
+          throw restoreRequestError(
+            'Source S3 profile is missing; cannot restore path backup',
+            'destination-missing'
+          );
+        }
+        const profile = normalizeS3ProfileFields(
+          toS3ProfileConfig(endpoints.sourceS3Profile)
+        );
+        const prefix = normalizeS3Prefix(targetPath);
+        livePhase('restoring path');
+        liveLog(`Restoring selected paths to s3://${profile.bucket}/${prefix}…`);
+        const restored = await withS3Client(profile, (client) =>
+          restorePathStreamS3({
+            input: filteredInput,
+            scan,
+            bucket: profile.bucket,
+            targetPath,
+            sink: createS3RestoreSink(client, profile.bucket, signal),
+            signal,
+          })
+        );
+        signal?.throwIfAborted();
+        transferLines.push(
+          `S3 restore: selected paths → ${formatS3ArtifactPath(profile.bucket, prefix)}`,
+          ...restored.lines
+        );
+      } else {
+        throw restoreRequestError(
+          `Unsupported restore host kind: ${host.kind}`,
+          'not-restorable'
+        );
+      }
+    } finally {
+      await fs.rm(staged.tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  const log = [
+    LOG_SECTION.restore,
+    '',
+    `Selective restore: ${selection.length} path(s)`,
+    `Restore host: ${host.kind}`,
+    `Target path: ${targetPath}`,
+    `Artifact: ${artifactPath}`,
+    ...transferLines,
+    'Restore completed successfully.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  liveLog(log);
+  return { log, targetPath };
+}
+
 export type RestoreTargetOptions = {
   confirm?: boolean;
   allowRetarget?: boolean;
@@ -4775,6 +5625,8 @@ export type RestoreTargetOptions = {
   databaseName?: string;
   /** Absolute or ~ path on local / remote source for path restores */
   targetPath?: string;
+  /** Selective restore: relative paths (files or folders) to restore instead of the whole backup. */
+  includePaths?: string[];
   /** Restore onto this server instead of the original source (or onto SSH from a local source). */
   targetServerId?: string | null;
   /** Abort the restore (run cancelled). Threaded into child processes/transfers. */
@@ -4912,35 +5764,71 @@ async function restoreDockerVolumeBackupUnlocked(
     confirm: restoreOpts.confirm,
   });
   signal?.throwIfAborted();
-  livePhase('resolving artifact');
-  liveLog(`Resolving restore artifact for volume ${targetVolume}…`);
-  const resolvedArtifact = await resolveRestoreArtifactInput({
-    artifactPath: historyEntry.artifactPath,
-    destinationKind: effective.destinationKind,
-    destinationS3Profile: endpoints.destinationS3Profile,
-    destinationPeer: endpoints.destinationPeer,
-    destinationServer: endpoints.destinationServer,
-    enableDedup: effective.enableDedup,
-    expectedSha256: historyEntry.artifactSha256,
-    historyId: historyEntry.id,
-    configId: historyEntry.configId,
-    purpose: 'restore',
-    streamPasses: 'archive check pass, then extract pass',
-    signal,
-  });
-  const restoreInput = resolvedArtifact.input;
-  const artifactLogLine =
-    resolvedArtifact.modeLog ??
-    (resolvedArtifact.tempDir ? 'Materialized artifact on this host for restore' : '');
-  if (resolvedArtifact.modeLog) liveLog(resolvedArtifact.modeLog);
-
+  const includeSelection =
+    restoreOpts.includePaths !== undefined
+      ? normalizeSelectionPaths(restoreOpts.includePaths)
+      : null;
+  const preserveVolumeDirs = includeSelection
+    ? implicitParentSelectionPaths(includeSelection).filter(Boolean)
+    : [];
+  let resolvedArtifact: ResolvedRestoreArtifactInput | null = null;
+  let selectiveTempDir: string | null = null;
+  let restoreInput: RestoreArtifactInput;
+  let artifactLogLine: string;
   try {
+    if (includeSelection) {
+      livePhase('resolving artifact');
+      liveLog(`Preparing selective restore for volume ${targetVolume}…`);
+      const staged = await stageSelectiveArchive({
+        historyId: historyEntry.id,
+        configId: historyEntry.configId,
+        artifactPath: historyEntry.artifactPath,
+        artifactSha256: historyEntry.artifactSha256 ?? null,
+        effective,
+        endpoints,
+        candidateRootName: null,
+        selection: includeSelection,
+        mode: 'volume',
+        signal,
+        liveLog,
+      });
+      for (const warning of staged.warnings) liveLog(`Warning: ${warning}`);
+      selectiveTempDir = staged.tempDir;
+      restoreInput = fileRestoreInput(staged.tarGzPath);
+      artifactLogLine = `Selective restore: ${includeSelection.length} requested path(s), ${staged.files} file(s), ${staged.bytes} bytes`;
+      liveLog(artifactLogLine);
+    } else {
+      livePhase('resolving artifact');
+      liveLog(`Resolving restore artifact for volume ${targetVolume}…`);
+      resolvedArtifact = await resolveRestoreArtifactInput({
+        artifactPath: historyEntry.artifactPath,
+        destinationKind: effective.destinationKind,
+        destinationS3Profile: endpoints.destinationS3Profile,
+        destinationPeer: endpoints.destinationPeer,
+        destinationServer: endpoints.destinationServer,
+        enableDedup: effective.enableDedup,
+        expectedSha256: historyEntry.artifactSha256,
+        historyId: historyEntry.id,
+        configId: historyEntry.configId,
+        purpose: 'restore',
+        streamPasses: 'archive check pass, then extract pass',
+        signal,
+      });
+      restoreInput = resolvedArtifact.input;
+      artifactLogLine =
+        resolvedArtifact.modeLog ??
+        (resolvedArtifact.tempDir ? 'Materialized artifact on this host for restore' : '');
+      if (resolvedArtifact.modeLog) liveLog(resolvedArtifact.modeLog);
+    }
+
     signal?.throwIfAborted();
     if (host.kind === 'local') {
       livePhase('restoring volume');
       liveLog(`Restoring volume ${targetVolume}…`);
       const restored = await restoreDockerVolumeLocal(targetVolume, restoreInput, {
         signal,
+        preserveExistingMetadata: includeSelection !== null,
+        preserveDirs: preserveVolumeDirs,
       });
       signal?.throwIfAborted();
       const log = [
@@ -4993,6 +5881,8 @@ async function restoreDockerVolumeBackupUnlocked(
             identityKeyPath: keyPath,
           },
           signal,
+          preserveExistingMetadata: includeSelection !== null,
+          preserveDirs: preserveVolumeDirs,
         });
       } catch (error) {
         if (host.retargeted) {
@@ -5031,7 +5921,10 @@ async function restoreDockerVolumeBackupUnlocked(
     }
     throw translateRestoreWriteError(error, targetVolume);
   } finally {
-    await resolvedArtifact.dispose();
+    if (selectiveTempDir) {
+      await fs.rm(selectiveTempDir, { recursive: true, force: true }).catch(() => {});
+    }
+    await resolvedArtifact?.dispose();
   }
 }
 
@@ -5382,6 +6275,7 @@ async function restorePathBackupUnlocked(
 
   const snapshot = parseHistoryRestoreSnapshot(historyEntry.configSnapshot);
   const effective = effectiveRestoreConfig(snapshot, config);
+  const preserveMetadata = Boolean(effective.preserveMetadata);
 
   if (effective.sourceType !== 'path') {
     throw restoreRequestError(
@@ -5416,6 +6310,26 @@ async function restorePathBackupUnlocked(
   const remoteTargetPath =
     host.kind === 'server' ? assertRestorableRemoteTarget(targetPath) : null;
   const endpoints = await loadRestoreEndpointRows(config, effective);
+
+  if (options?.includePaths !== undefined) {
+    try {
+      return await restorePathSelectionUnlocked({
+        historyId,
+        historyEntry,
+        config,
+        effective,
+        endpoints,
+        host,
+        targetPath,
+        remoteTargetPath,
+        options,
+        liveLog,
+        livePhase,
+      });
+    } catch (error) {
+      throw translateRestoreWriteError(error, targetPath);
+    }
+  }
 
   let tempDir: string | null = null;
   let resolvedInput: ResolvedRestoreArtifactInput | null = null;
@@ -5466,6 +6380,7 @@ async function restorePathBackupUnlocked(
         destinationPeer: endpoints.destinationPeer,
         destinationServer: endpoints.destinationServer,
         enableDedup: effective.enableDedup,
+        preserveMetadata,
         expectedSha256: historyEntry.artifactSha256,
         historyId: historyEntry.id,
         configId: historyEntry.configId,
@@ -5584,7 +6499,10 @@ async function restorePathBackupUnlocked(
         });
         livePhase('restoring path');
         liveLog(`Restoring local file ${dest}…`);
-        const copied = await restoreSingleFileLocal(treePath, dest, { signal });
+        const copied = await restoreSingleFileLocal(treePath, dest, {
+          signal,
+          preserveMetadata,
+        });
         signal?.throwIfAborted();
         transferLines.push(
           `Local restore: ${treePath} → ${dest}`,
@@ -5604,7 +6522,8 @@ async function restorePathBackupUnlocked(
           undefined,
           undefined,
           undefined,
-          signal
+          signal,
+          preserveMetadata
         );
         signal?.throwIfAborted();
         transferLines.push(
@@ -5641,6 +6560,7 @@ async function restorePathBackupUnlocked(
                 ...(await getBackupTransportCapabilities(ssh)),
                 knownHostsPath: ensureKnownHostsFile,
                 signal,
+                preserveMetadata,
               })
             : await pushPathToServer({
                 ssh,
@@ -5649,6 +6569,7 @@ async function restorePathBackupUnlocked(
                 remoteDestination: serverTargetPath,
                 keyPath,
                 excludePatterns: [],
+                preserveMetadata,
                 signal,
               });
           signal?.throwIfAborted();

@@ -15,6 +15,9 @@ import {
   buildDumpToGzipWithStatus,
   buildDumpToStdoutWithStatus,
   buildMysqlDefinerStripCommand,
+  buildMysqlEventsProbeArgv,
+  buildMysqlEventsProbeCommand,
+  buildMysqlEventsProbeQuery,
   buildPackDatabaseCommand,
   buildPackDatabaseStreamCommand,
   buildPackSqliteCommand,
@@ -31,6 +34,8 @@ import {
   packDatabaseDumpLocal,
   packDatabaseDumpRemote,
   packSqliteSnapshotLocal,
+  probeMysqlEventsLocal,
+  probeMysqlEventsRemote,
   restoreDatabaseLocal,
   snapshotSqliteLocal,
   type DatabaseConnection,
@@ -100,6 +105,44 @@ describe('database command builders', () => {
     expect(args).toContain('mysqldump');
     expect(args).toContain('--single-transaction');
     expect(args).toContain("'shop'");
+    // No --events unless the SHOW EVENTS probe succeeded.
+    expect(args).not.toContain('--events');
+    expect(buildDumpArgv(baseMysql)).not.toContain('--events');
+  });
+
+  test('mysql/mariadb dump adds --events only when includeEvents is set', () => {
+    for (const engine of ['mysql', 'mariadb'] as const) {
+      const conn = { ...baseMysql, engine };
+      expect(buildDumpArgs(conn, { includeEvents: true })).toContain('--events');
+      expect(buildDumpArgv(conn, { includeEvents: true })).toContain('--events');
+      expect(buildDumpArgs(conn, { includeEvents: false })).not.toContain('--events');
+      const cmd = buildPackDatabaseCommand(conn, '/tmp/shop.sql.gz', {
+        passwordFile: '/tmp/pw',
+        includeEvents: true,
+      });
+      expect(cmd).toContain('--events');
+    }
+  });
+
+  test('events probe command uses the same client, database and no password argv', () => {
+    expect(buildMysqlEventsProbeQuery('shop')).toBe('SHOW EVENTS FROM `shop`');
+    expect(buildMysqlEventsProbeArgv(baseMysql)).toContain('SHOW EVENTS FROM `shop`');
+    expect(buildMysqlEventsProbeArgv(baseMysql).join(' ')).not.toContain('pw');
+    const remote = buildMysqlEventsProbeCommand(baseMysql, { passwordFile: '/tmp/pw' });
+    expect(remote).toContain('mysql --defaults-extra-file=\'/tmp/pw\'');
+    expect(remote).toContain('SHOW EVENTS FROM');
+    expect(remote).not.toContain(' password');
+    expect(remote).not.toContain('pw ');
+
+    const docker = buildMysqlEventsProbeCommand(
+      { ...baseMysql, client: 'docker', container: 'mysql_1' },
+      { passwordFile: '/tmp/pw' }
+    );
+    expect(docker).toContain(`MYSQL_PWD="$(cat '/tmp/pw')"`);
+    expect(docker).toContain('docker exec -e MYSQL_PWD');
+    expect(docker).toContain("'mysql_1'");
+    expect(docker).toContain('SHOW EVENTS FROM');
+    expect(docker).not.toContain('pw=');
   });
 
   test('mariadb uses mariadb-dump binary', () => {
@@ -408,6 +451,7 @@ describe('mysql/mariadb DEFINER stripping at restore time', () => {
     'SELECT 1',
     '/*!50013 DEFINER=`root`@`%` SQL SECURITY DEFINER */',
     '/*!50001 VIEW `vw` AS select 1 */;',
+    '/*!50106 CREATE*/ /*!50117 DEFINER=`root`@`localhost`*/ /*!50106 EVENT `ev` ON SCHEDULE EVERY 1 DAY DO DELETE FROM t */;',
     "INSERT INTO t VALUES ('DEFINER=`not`@`stripped`');",
   ].join('\n');
 
@@ -433,6 +477,12 @@ describe('mysql/mariadb DEFINER stripping at restore time', () => {
     expect(out).toContain('TRIGGER trg');
     expect(out).toContain('PROCEDURE `p`');
     expect(out).toContain('VIEW `vw`');
+    // MySQL/MariaDB event dumps use /*!50117 DEFINER=...*/; the same filter
+    // strips it while leaving the /*!50106 CREATE*/ and EVENT body intact.
+    expect(out).not.toContain('50117 DEFINER=');
+    expect(out).toContain('50106 CREATE');
+    expect(out).toContain('EVENT `ev`');
+    expect(out).toContain('ON SCHEDULE EVERY 1 DAY');
     // INSERT data that happens to look like a DEFINER must be left untouched.
     expect(out).toContain("INSERT INTO t VALUES ('DEFINER=`not`@`stripped`');");
   });
@@ -943,5 +993,134 @@ describe('packDatabaseDumpLocal direct output', () => {
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+
+describe('MySQL/MariaDB events probe', () => {
+  async function withFakeMysql<T>(
+    scriptBody: string,
+    fn: (paths: { argsFile: string; pwFile: string }) => Promise<T>
+  ): Promise<T> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-mysql-probe-'));
+    const bin = path.join(dir, 'mysql');
+    const argsFile = path.join(dir, 'args');
+    const pwFile = path.join(dir, 'pw');
+    const previousPath = process.env.PATH;
+    try {
+      await fs.writeFile(
+        bin,
+        `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(argsFile)}\nprintf '%s' "$MYSQL_PWD" > ${JSON.stringify(pwFile)}\n${scriptBody}\n`,
+        { mode: 0o755 }
+      );
+      process.env.PATH = `${dir}${path.delimiter}${previousPath ?? ''}`;
+      return await fn({ argsFile, pwFile });
+    } finally {
+      process.env.PATH = previousPath;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  test('local probe succeeds → includeEvents with no warning', async () => {
+    const result = await withFakeMysql('echo event1', async ({ argsFile, pwFile }) => {
+      const probe = await probeMysqlEventsLocal(baseMysql);
+      return { probe, args: await fs.readFile(argsFile, 'utf8'), pw: await fs.readFile(pwFile, 'utf8') };
+    });
+    expect(result.probe).toEqual({ includeEvents: true, warning: null });
+    expect(result.args).toContain('SHOW EVENTS FROM `shop`');
+    // The password travels through MYSQL_PWD, never argv.
+    expect(result.args).not.toContain('pw');
+    expect(result.pw).toBe('pw');
+  });
+
+  test('local probe failure → dump continues without events and one warning line', async () => {
+    const result = await withFakeMysql(
+      `echo "ERROR 1227 (42000): Access denied; you need the EVENT privilege" >&2; exit 1`,
+      async () => probeMysqlEventsLocal(baseMysql)
+    );
+    expect(result.includeEvents).toBe(false);
+    expect(result.warning).toBeTruthy();
+    expect(result.warning).not.toContain('\n');
+    expect(result.warning).toContain('WARNING:');
+    expect(result.warning).toContain('scheduled events were not included');
+    expect(result.warning).toContain('GRANT EVENT ON `shop`.*');
+    expect(result.warning).toContain('EVENT privilege');
+  });
+
+  test('local probe spawn error never fails the run', async () => {
+    const previousPath = process.env.PATH;
+    process.env.PATH = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-nomysql-'));
+    try {
+      const result = await probeMysqlEventsLocal({
+        ...baseMysql,
+        engine: 'mariadb',
+      });
+      expect(result.includeEvents).toBe(false);
+      expect(result.warning).toContain('WARNING:');
+      expect(result.warning).toContain('GRANT EVENT ON `shop`.*');
+    } finally {
+      process.env.PATH = previousPath;
+    }
+  });
+
+  function fakeRemoteSsh(result: { code: number; stdout?: string; stderr?: string }) {
+    const commands: string[] = [];
+    let put = 0;
+    return {
+      commands,
+      get putCount() {
+        return put;
+      },
+      ssh: {
+        putFile: async () => {
+          put += 1;
+        },
+        execCommand: async (command: string) => {
+          commands.push(command);
+          if (command.includes('mktemp')) {
+            return { code: 0, signal: null, stdout: '/tmp/lazybackup-dbpw-test\n', stderr: '' };
+          }
+          if (command.includes('SHOW EVENTS')) {
+            return {
+              code: result.code,
+              signal: null,
+              stdout: result.stdout ?? '',
+              stderr: result.stderr ?? '',
+            };
+          }
+          return { code: 0, signal: null, stdout: '', stderr: '' };
+        },
+      },
+    };
+  }
+
+  test('remote probe succeeds over SSH and cleans the password file', async () => {
+    const fake = fakeRemoteSsh({ code: 0, stdout: 'ev1\n' });
+    const probe = await probeMysqlEventsRemote({
+      ssh: fake.ssh as never,
+      conn: baseMysql,
+    });
+    expect(probe).toEqual({ includeEvents: true, warning: null });
+    expect(fake.putCount).toBe(1);
+    const probeCmd = fake.commands.find((c) => c.includes('SHOW EVENTS'))!;
+    expect(probeCmd).toContain('--defaults-extra-file=');
+    expect(probeCmd).not.toContain(' pw');
+    expect(fake.commands.some((c) => c.startsWith('rm -rf'))).toBe(true);
+  });
+
+  test('remote probe failure returns warning without throwing', async () => {
+    const fake = fakeRemoteSsh({
+      code: 1,
+      stderr: 'ERROR 1044 (42000): Access denied for user',
+    });
+    const probe = await probeMysqlEventsRemote({
+      ssh: fake.ssh as never,
+      conn: { ...baseMysql, engine: 'mariadb' },
+    });
+    expect(probe.includeEvents).toBe(false);
+    expect(probe.warning).toContain('WARNING:');
+    expect(probe.warning).toContain('GRANT EVENT ON `shop`.*');
+    expect(probe.warning).toContain('Access denied for user');
+    expect(fake.commands.some((c) => c.startsWith('rm -rf'))).toBe(true);
   });
 });

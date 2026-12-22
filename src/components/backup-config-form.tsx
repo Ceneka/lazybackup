@@ -14,6 +14,7 @@ import {
 } from "@/lib/backup/destination"
 import { ApiError } from "@/lib/api/client-error"
 import { formatBandwidthLimitInput } from "@/lib/backup/bandwidth"
+import { preserveMetadataCombinationIssue } from "@/lib/backup/preserve-metadata"
 import { useBackups, type Backup } from "@/lib/hooks/useBackups"
 import { useGitRepos } from "@/lib/hooks/useGitRepos"
 import {
@@ -679,6 +680,7 @@ export function backupToFormData(backup: Backup): BackupFormData {
         ? false
         : Boolean(backup.enableDedup),
     deleteExtraneous: Boolean(backup.deleteExtraneous),
+    preserveMetadata: Boolean(backup.preserveMetadata),
     bandwidthLimitMbps: formatBandwidthLimitInput(backup.bandwidthLimitKbps),
     runTimeoutMinutes:
       backup.runTimeoutMinutes != null ? String(backup.runTimeoutMinutes) : "",
@@ -1151,6 +1153,15 @@ export function BackupConfigForm({
   // Instance archives use their passphrase wrap, never the age vault, even for Bro.
   const encryptionForcedOn =
     formData.destinationKind === "peer" && formData.sourceType !== "lazybackup_instance"
+  const preserveMetadataAvailable =
+    !isCopyMode &&
+    preserveMetadataCombinationIssue({
+      sourceType: formData.sourceType,
+      sourceKind: formData.sourceKind,
+      destinationKind: formData.destinationKind,
+      enableDedup: formData.enableDedup,
+      enableEncryption: formData.enableEncryption || encryptionForcedOn,
+    }) === null
   const dedupUnsupportedReason =
     formData.sourceType === "lazybackup_instance"
       ? "Not available for LazyBackup instance backups."
@@ -1490,6 +1501,19 @@ export function BackupConfigForm({
       if (key === "sourceType" || key === "sourceKind" || key === "destinationKind") {
         applyDedupDefault(next)
       }
+      if (
+        isCopyMode ||
+        !next.preserveMetadata ||
+        preserveMetadataCombinationIssue({
+          sourceType: next.sourceType,
+          sourceKind: next.sourceKind,
+          destinationKind: next.destinationKind,
+          enableDedup: next.enableDedup,
+          enableEncryption: next.enableEncryption,
+        }) !== null
+      ) {
+        next.preserveMetadata = false
+      }
       return next
     })
   }
@@ -1525,6 +1549,18 @@ export function BackupConfigForm({
         destinationPath: prev.sourcePath,
       }
       applyDedupDefault(next)
+      if (
+        !next.preserveMetadata ||
+        preserveMetadataCombinationIssue({
+          sourceType: next.sourceType,
+          sourceKind: next.sourceKind,
+          destinationKind: next.destinationKind,
+          enableDedup: next.enableDedup,
+          enableEncryption: next.enableEncryption,
+        }) !== null
+      ) {
+        next.preserveMetadata = false
+      }
       return next
     })
   }
@@ -2804,6 +2840,26 @@ export function BackupConfigForm({
           </p>
         )}
 
+        {preserveMetadataAvailable && (
+          <div className="flex items-start">
+            <input
+              id="preserveMetadata"
+              type="checkbox"
+              className="mt-1 h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
+              checked={formData.preserveMetadata}
+              onChange={(e) => updateField("preserveMetadata", e.target.checked)}
+            />
+            <label htmlFor="preserveMetadata" className="ml-2 block text-sm">
+              Keep ACLs, extended attributes, hard links and sparse files
+              <span className="block text-xs text-muted-foreground">
+                Adds rsync <code>-H -A -X -S --numeric-ids</code>. Preserving owners and
+                ACLs may require root on the destination. Runs fail instead of degrading
+                if rsync on either end lacks ACL or xattr support.
+              </span>
+            </label>
+          </div>
+        )}
+
         <div className="flex items-start">
           <input
             id="enableVersioning"
@@ -3267,6 +3323,7 @@ export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
     enableEncryption: Boolean(parent.enableEncryption),
     enableDedup: false,
     deleteExtraneous: false,
+    preserveMetadata: false,
     bandwidthLimitMbps: formatBandwidthLimitInput(parent.bandwidthLimitKbps),
     runTimeoutMinutes:
       parent.runTimeoutMinutes != null ? String(parent.runTimeoutMinutes) : "",
@@ -3319,6 +3376,7 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     enableEncryption: false,
     enableDedup: false,
     deleteExtraneous: false,
+    preserveMetadata: false,
     bandwidthLimitMbps: "",
     runTimeoutMinutes: "",
     restoreTestIntervalDays: "",

@@ -49,6 +49,8 @@ export type RestoreConfigSnapshot = {
   /** Destination-side chunk deduplication (the copy's own flag for copy runs). */
   enableDedup: boolean;
   enableVersioning: boolean;
+  /** Plain path restore: use rsync -H -A -X -S --numeric-ids (run-scoped). */
+  preserveMetadata: boolean;
   /** Recorded for the history view only; restores are never bandwidth-limited. */
   bandwidthLimitKbps?: number | null;
   /**
@@ -80,6 +82,7 @@ export type RestoreSnapshotConfigLike = {
   enableEncryption?: boolean | null;
   enableDedup?: boolean | null;
   enableVersioning?: boolean | null;
+  preserveMetadata?: boolean | null;
   bandwidthLimitKbps?: number | null;
 };
 
@@ -138,6 +141,7 @@ export function buildRestoreSnapshot(
     enableEncryption: Boolean(config.enableEncryption),
     enableDedup: Boolean(config.enableDedup),
     enableVersioning: Boolean(config.enableVersioning),
+    preserveMetadata: Boolean(config.preserveMetadata),
     bandwidthLimitKbps: config.bandwidthLimitKbps ?? null,
   };
 }
@@ -194,6 +198,7 @@ export function parseRestoreSnapshot(value: unknown): RestoreConfigSnapshot | nu
     enableEncryption: obj.enableEncryption === true,
     enableDedup: obj.enableDedup === true,
     enableVersioning: obj.enableVersioning === true,
+    preserveMetadata: obj.preserveMetadata === true,
     bandwidthLimitKbps:
       typeof obj.bandwidthLimitKbps === 'number' ? obj.bandwidthLimitKbps : null,
     ...(asStringOrNull(obj.copyOfConfigId)
@@ -230,6 +235,7 @@ export type EffectiveRestoreConfig = {
   enableEncryption: boolean;
   enableDedup: boolean;
   enableVersioning: boolean;
+  preserveMetadata: boolean;
 };
 
 /**
@@ -267,6 +273,7 @@ export function effectiveRestoreConfig(
     enableEncryption: source.enableEncryption,
     enableDedup: source.enableDedup,
     enableVersioning: source.enableVersioning,
+    preserveMetadata: source.preserveMetadata,
   };
 }
 
@@ -356,7 +363,8 @@ export function snapshotDiffersFromConfig(
     snapshot.destinationPath !== live.destinationPath ||
     snapshot.enableEncryption !== live.enableEncryption ||
     snapshot.enableDedup !== live.enableDedup ||
-    snapshot.enableVersioning !== live.enableVersioning
+    snapshot.enableVersioning !== live.enableVersioning ||
+    snapshot.preserveMetadata !== live.preserveMetadata
   );
 }
 
