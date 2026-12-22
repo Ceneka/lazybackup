@@ -205,7 +205,8 @@ describe('withRestoreRun', () => {
         },
         async () => {
           throw new Error('docker: no such volume');
-        }
+        },
+        { notifyFailure: () => {} }
       )
     ).rejects.toThrow('docker: no such volume');
 
@@ -306,7 +307,11 @@ describe('markInterruptedRestoreRuns', () => {
       { database }
     );
 
-    const updated = await markInterruptedRestoreRuns({ database, now });
+    const updated = await markInterruptedRestoreRuns({
+      database,
+      now,
+      notifyFailure: () => {},
+    });
     expect(updated).toBe(1);
 
     const interrupted = await row(runningId);
@@ -320,7 +325,9 @@ describe('markInterruptedRestoreRuns', () => {
   });
 
   test('is a no-op when nothing is running', async () => {
-    expect(await markInterruptedRestoreRuns({ database })).toBe(0);
+    expect(
+      await markInterruptedRestoreRuns({ database, notifyFailure: () => {} })
+    ).toBe(0);
   });
 });
 
@@ -498,6 +505,7 @@ describe('restore job lifecycle cleanup', () => {
         onFinally: () => {
           onFinallyCalls += 1;
         },
+        notifyFailure: () => {},
       }
     );
     await expect(job.done).rejects.toThrow('disk full');
@@ -556,5 +564,146 @@ describe('restore job lifecycle cleanup', () => {
       resetRestoreControlForTests();
       resetLiveLogForTests();
     }
+  });
+});
+
+
+describe('restore.failed webhook notifications', () => {
+  const notices: unknown[] = [];
+
+  beforeEach(() => {
+    notices.length = 0;
+  });
+
+  test('sends once on failure with restoreId and target', async () => {
+    const job = await startRestoreJob(
+      {
+        historyId: 'h-notify-fail',
+        configId: 'cfg-notify',
+        sourceType: 'path',
+        target,
+        database,
+      },
+      async () => {
+        throw new Error('restore broke');
+      },
+      {
+        notifyFailure: (notice) => {
+          notices.push(notice);
+        },
+      }
+    );
+    await expect(job.done).rejects.toThrow('restore broke');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({
+      restoreId: job.restoreId,
+      historyId: 'h-notify-fail',
+      configId: 'cfg-notify',
+      errorMessage: 'restore broke',
+      target,
+    });
+  });
+
+  test('does not send on success, user cancel, or pending Bro recall', async () => {
+    const success = await startRestoreJob(
+      {
+        historyId: 'h-notify-ok',
+        configId: 'cfg-notify',
+        sourceType: 'path',
+        target,
+        database,
+      },
+      async () => ({ log: 'ok' }),
+      { notifyFailure: (notice) => notices.push(notice) }
+    );
+    await expect(success.done).resolves.toEqual({ log: 'ok' });
+
+    let readyToCancel: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      readyToCancel = resolve;
+    });
+    const cancelled = await startRestoreJob(
+      {
+        historyId: 'h-notify-cancel',
+        configId: 'cfg-notify',
+        sourceType: 'path',
+        target,
+        database,
+      },
+      async ({ signal }) => {
+        readyToCancel?.();
+        await new Promise<never>((_, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          });
+        });
+      },
+      { notifyFailure: (notice) => notices.push(notice) }
+    );
+    await started;
+    expect(cancelRestore(cancelled.restoreId as string)).toBe(true);
+    await expect(cancelled.done).rejects.toThrow('Cancelled by user');
+
+    const pending = await startRestoreJob(
+      {
+        historyId: 'h-notify-pending',
+        configId: 'cfg-notify',
+        sourceType: 'path',
+        target,
+        database,
+      },
+      async () => {
+        throw new PeerRecallPendingError('recall-wait');
+      },
+      {
+        rememberPending: false,
+        notifyFailure: (notice) => notices.push(notice),
+      }
+    );
+    await expect(pending.done).rejects.toBeInstanceOf(PeerRecallPendingError);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(notices).toHaveLength(0);
+  });
+
+  test('interrupted restores at startup notify once without duplicates', async () => {
+    const interrupted = await startRestoreRun({
+      historyId: 'h-interrupted-notice',
+      configId: 'cfg-notify',
+      sourceType: 'path',
+      target,
+      database,
+      now: new Date('2026-12-12T11:59:00.000Z'),
+    });
+    const now = new Date('2026-12-12T12:00:00.000Z');
+    const notifyFailure = (notice: unknown) => {
+      notices.push(notice);
+    };
+    expect(
+      await markInterruptedRestoreRuns({
+        database,
+        now,
+        notifyFailure,
+      })
+    ).toBe(1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({
+      restoreId: interrupted,
+      historyId: 'h-interrupted-notice',
+      configId: 'cfg-notify',
+      errorMessage: INTERRUPTED_RESTORE_MESSAGE,
+      target,
+    });
+    // Second startup sees no running rows: no duplicate notification.
+    expect(
+      await markInterruptedRestoreRuns({
+        database,
+        now,
+        notifyFailure,
+      })
+    ).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(notices).toHaveLength(1);
   });
 });

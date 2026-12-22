@@ -154,6 +154,14 @@ describe('backup_history indexes', () => {
     ]);
   });
 
+  test('adds backup_configs.preserve_metadata (NOT NULL default 0)', async () => {
+    const result = await client.execute('PRAGMA table_info(backup_configs)');
+    const column = result.rows.find((row) => row.name === 'preserve_metadata');
+    expect(column).toBeDefined();
+    expect(Number(column?.notnull ?? 0)).toBe(1);
+    expect(String(column?.dflt_value)).toBe('0');
+  });
+
   test('the peers pending query is covered by an index', async () => {
     // STRICT: the query planner must be able to use the mailbox_pending index.
     const plan = await testDb.run(

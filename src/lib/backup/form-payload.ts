@@ -1,6 +1,7 @@
 import type { EndpointKind } from "@/lib/backup/destination"
 import { parseBandwidthLimitMbps } from "@/lib/backup/bandwidth"
 import { LINKED_COPY_SCHEDULE, LINKED_COPY_SOURCE_PATH } from "@/lib/backup/linked-copy"
+import { preserveMetadataCombinationIssue } from "@/lib/backup/preserve-metadata"
 
 export type SourceKind = EndpointKind | "git"
 
@@ -45,6 +46,8 @@ export type BackupFormData = {
   enableEncryption: boolean
   enableDedup: boolean
   deleteExtraneous: boolean
+  /** Plain path trees: rsync -H -A -X -S --numeric-ids (hard links, ACLs, xattrs, sparse, numeric ids). */
+  preserveMetadata: boolean
   /** Optional cap in MB/s (decimal); empty = unlimited. Stored as KiB/s. */
   bandwidthLimitMbps: string
   /** Optional run time limit in minutes; empty = no limit. */
@@ -107,6 +110,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       enableDedup:
         data.sourceType === "lazybackup_instance" ? false : data.enableDedup,
       deleteExtraneous: false,
+      preserveMetadata: false,
       bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
       runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
       enableVersioning:
@@ -207,6 +211,16 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       !data.enableEncryption &&
       !data.enableDedup &&
       data.deleteExtraneous,
+    preserveMetadata:
+      data.preserveMetadata &&
+      preserveMetadataCombinationIssue({
+        sourceType: data.sourceType,
+        sourceKind: data.sourceKind,
+        destinationKind: data.destinationKind,
+        enableDedup: data.enableDedup,
+        enableEncryption:
+          data.destinationKind === "peer" ? true : data.enableEncryption,
+      }) === null,
     bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
     runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
     enableVersioning: data.destinationKind === "peer" ? true : data.enableVersioning,

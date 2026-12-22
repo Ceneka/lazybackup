@@ -322,10 +322,23 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
       rawInput && existing.copyOfConfigId && rawCopyOf === undefined
         ? { ...rawInput, copyOfConfigId: existing.copyOfConfigId }
         : input
-    const inputToParse =
+    let inputToParse =
       rawInput && rawInput.enableDedup === undefined
         ? { ...(withCopyOf as Record<string, unknown>), enableDedup: Boolean(existing.enableDedup) }
         : withCopyOf
+    // preserveMetadata: omitted keeps the stored value; null resets to false
+    // (same partial-update rule as REST PUT).
+    if (rawInput && rawInput.preserveMetadata === undefined) {
+      inputToParse = {
+        ...(inputToParse as Record<string, unknown>),
+        preserveMetadata: Boolean(existing.preserveMetadata),
+      }
+    } else if (rawInput && rawInput.preserveMetadata === null) {
+      inputToParse = {
+        ...(inputToParse as Record<string, unknown>),
+        preserveMetadata: false,
+      }
+    }
     const validatedData = backupConfigSchema.parse(inputToParse)
     assertSavableLocalDestination(validatedData)
     await assertLinkedCopyRules({

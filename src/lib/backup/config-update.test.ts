@@ -37,6 +37,7 @@ function makeExisting(overrides: Partial<BackupConfigRow> = {}): BackupConfigRow
     enableEncryption: false,
     enableDedup: false,
     deleteExtraneous: false,
+    preserveMetadata: false,
     bandwidthLimitKbps: null,
     runTimeoutMinutes: null,
     enableVersioning: false,
@@ -460,3 +461,79 @@ describe('buildBackupConfigUpdate smart retention', () => {
     expect(candidate.gfsKeepDaily).toBe(7);
   });
 });
+
+
+describe('preserveMetadata merge validation', () => {
+  test('omitted keeps stored, null resets to false, value sets it', () => {
+    const existing = makeExisting({
+      sourceKind: 'local',
+      serverId: null,
+      preserveMetadata: true,
+    });
+    const kept = update(existing, { name: 'Renamed' });
+    expect(kept.update).not.toHaveProperty('preserveMetadata');
+    expect(kept.candidate.preserveMetadata).toBe(true);
+
+    const cleared = update(existing, { preserveMetadata: null });
+    expect(cleared.update.preserveMetadata).toBe(false);
+    expect(cleared.candidate.preserveMetadata).toBe(false);
+
+    const falseExisting = base(false);
+    const set = update(falseExisting, { preserveMetadata: true });
+    expect(set.update.preserveMetadata).toBe(true);
+  });
+
+  test('a partial PUT that enables dedup while preserveMetadata is stored is rejected', () => {
+    const existing = makeExisting({
+      sourceKind: 'local',
+      serverId: null,
+      preserveMetadata: true,
+    });
+    expect(() => update(existing, { enableDedup: true })).toThrow(
+      /preserveMetadata cannot be combined with deduplicated storage/i
+    );
+    // Clearing it in the same request succeeds.
+    expect(
+      update(existing, { enableDedup: true, preserveMetadata: null }).candidate
+        .preserveMetadata
+    ).toBe(false);
+  });
+
+  test('a partial PUT that enables encryption while preserveMetadata is stored is rejected', () => {
+    const existing = makeExisting({
+      sourceKind: 'local',
+      serverId: null,
+      preserveMetadata: true,
+    });
+    expect(() => update(existing, { enableEncryption: true })).toThrow(
+      /preserveMetadata cannot be combined with encryption/i
+    );
+  });
+
+  test('rejects preserveMetadata on non-path or non-local/server configs', () => {
+    expect(() =>
+      update(
+        makeExisting({ sourceType: 'database', sourcePath: 'appdb', dbEngine: 'postgres', dbClient: 'native', dbUser: 'app' }),
+        { preserveMetadata: true }
+      )
+    ).toThrow(/only supported for path backups/i);
+    expect(() =>
+      update(makeExisting({ sourceKind: 'local', serverId: null }), {
+        destinationKind: 's3',
+        destinationS3ProfileId: 's3p1',
+        destinationPath: 'prefix/x',
+        preserveMetadata: true,
+      })
+    ).toThrow(/local or SSH server destination/i);
+  });
+});
+
+function base(existingTrue: boolean): BackupConfigRow {
+  return makeExisting({
+    sourceKind: 'local',
+    serverId: null,
+    destinationKind: 'local',
+    destinationServerId: null,
+    preserveMetadata: existingTrue,
+  });
+}

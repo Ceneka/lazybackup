@@ -4,6 +4,8 @@ import {
   applyWebhookUrlTemplate,
   buildBackupFailedPayload,
   buildBackupOverduePayload,
+  buildRestoreFailedPayload,
+  notifyRestoreFailure,
   parseWebhookHeaders,
   parseWebhookMethod,
   payloadToTags,
@@ -350,5 +352,170 @@ describe('postFailureWebhook', () => {
       buildBackupFailedPayload({ historyId: 'h1', errorMessage: 'x' })
     );
     expect(result.ok).toBe(false);
+  });
+});
+
+
+describe('restore.failed webhook payload', () => {
+  test('builds a restore payload with restore id and target tags', () => {
+    const payload = buildRestoreFailedPayload({
+      restoreId: 'r-1',
+      historyId: 'h-1',
+      configId: 'cfg-1',
+      backupName: 'Daily',
+      restoreTarget: 'box · /srv/app',
+      errorMessage: 'pg_restore: connection refused',
+      endedAt: new Date('2026-12-22T10:00:00.000Z'),
+    });
+    expect(payload).toEqual({
+      event: 'restore.failed',
+      backupName: 'Daily',
+      configId: 'cfg-1',
+      historyId: 'h-1',
+      restoreId: 'r-1',
+      restoreTarget: 'box · /srv/app',
+      errorMessage: 'pg_restore: connection refused',
+      endedAt: '2026-12-22T10:00:00.000Z',
+    });
+    const tags = payloadToTags(payload);
+    expect(tags.event).toBe('restore.failed');
+    expect(tags.restoreId).toBe('r-1');
+    expect(tags.restoreTarget).toBe('box · /srv/app');
+    expect(tags.title).toBe('Restore failed');
+    expect(
+      applyWebhookTemplate('{{title}}: {{backupName}} -> {{restoreTarget}}', tags)
+    ).toBe('Restore failed: Daily -> box · /srv/app');
+  });
+
+  test('notifyRestoreFailure sends restore.failed with a resolved backup name and target', async () => {
+    const sent: Array<{ event: string; payload: Record<string, unknown> }> = [];
+    const ok = await notifyRestoreFailure(
+      {
+        restoreId: 'r-2',
+        historyId: 'h-2',
+        configId: 'cfg-2',
+        errorMessage: 'disk full',
+        target: {
+          hostKind: 'server',
+          serverId: 'srv-1',
+          path: '/srv/app',
+          database: null,
+          volume: null,
+          retargeted: false,
+        },
+        endedAt: new Date('2026-12-22T10:00:00.000Z'),
+      },
+      {
+        loadWebhook: async () => ({
+          url: 'https://hooks.example.com/x',
+          method: 'POST',
+          headersRaw: '',
+          bodyTemplate: '',
+        }),
+        loadBackupName: async () => 'Nightly',
+        loadServerName: async (id) => (id === 'srv-1' ? 'box' : null),
+        send: async (_config, payload) => {
+          sent.push({ event: payload.event, payload: payload as unknown as Record<string, unknown> });
+          return { ok: true };
+        },
+      }
+    );
+    expect(ok).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.event).toBe('restore.failed');
+    expect(sent[0]!.payload).toMatchObject({
+      event: 'restore.failed',
+      restoreId: 'r-2',
+      historyId: 'h-2',
+      configId: 'cfg-2',
+      backupName: 'Nightly',
+      restoreTarget: 'box · /srv/app',
+      errorMessage: 'disk full',
+    });
+  });
+
+  test('notifyRestoreFailure falls back to the server id when the name lookup fails', async () => {
+    const targets: Array<string | undefined> = [];
+    const ok = await notifyRestoreFailure(
+      {
+        restoreId: 'r-6',
+        historyId: 'h-6',
+        configId: 'cfg-6',
+        errorMessage: 'boom',
+        target: {
+          hostKind: 'server',
+          serverId: 'srv-1',
+          path: '/srv/app',
+          database: null,
+          volume: null,
+          retargeted: false,
+        },
+      },
+      {
+        loadWebhook: async () => ({
+          url: 'https://hooks.example.com/x',
+          method: 'POST',
+          headersRaw: '',
+          bodyTemplate: '',
+        }),
+        loadBackupName: async () => 'Nightly',
+        loadServerName: async () => {
+          throw new Error('database is locked');
+        },
+        send: async (_config, payload) => {
+          targets.push(payload.restoreTarget);
+          return { ok: true };
+        },
+      }
+    );
+    expect(ok).toBe(true);
+    expect(targets).toEqual(['srv-1 · /srv/app']);
+  });
+
+  test('notifyRestoreFailure is silent without a webhook and never throws on failure', async () => {
+    let sends = 0;
+    expect(
+      await notifyRestoreFailure(
+        { restoreId: 'r-3', historyId: 'h-3', configId: 'cfg-3', errorMessage: 'boom' },
+        {
+          loadWebhook: async () => null,
+          send: async () => {
+            sends += 1;
+            return { ok: true };
+          },
+        }
+      )
+    ).toBe(false);
+    expect(sends).toBe(0);
+
+    const logs: string[] = [];
+    const failed = await notifyRestoreFailure(
+      { restoreId: 'r-4', historyId: 'h-4', configId: 'cfg-4', errorMessage: 'boom' },
+      {
+        loadWebhook: async () => ({
+          url: 'https://hooks.example.com/x',
+          method: 'POST',
+          headersRaw: '',
+          bodyTemplate: '',
+        }),
+        loadBackupName: async () => 'Nightly',
+        send: async () => ({ ok: false, error: 'HTTP 500' }),
+        logError: (message) => logs.push(message),
+      }
+    );
+    expect(failed).toBe(false);
+    expect(logs.join('\n')).toContain('Restore failure webhook failed');
+    expect(
+      await notifyRestoreFailure(
+        { restoreId: 'r-5', historyId: 'h-5', configId: 'cfg-5', errorMessage: 'boom' },
+        {
+          loadWebhook: async () => {
+            throw new Error('settings unreadable');
+          },
+          logError: (message) => logs.push(message),
+        }
+      )
+    ).toBe(false);
+    expect(logs.join('\n')).toContain('Restore failure webhook notify error');
   });
 });

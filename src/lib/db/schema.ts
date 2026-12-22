@@ -150,6 +150,8 @@ export const backupConfigs = sqliteTable('backup_configs', {
   enableDedup: integer('enable_dedup', { mode: 'boolean' }).notNull().default(false),
   /** rsync --delete: remove dest files that no longer exist at source (path transfers only) */
   deleteExtraneous: integer('delete_extraneous', { mode: 'boolean' }).notNull().default(false),
+  /** rsync -H -A -X -S --numeric-ids on plain path trees (hard links, ACLs, xattrs, sparse, numeric ids) */
+  preserveMetadata: integer('preserve_metadata', { mode: 'boolean' }).notNull().default(false),
   /** Optional per-backup transfer cap in KiB/s (rsync --bwlimit unit); NULL = unlimited */
   bandwidthLimitKbps: integer('bandwidth_limit_kbps'),
   /** Optional wall-clock limit in minutes; NULL = no limit. Aborts a hung run. */

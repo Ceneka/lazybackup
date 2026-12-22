@@ -66,6 +66,8 @@ import {
   databaseArtifactEngine,
   cleanupLocalDbTmpDir,
   connectionFromConfig,
+  probeMysqlEventsLocal,
+  probeMysqlEventsRemote,
   packDatabaseDumpLocal,
   packDatabaseDumpRemote,
   streamDatabaseDumpLocal,
@@ -147,15 +149,19 @@ import {
   uploadEphemeralCredentials,
 } from '@/lib/ssh/ephemeral';
 import {
+  assertLocalRsyncMetadataSupport,
+  assertRemoteRsyncMetadataSupport,
   buildFindCommand,
   buildRsyncArgv,
   buildScpArgv,
   formatRshArgument,
+  rsyncMetadataMissingRsyncError,
   runRsync,
   runScp,
   sshCliArgv,
   sshUserHost,
 } from '@/lib/ssh/rsync';
+import { preserveMetadataCombinationIssue } from './preserve-metadata';
 import { ensureKnownHostsFile } from '@/lib/ssh/known-hosts';
 import { findLocalLinkDest, formatVersionTimestamp } from '@/lib/backup/version-dirs';
 import { findRemoteLinkDest } from '@/lib/backup/remote-version-dirs';
@@ -328,6 +334,8 @@ export type BackupConfigWithEndpoints = {
   /** Destination-side content-defined chunk deduplication. */
   enableDedup?: boolean | null;
   deleteExtraneous?: boolean | null;
+  /** Plain path trees: preserved hard links, ACLs, xattrs, sparse files and numeric ids. */
+  preserveMetadata?: boolean | null;
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null = unlimited. */
   bandwidthLimitKbps?: number | null;
   /** Optional wall-clock limit in minutes; null/undefined = no limit. */
@@ -596,7 +604,7 @@ async function sshRshForIdentity(port: number, keyPath: string): Promise<string>
   return formatRshArgument(await sshCliArgv({ port, keyPath }));
 }
 
-async function pullPathFromServer(options: {
+export async function pullPathFromServer(options: {
   ssh: Awaited<ReturnType<typeof connectToServer>>;
   server: ServerRow;
   remotePath: string;
@@ -608,10 +616,20 @@ async function pullPathFromServer(options: {
   linkDest?: string | null;
   /** Optional transfer cap in KiB/s. */
   bandwidthLimitKbps?: number | null;
+  /** Add rsync -H -A -X -S --numeric-ids and require ACL/xattr support on both ends. */
+  preserveMetadata?: boolean;
   /** Abort the transfer (run cancelled). */
   signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
+  const serverLabel = `source server ${
+    options.server.name?.trim() || options.server.host
+  }`;
+  if (options.preserveMetadata) {
+    if (!rsyncAvailable) throw rsyncMetadataMissingRsyncError(serverLabel);
+    await assertLocalRsyncMetadataSupport();
+    await assertRemoteRsyncMetadataSupport(options.ssh, serverLabel);
+  }
   const rsh = await sshRshForIdentity(options.server.port, options.keyPath);
   const remoteSource = `${sshUserHost(options.server.username, options.server.host)}:${options.remotePath}/`;
 
@@ -623,6 +641,7 @@ async function pullPathFromServer(options: {
         excludePatterns: options.excludePatterns,
         rsh,
         deleteExtraneous: options.deleteExtraneous,
+        preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
       }),
@@ -742,6 +761,7 @@ function assertServerDestPullable(
 async function pullServerDestinationArtifact(options: {
   artifactPath: string;
   destinationServer?: ServerRow | null;
+  preserveMetadata?: boolean;
   signal?: AbortSignal;
 }): Promise<{ localPath: string; tempDir: string }> {
   options.signal?.throwIfAborted();
@@ -779,6 +799,7 @@ async function pullServerDestinationArtifact(options: {
         localDestination: localPath,
         keyPath,
         excludePatterns: [],
+        preserveMetadata: options.preserveMetadata,
         signal: options.signal,
       });
       return { localPath, tempDir };
@@ -838,7 +859,7 @@ function restoreRetargetHostError(serverName: string, error: unknown): Error {
   );
 }
 
-async function pushPathToServer(options: {
+export async function pushPathToServer(options: {
   ssh: Awaited<ReturnType<typeof connectToServer>>;
   server: ServerRow;
   localSource: string;
@@ -850,10 +871,20 @@ async function pushPathToServer(options: {
   linkDest?: string | null;
   /** Optional transfer cap in KiB/s. */
   bandwidthLimitKbps?: number | null;
+  /** Add rsync -H -A -X -S --numeric-ids and require ACL/xattr support on both ends. */
+  preserveMetadata?: boolean;
   /** Abort the transfer (run cancelled). */
   signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
+  const serverLabel = `destination server ${
+    options.server.name?.trim() || options.server.host
+  }`;
+  if (options.preserveMetadata) {
+    if (!rsyncAvailable) throw rsyncMetadataMissingRsyncError(serverLabel);
+    await assertLocalRsyncMetadataSupport();
+    await assertRemoteRsyncMetadataSupport(options.ssh, serverLabel);
+  }
   await ensureRemoteDirectory(options.ssh, options.remoteDestination);
 
   const rsh = await sshRshForIdentity(options.server.port, options.keyPath);
@@ -870,6 +901,7 @@ async function pushPathToServer(options: {
         excludePatterns: options.excludePatterns,
         rsh,
         deleteExtraneous: options.deleteExtraneous,
+        preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
       }),
@@ -909,8 +941,10 @@ async function localPathCopy(
   deleteExtraneous?: boolean,
   linkDest?: string | null,
   bandwidthLimitKbps?: number | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  preserveMetadata?: boolean
 ): Promise<{ stdout: string; stderr: string }> {
+  if (preserveMetadata) await assertLocalRsyncMetadataSupport();
   await fs.mkdir(destinationPath, { recursive: true });
   const source = sourcePath.endsWith('/') ? sourcePath : `${sourcePath}/`;
   return runRsync(
@@ -919,6 +953,7 @@ async function localPathCopy(
       destinationPath,
       excludePatterns,
       deleteExtraneous,
+      preserveMetadata,
       linkDest,
       bandwidthLimitKbps,
     }),
@@ -980,6 +1015,7 @@ async function relayServerToServer(
     destPath: string;
     excludePatterns: string[];
     deleteExtraneous?: boolean;
+    preserveMetadata?: boolean;
     linkDest?: string | null;
     bandwidthLimitKbps?: number | null;
     sourceSsh: Awaited<ReturnType<typeof connectToServer>>;
@@ -1003,6 +1039,7 @@ async function relayServerToServer(
         localDestination: relayDir,
         keyPath: sourceKeyPath,
         excludePatterns: options.excludePatterns,
+        preserveMetadata: options.preserveMetadata,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
         signal: options.signal,
       });
@@ -1023,6 +1060,7 @@ async function relayServerToServer(
         keyPath: destKeyPath,
         excludePatterns: [],
         deleteExtraneous: options.deleteExtraneous,
+        preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
         signal: options.signal,
@@ -1056,6 +1094,8 @@ export async function transferServerToServer(
     destPath: string;
     excludePatterns: string[];
     deleteExtraneous?: boolean;
+    /** Preserve hard links/ACLs/xattrs/sparse/numeric ids on both rsync endpoints. */
+    preserveMetadata?: boolean;
     linkDest?: string | null;
     bandwidthLimitKbps?: number | null;
     /** Abort the relay legs (run cancelled); the direct remote rsync cannot be killed. */
@@ -1081,6 +1121,16 @@ export async function transferServerToServer(
   let credentials: { keyPath: string; knownHostsPath: string } | undefined;
 
   try {
+    if (options.preserveMetadata) {
+      await assertRemoteRsyncMetadataSupport(
+        sourceSsh,
+        `source server ${options.sourceServer.name?.trim() || options.sourceServer.host}`
+      );
+      await assertRemoteRsyncMetadataSupport(
+        destSsh,
+        `destination server ${options.destServer.name?.trim() || options.destServer.host}`
+      );
+    }
     await deps.ensureDir(destSsh, options.destPath);
 
     const finishRelay = async (
@@ -1162,6 +1212,7 @@ export async function transferServerToServer(
         ephemeralPrivateKeyPath: ephemeral.privateKeyPath,
         excludePatterns: options.excludePatterns,
         deleteExtraneous: options.deleteExtraneous,
+        preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
         remoteCredentials: credentials,
@@ -1710,6 +1761,18 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       destinationKind !== 's3' &&
       destinationKind !== 'peer' &&
       Boolean(config.deleteExtraneous);
+    const preserveMetadata = Boolean(config.preserveMetadata);
+    if (preserveMetadata) {
+      // Fail closed if an invalid combination somehow reached a run.
+      const issue = preserveMetadataCombinationIssue({
+        sourceType,
+        sourceKind,
+        destinationKind,
+        enableDedup: useDedup,
+        enableEncryption,
+      });
+      if (issue) throw new Error(issue);
+    }
 
     // Pre-backup commands (not applicable for S3, Git, or instance sources)
     if (
@@ -2043,6 +2106,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let landed: Awaited<ReturnType<typeof landLocalFileArtifact>>;
       let landedEncrypted = false;
       let selfTestLine = '';
+      let includeEvents = false;
+      let mysqlEventsWarning = '';
 
       try {
         let remoteTarget: SshCommandTarget | null = null;
@@ -2069,6 +2134,25 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           console.log(
             `Streaming database dump from ${hostLabel} over SSH (no temp archive on the source)`
           );
+        }
+
+        // MySQL/MariaDB `--events` needs the EVENT privilege; probe with the
+        // same client/host first and only add it when `SHOW EVENTS` works.
+        // A failed probe never fails the run: the dump proceeds and logs one
+        // warning explaining how to include events.
+        if (dbConn.engine === 'mysql' || dbConn.engine === 'mariadb') {
+          const probe = remoteTarget
+            ? await probeMysqlEventsRemote({
+                ssh: sourceSsh!,
+                conn: dbConn,
+                signal,
+              })
+            : await probeMysqlEventsLocal(dbConn, { signal });
+          includeEvents = probe.includeEvents;
+          if (probe.warning) {
+            mysqlEventsWarning = probe.warning;
+            liveLog(probe.warning);
+          }
         }
 
         const dedupLandOptions = {
@@ -2134,6 +2218,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             const packed = await packDatabaseDumpLocal(dbConn, {
               outputPath: directLanding?.outputPath,
               archiveName,
+              includeEvents,
               signal,
             });
             localDbTmpDir = packed.tmpDir;
@@ -2153,6 +2238,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               conn: dbConn,
               outputPath: directLanding?.outputPath ?? path.join(dumpTmpDir!, archiveName),
               archiveName,
+              includeEvents,
               target: remoteTarget,
               bandwidthLimitKbps,
               signal,
@@ -2263,6 +2349,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           `Client: ${dbConn.client}`,
           dedupMode?.logLine ?? null,
           packLog,
+          mysqlEventsWarning || null,
           `Packed size: ${packBytes} bytes`,
           selfTestLine || null,
           // A remote dump always streams through this host first, even when the
@@ -3100,7 +3187,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         deleteExtraneous,
         linkDest,
         bandwidthLimitKbps,
-        signal
+        signal,
+        preserveMetadata
       );
       usedMethod = 'local-rsync';
       artifactPath = localDestination;
@@ -3125,6 +3213,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         keyPath: destKeyPath,
         excludePatterns,
         deleteExtraneous,
+        preserveMetadata,
         linkDest,
         bandwidthLimitKbps,
         signal,
@@ -3148,6 +3237,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         keyPath,
         excludePatterns,
         deleteExtraneous,
+        preserveMetadata,
         linkDest,
         bandwidthLimitKbps,
         signal,
@@ -3179,6 +3269,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         destPath: remoteDestination,
         excludePatterns,
         deleteExtraneous,
+        preserveMetadata,
         linkDest,
         bandwidthLimitKbps,
         signal,
@@ -3755,6 +3846,10 @@ async function executeLinkedCopyWithSignal(
   const parentDestination = linkedCopyParentDestination(parent);
   const parentSourceType =
     parent.parentSnapshot?.sourceType ?? parent.parentConfig.sourceType ?? 'path';
+  const inheritedPreserveMetadata = Boolean(
+    parent.parentSnapshot?.preserveMetadata ??
+      parent.parentConfig.preserveMetadata
+  );
   const linkInfo: LinkedCopyLogInfo = {
     parentConfigId: parent.parentConfig.id,
     parentName: parent.parentConfig.name,
@@ -3810,8 +3905,19 @@ async function executeLinkedCopyWithSignal(
     );
     // The copy row's source fields are placeholders; the transfer config swaps
     // in the parent's destination tree as the From endpoint.
+    const copyPreserveMetadata =
+      inheritedPreserveMetadata &&
+      preserveMetadataCombinationIssue({
+        sourceType: 'path',
+        sourceKind: source.sourceKind,
+        destinationKind: copyConfig.destinationKind,
+        enableDedup: Boolean(copyConfig.enableDedup),
+        enableEncryption:
+          Boolean(copyConfig.enableEncryption) || copyConfig.destinationKind === 'peer',
+      }) === null;
     const transferConfig: BackupConfigWithEndpoints = {
       ...copyConfig,
+      preserveMetadata: copyPreserveMetadata,
       sourceKind: source.sourceKind,
       serverId: source.sourceKind === 'server' ? source.serverId : null,
       server: source.sourceKind === 'server' ? endpoints.destinationServer : null,
@@ -4231,6 +4337,8 @@ export async function resolveLocalRestoreArtifact(options: {
   destinationServer?: ServerRow | null;
   /** The run's snapshot enableDedup: a `.chunks.json` artifact is a manifest only when true. */
   enableDedup?: boolean | null;
+  /** Plain server tree artifact: keep ACLs/xattrs/hardlinks while pulling it. */
+  preserveMetadata?: boolean;
   /** When true (default), decrypt `.age` artifacts with the instance identity */
   decrypt?: boolean;
   expectedSha256?: string | null;
@@ -4382,6 +4490,7 @@ export async function resolveLocalRestoreArtifact(options: {
       const pulled = await pullServerDestinationArtifact({
         artifactPath: options.artifactPath,
         destinationServer: options.destinationServer,
+        preserveMetadata: options.preserveMetadata,
         signal: options.signal,
       });
       localPath = pulled.localPath;
@@ -4656,6 +4765,8 @@ export async function resolveLocalPathRestoreTree(options: {
   destinationServer?: ServerRow | null;
   /** The run's snapshot enableDedup: a `.chunks.json` artifact is a manifest only when true. */
   enableDedup?: boolean | null;
+  /** Plain path restore: keep ACLs/xattrs/hardlinks while moving the tree. */
+  preserveMetadata?: boolean;
   expectedSha256?: string | null;
   historyId?: string | null;
   /** Owning backup config (S3/SSH dedup index cache scope). */
@@ -4744,6 +4855,7 @@ export async function resolveLocalPathRestoreTree(options: {
     } else if (kind === 'peer' || kind === 'server') {
       const resolved = await resolveLocalRestoreArtifact({
         ...options,
+        preserveMetadata: options.preserveMetadata,
         decrypt: false,
       });
       localPath = resolved.localPath;
@@ -5427,6 +5539,7 @@ async function restorePathBackupUnlocked(
 
   const snapshot = parseHistoryRestoreSnapshot(historyEntry.configSnapshot);
   const effective = effectiveRestoreConfig(snapshot, config);
+  const preserveMetadata = Boolean(effective.preserveMetadata);
 
   if (effective.sourceType !== 'path') {
     throw restoreRequestError(
@@ -5511,6 +5624,7 @@ async function restorePathBackupUnlocked(
         destinationPeer: endpoints.destinationPeer,
         destinationServer: endpoints.destinationServer,
         enableDedup: effective.enableDedup,
+        preserveMetadata,
         expectedSha256: historyEntry.artifactSha256,
         historyId: historyEntry.id,
         configId: historyEntry.configId,
@@ -5629,7 +5743,10 @@ async function restorePathBackupUnlocked(
         });
         livePhase('restoring path');
         liveLog(`Restoring local file ${dest}…`);
-        const copied = await restoreSingleFileLocal(treePath, dest, { signal });
+        const copied = await restoreSingleFileLocal(treePath, dest, {
+          signal,
+          preserveMetadata,
+        });
         signal?.throwIfAborted();
         transferLines.push(
           `Local restore: ${treePath} → ${dest}`,
@@ -5649,7 +5766,8 @@ async function restorePathBackupUnlocked(
           undefined,
           undefined,
           undefined,
-          signal
+          signal,
+          preserveMetadata
         );
         signal?.throwIfAborted();
         transferLines.push(
@@ -5686,6 +5804,7 @@ async function restorePathBackupUnlocked(
                 ...(await getBackupTransportCapabilities(ssh)),
                 knownHostsPath: ensureKnownHostsFile,
                 signal,
+                preserveMetadata,
               })
             : await pushPathToServer({
                 ssh,
@@ -5694,6 +5813,7 @@ async function restorePathBackupUnlocked(
                 remoteDestination: serverTargetPath,
                 keyPath,
                 excludePatterns: [],
+                preserveMetadata,
                 signal,
               });
           signal?.throwIfAborted();

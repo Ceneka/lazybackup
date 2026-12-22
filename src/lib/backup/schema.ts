@@ -13,6 +13,10 @@ import { assertValidSqlitePath } from '@/lib/database';
 import { LINKED_COPY_SCHEDULE, LINKED_COPY_SOURCE_PATH } from './linked-copy';
 import { dedupDestinationPathIssue } from '@/lib/dedup/destination-path';
 import { defaultEnableDedup } from './dedup-default';
+import {
+  PRESERVE_METADATA_COPY_ISSUE,
+  preserveMetadataCombinationIssue,
+} from './preserve-metadata';
 import { z } from 'zod';
 
 /** Database name: alphanumeric start, then alnum / _ $ - */
@@ -92,6 +96,11 @@ const backupConfigFields = {
   enableDedup: z.boolean(),
   /** rsync --delete for unencrypted path transfers (ignored for S3/peer/archives) */
   deleteExtraneous: z.boolean(),
+  /**
+   * Plain path trees only: rsync preserves hard links, ACLs, xattrs, sparse
+   * files and numeric ids (-H -A -X -S --numeric-ids). Copies inherit it.
+   */
+  preserveMetadata: z.boolean(),
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null/omitted = unlimited */
   bandwidthLimitKbps: z
     .preprocess(
@@ -199,6 +208,7 @@ const backupConfigObjectSchema = z.object({
   // Omitted → resolved in the transform (see defaultEnableDedup).
   enableDedup: backupConfigFields.enableDedup.optional(),
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
+  preserveMetadata: backupConfigFields.preserveMetadata.default(false),
   bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
   runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
   ...retentionPolicyFields,
@@ -331,6 +341,19 @@ export const backupConfigSchema = backupConfigObjectSchema
           code: z.ZodIssueCode.custom,
           message: pathIssue,
           path: ['destinationPath'],
+        });
+      }
+    }
+
+    if (data.preserveMetadata) {
+      const issue = isCopy
+        ? PRESERVE_METADATA_COPY_ISSUE
+        : preserveMetadataCombinationIssue(data);
+      if (issue) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: issue,
+          path: ['preserveMetadata'],
         });
       }
     }
@@ -541,6 +564,7 @@ export const backupConfigSchema = backupConfigObjectSchema
         enableEncryption,
         enableDedup,
         deleteExtraneous: false,
+        preserveMetadata: false,
         instanceBackupPassphrase: null,
         dbEngine: null,
         dbClient: null,
@@ -580,6 +604,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       enableEncryption,
       enableDedup,
       deleteExtraneous,
+      preserveMetadata: Boolean(data.preserveMetadata),
       instanceBackupPassphrase: isInstance
         ? data.instanceBackupPassphrase ?? null
         : null,
@@ -637,6 +662,7 @@ export const backupConfigUpdateSchema = z
     enableEncryption: z.boolean().nullable(),
     enableDedup: z.boolean().nullable(),
     deleteExtraneous: z.boolean().nullable(),
+    preserveMetadata: z.boolean().nullable(),
     enableVersioning: z.boolean().nullable(),
     enableFileRetention: z.boolean().nullable(),
   })

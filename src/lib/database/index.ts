@@ -148,8 +148,26 @@ function effectiveHost(conn: DatabaseConnection): string {
   return (conn.host || '127.0.0.1').trim() || '127.0.0.1';
 }
 
+export type DumpOptions = {
+  /**
+   * MySQL/MariaDB only: add `--events`. The caller probes `SHOW EVENTS` first
+   * because `--events` requires the EVENT privilege and would otherwise fail a
+   * dump that works today.
+   */
+  includeEvents?: boolean;
+};
+
+function mysqlDumpFlags(includeEvents: boolean): string[] {
+  return [
+    '--single-transaction',
+    '--routines',
+    '--triggers',
+    ...(includeEvents ? ['--events'] : []),
+  ];
+}
+
 /** pg_dump / mysqldump argv (no env, no gzip). */
-export function buildDumpArgv(conn: DatabaseConnection): string[] {
+export function buildDumpArgv(conn: DatabaseConnection, options?: DumpOptions): string[] {
   if (conn.engine === 'sqlite') {
     throw new Error('SQLite dumps use buildPackSqliteCommand, not pg_dump argv');
   }
@@ -188,15 +206,13 @@ export function buildDumpArgv(conn: DatabaseConnection): string[] {
     String(port),
     '-u',
     user,
-    '--single-transaction',
-    '--routines',
-    '--triggers',
+    ...mysqlDumpFlags(Boolean(options?.includeEvents)),
     db,
   ];
 }
 
 /** Quoted remote-shell dump command (no password). */
-export function buildDumpArgs(conn: DatabaseConnection): string {
+export function buildDumpArgs(conn: DatabaseConnection, options?: DumpOptions): string {
   assertValidDatabaseName(conn.database);
   const host = effectiveHost(conn);
   const port = resolveDbPort(conn);
@@ -219,7 +235,7 @@ export function buildDumpArgs(conn: DatabaseConnection): string {
     `-h ${shellSingleQuote(host)}`,
     `-P ${port}`,
     `-u ${shellSingleQuote(user)}`,
-    '--single-transaction --routines --triggers',
+    mysqlDumpFlags(Boolean(options?.includeEvents)).join(' '),
     shellSingleQuote(db),
   ].join(' ');
 }
@@ -256,6 +272,203 @@ export function buildMysqlDefinerStripCommand(): string {
       shellSingleQuote(expression),
     ]),
   ].join(' ');
+}
+
+/** MySQL/MariaDB `SHOW EVENTS` statement used to check EVENT access before a dump. */
+export function buildMysqlEventsProbeQuery(database: string): string {
+  assertValidDatabaseName(database);
+  return `SHOW EVENTS FROM \`${database}\``;
+}
+
+/** Native local argv for the events probe (password via MYSQL_PWD env, never argv). */
+export function buildMysqlEventsProbeArgv(conn: DatabaseConnection): string[] {
+  if (conn.engine !== 'mysql' && conn.engine !== 'mariadb') {
+    throw new Error('Events probing is only for MySQL/MariaDB');
+  }
+  assertValidDatabaseName(conn.database);
+  return [
+    clientBinary(conn.engine),
+    '-h',
+    effectiveHost(conn),
+    '-P',
+    String(resolveDbPort(conn)),
+    '-u',
+    conn.user,
+    '-N',
+    '-e',
+    buildMysqlEventsProbeQuery(conn.database),
+    conn.database,
+  ];
+}
+
+/**
+ * Quoted shell command for the events probe (remote SSH or local docker exec).
+ * The password never appears in the command: native uses a chmod-600 defaults
+ * file, docker forwards MYSQL_PWD from the docker CLI environment.
+ */
+export function buildMysqlEventsProbeCommand(
+  conn: DatabaseConnection,
+  options?: { passwordFile?: string }
+): string {
+  if (conn.engine !== 'mysql' && conn.engine !== 'mariadb') {
+    throw new Error('Events probing is only for MySQL/MariaDB');
+  }
+  assertValidDatabaseName(conn.database);
+  const host = effectiveHost(conn);
+  const port = resolveDbPort(conn);
+  const user = conn.user;
+  const passwordFile = options?.passwordFile;
+  let args = [
+    clientBinary(conn.engine),
+    `-h ${shellSingleQuote(host)}`,
+    `-P ${port}`,
+    `-u ${shellSingleQuote(user)}`,
+    '-N',
+    '-e',
+    shellSingleQuote(buildMysqlEventsProbeQuery(conn.database)),
+    shellSingleQuote(conn.database),
+  ].join(' ');
+
+  if (conn.client === 'docker') {
+    const container = requireContainer(conn);
+    const envFlag = passwordFile ? dockerPasswordEnvFlag(conn.engine) : '';
+    const envPrefix = passwordFile
+      ? `${dockerPasswordPrefix(conn.engine, passwordFile)} `
+      : '';
+    return `${envPrefix}${REMOTE_STANDARD_PATH} docker exec ${envFlag} ${shellSingleQuote(container)} ${args}`.replace(
+      /  +/g,
+      ' '
+    ).trim();
+  }
+
+  if (passwordFile) {
+    const bin = clientBinary(conn.engine);
+    args = args.replace(
+      bin,
+      `${bin} --defaults-extra-file=${shellSingleQuote(passwordFile)}`
+    );
+  }
+  return `${REMOTE_STANDARD_PATH} ${args}`;
+}
+
+export type MysqlEventsProbeResult = {
+  includeEvents: boolean;
+  /** One clear WARNING line when the probe failed (null when events can be dumped). */
+  warning: string | null;
+};
+
+function oneLineProbeReason(error: unknown, result?: { code?: number | null; stdout?: string; stderr?: string }): string {
+  let reason = '';
+  if (result) {
+    const lines = `${result.stderr ?? ''}\n${result.stdout ?? ''}`
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    reason = lines[0] ?? `exit ${result.code ?? 'unknown'}`;
+  } else if (error instanceof Error) {
+    reason = error.message.split(/\r?\n/, 1)[0]?.trim() || error.name || 'probe failed';
+  } else {
+    reason = String(error || 'probe failed');
+  }
+  reason = reason.replace(/\s+/g, ' ').trim();
+  return reason.length > 180 ? `${reason.slice(0, 179)}…` : reason;
+}
+
+/**
+ * Warning line for a MySQL/MariaDB dump without scheduled events. One line so
+ * it fits the run log cleanly and names the GRANT needed to include them.
+ */
+export function formatMysqlEventsWarning(
+  conn: Pick<DatabaseConnection, 'database' | 'user'>,
+  reason: string
+): string {
+  const clean = reason.replace(/\s+/g, ' ').trim() || 'probe failed';
+  const user = conn.user || '<user>';
+  return `WARNING: MySQL/MariaDB scheduled events were not included in this dump because SHOW EVENTS failed (${clean}). Grant the EVENT privilege (for example: GRANT EVENT ON \`${conn.database}\`.* TO '${user}'@'%') to include events in future dumps.`;
+}
+
+function mysqlEventsProbeFailed(
+  conn: DatabaseConnection,
+  reason: string
+): MysqlEventsProbeResult {
+  return {
+    includeEvents: false,
+    warning: formatMysqlEventsWarning(conn, reason),
+  };
+}
+
+/**
+ * Probe `SHOW EVENTS` with the same client/credentials/host as the dump. Never
+ * throws for a probe failure (except cancellation): returns `includeEvents:
+ * false` plus a warning instead so the dump still runs as before.
+ */
+export async function probeMysqlEventsLocal(
+  conn: DatabaseConnection,
+  options?: { signal?: AbortSignal }
+): Promise<MysqlEventsProbeResult> {
+  if (conn.engine === 'mysql' || conn.engine === 'mariadb') {
+    try {
+      options?.signal?.throwIfAborted();
+      const result =
+        conn.client === 'docker'
+          ? await withLocalPasswordFile(conn, async (passwordFile) =>
+              runArgv(
+                ['/bin/sh', '-c', buildMysqlEventsProbeCommand(conn, { passwordFile })],
+                { ...process.env },
+                undefined,
+                options?.signal
+              )
+            )
+          : await runArgv(
+              buildMysqlEventsProbeArgv(conn),
+              localPasswordEnv(conn),
+              undefined,
+              options?.signal
+            );
+      if (result.code === 0) {
+        return { includeEvents: true, warning: null };
+      }
+      return mysqlEventsProbeFailed(conn, oneLineProbeReason(null, result));
+    } catch (error) {
+      if (options?.signal?.aborted) throw error;
+      return mysqlEventsProbeFailed(conn, oneLineProbeReason(error));
+    }
+  }
+  return { includeEvents: false, warning: null };
+}
+
+/**
+ * Remote `SHOW EVENTS` probe over the control SSH session. Uses the remote
+ * chmod-600 password file mechanism (never argv). Never fails the run.
+ */
+export async function probeMysqlEventsRemote(options: {
+  ssh: SshSession;
+  conn: DatabaseConnection;
+  signal?: AbortSignal;
+}): Promise<MysqlEventsProbeResult> {
+  const { ssh, conn } = options;
+  if (conn.engine !== 'mysql' && conn.engine !== 'mariadb') {
+    return { includeEvents: false, warning: null };
+  }
+  try {
+    options.signal?.throwIfAborted();
+    const result = await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
+      const command = buildMysqlEventsProbeCommand(conn, { passwordFile });
+      return ssh.execCommand(
+        command,
+        options.signal ? { signal: options.signal } : undefined
+      );
+    });
+    // An unknown exit status is not proof of access: `--events` without the
+    // privilege would fail the whole dump.
+    if (result.code === 0) {
+      return { includeEvents: true, warning: null };
+    }
+    return mysqlEventsProbeFailed(conn, oneLineProbeReason(null, result));
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    return mysqlEventsProbeFailed(conn, oneLineProbeReason(error));
+  }
 }
 
 /** psql / mysql client that reads SQL from stdin. */
@@ -397,8 +610,12 @@ export function buildDumpToStdoutWithStatus(dumpPart: string): string {
  * passed through `PGPASSFILE` / `--defaults-extra-file`, or exported into the
  * docker CLI env from that file.
  */
-function buildDumpPart(conn: DatabaseConnection, passwordFile?: string): string {
-  const dumpArgs = buildDumpArgs(conn);
+function buildDumpPart(
+  conn: DatabaseConnection,
+  passwordFile?: string,
+  options?: DumpOptions
+): string {
+  const dumpArgs = buildDumpArgs(conn, options);
 
   if (conn.client === 'docker') {
     const container = requireContainer(conn);
@@ -427,14 +644,16 @@ function buildDumpPart(conn: DatabaseConnection, passwordFile?: string): string 
 export function buildPackDatabaseCommand(
   conn: DatabaseConnection,
   archiveFilePath: string,
-  options?: { passwordFile?: string }
+  options?: { passwordFile?: string; includeEvents?: boolean }
 ): string {
   if (conn.engine === 'sqlite') {
     return buildPackSqliteCommand(conn.database, archiveFilePath);
   }
   assertValidDatabaseName(conn.database);
   return buildDumpToGzipWithStatus(
-    `${REMOTE_STANDARD_PATH} ${buildDumpPart(conn, options?.passwordFile)}`,
+    `${REMOTE_STANDARD_PATH} ${buildDumpPart(conn, options?.passwordFile, {
+      includeEvents: options?.includeEvents,
+    })}`,
     archiveFilePath
   );
 }
@@ -445,14 +664,16 @@ export function buildPackDatabaseCommand(
  */
 export function buildPackDatabaseStreamCommand(
   conn: DatabaseConnection,
-  options?: { passwordFile?: string }
+  options?: { passwordFile?: string; includeEvents?: boolean }
 ): string {
   if (conn.engine === 'sqlite') {
     return buildPackSqliteStreamCommand(conn.database);
   }
   assertValidDatabaseName(conn.database);
   return buildDumpToStdoutWithStatus(
-    `${REMOTE_STANDARD_PATH} ${buildDumpPart(conn, options?.passwordFile)}`
+    `${REMOTE_STANDARD_PATH} ${buildDumpPart(conn, options?.passwordFile, {
+      includeEvents: options?.includeEvents,
+    })}`
   );
 }
 
@@ -464,13 +685,15 @@ export function buildPackDatabaseStreamCommand(
  */
 export function buildLocalPackDatabaseStreamCommand(
   conn: DatabaseConnection,
-  options?: { passwordFile?: string }
+  options?: { passwordFile?: string; includeEvents?: boolean }
 ): string {
   if (conn.engine === 'sqlite') {
     return buildPackSqliteStreamCommand(conn.database);
   }
   assertValidDatabaseName(conn.database);
-  const dumpPart = buildDumpPart(conn, options?.passwordFile);
+  const dumpPart = buildDumpPart(conn, options?.passwordFile, {
+    includeEvents: options?.includeEvents,
+  });
   return buildDumpToStdoutWithStatus(
     conn.client === 'docker' ? `${REMOTE_STANDARD_PATH} ${dumpPart}` : dumpPart
   );
@@ -1247,7 +1470,12 @@ export function formatSqliteFallbackWarning(error: unknown): string {
  */
 export async function packDatabaseDumpLocal(
   conn: DatabaseConnection,
-  options?: { outputPath?: string; signal?: AbortSignal; archiveName?: string }
+  options?: {
+    outputPath?: string;
+    signal?: AbortSignal;
+    archiveName?: string;
+    includeEvents?: boolean;
+  }
 ): Promise<PackDatabaseResult> {
   const tmpDir = options?.outputPath
     ? null
@@ -1285,7 +1513,10 @@ export async function packDatabaseDumpLocal(
       }
     } else if (conn.client === 'docker') {
       result = await withLocalPasswordFile(conn, async (passwordFile) => {
-        const cmd = buildPackDatabaseCommand(conn, archivePath, { passwordFile });
+        const cmd = buildPackDatabaseCommand(conn, archivePath, {
+          passwordFile,
+          includeEvents: options?.includeEvents,
+        });
         return runArgv(
           ['/bin/sh', '-c', cmd],
           { ...process.env },
@@ -1295,7 +1526,7 @@ export async function packDatabaseDumpLocal(
       });
     } else {
       result = await pipeDumpToGzip(
-        buildDumpArgv(conn),
+        buildDumpArgv(conn, { includeEvents: options?.includeEvents }),
         archivePath,
         localPasswordEnv(conn),
         options?.signal,
@@ -1362,6 +1593,8 @@ export async function packDatabaseDumpRemote(options: {
   bandwidthLimitKbps?: number | null;
   /** Archive name used by the single-pass self-test (omitted = hash only). */
   archiveName?: string;
+  /** MySQL/MariaDB: add --events after a successful SHOW EVENTS probe. */
+  includeEvents?: boolean;
 }): Promise<StreamedDatabaseArchive> {
   const { ssh, conn, outputPath, target } = options;
   try {
@@ -1380,6 +1613,7 @@ export async function packDatabaseDumpRemote(options: {
         : await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
             const remoteCommand = buildPackDatabaseStreamCommand(conn, {
               passwordFile,
+              includeEvents: options.includeEvents,
             });
             return streamRemoteCommandToFile({
               ...target,
@@ -1453,6 +1687,8 @@ export async function streamDatabaseDumpLocal(
     spawnImpl?: StreamSpawn;
     /** Test seam: whether the `sqlite3` CLI is available on this host. */
     sqlite3Available?: () => Promise<boolean>;
+    /** MySQL/MariaDB: add --events after a successful SHOW EVENTS probe. */
+    includeEvents?: boolean;
   }
 ): Promise<StreamedDatabaseDump> {
   const archiveName = options.archiveName ?? archiveFileNameForDatabase(conn.database, conn.engine);
@@ -1499,7 +1735,12 @@ export async function streamDatabaseDumpLocal(
       }
     } else {
       streamed = await withLocalPasswordFile(conn, (passwordFile) =>
-        runShell(buildLocalPackDatabaseStreamCommand(conn, { passwordFile }))
+        runShell(
+          buildLocalPackDatabaseStreamCommand(conn, {
+            passwordFile,
+            includeEvents: options.includeEvents,
+          })
+        )
       );
     }
     const inspection = await inspector.result();
@@ -1566,6 +1807,8 @@ export async function streamDatabaseDumpRemote(options: {
   spawnImpl?: StreamSpawn;
   bandwidthLimitKbps?: number | null;
   archiveName?: string;
+  /** MySQL/MariaDB: add --events after a successful SHOW EVENTS probe. */
+  includeEvents?: boolean;
   /** Test seam: wraps the remote password file handling. */
   withPasswordFile?: <T>(fn: (passwordFile: string) => Promise<T>) => Promise<T>;
 }): Promise<StreamedDatabaseDump> {
@@ -1589,7 +1832,12 @@ export async function streamDatabaseDumpRemote(options: {
       conn.engine === 'sqlite'
         ? await run(buildPackDatabaseStreamCommand(conn))
         : await withPasswordFile((passwordFile) =>
-            run(buildPackDatabaseStreamCommand(conn, { passwordFile }))
+            run(
+              buildPackDatabaseStreamCommand(conn, {
+                passwordFile,
+                includeEvents: options.includeEvents,
+              })
+            )
           );
     const inspection = await inspector.result();
     return { bytes: streamed.bytes, stdout: '', stderr: streamed.stderr, inspection };

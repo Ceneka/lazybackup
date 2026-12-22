@@ -44,6 +44,7 @@ const NOT_NULL_DEFAULTS = {
   enableEncryption: false,
   enableDedup: false,
   deleteExtraneous: false,
+  preserveMetadata: false,
   enableVersioning: false,
   enableFileRetention: false,
 } as const satisfies Partial<Record<keyof BackupConfigRow, boolean | string>>;

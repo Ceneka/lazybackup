@@ -537,6 +537,21 @@ describe('buildLinkedCopySnapshot', () => {
     expect(encryptedCopy.enableEncryption).toBe(true);
   });
 
+  test('copy snapshots inherit preserveMetadata from the parent snapshot/config', () => {
+    const snapshot = buildLinkedCopySnapshot({
+      parentSnapshot: null,
+      parentConfig: { ...parentDatabaseConfig, sourceType: 'path', preserveMetadata: true },
+      copyConfig: {
+        ...copyDatabaseConfig,
+        sourceType: 'path',
+        preserveMetadata: false,
+      },
+      parentHistoryId: 'hist-meta',
+      copyOfConfigId: 'cfg-meta',
+    });
+    expect(snapshot.preserveMetadata).toBe(true);
+  });
+
   test('peer copy destinations force encryption in the snapshot', () => {
     const snapshot = buildLinkedCopySnapshot({
       parentSnapshot: null,
