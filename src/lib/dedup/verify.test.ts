@@ -16,7 +16,16 @@ import {
   serializeChunkIndex,
   type ChunkIndex,
 } from './pack-index';
-import { createLocalChunkStore, type LocalChunkStore } from './store';
+import {
+  ChunkMissingError,
+  createLocalChunkStore,
+  type ChunkStore,
+  type LocalChunkStore,
+} from './store';
+import {
+  serializeChunkManifest,
+  type ChunkManifest,
+} from './manifest';
 import { verifyChunkStore, type DedupVerifyIssue } from './verify';
 
 const tempDirs: string[] = [];
@@ -369,6 +378,9 @@ describe('verifyChunkStore', () => {
     const wrong = await verifyChunkStore({ store, identities: [wrongKey.identity] });
     expect(wrong.ok).toBe(false);
     expect(codes(wrong.issues)).toContain('index-invalid');
+    // A missing/wrong vault identity is not index damage.
+    expect(wrong.damage.indexes).toEqual([]);
+    expect(wrong.damage.packs).toEqual([]);
   });
 
   test('encrypted bit rot is caught by the deep check', async () => {
@@ -466,5 +478,293 @@ describe('verifyChunkStore', () => {
     const result = await verifyChunkStore({ store, readData: true });
     expect(result.ok).toBe(true);
     expect(await snapshotTree(baseDir)).toEqual(before);
+  });
+
+  test('double-read: transient pack corruption is not damage; read errors are unreadable, not damaged; local EIO counts as damaged', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    await landPlain(dir, store);
+    const [packId] = await packFiles(store);
+
+    const wrap = (overrides: Partial<ChunkStore>): ChunkStore => ({
+      label: store.label,
+      listPacks: (signal) => store.listPacks(signal),
+      listIndexes: (signal) => store.listIndexes(signal),
+      putPack: (id, filePath, signal) => store.putPack(id, filePath, signal),
+      putIndex: (name, bytes, signal) => store.putIndex(name, bytes, signal),
+      readIndex: (name, signal) => store.readIndex(name, signal),
+      readPackRanges: (id, ranges, signal) => store.readPackRanges(id, ranges, signal),
+      deletePacks: (ids, signal) => store.deletePacks(ids, signal),
+      deleteIndexes: (names, signal) => store.deleteIndexes(names, signal),
+      putManifest: (relPath, bytes, signal) => store.putManifest(relPath, bytes, signal),
+      readManifest: (relPath, signal) => store.readManifest(relPath, signal),
+      listManifests: (signal) => store.listManifests(signal),
+      sweepTemp: (olderThanMs, signal) => store.sweepTemp(olderThanMs, signal),
+      dispose: () => store.dispose(),
+      ...overrides,
+    });
+
+    let reads = 0;
+    const flaky = wrap({
+      readPackRanges: async (id, ranges, signal) => {
+        const result = await store.readPackRanges(id, ranges, signal);
+        if (id === packId) {
+          reads += 1;
+          if (reads === 1) {
+            const copy = Buffer.from(result[0]!);
+            copy[0]! ^= 0x01;
+            return [copy];
+          }
+        }
+        return result;
+      },
+    });
+    const transient = await verifyChunkStore({ store: flaky, readData: true });
+    expect(transient.ok).toBe(true);
+    expect(transient.errorCount).toBe(0);
+    expect(transient.damage).toEqual({
+      packs: [],
+      indexes: [],
+      truncated: false,
+      manifests: [],
+    });
+
+    const unreadable = wrap({
+      readPackRanges: async () => {
+        throw new Error('network read failed');
+      },
+    });
+    const readError = await verifyChunkStore({ store: unreadable, readData: true });
+    expect(readError.ok).toBe(false);
+    expect(issueOf(readError.issues, 'pack-unreadable')?.object).toBe(packId);
+    expect(readError.damage.packs).toEqual([]);
+    expect(readError.damage.manifests).toEqual([]);
+
+    const eio = wrap({
+      readPackRanges: async (id, ranges, signal) => {
+        if (id !== packId) return store.readPackRanges(id, ranges, signal);
+        const error = new Error('Input/output error') as NodeJS.ErrnoException;
+        error.code = 'EIO';
+        throw error;
+      },
+    });
+    const eioResult = await verifyChunkStore({ store: eio, readData: true });
+    expect(eioResult.ok).toBe(false);
+    expect(issueOf(eioResult.issues, 'pack-unreadable')?.object).toBe(packId);
+    expect(eioResult.damage.packs).toEqual([packId!]);
+  });
+
+  test('index double-read: corrupt index is damage after two reads; transient corruption heals; read errors are not damage', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    await landPlain(dir, store);
+    const [indexName] = await indexFiles(store);
+
+    const wrap = (readIndex: ChunkStore['readIndex']): ChunkStore => ({
+      label: store.label,
+      listPacks: (signal) => store.listPacks(signal),
+      listIndexes: (signal) => store.listIndexes(signal),
+      putPack: (id, filePath, signal) => store.putPack(id, filePath, signal),
+      putIndex: (name, bytes, signal) => store.putIndex(name, bytes, signal),
+      readIndex,
+      readPackRanges: (id, ranges, signal) => store.readPackRanges(id, ranges, signal),
+      deletePacks: (ids, signal) => store.deletePacks(ids, signal),
+      deleteIndexes: (names, signal) => store.deleteIndexes(names, signal),
+      putManifest: (relPath, bytes, signal) => store.putManifest(relPath, bytes, signal),
+      readManifest: (relPath, signal) => store.readManifest(relPath, signal),
+      listManifests: (signal) => store.listManifests(signal),
+      sweepTemp: (olderThanMs, signal) => store.sweepTemp(olderThanMs, signal),
+      dispose: () => store.dispose(),
+    });
+
+    let calls = 0;
+    const transient = await verifyChunkStore({
+      store: wrap(async (name, signal) => {
+        calls += 1;
+        if (calls === 1) return Buffer.from('{broken index');
+        return store.readIndex(name, signal);
+      }),
+    });
+    expect(transient.ok).toBe(true);
+    expect(transient.damage.indexes).toEqual([]);
+
+    const corrupt = await verifyChunkStore({
+      store: wrap(async (name, signal) => {
+        if (name !== indexName) return store.readIndex(name, signal);
+        return Buffer.from('{not valid json');
+      }),
+    });
+    expect(corrupt.ok).toBe(false);
+    expect(corrupt.damage.indexes).toEqual([indexName!]);
+    expect(issueOf(corrupt.issues, 'index-invalid')?.object).toBe(indexName);
+    expect(corrupt.damage.manifests[0]?.missingChunks).toBeGreaterThan(0);
+
+    const unreadable = await verifyChunkStore({
+      store: wrap(async (name, signal) => {
+        if (name !== indexName) return store.readIndex(name, signal);
+        throw new Error('network read failed');
+      }),
+    });
+    expect(unreadable.ok).toBe(false);
+    expect(unreadable.damage.indexes).toEqual([]);
+  });
+
+  test('deep check ignores a pack retired by concurrent GC and errors if its index remains', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    await landPlain(dir, store);
+    const [packId] = await packFiles(store);
+
+    const makeStore = (indexesGone: boolean): ChunkStore => {
+      let retired = false;
+      return {
+        label: store.label,
+        listPacks: async (signal) => (retired ? [] : store.listPacks(signal)),
+        listIndexes: async (signal) =>
+          retired && indexesGone ? [] : store.listIndexes(signal),
+        putPack: (id, filePath, signal) => store.putPack(id, filePath, signal),
+        putIndex: (name, bytes, signal) => store.putIndex(name, bytes, signal),
+        readIndex: (name, signal) => store.readIndex(name, signal),
+        readPackRanges: async (id, ranges, signal) => {
+          if (id === packId) {
+            retired = true;
+            throw new ChunkMissingError(`${id}.pack`, store.label, 'pack');
+          }
+          return store.readPackRanges(id, ranges, signal);
+        },
+        deletePacks: (ids, signal) => store.deletePacks(ids, signal),
+        deleteIndexes: (names, signal) => store.deleteIndexes(names, signal),
+        putManifest: (relPath, bytes, signal) => store.putManifest(relPath, bytes, signal),
+        readManifest: (relPath, signal) => store.readManifest(relPath, signal),
+        listManifests: (signal) => store.listManifests(signal),
+        sweepTemp: (olderThanMs, signal) => store.sweepTemp(olderThanMs, signal),
+        dispose: () => store.dispose(),
+      };
+    };
+
+    const gone = await verifyChunkStore({ store: makeStore(true), readData: true });
+    expect(gone.ok).toBe(true);
+    expect(gone.errorCount).toBe(0);
+    expect(gone.damage.packs).toEqual([]);
+
+    const packGoneIndexStays = await verifyChunkStore({
+      store: makeStore(false),
+      readData: true,
+    });
+    expect(packGoneIndexStays.ok).toBe(false);
+    expect(issueOf(packGoneIndexStays.issues, 'pack-unreadable')?.object).toBe(packId);
+    expect(packGoneIndexStays.damage.packs).toEqual([]);
+  });
+
+  test('canonical location rule: damagedChunks only counts the location a restore would pick', async () => {
+    const run = async (corrupt: 'smaller' | 'larger') => {
+      const dir = await tempDir();
+      const baseDir = path.join(dir, 'dest');
+      const store = createLocalChunkStore({ baseDir });
+      const rawShared = Buffer.from('shared chunk content '.repeat(200));
+      const rawExtra = Buffer.from('extra chunk content '.repeat(200));
+      const blobShared = gzipSync(rawShared);
+      const blobExtra = gzipSync(rawExtra);
+      const idShared = sha256(rawShared);
+      const idExtra = sha256(rawExtra);
+      const packA = await writeManualPack(store, dir, [
+        { id: idShared, bytes: blobShared },
+      ]);
+      const packB = await writeManualPack(store, dir, [
+        { id: idExtra, bytes: blobExtra },
+        { id: idShared, bytes: blobShared },
+      ]);
+      expect(packA.packId).not.toBe(packB.packId);
+      const manifest: ChunkManifest = {
+        format: 'lazybackup-chunks',
+        version: 2,
+        createdAt: new Date().toISOString(),
+        archive: 'canon.sql.gz',
+        encoding: 'gzip-members',
+        encryption: null,
+        chunker: {
+          algorithm: 'fastcdc-gear32-v1',
+          min: 65536,
+          avg: 131072,
+          max: 524288,
+        },
+        store: '.lazybackup-chunks',
+        chunks: [idShared],
+        packs: [idShared],
+        rawSize: rawShared.length,
+        contentSha256: idShared,
+      };
+      const manifestRel = chunkManifestName('canon.sql.gz');
+      await store.putManifest(manifestRel, serializeChunkManifest(manifest));
+      const sorted = [packA, packB].sort((a, b) =>
+        a.packId.localeCompare(b.packId)
+      );
+      const targetPack = corrupt === 'smaller' ? sorted[0]! : sorted[1]!;
+      const target = {
+        pack: targetPack,
+        offset: targetPack.packId === packA.packId ? 0 : blobExtra.length,
+      };
+      const packPath = path.join(baseDir, '.lazybackup-chunks', 'packs', `${target.pack.packId}.pack`);
+      const bytes = await fs.readFile(packPath);
+      bytes[target.offset + Math.floor(blobShared.length / 2)]! ^= 0x01;
+      await fs.writeFile(packPath, bytes);
+
+      const deep = await verifyChunkStore({ store, readData: true });
+      expect(deep.ok).toBe(false);
+      expect(deep.damage.packs).toEqual([target.pack.packId]);
+      return { deep, manifestRel };
+    };
+
+    const largerCorrupt = await run('larger');
+    expect(largerCorrupt.deep.damage.manifests).toEqual([]);
+
+    const smallerCorrupt = await run('smaller');
+    expect(smallerCorrupt.deep.damage.manifests).toEqual([
+      { relPath: smallerCorrupt.manifestRel, missingChunks: 0, damagedChunks: 1 },
+    ]);
+  });
+
+  test('onProgress reports metadata and data phases with final totals', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    await landPlain(dir, store);
+
+    const quickEvents: Array<{
+      phase: 'metadata' | 'data';
+      packsDone: number;
+      packsTotal: number;
+      bytesDone: number;
+      bytesTotal: number;
+    }> = [];
+    const quick = await verifyChunkStore({
+      store,
+      onProgress: (progress) => quickEvents.push(progress),
+    });
+    expect(quickEvents.length).toBeGreaterThan(0);
+    expect(quickEvents.every((event) => event.phase === 'metadata')).toBe(true);
+    const quickLast = quickEvents[quickEvents.length - 1]!;
+    expect(quickLast.packsTotal).toBe(quick.indexes.count);
+    expect(quickLast.packsDone).toBe(quickLast.packsTotal);
+    expect(quickLast.bytesDone).toBe(quickLast.bytesTotal);
+    expect(quickLast.bytesTotal).toBeGreaterThan(0);
+
+    const deepEvents: typeof quickEvents = [];
+    const deep = await verifyChunkStore({
+      store,
+      readData: true,
+      onProgress: (progress) => deepEvents.push(progress),
+    });
+    expect(deepEvents.some((event) => event.phase === 'metadata')).toBe(true);
+    expect(deepEvents.some((event) => event.phase === 'data')).toBe(true);
+    const deepLast = deepEvents[deepEvents.length - 1]!;
+    expect(deepLast.phase).toBe('data');
+    expect(deepLast.packsTotal).toBe(deep.packs.count);
+    expect(deepLast.packsDone).toBe(deepLast.packsTotal);
+    expect(deepLast.bytesTotal).toBe(deep.packs.bytes);
+    expect(deepLast.bytesDone).toBe(deepLast.bytesTotal);
   });
 });

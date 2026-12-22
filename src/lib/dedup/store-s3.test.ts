@@ -349,6 +349,24 @@ describe('S3ChunkStore with in-memory fake client', () => {
     expect(factoryCalls()).toBe(1);
   });
 
+  test('putPack overwrites an existing orphan pack with the same id', async () => {
+    const dir = await tempDir();
+    const fake = new FakeS3Client();
+    const { store } = makeStore(fake);
+    const good = Buffer.from('good pack bytes');
+    const packId = sha256(good);
+    const key = `backups/job1/.lazybackup-chunks/packs/${packFileName(packId)}`;
+    fake.objects.set(key, {
+      body: Buffer.from('corrupt old pack'),
+      lastModified: new Date(),
+    });
+    await store.putPack(packId, await writePackFile(dir, 'good.pack', good));
+    expect(fake.objects.get(key)?.body.equals(good)).toBe(true);
+    expect((await store.listPacks()).find((pack) => pack.name === packId)?.size).toBe(
+      good.length
+    );
+  });
+
   test('name validation rejects unsafe names before touching the client', async () => {
     const dir = await tempDir();
     const fake = new FakeS3Client();

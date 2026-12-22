@@ -358,6 +358,36 @@ describe('SshChunkStore with a real sh fake remote', () => {
     ]);
   });
 
+  test('putPack overwrites an existing orphan pack with the same id', async () => {
+    const dir = await tempDir();
+    const homeDir = path.join(dir, 'home');
+    await fs.mkdir(homeDir, { recursive: true });
+    const { session, streamFile } = createFakeRemote(homeDir);
+    const store = createSshChunkStore({
+      session,
+      basePath: '~/dest',
+      commandTarget: TARGET,
+      streamFile,
+    });
+    const good = makePack(31, 48);
+    const packsDir = path.join(homeDir, 'dest', '.lazybackup-chunks', 'packs');
+    await fs.mkdir(packsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(packsDir, packFileName(good.packId)),
+      Buffer.from('corrupt old pack bytes')
+    );
+    await store.putPack(
+      good.packId,
+      await writePackSource(dir, 'overwrite.tmp', good.bytes)
+    );
+    expect(
+      (await fs.readFile(path.join(packsDir, packFileName(good.packId)))).equals(good.bytes)
+    ).toBe(true);
+    expect((await store.listPacks()).find((pack) => pack.name === good.packId)?.size).toBe(
+      good.bytes.length
+    );
+  });
+
   test('putPack rejects a truncated remote upload before the atomic rename', async () => {
     const dir = await tempDir();
     const homeDir = path.join(dir, 'home');

@@ -25,6 +25,7 @@ import * as age from 'age-encryption';
 import fs from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
+import { verifyStoredChunk } from './chunk-verify';
 import { CHUNK_ID_BYTES, ChunkTable, NO_VALUE, createParseGarbageHint } from './chunk-table';
 import { mapWithConcurrency } from './concurrency';
 import {
@@ -799,6 +800,10 @@ export async function gcChunkStore(
                 );
               }
               let entryIndex = 0;
+              // Validate the whole candidate before appending any of its
+              // blobs: a corrupt chunk must never be laundered into a new pack
+              // with a fresh, valid pack hash.
+              const candidateBlobs: Array<{ id: string; bytes: Uint8Array }> = [];
               for (let r = 0; r < ranges.length; r += 1) {
                 const range = ranges[r]!;
                 const bytes = chunks[r]!;
@@ -828,12 +833,21 @@ export async function gcChunkStore(
                       `Internal error: short slice for chunk ${liveIds.keyHex(entry.entry)} in pack ${packFileName(candidate.pack.name)}`
                     );
                   }
-                  await appendBlob(
-                    liveIds.keyHex(entry.entry),
-                    slice,
-                    group.encrypted,
-                    group.recipients
-                  );
+                  const id = liveIds.keyHex(entry.entry);
+                  const checked = await verifyStoredChunk(id, slice, {
+                    encrypted: group.encrypted,
+                    identities: identities ?? undefined,
+                  });
+                  if (!checked.ok) {
+                    // Give up on the whole repack, not only on this pack: a
+                    // sibling candidate may hold the last healthy copy of this
+                    // chunk as a non-canonical duplicate, and retiring that
+                    // sibling would delete it before Repair can use it.
+                    throw new Error(
+                      `pack ${packFileName(candidate.pack.name)}: chunk ${id} failed its integrity check (${checked.reason}); nothing was repacked, run a deep Verify`
+                    );
+                  }
+                  candidateBlobs.push({ id, bytes: slice });
                   cursor += entry.length;
                   entryIndex += 1;
                 }
@@ -846,6 +860,14 @@ export async function gcChunkStore(
               if (entryIndex !== entries.length) {
                 throw new Error(
                   `Internal error: canonical entries not fully read for pack ${packFileName(candidate.pack.name)}`
+                );
+              }
+              for (const blob of candidateBlobs) {
+                await appendBlob(
+                  blob.id,
+                  blob.bytes,
+                  group.encrypted,
+                  group.recipients
                 );
               }
             }

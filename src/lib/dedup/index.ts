@@ -170,11 +170,23 @@ export {
 } from './gc';
 export {
   verifyChunkStore,
+  type DedupVerifyDamage,
   type DedupVerifyIssue,
   type DedupVerifyIssueCode,
+  type DedupVerifyProgress,
   type DedupVerifyResult,
   type VerifyChunkStoreOptions,
 } from './verify';
+export {
+  repairChunkStore,
+  type RepairChunkStoreOptions,
+  type RepairChunkStoreResult,
+} from './repair';
+export {
+  verifyStoredChunk,
+  type VerifyStoredChunkOptions,
+  type VerifyStoredChunkResult,
+} from './chunk-verify';
 export {
   DEDUP_CATALOG_ALGORITHM,
   DEDUP_CATALOG_MISMATCH_LABEL,
