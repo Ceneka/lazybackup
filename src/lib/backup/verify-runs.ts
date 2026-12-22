@@ -31,6 +31,7 @@ import {
 } from '@/lib/notify/verify-alert';
 import { and, desc, eq, gt, gte, inArray, isNotNull, ne, or, sql } from 'drizzle-orm';
 import type { ExpectedManifestMap } from './dedup-verify';
+import { classifyRestoreTestInfrastructureError } from './restore-test/errors';
 import type { RestoreTestResultPayload } from './restore-test/types';
 import {
   isRestoreTestResult,
@@ -1318,6 +1319,42 @@ function appendRestoreTestLog(entry: VerifyJobEntry, line: string): void {
   entry.log = appendCapped(entry.log, text);
 }
 
+export async function hasBackupChangedSinceRestoreTestStarted(options: {
+  configId: string;
+  testedHistoryId: string | null;
+  startedAt: Date;
+}): Promise<boolean> {
+  if (options.testedHistoryId) {
+    const tested = await db.query.backupHistory.findFirst({
+      where: eq(backupHistory.id, options.testedHistoryId),
+      columns: { id: true, configId: true, artifactRemoved: true },
+    });
+    if (
+      !tested ||
+      tested.configId !== options.configId ||
+      tested.artifactRemoved
+    ) {
+      return true;
+    }
+  }
+  const sinceMs = Math.floor(options.startedAt.getTime() / 1000) * 1000;
+  const rows = await db.query.backupHistory.findMany({
+    where: and(
+      eq(backupHistory.configId, options.configId),
+      ...(options.testedHistoryId
+        ? [ne(backupHistory.id, options.testedHistoryId)]
+        : []),
+      or(
+        eq(backupHistory.status, 'running'),
+        gte(backupHistory.startTime, new Date(sinceMs)),
+        gte(backupHistory.endTime, new Date(sinceMs))
+      )
+    ),
+    columns: { id: true, status: true, startTime: true, endTime: true },
+  });
+  return rows.length > 0;
+}
+
 async function executeRestoreTestJob(
   entry: VerifyJobEntry,
   config: LoadVerifyConfigRow,
@@ -1328,10 +1365,44 @@ async function executeRestoreTestJob(
   const started = Date.now();
   append('Starting restore test…');
   const signal = entry.controller.signal;
+  let testedHistoryId: string | null = historyId;
+
+  const unavailableOutcome = (options: {
+    message: string;
+    reason?: string;
+    details?: Record<string, unknown>;
+    originalError?: string;
+  }): JobOutcome => {
+    append(`Restore test could not run here: ${options.message}`);
+    const payload: RestoreTestResultPayload = {
+      kind: 'restore_test',
+      ok: false,
+      status: 'unavailable',
+      checkedAt: new Date().toISOString(),
+      historyId: testedHistoryId,
+      sourceType: config.sourceType ?? 'unknown',
+      summary: options.message,
+      durationMs: Date.now() - started,
+      unavailableReason: options.message,
+      details: {
+        ...(options.details ?? {}),
+        ...(options.reason ? { reason: options.reason } : {}),
+        ...(options.originalError ? { originalError: options.originalError } : {}),
+      },
+    };
+    return {
+      status: 'unavailable',
+      errorMessage: options.message,
+      result: payload,
+      mapping: null,
+      endTime: new Date(),
+    };
+  };
+
   try {
     // Running a restore test while a backup runs is allowed: it tests the
-    // previous successful artifact and the backup's retention/GC waits for the
-    // test before deleting versions (neither blocks nor fails the other).
+    // previous successful artifact and the backup's retention/GC is skipped
+    // while the test reads the destination (neither blocks nor fails the other).
     signal.throwIfAborted();
     const run = runOverride ?? (await import('./restore-test/runner')).runRestoreTest;
     const outcome = await run({
@@ -1342,6 +1413,9 @@ async function executeRestoreTestJob(
       log: (line) => append(line),
       phase: (phase) => {
         entry.phase = phase;
+      },
+      onHistorySelected: (history) => {
+        testedHistoryId = history.id;
       },
     });
     signal.throwIfAborted();
@@ -1379,59 +1453,110 @@ async function executeRestoreTestJob(
       endTime: new Date(),
     };
   } catch (error) {
-    const durationMs = Date.now() - started;
-    const cancelledError = cancellationErrorFromSignal(signal);
     const timedOut =
       signal.aborted &&
       !(signal.reason instanceof BackupCancelledError) &&
       signal.reason instanceof Error;
+    const cancelledError = cancellationErrorFromSignal(signal);
     if (error instanceof RestoreTestUnavailableError && !signal.aborted) {
-      append(`Restore test could not run here: ${error.message}`);
+      return unavailableOutcome({
+        message: error.message,
+        reason: error.reason,
+        details: error.details,
+      });
+    }
+    if (timedOut) {
+      return unavailableOutcome({
+        message: (signal.reason as Error).message,
+        reason: 'timeout',
+      });
+    }
+    const cancelledUser = Boolean(
+      cancelledError && cancelledError.reason === 'user' && !timedOut
+    );
+    const message = cancelledError
+      ? cancelledError.message
+      : error instanceof Error
+        ? error.message
+        : String(error);
+    if (cancelledUser) {
+      append(`${RUN_CANCELLED_BY_USER_MESSAGE}. Restore test was interrupted.`);
       const payload: RestoreTestResultPayload = {
         kind: 'restore_test',
         ok: false,
-        status: 'unavailable',
+        status: 'failed',
         checkedAt: new Date().toISOString(),
-        historyId,
+        historyId: testedHistoryId,
         sourceType: config.sourceType ?? 'unknown',
-        summary: error.message,
-        durationMs,
-        unavailableReason: error.message,
-        details: { ...(error.details ?? {}), reason: error.reason },
+        summary: 'Restore test was cancelled',
+        durationMs: Date.now() - started,
+        cancelled: true,
+        details: {},
       };
       return {
-        status: 'unavailable',
-        errorMessage: error.message,
+        status: 'failed',
+        errorMessage: message,
         result: payload,
         mapping: null,
         endTime: new Date(),
       };
     }
-    const cancelledUser = Boolean(cancelledError && cancelledError.reason === 'user' && !timedOut);
-    const message = timedOut
-      ? (signal.reason as Error).message
-      : cancelledError
-        ? cancelledError.message
-        : error instanceof Error
-          ? error.message
-          : String(error);
-    append(
-      cancelledUser
-        ? `${RUN_CANCELLED_BY_USER_MESSAGE}. Restore test was interrupted.`
-        : `Restore test failed: ${message}`
-    );
+
+    // Environment/resource errors are not a broken backup.
+    const infrastructure = classifyRestoreTestInfrastructureError(error);
+    if (infrastructure) {
+      return unavailableOutcome({
+        message: infrastructure.message,
+        reason: infrastructure.reason,
+        details: infrastructure.details,
+      });
+    }
+
+    // A backup of this config ran while the test was reading the destination,
+    // or retention removed/replaced the tested run: the failure may be a race,
+    // not backup damage. Keep the original error in the log.
+    const changed = await hasBackupChangedSinceRestoreTestStarted({
+      configId: entry.configId,
+      testedHistoryId,
+      startedAt: entry.startedAt,
+    }).catch(() => false);
+    if (changed) {
+      const changedMessage =
+        'The backup changed while it was being tested; it will be tested again';
+      append(`Restore test failed: ${message}`);
+      append(`Restore test could not run here: ${changedMessage}`);
+      const payload: RestoreTestResultPayload = {
+        kind: 'restore_test',
+        ok: false,
+        status: 'unavailable',
+        checkedAt: new Date().toISOString(),
+        historyId: testedHistoryId,
+        sourceType: config.sourceType ?? 'unknown',
+        summary: changedMessage,
+        durationMs: Date.now() - started,
+        unavailableReason: changedMessage,
+        details: { reason: 'backup-changed', originalError: message },
+      };
+      return {
+        status: 'unavailable',
+        errorMessage: changedMessage,
+        result: payload,
+        mapping: null,
+        endTime: new Date(),
+      };
+    }
+
+    append(`Restore test failed: ${message}`);
     const payload: RestoreTestResultPayload = {
       kind: 'restore_test',
       ok: false,
       status: 'failed',
       checkedAt: new Date().toISOString(),
-      historyId,
+      historyId: testedHistoryId,
       sourceType: config.sourceType ?? 'unknown',
-      summary: cancelledUser
-        ? 'Restore test was cancelled'
-        : `Restore test failed: ${message}`,
-      durationMs,
-      cancelled: cancelledUser,
+      summary: `Restore test failed: ${message}`,
+      durationMs: Date.now() - started,
+      cancelled: false,
       details: {},
     };
     return {

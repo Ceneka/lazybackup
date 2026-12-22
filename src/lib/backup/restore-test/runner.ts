@@ -205,6 +205,8 @@ export async function runRestoreTest(options: {
   signal: AbortSignal;
   log: (line: string) => void;
   phase: (phase: string) => void;
+  /** Called once the run to test has been selected (job wrapper race check). */
+  onHistorySelected?: (history: RestoreTestHistoryRow) => void;
   deps?: RestoreTestDeps;
 }): Promise<RestoreTestOutcome> {
   const deps = options.deps ?? {};
@@ -233,6 +235,7 @@ export async function runRestoreTest(options: {
 
   phase('selecting run');
   const history = await findRestoreTestHistory(config.id, options.historyId);
+  options.onHistorySelected?.(history);
   const snapshot = parseRestoreSnapshot(history.configSnapshot);
   const effective = effectiveRestoreConfig(snapshot, config);
   const endpoints = await loadRestoreEndpointRows(
@@ -366,6 +369,8 @@ export async function runRestoreTest(options: {
             host,
             runId: options.runId,
             sourceType: effective.sourceType,
+            sourceKind: effective.sourceKind,
+            sourceServerId: endpoints.sourceServer?.id ?? effective.serverId ?? null,
             engineHint: engine,
             dbName: effective.dbName ?? effective.sourcePath,
             dbClient: connection.dbClient,

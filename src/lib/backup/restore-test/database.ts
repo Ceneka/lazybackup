@@ -12,6 +12,7 @@
  */
 import { randomBytes } from 'crypto';
 import { createReadStream } from 'fs';
+import fs from 'fs/promises';
 import { createGunzip } from 'zlib';
 import {
   DB_NAME_RE,
@@ -32,6 +33,10 @@ import {
   type RestoreTestDockerHost,
 } from './command';
 import { detectDumpImage, isValidRestoreTestImage } from './image';
+import {
+  classifyRestoreTestInfrastructureError,
+  isMissingExtensionMessage,
+} from './errors';
 import { RestoreTestUnavailableError } from './types';
 import { formatCount } from './types';
 
@@ -257,8 +262,9 @@ async function waitForDatabaseReady(options: {
     const running = await containerIsRunning(host, container, signal);
     if (running === false) {
       const logs = await containerLogs(host, container);
-      throw new Error(
-        `Restore-test container exited before accepting connections${lastError ? `: ${lastError}` : ''}${logs ? `\n${logs}` : ''}`
+      throw new RestoreTestUnavailableError(
+        `Restore-test container exited before accepting connections${lastError ? `: ${lastError}` : ''}${logs ? `\n${logs}` : ''}`,
+        { reason: 'container-not-ready' }
       );
     }
     const probe =
@@ -289,8 +295,9 @@ async function waitForDatabaseReady(options: {
     await sleepAbortable(1000, signal);
   }
   const logs = await containerLogs(host, container);
-  throw new Error(
-    `Temporary ${engine} container was not ready after ${Math.round(READY_TIMEOUT_MS / 1000)} s${lastError ? `: ${lastError}` : ''}${logs ? `\n${logs}` : ''}`
+  throw new RestoreTestUnavailableError(
+    `Temporary ${engine} container was not ready after ${Math.round(READY_TIMEOUT_MS / 1000)} s${lastError ? `: ${lastError}` : ''}${logs ? `\n${logs}` : ''}`,
+    { reason: 'container-not-ready' }
   );
 }
 
@@ -408,12 +415,184 @@ export async function collectMysqlStats(options: {
   return { tables: tables.length, rows: total, rowsExact: true };
 }
 
+const GIB = 1024 * 1024 * 1024;
+const DF_TIMEOUT_MS = 15_000;
+
+export function databaseDataDir(engine: DbEngine): string {
+  return engine === 'postgres' ? '/var/lib/postgresql/data' : '/var/lib/mysql';
+}
+
+/**
+ * Prudent raw dump size for the Docker disk-space preflight: the manifest's
+ * plaintext size when the artifact is a stream, else compressed bytes × 10.
+ */
+export async function estimateDatabaseLoadRawBytes(
+  input: RestoreArtifactInput
+): Promise<number | null> {
+  if (input.kind === 'stream') {
+    if (input.rawSize != null && input.rawSize > 0) return input.rawSize;
+    if (input.size != null && input.size > 0) return input.size * 10;
+    return null;
+  }
+  const stat = await fs.stat(input.path).catch(() => null);
+  if (!stat || !stat.isFile()) return null;
+  return stat.size * 10;
+}
+
+/** Disk needed to load a dump of `rawBytes`: 2.5× the dump + 1 GiB headroom. */
+export function dockerLoadDiskNeedBytes(rawBytes: number): number {
+  return Math.ceil(rawBytes * 2.5) + GIB;
+}
+
+/** Available bytes (column 4) from POSIX `df -Pk` output. */
+export function parseDfAvailableBytes(stdout: string): number | null {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const parts = lines[index]!.split(/\s+/);
+    if (parts.length < 4) continue;
+    if (/^Filesystem$/i.test(parts[0]!)) continue;
+    // Standard `df -Pk`: Filesystem 1024-blocks Used Available Capacity Mounted
+    const capacityIndex = parts.findIndex((part, i) => i >= 3 && /^\d+%$/.test(part));
+    const availableToken =
+      capacityIndex > 0 ? parts[capacityIndex - 1] : parts[3];
+    const availableKb = Number(availableToken);
+    if (Number.isFinite(availableKb) && availableKb >= 0) {
+      return availableKb * 1024;
+    }
+  }
+  return null;
+}
+
+async function runDf(
+  host: RestoreTestDockerHost,
+  container: string,
+  dir: string,
+  signal: AbortSignal
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  try {
+    return await host.exec(dockerCommand(['exec', container, 'df', '-Pk', dir]), {
+      signal,
+      timeoutMs: DF_TIMEOUT_MS,
+    });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return {
+      code: 1,
+      stdout: '',
+      stderr: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/**
+ * Check the Docker host's free space before loading a dump into the temporary
+ * container (its data root lives on the host disk, often a production disk).
+ * A failed df is logged and ignored; not enough space is `unavailable`.
+ */
+export async function checkDockerLoadDiskSpace(options: {
+  host: RestoreTestDockerHost;
+  container: string;
+  engine: DbEngine;
+  input: RestoreArtifactInput;
+  signal: AbortSignal;
+  log: (line: string) => void;
+}): Promise<void> {
+  const { host, container, engine, input, signal, log } = options;
+  const rawBytes = await estimateDatabaseLoadRawBytes(input);
+  if (rawBytes == null) {
+    log('Could not estimate the dump size for the Docker host disk space check; continuing.');
+    return;
+  }
+  const neededBytes = dockerLoadDiskNeedBytes(rawBytes);
+  const primaryDir = databaseDataDir(engine);
+  let dir = primaryDir;
+  let result = await runDf(host, container, dir, signal);
+  if (result.code !== 0) {
+    log(
+      `Could not check free space at ${primaryDir} in the temporary container (${(
+        result.stderr || result.stdout || `exit ${result.code}`
+      )
+        .trim()
+        .split('\n')[0]}); checking / instead.`
+    );
+    dir = '/';
+    result = await runDf(host, container, dir, signal);
+  }
+  if (result.code !== 0) {
+    log(
+      `Could not check free disk space in the temporary ${engine} container (${(
+        result.stderr || result.stdout || `exit ${result.code}`
+      )
+        .trim()
+        .split('\n')[0]}); continuing.`
+    );
+    return;
+  }
+  const freeBytes = parseDfAvailableBytes(result.stdout);
+  if (freeBytes == null) {
+    log(
+      `Could not parse free disk space in the temporary ${engine} container (df output: ${result.stdout.trim()}); continuing.`
+    );
+    return;
+  }
+  log(
+    `Docker host disk space for the temporary ${engine} database (${dir}): ${freeBytes} bytes free, need about ${neededBytes} bytes.`
+  );
+  if (freeBytes < neededBytes) {
+    throw new RestoreTestUnavailableError(
+      `Not enough free disk space on the Docker host for the restore test: ${dir} has ${freeBytes} bytes free, but loading the dump needs about ${neededBytes} bytes (2.5 × estimated raw dump ${rawBytes} bytes + 1 GiB).`,
+      {
+        reason: 'insufficient-docker-space',
+        details: { dir, freeBytes, neededBytes, rawBytes },
+      }
+    );
+  }
+}
+
+async function containerOomKilled(
+  host: RestoreTestDockerHost,
+  container: string,
+  signal: AbortSignal
+): Promise<boolean> {
+  try {
+    const result = await host.exec(
+      dockerCommand(['inspect', '--format', '{{.State.OOMKilled}}', container]),
+      { signal, timeoutMs: DF_TIMEOUT_MS }
+    );
+    return result.code === 0 && result.stdout.trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function classifyDatabaseLoadError(
+  error: unknown,
+  context: { image?: string | null } = {}
+): RestoreTestUnavailableError | null {
+  if (error instanceof RestoreTestUnavailableError) return error;
+  const message = errorMessage(error);
+  if (isMissingExtensionMessage(message)) {
+    return classifyRestoreTestInfrastructureError(error, { image: context.image });
+  }
+  return classifyRestoreTestInfrastructureError(error, context);
+}
+
 export async function runDatabaseRestoreTest(options: {
   input: RestoreArtifactInput;
   /** Selected Docker host (source server or local). */
   host: RestoreTestDockerHost;
   runId: string;
   sourceType: string;
+  /** Source endpoint kind and server id (whether the container lives on `host`). */
+  sourceKind?: string | null;
+  sourceServerId?: string | null;
   /** Snapshot/live engine from config. */
   engineHint: string | null;
   dbName: string | null;
@@ -424,6 +603,15 @@ export async function runDatabaseRestoreTest(options: {
   log: (line: string) => void;
   /** Test seam for unit tests (already-created fake host). */
   skipHostCleanup?: boolean;
+  /** Test seam: replaces the dump load step. */
+  loadDump?: (options: {
+    host: RestoreTestDockerHost;
+    conn: DatabaseConnection;
+    input: RestoreArtifactInput;
+    signal: AbortSignal;
+  }) => Promise<void>;
+  /** Test seam: stored instance id for container labels (avoids DB access). */
+  instanceId?: string;
 }): Promise<DatabaseRestoreTestResult> {
   const { input, host, runId, signal, log } = options;
   const started = Date.now();
@@ -434,19 +622,38 @@ export async function runDatabaseRestoreTest(options: {
 
   let image = options.restoreTestImage?.trim() || null;
   if (image && !isValidRestoreTestImage(image)) {
-    throw new Error(`Invalid restore test image: ${image}`);
+    throw new RestoreTestUnavailableError(`Invalid restore test image: ${image}`, {
+      reason: 'invalid-image',
+    });
   }
+  // Inspecting the source container only makes sense on the host where it
+  // actually runs: a same-named container on this host can be a different one.
+  const sourceContainerOnChosenHost =
+    options.sourceKind === 'local'
+      ? host.kind === 'local'
+      : options.sourceKind === 'server'
+        ? host.kind === 'server' &&
+          Boolean(options.sourceServerId) &&
+          host.server?.id === options.sourceServerId
+        : false;
   if (!image && options.dbClient === 'docker' && options.dbContainer?.trim()) {
-    const inspected = await inspectContainerImage(host, options.dbContainer.trim(), signal);
-    if (inspected) {
-      image = inspected;
-      log(`Using the source container image: ${image}`);
+    if (sourceContainerOnChosenHost) {
+      const inspected = await inspectContainerImage(host, options.dbContainer.trim(), signal);
+      if (inspected) {
+        image = inspected;
+        log(`Using the source container image: ${image}`);
+      }
+    } else {
+      log(
+        'The source database container runs on another host; choosing the restore-test image from the dump header instead.'
+      );
     }
   }
   if (!image) {
     if (!detected) {
-      throw new Error(
-        'Could not determine a database image for the restore test (no source container image and no recognizable version header in the dump). Set an explicit restore test image for this backup.'
+      throw new RestoreTestUnavailableError(
+        'Could not determine a database image for the restore test (no source container image and no recognizable version header in the dump). Set an explicit restore test image for this backup.',
+        { reason: 'image-unknown' }
       );
     }
     image = detected.image;
@@ -461,7 +668,7 @@ export async function runDatabaseRestoreTest(options: {
   const password = randomBytes(18).toString('hex');
   const user = engine === 'postgres' ? 'postgres' : 'root';
   const containerName = restoreTestContainerName(runId);
-  const instanceId = await getRestoreTestInstanceId();
+  const instanceId = options.instanceId ?? (await getRestoreTestInstanceId());
   const labelRun = runId.replace(/[\r\n]/g, '').slice(0, 120);
 
   if (!options.skipHostCleanup) {
@@ -469,10 +676,11 @@ export async function runDatabaseRestoreTest(options: {
   }
   markRestoreTestContainerActive(containerName);
 
+  // No `--rm`: a container killed by the OOM killer must stay inspectable
+  // until we read `.State.OOMKilled`; cleanup always removes it with `rm -fv`.
   const runArgs = [
     'run',
     '-d',
-    '--rm',
     '--name',
     containerName,
     '--label',
@@ -524,8 +732,9 @@ export async function runDatabaseRestoreTest(options: {
       timeoutMs: 10 * 60 * 1000,
     });
     if (createdResult.code !== 0) {
-      throw new Error(
-        `Could not start temporary ${engine} container from ${image}: ${(createdResult.stderr || createdResult.stdout || `exit ${createdResult.code}`).trim()}`
+      throw new RestoreTestUnavailableError(
+        `Could not start temporary ${engine} container from ${image}: ${(createdResult.stderr || createdResult.stdout || `exit ${createdResult.code}`).trim()}`,
+        { reason: 'docker-run-failed', details: { image, engine } }
       );
     }
     created = true;
@@ -537,6 +746,15 @@ export async function runDatabaseRestoreTest(options: {
       user,
       database,
       password,
+      signal,
+      log,
+    });
+    signal.throwIfAborted();
+    await checkDockerLoadDiskSpace({
+      host,
+      container: containerName,
+      engine,
+      input,
       signal,
       log,
     });
@@ -553,20 +771,30 @@ export async function runDatabaseRestoreTest(options: {
       database,
     };
     log(`Loading the dump into the temporary ${engine} container…`);
-    if (host.kind === 'server') {
-      if (!host.ssh || !host.sshTarget) {
-        throw new Error('SSH connection to the Docker host is unavailable for loading the dump');
-      }
-      await restoreDatabaseRemote({
-        ssh: host.ssh,
-        conn,
-        input,
-        target: host.sshTarget,
-        signal,
+    const loadDump =
+      options.loadDump ??
+      (async (load: {
+        host: RestoreTestDockerHost;
+        conn: DatabaseConnection;
+        input: RestoreArtifactInput;
+        signal: AbortSignal;
+      }) => {
+        if (load.host.kind === 'server') {
+          if (!load.host.ssh || !load.host.sshTarget) {
+            throw new Error('SSH connection to the Docker host is unavailable for loading the dump');
+          }
+          await restoreDatabaseRemote({
+            ssh: load.host.ssh,
+            conn: load.conn,
+            input: load.input,
+            target: load.host.sshTarget,
+            signal: load.signal,
+          });
+        } else {
+          await restoreDatabaseLocal(load.conn, load.input, { signal: load.signal });
+        }
       });
-    } else {
-      await restoreDatabaseLocal(conn, input, { signal });
-    }
+    await loadDump({ host, conn, input, signal });
     signal.throwIfAborted();
     log('Dump loaded; checking tables and row counts…');
 
@@ -638,11 +866,24 @@ export async function runDatabaseRestoreTest(options: {
     };
   } catch (error) {
     if (signal.aborted) throw abortError(signal);
+    let finalError: unknown = error;
     if (created) {
+      if (!(error instanceof RestoreTestUnavailableError)) {
+        const oomKilled = await containerOomKilled(host, containerName, signal);
+        if (oomKilled) {
+          finalError = new RestoreTestUnavailableError(
+            `Temporary ${engine} container ran out of memory (OOMKilled) while loading the dump: ${errorMessage(error)}`,
+            { reason: 'oom-killed', details: { image, engine } }
+          );
+        } else {
+          finalError =
+            classifyDatabaseLoadError(error, { image }) ?? error;
+        }
+      }
       const logs = await containerLogs(host, containerName);
       if (logs) log(`Temporary container logs:\n${logs}`);
     }
-    throw error;
+    throw finalError;
   } finally {
     if (created) {
       try {

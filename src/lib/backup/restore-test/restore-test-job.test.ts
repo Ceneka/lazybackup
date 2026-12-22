@@ -233,7 +233,7 @@ describe('restore test jobs', () => {
     expect(result.ok).toBe(false);
   });
 
-  test('times out a restore test with the timeout message and does not mark it as user-cancelled', async () => {
+  test('times out a restore test as unavailable, not failed and not user-cancelled', async () => {
     const { configId } = await seedPathBackup();
     const { loadVerifyConfig } = await import('@/lib/backup/verify-runs');
     const config = (await loadVerifyConfig(configId))!;
@@ -253,10 +253,102 @@ describe('restore test jobs', () => {
       },
     });
     const row = await job.done;
-    expect(row.status).toBe('failed');
+    expect(row.status).toBe('unavailable');
     expect(row.errorMessage).toContain('time limit');
-    const result = row.result as { cancelled?: boolean };
-    expect(result.cancelled).toBe(false);
+    const result = row.result as {
+      cancelled?: boolean;
+      status?: string;
+      unavailableReason?: string;
+    };
+    expect(result.cancelled).toBeUndefined();
+    expect(result.status).toBe('unavailable');
+    expect(result.unavailableReason).toContain('time limit');
+  });
+
+  test('a failure while a backup of the config was active is unavailable and keeps the original error', async () => {
+    const { configId, historyId } = await seedPathBackup();
+    const { loadVerifyConfig } = await import('@/lib/backup/verify-runs');
+    const config = (await loadVerifyConfig(configId))!;
+    const job = await startRestoreTestJob({
+      config,
+      historyId,
+      triggeredBy: 'session',
+      run: async () => {
+        await testDb.insert(backupHistory).values({
+          id: nextId('backup-during-test'),
+          configId,
+          startTime: new Date(),
+          status: 'running',
+        });
+        throw new Error('original load error');
+      },
+    });
+    const row = await job.done;
+    expect(row.status).toBe('unavailable');
+    expect(row.errorMessage).toContain('The backup changed while it was being tested');
+    const result = row.result as {
+      status?: string;
+      unavailableReason?: string;
+      details?: { reason?: string; originalError?: string };
+    };
+    expect(result.status).toBe('unavailable');
+    expect(result.unavailableReason).toContain('it will be tested again');
+    expect(result.details?.reason).toBe('backup-changed');
+    expect(result.details?.originalError).toBe('original load error');
+    expect(row.logOutput).toContain('Restore test failed: original load error');
+    expect(row.logOutput).toContain('The backup changed while it was being tested');
+  });
+
+  test('a failure after the tested run was removed by retention is unavailable', async () => {
+    const { configId, historyId } = await seedPathBackup();
+    const { loadVerifyConfig } = await import('@/lib/backup/verify-runs');
+    const config = (await loadVerifyConfig(configId))!;
+    const job = await startRestoreTestJob({
+      config,
+      historyId,
+      triggeredBy: 'session',
+      run: async () => {
+        await testDb
+          .update(backupHistory)
+          .set({ artifactRemoved: true, artifactRemovedReason: 'retention' })
+          .where(eq(backupHistory.id, historyId));
+        throw new Error('artifact vanished');
+      },
+    });
+    const row = await job.done;
+    expect(row.status).toBe('unavailable');
+    expect(row.errorMessage).toContain('The backup changed while it was being tested');
+    expect(row.logOutput).toContain('Restore test failed: artifact vanished');
+  });
+
+  test('a real load failure without backup activity stays failed; no-space is unavailable', async () => {
+    const { configId, historyId } = await seedPathBackup();
+    const { loadVerifyConfig } = await import('@/lib/backup/verify-runs');
+    const config = (await loadVerifyConfig(configId))!;
+    const failed = await startRestoreTestJob({
+      config,
+      historyId,
+      triggeredBy: 'session',
+      run: async () => {
+        throw new Error('ERROR: syntax error at or near "BOGUS"');
+      },
+    });
+    const failedRow = await failed.done;
+    expect(failedRow.status).toBe('failed');
+    expect(failedRow.errorMessage).toContain('syntax error');
+    expect(failedRow.logOutput).toContain('Restore test failed: ERROR: syntax error');
+
+    const noSpace = await startRestoreTestJob({
+      config,
+      historyId,
+      triggeredBy: 'session',
+      run: async () => {
+        throw new Error('write failed: No space left on device');
+      },
+    });
+    const noSpaceRow = await noSpace.done;
+    expect(noSpaceRow.status).toBe('unavailable');
+    expect(noSpaceRow.errorMessage).toContain('ran out of disk space');
   });
 
   test('a peer destination records unavailable, not failed', async () => {
