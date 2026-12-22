@@ -19,6 +19,8 @@ export type BackupMetricsInput = {
   lastRunSuccess: boolean | null
   /** Start of the most recent successful run; null when it never succeeded. */
   lastSuccessAtMs: number | null
+  /** Start of the most recent successful restore test; null when never. */
+  lastRestoreTestSuccessAtMs?: number | null
   /** Wall-clock seconds of the most recent completed run. */
   lastDurationSeconds: number | null
   /** Artifact size reported by the most recent completed run. */
@@ -176,6 +178,17 @@ export function renderPrometheusMetrics(snapshot: MetricsSnapshot): string {
         .map((b) => ({
           labels: backupLabels(b),
           value: seconds(b.lastSuccessAtMs as number),
+        }))
+    ),
+    family(
+      'lazybackup_last_restore_test_success_timestamp_seconds',
+      'Unix timestamp of the most recent successful restore test start per backup.',
+      'gauge',
+      backups
+        .filter((b) => (b.lastRestoreTestSuccessAtMs ?? null) !== null)
+        .map((b) => ({
+          labels: backupLabels(b),
+          value: seconds(b.lastRestoreTestSuccessAtMs as number),
         }))
     ),
     family(

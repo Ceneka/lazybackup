@@ -36,6 +36,7 @@ const { backupConfigs, settings, verifyRuns } = schema;
 const {
   buildVerifyProblemsErrorMessage,
   notifyStaleScheduledVerificationFailure,
+  notifyRestoreTestFailure,
   notifyVerifyProblems,
   parseVerifyAlertState,
   verifyDamageSignature,
@@ -128,9 +129,9 @@ async function ensureConfig(configId: string) {
 function insertRun(values: {
   id: string;
   configId: string;
-  kind?: 'verify' | 'repair';
+  kind?: 'verify' | 'repair' | 'restore_test';
   readData?: boolean;
-  status: 'ok' | 'problems' | 'failed' | 'running' | 'waiting';
+  status: 'ok' | 'problems' | 'failed' | 'running' | 'waiting' | 'unavailable';
   startTime: Date;
   endTime?: Date | null;
   result?: unknown;
@@ -419,5 +420,143 @@ describe('notifyStaleScheduledVerificationFailure', () => {
     const result = await runStale({ verifyRunId: 'v5', configId });
     expect(result.ok).toBe(true);
     expect(result.sent).toHaveLength(1);
+  });
+});
+
+describe('notifyRestoreTestFailure', () => {
+  function restoreResult(overrides: Record<string, unknown> = {}) {
+    return {
+      kind: 'restore_test',
+      ok: false,
+      status: 'failed',
+      summary: 'Restore test failed: container exited',
+      ...overrides,
+    };
+  }
+
+  async function notify(input: {
+    verifyRunId: string;
+    configId: string;
+    status?: string;
+    result?: unknown;
+    errorMessage?: string | null;
+    cancelled?: boolean;
+  }) {
+    const sent: BackupFailedPayload[] = [];
+    const ok = await notifyRestoreTestFailure(
+      {
+        verifyRunId: input.verifyRunId,
+        configId: input.configId,
+        configName: 'Nightly DB',
+        status: input.status ?? 'failed',
+        result: input.result ?? restoreResult(),
+        errorMessage: input.errorMessage ?? 'container exited',
+        cancelled: input.cancelled,
+        endedAt: NOW,
+      },
+      {
+        loadWebhook: async () => webhookConfig(),
+        send: async (_config, payload) => {
+          sent.push(payload);
+          return { ok: true };
+        },
+        now: () => NOW,
+        logError: () => {},
+      }
+    );
+    return { ok, sent };
+  }
+
+  test('alerts once per failing streak with backup.restore_test_failed', async () => {
+    const configId = 'cfg-rt-alert';
+    const first = await notify({ verifyRunId: 'rt1', configId });
+    expect(first.ok).toBe(true);
+    expect(first.sent).toHaveLength(1);
+    expect(first.sent[0]?.event).toBe('backup.restore_test_failed');
+    expect(first.sent[0]?.errorMessage).toContain('Nightly DB');
+    expect(payloadToTags(first.sent[0]!).title).toBe('Backup restore test failed');
+
+    await insertRun({
+      id: 'rt1',
+      configId,
+      kind: 'restore_test',
+      status: 'failed',
+      startTime: new Date(NOW.getTime() - 60_000),
+      result: restoreResult(),
+    });
+    await insertRun({
+      id: 'rt2',
+      configId,
+      kind: 'restore_test',
+      status: 'failed',
+      startTime: NOW,
+      result: restoreResult(),
+    });
+    const second = await notify({ verifyRunId: 'rt2', configId });
+    expect(second.ok).toBe(false);
+    expect(second.sent).toHaveLength(0);
+
+    // An ok or unavailable result ends the streak; the next failure alerts.
+    await insertRun({
+      id: 'rt3',
+      configId,
+      kind: 'restore_test',
+      status: 'ok',
+      startTime: new Date(NOW.getTime() + 60_000),
+      result: restoreResult({ ok: true, status: 'ok' }),
+    });
+    await insertRun({
+      id: 'rt4',
+      configId,
+      kind: 'restore_test',
+      status: 'failed',
+      startTime: new Date(NOW.getTime() + 120_000),
+      result: restoreResult(),
+    });
+    const afterOk = await notify({ verifyRunId: 'rt4', configId });
+    expect(afterOk.ok).toBe(true);
+    expect(afterOk.sent).toHaveLength(1);
+  });
+
+  test('never alerts for cancellations or unavailable outcomes; cancelled rows do not break a streak', async () => {
+    const configId = 'cfg-rt-cancel';
+    const cancelled = await notify({
+      verifyRunId: 'rtc1',
+      configId,
+      result: restoreResult({ cancelled: true, summary: 'Restore test was cancelled' }),
+      cancelled: true,
+    });
+    expect(cancelled.ok).toBe(false);
+    expect(cancelled.sent).toHaveLength(0);
+
+    const unavailable = await notify({
+      verifyRunId: 'rtu1',
+      configId,
+      status: 'unavailable',
+      result: restoreResult({ status: 'unavailable', ok: false }),
+    });
+    expect(unavailable.ok).toBe(false);
+    expect(unavailable.sent).toHaveLength(0);
+
+    // A failed run followed by a cancelled run is still one streak.
+    await insertRun({
+      id: 'rtf1',
+      configId,
+      kind: 'restore_test',
+      status: 'failed',
+      startTime: new Date(NOW.getTime() - 120_000),
+      result: restoreResult(),
+    });
+    await insertRun({
+      id: 'rtc2',
+      configId,
+      kind: 'restore_test',
+      status: 'failed',
+      startTime: new Date(NOW.getTime() - 60_000),
+      result: restoreResult({ cancelled: true }),
+    });
+    const again = await notify({ verifyRunId: 'rtf2', configId });
+    expect(again.ok).toBe(false);
+    expect(again.sent).toHaveLength(0);
   });
 });

@@ -135,6 +135,21 @@ describe('renderPrometheusMetrics', () => {
     )
   })
 
+  test('renders the per-backup restore test success timestamp', () => {
+    const at = Date.UTC(2026, 0, 6, 5, 4, 3)
+    const body = render({
+      backups: [backup({ lastRestoreTestSuccessAtMs: at })],
+    })
+    expect(body).toContain(
+      '# TYPE lazybackup_last_restore_test_success_timestamp_seconds gauge'
+    )
+    expect(body).toContain(
+      `lazybackup_last_restore_test_success_timestamp_seconds{backup_id="cfg-1",backup_name="Nightly"} ${Math.floor(at / 1000)}`
+    )
+    const without = render()
+    expect(without).not.toContain('lazybackup_last_restore_test_success_timestamp_seconds{')
+  })
+
   test('escapes label values in every family', () => {
     const body = render({
       backups: [backup({ name: 'prod "db"\\nightly\ncopy' })],

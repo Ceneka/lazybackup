@@ -1,9 +1,9 @@
 import type { ArtifactDamage } from "@/lib/backup/artifact-damage"
 
 /** Status of one `verify_runs` row (`running`/`waiting` are in flight). */
-export type VerifyRunStatus = "running" | "waiting" | "ok" | "problems" | "failed"
+export type VerifyRunStatus = "running" | "waiting" | "ok" | "problems" | "failed" | "unavailable"
 
-export type VerifyRunKind = "verify" | "repair"
+export type VerifyRunKind = "verify" | "repair" | "restore_test"
 
 export type VerifyIssue = {
   severity: "error" | "warning"
@@ -63,7 +63,27 @@ export type RepairRunResult = {
   verify: VerifyResultPayload
 }
 
-export type VerifyRunResult = VerifyResultPayload | RepairRunResult
+export type RestoreTestResultPayload = {
+  kind: "restore_test"
+  ok: boolean
+  status: "ok" | "failed" | "unavailable"
+  checkedAt: string
+  historyId: string | null
+  sourceType: string
+  summary: string
+  durationMs: number
+  engine?: string | null
+  image?: string | null
+  host?: "local" | "server" | "none" | null
+  cancelled?: boolean
+  unavailableReason?: string | null
+  details?: Record<string, unknown>
+}
+
+export type VerifyRunResult =
+  | VerifyResultPayload
+  | RepairRunResult
+  | RestoreTestResultPayload
 
 export type VerifyRunSummary = {
   id: string
@@ -95,6 +115,13 @@ export type BackupVerifySummary = {
   running: RunningVerifySnapshot | null
   lastOk: string | null
   lastDeepOk: string | null
+}
+
+export type BackupRestoreTestSummary = {
+  runs: VerifyRunSummary[]
+  running: RunningVerifySnapshot | null
+  lastSuccess: string | null
+  lastFinished: string | null
 }
 
 export type VerifyRunDetail = {
@@ -138,10 +165,22 @@ export function isRepairRunResult(
   )
 }
 
+export function isRestoreTestRunResult(
+  result: VerifyRunResult | null | undefined
+): result is RestoreTestResultPayload {
+  return Boolean(
+    result &&
+      typeof result === "object" &&
+      "kind" in result &&
+      result.kind === "restore_test"
+  )
+}
+
 export function verifyPayloadOf(
   result: VerifyRunResult | null | undefined
 ): VerifyResultPayload | null {
   if (!result) return null
+  if (isRestoreTestRunResult(result)) return null
   return isRepairRunResult(result) ? result.verify : result
 }
 
@@ -150,6 +189,7 @@ export function describeVerifyKind(
   readData: boolean
 ): string {
   if (kind === "repair") return "Repair"
+  if (kind === "restore_test") return "Restore test"
   return readData ? "Deep check" : "Quick check"
 }
 
@@ -177,6 +217,8 @@ export function describeVerifyStatus(status: VerifyRunStatus): string {
       return "Problems found"
     case "failed":
       return "Failed"
+    case "unavailable":
+      return "Not available here"
   }
 }
 

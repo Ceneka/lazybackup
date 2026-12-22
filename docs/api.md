@@ -82,6 +82,33 @@ otherwise the check fails with a clear update message. The friend computes the
 hash: this detects disk failures and lost objects, not a lying friend or app;
 only a restore proves the data.
 
+## Restore tests
+
+Restore tests reuse `verify_runs` with `kind: "restore_test"` and status
+`running | ok | failed | unavailable` (plus the usual `logOutput`, live
+`progress`/`livePhase` while running, `triggeredBy`, cancel and
+`GET /api/verifications/:id`). `unavailable` means the test cannot run in this
+deployment (no Docker, not enough temp space, unsupported Bro peer) and is not
+a damaged-backup result. The run's result payload is
+`{ kind: "restore_test", ok, status, checkedAt, historyId, sourceType, summary,
+durationMs, engine?, image?, host?, cancelled?, unavailableReason?, details }`.
+
+- `GET /api/backups/:id/restore-test` — read-only (allowed for `read_only`
+  tokens): `{ runs, running, lastSuccess, lastFinished }`; `runs` are the
+  newest 20 restore-test rows without logs.
+- `POST /api/backups/:id/restore-test` — body `{ historyId?: string, wait?:
+  boolean }`; tests the latest successful run with a live artifact by default.
+  Returns `202 { verifyId, status: "running" }` or waits with `wait: true`.
+  `read_only` tokens → 403; `lazybackup_instance` → 400; no successful run →
+  400; another verify/repair/restore-test of the config or a repair in progress
+  → 409. A running backup does not block the test (it tests the previous
+  artifact; retention/GC waits for the test), and a running test blocks a
+  backup only at its retention/GC stage.
+- POSTs that set/change a non-empty `restoreTestImage` through a Bearer token
+  require `remote_exec`; clearing it does not. `restoreTestIntervalDays`
+  (`null`/0 off, 1–365) opts a backup into the scheduled job (at most one
+  restore test running globally, same 24 h failed-attempt cooldown as verify).
+
 ## Retention preview
 
 `GET /api/backups/:id/retention-preview` is read-only, so `read_only` tokens may

@@ -203,7 +203,7 @@ export function FailureWebhookSettings({ settings }: Props) {
         <p className="mt-1 text-xs text-muted-foreground">
           {method === "GET"
             ? "GET requests have no body — put tags in the URL query string instead."
-            : "Empty body sends the default backup.failed / backup.overdue JSON. HTTPS required (http allowed for localhost/LAN)."}
+            : "Empty body sends the default backup.failed / backup.overdue / backup.verify_failed / backup.restore_test_failed JSON. HTTPS required (http allowed for localhost/LAN)."}
         </p>
       </div>
 

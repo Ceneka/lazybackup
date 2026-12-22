@@ -93,6 +93,10 @@ export type ExportBackupRow = {
   bandwidthLimitKbps?: number | null
   /** Optional wall-clock limit in minutes (NULL = no limit). */
   runTimeoutMinutes?: number | null
+  /** Scheduled restore test interval in days (NULL/0 = off). */
+  restoreTestIntervalDays?: number | null
+  /** Optional Docker image for the disposable database restore test. */
+  restoreTestImage?: string | null
   /** Linked copy: parent backup id (the copy has no source of its own). */
   copyOfConfigId?: string | null
   enableEncryption: boolean
@@ -193,6 +197,8 @@ export type ConfigExportSnapshot = {
     onFailureCommands: string | null
     bandwidthLimitKbps: number | null
     runTimeoutMinutes: number | null
+    restoreTestIntervalDays: number | null
+    restoreTestImage: string | null
     copyOfConfigId: string | null
     enableEncryption: boolean
     enableDedup: boolean
@@ -366,6 +372,8 @@ function exportBackup(row: ExportBackupRow) {
     onFailureCommands: row.onFailureCommands ?? null,
     bandwidthLimitKbps: row.bandwidthLimitKbps ?? null,
     runTimeoutMinutes: row.runTimeoutMinutes ?? null,
+    restoreTestIntervalDays: row.restoreTestIntervalDays ?? null,
+    restoreTestImage: row.restoreTestImage ?? null,
     copyOfConfigId: row.copyOfConfigId ?? null,
     enableEncryption: Boolean(row.enableEncryption),
     enableDedup: Boolean(row.enableDedup),

@@ -23,6 +23,7 @@ import {
   formatVerifyTrigger,
   isRepairRunResult,
   isRepairableDamage,
+  isRestoreTestRunResult,
   issuePlainLabel,
   verifyPayloadOf,
   type BackupVerifySummary,
@@ -65,6 +66,7 @@ const RUN_STATUS_BADGE = {
   ok: "success",
   problems: "destructive",
   failed: "destructive",
+  unavailable: "warning",
 } as const
 
 function countLabel(count: number, singular: string, plural = `${singular}s`) {
@@ -730,7 +732,7 @@ export function DedupVerifyButton({
                 ) : detail ? (
                   detail.status === "failed" ? (
                     <FailedRunBody detail={detail} />
-                  ) : detail.result ? (
+                  ) : detail.result && !isRestoreTestRunResult(detail.result) ? (
                     <div className="min-w-0 space-y-3">
                       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                         <Badge variant={RUN_STATUS_BADGE[detail.status]}>

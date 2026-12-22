@@ -5,7 +5,7 @@
 Under **Settings → Notifications**, configure a failure webhook:
 
 - **Method** — `GET`, `POST`, or `PUT`
-- **URL / headers / body** — support `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{errorMessage}}`, `{{endedAt}}`, `{{retryAttempts}}`, `{{title}}` — `Backup failed`, `Backup overdue` or `Backup verification found problems`)
+- **URL / headers / body** — support `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{errorMessage}}`, `{{endedAt}}`, `{{retryAttempts}}`, `{{title}}` — `Backup failed`, `Backup overdue`, `Backup verification found problems` or `Backup restore test failed`)
 - **Presets** — Default JSON, Discord, Telegram, Gotify, Uptime Kuma (push), ntfy, Slack
 
 Empty body (POST/PUT) sends the built-in JSON:
@@ -30,6 +30,18 @@ HTTPS is required (`http://` only for localhost/LAN). With `ALLOW_LAN_WEBHOOKS=t
 The same failure webhook also receives `backup.verify_failed` when verification of a deduplicated backup finishes with problems and the damage differs from the previous finished check of that backup (the same damaged packs/indexes and issue codes do not alert again). This covers checks started manually, scheduled, and the follow-up check of a repair. The payload uses the usual fields: `event: "backup.verify_failed"`, `historyId` = the verification run id, `errorMessage` summarizing up to three problems, and `title: "Backup verification found problems"`. If a scheduled check keeps failing to complete, one `backup.verify_failed` is sent once no completed check of that kind has landed for 3× its interval (deduped in the `dedupVerifyAlertState` setting). A Bro Space check that is only `waiting` for the friend is soft status: a waiting check that expires after 7 days fails without a webhook.
 
 Configure how often checks run under **Settings → Data & maintenance → Deduplicated storage checks** (quick default 7 days, deep default off).
+
+## Restore test failure alerts
+
+The failure webhook also receives `backup.restore_test_failed` when a restore
+test fails to load the backup (a real restore failure, not user cancellation
+and not an `unavailable` outcome such as no Docker or not enough temp space).
+It fires once per failing streak: a successful (or unavailable) test ends the
+streak, and repeated failures or cancelled attempts do not re-alert. The usual
+tags apply (`title: "Backup restore test failed"`, `historyId` = the restore
+test's verify run id, `errorMessage` includes the plain summary). Unavailable
+scheduled restore tests are shown as a Status warning instead and never send
+this webhook.
 
 ## Overdue backup alerts
 

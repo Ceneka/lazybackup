@@ -66,6 +66,10 @@ export interface Backup {
   bandwidthLimitKbps?: number | null
   /** Optional wall-clock limit in minutes; null/undefined = no limit. */
   runTimeoutMinutes?: number | null
+  /** Scheduled restore test interval in days; null/0 = off. */
+  restoreTestIntervalDays?: number | null
+  /** Optional Docker image for the disposable database restore test. */
+  restoreTestImage?: string | null
   enableVersioning?: boolean
   versionsToKeep?: number
   versionRetentionMode?: 'count' | 'gfs' | null
