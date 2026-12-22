@@ -32,6 +32,7 @@ function makeFormData(overrides: Partial<BackupFormData> = {}): BackupFormData {
     enableEncryption: false,
     enableDedup: false,
     deleteExtraneous: false,
+    preserveMetadata: false,
     bandwidthLimitMbps: '',
     runTimeoutMinutes: '',
     enableVersioning: false,
@@ -396,5 +397,35 @@ describe('formDataToPayload Bro (peer) destinations', () => {
     expect(payload.enableEncryption).toBe(false);
     expect(payload.instanceBackupPassphrase).toBe('secret-pass-12');
     expect(payload.destinationKind).toBe('peer');
+  });
+});
+
+
+describe('formDataToPayload preserveMetadata', () => {
+  test('forwards preserveMetadata for a plain path backup', () => {
+    const payload = formDataToPayload(makeFormData({ preserveMetadata: true }));
+    expect(payload.preserveMetadata).toBe(true);
+  });
+
+  test('drops preserveMetadata for invalid combinations and linked copies', () => {
+    expect(
+      formDataToPayload(makeFormData({ preserveMetadata: true, enableDedup: true }))
+        .preserveMetadata
+    ).toBe(false);
+    expect(
+      formDataToPayload(makeFormData({ preserveMetadata: true, enableEncryption: true }))
+        .preserveMetadata
+    ).toBe(false);
+    expect(
+      formDataToPayload(
+        makeFormData({ preserveMetadata: true, destinationKind: 'peer' })
+      ).preserveMetadata
+    ).toBe(false);
+    expect(
+      formDataToPayload(
+        makeFormData({ preserveMetadata: true, sourceType: 'database' })
+      ).preserveMetadata
+    ).toBe(false);
+    expect(formDataToPayload(makeFormData({ preserveMetadata: true }), 'parent-1').preserveMetadata).toBe(false);
   });
 });

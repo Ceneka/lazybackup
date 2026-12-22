@@ -221,6 +221,32 @@ describe('restoreDefaultsFromSnapshot (contract C5)', () => {
     expect(
       snapshotDiffersFromConfig(snapshot, { ...baseConfig, enableVersioning: false })
     ).toBe(true);
+    expect(
+      snapshotDiffersFromConfig(snapshot, { ...baseConfig, preserveMetadata: true })
+    ).toBe(true);
+  });
+
+  test('preserveMetadata is snapshotted, parsed and used by restores', () => {
+    const snapshot = buildRestoreSnapshot({
+      ...baseConfig,
+      sourceKind: 'local',
+      serverId: null,
+      preserveMetadata: true,
+    });
+    expect(snapshot.preserveMetadata).toBe(true);
+    const parsed = parseRestoreSnapshot(JSON.stringify(snapshot));
+    expect(parsed?.preserveMetadata).toBe(true);
+    const effective = effectiveRestoreConfig(parsed, {
+      ...baseConfig,
+      sourceKind: 'local',
+      serverId: null,
+      preserveMetadata: false,
+    });
+    expect(effective.preserveMetadata).toBe(true);
+    // Older snapshots without the field default to false.
+    const legacy = { ...snapshot } as Record<string, unknown>;
+    delete legacy.preserveMetadata;
+    expect(parseRestoreSnapshot(legacy)?.preserveMetadata).toBe(false);
   });
 });
 

@@ -272,3 +272,78 @@ describe('transferServerToServer mode decisions', () => {
     expect(result.reason).toBe('source has no rsync');
   });
 });
+
+
+describe('transferServerToServer preserveMetadata', () => {
+  function sshWithVersion(output: string) {
+    return {
+      execCommand: async (command: string) =>
+        command.includes('rsync --version')
+          ? { code: 0, stdout: output, stderr: '' }
+          : { code: 0, stdout: '', stderr: '' },
+      putFile: async () => undefined,
+      dispose: () => {},
+    } as unknown as SshSession;
+  }
+  const goodVersion =
+    'rsync  version 3.2.8  protocol version 31\nCapabilities:\n  ACLs, xattrs, hardlinks';
+  const badVersion =
+    'rsync  version 3.0.9  protocol version 30\nCapabilities:\n  no ACLs, xattrs, hardlinks';
+
+  test('fails before probing when an endpoint rsync lacks ACLs', async () => {
+    const { deps, calls } = makeDeps();
+    deps.connectToServer = (async () => sshWithVersion(badVersion)) as S2sTransferDeps['connectToServer'];
+
+    await expect(
+      transferServerToServer({ ...transferOptions(), preserveMetadata: true }, deps)
+    ).rejects.toThrow(/preserveMetadata requires rsync.*does not support ACLs/);
+    expect(calls.probe).toBe(0);
+    expect(calls.direct).toBe(0);
+    expect(calls.pull).toBe(0);
+    expect(calls.push).toBe(0);
+  });
+
+  test('forwards preserveMetadata to the direct rsync after checking both remotes', async () => {
+    const { deps, calls } = makeDeps();
+    deps.connectToServer = (async () => sshWithVersion(goodVersion)) as S2sTransferDeps['connectToServer'];
+    let directOptions: Record<string, unknown> | null = null;
+    deps.directRsync = (async (options: Record<string, unknown>) => {
+      calls.direct += 1;
+      directOptions = options;
+      return { stdout: 'sent', stderr: '' };
+    }) as unknown as S2sTransferDeps['directRsync'];
+
+    const result = await transferServerToServer(
+      { ...transferOptions(), preserveMetadata: true },
+      deps
+    );
+    expect(result.mode).toBe('direct');
+    expect(directOptions?.preserveMetadata).toBe(true);
+  });
+
+  test('forwards preserveMetadata to both relay legs', async () => {
+    const { deps, calls } = makeDeps({
+      probeReachable: (async () => ({ ok: false, detail: 'unreachable' })) as unknown as S2sTransferDeps['probeReachable'],
+    });
+    deps.connectToServer = (async () => sshWithVersion(goodVersion)) as S2sTransferDeps['connectToServer'];
+    const seen: Array<Record<string, unknown>> = [];
+    deps.pullPath = (async (options: Record<string, unknown>) => {
+      calls.pull += 1;
+      seen.push(options);
+      return { stdout: '', stderr: '', method: 'rsync' };
+    }) as unknown as S2sTransferDeps['pullPath'];
+    deps.pushPath = (async (options: Record<string, unknown>) => {
+      calls.push += 1;
+      seen.push(options);
+      return { stdout: '', stderr: '', method: 'rsync' };
+    }) as unknown as S2sTransferDeps['pushPath'];
+
+    const result = await transferServerToServer(
+      { ...transferOptions(), preserveMetadata: true },
+      deps
+    );
+    expect(result.mode).toBe('relay');
+    expect(seen).toHaveLength(2);
+    expect(seen.every((options) => options.preserveMetadata === true)).toBe(true);
+  });
+});

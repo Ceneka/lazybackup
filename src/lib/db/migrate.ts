@@ -835,6 +835,15 @@ export async function runMigration() {
       );
     }
 
+    // --- backup fidelity: optional metadata preservation for plain path trees ---
+    const preserveInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const preserveColumns = preserveInfo.rows.map((row: any) => row.name);
+    if (!preserveColumns.includes('preserve_metadata')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN preserve_metadata INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+
     // --- remote-destination-storage: per-run artifact bytes at the destination ---
     // Lets server/S3/peer storage summaries come from history instead of a walk.
     const artifactSizeInfo = await db.run(sql`PRAGMA table_info(backup_history)`);

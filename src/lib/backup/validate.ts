@@ -23,6 +23,11 @@ import {
   listLocalDockerVolumes,
 } from '@/lib/docker/volumes';
 import { connectToServer, testServerBackupCapabilities } from '@/lib/ssh';
+import {
+  probeLocalRsyncCapabilities,
+  probeRemoteRsyncCapabilities,
+  rsyncMetadataCapabilityProblem,
+} from '@/lib/ssh/rsync';
 import { probeGnuRemoteTools } from '@/lib/backup/incremental-path-source';
 import { probeSourceCanReachDest } from '@/lib/ssh/ephemeral';
 import { CronJob } from 'cron';
@@ -956,6 +961,66 @@ export async function validateBackupConfig(
 
   // --- Destination probes ---
   await validateDestination(config, deps, checks);
+
+  // --- Optional metadata preservation (rsync ACLs/xattrs) ---
+  if (config.preserveMetadata) {
+    const issues: string[] = [];
+    const addIssue = (problem: string | null) => {
+      if (problem) issues.push(problem);
+    };
+    addIssue(
+      rsyncMetadataCapabilityProblem(
+        await probeLocalRsyncCapabilities(),
+        'the LazyBackup host'
+      )
+    );
+    const probeServer = async (
+      label: string,
+      server: NonNullable<BackupConfigWithEndpoints['server']> | null | undefined
+    ) => {
+      if (!server) return;
+      try {
+        const ssh = await deps.connectToServer(normalizeServer(server));
+        try {
+          addIssue(
+            rsyncMetadataCapabilityProblem(
+              await probeRemoteRsyncCapabilities(ssh),
+              `${label} ${server.name?.trim() || server.host}`
+            )
+          );
+        } finally {
+          ssh.dispose();
+        }
+      } catch (error) {
+        addIssue(
+          `could not probe rsync on ${label} ${server.name?.trim() || server.host}: ${
+            error instanceof Error ? error.message : 'connection failed'
+          }`
+        );
+      }
+    };
+    if (sourceKind === 'server') await probeServer('source server', config.server);
+    if (destinationKind === 'server') {
+      await probeServer('destination server', config.destinationServer);
+    }
+    if (issues.length > 0) {
+      push(
+        checks,
+        'preserve-metadata',
+        'Metadata preservation',
+        'fail',
+        `${issues.join('; ')}. Install/upgrade rsync with ACL and xattr support on both ends, or disable preserveMetadata.`
+      );
+    } else {
+      push(
+        checks,
+        'preserve-metadata',
+        'Metadata preservation',
+        'pass',
+        'rsync supports ACLs and xattrs on all endpoints'
+      );
+    }
+  }
 
   const ok = checks.every((c) => c.status !== 'fail');
   return { ok, checks };
