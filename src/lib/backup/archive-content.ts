@@ -20,7 +20,7 @@ import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { createGunzip } from 'zlib';
+import { createGunzip, createGzip } from 'zlib';
 import type { DedupArtifactSource } from './dedup-restore';
 import {
   archiveEntryEnd,
@@ -44,7 +44,11 @@ import {
 } from '@/lib/dedup/raw-sizes';
 import type { RawRangeReader } from '@/lib/dedup/materialize';
 import { tarMembers, type ParsedTarHeader } from '@/lib/dedup/tar-reader';
-import { TAR_BLOCK_SIZE } from '@/lib/dedup/tar-writer';
+import {
+  TAR_BLOCK_SIZE,
+  TAR_END_OF_ARCHIVE_BYTES,
+  buildRawTarHeaderBlocks,
+} from '@/lib/dedup/tar-writer';
 import { confineRelativePath } from './local-paths';
 import { restoreRequestError } from './restore-errors';
 
@@ -1281,6 +1285,195 @@ export async function readFileRange(
   } finally {
     await handle.close();
   }
+}
+
+/** Open a staged file by its exact index path bytes (non-UTF-8 safe). */
+export async function openStagedFileStream(
+  treeDir: string,
+  entry: ArchiveIndexEntry
+): Promise<Readable> {
+  const relBytes = entry.pathB64 ? archiveEntryPathBytes(entry) : undefined;
+  if (!relBytes) {
+    return createReadStream(relativeDest(treeDir, entry.path));
+  }
+  const dest = relativeDestFor(treeDir, entry.path, relBytes);
+  if (typeof dest === 'string') return createReadStream(dest);
+  const handle = await fs.open(dest, 'r');
+  const generator = async function* (): AsyncGenerator<Buffer, void, void> {
+    try {
+      for (;;) {
+        const chunk = Buffer.allocUnsafe(64 * 1024);
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+        if (bytesRead <= 0) return;
+        yield chunk.subarray(0, bytesRead);
+      }
+    } finally {
+      await handle.close().catch(() => {});
+    }
+  };
+  return Readable.from(generator());
+}
+
+/**
+ * Stream a tar.gz of selected archive entries directly from the index (exact
+ * raw names/link targets) using caller-supplied data streams for file bodies.
+ * Hard links are emitted as regular files with their target's content.
+ */
+export async function createArchiveSelectionTarGzStream(
+  params: Pick<BuildIndexParams, 'historyId' | 'artifactPath' | 'artifactSha256' | 'cacheRoot' | 'signal'>,
+  selection: readonly string[],
+  readData: (
+    entry: ArchiveIndexEntry
+  ) => Promise<{ stream: Readable; size: number }>
+): Promise<Readable> {
+  const expected = {
+    artifactPath: params.artifactPath,
+    artifactSha256: params.artifactSha256,
+  };
+  const signal = params.signal;
+  const findEntry = async (targetPath: string): Promise<ArchiveIndexEntry | null> => {
+    for await (const entry of scanArchiveIndex(params.historyId, expected, {
+      root: params.cacheRoot,
+    })) {
+      signal?.throwIfAborted();
+      if (entry.path === targetPath) return entry;
+    }
+    return null;
+  };
+  const generator = async function* (): AsyncGenerator<Buffer, void, void> {
+    const padding = (size: number): Buffer | null => {
+      const pad = (TAR_BLOCK_SIZE - (size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+      return pad > 0 ? Buffer.alloc(pad) : null;
+    };
+    for await (const entry of scanArchiveIndex(params.historyId, expected, {
+      root: params.cacheRoot,
+    })) {
+      signal?.throwIfAborted();
+      if (entry.path === '' || !isPathSelected(entry.path, selection)) continue;
+      const nameBytes = archiveEntryPathBytes(entry);
+      if (entry.type === 'dir') {
+        for (const block of buildRawTarHeaderBlocks({
+          nameBytes,
+          typeflag: '5',
+          linkBytes: null,
+          size: 0,
+          mode: entry.mode,
+          uid: 0,
+          gid: 0,
+          mtime: entry.mtime,
+          uname: '',
+          gname: '',
+        })) {
+          yield block;
+        }
+        continue;
+      }
+      if (entry.type === 'symlink') {
+        for (const block of buildRawTarHeaderBlocks({
+          nameBytes,
+          typeflag: '2',
+          linkBytes: archiveEntryLinkTargetBytes(entry),
+          size: 0,
+          mode: entry.mode,
+          uid: 0,
+          gid: 0,
+          mtime: entry.mtime,
+          uname: '',
+          gname: '',
+        })) {
+          yield block;
+        }
+        continue;
+      }
+      if (entry.type === 'hardlink') {
+        const targetPath = normalizeArchivePathBytes(
+          archiveEntryLinkTargetBytes(entry)
+        ).toString('utf8');
+        const target = await findEntry(targetPath);
+        if (!target || target.type !== 'file') continue;
+        for (const block of buildRawTarHeaderBlocks({
+          nameBytes,
+          typeflag: '0',
+          linkBytes: null,
+          size: target.size,
+          mode: entry.mode,
+          uid: 0,
+          gid: 0,
+          mtime: entry.mtime,
+          uname: '',
+          gname: '',
+        })) {
+          yield block;
+        }
+        if (target.size > 0) {
+          const data = await readData(target);
+          let written = 0;
+          for await (const chunk of data.stream) {
+            signal?.throwIfAborted();
+            const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            const take = Math.min(piece.length, target.size - written);
+            if (take > 0) {
+              yield piece.subarray(0, take);
+              written += take;
+            }
+            if (written >= target.size) break;
+          }
+          if (written !== target.size) {
+            throw new Error(
+              `Archive data for ${target.path} is shorter than its index size (${written}/${target.size})`
+            );
+          }
+        }
+        const pad = padding(target.size);
+        if (pad) yield pad;
+        continue;
+      }
+      if (entry.type !== 'file') continue;
+      for (const block of buildRawTarHeaderBlocks({
+        nameBytes,
+        typeflag: '0',
+        linkBytes: null,
+        size: entry.size,
+        mode: entry.mode,
+        uid: 0,
+        gid: 0,
+        mtime: entry.mtime,
+        uname: '',
+        gname: '',
+      })) {
+        yield block;
+      }
+      if (entry.size > 0) {
+        const data = await readData(entry);
+        let written = 0;
+        for await (const chunk of data.stream) {
+          signal?.throwIfAborted();
+          const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          const take = Math.min(piece.length, entry.size - written);
+          if (take > 0) {
+            yield piece.subarray(0, take);
+            written += take;
+          }
+          if (written >= entry.size) break;
+        }
+        if (written !== entry.size) {
+          throw new Error(
+            `Archive data for ${entry.path} is shorter than its index size (${written}/${entry.size})`
+          );
+        }
+      }
+      const pad = padding(entry.size);
+      if (pad) yield pad;
+    }
+    yield Buffer.alloc(TAR_END_OF_ARCHIVE_BYTES);
+  };
+  const gzip = createGzip();
+  void pipeline(Readable.from(generator()), gzip).catch((error: unknown) => {
+    if (!gzip.destroyed) {
+      gzip.destroy(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+  return gzip;
 }
 
 /** Exposed for callers that need the raw entry range end (data + padding). */

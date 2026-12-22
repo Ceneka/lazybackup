@@ -3,8 +3,6 @@
  * streams selected files or a tar.gz download. Archive indexes are built in
  * the background (one job per history id, cancelable) and cached locally.
  */
-import { pack } from 'tar-stream';
-import { createGzip } from 'zlib';
 import { createReadStream } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
@@ -30,10 +28,10 @@ import {
   buildArchiveIndexFromHandle,
   collectNeededChunkIndicesForSelection,
   computeNeededChunkIndicesForRanges,
-  isPathSelected,
+  createArchiveSelectionTarGzStream,
   normalizeSelectionPaths,
   openArchiveRawRangeSource,
-  stageArchiveSelectionFromRawRanges,
+  openStagedFileStream,
   stageArchiveSelectionSequential,
   stageArchiveSelectionWithHandle,
   validateArchiveSelection,
@@ -53,7 +51,6 @@ import {
   searchTree,
   statTreeEntry,
   validateTreeSelection,
-  writeTarPackEntry,
   type TreeEntry,
   type TreeLocation,
 } from './tree-files';
@@ -1048,8 +1045,7 @@ async function openArchiveSingleFile(
       mode: 'path',
       signal,
     });
-    const stagedPath = path.join(staged.treeDir, ...entry.path.split('/'));
-    const stream = createReadStream(stagedPath);
+    const stream = await openStagedFileStream(staged.treeDir, entry);
     return {
       stream: attachCleanup(stream, async () => {
         await fs.rm(staged.treeDir, { recursive: true, force: true }).catch(() => {});
@@ -1094,75 +1090,30 @@ async function openArchiveSelectionTarGz(
     signal,
     neededChunkIndices ? { neededChunkIndices } : undefined
   );
+  const expected = { artifactPath: ctx.artifactPath, artifactSha256: ctx.artifactSha256 };
   try {
     if (handle.kind === 'dedup') {
       const raw = await openArchiveRawRangeSource(handle, { signal });
-      const expected = { artifactPath: ctx.artifactPath, artifactSha256: ctx.artifactSha256 };
-      const packer = pack();
-      const gzip = createGzip();
-      packer.pipe(gzip);
-      void (async () => {
-        try {
-          for await (const entry of scanArchiveIndex(ctx.historyId, expected)) {
-            signal?.throwIfAborted();
-            if (entry.path === '' || !isPathSelected(entry.path, selection)) continue;
-            if (entry.type === 'dir') {
-              await writeTarPackEntry(packer, {
-                name: entry.path,
-                type: 'directory',
-                size: 0,
-                mode: entry.mode,
-                mtime: entry.mtime,
-              });
-            } else if (entry.type === 'symlink') {
-              await writeTarPackEntry(packer, {
-                name: entry.path,
-                type: 'symlink',
-                size: 0,
-                mode: entry.mode,
-                mtime: entry.mtime,
-                linkname: archiveEntryLinkTargetBytes(entry).toString('utf8'),
-              });
-            } else if (entry.type === 'hardlink') {
-              const targetPath = archiveEntryLinkTargetBytes(entry).toString('utf8');
-              const target = await findArchiveEntryByPath(ctx, targetPath, signal);
-              if (!target || target.type !== 'file') continue;
-              await writeTarPackEntry(
-                packer,
-                {
-                  name: entry.path,
-                  type: 'file',
-                  size: target.size,
-                  mode: entry.mode,
-                  mtime: entry.mtime,
-                },
-                raw.read(target.dataStart, target.size, signal)
-              );
-            } else if (entry.type === 'file') {
-              await writeTarPackEntry(
-                packer,
-                {
-                  name: entry.path,
-                  type: 'file',
-                  size: entry.size,
-                  mode: entry.mode,
-                  mtime: entry.mtime,
-                },
-                raw.read(entry.dataStart, entry.size, signal)
-              );
-            }
-          }
-          packer.finalize();
-        } catch (error) {
-          packer.destroy(error instanceof Error ? error : new Error(String(error)));
-        }
-      })();
-      return attachCleanup(gzip, async () => {
+      const stream = await createArchiveSelectionTarGzStream(
+        {
+          historyId: ctx.historyId,
+          artifactPath: ctx.artifactPath,
+          artifactSha256: ctx.artifactSha256,
+          signal,
+        },
+        selection,
+        async (entry) => ({
+          stream: raw.read(entry.dataStart, entry.size, signal),
+          size: entry.size,
+        })
+      );
+      return attachCleanup(stream, async () => {
         await raw.close().catch(() => {});
         await handle.cleanup().catch(() => {});
       });
     }
-    // Non-dedup: one filtered pass to a staged tree, then stream a tar.gz of it.
+    // Non-dedup: one filtered pass to a staged tree, then stream a tar.gz from
+    // the index using the staged files (exact raw names preserved).
     const staged = await stageArchiveSelectionSequential(handle, {
       historyId: ctx.historyId,
       artifactPath: ctx.artifactPath,
@@ -1173,10 +1124,18 @@ async function openArchiveSelectionTarGz(
       mode: 'path',
       signal,
     });
-    const stream = await createTreeTarGzStream(
-      { kind: 'local', root: staged.treeDir },
-      [''],
-      signal
+    const stream = await createArchiveSelectionTarGzStream(
+      {
+        historyId: ctx.historyId,
+        artifactPath: ctx.artifactPath,
+        artifactSha256: ctx.artifactSha256,
+        signal,
+      },
+      selection,
+      async (entry) => ({
+        stream: await openStagedFileStream(staged.treeDir, entry),
+        size: entry.size,
+      })
     );
     return attachCleanup(stream, async () => {
       await fs.rm(staged.treeDir, { recursive: true, force: true }).catch(() => {});

@@ -530,6 +530,7 @@ describe('file browser + selective restore for a deduplicated archive', () => {
     const rawName = Buffer.concat([Buffer.from('bad-'), Buffer.from([0xff]), Buffer.from('.txt')]);
     const rawPath = Buffer.concat([Buffer.from(`${appDir}/`, 'utf8'), rawName]);
     await fs.writeFile(rawPath, 'raw-bytes-name\n');
+    await fs.writeFile(path.join(appDir, 'plain.txt'), 'plain\n');
     const tarPath = path.join(caseDir, 'app.tar.gz');
     await execFileAsync('tar', ['-czf', tarPath, '-C', sourceDir, 'app']);
     const destDir = path.join(caseDir, 'dest');
@@ -569,6 +570,20 @@ describe('file browser + selective restore for a deduplicated archive', () => {
     expect(names.map((name) => name.toString('hex'))).toContain(rawName.toString('hex'));
     const restoredPath = Buffer.concat([Buffer.from(`${targetDir}/`, 'utf8'), rawName]);
     expect((await fs.readFile(restoredPath)).toString()).toBe('raw-bytes-name\n');
+
+    // Folder/multi-selection tar.gz download preserves the raw member name too.
+    const archiveDownload = await downloadHistoryFiles('h-nonutf8', [entry.path, 'plain.txt']);
+    expect(archiveDownload.status).toBe('ready');
+    if (archiveDownload.status !== 'ready') return;
+    const downloadTar = path.join(caseDir, 'nonutf8-download.tar.gz');
+    await fs.writeFile(downloadTar, await streamToBuffer(archiveDownload.stream));
+    const extracted = path.join(caseDir, 'nonutf8-download-extract');
+    await fs.mkdir(extracted, { recursive: true });
+    await execFileAsync('tar', ['-xzf', downloadTar, '-C', extracted]);
+    const downloadedNames = await fs.readdir(extracted, { encoding: 'buffer' });
+    expect(downloadedNames.map((name) => name.toString('hex'))).toContain(
+      rawName.toString('hex')
+    );
   });
 
   test('encrypted dedup archive works through the vault and rejects corrupt chunks before writing', async () => {
