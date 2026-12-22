@@ -11,62 +11,95 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+
 ### Added
 
-- **Restore tests** — prove a backup actually restores, manually or on a schedule. A restore test picks the latest successful run (or a chosen `historyId`), restores it to a disposable target and reports a plain summary: database dumps load into a network-less temporary Docker container (temporary password, no ports/bind mounts, image from the source container when the test runs on that host or the dump's version header, override with `restoreTestImage`; free Docker-host disk space is checked before loading), SQLite snapshots run `PRAGMA integrity_check`, volume/path/Git archives extract to a temp dir and are compared with the archive listing (`git fsck` for Git), and path trees are counted, sampled and compared leniently with the run's stats (mirror extras and skipped symlinks are tolerated; file retention skips count checks). It never writes to the source, destination, database or volume, cleans up on success/failure/cancel/timeout, and removes containers left by a crash (only those labeled for this instance) at startup (in the background) and in maintenance. Enable a per-backup interval in the form, page or API (`restoreTestIntervalDays`, `restoreTestImage`; not for Bro Space peer destinations), run `POST /api/backups/:id/restore-test` or MCP `test_restore` (waits by default, `wait:false`), watch/cancel it on the backup page, and receive a one-per-streak `backup.restore_test_failed` webhook. Only real restore failures are `failed`; "no Docker / missing or unpullable image / missing extension / OOM / container start failure / not enough temp or Docker disk space / 2-hour timeout / peer unsupported / a backup changing the artifact during the test" is reported as **unavailable**, not a damaged backup, and shown in Status. A restore test skips retention/GC of a concurrent backup run (the next run applies it) and only an `ok` test satisfies the schedule (unavailable/failed retry after 24 h). A recent successful test satisfies the 90-day restore confidence warning.
-- **Browse files and selective restore** — open **Browse files** on a successful path or Docker volume run in History to explore folders, search, download individual files or a tar.gz selection (always plaintext, even for encrypted backups), and restore only selected files/folders with **Restore selected…** (relative paths preserved under the target; only selected entries are overwritten and nothing else is deleted). Works for local, SSH, S3 and Bro Space destinations, including deduplicated and encrypted backups: deduplicated runs index members in a local disposable cache and read only the chunks covering the selected files, while plain `.tar.gz` archives are filtered in one verified pass. Selective restores prepare a filtered archive with the original member metadata (owners, modes, times, hard links materialized when their target is not selected) and keep the destination root/parent mode and mtime intact; path trees restore with rsync `--files-from` (and snapshot `preserveMetadata` when enabled). SSH browsing and downloads reject symlink path components and fetch a folder selection as one bounded remote tar stream; the UI download checks readiness first and uses a native browser download (no in-memory Blob). New REST routes `GET /api/history/:id/files` and `GET /api/history/:id/files/download` (`?check=1` for JSON validation), `includePaths` on `POST /api/history/:id/restore`, and MCP `list_backup_files` / `includePaths` in `restore_history`; `read_only` tokens get 403 on file listing/download and do not see `list_backup_files`. See [Browse files and selective restore](./docs/selective-restore.md).
-- **MySQL/MariaDB scheduled events in dumps** — before a dump LazyBackup probes `SHOW EVENTS` with the same client and credentials; when it works it adds `--events`, and when the user lacks the EVENT privilege the dump still runs without events and logs one `WARNING` with the `GRANT EVENT` needed. The restore `DEFINER` filter already covers event dumps.
-- **Per-backup metadata preservation for path backups** (`preserveMetadata`, off by default) — adds rsync `-H -A -X -S --numeric-ids` to plain path backups between local and SSH server endpoints (local, pull, push, server→server direct/relay, path linked copies and restores from the run snapshot) so hard links, ACLs, extended attributes, sparse files and numeric ids survive. Valid only without dedup/encryption and not on linked copies (they inherit their parent); incompatible saves are rejected with a clear error. Runs fail with an actionable message when rsync on either end lacks ACL/xattr support or would fall back to scp, and Validate reports the missing capability.
-- **`restore.failed` failure webhook** — failed restore jobs (HTTP or MCP) send the configured failure webhook with `event: "restore.failed"`, `restoreId`/`{{restoreId}}`, `restoreTarget`/`{{restoreTarget}}` and title `Restore failed`. User cancels, pending Bro recalls/waiting and pre-job 4xx validations stay silent; restores interrupted by a restart notify once on startup. Fire-and-forget, so a broken webhook never changes a restore's result.
-- **Verify and repair deduplicated storage** — verify deduplicated backups in the background from the backup page, MCP (`verify_backup`, `repair_backup`, `get_verification`) or the API. A quick check confirms manifests, indexes and chunk locations; a deep check also reads every pack and verifies every chunk. Checks can be scheduled (quick weekly by default, deep opt-in under Settings → Data & maintenance), cancelled, send the failure webhook once per new set of problems, show in Status, metrics and History (Damaged badge), and run automatically after a backup when damaged runs exist. **Repair** salvages healthy chunks from damaged packs and drops damaged indexes so the next backup re-uploads missing data; it does not invent data. Both work on local, SSH, S3 and Bro Space (the friend checks its own disk; its app must be updated).
-- **Upload verification for deduplicated S3 and SSH stores** — S3 pack/index/manifest uploads are now HEAD-checked for size even when the provider accepts the checksum header (write-only credentials that cannot HEAD are tolerated), and SSH uploads verify the temp file's byte size and (when the remote has `sha256sum` or `shasum -a 256`) its SHA-256 before the atomic rename, so a truncated or corrupted upload fails the run before the manifest is written. Local pack/index/manifest writes also sync the parent directory after the atomic rename.
+- **Restore tests** — prove that a backup restores, by hand or on a schedule
+  per backup. A test restores the latest run into something disposable (a
+  temporary Docker container without network for databases, a temp folder for
+  files, volumes, Git and SQLite), checks the result and cleans up; it never
+  touches your data. A failed test sends one `backup.restore_test_failed`
+  webhook; when the test cannot run (no Docker, no space, a missing image) it
+  is reported as **unavailable**, not as a damaged backup. Also in the API and
+  MCP (`test_restore`). Not available for Bro Space destinations.
+- **Browse files and restore only what you need** — open **Browse files** on a
+  folder or Docker volume run in History to explore, search, download files, or
+  restore only the selected ones. Nothing else in the target is changed or
+  deleted. Works with local, SSH, S3 and Bro Space destinations, including
+  deduplicated and encrypted backups. See
+  [Browse files and selective restore](./docs/selective-restore.md).
+- **Verify and repair deduplicated storage** — a quick check confirms that
+  every chunk is where it should be; a deep check reads and verifies all of
+  them. Quick checks run weekly by default, deep checks are opt-in, and new
+  problems send the failure webhook once and mark the affected runs
+  **Damaged**. **Repair** saves the healthy chunks so the next backup uploads
+  the missing ones again. On Bro Space your friend's app checks its own disk
+  and needs this version too. See the [trust model](./docs/dedup-trust.md).
+- **Preserve all file metadata** — an optional setting for plain folder backups
+  between local and SSH endpoints that keeps hard links, ACLs, extended
+  attributes, sparse files and numeric owners. **Validate** says when rsync on
+  either side cannot do it. Not compatible with deduplication or encryption.
+- **Failed restore alerts** — the failure webhook also sends `restore.failed`,
+  including for a restore interrupted by a restart. Cancelled restores stay
+  silent.
+- **MySQL and MariaDB scheduled events** — dumps include them when the user has
+  the `EVENT` privilege; without it the dump still runs and the log says which
+  `GRANT` is missing.
 
-### Changed
+### Fixed
 
-- **Clearer database dump limits** — PostgreSQL dumps use `--no-owner --no-acl` and do not include ownership/privileges/ACLs, roles or cluster-global objects; MySQL/MariaDB dumps include scheduled events only when `SHOW EVENTS` succeeds (otherwise one warning names the needed `GRANT EVENT`).
-- **Docs: restore an instance by hand** — `docs/install.md` now has tested,
-  step-by-step instructions for rebuilding LazyBackup from a downloaded instance
-  archive. The old text left out moving the previous `data.db-wal`/`data.db-shm`
-  files away, which could bring the instance back empty. The docs also list the
-  extra privileges MySQL 8 needs for dumps and restores.
-- **Docs: instance recovery from a friend** — `docs/features.md`, `docs/usage.md` and `docs/bro-space.md` now document the `lbrk1.` recovery kit and `/recover` flow (fresh install, friend's running LazyBro at the same address, archive fetch and passphrase, staged database swap on restart, and its limits) alongside manual instance restore.
-- **Deduplicated Docker volume and database backups no longer need temp space for the whole archive** — the dump or volume tar is streamed straight into the chunk store, so the host only needs room for a couple of ~16 MiB packs instead of the full compressed archive in `/tmp` (local destinations had lost their direct write when dedup became the default). When `/tmp` clearly has room, the archive is still staged first so the dump finishes faster; each run logs which mode it used, and `DEDUP_ARCHIVE_STAGING=stream|stage` forces one.
-- **Deduplicated Git backups no longer build a temporary archive** — the updated mirror is streamed straight into the chunk store and files that did not change since the last run (old packfiles) are reused without being read, so a run needs only a couple of ~16 MiB packs of temp space. Restores and downloads are unchanged. The first deduplicated Git run after upgrading uploads most of the repository again once (the chunking format changes); older backups stay restorable. If the mirror changes while it is being read, the run fails instead of storing an inconsistent copy.
-- **Deduplicated folder backups no longer stage a copy when the incremental listing is unavailable** — sources without GNU find/tar (BusyBox, BSD), single files, folders with non-UTF-8 file names or very large listings now stream one plain `tar` from the source (compressed on the wire when the source has gzip) straight into the chunk store, instead of copying the whole folder to `/tmp` and building a temporary archive. Such runs still read and send every file, but need only a couple of ~16 MiB packs of temp space; file names (including non-UTF-8 ones) are kept byte for byte, hard links are stored as regular files, and unchanged files reuse the same chunks as incremental runs. A single file on an SSH source, which previously failed in this mode, now works.
-- **Restoring and downloading deduplicated backups no longer needs temp space for the whole archive** — database and Docker volume restores read the archive straight from the chunk store: one full verification pass first (every chunk, the total size and the content hash), and only then the load or extract, so a damaged backup never touches the target. SQLite restores need a single pass (the restored file is only renamed into place when its size matches). Downloads stream the archive to the browser (encrypted backups are re-encrypted on the fly to `<archive>.age`; a failure mid-download breaks the download instead of producing a truncated file that looks complete), and a linked copy of a deduplicated backup into another deduplicated destination streams straight from one chunk store into the other. When `/tmp` clearly has room the archive is still staged first (one read of the chunk store instead of two); each restore or download logs which mode it used, and the same `DEDUP_ARCHIVE_STAGING=stream|stage` setting forces one.
-- **Restoring deduplicated folder and Git backups no longer needs temp space for the archive and its extracted copy** — a folder restore reads the backup twice straight from the chunk store: a full safety check first, then a tar stream into the target (this host, an SSH server or S3), with no archive or extracted tree in `/tmp`. A new target folder is written next to its final path and only renamed into place once the whole backup arrived, so a failed restore leaves nothing behind; restoring over an existing folder merges into it as before (and says so if it fails halfway). Single-file backups still land on the exact target path, and hard links are now kept as hard links. Git mirror restores stream the same way, and Git restores onto an SSH server (deduplicated or not) now stream the archive over SSH instead of uploading it to the server's `/tmp` first. When `/tmp` clearly has room for the archive and its extracted copy, the previous staged restore is used; `DEDUP_ARCHIVE_STAGING=stream|stage` forces one.
-- **Incremental deduplicated backups from S3** — a deduplicated folder backup from an S3 prefix now lists the prefix, reuses objects whose size, ETag and modification time did not change, and streams only new or changed objects into the chunk store, instead of downloading the whole prefix to `/tmp` and building a temporary archive. Objects deleted or changed while the run reads them are skipped or warned about and picked up next run. Exclude patterns now follow the same rules as local and SSH folder backups. Restores are unchanged; the first run after upgrading reads every object once.
-- **Deduplicated backups to S3 and SSH no longer re-download every pack index on each run** — LazyBackup now keeps a local copy of the destination's chunk indexes (about 0.1% of the deduplicated data, under the instance data folder), so backups, chunk cleanup and restores download only indexes that are new since the last run instead of one request per pack every time. Chunk cleanup after each run also no longer downloads every retained manifest: it keeps their chunk lists locally and downloads only the new run's manifest. The cache checks itself against the destination listing and repairs a damaged entry by re-reading it; each run logs how many indexes and manifests came from the cache. `DEDUP_INDEX_CACHE=off` turns it off and `DEDUP_INDEX_CACHE_DIR` moves it.
-- **Incremental deduplicated backups stay incremental for very large folders, with little memory** — the local catalog that lets a run skip unchanged files is read and written as a stream (compact binary chunk refs, one line per file) instead of one big JSON document, so it has no size ceiling below the per-archive chunk limit (about 4 million chunks) and a run keeps only the compact refs of the files it reuses in memory: a folder with a million files and four million chunks plans in a few seconds within a few hundred MB, where the JSON catalog stopped being written past roughly 1.5 million chunks and every later run then read every file again. Folder backups that already ran incrementally on v0.9.1 read every file once more on their first run after upgrading, while the new catalog replaces the old one.
-- **Deduplicated backups, restores and chunk cleanup use much less memory on large destinations** — LazyBackup now keeps chunk ids in compact binary tables (about 55 bytes per chunk instead of several hundred), so a destination with millions of chunks needs hundreds of MB instead of gigabytes during a backup, a restore or the chunk cleanup that runs after every backup. Scanning pack indexes is also faster. Nothing changes on disk.
-- **Smarter low-disk-space warnings, and runs that cannot fit no longer start** — a run that is certain to fill the disk is now refused before it starts (before pre-backup commands), with one message saying which disk, how much is free versus needed and how to fix it: when a whole archive must be written on this host (staged in the temp dir, or a non-deduplicated archive at a local destination, both added up when they share a disk) and the disk has less free space than the last run's archive. Deduplicated destinations, streaming runs, folder mirrors, SQLite snapshots and first runs never abort, a scheduled run that was refused is still retried, archive linked copies are checked too, and `DISK_PREFLIGHT=warn` keeps the old warning-only behaviour. The `Low disk space:` line in a run's log now depends on what the run actually writes. Deduplicated runs that stream only warn when the temp dir has less than 256 MB free (instead of twice the whole dump), runs that never write there (plain folder rsync, dumps written in place to a local destination) no longer warn about it, and a local destination is checked against the new data the last run added (new deduplicated packs, or changed files for folder mirrors) instead of twice the whole backup. When the temp dir and the destination share a disk, one line reports what both need. Each line says what the space is for and how to fix it, for example by pointing `TMPDIR` at a larger disk (now documented, including for Docker). SQLite backups from an SSH server put their temporary snapshot in that server's `TMPDIR` (default `/tmp`) and warn in the log when it looks smaller than the database.
-- **LazyBro binaries are compiled ahead of time with Bun 1.5** — the released
-  command-line binaries and the desktop app's bundled agent now use Bun's AOT
-  compiler with `--trim` instead of a JIT build (for example Linux x64 drops
-  from ~105 MiB to ~57 MiB and starts in ~16 ms instead of ~95 ms). The
-  binaries no longer read a `.env` file from the folder they are started in; set
-  `LAZYBRO_*` variables in the environment instead. Each platform builds on its own native runner; LazyBackup,
-  its Docker image and the other CI jobs stay on Bun 1.4.5.
+- **Restoring a folder backup whose source was a single file** — it failed with
+  rsync `Not a directory`; the file now lands on the exact target path.
+- **Chunk cleanup could copy a corrupt chunk into a new pack** — chunks are now
+  verified before they are moved, and a damaged one stops the repack with the
+  old packs untouched. Run a deep **Verify** to check existing backups.
+- **Truncated uploads are caught before a run succeeds** — deduplicated uploads
+  to S3 and SSH destinations are checked for size, and for SHA-256 when the
+  server has the tools.
+- **A killed restore left a hidden folder next to its target** — the
+  half-extracted `.<name>.lazybackup-restore-*` folder is removed at the next
+  start (targets on this host).
 
 ### Security
 
 - **Database contents no longer end up in run logs** — a native PostgreSQL,
-  MySQL or MariaDB dump of a database on the LazyBackup host copied the dump
-  itself into the run log. Anyone who could open History could read it,
-  including `read_only` API tokens. Remote servers, `docker exec` dumps and
-  SQLite were not affected. Upgrading also removes the data from logs already
-  stored. Snapshots of the old database (`data.db.pre-*`) and earlier instance
-  backups may still contain it; delete the ones you do not need.
+  MySQL or MariaDB dump of a database backed up directly from the LazyBackup
+  host copied the dump itself into the run log. Anyone who could open History
+  could read it, including `read_only` API tokens. Remote servers,
+  `docker exec` dumps and SQLite were not affected. Upgrading also removes the
+  data from logs already stored. Snapshots of the old database
+  (`data.db.pre-*`) and earlier instance backups may still contain it; delete
+  the ones you do not need.
 
-### Fixed
+### Changed
 
-- **A killed restore left a hidden folder next to its target** — if LazyBackup
-  was stopped by force in the middle of a folder restore on this host, the
-  half-extracted `.<name>.lazybackup-restore-*` folder stayed forever. It is now
-  removed at the next start.
-- **Selective restore could damage destination permissions/ownership or follow SSH symlinks** — selective restores of files and Docker volumes now apply a filtered tar that preserves uid/gid/mode/mtime and leaves the destination root and existing parent directories untouched (and restores the volume root/parents after extraction); hard links whose target is not selected become regular files with the target's content and metadata. SSH tree browsing, downloads and restores reject symlink path components, folder downloads use one remote tar stream instead of one exec per file, and S3-staged tree files use 0644/0755 instead of 0600. Destination metadata, index binding/removal (400 for removed runs, in-flight index cancellation) and multi-GB offset precision are covered by tests.
-- **Chunk cleanup could copy a corrupt chunk into a new pack** — before moving a chunk into a repacked pack, LazyBackup now verifies it; if the chunk is damaged the repack stops and the old packs stay untouched, instead of storing the bad chunk under a fresh valid pack hash. Run a deep Verify and Repair to salvage the healthy chunks.
-- **Restoring a folder backup whose source was a single file** no longer fails with rsync `Not a directory`: the file is written to the exact target path (its parent folder is created, an existing folder at that path is refused). Restores to S3 upload the file as the object at the target key.
+- **Deduplicated backups and restores need almost no temp space** — databases,
+  Docker volumes, Git mirrors and folders stream straight into the chunk store
+  and back out of it, so `/tmp` needs room for a couple of ~16 MiB packs instead
+  of the whole archive. Every restore verifies the complete backup before it
+  touches the target. When `/tmp` clearly has room the faster staged mode is
+  used; `DEDUP_ARCHIVE_STAGING=stream|stage` forces one.
+- **Incremental deduplicated backups from S3 and Git** — only new or changed
+  objects and pack files are read. The first run of each deduplicated Git, S3
+  and folder backup after upgrading reads everything once.
+- **Less traffic and memory on large deduplicated destinations** — pack indexes
+  and manifests on S3 and SSH are cached locally and downloaded once
+  (`DEDUP_INDEX_CACHE=off` disables it), and chunk lists use a fraction of the
+  memory, so folders with millions of files stay incremental.
+- **Runs that cannot fit no longer start** — when a whole archive has to be
+  written on this host and the disk has less free space than the last one
+  needed, the run stops before touching anything and says which disk and how to
+  fix it. `DISK_PREFLIGHT=warn` keeps the old warning. Low-space warnings now
+  match what each run really writes.
+- **Smaller, faster LazyBro binaries** — compiled ahead of time with Bun 1.5
+  (Linux x64 drops from ~105 MiB to ~57 MiB). They no longer read a `.env` file
+  from the folder they start in; set `LAZYBRO_*` variables in the environment.
+- **Tested instructions to restore an instance** — the docs now cover the Bro
+  Space recovery kit (`/recover`) and a step-by-step manual restore. The old
+  manual steps could bring the instance back empty. They also list what a
+  PostgreSQL dump leaves out (owners, privileges, roles) and the extra
+  privileges MySQL 8 needs.
 
 ## [0.9.1] - 2026-12-19
 
@@ -1155,7 +1188,7 @@ optional `remote_exec`.
    ignored) and opens a GitHub Release from that changelog section. Landing
    `/changelog` syncs on the next landing build.
 
-[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.10.0...HEAD
 [0.2.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.0
 [0.2.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.1
 [0.2.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.2
@@ -1179,3 +1212,4 @@ optional `remote_exec`.
 [0.8.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.8.1
 [0.9.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.9.0
 [0.9.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.9.1
+[0.10.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.10.0

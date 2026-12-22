@@ -26,21 +26,22 @@ export type ReleaseHighlights = {
 };
 
 export const lazybackupHighlights: ReleaseHighlights = {
-  version: "0.9.1",
-  label: "incremental dedup · dedup on by default",
+  version: "0.10.0",
+  label: "restore tests · selective restore",
   items: [
-    "Incremental deduplicated folder backups",
-    "Deduplication on by default",
-    "Clearer SCP fallback errors",
-    "Gentler rsync-less transfers",
+    "Automatic restore tests",
+    "Browse files and restore only what you need",
+    "Verify and repair deduplicated storage",
+    "Backups and restores without big temp files",
+    "Hard links, ACLs and owners preserved",
   ],
   summary:
-    "incremental deduplicated folder backups that read only new or changed files, deduplicated storage on by default for new archive, S3 and Bro Space backups, and clearer, gentler transfers from servers without rsync",
+    "restore tests that prove a backup works, browsing a backup to restore only the files you need, verification and repair of deduplicated storage, and deduplicated backups and restores that barely use temp space",
   post: null,
 };
 
 export const lazybroHighlights: ReleaseHighlights = {
-  version: "0.9.1",
+  version: "0.10.0",
   label: "desktop app · back up your own folders",
   items: [
     "Desktop app with tray",

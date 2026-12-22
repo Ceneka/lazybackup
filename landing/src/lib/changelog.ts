@@ -24,6 +24,50 @@ export const changelogEntries: readonly ChangelogEntry[] = [
     "sections": []
   },
   {
+    "id": "0-10-0",
+    "title": "0.10.0",
+    "date": "2026-12-22",
+    "sections": [
+      {
+        "heading": "Added",
+        "items": [
+          "Restore tests — prove that a backup restores, by hand or on a schedule per backup. A test restores the latest run into something disposable (a temporary Docker container without network for databases, a temp folder for files, volumes, Git and SQLite), checks the result and cleans up; it never touches your data. A failed test sends one backup.restore_test_failed webhook; when the test cannot run (no Docker, no space, a missing image) it is reported as unavailable, not as a damaged backup. Also in the API and MCP (test_restore). Not available for Bro Space destinations.",
+          "Browse files and restore only what you need — open Browse files on a folder or Docker volume run in History to explore, search, download files, or restore only the selected ones. Nothing else in the target is changed or deleted. Works with local, SSH, S3 and Bro Space destinations, including deduplicated and encrypted backups. See Browse files and selective restore.",
+          "Verify and repair deduplicated storage — a quick check confirms that every chunk is where it should be; a deep check reads and verifies all of them. Quick checks run weekly by default, deep checks are opt-in, and new problems send the failure webhook once and mark the affected runs Damaged. Repair saves the healthy chunks so the next backup uploads the missing ones again. On Bro Space your friend's app checks its own disk and needs this version too. See the trust model.",
+          "Preserve all file metadata — an optional setting for plain folder backups between local and SSH endpoints that keeps hard links, ACLs, extended attributes, sparse files and numeric owners. Validate says when rsync on either side cannot do it. Not compatible with deduplication or encryption.",
+          "Failed restore alerts — the failure webhook also sends restore.failed, including for a restore interrupted by a restart. Cancelled restores stay silent.",
+          "MySQL and MariaDB scheduled events — dumps include them when the user has the EVENT privilege; without it the dump still runs and the log says which GRANT is missing."
+        ]
+      },
+      {
+        "heading": "Fixed",
+        "items": [
+          "Restoring a folder backup whose source was a single file — it failed with rsync Not a directory; the file now lands on the exact target path.",
+          "Chunk cleanup could copy a corrupt chunk into a new pack — chunks are now verified before they are moved, and a damaged one stops the repack with the old packs untouched. Run a deep Verify to check existing backups.",
+          "Truncated uploads are caught before a run succeeds — deduplicated uploads to S3 and SSH destinations are checked for size, and for SHA-256 when the server has the tools.",
+          "A killed restore left a hidden folder next to its target — the half-extracted .<name>.lazybackup-restore-* folder is removed at the next start (targets on this host)."
+        ]
+      },
+      {
+        "heading": "Security",
+        "items": [
+          "Database contents no longer end up in run logs — a native PostgreSQL, MySQL or MariaDB dump of a database backed up directly from the LazyBackup host copied the dump itself into the run log. Anyone who could open History could read it, including read_only API tokens. Remote servers, docker exec dumps and SQLite were not affected. Upgrading also removes the data from logs already stored. Snapshots of the old database (data.db.pre-*) and earlier instance backups may still contain it; delete the ones you do not need."
+        ]
+      },
+      {
+        "heading": "Changed",
+        "items": [
+          "Deduplicated backups and restores need almost no temp space — databases, Docker volumes, Git mirrors and folders stream straight into the chunk store and back out of it, so /tmp needs room for a couple of ~16 MiB packs instead of the whole archive. Every restore verifies the complete backup before it touches the target. When /tmp clearly has room the faster staged mode is used; DEDUP_ARCHIVE_STAGING=stream|stage forces one.",
+          "Incremental deduplicated backups from S3 and Git — only new or changed objects and pack files are read. The first run of each deduplicated Git, S3 and folder backup after upgrading reads everything once.",
+          "Less traffic and memory on large deduplicated destinations — pack indexes and manifests on S3 and SSH are cached locally and downloaded once (DEDUP_INDEX_CACHE=off disables it), and chunk lists use a fraction of the memory, so folders with millions of files stay incremental.",
+          "Runs that cannot fit no longer start — when a whole archive has to be written on this host and the disk has less free space than the last one needed, the run stops before touching anything and says which disk and how to fix it. DISK_PREFLIGHT=warn keeps the old warning. Low-space warnings now match what each run really writes.",
+          "Smaller, faster LazyBro binaries — compiled ahead of time with Bun 1.5 (Linux x64 drops from ~105 MiB to ~57 MiB). They no longer read a .env file from the folder they start in; set LAZYBRO_* variables in the environment.",
+          "Tested instructions to restore an instance — the docs now cover the Bro Space recovery kit (/recover) and a step-by-step manual restore. The old manual steps could bring the instance back empty. They also list what a PostgreSQL dump leaves out (owners, privileges, roles) and the extra privileges MySQL 8 needs."
+        ]
+      }
+    ]
+  },
+  {
     "id": "0-9-1",
     "title": "0.9.1",
     "date": "2026-12-19",
