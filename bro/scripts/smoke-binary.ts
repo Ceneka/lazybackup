@@ -9,7 +9,8 @@
 // - it uses SQLite (adding a folder writes into lazybro.sqlite);
 // - age passphrase key export/import works inside the binary;
 // - when a non-loopback local IPv4 is available, a real own-backup round trip
-//   against a fake LazyBackup host exercises tar + gzip + age + upload/restore;
+//   against a fake LazyBackup host exercises tar + gzip + age + upload/restore
+//   (mandatory when CI is set);
 // - POST /api/quit cleanly stops it.
 //
 // Timeouts are bounded and the binary log is printed when a check fails.
@@ -38,6 +39,16 @@ const AGE_HEADER = Buffer.from('age-encryption.org/v1\n');
 
 function fail(message: string): never {
   throw new Error(message);
+}
+
+/**
+ * The backup round trip needs a non-loopback address the binary can reach. A
+ * developer machine may not have one, but in CI a skip would hide a broken
+ * binary (a failed fetch looks the same as a missing network), so it fails.
+ */
+function skipRoundTrip(reason: string): void {
+  if (process.env.CI) fail(`own-backup round trip could not run: ${reason}`);
+  console.warn(`smoke: ${reason}; skipping the own-backup round trip`);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -346,15 +357,14 @@ async function main(): Promise<void> {
     try {
       host = startFakeHost(lanIp);
     } catch (error) {
-      console.warn(
-        `smoke: could not start the fake host on ${lanIp}: ${
+      skipRoundTrip(
+        `could not start the fake host on ${lanIp}: ${
           error instanceof Error ? error.message : String(error)
-        }; skipping the own-backup round trip`
+        }`
       );
-      host = null;
     }
   } else {
-    console.warn('smoke: no non-loopback IPv4 address; skipping the own-backup round trip');
+    skipRoundTrip('no non-loopback IPv4 address');
   }
 
   // Pre-write config.json so the own-backup API is "connected" to the fake host.
@@ -535,9 +545,7 @@ async function main(): Promise<void> {
           job.code === 'host_error' &&
           /could not reach|could not connect|blocked|timed out|econn|fetch failed|refused/i.test(message);
         if (networkFailure) {
-          console.warn(
-            `smoke: fake host not reachable from the binary (${message}); skipping the own-backup round trip`
-          );
+          skipRoundTrip(`fake host not reachable from the binary (${message})`);
         } else {
           fail(`backup job failed (${job.code ?? 'error'}): ${message}`);
         }

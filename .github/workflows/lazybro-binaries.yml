@@ -1,0 +1,72 @@
+name: LazyBro binaries
+
+# Compiles the LazyBro command-line binaries. Called by publish-lazybro.yml for
+# releases; on its own (PRs touching LazyBro, or a manual run) it only proves that
+# every platform still compiles and passes the smoke test, and never publishes.
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - "bro/**"
+      - "!bro/desktop/**"
+      - ".github/workflows/lazybro-binaries.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # One native runner per target: Bun AOT cannot cross-compile. Each job builds
+  # with Bun 1.5 AOT + --trim, smoke-tests the real binary and uploads it.
+  compile:
+    name: Compile ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: bun-linux-x64
+            file: lazybro-linux-x64
+          - os: ubuntu-22.04-arm
+            target: bun-linux-arm64
+            file: lazybro-linux-arm64
+          - os: macos-latest
+            target: bun-darwin-arm64
+            file: lazybro-darwin-arm64
+          - os: macos-15-intel
+            target: bun-darwin-x64
+            file: lazybro-darwin-x64
+          - os: windows-latest
+            target: bun-windows-x64
+            file: lazybro-windows-x64.exe
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          # LazyBro binaries use Bun 1.5 AOT + trim (LazyBackup stays on 1.4.5).
+          bun-version: "1.5.0"
+      - name: Install LazyBro dependencies
+        working-directory: bro
+        run: bun install --frozen-lockfile
+      - name: Build LazyBro web UI
+        working-directory: bro
+        run: bun run build:ui
+      - name: Compile LazyBro binary (AOT + trim)
+        working-directory: bro
+        run: bun run scripts/build.ts --target ${{ matrix.target }}
+      - name: Smoke-test the compiled binary
+        working-directory: bro
+        run: bun run scripts/smoke-binary.ts dist/${{ matrix.file }}
+      - name: Upload compiled binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lazybro-bin-${{ matrix.target }}
+          path: bro/dist/${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 1
