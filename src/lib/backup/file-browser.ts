@@ -11,13 +11,13 @@ import path from 'path';
 import { Readable, PassThrough } from 'stream';
 import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
-import { backupHistory } from '@/lib/db/schema';
 import {
-  loadRestoreEndpointRows,
-  looksLikePathArchiveName,
-  resolveLocalRestoreArtifact,
-  stableArchiveRootName,
-} from '@/lib/backup';
+  backupHistory,
+  peers,
+  s3Profiles,
+  servers,
+} from '@/lib/db/schema';
+import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import {
   effectiveRestoreConfig,
   parseRestoreSnapshot,
@@ -83,7 +83,6 @@ import {
   PEER_RECALL_WAITING_MESSAGE,
 } from '@/lib/peer/recall-pending';
 import { sanitizeDownloadFilename } from './restore-eligibility';
-import type { peers, servers, s3Profiles } from '@/lib/db/schema';
 
 type ServerRow = typeof servers.$inferSelect;
 type S3ProfileRow = typeof s3Profiles.$inferSelect;
@@ -171,6 +170,65 @@ function slugifyArchiveBase(name: string): string {
   return slug || 'backup';
 }
 
+function stableArchiveRootName(sourcePath: string, fallback: string): string {
+  const base = path.posix.basename(sourcePath.replace(/\\/g, '/').replace(/\/+$/, ''));
+  if (!base || base === '.' || base === '..' || base.includes('\0')) return fallback;
+  return base;
+}
+
+function looksLikePathArchiveName(name: string): boolean {
+  const lower = stripChunkManifestSuffix(name).toLowerCase();
+  return (
+    lower.endsWith('.tar.gz.age') ||
+    lower.endsWith('.tgz.age') ||
+    lower.endsWith('.tar.gz') ||
+    lower.endsWith('.tgz') ||
+    lower.endsWith('.age')
+  );
+}
+
+async function loadFileEndpointRows(
+  effective: EffectiveRestoreConfig
+): Promise<FileBrowserContext['endpoints']> {
+  const destinationServer =
+    effective.destinationKind === 'server' && effective.destinationServerId
+      ? (await db.query.servers.findFirst({
+          where: eq(servers.id, effective.destinationServerId),
+        })) ?? null
+      : null;
+  const destinationS3Profile =
+    effective.destinationKind === 's3' && effective.destinationS3ProfileId
+      ? (await db.query.s3Profiles.findFirst({
+          where: eq(s3Profiles.id, effective.destinationS3ProfileId),
+        })) ?? null
+      : null;
+  const destinationPeer =
+    effective.destinationKind === 'peer' && effective.destinationPeerId
+      ? (await db.query.peers.findFirst({
+          where: eq(peers.id, effective.destinationPeerId),
+        })) ?? null
+      : null;
+  const sourceServer =
+    effective.sourceKind === 'server' && effective.serverId
+      ? (await db.query.servers.findFirst({
+          where: eq(servers.id, effective.serverId),
+        })) ?? null
+      : null;
+  const sourceS3Profile =
+    effective.sourceKind === 's3' && effective.sourceS3ProfileId
+      ? (await db.query.s3Profiles.findFirst({
+          where: eq(s3Profiles.id, effective.sourceS3ProfileId),
+        })) ?? null
+      : null;
+  return {
+    destinationServer,
+    destinationS3Profile,
+    destinationPeer,
+    sourceServer,
+    sourceS3Profile,
+  };
+}
+
 async function probeServerPathKind(
   server: ServerRow,
   remotePath: string
@@ -245,7 +303,7 @@ export async function resolveFileBrowserContext(
       400
     );
   }
-  const endpoints = await loadRestoreEndpointRows(config as never, effective);
+  const endpoints = await loadFileEndpointRows(effective);
   const destinationKind = effective.destinationKind;
   if (destinationKind === 'server') {
     if (!endpoints.destinationServer) {
@@ -396,6 +454,7 @@ export async function openContextArchiveHandle(
       },
     };
   }
+  const { resolveLocalRestoreArtifact } = await import('@/lib/backup');
   const resolved = await resolveLocalRestoreArtifact({
     artifactPath: ctx.artifactPath,
     destinationKind: ctx.destinationKind,
