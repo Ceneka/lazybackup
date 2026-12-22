@@ -37,11 +37,29 @@ export function autostartArguments(desktopExe: string | null, headless: string[]
   return desktopExe ? [desktopExe, DESKTOP_AUTOSTART_ARG] : headless;
 }
 
-function compiledBinary(): string | null {
-  if (process.execPath && !process.execPath.includes('bun')) {
-    return process.execPath;
-  }
-  return null;
+/**
+ * Decide whether this process is a compiled standalone executable (a released
+ * LazyBro binary) or Bun running the TypeScript source.
+ *
+ * Bun 1.5's `Bun.isStandaloneExecutable` is authoritative, including binaries
+ * under paths containing "bun" (e.g. /home/bunny/lazybro). Older Bun runtimes
+ * lack the property; fall back to the historical execPath heuristic there.
+ */
+export function resolveCompiledBinary(
+  execPath: string | undefined,
+  standalone: boolean | undefined
+): string | null {
+  if (!execPath) return null;
+  if (typeof standalone === 'boolean') return standalone ? execPath : null;
+  return !execPath.includes('bun') ? execPath : null;
+}
+
+export function compiledBinary(): string | null {
+  const flag = (Bun as { isStandaloneExecutable?: unknown }).isStandaloneExecutable;
+  return resolveCompiledBinary(
+    process.execPath,
+    typeof flag === 'boolean' ? flag : undefined
+  );
 }
 
 function programArguments(): string[] {

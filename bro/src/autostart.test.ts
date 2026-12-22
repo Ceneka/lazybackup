@@ -7,6 +7,7 @@ import {
   linuxDesktopEntry,
   linuxSystemdUnit,
   macosLaunchAgentPlist,
+  resolveCompiledBinary,
   systemdExecLine,
   windowsDesktopStartupBat,
   windowsStartupBat,
@@ -111,6 +112,22 @@ describe('desktop app autostart', () => {
       'Creates a systemd --user unit (~/.config/systemd/user/lazybro.service)'
     )
     expect(autostartHint('darwin', false)).toBe('Installs a LaunchAgent so LazyBro starts at login')
+  })
+})
+
+describe('compiled binary detection', () => {
+  test('Bun.isStandaloneExecutable wins even when the path contains bun', () => {
+    expect(resolveCompiledBinary('/home/bunny/lazybro', true)).toBe('/home/bunny/lazybro')
+    expect(resolveCompiledBinary('/usr/local/bin/lazybro', true)).toBe('/usr/local/bin/lazybro')
+    expect(resolveCompiledBinary('/opt/lazybro', false)).toBeNull()
+  })
+
+  test('falls back to the execPath heuristic when the flag is unavailable', () => {
+    expect(resolveCompiledBinary('/usr/local/bin/lazybro', undefined)).toBe('/usr/local/bin/lazybro')
+    expect(resolveCompiledBinary('/home/bunny/lazybro', undefined)).toBeNull()
+    expect(resolveCompiledBinary('/usr/bin/bun', undefined)).toBeNull()
+    expect(resolveCompiledBinary(undefined, undefined)).toBeNull()
+    expect(resolveCompiledBinary('', true)).toBeNull()
   })
 })
 
