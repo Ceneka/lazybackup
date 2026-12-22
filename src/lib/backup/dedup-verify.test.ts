@@ -77,6 +77,25 @@ describe('buildExpectedManifestMap', () => {
     ).toBe(SHA_B);
   });
 
+  test('maps peer manifests for the matching peer and destination prefix only', () => {
+    const result = buildExpectedManifestMap('peer', 'backups/data', {
+      peerId: 'peer-a',
+      rows: [
+        row({ artifactPath: 'peer://peer-a/backups/data/db.sql.gz.chunks.json' }),
+        row({
+          artifactPath: 'peer://peer-a/backups/data/v2/db.sql.gz.chunks.json',
+          artifactSha256: SHA_B,
+        }),
+        row({ artifactPath: 'peer://peer-b/backups/data/db.sql.gz.chunks.json' }),
+        row({ artifactPath: 'peer://peer-a/other/db.sql.gz.chunks.json' }),
+      ],
+    });
+    expect(result.dedupRows).toBe(4);
+    expect(result.ignoredRows).toBe(2);
+    expect(result.expected.get('db.sql.gz.chunks.json')).toBe(SHA_A);
+    expect(result.expected.get('v2/db.sql.gz.chunks.json')).toBe(SHA_B);
+  });
+
   test('skips failed, removed, non-dedup and non-manifest history rows', () => {
     const result = buildExpectedManifestMap('local', '/backups/data', {
       rows: [

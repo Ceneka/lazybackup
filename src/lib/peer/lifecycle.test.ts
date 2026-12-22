@@ -92,6 +92,7 @@ const PEER_COLUMNS = `
   remote_last_sync_at INTEGER,
   remote_app_version TEXT,
   remote_reported_at INTEGER,
+  remote_features TEXT,
   remote_disconnected_at INTEGER,
   purge_after INTEGER,
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),

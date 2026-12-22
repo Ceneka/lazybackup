@@ -9,6 +9,7 @@
 import { and, desc, eq, inArray } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { backupConfigs, backupHistory, verifyRuns } from '@/lib/db/schema';
+import { peerSupportsObjectCheck } from '@/lib/peer/features';
 import {
   readDedupVerifyIntervals,
   type DedupVerifyIntervals,
@@ -28,6 +29,8 @@ export type VerifySchedulerConfig = {
   destinationKind?: string | null;
   copyOfConfigId?: string | null;
   createdAt?: Date | string | null;
+  /** Destination peer when destinationKind === 'peer' (capability gate). */
+  destinationPeer?: { remoteFeatures?: string | null } | null;
 };
 
 export type VerifyRunSummary = {
@@ -63,7 +66,7 @@ function toMs(value: Date | string | null | undefined): number | null {
 
 export function isVerifyDestinationSupported(destinationKind: string | null | undefined): boolean {
   const kind = destinationKind || 'local';
-  return kind === 'local' || kind === 'server' || kind === 's3';
+  return kind === 'local' || kind === 'server' || kind === 's3' || kind === 'peer';
 }
 
 function isFinishedCheck(status: string): boolean {
@@ -100,6 +103,14 @@ export function planVerifyScheduler(input: VerifySchedulerPlanInput): VerifySche
   for (const config of input.configs) {
     if (!config.enabled || !config.enableDedup) continue;
     if (!isVerifyDestinationSupported(config.destinationKind)) continue;
+    // A peer that has not announced object-check (old app or LazyBro not yet
+    // polled) is skipped silently: no failed row, no alert.
+    if (
+      (config.destinationKind || 'local') === 'peer' &&
+      !peerSupportsObjectCheck(config.destinationPeer)
+    ) {
+      continue;
+    }
     if (!input.configsWithSuccessfulRun.has(config.id)) continue;
 
     const runs = input.runsByConfig.get(config.id) ?? [];
@@ -178,7 +189,10 @@ async function defaultLoadConfigs(): Promise<VerifySchedulerConfig[]> {
       copyOfConfigId: true,
       createdAt: true,
     },
-  });
+    with: {
+      destinationPeer: { columns: { remoteFeatures: true } },
+    },
+  }) as Promise<VerifySchedulerConfig[]>;
 }
 
 async function defaultLoadRuns(

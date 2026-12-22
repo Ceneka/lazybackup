@@ -308,8 +308,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       if (
         !checkedIds.has(config.id) &&
         Number.isFinite(createdAtMs) &&
-        createdAtMs < thirtyDaysAgo &&
-        (config.destinationKind || 'local') !== 'peer'
+        createdAtMs < thirtyDaysAgo
       ) {
         dedupVerifyUnchecked.push({ id: config.id, name: config.name })
       }

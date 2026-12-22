@@ -146,6 +146,84 @@ export async function downloadPeerObject(
   });
 }
 
+export class PeerObjectCheckUnsupportedError extends Error {
+  readonly status = 404;
+  constructor(peerName: string) {
+    super(
+      `Your friend's LazyBackup instance (${peerName}) does not support integrity checks yet. Ask them to update their instance.`
+    );
+    this.name = 'PeerObjectCheckUnsupportedError';
+  }
+}
+
+export type PeerStoreCheckResult = {
+  key: string;
+  exists: boolean;
+  size?: number;
+  sha256?: string;
+  error?: string;
+};
+
+/**
+ * Direct transport: ask the friend to inspect objects in its store namespace
+ * synchronously. Missing endpoint (404/405) means the friend's instance is
+ * older; surfaces a clear unsupported error.
+ */
+export async function checkPeerStoreObjects(
+  peer: PeerRow,
+  keys: readonly string[],
+  hash: boolean,
+  options?: { signal?: AbortSignal; timeoutMs?: number }
+): Promise<PeerStoreCheckResult[]> {
+  const timeout = AbortSignal.timeout(options?.timeoutMs ?? (hash ? 120_000 : 30_000));
+  const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const res = await peerFetch(peer, '/api/peers/store/check', {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keys, hash }),
+  });
+  if (res.status === 404 || res.status === 405) {
+    throw new PeerObjectCheckUnsupportedError(peer.name);
+  }
+  if (!res.ok) {
+    const err = await readPeerError(res);
+    throw new Error(
+      err.error || `Peer check failed (${res.status}) for ${peer.name}`
+    );
+  }
+  const json = (await readCappedResponseJson(res, PEER_CONTROL_JSON_LIMIT)) as {
+    results?: unknown;
+  };
+  const byKey = new Map<string, PeerStoreCheckResult>();
+  if (Array.isArray(json.results)) {
+    for (const raw of json.results) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const row = raw as Record<string, unknown>;
+      if (typeof row.key !== 'string' || typeof row.exists !== 'boolean') continue;
+      const result: PeerStoreCheckResult = { key: row.key, exists: row.exists };
+      if (typeof row.size === 'number' && Number.isFinite(row.size) && row.size >= 0) {
+        result.size = Math.floor(row.size);
+      }
+      if (typeof row.sha256 === 'string' && /^[0-9a-fA-F]{64}$/.test(row.sha256)) {
+        result.sha256 = row.sha256.toLowerCase();
+      }
+      if (typeof row.error === 'string' && row.error.trim()) {
+        result.error = row.error.slice(0, 500);
+      }
+      byKey.set(result.key, result);
+    }
+  }
+  return keys.map(
+    (key) =>
+      byKey.get(key) ?? {
+        key,
+        exists: false,
+        error: 'No check result was returned for this object',
+      }
+  );
+}
+
 /** Direct transport: list what the remote peer stores for us (GET /api/peers/store). */
 export async function listPeerObjects(
   peer: PeerRow

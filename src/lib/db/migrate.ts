@@ -598,6 +598,8 @@ export async function runMigration() {
       ['store_limit_bytes', 'INTEGER'],
       ['accept_backups', 'INTEGER NOT NULL DEFAULT 1'],
       ['remote_client_id', 'TEXT'],
+      // Optional capabilities reported in the peer's status ping (JSON array).
+      ['remote_features', 'TEXT'],
     ];
     for (const [name, type] of peerReportColumns) {
       if (!peerReportCols.includes(name)) {
@@ -874,6 +876,36 @@ export async function runMigration() {
     if (!verifyDamageColumns.includes('artifact_damage')) {
       await db.run(sql`ALTER TABLE backup_history ADD COLUMN artifact_damage TEXT`);
     }
+
+    // Bro Space verify checks: the friend confirms/reads each live object from
+    // its own disk (Part D). Pending rows are served on work polls; completing
+    // the last one finishes the waiting verify run.
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS peer_checks (
+        id text PRIMARY KEY NOT NULL,
+        peer_id text NOT NULL REFERENCES peers(id) ON DELETE CASCADE,
+        verify_run_id text NOT NULL REFERENCES verify_runs(id) ON DELETE CASCADE,
+        object_key text NOT NULL,
+        expect_size integer NOT NULL,
+        expect_sha256 text NOT NULL,
+        hash integer NOT NULL DEFAULT 0,
+        status text NOT NULL DEFAULT 'pending',
+        "exists" integer,
+        size integer,
+        sha256 text,
+        error text,
+        created_at integer NOT NULL DEFAULT (unixepoch()),
+        updated_at integer NOT NULL DEFAULT (unixepoch())
+      )
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_peer_checks_peer_status
+        ON peer_checks(peer_id, status)
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_peer_checks_run_status
+        ON peer_checks(verify_run_id, status)
+    `);
 
     // Record the version that completed this migration pass. A failed or
     // interrupted migration keeps the old marker, so the next boot snapshots

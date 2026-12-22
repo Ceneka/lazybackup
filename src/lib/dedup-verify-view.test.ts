@@ -119,11 +119,13 @@ describe("dedup verify view helpers", () => {
     expect(artifactDamageTooltip(damage)).toContain("Repair")
   })
 
-  test("peer destinations are the single unsupported condition", () => {
-    expect(isDedupVerifyDestinationSupported("peer")).toBe(false)
+  test("all destination kinds, including peer, are supported", () => {
+    expect(isDedupVerifyDestinationSupported("peer")).toBe(true)
     expect(isDedupVerifyDestinationSupported("local")).toBe(true)
     expect(isDedupVerifyDestinationSupported("server")).toBe(true)
     expect(isDedupVerifyDestinationSupported("s3")).toBe(true)
     expect(isDedupVerifyDestinationSupported(null)).toBe(true)
+    expect(issuePlainLabel("peer-pack-missing")).toContain("friend")
+    expect(issuePlainLabel("peer-read-error")).toContain("friend")
   })
 })

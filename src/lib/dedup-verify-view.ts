@@ -115,10 +115,10 @@ export type VerifyRunDetail = {
 }
 
 /**
- * Bro Space peer destinations cannot be checked by the server yet (Part D).
- * Kept as a single list so enabling them later is a one-line change.
+ * Destination kinds verification cannot handle. Bro Space peers are supported
+ * (the friend checks its own disk), so every destination kind is accepted.
  */
-export const DEDUP_VERIFY_UNSUPPORTED_DESTINATIONS: readonly string[] = ["peer"]
+export const DEDUP_VERIFY_UNSUPPORTED_DESTINATIONS: readonly string[] = []
 
 export function isDedupVerifyDestinationSupported(
   destinationKind: string | null | undefined
@@ -219,6 +219,17 @@ const ISSUE_PLAIN_LABELS: Record<string, string> = {
   "orphan-pack": "Leftover pack",
   "orphan-index": "Leftover index",
   "unreferenced-pack": "Unused pack",
+  "peer-not-delivered": "Not delivered to your friend yet",
+  "peer-read-error": "Could not read data on your friend's disk",
+  "peer-pack-missing": "Chunk pack missing on your friend's disk",
+  "peer-pack-corrupt": "Chunk pack damaged on your friend's disk",
+  "peer-pack-size-mismatch": "Chunk pack on your friend's disk has the wrong size",
+  "peer-index-missing": "Chunk index missing on your friend's disk",
+  "peer-index-corrupt": "Chunk index damaged on your friend's disk",
+  "peer-index-size-mismatch": "Chunk index on your friend's disk has the wrong size",
+  "peer-manifest-missing": "Backup record missing on your friend's disk",
+  "peer-manifest-corrupt": "Backup record damaged on your friend's disk",
+  "peer-manifest-size-mismatch": "Backup record on your friend's disk has the wrong size",
 }
 
 export function issuePlainLabel(code: string): string {
@@ -245,6 +256,9 @@ export function describeVerifyProgress(
   }
   if (phase === "waiting for backup") {
     return { title: "Waiting for the running backup to finish", percent: null }
+  }
+  if (phase === "waiting for friend") {
+    return { title: "Waiting for your friend's app to check its disk", percent: null }
   }
   if (phase === "repair") {
     return { title: "Repairing storage", percent: null }

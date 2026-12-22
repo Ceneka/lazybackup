@@ -315,7 +315,14 @@ async function checkStoredObject(
     stat = await fs.stat(filePath);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { ...base, exists: false };
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      // An unmounted disk is not lost data: only answer "missing" while the
+      // storage folder itself is there.
+      const rootExists = await fs.stat(objectsDir(cfg)).then(() => true, () => false);
+      return rootExists
+        ? { ...base, exists: false }
+        : { ...base, exists: true, error: 'Storage folder not found' };
+    }
     return { ...base, exists: true, error: shortFsError(error) };
   }
   if (!stat.isFile()) {
@@ -326,7 +333,10 @@ async function checkStoredObject(
   }
   try {
     signal.throwIfAborted();
-    const sha256 = await sha256FileStreaming(filePath, signal);
+    let sha256 = await sha256FileStreaming(filePath, signal);
+    // A pack is named after its hash: read it again before reporting a mismatch.
+    const packId = /\/packs\/([0-9a-f]{64})\.pack$/.exec(check.key)?.[1];
+    if (packId && sha256 !== packId) sha256 = await sha256FileStreaming(filePath, signal);
     return { ...base, exists: true, size: stat.size, sha256 };
   } catch (error) {
     if (signal.aborted) throw error;

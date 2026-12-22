@@ -222,7 +222,7 @@ describe('verify job lifecycle', () => {
     expect(damage.manifests).toEqual([]);
   });
 
-  test('refuses configs without dedup and peer destinations (400)', async () => {
+  test('refuses configs without dedup and peer destinations with no friend row (400)', async () => {
     const plainId = await insertConfig({ enableDedup: false });
     const plainJob = await startQuick(plainId).catch((error: unknown) => error);
     expect(plainJob).toBeInstanceOf(DedupVerifyUnsupportedError);
@@ -234,7 +234,7 @@ describe('verify job lifecycle', () => {
     });
     const peerJob = await startQuick(peerId).catch((error: unknown) => error);
     expect(peerJob).toBeInstanceOf(DedupVerifyUnsupportedError);
-    expect((peerJob as Error).message).toMatch(/Bro Space peer/i);
+    expect((peerJob as Error).message).toMatch(/Bro Space peer destination is missing/i);
     expect(activeVerifyJobCount()).toBe(0);
   });
 

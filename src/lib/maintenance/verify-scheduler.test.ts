@@ -122,6 +122,41 @@ describe('planVerifyScheduler', () => {
     expect(plan({ runs: [run({ status: 'waiting', endTime: null, kind: 'repair' })] })).toEqual([]);
   });
 
+  test('peers are scheduled only once they advertise object-check; peers without it skip silently', () => {
+    const supported = config({
+      id: 'peer-ok',
+      name: 'Peer backup',
+      destinationKind: 'peer',
+      destinationPeer: { remoteFeatures: JSON.stringify(['object-check']) },
+    });
+    const unsupported = config({
+      id: 'peer-old',
+      name: 'Old friend',
+      destinationKind: 'peer',
+      destinationPeer: { remoteFeatures: null },
+    });
+    const planned = plan({
+      configs: [supported, unsupported],
+      successful: ['peer-ok', 'peer-old'],
+    });
+    expect(planned).toEqual([
+      { configId: 'peer-ok', configName: 'Peer backup', readData: false },
+    ]);
+    // Waiting rows block scheduled peer verification too.
+    expect(
+      planVerifyScheduler({
+        configs: [supported],
+        runsByConfig: new Map([
+          ['peer-ok', [run({ status: 'waiting', endTime: null })]],
+        ]),
+        configsWithSuccessfulRun: new Set(['peer-ok']),
+        now: NOW,
+        quickIntervalDays: 7,
+        deepIntervalDays: 0,
+      })
+    ).toEqual([]);
+  });
+
   test('disabled configs with old checks are skipped', () => {
     const planned = plan({
       configs: [config({ enabled: false })],

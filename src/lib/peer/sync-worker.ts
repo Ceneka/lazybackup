@@ -23,11 +23,17 @@ import {
 } from './upload-limit';
 import { parseRotatedToken } from './tokens';
 import { SyncBackoff } from './sync-backoff';
+import { expireWaitingPeerChecks, listAnsweredWaitingRunIds } from './checks';
+import { checkPeerObjectOnDisk } from './object-check';
+import { PEER_FEATURE_OBJECT_CHECK } from './features';
 import type { PeerRow } from './types';
 
 const DEFAULT_INTERVAL_MS = 45_000;
 /** Control-plane (ping/work/ack) calls must not hang a sync worker. */
 const CONTROL_TIMEOUT_MS = 30_000;
+export const OBJECT_CHECK_BUDGET_MS = 60_000;
+export const OBJECT_CHECK_BATCH_MAX = 100;
+const OBJECT_CHECK_FLUSH_MS = 10_000;
 
 let timer: ReturnType<typeof setInterval> | null = null;
 /** Peer IDs with a sync pass already running. */
@@ -81,6 +87,7 @@ async function sendPeerStatusReport(
         lastSyncAt: report.lastSyncAt ?? null,
         lastError: report.lastError ?? null,
         appVersion: APP_VERSION,
+        features: [PEER_FEATURE_OBJECT_CHECK],
       }),
     });
     if (!res.ok && res.status !== 404 && res.status !== 405) {
@@ -112,18 +119,136 @@ async function adoptRotatedToken(peer: PeerRow, body: unknown): Promise<void> {
  * Pull mailbox work from a remote LB peer (LB↔LB).
  * Skips LazyBro clients (empty remoteBaseUrl).
  */
-export async function syncPeerOnce(peer: PeerRow): Promise<void> {
-  await runPeerPass(peer);
+export async function syncPeerOnce(
+  peer: PeerRow,
+  options?: { checkBudgetMs?: number; now?: () => number }
+): Promise<void> {
+  await runPeerPass(peer, options);
+}
+
+type WorkObjectCheck = { id: string; key: string; hash: boolean };
+
+function parseWorkObjectCheck(raw: unknown): WorkObjectCheck | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  if (typeof row.id !== 'string' || !row.id) return null;
+  if (typeof row.key !== 'string' || !row.key) return null;
+  return { id: row.id, key: row.key, hash: row.hash === true };
+}
+
+async function sendObjectCheckResults(
+  peer: PeerRow,
+  results: Array<{
+    id: string;
+    key: string;
+    exists: boolean;
+    size?: number;
+    sha256?: string;
+    error?: string;
+  }>
+): Promise<boolean> {
+  if (results.length === 0) return true;
+  try {
+    const res = await peerFetch(peer, '/api/peers/agent/check', {
+      method: 'POST',
+      signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ results }),
+    });
+    // Older hosts have no check endpoint: ignore silently.
+    if (res.status === 404 || res.status === 405) return false;
+    if (!res.ok) {
+      console.warn(`[peer-sync] object check report failed for ${peer.name}: ${res.status}`);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn(
+      `[peer-sync] object check report for ${peer.name}:`,
+      err instanceof Error ? err.message : err
+    );
+    return false;
+  }
+}
+
+/**
+ * Answer host-requested on-disk checks (verify) for objects this instance
+ * stores on the host's behalf. Runs last in the pass with a time budget so
+ * transfers and recalls are never delayed; unfinished checks stay with the host
+ * for the next poll. Best effort: a failed report is retried next pass.
+ */
+export async function runPeerObjectChecks(
+  peer: PeerRow,
+  checks: unknown,
+  options?: { checkBudgetMs?: number; now?: () => number }
+): Promise<void> {
+  if (!Array.isArray(checks) || checks.length === 0) return;
+  const budgetMs = options?.checkBudgetMs ?? OBJECT_CHECK_BUDGET_MS;
+  const now = options?.now ?? Date.now;
+  const startedAt = now();
+  let lastFlushAt = startedAt;
+  let processed = 0;
+  let batch: Array<{
+    id: string;
+    key: string;
+    exists: boolean;
+    size?: number;
+    sha256?: string;
+    error?: string;
+  }> = [];
+  const flush = async (): Promise<boolean> => {
+    if (batch.length === 0) return true;
+    const pending = batch;
+    batch = [];
+    lastFlushAt = now();
+    return sendObjectCheckResults(peer, pending);
+  };
+  for (const raw of checks) {
+    const check = parseWorkObjectCheck(raw);
+    if (!check) continue;
+    // Always let the first check finish so a large object makes progress.
+    if (processed > 0 && now() - startedAt >= budgetMs) break;
+    let result: Awaited<ReturnType<typeof checkPeerObjectOnDisk>>;
+    try {
+      result = await checkPeerObjectOnDisk(peer.id, {
+        key: check.key,
+        hash: check.hash,
+      });
+    } catch (err) {
+      result = {
+        key: check.key,
+        exists: true,
+        error: err instanceof Error ? err.message.slice(0, 100) : 'read failed',
+      };
+    }
+    processed += 1;
+    batch.push({ id: check.id, ...result });
+    if (
+      batch.length >= OBJECT_CHECK_BATCH_MAX ||
+      now() - lastFlushAt >= OBJECT_CHECK_FLUSH_MS
+    ) {
+      if (!(await flush())) break;
+    }
+  }
+  if (batch.length > 0) await flush();
 }
 
 /**
  * One mailbox pass. Resolves true when the peer could not be reached
  * (network error, timeout, 5xx), which feeds the per-peer backoff.
  */
-async function runPeerPass(peer: PeerRow): Promise<boolean> {
+async function runPeerPass(
+  peer: PeerRow,
+  options?: { checkBudgetMs?: number; now?: () => number }
+): Promise<boolean> {
   if (!peer.remoteBaseUrl?.trim() || !peer.outboundToken) return false;
   if (peer.status !== 'active') return false;
-  if (peer.transport === 'direct') return false;
+  if (peer.transport === 'direct') {
+    // Direct peers have no mailbox pass, but the status ping still announces
+    // capabilities so the other side can decide whether verify is supported.
+    await sendPeerStatusReport(peer, { pendingPulls: 0, pendingRecalls: 0 });
+    return false;
+  }
 
   // Cheap presence
   const pingRes = await peerFetch(peer, '/api/peers/agent/ping', {
@@ -174,6 +299,7 @@ async function runPeerPass(peer: PeerRow): Promise<boolean> {
     recallChunkMaxBytes?: number;
     rotateToken?: unknown;
     inventory?: boolean;
+    checks?: unknown;
   };
   await adoptRotatedToken(peer, work);
 
@@ -330,6 +456,17 @@ async function runPeerPass(peer: PeerRow): Promise<boolean> {
     lastSyncAt: new Date().toISOString(),
     lastError,
   });
+
+  // Host-requested integrity checks go last so transfers and recalls are never
+  // delayed; a check or reporting failure is best effort.
+  try {
+    await runPeerObjectChecks(peer, work.checks, options);
+  } catch (err) {
+    console.warn(
+      `[peer-sync] object checks for ${peer.name}:`,
+      err instanceof Error ? err.message : err
+    );
+  }
   return false;
 }
 
@@ -363,10 +500,25 @@ async function sendPeerInventory(peer: PeerRow): Promise<void> {
   }
 }
 
+async function finishAnsweredPeerVerifies(): Promise<void> {
+  const runIds = await listAnsweredWaitingRunIds();
+  if (runIds.length === 0) return;
+  const { completeWaitingPeerVerify } = await import('@/lib/backup/verify-runs');
+  for (const runId of runIds) await completeWaitingPeerVerify(runId);
+}
+
 export async function runPeerSyncPass(): Promise<void> {
   // Grace-period sweep for removed friends (no-op when nothing is due).
   await purgeExpiredRemovedPeers().catch((err) => {
     console.warn('[peer-sync] grace sweep:', err instanceof Error ? err.message : err);
+  });
+  // A waiting peer verification whose friend never answered expires failed
+  // (soft status: no webhook).
+  await expireWaitingPeerChecks().catch((err) => {
+    console.warn('[peer-sync] expired check sweep:', err instanceof Error ? err.message : err);
+  });
+  await finishAnsweredPeerVerifies().catch((err) => {
+    console.warn('[peer-sync] answered check sweep:', err instanceof Error ? err.message : err);
   });
 
   const rows = await db.query.peers.findMany({

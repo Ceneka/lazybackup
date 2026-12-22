@@ -159,14 +159,17 @@ function IssueSection({
 function VerifyResultBody({
   result,
   backupId,
+  destinationKind,
   showOutcomeAlert = true,
   showKind = true,
 }: {
   result: VerifyResultPayload
   backupId: string
+  destinationKind?: string | null
   showOutcomeAlert?: boolean
   showKind?: boolean
 }) {
+  const isPeer = destinationKind === "peer" || result.destinationKind === "peer"
   const errors = result.issues.filter((issue) => issue.severity === "error")
   const warnings = result.issues.filter((issue) => issue.severity === "warning")
   const damage = result.damage
@@ -183,9 +186,13 @@ function VerifyResultBody({
             />
             <AlertTitle>Storage looks healthy</AlertTitle>
             <AlertDescription>
-              {result.readData
-                ? "Every pack and chunk passed its integrity check. Restores still verify each archive's own hash."
-                : "Manifests, indexes and chunk locations are consistent. Run a deep check to read every pack."}
+              {isPeer
+                ? result.readData
+                  ? "Your friend checked its own disk: every file exists with the expected size and hash. Restores still verify each archive's own hash."
+                  : "Your friend confirmed the backup records, indexes and chunk packs exist with the expected sizes. Run a deep check to have your friend hash every file."
+                : result.readData
+                  ? "Every pack and chunk passed its integrity check. Restores still verify each archive's own hash."
+                  : "Manifests, indexes and chunk locations are consistent. Run a deep check to read every pack."}
             </AlertDescription>
           </Alert>
         ) : (
@@ -264,9 +271,11 @@ function VerifyResultBody({
 function RepairResultBody({
   result,
   backupId,
+  destinationKind,
 }: {
   result: RepairRunResult
   backupId: string
+  destinationKind?: string | null
 }) {
   const { repair, verify } = result
   return (
@@ -319,6 +328,7 @@ function RepairResultBody({
       <VerifyResultBody
         result={verify}
         backupId={backupId}
+        destinationKind={destinationKind}
         showOutcomeAlert={false}
         showKind={false}
       />
@@ -457,7 +467,14 @@ function FailedRunBody({ detail }: { detail: VerifyRunDetail }) {
  * "Verify" action tile + dialog: quick/deep integrity checks of a
  * deduplicated backup destination, live progress, cancel and repair.
  */
-export function DedupVerifyButton({ backupId }: { backupId: string }) {
+export function DedupVerifyButton({
+  backupId,
+  destinationKind,
+}: {
+  backupId: string
+  destinationKind?: string | null
+}) {
+  const isPeer = destinationKind === "peer"
   const queryClient = useQueryClient()
   const [open, setOpen] = useState(false)
   const [activeVerifyId, setActiveVerifyId] = useState<string | null>(null)
@@ -514,7 +531,10 @@ export function DedupVerifyButton({ backupId }: { backupId: string }) {
     detail &&
       (detail.status === "ok" || detail.status === "problems") &&
       resultPayload &&
-      isRepairableDamage(resultPayload.damage)
+      (isRepairableDamage(resultPayload.damage) ||
+        resultPayload.issues.some((issue) =>
+          issue.code.startsWith("peer-manifest-")
+        ))
   )
 
   const handleOpen = () => {
@@ -630,8 +650,9 @@ export function DedupVerifyButton({ backupId }: { backupId: string }) {
                       <span className="ml-1">Quick check</span>
                     </Button>
                     <p className="text-xs text-muted-foreground">
-                      Checks manifests, indexes and chunk locations. Reads
-                      metadata only.
+                      {isPeer
+                        ? "Checks backup records, indexes and chunk locations. Your friend only confirms each file exists with the expected size."
+                        : "Checks manifests, indexes and chunk locations. Reads metadata only."}
                     </p>
                   </div>
                   <div className="flex min-w-0 flex-col items-start gap-1.5 rounded-md border p-3">
@@ -651,8 +672,9 @@ export function DedupVerifyButton({ backupId }: { backupId: string }) {
                       <span className="ml-1">Deep check</span>
                     </Button>
                     <p className="text-xs text-muted-foreground">
-                      Reads every pack and checks every chunk. On S3 this can
-                      cost traffic.
+                      {isPeer
+                        ? "Your friend checks its own disk and hashes every file. No backup data is transferred."
+                        : "Reads every pack and checks every chunk. On S3 this can cost traffic."}
                     </p>
                   </div>
                 </div>
@@ -723,11 +745,13 @@ export function DedupVerifyButton({ backupId }: { backupId: string }) {
                         <RepairResultBody
                           result={detail.result}
                           backupId={backupId}
+                          destinationKind={destinationKind}
                         />
                       ) : (
                         <VerifyResultBody
                           result={detail.result}
                           backupId={backupId}
+                          destinationKind={destinationKind}
                         />
                       )}
                     </div>
@@ -754,10 +778,11 @@ export function DedupVerifyButton({ backupId }: { backupId: string }) {
                         <AlertTitle>Repair this storage?</AlertTitle>
                         <AlertDescription className="space-y-3">
                           <p className="break-words text-foreground">
-                            Healthy chunks are kept. Damaged chunks are discarded
-                            so the next backup uploads them again. Older runs
-                            whose data no longer exists in the source stay
-                            damaged.
+                            {isPeer
+                              ? "Damaged packs are deleted from your friend's device so the next backup uploads them again. Lost records are sent again from this instance."
+                              : "Healthy chunks are kept. Damaged chunks are discarded so the next backup uploads them again."}{" "}
+                            Older runs whose data no longer exists in the source
+                            stay damaged.
                           </p>
                           <div className="flex flex-wrap gap-2">
                             <Button

@@ -30,20 +30,22 @@ export async function POST(
       );
     }
     if (cancelVerifyRun(id)) {
+      // The job may have just handed over to the friend: end that wait as well.
+      const { cancelWaitingPeerVerify } = await import('@/lib/peer/checks');
+      await cancelWaitingPeerVerify(id);
       return NextResponse.json({ cancelled: true });
     }
     if (entry.status === 'waiting') {
       // Bro Space checks hold a `waiting` row between sync passes (Part D);
-      // cancelling one finishes it here since no in-process job owns it.
-      await db
-        .update(verifyRuns)
-        .set({
-          status: 'failed',
-          endTime: new Date(),
-          errorMessage: 'Cancelled by user',
-        })
-        .where(eq(verifyRuns.id, id));
-      return NextResponse.json({ cancelled: true });
+      // cancelling one finishes it and drops pending checks atomically.
+      const { cancelWaitingPeerVerify } = await import('@/lib/peer/checks');
+      if (await cancelWaitingPeerVerify(id)) {
+        return NextResponse.json({ cancelled: true });
+      }
+      return NextResponse.json(
+        { error: 'Verification already finished; nothing to cancel' },
+        { status: 409 }
+      );
     }
     return NextResponse.json(
       {

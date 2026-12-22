@@ -66,7 +66,18 @@ export type DedupVerifyIssueCode =
   | 'chunk-corrupt'
   | 'orphan-pack'
   | 'orphan-index'
-  | 'unreferenced-pack';
+  | 'unreferenced-pack'
+  | 'peer-not-delivered'
+  | 'peer-read-error'
+  | 'peer-pack-missing'
+  | 'peer-pack-corrupt'
+  | 'peer-pack-size-mismatch'
+  | 'peer-index-missing'
+  | 'peer-index-corrupt'
+  | 'peer-index-size-mismatch'
+  | 'peer-manifest-missing'
+  | 'peer-manifest-corrupt'
+  | 'peer-manifest-size-mismatch';
 
 export type DedupVerifyIssue = {
   severity: 'error' | 'warning';

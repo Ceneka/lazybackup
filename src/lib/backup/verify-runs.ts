@@ -37,6 +37,23 @@ import {
   type BackupDedupVerifyResponse,
   type DedupVerifyConfig,
 } from './dedup-verify';
+import {
+  applyPeerCheckOutcomes,
+  buildPeerCatalogSnapshot,
+  outcomesForSkippedPeerIssues,
+  preparePeerVerify,
+  repairPeerDedupStore,
+  runDirectPeerChecks,
+  type PeerCheckOutcome,
+  type PeerVerifyPrepared,
+} from './verify-peer';
+import {
+  countPendingPeerChecks,
+  deletePeerChecksForRun,
+  insertPeerChecks,
+  loadPeerChecksForRun,
+  type NewPeerCheck,
+} from '@/lib/peer/checks';
 import { beginStoreRepair, findActiveRunningEntry } from './concurrent-run';
 import { capLogOutput, LOG_OUTPUT_MAX_CHARS } from './log-cap';
 import {
@@ -72,7 +89,10 @@ export type VerifyResultPayload = DedupVerifyResult & {
 };
 
 export type RepairResultPayload = {
-  repair: RepairChunkStoreResult;
+  repair: RepairChunkStoreResult & {
+    reuploadedIndexes?: string[];
+    reuploadedManifests?: string[];
+  };
   verify: VerifyResultPayload;
 };
 
@@ -506,8 +526,54 @@ type JobOutcome = {
   mapping: ExpectedManifestMap | null;
   /** False when known damage could not be fully re-read, so markers stay. */
   canClearDamaged?: boolean;
+  /** True when the waiting row + checks were already persisted atomically. */
+  persistedWaiting?: boolean;
   endTime: Date;
 };
+
+type LatestKnownDamage = {
+  runId: string;
+  damage: {
+    packs: string[];
+    indexes: string[];
+    manifests: Array<{ relPath: string; missingChunks: number; damagedChunks: number }>;
+  };
+  issues: DedupVerifyIssue[];
+  truncated: boolean;
+};
+
+function buildPeerPayload(
+  prepared: PeerVerifyPrepared,
+  result: DedupVerifyResult,
+  readData: boolean,
+  checkedAt: string = new Date().toISOString()
+): VerifyResultPayload {
+  return {
+    destinationKind: 'peer',
+    checkedAt,
+    expectedManifests: prepared.snapshot.expectedManifests.size,
+    ignoredHistoryRuns: prepared.mapping.ignoredRows,
+    ...result,
+    readData,
+  };
+}
+
+/**
+ * A check still waiting for the friend. Jobs of this process are covered by the
+ * in-memory reservation; `running` rows are ignored on purpose, because one
+ * whose final write failed would otherwise block the backup until a restart.
+ */
+async function findWaitingVerifyRow(configId: string): Promise<string | null> {
+  const row = await db.query.verifyRuns.findFirst({
+    where: and(
+      eq(verifyRuns.configId, configId),
+      eq(verifyRuns.status, 'waiting')
+    ),
+    orderBy: [desc(verifyRuns.startTime), desc(sql`rowid`)],
+    columns: { id: true },
+  });
+  return row?.id ?? null;
+}
 
 async function executeVerifyJob(
   entry: VerifyJobEntry,
@@ -519,6 +585,8 @@ async function executeVerifyJob(
     entry.log = appendCapped(entry.log, text);
   };
   append(`Starting ${entry.readData ? 'deep' : 'quick'} verification of the deduplicated store...`);
+  const destinationKind = config.destinationKind || 'local';
+  const isPeer = destinationKind === 'peer';
 
   try {
     const pending = await latestKnownDamage(entry.configId);
@@ -533,6 +601,123 @@ async function executeVerifyJob(
       // backup overlapped an earlier attempt.
       const attemptStartedAt = new Date();
       const activityBefore = await hasBackupActivity(entry.configId, attemptStartedAt);
+      if (isPeer) {
+        const prepared = await preparePeerVerify(config, {
+          readData: entry.readData,
+          recheckPacks,
+          signal: entry.controller.signal,
+          onProgress: (progress) => {
+            entry.progress = progress;
+            entry.phase = progress.phase;
+          },
+          includeChecks: true,
+          filterDelivered: true,
+        });
+        const metadataPayload = buildPeerPayload(prepared, prepared.metadata, entry.readData);
+        const activityAfter =
+          activityBefore || (await hasBackupActivity(entry.configId, attemptStartedAt));
+        if (activityAfter && hasTransientMetadataErrors(metadataPayload.issues)) {
+          if (attempts >= 3) {
+            throw new Error(VERIFY_KEPT_RUNNING_MESSAGE);
+          }
+          append(
+            `A backup run of this backup was active during verification; waiting for it to finish and redoing the check (attempt ${attempts} of 3).`
+          );
+          recheckPacks = [...new Set([...recheckPacks, ...metadataPayload.damage.packs])];
+          entry.phase = 'waiting for backup';
+          await waitForBackupIdle(entry.configId, entry.controller.signal);
+          entry.controller.signal.throwIfAborted();
+          continue;
+        }
+
+        if (prepared.peer.transport === 'direct') {
+          const result = await runDirectPeerChecks(prepared, {
+            readData: entry.readData,
+            knownDamagedPacks: recheckPacks,
+            signal: entry.controller.signal,
+          });
+          const payload = buildPeerPayload(prepared, result, entry.readData);
+          entry.progress = null;
+          append(
+            payload.ok
+              ? 'Verification finished: OK.'
+              : `Verification finished: ${payload.errorCount} problem(s) found.`
+          );
+          return {
+            status: payload.ok ? 'ok' : 'problems',
+            errorMessage: null,
+            result: payload,
+            mapping: prepared.mapping,
+            canClearDamaged: entry.readData || pending?.truncated !== true,
+            endTime: new Date(),
+          };
+        }
+
+        if (prepared.checks.length === 0) {
+          entry.progress = null;
+          append(
+            metadataPayload.ok
+              ? 'Verification finished: OK.'
+              : `Verification finished: ${metadataPayload.errorCount} problem(s) found.`
+          );
+          return {
+            status: metadataPayload.ok ? 'ok' : 'problems',
+            errorMessage: null,
+            result: metadataPayload,
+            mapping: prepared.mapping,
+            canClearDamaged: entry.readData || pending?.truncated !== true,
+            endTime: new Date(),
+          };
+        }
+
+        append(
+          `Waiting for your friend's app to check ${prepared.checks.length} file(s)...`
+        );
+        entry.phase = 'waiting for friend';
+        entry.progress = null;
+        const checks: NewPeerCheck[] = prepared.checks.map((check) => ({
+          id: crypto.randomUUID(),
+          peerId: prepared.peer.id,
+          verifyRunId: entry.id,
+          objectKey: check.objectKey,
+          expectSize: check.expectSize,
+          expectSha256: check.expectSha256,
+          hash: check.hash,
+        }));
+        const logOutput = capLogOutput(entry.log) ?? null;
+        await db.transaction(async (tx) => {
+          await insertPeerChecks(checks, tx);
+          entry.controller.signal.throwIfAborted();
+          const updated = await tx
+            .update(verifyRuns)
+            .set({
+              status: 'waiting',
+              endTime: null,
+              errorMessage: null,
+              result: JSON.stringify(metadataPayload),
+              logOutput,
+            })
+            .where(
+              and(eq(verifyRuns.id, entry.id), eq(verifyRuns.status, 'running'))
+            )
+            .returning({ id: verifyRuns.id });
+          if (updated.length === 0) {
+            throw new Error(
+              'Verification was cancelled before the friend check could start'
+            );
+          }
+        });
+        return {
+          status: 'waiting',
+          errorMessage: null,
+          result: metadataPayload,
+          mapping: prepared.mapping,
+          canClearDamaged: false,
+          persistedWaiting: true,
+          endTime: new Date(),
+        };
+      }
+
       const outcome = await runBackupDedupVerify(config, {
         // A redo does not read the whole store again: it refreshes the metadata
         // and reads only the packs already found damaged.
@@ -608,7 +793,12 @@ async function executeVerifyJob(
 async function executeRepairJob(
   entry: VerifyJobEntry,
   config: VerifyConfig,
-  damage: { packs: string[]; indexes: string[] }
+  damage: {
+    packs: string[];
+    indexes: string[];
+    manifests: Array<{ relPath: string; missingChunks: number; damagedChunks: number }>;
+  },
+  issues: readonly DedupVerifyIssue[]
 ): Promise<JobOutcome> {
   const append = (line: string) => {
     if (!line) return;
@@ -616,12 +806,65 @@ async function executeRepairJob(
     entry.log = appendCapped(entry.log, text);
   };
   append(
-    `Starting storage repair (${damage.packs.length} candidate pack(s), ${damage.indexes.length} candidate index(es))...`
+    `Starting storage repair (${damage.packs.length} candidate pack(s), ${damage.indexes.length} candidate index(es), ${damage.manifests.length} candidate manifest(s))...`
   );
   entry.phase = 'repair';
 
   try {
     const destinationKind = config.destinationKind || 'local';
+    if (destinationKind === 'peer') {
+      const repair = await repairPeerDedupStore({
+        config,
+        damage,
+        issues,
+        signal: entry.controller.signal,
+        onLog: (line) => append(line),
+      });
+      append(
+        `Repair finished: ${repair.retiredPacks.length} damaged pack(s) retired, ${repair.retiredIndexes.length} index(es) retired, ${repair.reuploadedIndexes.length} index(es) re-uploaded, ${repair.reuploadedManifests.length} manifest(s) re-uploaded, ${repair.skipped.length} skipped.`
+      );
+      entry.controller.signal.throwIfAborted();
+      entry.phase = 'metadata';
+      entry.progress = null;
+      const prepared = await preparePeerVerify(config, {
+        readData: false,
+        signal: entry.controller.signal,
+        includeChecks: false,
+        onProgress: (progress) => {
+          entry.progress = progress;
+          entry.phase = progress.phase;
+        },
+      });
+      const skippedObjects = new Set(repair.skipped.map((item) => item.object));
+      const skippedOutcomes = outcomesForSkippedPeerIssues(
+        issues,
+        prepared.snapshot,
+        skippedObjects
+      );
+      const afterRepair =
+        skippedOutcomes.length > 0
+          ? applyPeerCheckOutcomes(prepared.metadata, prepared.snapshot, skippedOutcomes, {
+              readData: false,
+              peerName: prepared.peer.name,
+            })
+          : prepared.metadata;
+      const verify = buildPeerPayload(prepared, afterRepair, false);
+      entry.progress = null;
+      append(
+        verify.ok
+          ? 'Verification after repair: OK.'
+          : `Verification after repair: ${verify.errorCount} problem(s) remain.`
+      );
+      return {
+        status: verify.ok ? 'ok' : 'problems',
+        errorMessage: null,
+        result: { repair, verify },
+        mapping: prepared.mapping,
+        canClearDamaged: true,
+        endTime: new Date(),
+      };
+    }
+
     const opened = await openVerifyStore(config, destinationKind, entry.controller.signal);
     try {
       const repair = await repairChunkStore({
@@ -716,6 +959,31 @@ async function runJobAndCleanup(
         result: null,
         mapping: null,
         endTime: new Date(),
+      };
+    }
+
+    if (outcome.status === 'waiting') {
+      // The waiting row + pending checks were already persisted atomically by
+      // executeVerifyJob; no finish/notify work runs until the friend answers.
+      let view: VerifyRunView | null = null;
+      try {
+        view = await getVerifyRunView(entry.id);
+      } catch {
+        view = null;
+      }
+      if (view) return view;
+      return {
+        id: entry.id,
+        configId: entry.configId,
+        kind: entry.kind,
+        readData: entry.readData,
+        startTime: entry.startedAt,
+        endTime: null,
+        status: 'waiting',
+        result: outcome.result,
+        errorMessage: null,
+        logOutput: capLogOutput(entry.log) ?? null,
+        triggeredBy: entry.triggeredBy,
       };
     }
 
@@ -836,6 +1104,8 @@ export async function startVerifyJob(input: StartVerifyJobInput): Promise<Verify
   });
 
   try {
+    const waitingId = await findWaitingVerifyRow(input.config.id);
+    if (waitingId) throw new VerifyAlreadyRunningError(waitingId);
     if (manual) {
       const running = await findRunningBackup(input.config.id);
       if (running) throw new VerifyBackupRunningError(running.id);
@@ -861,11 +1131,7 @@ export async function startVerifyJob(input: StartVerifyJobInput): Promise<Verify
  * Damage reported by the latest finished check or repair. Quick checks re-read
  * the packs listed by the previous run, so nothing older needs to be merged.
  */
-async function latestKnownDamage(configId: string): Promise<{
-  runId: string;
-  damage: { packs: string[]; indexes: string[] };
-  truncated: boolean;
-} | null> {
+async function latestKnownDamage(configId: string): Promise<LatestKnownDamage | null> {
   const row = await db.query.verifyRuns.findFirst({
     where: and(
       eq(verifyRuns.configId, configId),
@@ -875,7 +1141,15 @@ async function latestKnownDamage(configId: string): Promise<{
     columns: { id: true, result: true },
   });
   if (!row) return null;
-  const payload = extractVerifyPayload(parseStoredVerifyResult(row.result));
+  const payload = extractVerifyPayload(parseStoredVerifyResult(row.result)) as {
+    damage?: {
+      packs?: unknown;
+      indexes?: unknown;
+      manifests?: unknown;
+      truncated?: unknown;
+    };
+    issues?: unknown;
+  } | null;
   const damage = payload?.damage;
   const packs = Array.isArray(damage?.packs)
     ? damage.packs.map((entry) => String(entry))
@@ -883,9 +1157,34 @@ async function latestKnownDamage(configId: string): Promise<{
   const indexes = Array.isArray(damage?.indexes)
     ? damage.indexes.map((entry) => String(entry))
     : [];
+  const manifests: LatestKnownDamage['damage']['manifests'] = Array.isArray(
+    damage?.manifests
+  )
+    ? damage.manifests
+        .filter(
+          (entry): entry is Record<string, unknown> =>
+            Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry)
+        )
+        .map((entry) => ({
+          relPath: String(entry.relPath ?? ''),
+          missingChunks:
+            typeof entry.missingChunks === 'number' ? entry.missingChunks : 0,
+          damagedChunks:
+            typeof entry.damagedChunks === 'number' ? entry.damagedChunks : 0,
+        }))
+        .filter((entry) => entry.relPath)
+    : [];
+  const issues = Array.isArray(payload?.issues)
+    ? payload.issues
+        .filter(
+          (issue): issue is DedupVerifyIssue =>
+            Boolean(issue) && typeof issue === 'object' && !Array.isArray(issue)
+        )
+    : [];
   return {
     runId: row.id,
-    damage: { packs, indexes },
+    damage: { packs, indexes, manifests },
+    issues,
     truncated: damage?.truncated === true,
   };
 }
@@ -911,6 +1210,8 @@ export async function startRepairJob(input: StartRepairJobInput): Promise<Verify
 
   let releaseRepair: (() => void) | null = null;
   try {
+    const waitingId = await findWaitingVerifyRow(input.config.id);
+    if (waitingId) throw new VerifyAlreadyRunningError(waitingId);
     releaseRepair = await beginStoreRepair(input.config.id, entry.id);
     entry.releaseRepair = releaseRepair;
     const support = await prepareDedupVerify(input.config);
@@ -923,14 +1224,21 @@ export async function startRepairJob(input: StartRepairJobInput): Promise<Verify
         'No finished verification was found for this backup; run a verification first.'
       );
     }
-    if (latest.damage.packs.length === 0 && latest.damage.indexes.length === 0) {
+    const destinationKind = input.config.destinationKind || 'local';
+    const hasRepairable =
+      latest.damage.packs.length > 0 ||
+      latest.damage.indexes.length > 0 ||
+      latest.issues.some((issue) => issue.code.startsWith('peer-manifest-'));
+    if (!hasRepairable) {
       throw new RepairNotAvailableError(
-        'The latest verification found no repairable damage (no damaged packs or indexes).'
+        destinationKind === 'peer'
+          ? 'The latest verification found no repairable damage (no damaged packs, indexes or backup records).'
+          : 'The latest verification found no repairable damage (no damaged packs or indexes).'
       );
     }
     await recordQuietly(() => createVerifyRunRow(entry), 'start');
     const done = runJobAndCleanup(entry, input.config, () =>
-      executeRepairJob(entry, input.config, latest.damage)
+      executeRepairJob(entry, input.config, latest.damage, latest.issues)
     );
     void done.catch(() => {});
     return { id: entry.id, done };
@@ -943,6 +1251,133 @@ export async function startRepairJob(input: StartRepairJobInput): Promise<Verify
     }
     entry.releaseRepair = undefined;
     throw error;
+  }
+}
+
+/**
+ * Evaluate and finish a waiting peer verify once the friend answered every
+ * pending check. Safe against concurrent/late callers: only the writer that
+ * atomically transitions `waiting` → terminal syncs damage and notifies.
+ */
+export async function completeWaitingPeerVerify(verifyRunId: string): Promise<boolean> {
+  const row = await db.query.verifyRuns.findFirst({
+    where: eq(verifyRuns.id, verifyRunId),
+  });
+  if (!row || row.status !== 'waiting') return false;
+  const pending = await countPendingPeerChecks([verifyRunId]);
+  if ((pending.get(verifyRunId) ?? 0) > 0) return false;
+  const config = await loadVerifyConfig(row.configId);
+  if (!config) return false;
+  const endTime = new Date();
+  const failRow = async (message: string): Promise<boolean> => {
+    const updated = await db
+      .update(verifyRuns)
+      .set({
+        status: 'failed',
+        endTime,
+        errorMessage: message,
+        result: null,
+        logOutput: capLogOutput(
+          `${row.logOutput ?? ''}\nVerification failed: ${message}`
+        ) ?? null,
+      })
+      .where(and(eq(verifyRuns.id, verifyRunId), eq(verifyRuns.status, 'waiting')))
+      .returning({ id: verifyRuns.id });
+    return updated.length > 0;
+  };
+  if (!config.destinationPeer) {
+    return failRow('The Bro Space friend for this backup is no longer paired.');
+  }
+
+  try {
+    const support = await prepareDedupVerify(config);
+    if (!config.destinationPeer) {
+      return failRow('The Bro Space friend for this backup is no longer paired.');
+    }
+    const snapshot = await buildPeerCatalogSnapshot(config, support.mapping);
+    const stored = parseStoredVerifyResult(row.result) as VerifyResultPayload | null;
+    if (!stored || !stored.damage) {
+      return failRow('The stored verification metadata is missing or invalid.');
+    }
+    const checks = await loadPeerChecksForRun(verifyRunId);
+    const outcomes: PeerCheckOutcome[] = checks
+      .filter((check) => check.status === 'done')
+      .map((check) => ({
+        objectKey: check.objectKey,
+        hash: check.hash === true,
+        exists: check.exists,
+        size: check.size,
+        sha256: check.sha256,
+        error: check.error,
+        expectSize: check.expectSize,
+        expectSha256: check.expectSha256,
+      }));
+    const known = await latestKnownDamage(row.configId);
+    const applied = applyPeerCheckOutcomes(stored, snapshot, outcomes, {
+      readData: row.readData,
+      peerName: config.destinationPeer.name,
+      knownDamagedPacks: known?.damage.packs,
+    });
+    const payload: VerifyResultPayload = {
+      destinationKind: 'peer',
+      checkedAt: new Date().toISOString(),
+      expectedManifests: snapshot.expectedManifests.size,
+      ignoredHistoryRuns: support.mapping.ignoredRows,
+      ...applied,
+      readData: row.readData,
+    };
+    const status = payload.ok ? 'ok' : 'problems';
+    const line = `\nPeer check finished: ${
+      payload.ok ? 'OK.' : `${payload.errorCount} problem(s) found.`
+    }`;
+    const logOutput =
+      capLogOutput(`${row.logOutput ?? ''}${line}`) ?? null;
+    const updated = await db
+      .update(verifyRuns)
+      .set({
+        status,
+        endTime,
+        errorMessage: null,
+        result: JSON.stringify(payload),
+        logOutput,
+      })
+      .where(and(eq(verifyRuns.id, verifyRunId), eq(verifyRuns.status, 'waiting')))
+      .returning({ id: verifyRuns.id });
+    if (updated.length === 0) return false;
+    await recordQuietly(async () => {
+      await deletePeerChecksForRun(verifyRunId);
+    }, 'check cleanup');
+
+    try {
+      await syncArtifactDamage({
+        configId: row.configId,
+        verifyRunId,
+        payload,
+        mapping: support.mapping,
+        canClearDamaged:
+          row.readData || known?.truncated !== true,
+        detectedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      console.warn('Failed to sync artifact damage flags:', error);
+    }
+    try {
+      await notifyVerifyProblems({
+        verifyRunId,
+        configId: row.configId,
+        configName: config.name ?? null,
+        readData: row.readData,
+        status,
+        result: payload,
+        endedAt: endTime,
+      });
+    } catch (error) {
+      console.warn('Failed to notify verification problems:', error);
+    }
+    return true;
+  } catch (error) {
+    console.warn('Failed to evaluate peer verification results:', error);
+    return false;
   }
 }
 

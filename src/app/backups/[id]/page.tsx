@@ -887,7 +887,10 @@ export default function BackupDetailPage() {
 
                   {(backup.enableDedup || storage?.dedup) &&
                   isDedupVerifyDestinationSupported(backup.destinationKind) ? (
-                    <DedupVerifyButton backupId={backup.id} />
+                    <DedupVerifyButton
+                      backupId={backup.id}
+                      destinationKind={backup.destinationKind}
+                    />
                   ) : null}
 
                   <DetailActionLink href={`/backups/${backup.id}/edit`}>

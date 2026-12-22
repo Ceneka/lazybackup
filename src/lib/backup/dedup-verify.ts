@@ -3,10 +3,10 @@
  * the manifest trust anchor (each live dedup run records `artifactSha256` of
  * its manifest).
  *
- * Supported destinations: this host, SSH servers and S3 profiles. Bro Space
- * peers keep their manifests/indexes in a local catalog and fetch packs on
- * demand, so they are reported as unsupported here (a restore still verifies
- * every pack and chunk it pulls).
+ * Supported destinations: this host, SSH servers, S3 profiles and Bro Space
+ * peers. Peer stores keep their manifests/indexes in a local catalog and fetch
+ * packs on demand, so the metadata pass reads the catalog; the actual on-disk
+ * object checks are handled by verify-peer.ts (the friend hashes its own disk).
  */
 import {
   assertSafeManifestRelPath,
@@ -30,6 +30,8 @@ import {
 } from '@/lib/ssh';
 import type { SshSession } from '@/lib/ssh/session';
 import { parseS3ArtifactPath } from '@/lib/s3';
+import { parsePeerArtifactPath } from '@/lib/peer/delivery-state';
+import { peerSupportsObjectCheck } from '@/lib/peer/features';
 import { eq } from 'drizzle-orm';
 import * as path from 'path';
 import { normalizeS3Prefix } from './destination';
@@ -45,6 +47,7 @@ export type DedupVerifyConfig = {
   destinationKind?: string | null;
   destinationPath: string;
   enableDedup?: boolean | null;
+  destinationPeerId?: string | null;
   destinationServer?: ServerRow | null;
   destinationS3Profile?: S3ProfileRow | null;
   destinationPeer?: PeerRow | null;
@@ -105,6 +108,8 @@ export function buildExpectedManifestMap(
   destinationPath: string,
   options: {
     bucket?: string | null;
+    /** Peer destination id; other peers' artifacts are ignored. */
+    peerId?: string | null;
     rows: readonly DedupVerifyHistoryRow[];
   }
 ): ExpectedManifestMap {
@@ -152,6 +157,19 @@ export function buildExpectedManifestMap(
         const base = normalizeS3Prefix(destinationPath);
         const key = normalizeS3Prefix(parsed.key);
         if (!base) {
+          relPath = key;
+        } else if (key.startsWith(`${base}/`)) {
+          relPath = key.slice(base.length + 1);
+        }
+      }
+    } else if (destinationKind === 'peer') {
+      const parsed = parsePeerArtifactPath(row.artifactPath);
+      if (parsed && (!options.peerId || parsed.peerId === options.peerId)) {
+        const base = normalizeS3Prefix(destinationPath);
+        const key = normalizeS3Prefix(parsed.objectKey);
+        if (!base) {
+          relPath = key;
+        } else if (base === '/') {
           relPath = key;
         } else if (key.startsWith(`${base}/`)) {
           relPath = key.slice(base.length + 1);
@@ -318,6 +336,7 @@ export async function prepareDedupVerify(
 
   const mapping = buildExpectedManifestMap(destinationKind, config.destinationPath, {
     bucket: config.destinationS3Profile?.bucket ?? null,
+    peerId: config.destinationPeer?.id ?? config.destinationPeerId ?? null,
     rows: historyRows,
   });
 
@@ -338,13 +357,25 @@ export async function prepareDedupVerify(
     };
   }
   if (destinationKind === 'peer') {
-    return {
-      supported: false,
-      reason:
-        'Verification is not available for Bro Space peer destinations yet; restores verify each pack and chunk they pull.',
-      destinationKind,
-      mapping,
-    };
+    const peer = config.destinationPeer;
+    if (!peer) {
+      return {
+        supported: false,
+        reason: 'Bro Space peer destination is missing; edit the backup and pick your friend again.',
+        destinationKind,
+        mapping,
+      };
+    }
+    if (peer.transport !== 'direct' && !peerSupportsObjectCheck(peer)) {
+      return {
+        supported: false,
+        reason:
+          "Your friend's app does not support integrity checks yet. Update your friend's app and try again.",
+        destinationKind,
+        mapping,
+      };
+    }
+    return { supported: true, destinationKind, mapping };
   }
   if (
     destinationKind !== 'local' &&
