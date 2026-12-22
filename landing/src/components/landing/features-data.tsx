@@ -644,6 +644,8 @@ export const detailedFeatures: readonly DetailedFeature[] = [
 
 export const GITHUB_URL = "https://github.com/Ceneka/lazybackup";
 export const SITE_URL = "https://lazy.zic.ar";
+export const XDA_REVIEW_URL =
+  "https://www.xda-developers.com/tried-docker-backup-tool-and-it-solves-problem-been-ignoring-for-years/";
 export { DOCKER_IMAGE } from "@/lib/install-commands";
 /** Floating GitHub Release updated by Publish LazyBro (not the repo “latest”). */
 export const LAZYBRO_RELEASE_URL = `${GITHUB_URL}/releases/tag/lazybro`;

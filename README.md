@@ -9,6 +9,8 @@
 **Self-hosted backups with a web UI: pick a From, pick a To, set a schedule.**
 Servers over SSH, Docker volumes, databases, Git repos and S3, with retention, encryption and one-click restore.
 
+> "One of the best tools aimed at solving that problem that I've come across lately." — [XDA](https://www.xda-developers.com/tried-docker-backup-tool-and-it-solves-problem-been-ignoring-for-years/), November 2026
+
 **Why not just rsync + cron?** You get the UI, schedules, retention, restore and encryption without maintaining a pile of scripts. See the [comparison](https://lazy.zic.ar/compare).
 
 <picture>
@@ -109,6 +111,14 @@ Read the full [hardening checklist](./SECURITY.md#hardening-checklist) before pu
 [Changelog](./CHANGELOG.md)
 
 Website: [lazy.zic.ar](https://lazy.zic.ar)
+
+## How AI is used
+
+Most of the recent code is written by AI, mainly Claude, under the maintainer's direction. Those commits carry a `Co-Authored-By` line. The maintainer decides what gets built, tests it, and is responsible for what ships.
+
+CI runs the test suite before a release image is published. There has been no independent security audit, so read the [hardening checklist](./SECURITY.md#hardening-checklist), and test a restore before you rely on any backup. That applies to every backup tool.
+
+LazyBackup itself does not send your data to any AI service. The MCP server only does something if you create a token and connect an agent.
 
 ## Contributing
 
