@@ -17,6 +17,7 @@ import { toS3ProfileConfig } from '../destination-prep';
 import { connectToServer } from '@/lib/ssh';
 import type { ServerRow } from './runner-types';
 import { shellSingleQuote } from '@/lib/ssh/rsync';
+import { parseBackupSkippedSymlinks } from '../log-format';
 
 export const TREE_SAMPLE_MAX_FILES = 32;
 export const TREE_SAMPLE_MAX_BYTES = 32 * 1024 * 1024;
@@ -72,7 +73,63 @@ async function readLocalFileToEnd(file: string): Promise<number> {
   });
 }
 
-function compareRunCounts(input: {
+type ParsedLogCounts = {
+  isScp: boolean;
+  rsyncTotal: { files: number | null; bytes: number | null } | null;
+  rsyncBreakdown: {
+    files: number;
+    reg: number;
+    dirs: number;
+    links: number;
+    bytes: number | null;
+  } | null;
+  s3Files: { files: number; bytes: number | null } | null;
+};
+
+function parseCountNumber(value: string | undefined): number | null {
+  if (!value) return null;
+  const parsed = Number(value.replace(/,/g, ''));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseLogCounts(logOutput: string | null | undefined): ParsedLogCounts {
+  const text = logOutput ?? '';
+  const isScp = /SCP Backup Summary:|Backup Transfer \(scp\)/.test(text);
+  const totalFilesMatch = /Number of files:\s*([\d,]+)/.exec(text);
+  const totalBytesMatch = /Total file size:\s*([\d,]+)\s*bytes/.exec(text);
+  const totalFiles = parseCountNumber(totalFilesMatch?.[1]);
+  const totalBytes = parseCountNumber(totalBytesMatch?.[1]);
+  const breakdownMatch = /Number of files:\s*([\d,]+)\s*\(([^)]*)\)/.exec(text);
+  let rsyncBreakdown: ParsedLogCounts['rsyncBreakdown'] = null;
+  if (breakdownMatch && totalFiles != null) {
+    const parts = breakdownMatch[2] ?? '';
+    rsyncBreakdown = {
+      files: totalFiles,
+      reg: parseCountNumber(/reg:\s*([\d,]+)/.exec(parts)?.[1]) ?? 0,
+      dirs: parseCountNumber(/dir:\s*([\d,]+)/.exec(parts)?.[1]) ?? 0,
+      links: parseCountNumber(/link:\s*([\d,]+)/.exec(parts)?.[1]) ?? 0,
+      bytes: totalBytes,
+    };
+  }
+  const s3FilesMatch = /^Files:\s*([\d,]+)\s*$/m.exec(text);
+  const s3BytesMatch = /^Total size:\s*([\d,]+)\s*bytes\s*$/m.exec(text);
+  const s3FileCount = parseCountNumber(s3FilesMatch?.[1]);
+  const s3Files =
+    s3FileCount != null
+      ? { files: s3FileCount, bytes: parseCountNumber(s3BytesMatch?.[1]) }
+      : null;
+  const rsyncTotal =
+    totalFiles != null || totalBytes != null
+      ? { files: totalFiles, bytes: totalBytes }
+      : null;
+  return { isScp, rsyncTotal, rsyncBreakdown, s3Files };
+}
+
+function positiveCount(value?: number | null): number | null {
+  return value != null && value > 0 ? value : null;
+}
+
+type CompareRunCountsInput = {
   files: number;
   dirs: number;
   symlinks: number;
@@ -80,44 +137,244 @@ function compareRunCounts(input: {
   bytes: number;
   expectedFileCount?: number | null;
   expectedTotalSize?: number | null;
-}): {
+  /** Backup run log: method/count convention and skipped-symlink warnings. */
+  logOutput?: string | null;
+  enableFileRetention?: boolean;
+  destinationKind?: string | null;
+};
+
+type CompareRunCountsResult = {
   compared: boolean;
   expectedFiles: number | null;
   expectedBytes: number | null;
-} {
-  const expectedFiles =
-    input.expectedFileCount != null && input.expectedFileCount > 0
-      ? input.expectedFileCount
-      : null;
-  const expectedBytes =
-    input.expectedTotalSize != null && input.expectedTotalSize > 0
-      ? input.expectedTotalSize
-      : null;
+  note: string;
+};
+
+export function compareRunCounts(input: CompareRunCountsInput): CompareRunCountsResult {
+  const logCounts = parseLogCounts(input.logOutput);
+  const skipped = parseBackupSkippedSymlinks(input.logOutput);
+  const isS3 = input.destinationKind === 's3';
   const symlinkBytes = input.symlinkBytes ?? 0;
-  if (expectedFiles != null) {
-    const entries = input.files + input.dirs + input.symlinks;
-    // rsync reports its root directory too; the SCP fallback reports regular
-    // files only (no dirs/symlinks). Accept either authoritative form.
-    const acceptable = new Set([input.files, entries, entries + 1]);
-    if (!acceptable.has(expectedFiles)) {
+  const historyFiles = positiveCount(input.expectedFileCount);
+  const historyBytes = positiveCount(input.expectedTotalSize);
+  // rsync's `Number of files` / `Total file size` include every source symlink,
+  // including the ones `--safe-links` skipped, and the root directory. The
+  // warning block lists the skipped links so their entries/bytes are explained.
+  const skippedCount = skipped.source === 'rsync' ? skipped.count : 0;
+  const skippedTargetBytes = skipped.source === 'rsync' ? skipped.targetBytes : 0;
+  const skippedTargetsKnown =
+    skippedCount === 0 || skipped.detailLines >= skippedCount;
+
+  type Convention =
+    | {
+        kind: 'rsync-breakdown';
+        reg: number;
+        dirs: number;
+        links: number;
+        totalFiles: number | null;
+        totalBytes: number | null;
+      }
+    | {
+        kind: 'rsync-total';
+        files: number | null;
+        bytes: number | null;
+      }
+    | { kind: 'files'; files: number | null; bytes: number | null };
+
+  let convention: Convention;
+  if (isS3 && logCounts.s3Files) {
+    convention = {
+      kind: 'files',
+      files: logCounts.s3Files.files,
+      bytes: logCounts.s3Files.bytes ?? historyBytes,
+    };
+  } else if (isS3) {
+    // S3 objects are regular files only: no dirs, no symlinks, and skipped
+    // symlinks were never part of the upload counts.
+    convention = { kind: 'files', files: historyFiles, bytes: historyBytes };
+  } else if (logCounts.isScp) {
+    convention = {
+      kind: 'files',
+      files: logCounts.rsyncTotal?.files ?? historyFiles,
+      bytes: logCounts.rsyncTotal?.bytes ?? historyBytes,
+    };
+  } else if (logCounts.rsyncBreakdown) {
+    convention = {
+      kind: 'rsync-breakdown',
+      reg: logCounts.rsyncBreakdown.reg,
+      dirs: logCounts.rsyncBreakdown.dirs,
+      links: logCounts.rsyncBreakdown.links,
+      totalFiles: logCounts.rsyncBreakdown.files ?? historyFiles,
+      totalBytes: logCounts.rsyncBreakdown.bytes ?? historyBytes,
+    };
+  } else if (logCounts.s3Files && !logCounts.rsyncTotal) {
+    // S3 source downloaded to a local/SSH tree: the log counts regular files.
+    convention = {
+      kind: 'files',
+      files: logCounts.s3Files.files,
+      bytes: logCounts.s3Files.bytes ?? historyBytes,
+    };
+  } else if (logCounts.rsyncTotal) {
+    convention = {
+      kind: 'rsync-total',
+      files: logCounts.rsyncTotal.files ?? historyFiles,
+      bytes: logCounts.rsyncTotal.bytes ?? historyBytes,
+    };
+  } else {
+    convention = { kind: 'rsync-total', files: historyFiles, bytes: historyBytes };
+  }
+
+  const expectedFiles =
+    convention.kind === 'rsync-breakdown'
+      ? convention.totalFiles
+      : convention.files;
+  const expectedBytes =
+    convention.kind === 'rsync-breakdown'
+      ? convention.totalBytes
+      : convention.bytes;
+
+  const expectedHadFiles =
+    convention.kind === 'rsync-breakdown'
+      ? convention.reg > 0
+      : convention.kind === 'files'
+        ? (convention.files ?? 0) > 0
+        : (convention.files ?? 0) > 1 || (convention.bytes ?? 0) > 0;
+  if (expectedHadFiles && input.files === 0 && input.symlinks === 0) {
+    throw new Error(
+      'Stored path tree is empty: the backup run recorded files but the stored tree has none'
+    );
+  }
+
+  if (input.enableFileRetention) {
+    return {
+      compared: false,
+      expectedFiles,
+      expectedBytes,
+      note: 'file retention is enabled; file counts are not compared',
+    };
+  }
+
+  if (expectedFiles == null && expectedBytes == null) {
+    return {
+      compared: false,
+      expectedFiles: null,
+      expectedBytes: null,
+      note: 'run history had no recorded counts to compare',
+    };
+  }
+
+  let extra = 0;
+  let extraBytes = 0;
+  let explainedMissing = 0;
+
+  if (convention.kind === 'rsync-breakdown') {
+    const expectedDirs = Math.max(0, convention.dirs - 1);
+    const missingFiles = Math.max(0, convention.reg - input.files);
+    const missingDirs = Math.max(0, expectedDirs - input.dirs);
+    const missingLinks = Math.max(0, convention.links - input.symlinks);
+    const totalMissing = missingFiles + missingDirs + missingLinks;
+    explainedMissing = Math.min(totalMissing, skippedCount);
+    const unexplained = totalMissing - explainedMissing;
+    if (unexplained > 0) {
       throw new Error(
-        `Path tree file count mismatch: backup run recorded ${expectedFiles} file(s), stored tree has ${entries} entries (${input.files} files, ${input.dirs} directories, ${input.symlinks} symlinks)`
+        `Path tree file count mismatch: backup run recorded ${expectedFiles ?? convention.reg + convention.dirs + convention.links} file(s), stored tree has ${input.files} file(s), ${input.dirs} director${input.dirs === 1 ? 'y' : 'ies'} and ${input.symlinks} symlink(s); ${unexplained} missing after accounting for ${skippedCount} skipped symlink(s)`
       );
     }
+    extra =
+      Math.max(0, input.files - convention.reg) +
+      Math.max(0, input.dirs - expectedDirs) +
+      Math.max(0, input.symlinks - convention.links);
+    if (convention.totalBytes != null) {
+      const expectedRegular = Math.max(
+        0,
+        convention.totalBytes -
+          symlinkBytes -
+          (skippedTargetsKnown ? skippedTargetBytes : 0)
+      );
+      if (input.bytes < expectedRegular) {
+        if (!(skippedCount > 0 && !skippedTargetsKnown)) {
+          throw new Error(
+            `Path tree size mismatch: backup run recorded ${convention.totalBytes} byte(s), stored tree has ${input.bytes} regular-file bytes; expected at least ${expectedRegular} byte(s) after symlink targets`
+          );
+        }
+      } else {
+        extraBytes = input.bytes - expectedRegular;
+      }
+    }
+  } else if (convention.kind === 'rsync-total') {
+    if (convention.files != null) {
+      // rsync counts its root directory too; the walk counts subdirectories only.
+      const storedEntries = input.files + input.dirs + input.symlinks + 1;
+      const missing = Math.max(0, convention.files - storedEntries);
+      explainedMissing = Math.min(missing, skippedCount);
+      const unexplained = missing - explainedMissing;
+      if (unexplained > 0) {
+        throw new Error(
+          `Path tree file count mismatch: backup run recorded ${convention.files} file(s), stored tree has ${storedEntries} entries including its root (${input.files} files, ${input.dirs} directories, ${input.symlinks} symlinks); ${unexplained} missing after accounting for ${skippedCount} skipped symlink(s)`
+        );
+      }
+      extra = Math.max(0, storedEntries - convention.files);
+    }
+    if (convention.bytes != null) {
+      const expectedRegular = Math.max(
+        0,
+        convention.bytes -
+          symlinkBytes -
+          (skippedTargetsKnown ? skippedTargetBytes : 0)
+      );
+      if (input.bytes < expectedRegular) {
+        if (!(skippedCount > 0 && !skippedTargetsKnown)) {
+          throw new Error(
+            `Path tree size mismatch: backup run recorded ${convention.bytes} byte(s), stored tree has ${input.bytes} regular-file bytes; expected at least ${expectedRegular} byte(s) after symlink targets`
+          );
+        }
+      } else {
+        extraBytes = input.bytes - expectedRegular;
+      }
+    }
+  } else {
+    if (convention.files != null) {
+      const missing = Math.max(0, convention.files - input.files);
+      if (missing > 0) {
+        throw new Error(
+          `Path tree file count mismatch: backup run recorded ${convention.files} file(s), stored tree has ${input.files} file(s); ${missing} missing`
+        );
+      }
+      extra = Math.max(0, input.files - convention.files);
+    }
+    if (convention.bytes != null) {
+      if (input.bytes < convention.bytes) {
+        throw new Error(
+          `Path tree size mismatch: backup run recorded ${convention.bytes} byte(s), stored tree has ${input.bytes} byte(s); ${convention.bytes - input.bytes} missing`
+        );
+      }
+      extraBytes = Math.max(0, input.bytes - convention.bytes);
+    }
   }
-  if (expectedBytes != null) {
-    // rsync's total file size also counts symlink target strings.
-    const acceptable = new Set([input.bytes, input.bytes + symlinkBytes]);
-    if (!acceptable.has(expectedBytes)) {
-      throw new Error(
-        `Path tree size mismatch: backup run recorded ${expectedBytes} byte(s), stored tree has ${input.bytes} regular-file bytes${symlinkBytes > 0 ? ` plus ${symlinkBytes} symlink target bytes` : ''}`
+
+  const parts: string[] = [];
+  if (extra > 0) {
+    parts.push(
+      `${extra} more than the last run recorded; files deleted at the source are kept`
+    );
+  }
+  if (explainedMissing > 0) {
+    parts.push(`${explainedMissing} fewer than recorded; explained by skipped symlinks`);
+  }
+  if (parts.length === 0) {
+    if (extraBytes > 0) {
+      parts.push(`${extraBytes} byte(s) more than the last run recorded`);
+    } else {
+      parts.push(
+        `counts match run history (${expectedFiles ?? '—'} files, ${expectedBytes ?? '—'} bytes)`
       );
     }
   }
   return {
-    compared: expectedFiles != null || expectedBytes != null,
+    compared: true,
     expectedFiles,
     expectedBytes,
+    note: parts.join('; '),
   };
 }
 
@@ -125,6 +382,9 @@ export async function testLocalPathTree(options: {
   root: string;
   expectedFileCount?: number | null;
   expectedTotalSize?: number | null;
+  logOutput?: string | null;
+  enableFileRetention?: boolean;
+  destinationKind?: string | null;
   signal?: AbortSignal;
   log?: (line: string) => void;
 }): Promise<PathTreeCheckResult> {
@@ -143,6 +403,9 @@ export async function testLocalPathTree(options: {
       bytes,
       expectedFileCount: options.expectedFileCount,
       expectedTotalSize: options.expectedTotalSize,
+      logOutput: options.logOutput,
+      enableFileRetention: options.enableFileRetention,
+      destinationKind: options.destinationKind,
     });
     return {
       files: 1,
@@ -155,7 +418,10 @@ export async function testLocalPathTree(options: {
       comparedRunCounts: compared.compared,
       expectedFiles: compared.expectedFiles,
       expectedBytes: compared.expectedBytes,
-      note: 'Read the stored file completely',
+      note:
+        compared.compared
+          ? `Read the stored file completely; ${compared.note}`
+          : `Read the stored file completely; ${compared.note}`,
     };
   }
   if (!stat.isDirectory()) {
@@ -197,6 +463,9 @@ export async function testLocalPathTree(options: {
     bytes,
     expectedFileCount: options.expectedFileCount,
     expectedTotalSize: options.expectedTotalSize,
+    logOutput: options.logOutput,
+    enableFileRetention: options.enableFileRetention,
+    destinationKind: options.destinationKind,
   });
 
   const list = await walkLocal(options.root);
@@ -222,9 +491,7 @@ export async function testLocalPathTree(options: {
   log(
     `Path tree: ${files} file(s), ${dirs} director${dirs === 1 ? 'y' : 'ies'}, ${bytes} byte(s); read ${sampleFiles} complete sample file(s) (${sampleBytes} bytes)`
   );
-  const expectedNote = compared.compared
-    ? `counts match run history (${compared.expectedFiles ?? '—'} files, ${compared.expectedBytes ?? '—'} bytes)`
-    : 'run history had no recorded counts to compare';
+  const expectedNote = compared.note;
   return {
     files,
     dirs,
@@ -301,6 +568,9 @@ export async function testRemotePathTree(options: {
   root: string;
   expectedFileCount?: number | null;
   expectedTotalSize?: number | null;
+  logOutput?: string | null;
+  enableFileRetention?: boolean;
+  destinationKind?: string | null;
   signal?: AbortSignal;
   log?: (line: string) => void;
 }): Promise<PathTreeCheckResult> {
@@ -343,13 +613,14 @@ export async function testRemotePathTree(options: {
       bytes: stats.bytes,
       expectedFileCount: options.expectedFileCount,
       expectedTotalSize: options.expectedTotalSize,
+      logOutput: options.logOutput,
+      enableFileRetention: options.enableFileRetention,
+      destinationKind: options.destinationKind,
     });
     log(
       `Remote path tree on ${server.name}: ${stats.files} file(s), ${stats.bytes} byte(s); read ${stats.sampleFiles} complete sample file(s) (${stats.sampleBytes} bytes)`
     );
-    const expectedNote = compared.compared
-      ? `counts match run history (${compared.expectedFiles ?? '—'} files, ${compared.expectedBytes ?? '—'} bytes)`
-      : 'run history had no recorded counts to compare';
+    const expectedNote = compared.note;
     return {
       files: stats.files,
       dirs: stats.dirs,
@@ -376,6 +647,9 @@ export async function testS3PathTree(options: {
   destinationS3Profile: Parameters<typeof toS3ProfileConfig>[0];
   expectedFileCount?: number | null;
   expectedTotalSize?: number | null;
+  logOutput?: string | null;
+  enableFileRetention?: boolean;
+  destinationKind?: string | null;
   signal?: AbortSignal;
   log?: (line: string) => void;
 }): Promise<PathTreeCheckResult> {
@@ -435,13 +709,14 @@ export async function testS3PathTree(options: {
       bytes,
       expectedFileCount: options.expectedFileCount,
       expectedTotalSize: options.expectedTotalSize,
+      logOutput: options.logOutput,
+      enableFileRetention: options.enableFileRetention,
+      destinationKind: options.destinationKind ?? 's3',
     });
     log(
       `S3 path tree ${options.artifactPath}: ${sorted.length} object(s), ${bytes} byte(s); read ${sampleFiles} complete sample object(s) (${sampleBytes} bytes)`
     );
-    const expectedNote = compared.compared
-      ? `counts match run history (${compared.expectedFiles ?? '—'} files, ${compared.expectedBytes ?? '—'} bytes)`
-      : 'run history had no recorded counts to compare';
+    const expectedNote = compared.note;
     return {
       files: sorted.length,
       dirs: 0,

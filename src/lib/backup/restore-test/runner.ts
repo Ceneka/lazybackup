@@ -510,6 +510,13 @@ export async function runRestoreTest(options: {
     const started = Date.now();
     const expectedFileCount = history.fileCount;
     const expectedTotalSize = history.totalSize;
+    const treeCompareOptions = {
+      expectedFileCount,
+      expectedTotalSize,
+      logOutput: history.logOutput,
+      enableFileRetention: Boolean(config.enableFileRetention),
+      destinationKind: effective.destinationKind,
+    };
     let result:
       | Awaited<ReturnType<typeof testLocalPathTree>>
       | Awaited<ReturnType<typeof testRemotePathTree>>
@@ -517,8 +524,7 @@ export async function runRestoreTest(options: {
     if (effective.destinationKind === 'local') {
       result = await testLocalPathTree({
         root: artifactPath,
-        expectedFileCount,
-        expectedTotalSize,
+        ...treeCompareOptions,
         signal,
         log,
       });
@@ -529,8 +535,7 @@ export async function runRestoreTest(options: {
       result = await testRemotePathTree({
         server: normalizeServer(endpoints.destinationServer),
         root: artifactPath,
-        expectedFileCount,
-        expectedTotalSize,
+        ...treeCompareOptions,
         signal,
         log,
       });
@@ -541,8 +546,7 @@ export async function runRestoreTest(options: {
       result = await testS3PathTree({
         artifactPath,
         destinationS3Profile: endpoints.destinationS3Profile,
-        expectedFileCount,
-        expectedTotalSize,
+        ...treeCompareOptions,
         signal,
         log,
       });

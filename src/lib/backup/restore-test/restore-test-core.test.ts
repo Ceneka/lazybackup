@@ -235,10 +235,11 @@ describe('restore-test path tree', () => {
     await fs.writeFile(path.join(dir, 'a.txt'), 'hello');
     await fs.writeFile(path.join(dir, 'sub', 'b.txt'), 'world!');
     await fs.symlink('a.txt', path.join(dir, 'link'));
+    // rsync counts its root directory and symlink target bytes in its stats.
     const result = await testLocalPathTree({
       root: dir,
-      expectedFileCount: 4,
-      expectedTotalSize: 11,
+      expectedFileCount: 5,
+      expectedTotalSize: 16,
     });
     expect(result.files).toBe(2);
     expect(result.dirs).toBe(1);
@@ -252,16 +253,27 @@ describe('restore-test path tree', () => {
       testLocalPathTree({
         root: dir,
         expectedFileCount: 99,
-        expectedTotalSize: 11,
+        expectedTotalSize: 16,
       })
     ).rejects.toThrow(/file count mismatch/);
     await expect(
       testLocalPathTree({
         root: dir,
-        expectedFileCount: 4,
-        expectedTotalSize: 12,
+        expectedFileCount: 5,
+        expectedTotalSize: 17,
       })
     ).rejects.toThrow(/size mismatch/);
+
+    // More than recorded (e.g. mirror kept files deleted at the source) is fine.
+    const extra = await testLocalPathTree({
+      root: dir,
+      expectedFileCount: 4,
+      expectedTotalSize: 10,
+    });
+    expect(extra.comparedRunCounts).toBe(true);
+    expect(extra.note).toContain(
+      'more than the last run recorded; files deleted at the source are kept'
+    );
   });
 });
 
