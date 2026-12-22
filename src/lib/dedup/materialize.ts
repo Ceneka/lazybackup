@@ -74,13 +74,51 @@ export type PlanChunkedArtifactOptions = {
   signal?: AbortSignal;
   /** Ranges fetched ahead of the one being emitted (default 4). */
   concurrency?: number;
+  /**
+   * Partial plan: only these manifest chunk positions are resolved/validated
+   * and can be read through `createRawRangeReader` (used for selective reads
+   * from Bro Space peers so only the packs holding them are recalled). `open()`
+   * is refused on a partial plan.
+   */
+  neededChunkIndices?: readonly number[];
 };
 
 export type OpenChunkedArtifactOptions = {
   signal?: AbortSignal;
   /** Map an error before it is used to destroy the stream (e.g. restore errors). */
   mapError?: (error: unknown) => Error;
+  /** Called for each manifest chunk (in order) with its verified plaintext bytes. */
+  onChunk?: (position: number, rawBytes: Buffer) => void;
 };
+
+/** Random-access reader over the uncompressed artifact bytes. */
+export type RawRangeReader = {
+  /** Plaintext (uncompressed) artifact size. */
+  readonly size: number;
+  /** Stream `[offset, offset + length)` of the uncompressed artifact. */
+  read(
+    offset: number,
+    length: number,
+    options?: { signal?: AbortSignal }
+  ): Readable;
+  /** Collect `[offset, offset + length)` into memory (small ranges only). */
+  readBuffer(
+    offset: number,
+    length: number,
+    options?: { signal?: AbortSignal }
+  ): Promise<Buffer>;
+};
+
+export type RawSizesSource =
+  | Uint32Array
+  | readonly number[]
+  | { length: number; get(index: number): number };
+
+function rawSizeAt(source: RawSizesSource, index: number): number {
+  return Array.isArray(source) || source instanceof Uint32Array
+    ? (source as readonly number[])[index]!
+    : (source as { get(index: number): number }).get(index);
+}
 
 export type ChunkedArtifactPlan = {
   /** The manifest without its chunk list (the plan keeps compact ids instead). */
@@ -96,6 +134,12 @@ export type ChunkedArtifactPlan = {
   emittedBytes: number | null;
   /** Stream the materialized `.gz` bytes (one verified pass over the chunk store). */
   open: (options?: OpenChunkedArtifactOptions) => Readable;
+  /**
+   * Random-access reader over the uncompressed tar bytes. Needs the plaintext
+   * size of every manifest chunk (local raw-size cache or a sequential pass);
+   * only the chunks overlapping a requested range are fetched and verified.
+   */
+  createRawRangeReader: (rawSizes: RawSizesSource) => RawRangeReader;
 };
 
 export type MaterializeChunkedArtifactOptions = PlanChunkedArtifactOptions & {
@@ -281,6 +325,28 @@ export async function planChunkedArtifact(
     positions,
   } = await loadPlanManifest(manifestBytes, manifestRelPath, identities);
   const chunkCount = positions.length;
+  const partial = options.neededChunkIndices !== undefined;
+  let neededMask: Uint8Array | null = null;
+  if (options.neededChunkIndices) {
+    neededMask = new Uint8Array(chunkCount);
+    for (const index of options.neededChunkIndices) {
+      if (!Number.isInteger(index) || index < 0 || index >= chunkCount) {
+        throw new Error(
+          `Invalid needed chunk index ${String(index)} for ${manifestRelPath} (${chunkCount} chunks)`
+        );
+      }
+      neededMask[index] = 1;
+    }
+  }
+  const isNeeded = (position: number): boolean =>
+    neededMask === null || neededMask[position] === 1;
+  let neededEntries: Set<number> | null = null;
+  if (neededMask) {
+    neededEntries = new Set<number>();
+    for (let position = 0; position < chunkCount; position += 1) {
+      if (neededMask[position] === 1) neededEntries.add(positions[position]!);
+    }
+  }
   const garbageHint = createParseGarbageHint();
   garbageHint(manifestBytes.byteLength);
 
@@ -346,6 +412,9 @@ export async function planChunkedArtifact(
         for (const [id, offset, length] of index.chunks) {
           const entry = table.findHex(id);
           if (entry < 0) continue;
+          if (neededEntries) {
+            if (!neededEntries.has(entry)) continue;
+          }
           const current = table.getU32(COL_INDEX, entry);
           if (current !== NO_VALUE && current < position) continue;
           table.setU32(COL_INDEX, entry, position);
@@ -364,6 +433,7 @@ export async function planChunkedArtifact(
   );
 
   for (let position = 0; position < chunkCount; position += 1) {
+    if (!isNeeded(position)) continue;
     const entry = positions[position]!;
     if (table.getU32(COL_INDEX, entry) !== NO_VALUE) continue;
     let message = chunkMissingMessage(table.keyHex(entry), manifestRelPath, store.label);
@@ -387,6 +457,7 @@ export async function planChunkedArtifact(
   let rangeCount = 0;
   let storedBytes = 0;
   for (let position = 0; position < chunkCount; position += 1) {
+    if (!isNeeded(position)) continue;
     const entry = positions[position]!;
     const index = table.getU32(COL_INDEX, entry);
     const offset = table.getU32(COL_OFFSET, entry);
@@ -434,8 +505,13 @@ export async function planChunkedArtifact(
     Math.floor(options.concurrency ?? PREFETCH_CONCURRENCY)
   );
 
-  const open = (openOptions?: OpenChunkedArtifactOptions): Readable =>
-    openPlannedStream({
+  const open = (openOptions?: OpenChunkedArtifactOptions): Readable => {
+    if (partial) {
+      throw new Error(
+        `Chunk manifest ${manifestRelPath} was planned for partial reads only`
+      );
+    }
+    return openPlannedStream({
       store,
       manifest: summary,
       manifestRelPath,
@@ -447,7 +523,239 @@ export async function planChunkedArtifact(
       concurrency,
       signal: openOptions?.signal,
       mapError: openOptions?.mapError,
+      onChunk: openOptions?.onChunk,
     });
+  };
+  const chunkerMax = summary.chunker.max;
+  const decodeRawChunk = async (
+    position: number,
+    entry: number,
+    storedBytes: Uint8Array,
+    expectedChunkSize: number
+  ): Promise<Buffer> => {
+    const id = (): string => table.keyHex(entry);
+    if (storedBytes.byteLength > MAX_STORED_CHUNK_BYTES) {
+      throw new Error(
+        `Chunk integrity check failed: stored chunk ${id()} in ${manifestRelPath} is too large (${storedBytes.byteLength} bytes; limit ${MAX_STORED_CHUNK_BYTES})`
+      );
+    }
+    let gzipBytes: Buffer;
+    if (encrypted) {
+      try {
+        gzipBytes = await decryptAgeBytes(storedBytes, identities!);
+      } catch (error) {
+        throw new Error(
+          `Chunk integrity check failed: chunk ${id()} in ${manifestRelPath} could not be decrypted: ${describeError(error)}`
+        );
+      }
+    } else {
+      gzipBytes = Buffer.from(storedBytes);
+    }
+    let rawBytes: Buffer;
+    try {
+      rawBytes = gunzipSync(gzipBytes, { maxOutputLength: chunkerMax });
+    } catch (error) {
+      throw new Error(
+        `Chunk integrity check failed: chunk ${id()} in ${manifestRelPath} is not a valid gzip member within the size limit: ${describeError(error)}`
+      );
+    }
+    if (!encrypted) {
+      const rawDigest = createHash('sha256').update(rawBytes).digest();
+      if (!table.keyEqualsBytes(entry, rawDigest)) {
+        throw new Error(
+          `Chunk integrity check failed: chunk ${id()} in ${manifestRelPath} does not match its sha256 (${rawDigest.toString('hex')})`
+        );
+      }
+    }
+    if (rawBytes.length !== expectedChunkSize) {
+      throw new Error(
+        `Chunk integrity check failed: chunk ${id()} in ${manifestRelPath} (position ${position}) has raw size ${rawBytes.length}, expected ${expectedChunkSize}`
+      );
+    }
+    return rawBytes;
+  };
+
+  const createRawRangeReader = (rawSizes: RawSizesSource): RawRangeReader => {
+    if (rawSizes.length !== chunkCount) {
+      throw new Error(
+        `Raw-size table has ${rawSizes.length} entries, expected ${chunkCount} chunks for ${manifestRelPath}`
+      );
+    }
+    const cumulative = new Float64Array(chunkCount + 1);
+    let total = 0;
+    for (let position = 0; position < chunkCount; position += 1) {
+      const size = rawSizeAt(rawSizes, position);
+      if (!Number.isInteger(size) || size < 1 || size > chunkerMax) {
+        throw new Error(
+          `Invalid raw chunk size at position ${position} of ${manifestRelPath}: ${String(size)}`
+        );
+      }
+      total += size;
+      cumulative[position + 1] = total;
+    }
+    if (total !== expectedRawSize) {
+      throw new Error(
+        `Raw-size table covers ${total} bytes, expected ${expectedRawSize} for ${manifestRelPath}`
+      );
+    }
+
+    const findChunk = (offset: number): number => {
+      let low = 0;
+      let high = chunkCount - 1;
+      while (low < high) {
+        const mid = (low + high + 1) >>> 1;
+        if (cumulative[mid]! <= offset) low = mid;
+        else high = mid - 1;
+      }
+      return low;
+    };
+
+    const read = (
+      offset: number,
+      length: number,
+      readOptions?: { signal?: AbortSignal }
+    ): Readable => {
+      if (!Number.isSafeInteger(offset) || offset < 0) {
+        throw new Error(`Invalid raw range offset: ${String(offset)}`);
+      }
+      if (!Number.isSafeInteger(length) || length < 0) {
+        throw new Error(`Invalid raw range length: ${String(length)}`);
+      }
+      const end = offset + length;
+      if (end > total) {
+        throw new Error(
+          `Raw range ${offset}+${length} exceeds artifact size ${total} for ${manifestRelPath}`
+        );
+      }
+      if (length === 0) return Readable.from([]);
+      const firstPosition = findChunk(offset);
+      const lastPosition = findChunk(end - 1);
+      const outerSignal = readOptions?.signal;
+      const controller = new AbortController();
+      const onOuterAbort = () => controller.abort(outerSignal?.reason);
+      if (outerSignal?.aborted) controller.abort(outerSignal.reason);
+      else outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+      const signal = controller.signal;
+
+      const generate = async function* (): AsyncGenerator<Buffer, void, void> {
+        type FetchRange = {
+          packId: string;
+          offset: number;
+          length: number;
+          positions: number[];
+        };
+        const ranges: FetchRange[] = [];
+        for (let position = firstPosition; position <= lastPosition; position += 1) {
+          if (!isNeeded(position)) {
+            throw new Error(
+              `Chunk position ${position} of ${manifestRelPath} is not part of this partial plan`
+            );
+          }
+          const entry = positions[position]!;
+          const packIndex = table.getU32(COL_INDEX, entry);
+          const offsetInPack = table.getU32(COL_OFFSET, entry);
+          const blobLength = table.getU32(COL_LENGTH, entry);
+          const packId = indexPackIds[packIndex]!;
+          const last = ranges[ranges.length - 1];
+          if (
+            last &&
+            last.packId === packId &&
+            offsetInPack === last.offset + last.length &&
+            last.length + blobLength <= MAX_READ_RANGE_BYTES
+          ) {
+            last.length += blobLength;
+            last.positions.push(position);
+            continue;
+          }
+          ranges.push({
+            packId,
+            offset: offsetInPack,
+            length: blobLength,
+            positions: [position],
+          });
+        }
+        try {
+          for (const range of ranges) {
+            if (signal.aborted) signal.throwIfAborted();
+            let bytes: Uint8Array;
+            try {
+              const results = await store.readPackRanges(
+                range.packId,
+                [{ offset: range.offset, length: range.length }],
+                signal
+              );
+              if (results.length !== 1) {
+                throw new Error(
+                  `Chunk integrity check failed: pack ${range.packId} range ${range.offset}+${range.length} returned ${results.length} ranges`
+                );
+              }
+              bytes = results[0]!;
+            } catch (error) {
+              if (error instanceof ChunkMissingError || isChunkMissingError(error)) {
+                const firstEntry = positions[range.positions[0]!]!;
+                throw new Error(
+                  chunkMissingMessage(table.keyHex(firstEntry), manifestRelPath, store.label)
+                );
+              }
+              throw error;
+            }
+            if (bytes.byteLength !== range.length) {
+              throw new Error(
+                `Chunk integrity check failed: pack ${range.packId} range ${range.offset}+${range.length} returned ${bytes.byteLength} bytes (expected ${range.length})`
+              );
+            }
+            let cursor = 0;
+            for (const position of range.positions) {
+              if (signal.aborted) signal.throwIfAborted();
+              const entry = positions[position]!;
+              const blobLength = table.getU32(COL_LENGTH, entry);
+              const slice = bytes.subarray(cursor, cursor + blobLength);
+              cursor += blobLength;
+              if (slice.byteLength !== blobLength) {
+                throw new Error(
+                  `Chunk integrity check failed: pack ${range.packId} returned a short slice for chunk ${table.keyHex(entry)} (expected ${blobLength} bytes, got ${slice.byteLength})`
+                );
+              }
+              const raw = await decodeRawChunk(
+                position,
+                entry,
+                slice,
+                rawSizeAt(rawSizes, position)
+              );
+              const chunkStart = cumulative[position]!;
+              const chunkEnd = cumulative[position + 1]!;
+              const from = Math.max(offset, chunkStart) - chunkStart;
+              const to = Math.min(end, chunkEnd) - chunkStart;
+              if (to > from) yield raw.subarray(from, to);
+            }
+          }
+        } finally {
+          outerSignal?.removeEventListener('abort', onOuterAbort);
+        }
+      };
+      const stream = Readable.from(generate());
+      const destroyStream = () => {
+        if (!signal.aborted) controller.abort(new Error('Raw range stream was closed'));
+      };
+      stream.once('close', destroyStream);
+      return stream;
+    };
+
+    const readBuffer = async (
+      offset: number,
+      length: number,
+      readOptions?: { signal?: AbortSignal }
+    ): Promise<Buffer> => {
+      const stream = read(offset, length, readOptions);
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks, length);
+    };
+
+    return { size: total, read, readBuffer };
+  };
 
   return {
     manifest: summary,
@@ -458,6 +766,7 @@ export async function planChunkedArtifact(
     storedBytes,
     emittedBytes: encrypted ? null : storedBytes,
     open,
+    createRawRangeReader,
   };
 }
 
@@ -473,6 +782,7 @@ function openPlannedStream(ctx: {
   concurrency: number;
   signal?: AbortSignal;
   mapError?: (error: unknown) => Error;
+  onChunk?: (position: number, rawBytes: Buffer) => void;
 }): Readable {
   const {
     store,
@@ -544,7 +854,7 @@ function openPlannedStream(ctx: {
     // Held back until the final size/content checks pass (see file header).
     let heldBack: Buffer | null = null;
 
-    const processChunk = async (entry: number, bytes: Uint8Array): Promise<void> => {
+    const processChunk = async (entry: number, bytes: Uint8Array): Promise<Buffer> => {
       throwIfStopped();
       // Hex only for messages: the plan keeps binary ids.
       const id = (): string => table.keyHex(entry);
@@ -608,6 +918,7 @@ function openPlannedStream(ctx: {
       totalRawBytes += chunkLength;
       if (heldBack) await pushBytes(heldBack);
       heldBack = gzipBytes;
+      return rawBytes;
     };
 
     const missingChunkError = (id: string): Error =>
@@ -675,7 +986,8 @@ function openPlannedStream(ctx: {
               `Chunk integrity check failed: pack ${packId} returned a short slice for chunk ${table.keyHex(entry)} (expected ${blobLength} bytes, got ${slice.byteLength})`
             );
           }
-          await processChunk(entry, slice);
+          const rawBytes = await processChunk(entry, slice);
+          ctx.onChunk?.(position, rawBytes);
         }
       }
 

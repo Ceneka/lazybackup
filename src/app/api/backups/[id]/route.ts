@@ -32,10 +32,10 @@ import { buildUpcomingEntry } from '@/lib/cron/next';
 import { removeDedupCatalog } from '@/lib/dedup/catalog';
 import { removeDedupIndexCache } from '@/lib/dedup/index-cache';
 import { db } from '@/lib/db';
-import { backupConfigs } from '@/lib/db/schema';
+import { backupConfigs, backupHistory } from '@/lib/db/schema';
 import { scheduleBackup, stopBackup } from '@/lib/scheduler';
 import { getAppTimezone } from '@/lib/settings/timezone';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
@@ -313,6 +313,10 @@ export async function DELETE(
       where: eq(backupConfigs.copyOfConfigId, id),
       columns: { id: true },
     });
+    const historyIdsBeforeDelete = await db
+      .select({ id: backupHistory.id })
+      .from(backupHistory)
+      .where(inArray(backupHistory.configId, [id, ...copies.map((copy) => copy.id)]));
     for (const copy of copies) {
       stopBackup(copy.id);
       try {
@@ -339,6 +343,17 @@ export async function DELETE(
 
     // Delete the backup configuration
     await db.delete(backupConfigs).where(eq(backupConfigs.id, id));
+
+    try {
+      const { cancelArchiveIndexJob } = await import('@/lib/backup/file-browser');
+      const { removeArchiveIndex } = await import('@/lib/backup/archive-index');
+      for (const row of historyIdsBeforeDelete) {
+        cancelArchiveIndexJob(row.id);
+        await removeArchiveIndex(row.id);
+      }
+    } catch (indexError) {
+      console.warn('Failed to remove archive index cache:', indexError);
+    }
 
     try {
       await removeDedupCatalog(id);

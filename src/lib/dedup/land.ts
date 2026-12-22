@@ -55,6 +55,7 @@ import {
   type SealedPack,
 } from './pack-builder';
 import { readIndexDecoded } from './index-cache';
+import { storeRawSizesCacheBestEffort } from './raw-sizes';
 import type { ChunkStore } from './store';
 
 const INDEX_READ_CONCURRENCY = 8;
@@ -519,6 +520,8 @@ export async function landChunkedArtifact(
 
   /** Table entry of every chunk of the archive, in manifest order. */
   const chunkEntries = new Uint32List();
+  /** Plaintext byte length of each manifest chunk, in manifest order (local cache only). */
+  const rawSizes = new Uint32List();
   let uniqueChunks = 0;
   const markSeen = (slot: number): void => {
     const flags = table.getU8(0, slot);
@@ -724,6 +727,7 @@ export async function landChunkedArtifact(
       : plainSha256;
     const slot = table.insertHex(id);
     chunkEntries.push(slot);
+    rawSizes.push(chunk.length);
     assertArchiveChunkCount(chunkEntries.length);
     markSeen(slot);
     if (onChunkRef) {
@@ -834,6 +838,7 @@ export async function landChunkedArtifact(
             contentHash.update(Buffer.from(ref.plainSha256, 'hex'));
             rawBytes += ref.rawSize;
             chunkEntries.push(slot);
+            rawSizes.push(ref.rawSize);
             assertArchiveChunkCount(chunkEntries.length);
             markSeen(slot);
           }
@@ -861,6 +866,7 @@ export async function landChunkedArtifact(
             contentHash.update(records.subarray(offset + plainOffset, offset + plainOffset + 32));
             rawBytes += rawSize;
             chunkEntries.push(slot);
+            rawSizes.push(rawSize);
             assertArchiveChunkCount(chunkEntries.length);
             markSeen(slot);
           }
@@ -978,6 +984,11 @@ export async function landChunkedArtifact(
     const manifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
     signal.throwIfAborted();
     await store.putManifest(manifestRelPath, manifestBytes, signal);
+    // Local disposable cache for random-access reads (never at the destination;
+    // a cache failure must not affect the landed backup).
+    if (!options.signal?.aborted) {
+      await storeRawSizesCacheBestEffort(manifestSha256, rawSizes);
+    }
 
     const stats: LandChunkedArtifactStats = {
       chunks: chunkEntries.length,

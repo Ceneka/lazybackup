@@ -50,6 +50,10 @@ export type ParsedTarMember = {
   header: ParsedTarHeader;
   /** Exactly `header.size` data bytes (empty for members without data). */
   data: AsyncIterable<Buffer>;
+  /** Offset in the uncompressed tar stream of the member's first header block (GNU L/K or pax extension included). */
+  tarStart: number;
+  /** Offset in the uncompressed tar stream of the first data byte (after the real header block). */
+  dataStart: number;
 };
 
 export type TarMembersOptions = {
@@ -72,6 +76,8 @@ class ByteReader {
   private current: Buffer = Buffer.alloc(0);
   private offset = 0;
   private ended = false;
+  /** Total bytes consumed from the stream so far. */
+  position = 0;
 
   constructor(source: AsyncIterable<Uint8Array>) {
     this.iterator = source[Symbol.asyncIterator]();
@@ -114,6 +120,7 @@ class ByteReader {
       this.current.copy(out, filled, this.offset, this.offset + take);
       filled += take;
       this.offset += take;
+      this.position += take;
     }
     return out;
   }
@@ -129,6 +136,7 @@ class ByteReader {
     const take = Math.min(max, this.current.length - this.offset);
     const slice = this.current.subarray(this.offset, this.offset + take);
     this.offset += take;
+    this.position += take;
     return slice;
   }
 
@@ -140,6 +148,7 @@ class ByteReader {
       }
       const take = Math.min(left, this.current.length - this.offset);
       this.offset += take;
+      this.position += take;
       left -= take;
     }
   }
@@ -155,6 +164,30 @@ class ByteReader {
       }
     }
   }
+}
+
+export function isZeroTarBlock(block: Buffer): boolean {
+  return isZeroBlock(block);
+}
+
+export function parseTarHeaderBlock(block: Buffer): ParsedTarHeader {
+  return parseHeader(block);
+}
+
+export function tarLongHeaderKind(block: Buffer): 'long-name' | 'long-link' | null {
+  return longHeaderKind(block);
+}
+
+export function stripTarTrailingNuls(bytes: Buffer): Buffer {
+  return stripTrailingNuls(bytes);
+}
+
+export function applyTarPaxRecords(
+  header: ParsedTarHeader,
+  records: PaxRecords,
+  options: { global: boolean }
+): void {
+  applyPaxRecords(header, records, options);
 }
 
 function isZeroBlock(block: Buffer): boolean {
@@ -300,7 +333,7 @@ function longHeaderKind(block: Buffer): 'long-name' | 'long-link' | null {
 
 const MAX_EXTENSION_PAYLOAD = 4 * 1024 * 1024;
 
-type PaxRecords = Map<string, Buffer>;
+export type PaxRecords = Map<string, Buffer>;
 
 /** Parse pax extended header records (`"<len> <key>=<value>\n"`, values kept as bytes). */
 export function parsePaxRecords(payload: Buffer): PaxRecords {
@@ -427,6 +460,7 @@ export async function* tarMembers(
     let pendingLongLink: Buffer | null = null;
     let pendingPax: PaxRecords | null = null;
     let globalPax: PaxRecords | null = null;
+    let pendingMemberStart: number | null = null;
     let sawZeroBlock = false;
     for (;;) {
       const block = await reader.readExactOrEof(TAR_BLOCK_SIZE);
@@ -434,6 +468,7 @@ export async function* tarMembers(
         options.onEnd?.(sawZeroBlock ? 'marker' : 'eof');
         return;
       }
+      const blockStart = reader.position - TAR_BLOCK_SIZE;
       if (isZeroBlock(block)) {
         sawZeroBlock = true;
         if (options.ignoreZeros) continue;
@@ -443,6 +478,7 @@ export async function* tarMembers(
       verifyChecksum(block);
       const longKind = longHeaderKind(block);
       if (longKind) {
+        if (pendingMemberStart === null) pendingMemberStart = blockStart;
         const payload = stripTrailingNuls(await readExtension(block, 'long-name'));
         if (longKind === 'long-name') pendingLongName = Buffer.from(payload);
         else pendingLongLink = Buffer.from(payload);
@@ -450,10 +486,12 @@ export async function* tarMembers(
       }
       const flag = block[156];
       if (flag === 0x78 /* 'x' */ || flag === 0x58 /* 'X' (old Solaris) */) {
+        if (pendingMemberStart === null) pendingMemberStart = blockStart;
         pendingPax = parsePaxRecords(await readExtension(block, 'pax'));
         continue;
       }
       if (flag === 0x67 /* 'g' */) {
+        if (pendingMemberStart === null) pendingMemberStart = blockStart;
         const records = parsePaxRecords(await readExtension(block, 'pax global'));
         globalPax = new Map([...(globalPax ?? new Map()), ...records]);
         continue;
@@ -473,6 +511,9 @@ export async function* tarMembers(
       pendingLongName = null;
       pendingLongLink = null;
       pendingPax = null;
+      const tarStart = pendingMemberStart ?? blockStart;
+      pendingMemberStart = null;
+      const dataStart = reader.position;
 
       const size = header.size;
       // Regular files carry data; so does a hard link written with its data
@@ -497,7 +538,7 @@ export async function* tarMembers(
         : (async function* () {
             // No data for this member type.
           })();
-      yield { header, data };
+      yield { header, data, tarStart, dataStart };
       // If the consumer stopped reading this member's data, drain the rest so
       // the next header is found at the right offset.
       if (remaining > 0) {

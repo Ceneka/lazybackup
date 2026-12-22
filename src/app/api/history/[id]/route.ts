@@ -129,6 +129,14 @@ export async function DELETE(
 
     const deletedConfigId =
       existing?.configId ?? deletedHistoryEntry[0]?.configId ?? null;
+    try {
+      const { cancelArchiveIndexJob } = await import('@/lib/backup/file-browser');
+      const { removeArchiveIndex } = await import('@/lib/backup/archive-index');
+      cancelArchiveIndexJob(id);
+      await removeArchiveIndex(id);
+    } catch (indexError) {
+      console.warn('Failed to remove archive index cache:', indexError);
+    }
     if (deletedConfigId) {
       try {
         const { markBackupDestinationSummaryDirty } = await import(

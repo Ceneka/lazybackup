@@ -19,6 +19,8 @@ import { backupConfigSchema, retentionPolicySchema } from '@/lib/backup/schema'
 import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys'
 import { cancelRun } from '@/lib/backup/run-control'
 import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup'
+import { listHistoryFiles } from '@/lib/backup/file-browser'
+import { normalizeSelectionPaths } from '@/lib/backup/archive-content'
 import {
   READ_ONLY_DENIED,
   REMOTE_EXEC_DENIED,
@@ -696,6 +698,29 @@ export async function getHistoryOp(_ctx: McpOpsContext, id: string) {
   })
 }
 
+export async function listBackupFilesOp(
+  ctx: McpOpsContext,
+  historyId: string,
+  opts: {
+    path?: string
+    search?: string
+    cursor?: string
+    limit?: number
+  }
+) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'list_backup_files', historyId, async () => {
+    const result = await listHistoryFiles(historyId, {
+      path: opts.path,
+      search: opts.search,
+      cursor: opts.cursor,
+      limit: opts.limit,
+    })
+    return jsonResult(result)
+  }).catch((error) => errorResult(error instanceof Error ? error.message : 'Failed to list backup files'))
+}
+
 export async function restoreHistoryOp(
   ctx: McpOpsContext,
   id: string,
@@ -705,6 +730,7 @@ export async function restoreHistoryOp(
     databaseName?: string
     targetPath?: string
     targetServerId?: string
+    includePaths?: string[]
     wait?: boolean
   }
 ) {
@@ -751,6 +777,15 @@ export async function restoreHistoryOp(
     ) {
       throw new Error('Only path, database, docker_volume, and git_repo backups can be restored via MCP')
     }
+    let includePaths: string[] | undefined
+    if (opts.includePaths !== undefined) {
+      if (sourceType !== 'path' && sourceType !== 'docker_volume') {
+        throw new Error(
+          'Selective restore (includePaths) is only supported for path and Docker volume backups'
+        )
+      }
+      includePaths = normalizeSelectionPaths(opts.includePaths)
+    }
 
     const target = buildRestoreTargetSummary({
       sourceKind: effective.sourceKind,
@@ -764,6 +799,7 @@ export async function restoreHistoryOp(
         targetServerId: opts.targetServerId,
         databaseName: opts.databaseName,
         volumeName: opts.volumeName,
+        includePaths,
       },
       retargeted,
     })
@@ -808,6 +844,7 @@ export async function restoreHistoryOp(
             const restored = await restoreDockerVolumeBackup(id, {
               ...restoreOptions,
               volumeName: opts.volumeName,
+              includePaths,
             })
             return { body: { volume: restored.volumeName }, log: restored.log }
           }
@@ -815,6 +852,7 @@ export async function restoreHistoryOp(
             const restored = await restorePathBackup(id, {
               ...restoreOptions,
               targetPath: opts.targetPath,
+              includePaths,
             })
             return { body: { targetPath: restored.targetPath }, log: restored.log }
           }

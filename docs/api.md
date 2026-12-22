@@ -134,6 +134,28 @@ MCP `restore_history` stays synchronous by default and accepts `wait: false` to 
 `{ restoreId, status: "running" }`; `cancel_restore` (same permission gate as `cancel_run`) cancels a
 running restore.
 
+## Browsing files and selective restore
+
+`GET /api/history/:id/files?path=&search=&cursor=&limit=` lists a directory or
+searches a successful **path** or **Docker volume** run. It returns
+`{ status: "ready", entries: [{ name, path, type, size, mtime, mode, linkTarget? }], nextCursor, truncated? }`,
+or `202 { status: "indexing", progress? }` while an archive index is built in
+the background, or `202 { status: "waiting", recallId, message }` for a pending
+Bro Space recall. `GET /api/history/:id/files/download?path=…` (repeat `path`)
+returns one regular file as bytes or a folder/selection as a streaming
+`tar.gz`; downloads are always plaintext even for encrypted backups. Add
+`?check=1` to the download route to validate the selection (and resolve
+`202 indexing|waiting` / JSON errors) without returning content: it answers
+`200 { status: "ready", filename, contentType, contentLength }`. Both routes
+return `403` for `read_only` tokens (names and contents are data).
+
+`POST /api/history/:id/restore` accepts `includePaths: string[]` (1–1000
+relative paths) for path and Docker volume runs: selected folders include
+their contents, relative paths are preserved under the target, only selected
+entries are overwritten and nothing else is deleted, missing paths fail before
+the target is touched, and `target_summary.selectionCount` records the
+selection size. See [Browse files and selective restore](./selective-restore.md).
+
 History rows (`GET /api/history`, `GET /api/history/:id` and the MCP history tools) include the retry
 lifecycle of failed scheduled runs: `retryState` (`pending` / `scheduled` / `recovered` / `exhausted`
 or null), `retryAt` (ISO timestamp when the scheduled retry is due, or null) and
