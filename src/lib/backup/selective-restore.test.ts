@@ -3,11 +3,17 @@ import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { createHash } from 'crypto';
+import {
+  buildRawTarHeaderBlocks,
+  TAR_END_OF_ARCHIVE_BYTES,
+} from '@/lib/dedup/tar-writer';
 import { gzipSync } from 'zlib';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import * as schema from '@/lib/db/schema';
+import { eq } from 'drizzle-orm';
 
 const execFileAsync = promisify(execFile);
 
@@ -31,7 +37,13 @@ async function tempDir(prefix = 'lb-selective-case-'): Promise<string> {
 
 const { runMigration } = await import('@/lib/db/migrate');
 const { backupConfigs, backupHistory, ageKeys } = schema;
-const { listHistoryFiles, downloadHistoryFiles } = await import('./file-browser');
+const {
+  listHistoryFiles,
+  downloadHistoryFiles,
+  checkHistoryFilesDownload,
+  stageHistoryArchiveSelection,
+  cancelArchiveIndexJob,
+} = await import('./file-browser');
 const { restorePathBackup } = await import('./index');
 const { landChunkedArtifact } = await import('@/lib/dedup/land');
 const { createLocalChunkStore } = await import('@/lib/dedup/store');
@@ -40,9 +52,12 @@ const { generateAgeKeyPair } = await import('@/lib/crypto/age');
 const {
   stageArchiveSelectionFromRawRanges,
   openArchiveRawRangeSource,
-  packDirectoryToTarGz,
 } = await import('./archive-content');
-const { readArchiveIndex, resolveArchiveIndexPath } = await import('./archive-index');
+const {
+  readArchiveIndex,
+  resolveArchiveIndexPath,
+  openArchiveIndexReader,
+} = await import('./archive-index');
 const { readRawSizesCache } = await import('@/lib/dedup/raw-sizes');
 const { buildRestoreSnapshot } = await import('./restore-snapshot');
 
@@ -79,6 +94,7 @@ async function insertRun(options: {
   artifactSha256?: string | null;
   enableDedup?: boolean;
   enableEncryption?: boolean;
+  preserveMetadata?: boolean;
   snapshot?: boolean;
 }) {
   const now = new Date();
@@ -92,6 +108,7 @@ async function insertRun(options: {
     destinationPath: options.destinationPath,
     enableDedup: options.enableDedup ?? false,
     enableEncryption: options.enableEncryption ?? false,
+    preserveMetadata: options.preserveMetadata ?? false,
     schedule: '0 3 * * *',
     createdAt: now,
     updatedAt: now,
@@ -107,6 +124,7 @@ async function insertRun(options: {
           enableDedup: options.enableDedup ?? false,
           enableEncryption: options.enableEncryption ?? false,
           enableVersioning: false,
+          preserveMetadata: options.preserveMetadata ?? false,
         })
       )
     : null;
@@ -692,13 +710,13 @@ describe('volume selection staging', () => {
           rawSource: raw,
         });
         expect(staged.files).toBe(1);
-        expect((await fs.readFile(path.join(staged.treeDir, 'keep.txt'))).toString()).toBe('keep\n');
-        const out = path.join(caseDir, 'selection.tar.gz');
-        await packDirectoryToTarGz(staged.treeDir, out);
-        const list = await execFileAsync('tar', ['-tzf', out]);
-        expect(list.stdout).toContain('keep.txt');
-        expect(list.stdout).not.toContain('other.txt');
-        await fs.rm(staged.treeDir, { recursive: true, force: true });
+        const list = await execFileAsync('tar', ['-tzf', staged.tarGzPath]);
+        expect(list.stdout.trim().split('\n')).toEqual(['keep.txt']);
+        const extractDir = path.join(caseDir, 'volume-extract');
+        await fs.mkdir(extractDir, { recursive: true });
+        await execFileAsync('tar', ['-xzf', staged.tarGzPath, '-C', extractDir]);
+        expect((await fs.readFile(path.join(extractDir, 'keep.txt'))).toString()).toBe('keep\n');
+        await fs.rm(staged.tempDir, { recursive: true, force: true });
       } finally {
         await raw.close();
       }
@@ -729,5 +747,467 @@ describe('volume selection staging', () => {
     } finally {
       await handle2.cleanup();
     }
+  });
+});
+async function makeArchiveTar(options: {
+  caseDir: string;
+  entries: Array<{ rel: string; content: string; mode?: number; mtime?: number; hardlinkTo?: string }>;
+}): Promise<string> {
+  const sourceDir = path.join(options.caseDir, 'owner-source');
+  const appDir = path.join(sourceDir, 'app');
+  await fs.mkdir(appDir, { recursive: true });
+  for (const entry of options.entries) {
+    const full = path.join(appDir, ...entry.rel.split('/'));
+    await fs.mkdir(path.dirname(full), { recursive: true });
+    if (entry.hardlinkTo) {
+      await fs.link(path.join(appDir, ...entry.hardlinkTo.split('/')), full);
+    } else {
+      await fs.writeFile(full, entry.content);
+    }
+    if (entry.mode != null) await fs.chmod(full, entry.mode);
+    if (entry.mtime != null) {
+      const date = new Date(entry.mtime * 1000);
+      await fs.utimes(full, date, date);
+    }
+  }
+  const tarPath = path.join(options.caseDir, `owner-${Date.now()}-${Math.random().toString(16).slice(2)}.tar.gz`);
+  await execFileAsync('tar', [
+    '--owner=1234',
+    '--group=2345',
+    '-czf',
+    tarPath,
+    '-C',
+    sourceDir,
+    'app',
+  ]);
+  return tarPath;
+}
+
+async function insertArchiveRun(options: {
+  id: string;
+  configId: string;
+  name: string;
+  tarPath: string;
+  sourcePath: string;
+  destDir: string;
+  dedup: boolean;
+}): Promise<{ artifactPath: string; artifactSha256: string | null }> {
+  if (!options.dedup) {
+    await insertRun({
+      id: options.id,
+      configId: options.configId,
+      name: options.name,
+      sourcePath: options.sourcePath,
+      destinationPath: options.destDir,
+      artifactPath: options.tarPath,
+      artifactSha256: null,
+      enableDedup: false,
+    });
+    return { artifactPath: options.tarPath, artifactSha256: null };
+  }
+  await fs.mkdir(options.destDir, { recursive: true });
+  const store = createLocalChunkStore({ baseDir: options.destDir });
+  const landed = await landChunkedArtifact({
+    localFilePath: options.tarPath,
+    archiveName: 'app.tar.gz',
+    store,
+    manifestRelPath: 'app.tar.gz.chunks.json',
+    encryption: null,
+  });
+  const manifestPath = path.join(options.destDir, 'app.tar.gz.chunks.json');
+  await insertRun({
+    id: options.id,
+    configId: options.configId,
+    name: options.name,
+    sourcePath: options.sourcePath,
+    destinationPath: options.destDir,
+    artifactPath: manifestPath,
+    artifactSha256: landed.manifestSha256,
+    enableDedup: true,
+  });
+  return { artifactPath: manifestPath, artifactSha256: landed.manifestSha256 };
+}
+
+describe('filtered archive selection: metadata, hard links and root safety', () => {
+  for (const dedup of [false, true]) {
+    test(`keeps uid/gid/mode in filtered tar and materializes unselected hard-link targets (${dedup ? 'dedup' : 'plain'})`, async () => {
+      const caseDir = await tempDir();
+      const mtime = 1700000123;
+      const tarPath = await makeArchiveTar({
+        caseDir,
+        entries: [
+          { rel: 'dir/sub/file.txt', content: 'owned\n', mode: 0o640, mtime },
+          { rel: 'dir/other.txt', content: 'other\n', mode: 0o644, mtime },
+          { rel: 'z-link.txt', content: '', hardlinkTo: 'dir/sub/file.txt', mtime },
+        ],
+      });
+      const sourcePath = path.join(caseDir, 'owner-source', 'app');
+      const destDir = path.join(caseDir, `dest-${dedup ? 'dedup' : 'plain'}`);
+      const historyId = `h-meta-${dedup ? 'dedup' : 'plain'}`;
+      await insertArchiveRun({
+        id: historyId,
+        configId: `cfg-meta-${dedup ? 'dedup' : 'plain'}`,
+        name: 'Metadata run',
+        tarPath,
+        sourcePath,
+        destDir,
+        dedup,
+      });
+      await waitForListingReady(historyId);
+
+      const staged = await stageHistoryArchiveSelection(
+        historyId,
+        ['dir/sub/file.txt'],
+        'path',
+        { tempRoot: caseDir }
+      );
+      try {
+        const list = await execFileAsync('tar', [
+          '--numeric-owner',
+          '-tvzf',
+          staged.staged.tarGzPath,
+        ]);
+        expect(list.stdout).toContain('1234/2345');
+        expect(list.stdout).toContain('dir/sub/file.txt');
+        expect(list.stdout).not.toContain('other.txt');
+        expect(list.stdout.trim().split('\n')).toHaveLength(1);
+        const names = await execFileAsync('tar', ['-tzf', staged.staged.tarGzPath]);
+        expect(names.stdout.trim().split('\n')).toEqual(['dir/sub/file.txt']);
+      } finally {
+        await fs.rm(staged.staged.tempDir, { recursive: true, force: true });
+      }
+
+      // Restore a single nested file: existing target root and parent dir keep
+      // their metadata, unselected neighbors stay.
+      const targetDir = path.join(caseDir, `restore-${dedup ? 'dedup' : 'plain'}`);
+      await fs.mkdir(targetDir, { recursive: true });
+      const parentDir = path.join(targetDir, 'dir');
+      const subDir = path.join(parentDir, 'sub');
+      await fs.mkdir(subDir, { recursive: true });
+      await fs.writeFile(path.join(subDir, 'file.txt'), 'old\n');
+      await fs.writeFile(path.join(targetDir, 'keep.txt'), 'untouched');
+      const targetMode = 0o755;
+      const parentMode = 0o711;
+      const subMode = 0o700;
+      const rootMtime = new Date('2020-01-02T03:04:05Z');
+      const parentMtime = new Date('2020-02-03T04:05:06Z');
+      const subMtime = new Date('2020-03-04T05:06:07Z');
+      await fs.chmod(targetDir, targetMode);
+      await fs.chmod(parentDir, parentMode);
+      await fs.chmod(subDir, subMode);
+      await fs.utimes(targetDir, rootMtime, rootMtime);
+      await fs.utimes(parentDir, parentMtime, parentMtime);
+      await fs.utimes(subDir, subMtime, subMtime);
+
+      await restorePathBackup(historyId, {
+        confirm: true,
+        allowRetarget: true,
+        targetPath: targetDir,
+        includePaths: ['dir/sub/file.txt'],
+      });
+      expect((await fs.readFile(path.join(targetDir, 'dir', 'sub', 'file.txt'))).toString()).toBe(
+        'owned\n'
+      );
+      const restoredFile = await fs.stat(path.join(targetDir, 'dir', 'sub', 'file.txt'));
+      expect(restoredFile.mode & 0o777).toBe(0o640);
+      expect(Math.floor(restoredFile.mtimeMs / 1000)).toBe(mtime);
+      expect((await fs.readFile(path.join(targetDir, 'keep.txt')).catch(() => null))?.toString()).toBe(
+        'untouched'
+      );
+      const rootStat = await fs.stat(targetDir);
+      expect(rootStat.mode & 0o777).toBe(targetMode);
+      expect(Math.floor(rootStat.mtimeMs / 1000)).toBe(Math.floor(rootMtime.getTime() / 1000));
+      const parentStat = await fs.stat(parentDir);
+      expect(parentStat.mode & 0o777).toBe(parentMode);
+      expect(Math.floor(parentStat.mtimeMs / 1000)).toBe(Math.floor(parentMtime.getTime() / 1000));
+      const subStat = await fs.stat(subDir);
+      expect(subStat.mode & 0o777).toBe(subMode);
+      expect(Math.floor(subStat.mtimeMs / 1000)).toBe(Math.floor(subMtime.getTime() / 1000));
+
+      // Hard link whose target is not selected becomes a regular file with the
+      // target's content and metadata.
+      const linkStage = await stageHistoryArchiveSelection(historyId, ['z-link.txt'], 'path', {
+        tempRoot: caseDir,
+      });
+      try {
+        const list = await execFileAsync('tar', [
+          '--numeric-owner',
+          '-tvzf',
+          linkStage.staged.tarGzPath,
+        ]);
+        expect(list.stdout).toContain('1234/2345');
+        expect(list.stdout.trim().startsWith('-')).toBe(true);
+        expect(list.stdout).not.toContain('file.txt link');
+        const names = await execFileAsync('tar', ['-tzf', linkStage.staged.tarGzPath]);
+        expect(names.stdout.trim().split('\n')).toEqual(['z-link.txt']);
+      } finally {
+        await fs.rm(linkStage.staged.tempDir, { recursive: true, force: true });
+      }
+      const linkTarget = path.join(caseDir, `restore-link-${dedup ? 'dedup' : 'plain'}`);
+      await fs.mkdir(linkTarget, { recursive: true });
+      await restorePathBackup(historyId, {
+        confirm: true,
+        allowRetarget: true,
+        targetPath: linkTarget,
+        includePaths: ['z-link.txt'],
+      });
+      expect((await fs.readFile(path.join(linkTarget, 'z-link.txt'))).toString()).toBe('owned\n');
+      await expect(fs.stat(path.join(linkTarget, 'dir'))).rejects.toThrow();
+
+      // New target directory gets the normal default mode (not 0700 mkdtemp).
+      const freshTarget = path.join(caseDir, `fresh-${dedup ? 'dedup' : 'plain'}`);
+      await restorePathBackup(historyId, {
+        confirm: true,
+        allowRetarget: true,
+        targetPath: freshTarget,
+        includePaths: ['dir/sub/file.txt'],
+      });
+      const freshStat = await fs.stat(freshTarget);
+      expect(freshStat.mode & 0o777).toBe(0o777 & ~process.umask());
+      expect((await fs.readFile(path.join(freshTarget, 'dir', 'sub', 'file.txt'))).toString()).toBe(
+        'owned\n'
+      );
+    });
+  }
+});
+
+describe('tree selection safety and metadata', () => {
+  test('tree restore keeps root/parent metadata and honours snapshot preserveMetadata', async () => {
+    const caseDir = await tempDir();
+    const treeDir = path.join(caseDir, 'tree');
+    await fs.mkdir(path.join(treeDir, 'dir', 'sub'), { recursive: true });
+    await fs.writeFile(path.join(treeDir, 'dir', 'sub', 'file.txt'), 'tree-new\n');
+    await fs.writeFile(path.join(treeDir, 'hp-one.txt'), 'hard\n');
+    await fs.link(path.join(treeDir, 'hp-one.txt'), path.join(treeDir, 'hp-two.txt'));
+    const targetDir = path.join(caseDir, 'target');
+    const parentDir = path.join(targetDir, 'dir');
+    const subDir = path.join(parentDir, 'sub');
+    await fs.mkdir(subDir, { recursive: true });
+    await fs.writeFile(path.join(subDir, 'file.txt'), 'old\n');
+    await fs.writeFile(path.join(targetDir, 'keep.txt'), 'keep');
+    const rootTime = new Date('2021-01-01T00:00:00Z');
+    const parentTime = new Date('2021-02-02T00:00:00Z');
+    const subTime = new Date('2021-03-03T00:00:00Z');
+    await fs.chmod(targetDir, 0o751);
+    await fs.chmod(parentDir, 0o711);
+    await fs.chmod(subDir, 0o701);
+    await fs.utimes(targetDir, rootTime, rootTime);
+    await fs.utimes(parentDir, parentTime, parentTime);
+    await fs.utimes(subDir, subTime, subTime);
+
+    await insertRun({
+      id: 'h-tree-meta',
+      configId: 'cfg-tree-meta',
+      name: 'Tree metadata',
+      sourcePath: path.join(caseDir, 'source'),
+      destinationPath: treeDir,
+      artifactPath: treeDir,
+    });
+    await restorePathBackup('h-tree-meta', {
+      confirm: true,
+      allowRetarget: true,
+      targetPath: targetDir,
+      includePaths: ['dir/sub/file.txt'],
+    });
+    expect((await fs.readFile(path.join(subDir, 'file.txt'))).toString()).toBe('tree-new\n');
+    const rootStat = await fs.stat(targetDir);
+    expect(rootStat.mode & 0o777).toBe(0o751);
+    expect(Math.floor(rootStat.mtimeMs / 1000)).toBe(Math.floor(rootTime.getTime() / 1000));
+    expect((await fs.stat(parentDir)).mode & 0o777).toBe(0o711);
+    expect((await fs.stat(subDir)).mode & 0o777).toBe(0o701);
+    expect((await fs.readFile(path.join(targetDir, 'keep.txt')).catch(() => null))?.toString()).toBe(
+      'keep'
+    );
+
+    const { probeLocalRsyncCapabilities } = await import('@/lib/ssh/rsync');
+    const caps = await probeLocalRsyncCapabilities();
+    if (!caps.available || !caps.acls || !caps.xattrs) return;
+
+    await insertRun({
+      id: 'h-tree-preserve',
+      configId: 'cfg-tree-preserve',
+      name: 'Tree preserve',
+      sourcePath: path.join(caseDir, 'source'),
+      destinationPath: treeDir,
+      artifactPath: treeDir,
+      preserveMetadata: true,
+    });
+    const hardTarget = path.join(caseDir, 'hard-target');
+    await fs.mkdir(hardTarget, { recursive: true });
+    await restorePathBackup('h-tree-preserve', {
+      confirm: true,
+      allowRetarget: true,
+      targetPath: hardTarget,
+      includePaths: ['hp-one.txt', 'hp-two.txt'],
+    });
+    const one = await fs.stat(path.join(hardTarget, 'hp-one.txt'));
+    const two = await fs.stat(path.join(hardTarget, 'hp-two.txt'));
+    expect(one.ino).toBe(two.ino);
+    expect((await fs.readFile(path.join(hardTarget, 'hp-two.txt'))).toString()).toBe('hard\n');
+  });
+});
+
+describe('file download checks and index binding', () => {
+  test('check download resolves ready without a body; artifactRemoved is 400', async () => {
+    const caseDir = await tempDir();
+    const sourceDir = path.join(caseDir, 'source');
+    const appDir = path.join(sourceDir, 'app');
+    await fs.mkdir(appDir, { recursive: true });
+    await fs.writeFile(path.join(appDir, 'one.txt'), 'one\n');
+    await fs.mkdir(path.join(appDir, 'sub'), { recursive: true });
+    await fs.writeFile(path.join(appDir, 'sub', 'two.txt'), 'two\n');
+    const destDir = path.join(caseDir, 'dest');
+    await fs.mkdir(destDir, { recursive: true });
+    const store = createLocalChunkStore({ baseDir: destDir });
+    const tarPath = path.join(caseDir, 'app.tar.gz');
+    await execFileAsync('tar', ['-czf', tarPath, '-C', sourceDir, 'app']);
+    const landed = await landChunkedArtifact({
+      localFilePath: tarPath,
+      archiveName: 'app.tar.gz',
+      store,
+      manifestRelPath: 'app.tar.gz.chunks.json',
+      encryption: null,
+    });
+    const manifestPath = path.join(destDir, 'app.tar.gz.chunks.json');
+    await insertRun({
+      id: 'h-check',
+      configId: 'cfg-check',
+      name: 'Check run',
+      sourcePath: appDir,
+      destinationPath: destDir,
+      artifactPath: manifestPath,
+      artifactSha256: landed.manifestSha256,
+      enableDedup: true,
+    });
+    await waitForListingReady('h-check');
+    const check = await checkHistoryFilesDownload('h-check', ['one.txt']);
+    expect(check.status).toBe('ready');
+    if (check.status === 'ready') {
+      expect(check.contentType).toBe('application/octet-stream');
+      expect(check.filename).toBe('one.txt');
+      expect(check.contentLength).toBe(4);
+    }
+    const archiveCheck = await checkHistoryFilesDownload('h-check', ['one.txt', 'sub']);
+    expect(archiveCheck.status).toBe('ready');
+    if (archiveCheck.status === 'ready') {
+      expect(archiveCheck.contentType).toBe('application/gzip');
+    }
+    const missing = checkHistoryFilesDownload('h-check', ['missing.txt']);
+    await expect(missing).rejects.toThrow(/not found in backup/i);
+
+    await testDb
+      .update(backupHistory)
+      .set({ artifactRemoved: true, artifactRemovedReason: 'Replaced by a newer run' })
+      .where(eq(backupHistory.id, 'h-check'));
+    await expect(listHistoryFiles('h-check')).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'artifact-removed',
+    });
+    await expect(downloadHistoryFiles('h-check', ['one.txt'])).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'artifact-removed',
+    });
+    const targetDir = path.join(caseDir, 'never');
+    await expect(
+      restorePathBackup('h-check', {
+        confirm: true,
+        allowRetarget: true,
+        targetPath: targetDir,
+        includePaths: ['one.txt'],
+      })
+    ).rejects.toMatchObject({ statusCode: 400 });
+    await expect(fs.stat(targetDir)).rejects.toThrow();
+  });
+
+  test('rewriting the same artifact path invalidates the index binding', async () => {
+    const caseDir = await tempDir();
+    const sourceDir = path.join(caseDir, 'source');
+    const appDir = path.join(sourceDir, 'app');
+    await fs.mkdir(appDir, { recursive: true });
+    await fs.writeFile(path.join(appDir, 'old.txt'), 'old\n');
+    const destDir = path.join(caseDir, 'dest');
+    const artifactPath = path.join(destDir, 'app.tar.gz');
+    await fs.mkdir(destDir, { recursive: true });
+    const tarOld = path.join(caseDir, 'old.tar.gz');
+    await execFileAsync('tar', ['-czf', tarOld, '-C', sourceDir, 'app']);
+    await fs.copyFile(tarOld, artifactPath);
+    await insertRun({
+      id: 'h-rewrite',
+      configId: 'cfg-rewrite',
+      name: 'Rewrite run',
+      sourcePath: appDir,
+      destinationPath: destDir,
+      artifactPath,
+      artifactSha256: createHash('sha256').update(await fs.readFile(artifactPath)).digest('hex'),
+    });
+    const oldList = await waitForListingReady('h-rewrite');
+    if (oldList.status !== 'ready') throw new Error('not ready');
+    expect(oldList.entries.map((e) => e.name)).toEqual(['old.txt']);
+
+    // Same path gets new bytes (non-versioned destination). If the row now
+    // points at the new bytes, the old index must not be served.
+    await fs.writeFile(path.join(appDir, 'new.txt'), 'new\n');
+    await fs.rm(path.join(appDir, 'old.txt'));
+    const tarNew = path.join(caseDir, 'new.tar.gz');
+    await execFileAsync('tar', ['-czf', tarNew, '-C', sourceDir, 'app']);
+    await fs.copyFile(tarNew, artifactPath);
+    // While the history row still expects the old hash, the overwritten file
+    // must not be served under the old run.
+    await expect(downloadHistoryFiles('h-rewrite', ['old.txt'])).rejects.toThrow(
+      /SHA-256 mismatch/i
+    );
+    const newSha = createHash('sha256').update(await fs.readFile(artifactPath)).digest('hex');
+    await testDb
+      .update(backupHistory)
+      .set({ artifactSha256: newSha })
+      .where(eq(backupHistory.id, 'h-rewrite'));
+    const newList = await waitForListingReady('h-rewrite');
+    if (newList.status !== 'ready') throw new Error('not ready');
+    expect(newList.entries.map((e) => e.name)).toEqual(['new.txt']);
+    const check = await checkHistoryFilesDownload('h-rewrite', ['new.txt']);
+    expect(check.status).toBe('ready');
+  });
+});
+describe('archive index cancellation', () => {
+  test('cancelling an in-flight index job while deleting stops the index write', async () => {
+    const caseDir = await tempDir();
+    const sourceDir = path.join(caseDir, 'source');
+    const appDir = path.join(sourceDir, 'app');
+    await fs.mkdir(appDir, { recursive: true });
+    const blocks: Buffer[] = [];
+    for (let i = 0; i < 5000; i += 1) {
+      blocks.push(
+        ...buildRawTarHeaderBlocks({
+          nameBytes: Buffer.from(`app/f-${i}.txt`, 'utf8'),
+          typeflag: '0',
+          linkBytes: null,
+          size: 0,
+          mode: 0o644,
+          uid: 0,
+          gid: 0,
+          mtime: 1700000000,
+          uname: '',
+          gname: '',
+        })
+      );
+    }
+    blocks.push(Buffer.alloc(TAR_END_OF_ARCHIVE_BYTES));
+    const tarPath = path.join(caseDir, 'big.tar.gz');
+    await fs.writeFile(tarPath, gzipSync(Buffer.concat(blocks)));
+    await insertRun({
+      id: 'h-cancel',
+      configId: 'cfg-cancel',
+      name: 'Cancel index',
+      sourcePath: appDir,
+      destinationPath: path.join(caseDir, 'dest'),
+      artifactPath: tarPath,
+      artifactSha256: null,
+    });
+    const first = await listHistoryFiles('h-cancel');
+    expect(first.status).toBe('indexing');
+    cancelArchiveIndexJob('h-cancel');
+    await Bun.sleep(100);
+    const opened = await openArchiveIndexReader('h-cancel');
+    expect(opened.status).toBe('missing');
   });
 });

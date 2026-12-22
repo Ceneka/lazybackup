@@ -6,12 +6,13 @@
 import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { pack } from 'tar-stream';
 import { createGzip } from 'zlib';
-import { createReadStream } from 'fs';
+import { createReadStream, createWriteStream } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { normalizeS3Prefix } from './destination';
+import { S3_SOURCE_DIR_MODE, S3_SOURCE_FILE_MODE } from './s3-path-source';
 import { joinS3Key, uploadFile, withS3Client, type S3ProfileConfig } from '@/lib/s3';
 import {
   buildRsyncArgv,
@@ -25,6 +26,11 @@ import {
   type SshCommandTarget,
 } from '@/lib/ssh/stream-command';
 import { restoreRequestError } from './restore-errors';
+import {
+  captureLocalExistingDirMetadata,
+  implicitParentSelectionPaths,
+  restoreLocalExistingDirMetadata,
+} from './restore-dir-metadata';
 
 export type TreeEntryType = 'file' | 'dir' | 'symlink';
 
@@ -108,13 +114,28 @@ export async function listLocalTreeDirectory(
   signal?.throwIfAborted();
   const rel = normalizeTreeRequestPath(relPath);
   const dirPath = rel ? path.join(root, ...rel.split('/')) : root;
+  if (rel) {
+    try {
+      await assertLocalNoSymlinkPath(root, rel);
+    } catch (error) {
+      if (isMissingError(error)) {
+        throw restoreRequestError(`Path not found in backup: ${rel || '/'}`, 'invalid-request');
+      }
+      throw error;
+    }
+  }
   const st = await fs.lstat(dirPath).catch((error) => {
     if (isMissingError(error)) {
       throw restoreRequestError(`Path not found in backup: ${rel || '/'}`, 'invalid-request');
     }
     throw error;
   });
-  if (rel) await assertLocalNoSymlinkPath(root, rel);
+  if (st.isSymbolicLink()) {
+    throw restoreRequestError(
+      `Refusing to follow symlink ${JSON.stringify(rel)} inside the backup tree`,
+      'not-restorable'
+    );
+  }
   if (!st.isDirectory()) {
     throw restoreRequestError(`Not a directory in backup: ${rel || '/'}`, 'invalid-request');
   }
@@ -176,24 +197,84 @@ function joinRemoteTreePath(root: string, rel: string): string {
 }
 
 const SSH_LIST_PRIMARY_SCRIPT = (quoted: string) =>
-  `p=${quoted}; if [ ! -d "$p" ]; then echo LB_NOT_DIR >&2; exit 3; fi; ` +
+  `p=${quoted}; ` +
   `LC_ALL=C find "$p" -mindepth 1 -maxdepth 1 -printf '%y\\0%s\\0%T@\\0%m\\0%f\\0%l\\0'`;
 
 const SSH_LIST_FALLBACK_SCRIPT = (quoted: string) =>
-  `p=${quoted}; if [ ! -d "$p" ]; then echo LB_NOT_DIR >&2; exit 3; fi; ` +
+  `p=${quoted}; ` +
   `find "$p" -mindepth 1 -maxdepth 1 -print0 | xargs -0 sh -c '` +
   `for f do if [ -L "$f" ]; then printf "l\\0"; elif [ -d "$f" ]; then printf "d\\0"; elif [ -f "$f" ]; then printf "f\\0"; else continue; fi; ` +
   `stat -c "%s" "$f"; printf "\\0"; stat -c "%Y" "$f"; printf "\\0"; stat -c "%a" "$f"; printf "\\0"; ` +
   `printf "%s\\0" "$(basename -- "$f")"; ` +
   `if [ -L "$f" ]; then printf "%s\\0" "$(readlink "$f")"; else printf "\\0"; fi; done' sh`;
 
+function sshTreePathChecks(root: string, rel: string): string[] {
+  const normalized = normalizeTreeRequestPath(rel);
+  const parts = normalized ? normalized.split('/') : [];
+  const checks: string[] = [];
+  if (parts.length === 0) {
+    const quoted = remotePathShellWord(joinRemoteTreePath(root, ''));
+    checks.push(
+      `if [ -L ${quoted} ]; then echo LB_SYMLINK >&2; exit 4; fi`,
+      `if [ ! -d ${quoted} ]; then echo LB_NOT_DIR >&2; exit 3; fi`
+    );
+    return checks;
+  }
+  let prefix = '';
+  for (const part of parts) {
+    prefix = prefix ? `${prefix}/${part}` : part;
+    const quoted = remotePathShellWord(joinRemoteTreePath(root, prefix));
+    checks.push(`if [ -L ${quoted} ]; then echo LB_SYMLINK >&2; exit 4; fi`);
+    checks.push(`if [ ! -d ${quoted} ]; then echo LB_NOT_DIR >&2; exit 3; fi`);
+  }
+  return checks;
+}
+
 export function buildSshListDirectoryCommand(root: string, rel: string, fallback = false): string {
-  const target = joinRemoteTreePath(root, rel);
+  const normalized = normalizeTreeRequestPath(rel);
+  const target = joinRemoteTreePath(root, normalized);
   const quoted = remotePathShellWord(target);
   const script = fallback
     ? SSH_LIST_FALLBACK_SCRIPT(quoted)
     : SSH_LIST_PRIMARY_SCRIPT(quoted);
-  return `sh -lc ${shellSingleQuote(script)}`;
+  const checks = sshTreePathChecks(root, normalized);
+  return `sh -lc ${shellSingleQuote(`${checks.join('; ')}; ${script}`)}`;
+}
+
+const SSH_VALIDATE_SELECTION_SCRIPT = [
+  'root=$1',
+  'shift',
+  'for p in "$@"; do',
+  '  if [ -z "$p" ]; then',
+  '    if [ -L "$root" ]; then printf "LB_SYMLINK\\0%s\\0" "$root"; exit 4; fi',
+  '    if [ ! -d "$root" ]; then printf "LB_MISSING\\0%s\\0" "$root"; exit 5; fi',
+  '    continue',
+  '  fi',
+  '  base=${root%/}',
+  '  if [ -z "$base" ]; then full="/$p"; else full="$base/$p"; fi',
+  '  cur=$base',
+  '  oldIFS=$IFS',
+  '  IFS=/',
+  '  set -f',
+  '  for comp in $p; do',
+  '    if [ -z "$cur" ]; then cur="/$comp"; else cur="$cur/$comp"; fi',
+  '    if [ -L "$cur" ]; then IFS=$oldIFS; printf "LB_SYMLINK\\0%s\\0" "$cur"; exit 4; fi',
+  '    if [ ! -e "$cur" ]; then IFS=$oldIFS; printf "LB_MISSING\\0%s\\0" "$p"; exit 5; fi',
+  '    if [ "$cur" != "$full" ] && [ ! -d "$cur" ]; then IFS=$oldIFS; printf "LB_MISSING\\0%s\\0" "$p"; exit 5; fi',
+  '  done',
+  '  IFS=$oldIFS',
+  '  set +f',
+  'done',
+  'printf "LB_OK\\0"',
+].join('\n');
+
+/** One remote shell command that validates every selected path exists and crosses no symlink. */
+export function buildSshValidateSelectionCommand(
+  root: string,
+  selection: readonly string[]
+): string {
+  const args = selection.map((item) => shellSingleQuote(item)).join(' ');
+  return `sh -c ${shellSingleQuote(SSH_VALIDATE_SELECTION_SCRIPT)} sh ${remotePathShellWord(root)}${args ? ` ${args}` : ''}`;
 }
 
 export function parseSshDirectoryListing(stdout: string, relPath: string): TreeEntry[] {
@@ -227,6 +308,23 @@ export function parseSshDirectoryListing(stdout: string, relPath: string): TreeE
   return entries;
 }
 
+function sshListingFailure(
+  result: { code: number | null; stderr?: string; stdout?: string },
+  rel: string
+): Error | null {
+  const stderr = result.stderr || '';
+  if (stderr.includes('LB_SYMLINK')) {
+    return restoreRequestError(
+      `Refusing to follow symlink in backup path: ${rel || '/'}`,
+      'not-restorable'
+    );
+  }
+  if (stderr.includes('LB_NOT_DIR')) {
+    return restoreRequestError(`Path not found in backup: ${rel || '/'}`, 'invalid-request');
+  }
+  return null;
+}
+
 export async function listSshTreeDirectory(
   ssh: SshSession,
   root: string,
@@ -237,22 +335,21 @@ export async function listSshTreeDirectory(
   let result = await ssh.execCommand(buildSshListDirectoryCommand(root, rel), {
     signal,
   });
-  if (result.code !== 0 && !(result.stderr || '').includes('LB_NOT_DIR')) {
+  let failure = sshListingFailure(result, rel);
+  if (failure) throw failure;
+  if (result.code !== 0) {
     const retry = await ssh.execCommand(buildSshListDirectoryCommand(root, rel, true), {
       signal,
     });
+    failure = sshListingFailure(retry, rel);
+    if (failure) throw failure;
     if (retry.code === 0) {
       result = retry;
-    } else if ((retry.stderr || '').includes('LB_NOT_DIR')) {
-      throw restoreRequestError(`Path not found in backup: ${rel || '/'}`, 'invalid-request');
     } else {
       throw new Error(
         `Failed to list ${rel || '/'} on the backup server: ${(retry.stderr || retry.stdout || '').trim() || `exit ${retry.code}`}`
       );
     }
-  }
-  if ((result.stderr || '').includes('LB_NOT_DIR')) {
-    throw restoreRequestError(`Path not found in backup: ${rel || '/'}`, 'invalid-request');
   }
   if (result.code !== 0) {
     throw new Error(
@@ -473,10 +570,22 @@ export async function statTreeEntry(
   const rel = normalizeTreeRequestPath(relPath);
   if (loc.kind === 'local') {
     if (rel) {
+      const parts = rel.split('/');
+      let current = loc.root;
       try {
-        await assertLocalNoSymlinkPath(loc.root, rel);
-      } catch {
-        return null;
+        for (let i = 0; i < parts.length - 1; i += 1) {
+          current = path.join(current, parts[i]!);
+          const st = await fs.lstat(current);
+          if (st.isSymbolicLink()) {
+            throw restoreRequestError(
+              `Refusing to follow symlink ${JSON.stringify(parts.slice(0, i + 1).join('/'))} inside the backup tree`,
+              'not-restorable'
+            );
+          }
+        }
+      } catch (error) {
+        if (isMissingError(error)) return null;
+        throw error;
       }
     }
     const full = rel ? path.join(loc.root, ...rel.split('/')) : loc.root;
@@ -561,17 +670,95 @@ export async function statTreeEntry(
   return null;
 }
 
+const MAX_SSH_VALIDATE_BATCH_BYTES = 48 * 1024;
+
+function sshValidateFailure(
+  result: { code: number | null; signal?: NodeJS.Signals | null; stdout?: string; stderr?: string }
+): Error | null {
+  const fields = (result.stdout || '').split('\0');
+  const symlinkAt = fields.indexOf('LB_SYMLINK');
+  if (symlinkAt >= 0 || result.code === 4) {
+    const bad = symlinkAt >= 0 ? fields[symlinkAt + 1] || '' : '';
+    return restoreRequestError(
+      `Refusing to follow symlink${bad ? ` ${JSON.stringify(bad)}` : ''} inside the backup tree`,
+      'not-restorable'
+    );
+  }
+  const missingAt = fields.indexOf('LB_MISSING');
+  if (missingAt >= 0 || result.code === 5) {
+    const bad = missingAt >= 0 ? fields[missingAt + 1] || '' : '';
+    return restoreRequestError(
+      `Path not found in backup: ${bad}`,
+      'invalid-request'
+    );
+  }
+  if (result.code === 0 && fields[0] === 'LB_OK') return null;
+  if (result.signal) {
+    return new Error(`Remote path validation failed: terminated by signal ${result.signal}`);
+  }
+  return new Error(
+    `Failed to validate the selected paths on the backup server: ${
+      (result.stderr || result.stdout || '').trim() || `exit ${result.code}`
+    }`
+  );
+}
+
+async function validateSshTreeSelection(
+  loc: SshTreeLocation,
+  selection: readonly string[],
+  signal?: AbortSignal
+): Promise<void> {
+  let batch: string[] = [];
+  let batchBytes = 0;
+  const flush = async () => {
+    if (batch.length === 0) return;
+    signal?.throwIfAborted();
+    const result = await loc.ssh.execCommand(
+      buildSshValidateSelectionCommand(loc.root, batch),
+      signal ? { signal } : undefined
+    );
+    const failure = sshValidateFailure(result);
+    if (failure) throw failure;
+    batch = [];
+    batchBytes = 0;
+  };
+  for (const selected of selection) {
+    const cost = Buffer.byteLength(shellSingleQuote(selected), 'utf8') + 1;
+    const single = buildSshValidateSelectionCommand(loc.root, [selected]);
+    if (Buffer.byteLength(single, 'utf8') > MAX_SSH_VALIDATE_BATCH_BYTES) {
+      throw restoreRequestError(
+        'Selection path is too long to validate over SSH',
+        'invalid-request'
+      );
+    }
+    if (batchBytes + cost > MAX_SSH_VALIDATE_BATCH_BYTES) await flush();
+    batch.push(selected);
+    batchBytes += cost;
+  }
+  await flush();
+}
+
 /** Validate every selected path exists; rejects paths through symlinks. */
 export async function validateTreeSelection(
   loc: TreeLocation,
   selection: readonly string[],
   signal?: AbortSignal
 ): Promise<void> {
+  if (loc.kind === 'ssh') {
+    await validateSshTreeSelection(loc, selection, signal);
+    return;
+  }
   for (const selected of selection) {
     signal?.throwIfAborted();
     if (selected === '') {
       if (loc.kind === 'local') {
         const st = await fs.lstat(loc.root).catch(() => null);
+        if (st?.isSymbolicLink()) {
+          throw restoreRequestError(
+            `Refusing to follow symlink ${JSON.stringify(loc.root)} inside the backup tree`,
+            'not-restorable'
+          );
+        }
         if (!st?.isDirectory()) {
           throw restoreRequestError('Backup tree root is missing', 'artifact-missing');
         }
@@ -579,24 +766,23 @@ export async function validateTreeSelection(
       continue;
     }
     if (loc.kind === 'local') {
+      try {
+        await assertLocalNoSymlinkPath(loc.root, selected);
+      } catch (error) {
+        if (isMissingError(error)) {
+          throw restoreRequestError(
+            `Path not found in backup: ${selected}`,
+            'invalid-request'
+          );
+        }
+        throw error;
+      }
       const full = path.join(loc.root, ...selected.split('/'));
       const st = await fs.lstat(full).catch((error) => {
         if (isMissingError(error)) return null;
         throw error;
       });
       if (!st) {
-        throw restoreRequestError(
-          `Path not found in backup: ${selected}`,
-          'invalid-request'
-        );
-      }
-      await assertLocalNoSymlinkPath(loc.root, selected);
-    } else if (loc.kind === 'ssh') {
-      // Listing the parent verifies the path and ensures we never follow symlink ancestors.
-      const parentRel = selected.includes('/') ? selected.slice(0, selected.lastIndexOf('/')) : '';
-      const base = selected.slice(selected.lastIndexOf('/') + 1);
-      const entries = await listSshTreeDirectory(loc.ssh, loc.root, parentRel, signal);
-      if (!entries.some((entry) => entry.name === base)) {
         throw restoreRequestError(
           `Path not found in backup: ${selected}`,
           'invalid-request'
@@ -724,6 +910,27 @@ export async function openTreeFileStream(
 }
 
 /** Open the raw bytes of a symlink target? Not needed: symlinks are metadata only. */
+/**
+ * Expand a selection containing the root (`''`) to its top-level children so
+ * rsync never receives the root itself (its metadata must stay untouched).
+ */
+export async function expandRootTreeSelection(
+  loc: TreeLocation,
+  selection: readonly string[],
+  signal?: AbortSignal
+): Promise<string[]> {
+  if (!selection.includes('')) return [...selection];
+  const children = await listTreeDirectory(loc, '', signal);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const child of children) {
+    if (!child.path || seen.has(child.path)) continue;
+    seen.add(child.path);
+    out.push(child.path);
+  }
+  return out;
+}
+
 export function symlinkTargetOf(entry: TreeEntry): Buffer {
   return Buffer.from(entry.linkTarget ?? '', 'utf8');
 }
@@ -763,6 +970,28 @@ export async function writeTarPackEntry(
   await pipeline(data, sink);
 }
 
+export const MAX_SSH_TREE_DOWNLOAD_COMMAND_BYTES = 64 * 1024;
+
+/** Single remote tar stream of the selected paths; argv is bounded explicitly. */
+export function buildSshTreeDownloadCommand(
+  root: string,
+  selection: readonly string[]
+): string {
+  const paths = selection.includes('') ? ['.'] : [...selection];
+  if (paths.length === 0) {
+    throw restoreRequestError('Select at least one path to download', 'invalid-request');
+  }
+  const args = paths.map((item) => shellSingleQuote(item)).join(' ');
+  const command = `tar -czf - -C ${remotePathShellWord(root)} -- ${args}`;
+  if (Buffer.byteLength(command, 'utf8') > MAX_SSH_TREE_DOWNLOAD_COMMAND_BYTES) {
+    throw restoreRequestError(
+      'Selection is too large to download over SSH in one request; download a folder or select fewer paths',
+      'invalid-request'
+    );
+  }
+  return command;
+}
+
 /**
  * Stream a tar.gz of the selected tree entries. The selection is validated
  * before the stream starts; symlinks escaping the backup root are skipped.
@@ -773,6 +1002,15 @@ export async function createTreeTarGzStream(
   signal?: AbortSignal
 ): Promise<Readable> {
   await validateTreeSelection(loc, selection, signal);
+  if (loc.kind === 'ssh') {
+    const handle = await streamRemoteCommandOutput({
+      ...loc.target,
+      remoteCommand: buildSshTreeDownloadCommand(loc.root, selection),
+      signal,
+      label: 'SSH tree download',
+    });
+    return remoteOutputToReadable(handle, 'Download of selected paths');
+  }
   const packer = pack();
   const gzip = createGzip();
   packer.pipe(gzip);
@@ -896,80 +1134,62 @@ export async function searchTree(
 // Tree copy helpers for selective restore
 // ---------------------------------------------------------------------------
 
-/** NUL-separated relative paths (dirs, files, symlinks; never follows symlinks). */
-export async function collectTreeSelectionPaths(
-  loc: TreeLocation,
-  selection: readonly string[],
-  options: { maxEntries?: number; signal?: AbortSignal } = {}
-): Promise<string[]> {
-  const maxEntries = options.maxEntries ?? 500_000;
-  await validateTreeSelection(loc, selection, options.signal);
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const visit = async (relPath: string): Promise<void> => {
-    if (seen.has(relPath)) return;
-    seen.add(relPath);
-    if (out.length >= maxEntries) {
-      throw restoreRequestError(
-        `Selection contains more than ${maxEntries} entries; narrow the selection`,
-        'invalid-request'
-      );
-    }
-    out.push(relPath);
-    if (relPath === '') {
-      const children = await listTreeDirectory(loc, '', options.signal);
-      for (const child of children) await visit(child.path);
-      return;
-    }
-    const entry = await statTreeEntry(loc, relPath, options.signal);
-    if (!entry) return;
-    if (entry.type === 'dir') {
-      const children = await listTreeDirectory(loc, relPath, options.signal);
-      for (const child of children) await visit(child.path);
-    }
-  };
-  for (const selected of selection) {
-    if (selected === '') {
-      const children = await listTreeDirectory(loc, '', options.signal);
-      for (const child of children) await visit(child.path);
-    } else {
-      await visit(selected);
-    }
-  }
-  return out;
-}
-
 /**
  * Copy selected files with rsync using a NUL-separated `--files-from` list
  * (handles spaces/newlines/odd names without argv limits; preserves relative
- * paths; never deletes anything at the destination).
+ * paths; never touches the destination root or implied parent directories;
+ * never deletes anything at the destination).
  */
 export async function runRsyncSelected(options: {
   sourcePath: string;
   destinationPath: string;
   paths: readonly string[];
   rsh?: string;
+  preserveMetadata?: boolean;
   signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string }> {
   const dir = await fs.mkdtemp(path.join((await import('os')).tmpdir(), 'lazybackup-rsync-list-'));
   const listPath = path.join(dir, 'files.list');
   try {
+    // `./` prefix keeps entries that start with `#` or `-` literal (rsync
+    // --files-from still treats those as comment/option lines otherwise).
     const payload = Buffer.concat(
-      options.paths.flatMap((item) => [Buffer.from(item, 'utf8'), Buffer.from([0])])
+      options.paths.flatMap((item) => [
+        Buffer.from(`./${item}`, 'utf8'),
+        Buffer.from([0]),
+      ])
     );
     await fs.writeFile(listPath, payload, { mode: 0o600 });
     const source = options.sourcePath.endsWith('/')
       ? options.sourcePath
       : `${options.sourcePath}/`;
-    return await runRsync(
-      buildRsyncArgv({
-        sourcePath: source,
-        destinationPath: options.destinationPath,
-        additionalOptions: [`--files-from=${listPath}`, '--from0', '--relative'],
-        ...(options.rsh ? { rsh: options.rsh } : {}),
-      }),
-      { signal: options.signal }
-    );
+    const localDest = path.isAbsolute(options.destinationPath);
+    const dirSnap = localDest
+      ? await captureLocalExistingDirMetadata(
+          options.destinationPath,
+          implicitParentSelectionPaths(options.paths)
+        )
+      : [];
+    try {
+      return await runRsync(
+        buildRsyncArgv({
+          sourcePath: source,
+          destinationPath: options.destinationPath,
+          additionalOptions: [
+            `--files-from=${listPath}`,
+            '--from0',
+            '--relative',
+            '--recursive',
+            '--no-implied-dirs',
+          ],
+          preserveMetadata: options.preserveMetadata,
+          ...(options.rsh ? { rsh: options.rsh } : {}),
+        }),
+        { signal: options.signal }
+      );
+    } finally {
+      if (dirSnap.length > 0) await restoreLocalExistingDirMetadata(dirSnap);
+    }
   } finally {
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -1028,11 +1248,25 @@ export async function downloadS3TreeSelection(options: {
     for (const obj of objects) addObject(obj.key, obj.size);
   }
   await fs.mkdir(options.destDir, { recursive: true });
+  const chmodDirs = new Set<string>();
+  const ensureDir = async (dir: string): Promise<void> => {
+    await fs.mkdir(dir, { recursive: true, mode: S3_SOURCE_DIR_MODE });
+    const rel = path.relative(options.destDir, dir);
+    if (rel && !rel.startsWith('..')) {
+      let current = options.destDir;
+      for (const part of rel.split(path.sep)) {
+        current = path.join(current, part);
+        if (chmodDirs.has(current)) continue;
+        chmodDirs.add(current);
+        await fs.chmod(current, S3_SOURCE_DIR_MODE).catch(() => {});
+      }
+    }
+  };
   let bytes = 0;
   for (const item of keys) {
     signal?.throwIfAborted();
     const target = path.join(options.destDir, ...item.rel.split('/'));
-    await fs.mkdir(path.dirname(target), { recursive: true });
+    await ensureDir(path.dirname(target));
     const result = await withS3Client(source.profile, (client) =>
       client.send(
         new GetObjectCommand({ Bucket: source.bucket, Key: item.key }),
@@ -1047,9 +1281,10 @@ export async function downloadS3TreeSelection(options: {
     }
     await pipeline(
       Readable.from(result.Body as AsyncIterable<Uint8Array>),
-      (await import('fs')).createWriteStream(target, { mode: 0o600 }),
+      createWriteStream(target, { mode: S3_SOURCE_FILE_MODE }),
       ...(signal ? [{ signal }] : [])
     );
+    await fs.chmod(target, S3_SOURCE_FILE_MODE).catch(() => {});
     bytes += item.size;
   }
   return { files: keys.length, bytes };

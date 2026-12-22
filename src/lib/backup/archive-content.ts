@@ -5,9 +5,9 @@
  *  - opening a random-access raw range source for deduplicated artifacts
  *    (using the local raw-size cache, rebuilding it sequentially when missing)
  *  - building the archive index from an already-opened artifact
- *  - staging selected archive entries into a temporary tree (dedup raw-range
- *    reads or a single filtered sequential pass for non-dedup archives)
- *  - packing a staged tree into a tar.gz file for Docker volume restores
+ *  - preparing a filtered temporary .tar.gz of selected archive entries
+ *    (dedup raw-range reads of headers+data or one filtered sequential pass)
+ *  - streaming a selection tar.gz / single member for downloads
  *
  * This module does not import `lib/backup/index.ts` (the restore pipeline
  * imports it); callers construct an {@link ArchiveContentHandle}.
@@ -49,8 +49,8 @@ import {
   TAR_END_OF_ARCHIVE_BYTES,
   buildRawTarHeaderBlocks,
 } from '@/lib/dedup/tar-writer';
-import { confineRelativePath } from './local-paths';
 import { restoreRequestError } from './restore-errors';
+import { buildPathRestoreMemberBlocks } from './path-stream-restore';
 
 const execFileAsync = promisify(execFile);
 
@@ -367,42 +367,6 @@ export function computeNeededChunkIndicesForRanges(
   return [...needed].sort((a, b) => a - b);
 }
 
-/**
- * Chunk positions needed to read the selected entries' file data (and hard-link
- * targets outside the selection) from a deduplicated artifact.
- */
-export async function collectNeededChunkIndicesForSelection(
-  params: Pick<BuildIndexParams, 'historyId' | 'artifactPath' | 'artifactSha256' | 'cacheRoot' | 'signal'>,
-  selection: readonly string[],
-  rawSizes: Uint32Array | readonly number[]
-): Promise<number[]> {
-  const expected = {
-    artifactPath: params.artifactPath,
-    artifactSha256: params.artifactSha256,
-  };
-  const hardlinkTargets = new Set<string>();
-  for await (const entry of scanArchiveIndex(params.historyId, expected, {
-    root: params.cacheRoot,
-  })) {
-    params.signal?.throwIfAborted();
-    if (entry.type !== 'hardlink' || !isPathSelected(entry.path, selection)) continue;
-    hardlinkTargets.add(
-      normalizeArchivePathBytes(archiveEntryLinkTargetBytes(entry)).toString('utf8')
-    );
-  }
-  const ranges: Array<{ offset: number; length: number }> = [];
-  for await (const entry of scanArchiveIndex(params.historyId, expected, {
-    root: params.cacheRoot,
-  })) {
-    params.signal?.throwIfAborted();
-    const selected = isPathSelected(entry.path, selection);
-    if (entry.type === 'file' && (selected || hardlinkTargets.has(entry.path))) {
-      ranges.push({ offset: entry.dataStart, length: entry.size });
-    }
-  }
-  return computeNeededChunkIndicesForRanges(rawSizes, ranges);
-}
-
 /** Build the archive index synchronously when missing/corrupt (restore jobs). */
 export async function ensureArchiveIndexWithHandle(
   params: BuildIndexParams,
@@ -412,63 +376,6 @@ export async function ensureArchiveIndexWithHandle(
   const handle = await openHandle(params.signal, { lazyPeerPacks: true });
   try {
     await buildArchiveIndexFromHandle(handle, params);
-  } finally {
-    await handle.cleanup().catch(() => {});
-  }
-}
-
-/** Ensure the index then stage the selected entries into a temp tree. */
-export async function stageArchiveSelectionWithHandle(
-  params: BuildIndexParams,
-  openHandle: OpenArchiveHandle,
-  includePaths: string[],
-  mode: SelectionStageMode
-): Promise<SelectionStageResult> {
-  await ensureArchiveIndexWithHandle(params, openHandle);
-  let neededChunkIndices: number[] | undefined;
-  if (params.artifactSha256) {
-    const cached = await readRawSizesCache(params.artifactSha256, {
-      root: params.cacheRoot,
-    });
-    if (cached) {
-      try {
-        const needed = await collectNeededChunkIndicesForSelection(
-          params,
-          includePaths,
-          cached
-        );
-        if (needed.length > 0) neededChunkIndices = needed;
-      } catch {
-        // Index/binding issue: fall back to the full plan.
-      }
-    }
-  }
-  const handle = await openHandle(
-    params.signal,
-    neededChunkIndices ? { neededChunkIndices } : undefined
-  );
-  try {
-    if (handle.kind === 'dedup') {
-      const raw = await openArchiveRawRangeSource(handle, {
-        signal: params.signal,
-        cacheRoot: params.cacheRoot,
-      });
-      try {
-        return await stageArchiveSelectionFromRawRanges({
-          ...params,
-          includePaths,
-          mode,
-          rawSource: raw,
-        });
-      } finally {
-        await raw.close().catch(() => {});
-      }
-    }
-    return await stageArchiveSelectionSequential(handle, {
-      ...params,
-      includePaths,
-      mode,
-    });
   } finally {
     await handle.cleanup().catch(() => {});
   }
@@ -545,19 +452,22 @@ export async function openArchiveRawRangeSource(
 }
 
 // ---------------------------------------------------------------------------
-// Staging selected archive entries into a temporary tree
+// Selection planning + filtered tar preparation
 // ---------------------------------------------------------------------------
 
 export type SelectionStageMode = 'path' | 'volume';
 
 export type SelectionStageResult = {
-  treeDir: string;
+  /** Temporary .tar.gz holding only the selected members (root stripped). */
+  tarGzPath: string;
+  /** Temp directory containing tarGzPath (remove recursively). */
+  tempDir: string;
   files: number;
   directories: number;
   symlinks: number;
   bytes: number;
   warnings: string[];
-  /** Entry paths that were restored as regular files (hard links materialized). */
+  /** Entry paths that were restored as regular files (materialized hard links). */
   materializedHardlinks: string[];
 };
 
@@ -571,7 +481,7 @@ export type StageSelectionParams = {
   mode: SelectionStageMode;
   signal?: AbortSignal;
   cacheRoot?: string | null;
-  /** Parent directory for the staged tree (defaults to os.tmpdir()). */
+  /** Parent directory for the prepared .tar.gz (defaults to os.tmpdir()). */
   tempRoot?: string;
 };
 
@@ -583,286 +493,259 @@ export function archiveEntryTypeForApi(
   return 'file';
 }
 
-type StagedPath = string | Buffer;
+function archiveEntryTypeForIndex(header: ParsedTarHeader): ArchiveIndexEntry['type'] {
+  if (header.sparse) return 'other';
+  switch (header.typeflag) {
+    case '0':
+      return header.name.endsWith('/') ? 'dir' : 'file';
+    case '7':
+      return 'file';
+    case '5':
+      return 'dir';
+    case '2':
+      return 'symlink';
+    case '1':
+      return 'hardlink';
+    case '3':
+    case '4':
+    case '6':
+      return 'special';
+    default:
+      return header.type === 'file'
+        ? 'file'
+        : header.type === 'directory'
+          ? 'dir'
+          : header.type === 'symlink'
+            ? 'symlink'
+            : header.type === 'hardlink'
+              ? 'hardlink'
+              : 'special';
+  }
+}
 
-type StageWriter = {
-  treeDir: string;
-  mode: SelectionStageMode;
-  signal?: AbortSignal;
+type SelectionCounters = {
+  files: number;
+  directories: number;
+  symlinks: number;
+  bytes: number;
   warnings: string[];
-  result: SelectionStageResult;
-  symlinkPaths: Set<string>;
-  dirModes: Array<{ path: StagedPath; mode: number; mtime: number }>;
-  deferredHardlinks: Array<{ path: string; target: string }>;
+  materializedHardlinks: string[];
 };
 
-async function ensureTempTree(tempRoot?: string): Promise<string> {
-  const base = tempRoot ?? os.tmpdir();
-  const dir = await fs.mkdtemp(path.join(base, 'lazybackup-selection-'));
-  await fs.chmod(dir, 0o700).catch(() => {});
-  return dir;
+function newSelectionCounters(): SelectionCounters {
+  return {
+    files: 0,
+    directories: 0,
+    symlinks: 0,
+    bytes: 0,
+    warnings: [],
+    materializedHardlinks: [],
+  };
 }
 
-function relativeDest(treeDir: string, relPath: string): string {
-  if (!relPath) {
-    throw restoreRequestError('Invalid empty entry path', 'not-restorable');
-  }
-  return confineRelativePath(treeDir, relPath);
+function entryKey(entry: ArchiveIndexEntry): string {
+  return archiveEntryPathBytes(entry).toString('latin1');
 }
 
-/** Destination path using exact raw path bytes for non-UTF-8 archive names. */
-function relativeDestFor(
-  treeDir: string,
-  relPath: string,
-  relBytes?: Buffer
-): StagedPath {
-  if (!relBytes) return relativeDest(treeDir, relPath);
-  if (relBytes.length === 0 || relBytes.includes(0)) {
-    throw restoreRequestError('Invalid empty entry path', 'not-restorable');
+function bytesKey(bytes: Buffer): string {
+  return bytes.toString('latin1');
+}
+
+function memberPadding(size: number): number {
+  return (TAR_BLOCK_SIZE - (size % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
+}
+
+function assertSafeEntryOffsets(entry: ArchiveIndexEntry): void {
+  if (
+    !Number.isSafeInteger(entry.tarStart) ||
+    !Number.isSafeInteger(entry.dataStart) ||
+    !Number.isSafeInteger(entry.size) ||
+    entry.tarStart < 0 ||
+    entry.dataStart < entry.tarStart ||
+    entry.size < 0
+  ) {
+    throw new Error(`Invalid archive index offsets for ${JSON.stringify(entry.path)}`);
   }
-  // relBytes is already normalized (no absolute path, no `..`, no `.` segments).
-  for (const segment of relBytes.toString('latin1').split('/')) {
-    if (!segment || segment === '.' || segment === '..') {
-      throw restoreRequestError('Invalid entry path', 'not-restorable');
+}
+
+function headerRange(entry: ArchiveIndexEntry): { offset: number; length: number } {
+  assertSafeEntryOffsets(entry);
+  return { offset: entry.tarStart, length: entry.dataStart - entry.tarStart };
+}
+
+function fullMemberRange(entry: ArchiveIndexEntry): { offset: number; length: number } {
+  assertSafeEntryOffsets(entry);
+  const length = entry.dataStart - entry.tarStart + entry.size;
+  if (!Number.isSafeInteger(length)) {
+    throw new Error(`Archive member ${JSON.stringify(entry.path)} range overflows`);
+  }
+  return { offset: entry.tarStart, length };
+}
+
+function hardlinkTargetCandidates(
+  entry: ArchiveIndexEntry,
+  candidateRootName: string | null
+): Buffer[] {
+  const raw = normalizeArchivePathBytes(archiveEntryLinkTargetBytes(entry));
+  if (raw.length === 0) return [];
+  const candidates: Buffer[] = [];
+  const candidate = candidateRootName?.trim();
+  if (candidate) {
+    const prefix = Buffer.from(`${candidate}/`, 'utf8');
+    if (raw.length > prefix.length && raw.subarray(0, prefix.length).equals(prefix)) {
+      candidates.push(raw.subarray(prefix.length));
     }
   }
-  const base = treeDir.endsWith(path.sep) ? treeDir : `${treeDir}${path.sep}`;
-  return Buffer.concat([Buffer.from(base, 'utf8'), relBytes]);
+  candidates.push(raw);
+  return candidates;
 }
 
-function parentOfPath(target: StagedPath): StagedPath {
-  if (typeof target === 'string') return path.dirname(target);
-  const idx = target.lastIndexOf(0x2f);
-  return idx > 0 ? target.subarray(0, idx) : target;
-}
+type HardlinkPlanItem = {
+  entry: ArchiveIndexEntry;
+  target: ArchiveIndexEntry;
+  materialize: boolean;
+};
 
-function rawPathKey(relPath: string, relBytes?: Buffer): string {
-  return (relBytes ?? Buffer.from(relPath, 'utf8')).toString('latin1');
-}
+type ArchiveSelectionPlan = {
+  hardlinks: Map<string, HardlinkPlanItem>;
+  materializeTargets: Map<string, ArchiveIndexEntry>;
+};
 
-function rawAncestorKeys(relPath: string, relBytes?: Buffer): string[] {
-  const segments = relBytes
-    ? relBytes.toString('latin1').split('/')
-    : relPath.split('/');
-  const keys: string[] = [];
-  for (let i = 1; i < segments.length; i += 1) {
-    keys.push(segments.slice(0, i).join('/'));
+async function planArchiveSelection(
+  params: Pick<
+    BuildIndexParams,
+    'historyId' | 'artifactPath' | 'artifactSha256' | 'candidateRootName' | 'cacheRoot' | 'signal'
+  >,
+  selection: readonly string[]
+): Promise<ArchiveSelectionPlan> {
+  const expected = {
+    artifactPath: params.artifactPath,
+    artifactSha256: params.artifactSha256,
+  };
+  const selectedHardlinks: ArchiveIndexEntry[] = [];
+  const candidateKeys = new Set<string>();
+  for await (const entry of scanArchiveIndex(params.historyId, expected, {
+    root: params.cacheRoot,
+  })) {
+    params.signal?.throwIfAborted();
+    if (!isPathSelected(entry.path, selection)) continue;
+    if (entry.type !== 'hardlink') continue;
+    selectedHardlinks.push(entry);
+    for (const candidate of hardlinkTargetCandidates(entry, params.candidateRootName)) {
+      candidateKeys.add(bytesKey(candidate));
+    }
   }
-  return keys;
-}
-
-async function assertNoSymlinkAncestors(
-  treeDir: string,
-  relPath: string,
-  relBytes?: Buffer
-): Promise<void> {
-  if (!relBytes) {
-    const parts = relPath.split('/');
-    let current = treeDir;
-    for (let i = 0; i < parts.length - 1; i += 1) {
-      current = path.join(current, parts[i]!);
-      const st = await fs.lstat(current).catch(() => null);
-      if (st?.isSymbolicLink()) {
-        throw new Error(
-          `Unsafe archive: path ${JSON.stringify(relPath)} goes through symlink ${JSON.stringify(parts.slice(0, i + 1).join('/'))}`
-        );
+  const targetsByKey = new Map<string, ArchiveIndexEntry>();
+  if (candidateKeys.size > 0) {
+    for await (const entry of scanArchiveIndex(params.historyId, expected, {
+      root: params.cacheRoot,
+    })) {
+      params.signal?.throwIfAborted();
+      const key = entryKey(entry);
+      if (candidateKeys.has(key) && !targetsByKey.has(key)) targetsByKey.set(key, entry);
+    }
+  }
+  const hardlinks = new Map<string, HardlinkPlanItem>();
+  const materializeTargets = new Map<string, ArchiveIndexEntry>();
+  for (const entry of selectedHardlinks) {
+    let target: ArchiveIndexEntry | null = null;
+    for (const candidate of hardlinkTargetCandidates(entry, params.candidateRootName)) {
+      const found = targetsByKey.get(bytesKey(candidate));
+      if (found) {
+        target = found;
+        break;
       }
     }
-    return;
-  }
-  const segments = relBytes.toString('latin1').split('/');
-  let current: Buffer = Buffer.from(treeDir, 'utf8');
-  for (let i = 0; i < segments.length - 1; i += 1) {
-    current = Buffer.concat([current, Buffer.from(path.sep), Buffer.from(segments[i]!, 'latin1')]);
-    const st = await fs.lstat(current).catch(() => null);
-    if (st?.isSymbolicLink()) {
+    if (!target || target.type !== 'file') {
+      const rawTarget = archiveEntryLinkTargetBytes(entry).toString('utf8');
       throw new Error(
-        `Unsafe archive: path ${JSON.stringify(relPath)} goes through symlink ${JSON.stringify(segments.slice(0, i + 1).join('/'))}`
+        `Cannot restore hard link ${entry.path}: target ${rawTarget} is not a regular file in the backup`
       );
     }
+    const materialize = !isPathSelected(target.path, selection) || target.tarStart > entry.tarStart;
+    hardlinks.set(entryKey(entry), { entry, target, materialize });
+    if (materialize) materializeTargets.set(entryKey(target), target);
   }
+  return { hardlinks, materializeTargets };
 }
 
-function validateSymlinkTarget(
-  relPath: string,
-  targetBytes: Buffer,
-  mode: SelectionStageMode
-): { ok: boolean; target: string; reason?: string } {
-  if (targetBytes.includes(0)) {
-    throw new Error(`Unsafe tar symlink "${relPath}": target contains NUL`);
-  }
-  const target = targetBytes.toString('utf8');
-  if (targetBytes.length === 0) {
-    throw new Error(`Unsafe tar symlink "${relPath}": target is missing`);
-  }
-  if (target.startsWith('/')) {
-    if (mode === 'path') return { ok: false, target, reason: 'absolute target' };
-    throw new Error(`Unsafe tar symlink "${relPath}": absolute target`);
-  }
-  const normalized = path.posix.normalize(path.posix.join(path.posix.dirname(relPath), target));
-  if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) {
-    if (mode === 'path') return { ok: false, target, reason: 'points outside the backup' };
-    throw new Error(`Unsafe tar symlink "${relPath}": target "${target}" escapes the backup root`);
-  }
-  return { ok: true, target };
-}
-
-function assertPathThroughSymlink(
-  state: StageWriter,
-  relPath: string,
-  relBytes?: Buffer
-): void {
-  if (state.symlinkPaths.size === 0) return;
-  for (const key of rawAncestorKeys(relPath, relBytes)) {
-    if (state.symlinkPaths.has(key)) {
-      throw new Error(
-        `Unsafe archive member "${relPath}": path goes through a symlink`
-      );
+/**
+ * Chunk positions needed to prepare the selected entries' filtered tar: the
+ * raw header + data range of every selected member and of hard-link targets
+ * whose header/data must be re-emitted.
+ */
+export async function collectNeededChunkIndicesForSelection(
+  params: Pick<BuildIndexParams, 'historyId' | 'artifactPath' | 'artifactSha256' | 'candidateRootName' | 'cacheRoot' | 'signal'>,
+  selection: readonly string[],
+  rawSizes: Uint32Array | readonly number[]
+): Promise<number[]> {
+  const plan = await planArchiveSelection(params, selection);
+  const expected = {
+    artifactPath: params.artifactPath,
+    artifactSha256: params.artifactSha256,
+  };
+  const ranges: Array<{ offset: number; length: number }> = [];
+  for await (const entry of scanArchiveIndex(params.historyId, expected, {
+    root: params.cacheRoot,
+  })) {
+    params.signal?.throwIfAborted();
+    if (!isPathSelected(entry.path, selection)) continue;
+    if (entry.type === 'hardlink') {
+      const item = plan.hardlinks.get(entryKey(entry));
+      if (item) ranges.push(fullMemberRange(item.target));
+      continue;
     }
+    if (entry.type === 'file') ranges.push(fullMemberRange(entry));
+    else if (entry.type === 'dir' || entry.type === 'symlink') ranges.push(headerRange(entry));
   }
+  return computeNeededChunkIndicesForRanges(rawSizes, ranges);
 }
 
-async function writeStagedDirectory(
-  state: StageWriter,
-  relPath: string,
-  mode: number,
-  mtime: number,
-  relBytes?: Buffer
-): Promise<void> {
-  assertPathThroughSymlink(state, relPath, relBytes);
-  const dest = relativeDestFor(state.treeDir, relPath, relBytes);
-  await assertNoSymlinkAncestors(state.treeDir, relPath, relBytes);
-  const existing = await fs.lstat(dest).catch(() => null);
-  if (existing?.isSymbolicLink()) {
-    throw new Error(`Refusing to write through symlink at ${relPath}`);
+async function openRawArchiveMember(
+  rawSource: RawRangeSource,
+  entry: ArchiveIndexEntry,
+  options: { headerOnly: boolean; signal?: AbortSignal }
+): Promise<{
+  header: ParsedTarHeader;
+  data: AsyncIterable<Buffer>;
+  close: () => Promise<void>;
+}> {
+  assertSafeEntryOffsets(entry);
+  const headerLength = entry.dataStart - entry.tarStart;
+  const length = options.headerOnly ? headerLength : headerLength + entry.size;
+  if (!Number.isSafeInteger(length) || length < 0) {
+    throw new Error(`Invalid raw range for archive member ${JSON.stringify(entry.path)}`);
   }
-  if (!existing) {
-    await fs.mkdir(dest, { recursive: true, mode: 0o755 });
-    state.result.directories += 1;
+  const source = rawSource.read(entry.tarStart, length, options.signal);
+  const iterator = tarMembers(source)[Symbol.asyncIterator]();
+  let first: IteratorResult<{ header: ParsedTarHeader; data: AsyncIterable<Buffer>; tarStart: number; dataStart: number }>;
+  try {
+    first = await iterator.next();
+  } catch (error) {
+    await iterator.return?.().catch(() => {});
+    source.destroy();
+    throw error;
   }
-  state.dirModes.push({ path: dest, mode: mode & 0o7777, mtime });
-}
-
-async function writeStagedFile(
-  state: StageWriter,
-  relPath: string,
-  mode: number,
-  mtime: number,
-  data: AsyncIterable<Buffer> | Buffer,
-  size?: number,
-  relBytes?: Buffer
-): Promise<void> {
-  assertPathThroughSymlink(state, relPath, relBytes);
-  const dest = relativeDestFor(state.treeDir, relPath, relBytes);
-  await assertNoSymlinkAncestors(state.treeDir, relPath, relBytes);
-  const existing = await fs.lstat(dest).catch(() => null);
-  if (existing?.isSymbolicLink()) {
-    throw new Error(`Refusing to write through symlink at ${relPath}`);
+  if (first.done) {
+    await iterator.return?.().catch(() => {});
+    source.destroy();
+    throw new Error(`Archive member ${JSON.stringify(entry.path)} is missing from the artifact`);
   }
-  if (existing?.isDirectory()) {
-    throw new Error(`Cannot restore file ${relPath}: a directory exists at that path`);
-  }
-  await fs.mkdir(parentOfPath(dest), { recursive: true, mode: 0o755 });
-  if (Buffer.isBuffer(data)) {
-    await fs.writeFile(dest, data, { mode: 0o600 });
-  } else if (typeof dest !== 'string') {
-    // Bun's createWriteStream rejects Buffer paths; write through a FileHandle.
-    const source = data instanceof Readable ? data : Readable.from(data);
-    const handle = await fs.open(dest, 'w', 0o600);
-    try {
-      for await (const chunk of source) {
-        state.signal?.throwIfAborted();
-        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        let offset = 0;
-        while (offset < bytes.length) {
-          const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset);
-          offset += bytesWritten;
-        }
+  let closed = false;
+  return {
+    header: first.value.header,
+    data: first.value.data,
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      try {
+        await iterator.return?.();
+      } catch {
+        // already closed
       }
-    } finally {
-      await handle.close().catch(() => {});
-    }
-  } else {
-    const source = data instanceof Readable ? data : Readable.from(data);
-    const output = createWriteStream(dest, { mode: 0o600 });
-    await pipeline(source, output, ...(state.signal ? [{ signal: state.signal }] : []));
-  }
-  await fs.chmod(dest, mode & 0o7777).catch(() => {});
-  const date = new Date(Math.max(0, mtime) * 1000);
-  await fs.utimes(dest, date, date).catch(() => {});
-  state.result.files += 1;
-  state.result.bytes += size ?? 0;
-}
-
-async function writeStagedSymlink(
-  state: StageWriter,
-  relPath: string,
-  mode: number,
-  mtime: number,
-  targetBytes: Buffer,
-  relBytes?: Buffer
-): Promise<void> {
-  const check = validateSymlinkTarget(relPath, targetBytes, state.mode);
-  if (!check.ok) {
-    state.result.warnings.push(
-      `Skipping symlink ${relPath} -> ${check.target} (${check.reason})`
-    );
-    return;
-  }
-  assertPathThroughSymlink(state, relPath, relBytes);
-  const dest = relativeDestFor(state.treeDir, relPath, relBytes);
-  await assertNoSymlinkAncestors(state.treeDir, relPath, relBytes);
-  await fs.mkdir(parentOfPath(dest), { recursive: true, mode: 0o755 });
-  const existing = await fs.lstat(dest).catch(() => null);
-  if (existing) await fs.rm(dest, { recursive: true, force: true });
-  await fs.symlink(check.target, dest);
-  const date = new Date(Math.max(0, mtime) * 1000);
-  await fs.lutimes(dest, date, date).catch(() => {});
-  void mode;
-  state.symlinkPaths.add(rawPathKey(relPath, relBytes));
-  state.result.symlinks += 1;
-}
-
-async function writeStagedHardlink(
-  state: StageWriter,
-  relPath: string,
-  targetPath: string,
-  mode: number,
-  mtime: number,
-  getTargetContent: () => Promise<AsyncIterable<Buffer> | Buffer>
-): Promise<void> {
-  if (state.deferredHardlinks.length > 0) {
-    // Resolve after the main pass when the target may appear later.
-  }
-  assertPathThroughSymlink(state, relPath);
-  const dest = relativeDest(state.treeDir, relPath);
-  await assertNoSymlinkAncestors(state.treeDir, relPath);
-  await fs.mkdir(path.dirname(dest), { recursive: true, mode: 0o755 });
-  const targetDest = targetPath ? relativeDest(state.treeDir, targetPath) : null;
-  const targetStat = targetDest ? await fs.lstat(targetDest).catch(() => null) : null;
-  if (targetStat?.isFile() && !targetStat.isSymbolicLink()) {
-    await fs.link(targetDest!, dest);
-    return;
-  }
-  // Target not selected (or not extracted yet): restore the content as a regular file.
-  const content = await getTargetContent();
-  await writeStagedFile(state, relPath, mode, mtime, content);
-  state.result.materializedHardlinks.push(relPath);
-}
-
-async function finalizeStagedTree(state: StageWriter): Promise<void> {
-  // Apply directory metadata after children were written.
-  for (const dir of [...state.dirModes].reverse()) {
-    const st = await fs.lstat(dir.path).catch(() => null);
-    if (!st?.isDirectory()) continue;
-    await fs.chmod(dir.path, dir.mode).catch(() => {});
-    const date = new Date(Math.max(0, dir.mtime) * 1000);
-    await fs.utimes(dir.path, date, date).catch(() => {});
-  }
-}
-
-function memberIsSelected(relPath: string, selection: readonly string[]): boolean {
-  return isPathSelected(relPath, selection);
+      source.destroy();
+    },
+  };
 }
 
 /**
@@ -908,183 +791,307 @@ export async function validateArchiveSelection(
   }
 }
 
-function newStageState(
-  treeDir: string,
-  mode: SelectionStageMode,
-  signal?: AbortSignal
-): StageWriter {
-  return {
-    treeDir,
-    mode,
-    signal,
-    warnings: [],
-    symlinkPaths: new Set(),
-    dirModes: [],
-    deferredHardlinks: [],
-    result: {
-      treeDir,
-      files: 0,
-      directories: 0,
-      symlinks: 0,
-      bytes: 0,
-      warnings: [],
-      materializedHardlinks: [],
-    },
-  };
+function validateSelectionSymlink(
+  relPath: string,
+  targetBytes: Buffer,
+  mode: SelectionStageMode
+): { ok: boolean; target: string; reason?: string } {
+  if (targetBytes.includes(0)) {
+    throw new Error(`Unsafe tar symlink "${relPath}": target contains NUL`);
+  }
+  const target = targetBytes.toString('utf8');
+  if (targetBytes.length === 0) {
+    throw new Error(`Unsafe tar symlink "${relPath}": target is missing`);
+  }
+  if (target.startsWith('/')) {
+    if (mode === 'path') return { ok: false, target, reason: 'absolute target' };
+    throw new Error(`Unsafe tar symlink "${relPath}": absolute target`);
+  }
+  const normalized = path.posix.normalize(path.posix.join(path.posix.dirname(relPath), target));
+  if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) {
+    if (mode === 'path') return { ok: false, target, reason: 'points outside the backup' };
+    throw new Error(
+      `Unsafe tar symlink "${relPath}": target "${target}" escapes the backup root`
+    );
+  }
+  return { ok: true, target };
 }
 
-function finishStageState(state: StageWriter): SelectionStageResult {
-  state.result.warnings = [...state.warnings];
-  return state.result;
-}
-
-/** Stage selected entries from a dedup artifact using random-access raw ranges. */
-export async function stageArchiveSelectionFromRawRanges(
-  params: StageSelectionParams & { rawSource: RawRangeSource }
-): Promise<SelectionStageResult> {
-  const expected = {
-    artifactPath: params.artifactPath,
-    artifactSha256: params.artifactSha256,
-  };
-  await validateArchiveSelection(params, params.includePaths);
-  const treeDir = await ensureTempTree(params.tempRoot);
-  const state = newStageState(treeDir, params.mode, params.signal);
-  const rawSource = params.rawSource;
-  try {
-    // Cache index entries by path lazily for hard-link targets outside the selection.
-    const findEntry = async (targetPath: string): Promise<ArchiveIndexEntry | null> => {
-      for await (const entry of scanArchiveIndex(params.historyId, expected, {
-        root: params.cacheRoot,
-      })) {
-        if (entry.path === targetPath) return entry;
-      }
-      return null;
-    };
-    const deferred: Array<{
-      entry: ArchiveIndexEntry;
-      targetPath: string;
-      targetBytes: Buffer;
-    }> = [];
-    const writeEntry = async (entry: ArchiveIndexEntry): Promise<void> => {
-      params.signal?.throwIfAborted();
-      const relPath = entry.path;
-      const relBytes = entry.pathB64 ? archiveEntryPathBytes(entry) : undefined;
-      if (entry.type === 'dir') {
-        await writeStagedDirectory(state, relPath, entry.mode, entry.mtime, relBytes);
-        return;
-      }
-      if (entry.type === 'symlink') {
-        const targetBytes = archiveEntryLinkTargetBytes(entry);
-        await writeStagedSymlink(
-          state,
-          relPath,
-          entry.mode,
-          entry.mtime,
-          targetBytes,
-          relBytes
-        );
-        return;
-      }
-      if (entry.type === 'hardlink') {
-        const linkBytes = archiveEntryLinkTargetBytes(entry);
-        const targetBytes = normalizeArchivePathBytes(linkBytes);
-        const targetPath = targetBytes.toString('utf8');
-        const targetSelected = isPathSelected(targetPath, params.includePaths);
-        if (targetSelected) {
-          deferred.push({ entry, targetPath, targetBytes });
-          return;
-        }
-        const targetEntry = await findEntry(targetPath);
-        if (!targetEntry || targetEntry.type !== 'file') {
-          throw new Error(
-            `Cannot restore hard link ${relPath}: target ${targetPath} is not available in the backup`
-          );
-        }
-        await writeStagedFile(
-          state,
-          relPath,
-          entry.mode,
-          entry.mtime,
-          rawSource.read(targetEntry.dataStart, targetEntry.size, params.signal),
-          targetEntry.size,
-          relBytes
-        );
-        state.result.materializedHardlinks.push(relPath);
-        return;
-      }
-      if (entry.type !== 'file') {
-        throw new Error(
-          `Cannot restore ${relPath}: unsupported archive member type "${entry.type}"`
-        );
-      }
-      await writeStagedFile(
-        state,
-        relPath,
-        entry.mode,
-        entry.mtime,
-        rawSource.read(entry.dataStart, entry.size, params.signal),
-        entry.size,
-        relBytes
+function assertNotThroughSymlink(
+  relBytes: Buffer,
+  symlinkKeys: ReadonlySet<string>,
+  relPath: string
+): void {
+  if (symlinkKeys.size === 0) return;
+  const segments = relBytes.toString('latin1').split('/');
+  for (let i = 1; i < segments.length; i += 1) {
+    const prefix = segments.slice(0, i).join('/');
+    if (symlinkKeys.has(prefix)) {
+      throw new Error(
+        `Unsafe archive member "${relPath}": path goes through a symlink`
       );
-    };
+    }
+  }
+}
 
-    for await (const entry of scanArchiveIndex(params.historyId, expected, {
-      root: params.cacheRoot,
-    })) {
-      params.signal?.throwIfAborted();
-      if (!memberIsSelected(entry.path, params.includePaths)) continue;
-      if (entry.type === 'hardlink') {
-        await writeEntry(entry);
-      } else {
-        await writeEntry(entry);
-      }
-    }
-    // Resolve hard links whose target was selected (it should now be staged).
-    for (const item of deferred) {
-      params.signal?.throwIfAborted();
-      const targetDest = relativeDestFor(treeDir, item.targetPath, item.targetBytes);
-      const targetStat = await fs.lstat(targetDest).catch(() => null);
-      const entryBytes = item.entry.pathB64 ? archiveEntryPathBytes(item.entry) : undefined;
-      if (targetStat?.isFile() && !targetStat.isSymbolicLink()) {
-        const dest = relativeDestFor(treeDir, item.entry.path, entryBytes);
-        await assertNoSymlinkAncestors(treeDir, item.entry.path, entryBytes);
-        await fs.mkdir(parentOfPath(dest), { recursive: true, mode: 0o755 });
-        const existing = await fs.lstat(dest).catch(() => null);
-        if (existing) await fs.rm(dest, { recursive: true, force: true });
-        await fs.link(targetDest, dest);
-      } else {
-        // Target selected but missing from the staged tree (e.g. external
-        // symlink dropped): restore content if the target file exists.
-        const targetEntry = await findEntry(item.targetPath);
-        if (!targetEntry || targetEntry.type !== 'file') {
-          throw new Error(
-            `Cannot restore hard link ${item.entry.path}: target ${item.targetPath} is not available in the backup`
-          );
-        }
-        await writeStagedFile(
-          state,
-          item.entry.path,
-          item.entry.mode,
-          item.entry.mtime,
-          rawSource.read(targetEntry.dataStart, targetEntry.size, params.signal),
-          targetEntry.size,
-          entryBytes
-        );
-        state.result.materializedHardlinks.push(item.entry.path);
-      }
-    }
-    await finalizeStagedTree(state);
-    return finishStageState(state);
+async function writeSelectionTarGz(options: {
+  tempRoot?: string;
+  signal?: AbortSignal;
+  counters: SelectionCounters;
+  generate: (tempDir: string) => AsyncGenerator<Buffer, void, void>;
+}): Promise<SelectionStageResult> {
+  const base = options.tempRoot ?? os.tmpdir();
+  const tempDir = await fs.mkdtemp(path.join(base, 'lazybackup-selection-'));
+  await fs.chmod(tempDir, 0o700).catch(() => {});
+  const tarGzPath = path.join(tempDir, 'selection.tar.gz');
+  try {
+    await pipeline(
+      Readable.from(options.generate(tempDir), { objectMode: false }),
+      createGzip({ level: 1 }),
+      createWriteStream(tarGzPath, { mode: 0o600 }),
+      ...(options.signal ? [{ signal: options.signal }] : [])
+    );
+    options.signal?.throwIfAborted();
+    await fs.chmod(tarGzPath, 0o600).catch(() => {});
+    return {
+      tarGzPath,
+      tempDir,
+      files: options.counters.files,
+      directories: options.counters.directories,
+      symlinks: options.counters.symlinks,
+      bytes: options.counters.bytes,
+      warnings: [...options.counters.warnings],
+      materializedHardlinks: [...options.counters.materializedHardlinks],
+    };
   } catch (error) {
-    await fs.rm(treeDir, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     throw error;
   }
 }
 
+async function* generateDedupFilteredTar(
+  params: StageSelectionParams & { rawSource: RawRangeSource },
+  plan: ArchiveSelectionPlan,
+  counters: SelectionCounters
+): AsyncGenerator<Buffer, void, void> {
+  const expected = {
+    artifactPath: params.artifactPath,
+    artifactSha256: params.artifactSha256,
+  };
+  const signal = params.signal;
+  const symlinkKeys = new Set<string>();
+  for await (const entry of scanArchiveIndex(params.historyId, expected, {
+    root: params.cacheRoot,
+  })) {
+    signal?.throwIfAborted();
+    if (!isPathSelected(entry.path, params.includePaths)) continue;
+    const relBytes = archiveEntryPathBytes(entry);
+    assertNotThroughSymlink(relBytes, symlinkKeys, entry.path);
+    if (entry.type === 'hardlink') {
+      const item = plan.hardlinks.get(entryKey(entry));
+      if (!item) {
+        throw new Error(`Cannot restore hard link ${entry.path}: target is not available`);
+      }
+      const targetBytes = archiveEntryPathBytes(item.target);
+      const member = await openRawArchiveMember(params.rawSource, item.target, {
+        headerOnly: !item.materialize,
+        signal,
+      });
+      try {
+        if (item.materialize) {
+          if (member.header.size !== item.target.size) {
+            throw new Error(
+              `Archive member ${JSON.stringify(item.target.path)} does not match its index size`
+            );
+          }
+          for (const block of buildPathRestoreMemberBlocks({
+            kind: 'file',
+            relBytes,
+            header: member.header,
+          })) {
+            yield block;
+          }
+          let written = 0;
+          for await (const chunk of member.data) {
+            signal?.throwIfAborted();
+            const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (piece.length === 0) continue;
+            const take = Math.min(piece.length, item.target.size - written);
+            if (take > 0) {
+              yield piece.subarray(0, take);
+              written += take;
+            }
+            if (written >= item.target.size) break;
+          }
+          if (written !== item.target.size) {
+            throw new Error(
+              `Archive data for ${item.target.path} is shorter than its index size (${written}/${item.target.size})`
+            );
+          }
+          const pad = memberPadding(item.target.size);
+          if (pad > 0) yield Buffer.alloc(pad);
+          counters.files += 1;
+          counters.bytes += item.target.size;
+          counters.materializedHardlinks.push(entry.path);
+        } else {
+          for (const block of buildPathRestoreMemberBlocks({
+            kind: 'hardlink',
+            relBytes,
+            header: member.header,
+            linkBytes: targetBytes,
+          })) {
+            yield block;
+          }
+        }
+      } finally {
+        await member.close();
+      }
+      continue;
+    }
+    if (entry.type === 'symlink') {
+      const validation = validateSelectionSymlink(
+        entry.path,
+        archiveEntryLinkTargetBytes(entry),
+        params.mode
+      );
+      if (!validation.ok) {
+        counters.warnings.push(
+          `Skipping symlink ${entry.path} -> ${validation.target} (${validation.reason})`
+        );
+        continue;
+      }
+      const member = await openRawArchiveMember(params.rawSource, entry, {
+        headerOnly: true,
+        signal,
+      });
+      try {
+        for (const block of buildPathRestoreMemberBlocks({
+          kind: 'symlink',
+          relBytes,
+          header: member.header,
+          linkBytes: member.header.linknameBytes,
+        })) {
+          yield block;
+        }
+        symlinkKeys.add(bytesKey(relBytes));
+        counters.symlinks += 1;
+      } finally {
+        await member.close();
+      }
+      continue;
+    }
+    if (entry.type === 'dir') {
+      const member = await openRawArchiveMember(params.rawSource, entry, {
+        headerOnly: true,
+        signal,
+      });
+      try {
+        for (const block of buildPathRestoreMemberBlocks({
+          kind: 'dir',
+          relBytes,
+          header: member.header,
+        })) {
+          yield block;
+        }
+        counters.directories += 1;
+      } finally {
+        await member.close();
+      }
+      continue;
+    }
+    if (entry.type !== 'file') {
+      throw new Error(
+        `Cannot restore ${entry.path}: unsupported archive member type "${entry.type}"`
+      );
+    }
+    const member = await openRawArchiveMember(params.rawSource, entry, {
+      headerOnly: false,
+      signal,
+    });
+    try {
+      if (member.header.size !== entry.size) {
+        throw new Error(
+          `Archive member ${JSON.stringify(entry.path)} does not match its index size`
+        );
+      }
+      for (const block of buildPathRestoreMemberBlocks({
+        kind: 'file',
+        relBytes,
+        header: member.header,
+      })) {
+        yield block;
+      }
+      let written = 0;
+      for await (const chunk of member.data) {
+        signal?.throwIfAborted();
+        const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (piece.length === 0) continue;
+        const take = Math.min(piece.length, entry.size - written);
+        if (take > 0) {
+          yield piece.subarray(0, take);
+          written += take;
+        }
+        if (written >= entry.size) break;
+      }
+      if (written !== entry.size) {
+        throw new Error(
+          `Archive data for ${entry.path} is shorter than its index size (${written}/${entry.size})`
+        );
+      }
+      const pad = memberPadding(entry.size);
+      if (pad > 0) yield Buffer.alloc(pad);
+      counters.files += 1;
+      counters.bytes += entry.size;
+    } finally {
+      await member.close();
+    }
+  }
+  yield Buffer.alloc(TAR_END_OF_ARCHIVE_BYTES);
+}
+
+/** Prepare the filtered tar.gz from a dedup artifact using random-access raw ranges. */
+export async function stageArchiveSelectionFromRawRanges(
+  params: StageSelectionParams & { rawSource: RawRangeSource }
+): Promise<SelectionStageResult> {
+  await validateArchiveSelection(params, params.includePaths);
+  const plan = await planArchiveSelection(params, params.includePaths);
+  const counters = newSelectionCounters();
+  return writeSelectionTarGz({
+    tempRoot: params.tempRoot,
+    signal: params.signal,
+    counters,
+    generate: (tempDir) =>
+      generateDedupFilteredTar(
+        { ...params, rawSource: params.rawSource, tempRoot: tempDir },
+        plan,
+        counters
+      ),
+  });
+}
+
+type SpoolState = {
+  filePath: string;
+  handle: fs.FileHandle;
+  header: ParsedTarHeader | null;
+  written: number;
+};
+
+async function writeSpoolBytes(spool: SpoolState, bytes: Buffer): Promise<void> {
+  let offset = 0;
+  while (offset < bytes.length) {
+    const { bytesWritten } = await spool.handle.write(
+      bytes,
+      offset,
+      bytes.length - offset
+    );
+    offset += bytesWritten;
+  }
+  spool.written += bytes.length;
+}
+
 /**
- * Stage selected entries from a non-dedup plaintext `.tar.gz` file with one
- * filtered sequential pass (reads the whole archive once, writes only the
- * selected members).
+ * Prepare the filtered tar.gz from a plaintext .tar.gz file with one filtered
+ * sequential pass (hard-link targets outside the selection are spooled).
  */
 export async function stageArchiveSelectionSequential(
   handle: ArchiveContentHandle,
@@ -1094,224 +1101,322 @@ export async function stageArchiveSelectionSequential(
     throw new Error('Sequential staging requires a plaintext archive file');
   }
   await validateArchiveSelection(params, params.includePaths);
-  const treeDir = await ensureTempTree(params.tempRoot);
-  const state = newStageState(treeDir, params.mode, params.signal);
-  const mapper = createArchivePathMapper(params.candidateRootName);
-  const pass = openGunzipPass(createReadStream(handle.localPath), params.signal);
-  let endReason: 'marker' | 'eof' | null = null;
-  const deferred: Array<{
-    relPath: string;
-    relBytes?: Buffer;
-    targetPath: string;
-    targetBytes: Buffer;
-    mode: number;
-    mtime: number;
-  }> = [];
-  try {
-    for await (const member of tarMembers(pass.iterable, {
-      onEnd: (reason) => {
-        endReason = reason;
-      },
-    })) {
-      params.signal?.throwIfAborted();
-      const mapped = mapper(member.header);
-      if (!mapped) {
-        for await (const _chunk of member.data) {
-          // drain root entry
+  const plan = await planArchiveSelection(params, params.includePaths);
+  const counters = newSelectionCounters();
+  return writeSelectionTarGz({
+    tempRoot: params.tempRoot,
+    signal: params.signal,
+    counters,
+    generate: async function* (tempDir): AsyncGenerator<Buffer, void, void> {
+      const signal = params.signal;
+      const mapper = createArchivePathMapper(params.candidateRootName);
+      const pass = openGunzipPass(createReadStream(handle.localPath), signal);
+      let endReason: 'marker' | 'eof' | null = null;
+      const pending: Array<{
+        relPath: string;
+        relBytes: Buffer;
+        targetKey: string;
+        item: HardlinkPlanItem;
+      }> = [];
+      const spools = new Map<string, SpoolState>();
+      const symlinkKeys = new Set<string>();
+      const ensureSpool = async (key: string): Promise<SpoolState> => {
+        let spool = spools.get(key);
+        if (!spool) {
+          const filePath = path.join(tempDir, `spool-${spools.size}.bin`);
+          const fileHandle = await fs.open(filePath, 'w', 0o600);
+          spool = { filePath, handle: fileHandle, header: null, written: 0 };
+          spools.set(key, spool);
         }
-        continue;
-      }
-      const relPath = mapped.path;
-      const relBytes = mapped.pathB64 ? mapped.bytes : undefined;
-      if (!memberIsSelected(relPath, params.includePaths)) {
-        // tarMembers drains unread data on the next iteration.
-        continue;
-      }
-      const header: ParsedTarHeader = member.header;
-      const type = archiveEntryTypeForIndex(header);
-      if (type === 'dir') {
-        await writeStagedDirectory(state, relPath, header.mode, header.mtime, relBytes);
-        continue;
-      }
-      if (type === 'symlink') {
-        await writeStagedSymlink(
-          state,
-          relPath,
-          header.mode,
-          header.mtime,
-          header.linknameBytes,
-          relBytes
-        );
-        continue;
-      }
-      if (type === 'hardlink') {
-        const targetBytes = normalizeArchivePathBytes(header.linknameBytes);
-        const targetPath = targetBytes.toString('utf8');
-        if (isPathSelected(targetPath, params.includePaths)) {
-          deferred.push({
-            relPath,
-            relBytes,
-            targetPath,
-            targetBytes,
-            mode: header.mode,
-            mtime: header.mtime,
-          });
-          continue;
+        return spool;
+      };
+      try {
+        for await (const member of tarMembers(pass.iterable, {
+          onEnd: (reason) => {
+            endReason = reason;
+          },
+        })) {
+          signal?.throwIfAborted();
+          const header = member.header;
+          const mapped = mapper(header);
+          if (!mapped) continue;
+          const relPath = mapped.path;
+          const relBytes = mapped.bytes;
+          const key = bytesKey(relBytes);
+          const selected = isPathSelected(relPath, params.includePaths);
+          const plannedTarget = plan.materializeTargets.get(key);
+          const type = archiveEntryTypeForIndex(header);
+          if (selected) assertNotThroughSymlink(relBytes, symlinkKeys, relPath);
+          if (!selected && !(plannedTarget && type === 'file')) continue;
+          if (type === 'file') {
+            if (header.size < 0 || !Number.isSafeInteger(header.size)) {
+              throw new Error(`Invalid archive member size for ${relPath}`);
+            }
+            const existingSpool = spools.get(key);
+            const shouldSpool = Boolean(plannedTarget) && !existingSpool?.header;
+            if (selected) {
+              for (const block of buildPathRestoreMemberBlocks({
+                kind: 'file',
+                relBytes,
+                header,
+              })) {
+                yield block;
+              }
+              let written = 0;
+              const spool = shouldSpool ? await ensureSpool(key) : null;
+              for await (const chunk of member.data) {
+                signal?.throwIfAborted();
+                const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                if (piece.length === 0) continue;
+                const take = Math.min(piece.length, header.size - written);
+                if (take > 0) {
+                  const slice = piece.subarray(0, take);
+                  if (spool) await writeSpoolBytes(spool, slice);
+                  yield slice;
+                  written += take;
+                }
+                if (written >= header.size) break;
+              }
+              if (written !== header.size) {
+                throw new Error(
+                  `Archive data for ${relPath} is shorter than its header size (${written}/${header.size})`
+                );
+              }
+              if (spool) {
+                spool.header = header;
+                spool.written = written;
+              }
+              const pad = memberPadding(header.size);
+              if (pad > 0) yield Buffer.alloc(pad);
+              counters.files += 1;
+              counters.bytes += header.size;
+            } else if (plannedTarget) {
+              const spool = await ensureSpool(key);
+              let written = 0;
+              for await (const chunk of member.data) {
+                signal?.throwIfAborted();
+                const piece = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                if (piece.length === 0) continue;
+                const take = Math.min(piece.length, header.size - written);
+                if (take > 0) {
+                  await writeSpoolBytes(spool, piece.subarray(0, take));
+                  written += take;
+                }
+                if (written >= header.size) break;
+              }
+              if (written !== header.size) {
+                throw new Error(
+                  `Archive data for ${relPath} is shorter than its header size (${written}/${header.size})`
+                );
+              }
+              spool.header = header;
+              spool.written = written;
+            }
+            continue;
+          }
+          if (!selected) continue;
+          if (type === 'dir') {
+            for (const block of buildPathRestoreMemberBlocks({
+              kind: 'dir',
+              relBytes,
+              header,
+            })) {
+              yield block;
+            }
+            counters.directories += 1;
+            continue;
+          }
+          if (type === 'symlink') {
+            const validation = validateSelectionSymlink(
+              relPath,
+              header.linknameBytes,
+              params.mode
+            );
+            if (!validation.ok) {
+              counters.warnings.push(
+                `Skipping symlink ${relPath} -> ${validation.target} (${validation.reason})`
+              );
+              continue;
+            }
+            for (const block of buildPathRestoreMemberBlocks({
+              kind: 'symlink',
+              relBytes,
+              header,
+              linkBytes: header.linknameBytes,
+            })) {
+              yield block;
+            }
+            symlinkKeys.add(key);
+            counters.symlinks += 1;
+            continue;
+          }
+          if (type === 'hardlink') {
+            const item = plan.hardlinks.get(key);
+            if (!item) {
+              throw new Error(`Cannot restore hard link ${relPath}: target is not available`);
+            }
+            if (item.materialize) {
+              pending.push({
+                relPath,
+                relBytes,
+                targetKey: entryKey(item.target),
+                item,
+              });
+              continue;
+            }
+            for (const block of buildPathRestoreMemberBlocks({
+              kind: 'hardlink',
+              relBytes,
+              header,
+              linkBytes: archiveEntryPathBytes(item.target),
+            })) {
+              yield block;
+            }
+            continue;
+          }
+          throw new Error(
+            `Cannot restore ${relPath}: unsupported archive member type "${type}"`
+          );
         }
-        throw new Error(
-          `Cannot restore hard link ${relPath}: target ${targetPath} is not selected (select the target too)`
-        );
+        if (endReason !== 'marker') {
+          throw new Error('Archive stream ended without its end-of-archive marker (truncated?)');
+        }
+        await pass.drain();
+        for (const item of pending) {
+          signal?.throwIfAborted();
+          const spool = spools.get(item.targetKey);
+          if (!spool || !spool.header) {
+            throw new Error(
+              `Cannot restore hard link ${item.relPath}: target ${item.item.target.path} is not available in the archive`
+            );
+          }
+          const header = spool.header;
+          for (const block of buildPathRestoreMemberBlocks({
+            kind: 'file',
+            relBytes: item.relBytes,
+            header,
+          })) {
+            yield block;
+          }
+          let written = 0;
+          for await (const chunk of createReadStream(spool.filePath)) {
+            signal?.throwIfAborted();
+            written += chunk.length;
+            yield chunk;
+          }
+          if (written !== header.size) {
+            throw new Error(
+              `Archive data for hard-link target ${item.item.target.path} is short (${written}/${header.size})`
+            );
+          }
+          const pad = memberPadding(header.size);
+          if (pad > 0) yield Buffer.alloc(pad);
+          counters.files += 1;
+          counters.bytes += header.size;
+          counters.materializedHardlinks.push(item.relPath);
+        }
+        yield Buffer.alloc(TAR_END_OF_ARCHIVE_BYTES);
+      } finally {
+        for (const spool of spools.values()) {
+          await spool.handle.close().catch(() => {});
+        }
+        pass.destroy();
       }
-      if (type !== 'file') {
-        throw new Error(
-          `Cannot restore ${relPath}: unsupported archive member type "${type}"`
-        );
-      }
-      await writeStagedFile(
-        state,
-        relPath,
-        header.mode,
-        header.mtime,
-        member.data as AsyncIterable<Buffer>,
-        header.size,
-        relBytes
-      );
-    }
-    if (endReason !== 'marker') {
-      throw new Error('Archive stream ended without its end-of-archive marker (truncated?)');
-    }
-    await pass.drain();
-    for (const item of deferred) {
-      params.signal?.throwIfAborted();
-      const targetDest = relativeDestFor(treeDir, item.targetPath, item.targetBytes);
-      const targetStat = await fs.lstat(targetDest).catch(() => null);
-      if (!targetStat?.isFile() || targetStat.isSymbolicLink()) {
-        throw new Error(
-          `Cannot restore hard link ${item.relPath}: target ${item.targetPath} is not available in the restored selection`
-        );
-      }
-      const dest = relativeDestFor(treeDir, item.relPath, item.relBytes);
-      await assertNoSymlinkAncestors(treeDir, item.relPath, item.relBytes);
-      await fs.mkdir(parentOfPath(dest), { recursive: true, mode: 0o755 });
-      const existing = await fs.lstat(dest).catch(() => null);
-      if (existing) await fs.rm(dest, { recursive: true, force: true });
-      await fs.link(targetDest, dest);
-    }
-    await finalizeStagedTree(state);
-    return finishStageState(state);
-  } catch (error) {
-    pass.destroy();
-    await fs.rm(treeDir, { recursive: true, force: true }).catch(() => {});
-    throw error;
-  } finally {
-    pass.destroy();
-  }
-}
-
-function archiveEntryTypeForIndex(header: ParsedTarHeader): ArchiveIndexEntry['type'] {
-  if (header.sparse) return 'other';
-  switch (header.typeflag) {
-    case '0':
-      return header.name.endsWith('/') ? 'dir' : 'file';
-    case '7':
-      return 'file';
-    case '5':
-      return 'dir';
-    case '2':
-      return 'symlink';
-    case '1':
-      return 'hardlink';
-    case '3':
-    case '4':
-    case '6':
-      return 'special';
-    default:
-      return header.type === 'file'
-        ? 'file'
-        : header.type === 'directory'
-          ? 'dir'
-          : header.type === 'symlink'
-            ? 'symlink'
-            : header.type === 'hardlink'
-              ? 'hardlink'
-              : 'special';
-  }
-}
-
-/** Pack a staged directory into a tar.gz file (for Docker volume restores). */
-export async function packDirectoryToTarGz(
-  treeDir: string,
-  outputPath: string,
-  signal?: AbortSignal
-): Promise<number> {
-  signal?.throwIfAborted();
-  await execFileAsync('tar', ['-czf', outputPath, '-C', treeDir, '.'], {
-    maxBuffer: 10 * 1024 * 1024,
-    ...(signal ? { signal } : {}),
+    },
   });
-  const st = await fs.stat(outputPath);
-  return st.size;
 }
 
-/** Read a byte range of a local plaintext file as a Readable. */
-export function openFileRange(
-  filePath: string,
-  offset: number,
-  length: number
-): Readable {
-  if (length <= 0) return Readable.from([]);
-  return createReadStream(filePath, { start: offset, end: offset + length - 1 });
-}
-
-/** Read a byte range of a local plaintext file into memory. */
-export async function readFileRange(
-  filePath: string,
-  offset: number,
-  length: number
-): Promise<Buffer> {
-  if (length <= 0) return Buffer.alloc(0);
-  const handle = await fs.open(filePath, 'r');
-  try {
-    const buf = Buffer.allocUnsafe(length);
-    let filled = 0;
-    while (filled < length) {
-      const { bytesRead } = await handle.read(buf, filled, length - filled, offset + filled);
-      if (bytesRead === 0) {
-        throw new Error(`Unexpected end of file reading ${offset}+${length} from ${filePath}`);
+/** Ensure the index then prepare the filtered .tar.gz of the selected entries. */
+export async function stageArchiveSelectionWithHandle(
+  params: BuildIndexParams,
+  openHandle: OpenArchiveHandle,
+  includePaths: string[],
+  mode: SelectionStageMode
+): Promise<SelectionStageResult> {
+  await ensureArchiveIndexWithHandle(params, openHandle);
+  await validateArchiveSelection(params, includePaths);
+  let neededChunkIndices: number[] | undefined;
+  if (params.artifactSha256) {
+    const cached = await readRawSizesCache(params.artifactSha256, {
+      root: params.cacheRoot,
+    });
+    if (cached) {
+      try {
+        const needed = await collectNeededChunkIndicesForSelection(
+          params,
+          includePaths,
+          cached
+        );
+        if (needed.length > 0) neededChunkIndices = needed;
+      } catch {
+        // Index/binding issue: fall back to the full plan.
       }
-      filled += bytesRead;
     }
-    return buf;
+  }
+  const handle = await openHandle(
+    params.signal,
+    neededChunkIndices ? { neededChunkIndices } : undefined
+  );
+  try {
+    if (handle.kind === 'dedup') {
+      const raw = await openArchiveRawRangeSource(handle, {
+        signal: params.signal,
+        cacheRoot: params.cacheRoot,
+      });
+      try {
+        return await stageArchiveSelectionFromRawRanges({
+          ...params,
+          candidateRootName: params.candidateRootName,
+          includePaths,
+          mode,
+          rawSource: raw,
+        });
+      } finally {
+        await raw.close().catch(() => {});
+      }
+    }
+    return await stageArchiveSelectionSequential(handle, {
+      ...params,
+      candidateRootName: params.candidateRootName,
+      includePaths,
+      mode,
+    });
   } finally {
-    await handle.close();
+    await handle.cleanup().catch(() => {});
   }
 }
 
-/** Open a staged file by its exact index path bytes (non-UTF-8 safe). */
-export async function openStagedFileStream(
-  treeDir: string,
-  entry: ArchiveIndexEntry
-): Promise<Readable> {
-  const relBytes = entry.pathB64 ? archiveEntryPathBytes(entry) : undefined;
-  if (!relBytes) {
-    return createReadStream(relativeDest(treeDir, entry.path));
-  }
-  const dest = relativeDestFor(treeDir, entry.path, relBytes);
-  if (typeof dest === 'string') return createReadStream(dest);
-  const handle = await fs.open(dest, 'r');
-  const generator = async function* (): AsyncGenerator<Buffer, void, void> {
+/** Stream one regular member's bytes out of a prepared filtered .tar.gz. */
+export function openPreparedArchiveMemberStream(
+  tarGzPath: string,
+  expectedPathBytes: Buffer,
+  options: { signal?: AbortSignal } = {}
+): Readable {
+  const source = createReadStream(tarGzPath);
+  const pass = openGunzipPass(source, options.signal);
+  const signal = options.signal;
+  const generate = async function* (): AsyncGenerator<Buffer, void, void> {
+    let found = false;
     try {
-      for (;;) {
-        const chunk = Buffer.allocUnsafe(64 * 1024);
-        const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
-        if (bytesRead <= 0) return;
-        yield chunk.subarray(0, bytesRead);
+      for await (const member of tarMembers(pass.iterable)) {
+        signal?.throwIfAborted();
+        const nameBytes = normalizeArchivePathBytes(member.header.nameBytes);
+        if (!nameBytes.equals(expectedPathBytes)) continue;
+        found = true;
+        for await (const chunk of member.data) {
+          signal?.throwIfAborted();
+          yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        }
+        return;
+      }
+      if (!found) {
+        throw new Error('Selected archive member was not found in the prepared archive');
       }
     } finally {
-      await handle.close().catch(() => {});
+      pass.destroy();
     }
   };
-  return Readable.from(generator());
+  return Readable.from(generate(), { objectMode: false });
 }
 
 /**
@@ -1320,7 +1425,9 @@ export async function openStagedFileStream(
  * Hard links are emitted as regular files with their target's content.
  */
 export async function createArchiveSelectionTarGzStream(
-  params: Pick<BuildIndexParams, 'historyId' | 'artifactPath' | 'artifactSha256' | 'cacheRoot' | 'signal'>,
+  params: Pick<BuildIndexParams, 'historyId' | 'artifactPath' | 'artifactSha256' | 'cacheRoot' | 'signal'> & {
+    candidateRootName?: string | null;
+  },
   selection: readonly string[],
   readData: (
     entry: ArchiveIndexEntry
@@ -1369,6 +1476,12 @@ export async function createArchiveSelectionTarGzStream(
         continue;
       }
       if (entry.type === 'symlink') {
+        const validation = validateSelectionSymlink(
+          entry.path,
+          archiveEntryLinkTargetBytes(entry),
+          'path'
+        );
+        if (!validation.ok) continue;
         for (const block of buildRawTarHeaderBlocks({
           nameBytes,
           typeflag: '2',
@@ -1386,20 +1499,21 @@ export async function createArchiveSelectionTarGzStream(
         continue;
       }
       if (entry.type === 'hardlink') {
-        const targetPath = normalizeArchivePathBytes(
-          archiveEntryLinkTargetBytes(entry)
-        ).toString('utf8');
-        const target = await findEntry(targetPath);
+        let target: ArchiveIndexEntry | null = null;
+        for (const candidate of hardlinkTargetCandidates(entry, params.candidateRootName ?? null)) {
+          target = await findEntry(candidate.toString('utf8'));
+          if (target) break;
+        }
         if (!target || target.type !== 'file') continue;
         for (const block of buildRawTarHeaderBlocks({
           nameBytes,
           typeflag: '0',
           linkBytes: null,
           size: target.size,
-          mode: entry.mode,
+          mode: target.mode,
           uid: 0,
           gid: 0,
-          mtime: entry.mtime,
+          mtime: target.mtime,
           uname: '',
           gname: '',
         })) {

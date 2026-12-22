@@ -143,8 +143,11 @@ or `202 { status: "indexing", progress? }` while an archive index is built in
 the background, or `202 { status: "waiting", recallId, message }` for a pending
 Bro Space recall. `GET /api/history/:id/files/download?path=…` (repeat `path`)
 returns one regular file as bytes or a folder/selection as a streaming
-`tar.gz`; downloads are always plaintext even for encrypted backups. Both
-routes return `403` for `read_only` tokens (names and contents are data).
+`tar.gz`; downloads are always plaintext even for encrypted backups. Add
+`?check=1` to the download route to validate the selection (and resolve
+`202 indexing|waiting` / JSON errors) without returning content: it answers
+`200 { status: "ready", filename, contentType, contentLength }`. Both routes
+return `403` for `read_only` tokens (names and contents are data).
 
 `POST /api/history/:id/restore` accepts `includePaths: string[]` (1–1000
 relative paths) for path and Docker volume runs: selected folders include

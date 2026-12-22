@@ -4,7 +4,12 @@ import { and, eq, inArray, ne } from 'drizzle-orm';
 import { removeArchiveIndex } from './archive-index';
 
 async function removeArchiveIndexesBestEffort(historyIds: readonly string[]): Promise<void> {
+  if (historyIds.length === 0) return;
+  const { cancelArchiveIndexJob } = await import('./file-browser').catch(() => ({
+    cancelArchiveIndexJob: (_historyId: string) => {},
+  }));
   for (const id of historyIds) {
+    cancelArchiveIndexJob(id);
     await removeArchiveIndex(id).catch(() => false);
   }
 }

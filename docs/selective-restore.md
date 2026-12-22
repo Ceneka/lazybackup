@@ -13,7 +13,13 @@ restore).
   prefixes) are listed live, one directory at a time, using readdir/lstat,
   SSH, or S3 `ListObjectsV2` with `Delimiter=/`. Global search is bounded
   (200 directories, 20,000 entries, 5 seconds, 200 results) and reports when
-  it stopped early. Symlinks are never followed outside the backup root.
+  it stopped early. Symlinks are never followed outside the backup root: a
+  symlink in any path component (including through SSH) is rejected in
+  listing, search, download and restore validation. SSH folder/multi-path
+  downloads are one remote `tar -czf -` stream of the validated selection
+  (argv is explicitly bounded), not one exec per file. S3 tree downloads stage
+  files with mode 0644 and directories 0755 (like the S3 path source) instead
+  of 0600.
 - **Archives** (non-deduplicated `.tar.gz`/`.tar.gz.age` files and deduplicated
   `*.chunks.json` manifests) use a local, disposable member index cached at
   `<instanceDataDir>/cache/archive-index/indexes/<historyId>.ndjson.gz`
@@ -46,6 +52,37 @@ files are recalled (the existing `waiting` flow). Non-deduplicated archives
 from S3/Bro/SSH are downloaded with the existing SHA-256 verification and
 filtered in one pass.
 
+## Selective restore
+
+- **Path and Docker volume archives** (plain or deduplicated, encrypted or
+  not) are prepared as a temporary filtered `.tar.gz` containing only the
+  selected members, re-emitted with their original headers (uid/gid, mode,
+  mtime, raw name/link bytes, pax time records) and the archive root folder
+  stripped. There is no entry for the destination root or unselected parent
+  directories: existing ones keep their mode/mtime (and owner on extraction),
+  missing ones are created with normal defaults; a new destination directory
+  gets the default umask mode (not a `0700` temp directory). Deduplicated
+  artifacts read only the raw range `[header start, data end]` of each
+  selected member (plus hard-link targets); plain `.tar.gz` files are filtered
+  in one sequential pass. A hard link whose target is not selected is emitted
+  as a regular file with the target's content and metadata instead of failing.
+  External symlinks follow the existing rules (dropped with a warning for path
+  restores, rejected for volume restores).
+- That filtered archive is then written through the existing restore paths
+  (`restorePathStreamLocal`/`restorePathStreamRemote`/`restorePathStreamS3`
+  for paths, `restoreDockerVolume`/`restoreDockerVolumeLocal` for volumes):
+  path restores verify the whole archive before touching the target, use a
+  sibling temp directory + rename for a missing target, and merge in place for
+  an existing directory; volume extraction preserves the existing volume root
+  and existing ancestor directories' metadata.
+- **Path trees** on local/SSH destinations restore with rsync `--files-from`
+  (`--from0 --relative --recursive --no-implied-dirs`), so the destination
+  root and existing parent directories are not overwritten. Relayed transfers
+  (SSH → server, S3 → local/server) use the same selection list on the second
+  leg instead of copying a staging directory root. The run snapshot's
+  `preserveMetadata` is honoured on every rsync leg (`-H -A -X -S
+  --numeric-ids`) with the same rsync capability checks as full restores.
+
 ## API
 
 - `GET /api/history/:id/files?path=&search=&cursor=&limit=` — list a directory
@@ -57,6 +94,10 @@ filtered in one pass.
   returns its bytes; a folder or several paths return a streaming `tar.gz`.
   Downloads are always plaintext (even for encrypted backups).
   `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`.
+  Add `check=1` to validate the selection without content: it returns
+  `200 {status:"ready", filename, contentType, contentLength}`, the same
+  `202 {status:"indexing"|"waiting"}` states, or the JSON error (used before a
+  native browser download).
 - `POST /api/history/:id/restore` accepts `includePaths: string[]` (1–1000
   relative paths, no absolute paths/`..`/NUL/`\\`) for path and Docker volume
   backups. Selecting a folder includes everything below it; relative paths are
@@ -83,4 +124,7 @@ History detail → **Browse files** opens a dialog with breadcrumbs, folder
 navigation, search, checkboxes, **Download** and **Restore selected…** (which
 opens the existing restore dialog with the selection shown and sent as
 `includePaths`). It shows indexing progress, Bro waiting, empty and error
-states, and notes that downloads are always plaintext.
+states, and notes that downloads are always plaintext. **Download** polls
+`?check=1` until ready (surfacing 202 progress, waiting messages and JSON
+errors) and then starts a native browser download link using the session
+cookie — downloads are never buffered in a `Blob`.

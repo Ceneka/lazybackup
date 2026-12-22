@@ -202,21 +202,30 @@ export function HistoryFilesDialog({
   const handleDownload = () => {
     if (selectedPaths.length === 0) return
     setDownloadState(null)
-    downloadMutation.mutate({
-      paths: selectedPaths,
-      onProgress: (progress) => {
-        if (progress.status === "waiting") {
-          setDownloadState(progress.message)
-        } else if (progress.status === "indexing") {
-          const processed = progress.progress?.processedBytes
-          setDownloadState(
-            processed != null
-              ? `Indexing archive… ${formatBytes(processed)} processed`
-              : "Indexing archive…"
-          )
-        }
+    downloadMutation.mutate(
+      {
+        paths: selectedPaths,
+        onProgress: (progress) => {
+          if (progress.status === "waiting") {
+            setDownloadState(progress.message)
+          } else if (progress.status === "indexing") {
+            const processed = progress.progress?.processedBytes
+            setDownloadState(
+              processed != null
+                ? `Indexing archive… ${formatBytes(processed)} processed`
+                : "Indexing archive…"
+            )
+          }
+        },
       },
-    })
+      {
+        onError: (error) => {
+          setDownloadState(
+            error instanceof Error ? error.message : "Failed to download files"
+          )
+        },
+      }
+    )
   }
 
   return (

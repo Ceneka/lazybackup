@@ -103,21 +103,6 @@ export function useHistoryFileList(
   })
 }
 
-function filenameFromDisposition(header: string | null): string | null {
-  if (!header) return null
-  const match = /filename="([^"]+)"/i.exec(header)
-  if (match?.[1]) return match[1]
-  const star = /filename\*=UTF-8''([^;]+)/i.exec(header)
-  if (star?.[1]) {
-    try {
-      return decodeURIComponent(star[1])
-    } catch {
-      return star[1]
-    }
-  }
-  return null
-}
-
 export type DownloadProgressState =
   | { status: "indexing"; progress?: HistoryFileIndexProgress }
   | { status: "waiting"; message: string }
@@ -127,7 +112,21 @@ export type DownloadSelectionVariables = {
   onProgress?: (state: DownloadProgressState) => void
 }
 
-/** Download selected files (plaintext) via the browser, polling 202 states. */
+function startNativeBrowserDownload(url: string): void {
+  const anchor = document.createElement("a")
+  anchor.href = url
+  anchor.rel = "noopener"
+  anchor.style.display = "none"
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+}
+
+/**
+ * Download selected files (plaintext) via a native browser navigation with
+ * the session cookie. First polls `?check=1` so indexing/waiting and JSON
+ * errors are surfaced visibly; never buffers the download in a Blob.
+ */
 export function useDownloadHistoryFiles(historyId: string) {
   return useMutation({
     mutationFn: async ({ paths, onProgress }: DownloadSelectionVariables) => {
@@ -135,8 +134,9 @@ export function useDownloadHistoryFiles(historyId: string) {
         .map((item) => `path=${encodeURIComponent(item)}`)
         .join("&")
       const url = `/api/history/${encodeURIComponent(historyId)}/files/download?${query}`
+      const checkUrl = `${url}&check=1`
       for (let attempt = 0; ; attempt += 1) {
-        const res = await fetch(url)
+        const res = await fetch(checkUrl, { cache: "no-store" })
         if (res.status === 202) {
           const data = (await res.json()) as
             | { status: "waiting"; message?: string }
@@ -144,10 +144,10 @@ export function useDownloadHistoryFiles(historyId: string) {
           if (data.status === "waiting") {
             onProgress?.({
               status: "waiting",
-              message: data.message || "Waiting for your friend's app…",
+              message: data.message || "Waiting for your friend’s app…",
             })
             if (attempt > 300) {
-              throw new Error("Timed out waiting for the friend's app")
+              throw new Error("Timed out waiting for the friend’s app")
             }
             await new Promise((resolve) => setTimeout(resolve, 2000))
           } else {
@@ -161,24 +161,19 @@ export function useDownloadHistoryFiles(historyId: string) {
           const { message } = await readApiError(res)
           throw new Error(message)
         }
-        const blob = await res.blob()
-        const filename =
-          filenameFromDisposition(res.headers.get("content-disposition")) ||
-          "download"
-        const objectUrl = URL.createObjectURL(blob)
-        const anchor = document.createElement("a")
-        anchor.href = objectUrl
-        anchor.download = filename
-        anchor.style.display = "none"
-        document.body.appendChild(anchor)
-        anchor.click()
-        anchor.remove()
-        setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000)
-        return { filename, size: blob.size }
+        const ready = (await res.json()) as {
+          status?: string
+          filename?: string
+        }
+        if (ready.status !== "ready") {
+          throw new Error("Unexpected response while preparing the download")
+        }
+        startNativeBrowserDownload(url)
+        return { filename: ready.filename || "download" }
       }
     },
     onSuccess: (result) => {
-      toast.success(`Downloaded ${result.filename}`)
+      toast.success(`Download started: ${result.filename}`)
     },
     onError: (error) => {
       toast.error(

@@ -31,14 +31,17 @@ import {
   createArchiveSelectionTarGzStream,
   normalizeSelectionPaths,
   openArchiveRawRangeSource,
-  openStagedFileStream,
+  openPreparedArchiveMemberStream,
   stageArchiveSelectionSequential,
   stageArchiveSelectionWithHandle,
   validateArchiveSelection,
   type ArchiveContentHandle,
   type SelectionStageResult,
 } from './archive-content';
-import { archiveEntryLinkTargetBytes } from './archive-index';
+import {
+  archiveEntryLinkTargetBytes,
+  archiveEntryPathBytes,
+} from './archive-index';
 import {
   scanArchiveIndex,
   type ArchiveIndexEntry,
@@ -1034,7 +1037,8 @@ async function openArchiveSingleFile(
         contentLength: entry.size,
       };
     }
-    // Non-dedup: one filtered sequential pass into a temp tree, then stream the file.
+    // Non-dedup: one filtered sequential pass to a temporary tar.gz, then
+    // stream just that member's bytes out of it.
     const staged = await stageArchiveSelectionSequential(handle, {
       historyId: ctx.historyId,
       artifactPath: ctx.artifactPath,
@@ -1045,10 +1049,14 @@ async function openArchiveSingleFile(
       mode: 'path',
       signal,
     });
-    const stream = await openStagedFileStream(staged.treeDir, entry);
+    const stream = openPreparedArchiveMemberStream(
+      staged.tarGzPath,
+      archiveEntryPathBytes(entry),
+      { signal }
+    );
     return {
       stream: attachCleanup(stream, async () => {
-        await fs.rm(staged.treeDir, { recursive: true, force: true }).catch(() => {});
+        await fs.rm(staged.tempDir, { recursive: true, force: true }).catch(() => {});
         await handle.cleanup().catch(() => {});
       }),
       contentLength: entry.size,
@@ -1074,6 +1082,7 @@ async function openArchiveSelectionTarGz(
             historyId: ctx.historyId,
             artifactPath: ctx.artifactPath,
             artifactSha256: ctx.artifactSha256,
+            candidateRootName: ctx.candidateRootName,
             signal,
           },
           selection,
@@ -1099,6 +1108,7 @@ async function openArchiveSelectionTarGz(
           historyId: ctx.historyId,
           artifactPath: ctx.artifactPath,
           artifactSha256: ctx.artifactSha256,
+          candidateRootName: ctx.candidateRootName,
           signal,
         },
         selection,
@@ -1112,8 +1122,8 @@ async function openArchiveSelectionTarGz(
         await handle.cleanup().catch(() => {});
       });
     }
-    // Non-dedup: one filtered pass to a staged tree, then stream a tar.gz from
-    // the index using the staged files (exact raw names preserved).
+    // Non-dedup: one filtered sequential pass to a temporary tar.gz with the
+    // original member headers; stream that file straight to the client.
     const staged = await stageArchiveSelectionSequential(handle, {
       historyId: ctx.historyId,
       artifactPath: ctx.artifactPath,
@@ -1124,27 +1134,121 @@ async function openArchiveSelectionTarGz(
       mode: 'path',
       signal,
     });
-    const stream = await createArchiveSelectionTarGzStream(
-      {
-        historyId: ctx.historyId,
-        artifactPath: ctx.artifactPath,
-        artifactSha256: ctx.artifactSha256,
-        signal,
-      },
-      selection,
-      async (entry) => ({
-        stream: await openStagedFileStream(staged.treeDir, entry),
-        size: entry.size,
-      })
-    );
+    const stream = createReadStream(staged.tarGzPath);
     return attachCleanup(stream, async () => {
-      await fs.rm(staged.treeDir, { recursive: true, force: true }).catch(() => {});
+      await fs.rm(staged.tempDir, { recursive: true, force: true }).catch(() => {});
       await handle.cleanup().catch(() => {});
     });
   } catch (error) {
     await handle.cleanup().catch(() => {});
     throw error;
   }
+}
+
+export type FileDownloadCheck =
+  | {
+      status: 'ready';
+      filename: string;
+      contentType: string;
+      contentLength: number | null;
+    }
+  | { status: 'indexing'; progress?: FileIndexProgress }
+  | { status: 'waiting'; recallId: string; message: string };
+
+/**
+ * Validate a download request without producing the archive/file body (used
+ * by `?check=1` so the browser can poll indexing/waiting and surface JSON
+ * errors before starting a native download navigation).
+ */
+export async function checkHistoryFilesDownload(
+  historyId: string,
+  rawPaths: string[],
+  options: { signal?: AbortSignal } = {}
+): Promise<FileDownloadCheck> {
+  const ctx = await resolveFileBrowserContext(historyId);
+  const selection = normalizeSelectionPaths(rawPaths);
+  if (ctx.artifactKind === 'tree') {
+    const { loc, cleanup } = await openTreeLocation(ctx, options.signal);
+    try {
+      await validateTreeSelection(loc, selection, options.signal);
+      if (selection.length === 1 && selection[0] !== '') {
+        const entry = await statTreeEntry(loc, selection[0], options.signal);
+        if (entry?.type === 'file') {
+          return {
+            status: 'ready',
+            filename: safeAttachmentFilename(entry.name || 'file'),
+            contentType: 'application/octet-stream',
+            contentLength: entry.size,
+          };
+        }
+        if (entry?.type === 'symlink') {
+          throw restoreRequestError(
+            `Refusing to follow symlink ${selection[0]} while downloading`,
+            'not-restorable'
+          );
+        }
+      }
+      const baseName =
+        selection.length === 1 && selection[0] !== ''
+          ? selection[0].slice(selection[0].lastIndexOf('/') + 1)
+          : `${ctx.configName}-selection`;
+      return {
+        status: 'ready',
+        filename: safeAttachmentFilename(`${baseName}.tar.gz`),
+        contentType: 'application/gzip',
+        contentLength: null,
+      };
+    } finally {
+      await cleanup();
+    }
+  }
+
+  const ready = await ensureArchiveIndexReady(ctx, { wait: false });
+  if (ready.status === 'indexing') {
+    return { status: 'indexing', ...(ready.progress ? { progress: ready.progress } : {}) };
+  }
+  if (ready.status === 'waiting') {
+    return { status: 'waiting', recallId: ready.recallId, message: ready.message };
+  }
+  if (ready.status === 'error') {
+    throw new Error(`Could not index the archive: ${ready.message}`);
+  }
+  await validateArchiveSelection(
+    {
+      historyId: ctx.historyId,
+      artifactPath: ctx.artifactPath,
+      artifactSha256: ctx.artifactSha256,
+    },
+    selection
+  );
+  if (selection.length === 1 && selection[0] !== '') {
+    const entry = await findArchiveEntryByPath(ctx, selection[0], options.signal);
+    if (entry && entry.type === 'file') {
+      const name = entry.path.slice(entry.path.lastIndexOf('/') + 1);
+      return {
+        status: 'ready',
+        filename: safeAttachmentFilename(name || 'file'),
+        contentType: 'application/octet-stream',
+        contentLength: entry.size,
+      };
+    }
+    if (entry && entry.type === 'symlink') {
+      throw restoreRequestError(
+        `Refusing to download symlink ${entry.path} as a file`,
+        'not-restorable'
+      );
+    }
+  }
+  const baseName =
+    selection.length === 1 && selection[0] !== ''
+      ? selection[0].slice(selection[0].lastIndexOf('/') + 1)
+      : `${ctx.configName}-selection`;
+  return {
+    status: 'ready',
+    filename: safeAttachmentFilename(`${baseName}.tar.gz`),
+    contentType: 'application/gzip',
+    contentLength: null,
+  };
 }
 
 export async function downloadHistoryFiles(
@@ -1157,7 +1261,6 @@ export async function downloadHistoryFiles(
   if (ctx.artifactKind === 'tree') {
     const { loc, cleanup } = await openTreeLocation(ctx, options.signal);
     try {
-      await validateTreeSelection(loc, selection, options.signal);
       if (selection.length === 1 && selection[0] !== '') {
         const entry = await statTreeEntry(loc, selection[0], options.signal);
         if (entry?.type === 'file') {

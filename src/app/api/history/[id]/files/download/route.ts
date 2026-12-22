@@ -1,4 +1,7 @@
-import { downloadHistoryFiles } from '@/lib/backup/file-browser';
+import {
+  checkHistoryFilesDownload,
+  downloadHistoryFiles,
+} from '@/lib/backup/file-browser';
 import { contentDispositionAttachment } from '@/lib/backup/restore-eligibility';
 import { httpStatusForRestoreError } from '@/lib/backup/restore-errors';
 import {
@@ -44,6 +47,24 @@ export async function GET(
         { error: 'Provide at least one path query parameter' },
         { status: 400 }
       );
+    }
+    if (request.nextUrl.searchParams.get('check') === '1') {
+      const checked = await checkHistoryFilesDownload(id, paths, {
+        signal: request.signal,
+      });
+      if (checked.status === 'indexing') {
+        return NextResponse.json(checked, { status: 202 });
+      }
+      if (checked.status === 'waiting') {
+        return NextResponse.json(
+          peerRecallWaitingResponse(checked.recallId, checked.message),
+          { status: 202 }
+        );
+      }
+      return NextResponse.json(checked, {
+        status: 200,
+        headers: { 'Cache-Control': 'private, no-store' },
+      });
     }
     const result = await downloadHistoryFiles(id, paths, {
       signal: request.signal,

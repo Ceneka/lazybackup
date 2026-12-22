@@ -100,26 +100,102 @@ export function buildPackDockerVolumeCommand(
     .join(' ');
 }
 
+export type DockerVolumeRestoreScriptOptions = {
+  /**
+   * Selective restore: keep the existing volume root and existing ancestor
+   * directories' metadata unchanged (the filtered tar omits those entries).
+   */
+  preserveExistingMetadata?: boolean;
+  /** Relative ancestor directories (under /data) to snapshot/restore as well. */
+  preserveDirs?: readonly string[];
+};
+
+function preserveDockerVolumeRestoreScript(): string {
+  return [
+    'tar_extra=""',
+    'if tar --help 2>&1 | grep -q -- --no-absolute-names; then tar_extra=--no-absolute-names; fi',
+    '{',
+    '  om=$(stat -c %a -- /data 2>/dev/null || true)',
+    '  ou=$(stat -c %u -- /data 2>/dev/null || true)',
+    '  og=$(stat -c %g -- /data 2>/dev/null || true)',
+    '  ot=$(stat -c %Y -- /data 2>/dev/null || true)',
+    '  meta=/tmp/lb-dir-meta',
+    '  : > "$meta"',
+    '  for rel in "$@"; do',
+    '    if [ -z "$rel" ]; then target=/data; else target="/data/$rel"; fi',
+    '    if [ -d "$target" ] && [ ! -L "$target" ]; then',
+    '      m=$(stat -c %a -- "$target" 2>/dev/null || true)',
+    '      u=$(stat -c %u -- "$target" 2>/dev/null || true)',
+    '      g=$(stat -c %g -- "$target" 2>/dev/null || true)',
+    '      t=$(stat -c %Y -- "$target" 2>/dev/null || true)',
+    '      if [ -n "$m" ] && [ -n "$u" ] && [ -n "$g" ] && [ -n "$t" ]; then',
+    `        b=$(printf "%s" "$rel" | base64 | tr -d '\\n')`,
+    `        printf "P %s %s %s %s %s\\n" "$b" "$m" "$u" "$g" "$t" >> "$meta"`,
+    '      else',
+    '        echo A >> "$meta"',
+    '      fi',
+    '    else',
+    '      echo A >> "$meta"',
+    '    fi',
+    '  done',
+    '  tar xzf - $tar_extra -C /data',
+    '  rc=$?',
+    '  exec 3< "$meta"',
+    '  for rel in "$@"; do',
+    '    IFS=" " read -r tag b64 mode uid gid mtime <&3 || tag=A',
+    '    if [ "$tag" = "P" ]; then',
+    `      rel2=$(printf "%s" "$b64" | base64 -d 2>/dev/null || true)`,
+    '      if [ -z "$rel2" ]; then target=/data; else target="/data/$rel2"; fi',
+    '      chown "$uid:$gid" -- "$target" 2>/dev/null || true',
+    '      chmod "$mode" -- "$target" 2>/dev/null || true',
+    '      touch -d "@$mtime" -- "$target" 2>/dev/null || true',
+    '    fi',
+    '  done',
+    '  exec 3<&-',
+    '  rm -f "$meta"',
+    '  if [ -n "$om" ] && [ -n "$ou" ] && [ -n "$og" ] && [ -n "$ot" ]; then',
+    '    chown "$ou:$og" -- /data 2>/dev/null || true',
+    '    chmod "$om" -- /data 2>/dev/null || true',
+    '    touch -d "@$ot" -- /data 2>/dev/null || true',
+    '  fi',
+    '  exit $rc',
+    '}',
+  ].join('\n');
+}
+
 /**
  * Alpine-side script for volume restore: extract the tar stream from stdin.
  * Member safety (absolute paths / `..` traversal) is validated on the LazyBackup
  * host before streaming, because stdin can only be read once.
  */
-export function buildDockerVolumeRestoreScript(): string {
-  return [
-    'tar_extra=""',
-    '&&',
-    'if tar --help 2>&1 | grep -q -- --no-absolute-names; then tar_extra=--no-absolute-names; fi',
-    '&&',
-    'tar xzf - $tar_extra -C /data',
-  ].join(' ');
+export function buildDockerVolumeRestoreScript(
+  options: DockerVolumeRestoreScriptOptions = {}
+): string {
+  if (!options.preserveExistingMetadata) {
+    return [
+      'tar_extra=""',
+      '&&',
+      'if tar --help 2>&1 | grep -q -- --no-absolute-names; then tar_extra=--no-absolute-names; fi',
+      '&&',
+      'tar xzf - $tar_extra -C /data',
+    ].join(' ');
+  }
+  return preserveDockerVolumeRestoreScript();
 }
 
-export function buildRestoreDockerVolumeCommand(volumeName: string): string {
+export function buildRestoreDockerVolumeCommand(
+  volumeName: string,
+  options: DockerVolumeRestoreScriptOptions = {}
+): string {
   assertValidDockerVolumeName(volumeName);
+  const preserve = options.preserveExistingMetadata === true;
+  const dirArgs = preserve
+    ? (options.preserveDirs ?? []).filter(Boolean).map((item) => shellSingleQuote(item)).join(' ')
+    : '';
   // `-i` keeps stdin attached so `tar xzf -` receives the streamed artifact.
   // The volume is created first on purpose: restore into a missing volume is
   // allowed, unlike packing.
+  const shellArgs = preserve ? ` sh${dirArgs ? ` ${dirArgs}` : ''}` : '';
   const inner = [
     `docker volume create ${shellSingleQuote(volumeName)} >/dev/null`,
     '&&',
@@ -127,7 +203,7 @@ export function buildRestoreDockerVolumeCommand(volumeName: string): string {
     `--mount ${shellSingleQuote(`type=volume,source=${volumeName},target=/data`)}`,
     HELPER_IMAGE,
     'sh -c',
-    shellSingleQuote(buildDockerVolumeRestoreScript()),
+    `${shellSingleQuote(buildDockerVolumeRestoreScript(options))}${shellArgs}`,
   ].join(' ');
 
   return `${REMOTE_STANDARD_PATH} sh -c ${shellSingleQuote(inner)}`;
@@ -370,6 +446,8 @@ export async function restoreDockerVolume(options: {
   target: SshCommandTarget;
   signal?: AbortSignal;
   spawnImpl?: StreamSpawn;
+  preserveExistingMetadata?: boolean;
+  preserveDirs?: readonly string[];
 }): Promise<RestoreDockerVolumeResult> {
   const { ssh, volumeName, input, target } = options;
   assertValidDockerVolumeName(volumeName);
@@ -382,7 +460,10 @@ export async function restoreDockerVolume(options: {
   try {
     const streamed = await streamFileToRemoteCommand({
       ...target,
-      remoteCommand: buildRestoreDockerVolumeCommand(volumeName),
+      remoteCommand: buildRestoreDockerVolumeCommand(volumeName, {
+        preserveExistingMetadata: options.preserveExistingMetadata,
+        preserveDirs: options.preserveDirs,
+      }),
       ...restoreInputStreamOptions(input, options.signal),
       signal: options.signal,
       spawnImpl: options.spawnImpl,
@@ -645,6 +726,8 @@ export async function restoreDockerVolumeLocal(
     runShell?: DockerShellRunner;
     signal?: AbortSignal;
     spawnImpl?: StreamSpawn;
+    preserveExistingMetadata?: boolean;
+    preserveDirs?: readonly string[];
   }
 ): Promise<{ stderr: string }> {
   assertValidDockerVolumeName(volumeName);
@@ -655,7 +738,14 @@ export async function restoreDockerVolumeLocal(
 
   try {
     const streamed = await streamFileToCommandInput({
-      argv: ['sh', '-c', buildRestoreDockerVolumeCommand(volumeName)],
+      argv: [
+        'sh',
+        '-c',
+        buildRestoreDockerVolumeCommand(volumeName, {
+          preserveExistingMetadata: options?.preserveExistingMetadata,
+          preserveDirs: options?.preserveDirs,
+        }),
+      ],
       ...restoreInputStreamOptions(input, options?.signal),
       signal: options?.signal,
       spawnImpl: options?.spawnImpl,

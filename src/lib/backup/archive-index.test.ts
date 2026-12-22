@@ -13,6 +13,7 @@ import {
   enforceArchiveIndexCacheCap,
   normalizeArchivePathBytes,
   openArchiveIndexReader,
+  openArchiveIndexWriter,
   readArchiveIndex,
   removeArchiveIndex,
   resolveArchiveIndexPath,
@@ -418,5 +419,58 @@ describe('dedup raw range reading', () => {
     }
     const reader = plan.createRawRangeReader(rawSizes);
     await expect(reader.readBuffer(0, 1024)).rejects.toThrow(/integrity check failed/i);
+  });
+});
+describe('multi-GB offsets', () => {
+  test('index offsets and chunk-range math keep exact precision beyond 4 GiB', async () => {
+    const cacheRoot = await tempDir();
+    const tarStart = 4_500_000_000;
+    const dataStart = tarStart + 1024;
+    const size = 1_500_000_000;
+    const writer = await openArchiveIndexWriter(
+      'hist-big',
+      {
+        format: 'lazybackup-archive-index',
+        version: 1,
+        historyId: 'hist-big',
+        artifactPath: '/big.tar.gz',
+        artifactSha256: null,
+        sourceType: 'docker_volume',
+        createdAt: new Date().toISOString(),
+      },
+      { root: cacheRoot }
+    );
+    await writer.addEntry({
+      path: 'big.bin',
+      type: 'file',
+      size,
+      mtime: 1700000000,
+      mode: 0o644,
+      tarStart,
+      dataStart,
+    });
+    await writer.commit();
+    const read = await readArchiveIndex('hist-big', { root: cacheRoot });
+    expect(read.status).toBe('ok');
+    if (read.status !== 'ok') return;
+    const entry = read.entries[0]!;
+    expect(entry.tarStart).toBe(tarStart);
+    expect(entry.dataStart).toBe(dataStart);
+    expect(entry.size).toBe(size);
+    expect(archiveEntryEnd(entry)).toBe(
+      dataStart + size + ((512 - (size % 512)) % 512)
+    );
+
+    const chunkSize = 512 * 1024;
+    const totalChunks = 12_000; // 6.29 GB
+    const rawSizes = new Array<number>(totalChunks).fill(chunkSize);
+    const offset = 4_500_000_123;
+    const length = 700_000;
+    const needed = computeNeededChunkIndicesForRanges(rawSizes, [{ offset, length }]);
+    const first = Math.floor(offset / chunkSize);
+    const last = Math.floor((offset + length - 1) / chunkSize);
+    expect(needed).toEqual(
+      Array.from({ length: last - first + 1 }, (_, index) => first + index)
+    );
   });
 });

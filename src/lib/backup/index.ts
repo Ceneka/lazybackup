@@ -162,6 +162,13 @@ import {
   sshUserHost,
 } from '@/lib/ssh/rsync';
 import { preserveMetadataCombinationIssue } from './preserve-metadata';
+import {
+  captureLocalExistingDirMetadata,
+  captureRemoteExistingDirMetadata,
+  implicitParentSelectionPaths,
+  restoreLocalExistingDirMetadata,
+  restoreRemoteExistingDirMetadata,
+} from './restore-dir-metadata';
 import { ensureKnownHostsFile } from '@/lib/ssh/known-hosts';
 import { findLocalLinkDest, formatVersionTimestamp } from '@/lib/backup/version-dirs';
 import { findRemoteLinkDest } from '@/lib/backup/remote-version-dirs';
@@ -245,6 +252,7 @@ import {
   type LifecycleCommandStatus,
 } from './lifecycle-commands';
 import { exec, execFile } from 'child_process';
+import { createReadStream } from 'fs';
 import { eq } from 'drizzle-orm';
 import * as fs from 'fs/promises';
 import * as os from 'os';
@@ -266,16 +274,15 @@ import {
 } from '@/lib/backup/full-tar-dedup-path';
 import {
   normalizeSelectionPaths,
-  packDirectoryToTarGz,
   stageArchiveSelectionWithHandle,
   type ArchiveContentHandle,
   type BuildIndexParams,
   type SelectionStageResult,
 } from '@/lib/backup/archive-content';
 import {
-  collectTreeSelectionPaths,
   copyS3TreeSelection,
   downloadS3TreeSelection,
+  expandRootTreeSelection,
   runRsyncSelected,
   validateTreeSelection,
   type TreeLocation,
@@ -5170,6 +5177,39 @@ async function stageSelectiveArchive(
   return stageArchiveSelectionWithHandle(params, opener, input.selection, input.mode);
 }
 
+function defaultCreatedTargetMode(): number {
+  return 0o777 & ~process.umask();
+}
+
+async function assertLocalTreeRsyncMetadata(preserveMetadata: boolean): Promise<void> {
+  if (preserveMetadata) await assertLocalRsyncMetadataSupport();
+}
+
+async function assertRemoteTreeRsyncMetadata(
+  ssh: Awaited<ReturnType<typeof connectToServer>>,
+  label: string,
+  preserveMetadata: boolean
+): Promise<void> {
+  if (!preserveMetadata) return;
+  const { rsyncAvailable } = await getBackupTransportCapabilities(ssh);
+  if (!rsyncAvailable) throw rsyncMetadataMissingRsyncError(label);
+  await assertLocalRsyncMetadataSupport();
+  await assertRemoteRsyncMetadataSupport(ssh, label);
+}
+
+function pathSelectionFilteredInput(
+  staged: SelectionStageResult,
+  label: string
+): RestoreArtifactStreamInput {
+  return {
+    kind: 'stream',
+    label,
+    size: null,
+    rawSize: null,
+    open: () => createReadStream(staged.tarGzPath),
+  };
+}
+
 async function restorePathSelectionUnlocked(input: {
   historyId: string;
   historyEntry: {
@@ -5203,6 +5243,7 @@ async function restorePathSelectionUnlocked(input: {
   const signal = options.signal;
   signal?.throwIfAborted();
   const selection = normalizeSelectionPaths(options.includePaths);
+  const preserveMetadata = Boolean(effective.preserveMetadata);
   const artifactPath = historyEntry.artifactPath!;
   const artifactSha256 = historyEntry.artifactSha256 ?? null;
   livePhase('resolving artifact');
@@ -5225,6 +5266,8 @@ async function restorePathSelectionUnlocked(input: {
     let tempDir: string | null = null;
     try {
       await validateTreeSelection(loc, selection, signal);
+      const rsyncSelection = await expandRootTreeSelection(loc, selection, signal);
+      const preserveDirPaths = implicitParentSelectionPaths(rsyncSelection);
       if (host.kind === 's3') {
         if (!endpoints.sourceS3Profile) {
           throw restoreRequestError(
@@ -5263,39 +5306,59 @@ async function restorePathSelectionUnlocked(input: {
             effective.destinationKind === 'local' ? effective.destinationPath : null,
           ],
         });
-        await fs.mkdir(dest, { recursive: true });
         livePhase('restoring path');
         liveLog(`Restoring selected paths to ${dest}…`);
         if (loc.kind === 'local') {
-          const paths = await collectTreeSelectionPaths(loc, selection, { signal });
-          const copied = await runRsyncSelected({
-            sourcePath: loc.root,
-            destinationPath: dest,
-            paths,
-            signal,
-          });
+          await assertLocalTreeRsyncMetadata(preserveMetadata);
+          await fs.mkdir(dest, { recursive: true });
+          const dirSnap = await captureLocalExistingDirMetadata(dest, preserveDirPaths);
+          let copied: { stdout: string; stderr: string };
+          try {
+            copied = await runRsyncSelected({
+              sourcePath: loc.root,
+              destinationPath: dest,
+              paths: rsyncSelection,
+              preserveMetadata,
+              signal,
+            });
+          } finally {
+            await restoreLocalExistingDirMetadata(dirSnap);
+          }
           transferLines.push(
             `Local restore: ${loc.root} → ${dest}`,
             copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
             copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
           );
         } else if (loc.kind === 'ssh') {
-          const paths = await collectTreeSelectionPaths(loc, selection, { signal });
+          const sourceLabel = `source server ${
+            endpoints.destinationServer?.name?.trim() || loc.target.host
+          }`;
+          await assertRemoteTreeRsyncMetadata(loc.ssh, sourceLabel, preserveMetadata);
+          await fs.mkdir(dest, { recursive: true });
           const rsh = await sshRshForIdentity(loc.target.port, loc.target.identityKeyPath);
           const remoteSource = `${sshUserHost(loc.target.username, loc.target.host)}:${loc.root.endsWith('/') ? loc.root : `${loc.root}/`}`;
-          const copied = await runRsyncSelected({
-            sourcePath: remoteSource,
-            destinationPath: dest,
-            paths,
-            rsh,
-            signal,
-          });
+          const dirSnap = await captureLocalExistingDirMetadata(dest, preserveDirPaths);
+          let copied: { stdout: string; stderr: string };
+          try {
+            copied = await runRsyncSelected({
+              sourcePath: remoteSource,
+              destinationPath: dest,
+              paths: rsyncSelection,
+              rsh,
+              preserveMetadata,
+              signal,
+            });
+          } finally {
+            await restoreLocalExistingDirMetadata(dirSnap);
+          }
           transferLines.push(
             `Remote restore: ${remoteSource} → ${dest}`,
             copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
             copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
           );
         } else {
+          await assertLocalTreeRsyncMetadata(preserveMetadata);
+          await fs.mkdir(dest, { recursive: true });
           tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tree-s3-'));
           const downloaded = await downloadS3TreeSelection({
             source: loc,
@@ -5303,15 +5366,19 @@ async function restorePathSelectionUnlocked(input: {
             destDir: tempDir,
             signal,
           });
-          const copied = await localPathCopy(
-            tempDir,
-            dest,
-            [],
-            false,
-            null,
-            null,
-            signal
-          );
+          const dirSnap = await captureLocalExistingDirMetadata(dest, preserveDirPaths);
+          let copied: { stdout: string; stderr: string };
+          try {
+            copied = await runRsyncSelected({
+              sourcePath: tempDir,
+              destinationPath: dest,
+              paths: rsyncSelection,
+              preserveMetadata,
+              signal,
+            });
+          } finally {
+            await restoreLocalExistingDirMetadata(dirSnap);
+          }
           transferLines.push(
             `S3 restore: s3://${loc.bucket}/${loc.prefix} → ${dest}`,
             `Files: ${downloaded.files}`,
@@ -5335,18 +5402,35 @@ async function restorePathSelectionUnlocked(input: {
           cleanupIdentity = cleanupKeyFile;
           livePhase('restoring path');
           liveLog(`Restoring selected paths to ${targetServer.name}:${serverTargetPath}…`);
+          const targetLabel = `destination server ${
+            targetServer.name?.trim() || targetServer.host
+          }`;
           if (loc.kind === 'local') {
+            await assertRemoteTreeRsyncMetadata(ssh, targetLabel, preserveMetadata);
             await ensureRemoteDirectory(ssh, serverTargetPath);
-            const paths = await collectTreeSelectionPaths(loc, selection, { signal });
             const rsh = await sshRshForIdentity(serverConfig.port, keyPath);
             const remoteDest = `${sshUserHost(serverConfig.username, serverConfig.host)}:${serverTargetPath}`;
-            const copied = await runRsyncSelected({
-              sourcePath: loc.root,
-              destinationPath: remoteDest,
-              paths,
-              rsh,
-              signal,
-            });
+            const dirSnap = await captureRemoteExistingDirMetadata(
+              ssh,
+              serverTargetPath,
+              preserveDirPaths,
+              signal
+            ).catch(() => []);
+            let copied: { stdout: string; stderr: string };
+            try {
+              copied = await runRsyncSelected({
+                sourcePath: loc.root,
+                destinationPath: remoteDest,
+                paths: rsyncSelection,
+                rsh,
+                preserveMetadata,
+                signal,
+              });
+            } finally {
+              if (dirSnap.length > 0) {
+                await restoreRemoteExistingDirMetadata(ssh, dirSnap).catch(() => {});
+              }
+            }
             transferLines.push(
               `Remote restore: ${loc.root} → ${serverConfig.host}:${serverTargetPath}`,
               `Host: ${targetServer.name}`,
@@ -5354,16 +5438,21 @@ async function restorePathSelectionUnlocked(input: {
               copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
             );
           } else {
+            await assertRemoteTreeRsyncMetadata(ssh, targetLabel, preserveMetadata);
             tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-tree-select-'));
             if (loc.kind === 'ssh') {
-              const paths = await collectTreeSelectionPaths(loc, selection, { signal });
+              const sourceLabel = `source server ${
+                endpoints.destinationServer?.name?.trim() || loc.target.host
+              }`;
+              await assertRemoteTreeRsyncMetadata(loc.ssh, sourceLabel, preserveMetadata);
               const rsh = await sshRshForIdentity(loc.target.port, loc.target.identityKeyPath);
               const remoteSource = `${sshUserHost(loc.target.username, loc.target.host)}:${loc.root.endsWith('/') ? loc.root : `${loc.root}/`}`;
               await runRsyncSelected({
                 sourcePath: remoteSource,
                 destinationPath: tempDir,
-                paths,
+                paths: rsyncSelection,
                 rsh,
+                preserveMetadata,
                 signal,
               });
             } else {
@@ -5374,21 +5463,37 @@ async function restorePathSelectionUnlocked(input: {
                 signal,
               });
             }
-            const push = await pushPathToServer({
+            // Relay: the second leg applies the SAME selection list from the
+            // staging directory, never copying the staging root's metadata.
+            await ensureRemoteDirectory(ssh, serverTargetPath);
+            const rshTarget = await sshRshForIdentity(serverConfig.port, keyPath);
+            const remoteDest = `${sshUserHost(serverConfig.username, serverConfig.host)}:${serverTargetPath}`;
+            const dirSnap = await captureRemoteExistingDirMetadata(
               ssh,
-              server: targetServer,
-              localSource: tempDir,
-              remoteDestination: serverTargetPath,
-              keyPath,
-              excludePatterns: [],
-              signal,
-            });
+              serverTargetPath,
+              preserveDirPaths,
+              signal
+            ).catch(() => []);
+            let copied: { stdout: string; stderr: string };
+            try {
+              copied = await runRsyncSelected({
+                sourcePath: tempDir,
+                destinationPath: remoteDest,
+                paths: rsyncSelection,
+                rsh: rshTarget,
+                preserveMetadata,
+                signal,
+              });
+            } finally {
+              if (dirSnap.length > 0) {
+                await restoreRemoteExistingDirMetadata(ssh, dirSnap).catch(() => {});
+              }
+            }
             transferLines.push(
               `Remote restore: selected paths → ${targetServer.host}:${serverTargetPath}`,
               `Host: ${targetServer.name}`,
-              `Transfer: ${push.method}`,
-              push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
-              push.stderr?.trim() ? `--- push stderr ---\n${push.stderr.trim()}` : ''
+              copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
+              copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
             );
           }
         } finally {
@@ -5425,8 +5530,21 @@ async function restorePathSelectionUnlocked(input: {
     try {
       for (const warning of staged.warnings) liveLog(`Warning: ${warning}`);
       liveLog(
-        `Selective restore: ${selection.length} requested path(s), ${staged.files} file(s), ${staged.bytes} bytes staged`
+        `Selective restore: ${selection.length} requested path(s), ${staged.files} file(s), ${staged.bytes} bytes prepared`
       );
+      const filteredInput = pathSelectionFilteredInput(
+        staged,
+        `${slugifyArchiveBase(config.name || 'backup')}-selection.tar.gz`
+      );
+      livePhase('checking archive');
+      liveLog('Checking the selected archive (full pass before anything is written)…');
+      const rawScan = await scanPathRestoreArchive(filteredInput.open(signal), {
+        allowExternalSymlinks: true,
+        signal,
+      });
+      const scan = { ...rawScan, layout: { kind: 'flat' as const } };
+      signal?.throwIfAborted();
+      const newTargetMode = defaultCreatedTargetMode();
       if (host.kind === 'local') {
         const dest = assertRestorableLocalTarget(targetPath, {
           protectedPaths: [
@@ -5435,19 +5553,19 @@ async function restorePathSelectionUnlocked(input: {
         });
         livePhase('restoring path');
         liveLog(`Restoring selected paths to ${dest}…`);
-        const copied = await localPathCopy(
-          staged.treeDir,
-          dest,
-          [],
-          false,
-          null,
-          null,
-          signal
-        );
+        const restored = await restorePathStreamLocal({
+          input: filteredInput,
+          scan,
+          target: dest,
+          signal,
+          newTargetDefaultMode: newTargetMode,
+          preserveExistingDirPaths: implicitParentSelectionPaths(selection),
+          runTar: (o) =>
+            restoreTransportDeps.streamFileToCommandInput({ ...o, label: 'tar extract' }),
+        });
         transferLines.push(
-          `Local restore: ${staged.treeDir} → ${dest}`,
-          copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
-          copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
+          `Local restore: selected paths → ${dest}`,
+          ...restored.lines
         );
       } else if (host.kind === 'server') {
         const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
@@ -5464,21 +5582,27 @@ async function restorePathSelectionUnlocked(input: {
           cleanupIdentity = cleanupKeyFile;
           livePhase('restoring path');
           liveLog(`Restoring selected paths to ${targetServer.name}:${serverTargetPath}…`);
-          const push = await pushPathToServer({
+          const restored = await restorePathStreamRemote({
             ssh,
-            server: targetServer,
-            localSource: staged.treeDir,
-            remoteDestination: serverTargetPath,
-            keyPath,
-            excludePatterns: [],
+            target: {
+              username: targetServer.username,
+              host: targetServer.host,
+              port: targetServer.port,
+              identityKeyPath: keyPath,
+            },
+            targetLabel: `${targetServer.host}:${serverTargetPath}`,
+            targetPath: serverTargetPath,
+            input: filteredInput,
+            scan,
             signal,
+            newTargetDefaultMode: newTargetMode,
+            preserveExistingDirPaths: implicitParentSelectionPaths(selection),
+            streamToRemote: (o) => restoreTransportDeps.streamFileToRemoteCommand(o),
           });
+          signal?.throwIfAborted();
           transferLines.push(
-            `Remote restore: ${staged.treeDir} → ${targetServer.host}:${serverTargetPath}`,
             `Host: ${targetServer.name}`,
-            `Transfer: ${push.method}`,
-            push.stdout?.trim() ? `--- push stdout ---\n${push.stdout.trim()}` : '',
-            push.stderr?.trim() ? `--- push stderr ---\n${push.stderr.trim()}` : ''
+            ...restored.lines
           );
         } finally {
           await cleanupIdentity?.();
@@ -5497,11 +5621,20 @@ async function restorePathSelectionUnlocked(input: {
         const prefix = normalizeS3Prefix(targetPath);
         livePhase('restoring path');
         liveLog(`Restoring selected paths to s3://${profile.bucket}/${prefix}…`);
-        const uploaded = await uploadDirectory(profile, staged.treeDir, prefix, { signal });
+        const restored = await withS3Client(profile, (client) =>
+          restorePathStreamS3({
+            input: filteredInput,
+            scan,
+            bucket: profile.bucket,
+            targetPath,
+            sink: createS3RestoreSink(client, profile.bucket, signal),
+            signal,
+          })
+        );
+        signal?.throwIfAborted();
         transferLines.push(
-          `S3 restore: ${staged.treeDir} → ${formatS3ArtifactPath(profile.bucket, prefix)}`,
-          `Files: ${uploaded.fileCount}`,
-          `Total size: ${uploaded.totalSize} bytes`
+          `S3 restore: selected paths → ${formatS3ArtifactPath(profile.bucket, prefix)}`,
+          ...restored.lines
         );
       } else {
         throw restoreRequestError(
@@ -5510,7 +5643,7 @@ async function restorePathSelectionUnlocked(input: {
         );
       }
     } finally {
-      await fs.rm(staged.treeDir, { recursive: true, force: true }).catch(() => {});
+      await fs.rm(staged.tempDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
@@ -5680,6 +5813,9 @@ async function restoreDockerVolumeBackupUnlocked(
     restoreOpts.includePaths !== undefined
       ? normalizeSelectionPaths(restoreOpts.includePaths)
       : null;
+  const preserveVolumeDirs = includeSelection
+    ? implicitParentSelectionPaths(includeSelection).filter(Boolean)
+    : [];
   let resolvedArtifact: ResolvedRestoreArtifactInput | null = null;
   let selectiveTempDir: string | null = null;
   let restoreInput: RestoreArtifactInput;
@@ -5701,17 +5837,11 @@ async function restoreDockerVolumeBackupUnlocked(
         signal,
         liveLog,
       });
-      try {
-        for (const warning of staged.warnings) liveLog(`Warning: ${warning}`);
-        selectiveTempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-selective-vol-'));
-        const tarPath = path.join(selectiveTempDir, 'selection.tar.gz');
-        await packDirectoryToTarGz(staged.treeDir, tarPath, signal);
-        restoreInput = fileRestoreInput(tarPath);
-        artifactLogLine = `Selective restore: ${includeSelection.length} requested path(s), ${staged.files} file(s), ${staged.bytes} bytes`;
-        liveLog(artifactLogLine);
-      } finally {
-        await fs.rm(staged.treeDir, { recursive: true, force: true }).catch(() => {});
-      }
+      for (const warning of staged.warnings) liveLog(`Warning: ${warning}`);
+      selectiveTempDir = staged.tempDir;
+      restoreInput = fileRestoreInput(staged.tarGzPath);
+      artifactLogLine = `Selective restore: ${includeSelection.length} requested path(s), ${staged.files} file(s), ${staged.bytes} bytes`;
+      liveLog(artifactLogLine);
     } else {
       livePhase('resolving artifact');
       liveLog(`Resolving restore artifact for volume ${targetVolume}…`);
@@ -5742,6 +5872,8 @@ async function restoreDockerVolumeBackupUnlocked(
       liveLog(`Restoring volume ${targetVolume}…`);
       const restored = await restoreDockerVolumeLocal(targetVolume, restoreInput, {
         signal,
+        preserveExistingMetadata: includeSelection !== null,
+        preserveDirs: preserveVolumeDirs,
       });
       signal?.throwIfAborted();
       const log = [
@@ -5794,6 +5926,8 @@ async function restoreDockerVolumeBackupUnlocked(
             identityKeyPath: keyPath,
           },
           signal,
+          preserveExistingMetadata: includeSelection !== null,
+          preserveDirs: preserveVolumeDirs,
         });
       } catch (error) {
         if (host.retargeted) {
