@@ -136,6 +136,9 @@ jobs:
         env:
           # linuxdeploy (AppImage) runs without FUSE on the stock runner image.
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          # linuxdeploy's strip and patchelf break the AOT agent (see the script).
+          NO_STRIP: "1"
+          PATCHELF: ${{ github.workspace }}/bro/desktop/scripts/linuxdeploy-patchelf.sh
           # Only this runner's formats (tauri.conf.json lists every platform's).
           BUNDLES: ${{ matrix.tauri_bundles }}
           # Read by `tauri build` when createUpdaterArtifacts is on (tauri.conf.json).
@@ -178,6 +181,35 @@ jobs:
             cp "${matches[0]}" "$out_dir/$dest"
           done
           ls -l "$out_dir"
+      # Bundlers may rewrite the executables they pack, so a sidecar that passed
+      # its smoke test can still ship broken. Run the agent out of every installer.
+      - name: Smoke-test the agent inside the bundles
+        run: |
+          set -euo pipefail
+          dist="$PWD/bro/desktop/dist"
+          work="$(mktemp -d)"
+          agents=()
+          case "$TARGET" in
+            *linux*)
+              chmod +x "$dist/LazyBro-linux-x64.AppImage"
+              (cd "$work" && "$dist/LazyBro-linux-x64.AppImage" --appimage-extract > /dev/null)
+              dpkg-deb -x "$dist/LazyBro-linux-x64.deb" "$work/deb"
+              agents=("$work/squashfs-root/usr/bin/lazybro" "$work/deb/usr/bin/lazybro")
+              ;;
+            *darwin*)
+              hdiutil attach -nobrowse -readonly -mountpoint "$work/dmg" "$dist"/*.dmg
+              agents=("$work/dmg/LazyBro.app/Contents/MacOS/lazybro")
+              ;;
+            *windows*)
+              work="$(cygpath -m "$work")"
+              7z x -y -o"$work/setup" "$dist/LazyBro-setup-windows-x64.exe" > /dev/null
+              agents=("$work/setup/lazybro.exe")
+              ;;
+          esac
+          for agent in "${agents[@]}"; do
+            bun run bro/scripts/smoke-binary.ts "$agent"
+          done
+          case "$TARGET" in *darwin*) hdiutil detach "$work/dmg" || true ;; esac
       - name: Upload desktop bundles
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

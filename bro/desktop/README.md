@@ -83,6 +83,13 @@ bun run tauri build --target x86_64-pc-windows-msvc
 never use it. Smoke-test the sidecar with
 `bun run ../scripts/smoke-binary.ts src-tauri/binaries/lazybro-<triple>[.exe]`.
 
+On Linux, the AppImage tool (`linuxdeploy`) runs `strip` and `patchelf` on every
+executable it packs, and both break an AOT binary. Build the AppImage with:
+
+```bash
+NO_STRIP=1 PATCHELF="$PWD/scripts/linuxdeploy-patchelf.sh" bun run build
+```
+
 Supported triples, their Bun targets and native CI runners:
 
 | Rust triple | Bun target | Native runner |
