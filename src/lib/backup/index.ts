@@ -66,6 +66,8 @@ import {
   databaseArtifactEngine,
   cleanupLocalDbTmpDir,
   connectionFromConfig,
+  probeMysqlEventsLocal,
+  probeMysqlEventsRemote,
   packDatabaseDumpLocal,
   packDatabaseDumpRemote,
   streamDatabaseDumpLocal,
@@ -2043,6 +2045,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let landed: Awaited<ReturnType<typeof landLocalFileArtifact>>;
       let landedEncrypted = false;
       let selfTestLine = '';
+      let includeEvents = false;
+      let mysqlEventsWarning = '';
 
       try {
         let remoteTarget: SshCommandTarget | null = null;
@@ -2069,6 +2073,25 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           console.log(
             `Streaming database dump from ${hostLabel} over SSH (no temp archive on the source)`
           );
+        }
+
+        // MySQL/MariaDB `--events` needs the EVENT privilege; probe with the
+        // same client/host first and only add it when `SHOW EVENTS` works.
+        // A failed probe never fails the run: the dump proceeds and logs one
+        // warning explaining how to include events.
+        if (dbConn.engine === 'mysql' || dbConn.engine === 'mariadb') {
+          const probe = remoteTarget
+            ? await probeMysqlEventsRemote({
+                ssh: sourceSsh!,
+                conn: dbConn,
+                signal,
+              })
+            : await probeMysqlEventsLocal(dbConn, { signal });
+          includeEvents = probe.includeEvents;
+          if (probe.warning) {
+            mysqlEventsWarning = probe.warning;
+            liveLog(probe.warning);
+          }
         }
 
         const dedupLandOptions = {
@@ -2134,6 +2157,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             const packed = await packDatabaseDumpLocal(dbConn, {
               outputPath: directLanding?.outputPath,
               archiveName,
+              includeEvents,
               signal,
             });
             localDbTmpDir = packed.tmpDir;
@@ -2153,6 +2177,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               conn: dbConn,
               outputPath: directLanding?.outputPath ?? path.join(dumpTmpDir!, archiveName),
               archiveName,
+              includeEvents,
               target: remoteTarget,
               bandwidthLimitKbps,
               signal,
@@ -2263,6 +2288,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           `Client: ${dbConn.client}`,
           dedupMode?.logLine ?? null,
           packLog,
+          mysqlEventsWarning || null,
           `Packed size: ${packBytes} bytes`,
           selfTestLine || null,
           // A remote dump always streams through this host first, even when the
