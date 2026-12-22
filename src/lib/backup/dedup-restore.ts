@@ -96,6 +96,11 @@ export type MaterializeDedupArtifactOptions = {
   historyId?: string | null;
   /** Backup config that owns the run (scopes the S3/SSH index cache; none without it). */
   configId?: string | null;
+  /**
+   * Partial plan for selective reads: only these manifest chunk positions are
+   * resolved. On Bro Space peers only the packs holding them are recalled.
+   */
+  neededChunkIndices?: readonly number[];
   signal?: AbortSignal;
 };
 
@@ -366,7 +371,19 @@ async function preparePeerDedupStore(
       }
     }
 
-    const manifestIds = new Set(manifest.chunks);
+    const manifestIds = options.neededChunkIndices
+      ? new Set(
+          options.neededChunkIndices.map((index) => {
+            if (!Number.isInteger(index) || index < 0 || index >= manifest.chunks.length) {
+              throw new Error(
+                `Invalid needed chunk index ${String(index)} for ${artifactPath} (${manifest.chunks.length} chunks)`
+              );
+            }
+            return manifest.chunks[index]!;
+          })
+        )
+      : new Set(manifest.chunks);
+    const manifestIdList = [...manifestIds];
     const resolveLocations = (): Map<
       string,
       { packId: string; offset: number; length: number }
@@ -397,7 +414,7 @@ async function preparePeerDedupStore(
     let attemptedHints = 0;
     for (const packId of manifest.packs) {
       signal?.throwIfAborted();
-      if (manifest.chunks.every((id) => locations.has(id))) break;
+      if (manifestIdList.every((id) => locations.has(id))) break;
       const name = indexFileName(packId, encrypted);
       if (loaded.has(name)) continue;
       attemptedHints += 1;
@@ -462,7 +479,7 @@ async function preparePeerDedupStore(
     }
 
     locations = resolveLocations();
-    const missingId = manifest.chunks.find((id) => !locations.has(id));
+    const missingId = manifestIdList.find((id) => !locations.has(id));
     if (missingId) {
       if (pendingIndexRecalls.length > 0) {
         signal?.throwIfAborted();
@@ -986,6 +1003,7 @@ export async function openDedupArtifactSource(
       expectedManifestSha256: options.expectedSha256 ?? null,
       manifestBytes,
       identities,
+      neededChunkIndices: options.neededChunkIndices,
       signal: options.signal,
     });
     const manifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');

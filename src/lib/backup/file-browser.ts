@@ -28,11 +28,14 @@ import {
   archiveEntryTypeForApi,
   archiveIndexIsCurrent,
   buildArchiveIndexFromHandle,
+  collectNeededChunkIndicesForSelection,
+  computeNeededChunkIndicesForRanges,
   isPathSelected,
   normalizeSelectionPaths,
   openArchiveRawRangeSource,
   stageArchiveSelectionFromRawRanges,
   stageArchiveSelectionSequential,
+  stageArchiveSelectionWithHandle,
   validateArchiveSelection,
   type ArchiveContentHandle,
   type SelectionStageResult,
@@ -73,6 +76,7 @@ import {
   buildRemotePathKindCommand,
   parseRemotePathKind,
 } from './remote-path-probe';
+import { readRawSizesCache } from '@/lib/dedup/raw-sizes';
 import { restoreRequestError } from './restore-errors';
 import {
   PeerRecallPendingError,
@@ -366,7 +370,8 @@ export async function resolveFileBrowserContext(
 
 export async function openContextArchiveHandle(
   ctx: FileBrowserContext,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: { neededChunkIndices?: readonly number[] } = {}
 ): Promise<ArchiveContentHandle> {
   if (isChunkManifestArtifactPath(ctx.artifactPath, ctx.effective.enableDedup)) {
     const source = await openDedupArtifactSource({
@@ -380,6 +385,7 @@ export async function openContextArchiveHandle(
       enableDedup: ctx.effective.enableDedup,
       historyId: ctx.historyId,
       configId: ctx.configId,
+      neededChunkIndices: options.neededChunkIndices,
       signal,
     });
     return {
@@ -937,7 +943,25 @@ async function openArchiveSingleFile(
   entry: ArchiveIndexEntry,
   signal?: AbortSignal
 ): Promise<{ stream: Readable; contentLength: number }> {
-  const handle = await openContextArchiveHandle(ctx, signal);
+  let neededChunkIndices: number[] | undefined;
+  if (ctx.artifactSha256) {
+    const rawSizes = await readRawSizesCache(ctx.artifactSha256);
+    if (rawSizes) {
+      try {
+        const needed = computeNeededChunkIndicesForRanges(rawSizes, [
+          { offset: entry.dataStart, length: entry.size },
+        ]);
+        if (needed.length > 0) neededChunkIndices = needed;
+      } catch {
+        neededChunkIndices = undefined;
+      }
+    }
+  }
+  const handle = await openContextArchiveHandle(
+    ctx,
+    signal,
+    neededChunkIndices ? { neededChunkIndices } : undefined
+  );
   try {
     if (handle.kind === 'dedup') {
       const raw = await openArchiveRawRangeSource(handle, { signal });
@@ -981,7 +1005,32 @@ async function openArchiveSelectionTarGz(
   selection: string[],
   signal?: AbortSignal
 ): Promise<Readable> {
-  const handle = await openContextArchiveHandle(ctx, signal);
+  let neededChunkIndices: number[] | undefined;
+  if (ctx.artifactSha256) {
+    const rawSizes = await readRawSizesCache(ctx.artifactSha256);
+    if (rawSizes) {
+      try {
+        const needed = await collectNeededChunkIndicesForSelection(
+          {
+            historyId: ctx.historyId,
+            artifactPath: ctx.artifactPath,
+            artifactSha256: ctx.artifactSha256,
+            signal,
+          },
+          selection,
+          rawSizes
+        );
+        if (needed.length > 0) neededChunkIndices = needed;
+      } catch {
+        neededChunkIndices = undefined;
+      }
+    }
+  }
+  const handle = await openContextArchiveHandle(
+    ctx,
+    signal,
+    neededChunkIndices ? { neededChunkIndices } : undefined
+  );
   try {
     if (handle.kind === 'dedup') {
       const raw = await openArchiveRawRangeSource(handle, { signal });
@@ -1213,42 +1262,20 @@ export async function stageHistoryArchiveSelection(
   if (ctx.artifactKind !== 'archive') {
     throw restoreRequestError('Backup artifact is not an archive', 'invalid-request');
   }
-  const handle = await openContextArchiveHandle(ctx, options.signal);
-  try {
-    const staged =
-      handle.kind === 'dedup'
-        ? await (async () => {
-            const raw = await openArchiveRawRangeSource(handle, { signal: options.signal });
-            try {
-              return await stageArchiveSelectionFromRawRanges({
-                historyId: ctx.historyId,
-                artifactPath: ctx.artifactPath,
-                artifactSha256: ctx.artifactSha256,
-                sourceType: ctx.sourceType,
-                candidateRootName: ctx.candidateRootName,
-                includePaths,
-                mode,
-                signal: options.signal,
-                tempRoot: options.tempRoot,
-                rawSource: raw,
-              });
-            } finally {
-              await raw.close().catch(() => {});
-            }
-          })()
-        : await stageArchiveSelectionSequential(handle, {
-            historyId: ctx.historyId,
-            artifactPath: ctx.artifactPath,
-            artifactSha256: ctx.artifactSha256,
-            sourceType: ctx.sourceType,
-            candidateRootName: ctx.candidateRootName,
-            includePaths,
-            mode,
-            signal: options.signal,
-            tempRoot: options.tempRoot,
-          });
-    return { ctx, staged };
-  } finally {
-    await handle.cleanup().catch(() => {});
-  }
+  const staged = await stageArchiveSelectionWithHandle(
+    {
+      historyId: ctx.historyId,
+      artifactPath: ctx.artifactPath,
+      artifactSha256: ctx.artifactSha256,
+      sourceType: ctx.sourceType,
+      candidateRootName: ctx.candidateRootName,
+      signal: options.signal,
+      tempRoot: options.tempRoot,
+    },
+    (signal, openOptions) =>
+      openContextArchiveHandle(ctx, signal, openOptions ?? {}),
+    includePaths,
+    mode
+  );
+  return { ctx, staged };
 }

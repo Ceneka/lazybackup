@@ -306,6 +306,62 @@ describe('file browser + selective restore for a tree artifact', () => {
   });
 });
 
+describe('file browser + selective restore for a non-deduplicated archive', () => {
+  test('indexes sequentially, downloads a file, and restores a folder dropping escaping symlinks', async () => {
+    const caseDir = await tempDir();
+    const sourceDir = path.join(caseDir, 'source');
+    const appDir = path.join(sourceDir, 'app');
+    await fs.mkdir(path.join(appDir, 'sub'), { recursive: true });
+    const small = Buffer.from('plain archive config\n');
+    await fs.writeFile(path.join(appDir, 'config.php'), small);
+    await fs.writeFile(path.join(appDir, 'sub', 'a.txt'), 'a\n');
+    await fs.writeFile(path.join(appDir, 'big.bin'), Buffer.alloc(1024 * 1024, 7));
+    await fs.symlink('/etc/passwd', path.join(appDir, 'sub', 'escape'));
+    const tarPath = path.join(caseDir, 'app.tar.gz');
+    await execFileAsync('tar', ['-czf', tarPath, '-C', sourceDir, 'app']);
+    await fs.mkdir(path.join(caseDir, 'dest'), { recursive: true });
+    await insertRun({
+      id: 'h-plain-archive',
+      configId: 'cfg-plain-archive',
+      name: 'Plain archive',
+      sourcePath: appDir,
+      destinationPath: path.join(caseDir, 'dest'),
+      artifactPath: tarPath,
+      artifactSha256: null,
+    });
+
+    const first = await listHistoryFiles('h-plain-archive');
+    expect(first.status).toBe('indexing');
+    const root = await waitForListingReady('h-plain-archive');
+    if (root.status !== 'ready') return;
+    expect(root.entries.map((e) => e.name).sort()).toEqual(
+      ['big.bin', 'config.php', 'sub'].sort()
+    );
+    const sub = await waitForListingReady('h-plain-archive', { path: 'sub' });
+    if (sub.status !== 'ready') return;
+    expect(sub.entries.map((e) => e.name).sort()).toEqual(['a.txt', 'escape'].sort());
+
+    const download = await downloadHistoryFiles('h-plain-archive', ['config.php']);
+    expect(download.status).toBe('ready');
+    if (download.status !== 'ready') return;
+    expect((await streamToBuffer(download.stream)).equals(small)).toBe(true);
+
+    const targetDir = path.join(caseDir, 'restore-plain');
+    await fs.mkdir(targetDir, { recursive: true });
+    const restored = await restorePathBackup('h-plain-archive', {
+      confirm: true,
+      allowRetarget: true,
+      targetPath: targetDir,
+      includePaths: ['sub'],
+    });
+    expect(restored.log).toContain('Selective restore: 1 path(s)');
+    expect((await fs.readFile(path.join(targetDir, 'sub', 'a.txt'))).toString()).toBe('a\n');
+    await expect(fs.lstat(path.join(targetDir, 'sub', 'escape'))).rejects.toThrow();
+    await expect(fs.stat(path.join(targetDir, 'config.php'))).rejects.toThrow();
+    await expect(fs.stat(path.join(targetDir, 'big.bin'))).rejects.toThrow();
+  });
+});
+
 async function buildDedupBackup(options: {
   caseDir: string;
   configId: string;

@@ -226,6 +226,8 @@ export type BuildIndexParams = {
   candidateRootName: string | null;
   signal?: AbortSignal;
   cacheRoot?: string | null;
+  /** Parent directory for a staged selection tree (selective restore). */
+  tempRoot?: string;
   onProgress?: (info: { processedBytes: number; totalBytes: number | null }) => void;
 };
 
@@ -312,7 +314,87 @@ export async function buildArchiveIndexFromHandle(
   }
 }
 
-export type OpenArchiveHandle = (signal?: AbortSignal) => Promise<ArchiveContentHandle>;
+export type OpenArchiveHandle = (
+  signal?: AbortSignal,
+  options?: { neededChunkIndices?: readonly number[] }
+) => Promise<ArchiveContentHandle>;
+
+/** Map raw artifact byte ranges to manifest chunk positions using raw sizes. */
+export function computeNeededChunkIndicesForRanges(
+  rawSizes: Uint32Array | readonly number[],
+  ranges: ReadonlyArray<{ offset: number; length: number }>
+): number[] {
+  const needed = new Set<number>();
+  const count = rawSizes.length;
+  if (count === 0) return [];
+  // Cumulative offsets (computed once; ranges are small).
+  const cumulative = new Float64Array(count + 1);
+  for (let i = 0; i < count; i += 1) {
+    cumulative[i + 1] = cumulative[i]! + rawSizes[i]!;
+  }
+  const findChunk = (offset: number): number => {
+    let low = 0;
+    let high = count - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >>> 1;
+      if (cumulative[mid]! <= offset) low = mid;
+      else high = mid - 1;
+    }
+    return low;
+  };
+  for (const range of ranges) {
+    if (range.length <= 0) continue;
+    if (
+      !Number.isSafeInteger(range.offset) ||
+      range.offset < 0 ||
+      range.offset + range.length > cumulative[count]!
+    ) {
+      throw new Error(
+        `Range ${range.offset}+${range.length} exceeds the artifact size ${cumulative[count]}`
+      );
+    }
+    const first = findChunk(range.offset);
+    const last = findChunk(range.offset + range.length - 1);
+    for (let i = first; i <= last; i += 1) needed.add(i);
+  }
+  return [...needed].sort((a, b) => a - b);
+}
+
+/**
+ * Chunk positions needed to read the selected entries' file data (and hard-link
+ * targets outside the selection) from a deduplicated artifact.
+ */
+export async function collectNeededChunkIndicesForSelection(
+  params: Pick<BuildIndexParams, 'historyId' | 'artifactPath' | 'artifactSha256' | 'cacheRoot' | 'signal'>,
+  selection: readonly string[],
+  rawSizes: Uint32Array | readonly number[]
+): Promise<number[]> {
+  const expected = {
+    artifactPath: params.artifactPath,
+    artifactSha256: params.artifactSha256,
+  };
+  const hardlinkTargets = new Set<string>();
+  for await (const entry of scanArchiveIndex(params.historyId, expected, {
+    root: params.cacheRoot,
+  })) {
+    params.signal?.throwIfAborted();
+    if (entry.type !== 'hardlink' || !isPathSelected(entry.path, selection)) continue;
+    hardlinkTargets.add(
+      normalizeArchivePathBytes(archiveEntryLinkTargetBytes(entry)).toString('utf8')
+    );
+  }
+  const ranges: Array<{ offset: number; length: number }> = [];
+  for await (const entry of scanArchiveIndex(params.historyId, expected, {
+    root: params.cacheRoot,
+  })) {
+    params.signal?.throwIfAborted();
+    const selected = isPathSelected(entry.path, selection);
+    if (entry.type === 'file' && (selected || hardlinkTargets.has(entry.path))) {
+      ranges.push({ offset: entry.dataStart, length: entry.size });
+    }
+  }
+  return computeNeededChunkIndicesForRanges(rawSizes, ranges);
+}
 
 /** Build the archive index synchronously when missing/corrupt (restore jobs). */
 export async function ensureArchiveIndexWithHandle(
@@ -336,7 +418,28 @@ export async function stageArchiveSelectionWithHandle(
   mode: SelectionStageMode
 ): Promise<SelectionStageResult> {
   await ensureArchiveIndexWithHandle(params, openHandle);
-  const handle = await openHandle(params.signal);
+  let neededChunkIndices: number[] | undefined;
+  if (params.artifactSha256) {
+    const cached = await readRawSizesCache(params.artifactSha256, {
+      root: params.cacheRoot,
+    });
+    if (cached) {
+      try {
+        const needed = await collectNeededChunkIndicesForSelection(
+          params,
+          includePaths,
+          cached
+        );
+        if (needed.length > 0) neededChunkIndices = needed;
+      } catch {
+        // Index/binding issue: fall back to the full plan.
+      }
+    }
+  }
+  const handle = await openHandle(
+    params.signal,
+    neededChunkIndices ? { neededChunkIndices } : undefined
+  );
   try {
     if (handle.kind === 'dedup') {
       const raw = await openArchiveRawRangeSource(handle, {

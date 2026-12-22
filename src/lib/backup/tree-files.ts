@@ -107,7 +107,6 @@ export async function listLocalTreeDirectory(
 ): Promise<TreeEntry[]> {
   signal?.throwIfAborted();
   const rel = normalizeTreeRequestPath(relPath);
-  if (rel) await assertLocalNoSymlinkPath(root, rel);
   const dirPath = rel ? path.join(root, ...rel.split('/')) : root;
   const st = await fs.lstat(dirPath).catch((error) => {
     if (isMissingError(error)) {
@@ -115,6 +114,7 @@ export async function listLocalTreeDirectory(
     }
     throw error;
   });
+  if (rel) await assertLocalNoSymlinkPath(root, rel);
   if (!st.isDirectory()) {
     throw restoreRequestError(`Not a directory in backup: ${rel || '/'}`, 'invalid-request');
   }
@@ -183,7 +183,8 @@ const SSH_LIST_FALLBACK_SCRIPT = (quoted: string) =>
   `p=${quoted}; if [ ! -d "$p" ]; then echo LB_NOT_DIR >&2; exit 3; fi; ` +
   `find "$p" -mindepth 1 -maxdepth 1 -print0 | xargs -0 sh -c '` +
   `for f do if [ -L "$f" ]; then printf "l\\0"; elif [ -d "$f" ]; then printf "d\\0"; elif [ -f "$f" ]; then printf "f\\0"; else continue; fi; ` +
-  `stat -c "%s\\0%Y\\0%a\\0" "$f"; printf "%s\\0" "$(basename -- "$f")"; ` +
+  `stat -c "%s" "$f"; printf "\\0"; stat -c "%Y" "$f"; printf "\\0"; stat -c "%a" "$f"; printf "\\0"; ` +
+  `printf "%s\\0" "$(basename -- "$f")"; ` +
   `if [ -L "$f" ]; then printf "%s\\0" "$(readlink "$f")"; else printf "\\0"; fi; done' sh`;
 
 export function buildSshListDirectoryCommand(root: string, rel: string, fallback = false): string {

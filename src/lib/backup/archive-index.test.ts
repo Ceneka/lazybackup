@@ -20,6 +20,7 @@ import {
   sweepArchiveIndexCache,
 } from './archive-index';
 import { landChunkedArtifact } from '@/lib/dedup/land';
+import { computeNeededChunkIndicesForRanges } from './archive-content';
 import { planChunkedArtifact } from '@/lib/dedup/materialize';
 import { createLocalChunkStore, type ChunkStore } from '@/lib/dedup/store';
 import { tarMembers } from '@/lib/dedup/tar-reader';
@@ -357,11 +358,17 @@ describe('dedup raw range reading', () => {
     const extractionStore = withCountedReads((count) => {
       extractionRanges += count;
     });
+    const neededForSmall = computeNeededChunkIndicesForRanges(rawSizes, [
+      { offset: smallEntry.dataStart, length: smallEntry.size },
+    ]);
+    expect(neededForSmall.length).toBeLessThan(totalChunks);
     const extractPlan = await planChunkedArtifact({
       store: extractionStore,
       manifestRelPath: landed.manifestRelPath,
       expectedManifestSha256: landed.manifestSha256,
+      neededChunkIndices: neededForSmall,
     });
+    expect(() => extractPlan.open()).toThrow(/partial/);
     const extractReader = extractPlan.createRawRangeReader(rawSizes);
     const bytes = await extractReader.readBuffer(smallEntry.dataStart, smallEntry.size);
     expect(bytes.equals(small)).toBe(true);

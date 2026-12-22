@@ -4887,8 +4887,14 @@ function createRestoreArchiveHandleOpener(input: {
   artifactSha256: string | null;
   effective: EffectiveRestoreConfig;
   endpoints: RestoreEndpointRows;
-}): (signal?: AbortSignal) => Promise<ArchiveContentHandle> {
-  return async (signal?: AbortSignal): Promise<ArchiveContentHandle> => {
+}): (
+  signal?: AbortSignal,
+  options?: { neededChunkIndices?: readonly number[] }
+) => Promise<ArchiveContentHandle> {
+  return async (
+    signal?: AbortSignal,
+    options: { neededChunkIndices?: readonly number[] } = {}
+  ): Promise<ArchiveContentHandle> => {
     if (isChunkManifestArtifactPath(input.artifactPath, input.effective.enableDedup)) {
       const source = await openDedupArtifactSource({
         artifactPath: input.artifactPath,
@@ -4901,6 +4907,7 @@ function createRestoreArchiveHandleOpener(input: {
         enableDedup: input.effective.enableDedup,
         historyId: input.historyId,
         configId: input.configId,
+        neededChunkIndices: options.neededChunkIndices,
         signal,
       });
       return {

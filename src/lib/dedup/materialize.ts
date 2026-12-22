@@ -74,6 +74,13 @@ export type PlanChunkedArtifactOptions = {
   signal?: AbortSignal;
   /** Ranges fetched ahead of the one being emitted (default 4). */
   concurrency?: number;
+  /**
+   * Partial plan: only these manifest chunk positions are resolved/validated
+   * and can be read through `createRawRangeReader` (used for selective reads
+   * from Bro Space peers so only the packs holding them are recalled). `open()`
+   * is refused on a partial plan.
+   */
+  neededChunkIndices?: readonly number[];
 };
 
 export type OpenChunkedArtifactOptions = {
@@ -318,6 +325,28 @@ export async function planChunkedArtifact(
     positions,
   } = await loadPlanManifest(manifestBytes, manifestRelPath, identities);
   const chunkCount = positions.length;
+  const partial = options.neededChunkIndices !== undefined;
+  let neededMask: Uint8Array | null = null;
+  if (options.neededChunkIndices) {
+    neededMask = new Uint8Array(chunkCount);
+    for (const index of options.neededChunkIndices) {
+      if (!Number.isInteger(index) || index < 0 || index >= chunkCount) {
+        throw new Error(
+          `Invalid needed chunk index ${String(index)} for ${manifestRelPath} (${chunkCount} chunks)`
+        );
+      }
+      neededMask[index] = 1;
+    }
+  }
+  const isNeeded = (position: number): boolean =>
+    neededMask === null || neededMask[position] === 1;
+  let neededEntries: Set<number> | null = null;
+  if (neededMask) {
+    neededEntries = new Set<number>();
+    for (let position = 0; position < chunkCount; position += 1) {
+      if (neededMask[position] === 1) neededEntries.add(positions[position]!);
+    }
+  }
   const garbageHint = createParseGarbageHint();
   garbageHint(manifestBytes.byteLength);
 
@@ -383,6 +412,9 @@ export async function planChunkedArtifact(
         for (const [id, offset, length] of index.chunks) {
           const entry = table.findHex(id);
           if (entry < 0) continue;
+          if (neededEntries) {
+            if (!neededEntries.has(entry)) continue;
+          }
           const current = table.getU32(COL_INDEX, entry);
           if (current !== NO_VALUE && current < position) continue;
           table.setU32(COL_INDEX, entry, position);
@@ -401,6 +433,7 @@ export async function planChunkedArtifact(
   );
 
   for (let position = 0; position < chunkCount; position += 1) {
+    if (!isNeeded(position)) continue;
     const entry = positions[position]!;
     if (table.getU32(COL_INDEX, entry) !== NO_VALUE) continue;
     let message = chunkMissingMessage(table.keyHex(entry), manifestRelPath, store.label);
@@ -424,6 +457,7 @@ export async function planChunkedArtifact(
   let rangeCount = 0;
   let storedBytes = 0;
   for (let position = 0; position < chunkCount; position += 1) {
+    if (!isNeeded(position)) continue;
     const entry = positions[position]!;
     const index = table.getU32(COL_INDEX, entry);
     const offset = table.getU32(COL_OFFSET, entry);
@@ -471,8 +505,13 @@ export async function planChunkedArtifact(
     Math.floor(options.concurrency ?? PREFETCH_CONCURRENCY)
   );
 
-  const open = (openOptions?: OpenChunkedArtifactOptions): Readable =>
-    openPlannedStream({
+  const open = (openOptions?: OpenChunkedArtifactOptions): Readable => {
+    if (partial) {
+      throw new Error(
+        `Chunk manifest ${manifestRelPath} was planned for partial reads only`
+      );
+    }
+    return openPlannedStream({
       store,
       manifest: summary,
       manifestRelPath,
@@ -486,7 +525,7 @@ export async function planChunkedArtifact(
       mapError: openOptions?.mapError,
       onChunk: openOptions?.onChunk,
     });
-
+  };
   const chunkerMax = summary.chunker.max;
   const decodeRawChunk = async (
     position: number,
@@ -607,6 +646,11 @@ export async function planChunkedArtifact(
         };
         const ranges: FetchRange[] = [];
         for (let position = firstPosition; position <= lastPosition; position += 1) {
+          if (!isNeeded(position)) {
+            throw new Error(
+              `Chunk position ${position} of ${manifestRelPath} is not part of this partial plan`
+            );
+          }
           const entry = positions[position]!;
           const packIndex = table.getU32(COL_INDEX, entry);
           const offsetInPack = table.getU32(COL_OFFSET, entry);
