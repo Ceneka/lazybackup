@@ -11,14 +11,32 @@ afterEach(async () => {
   while (dirs.length) await fs.rm(dirs.pop()!, { recursive: true, force: true });
 });
 
-function openFds(): number | null {
+/** Descriptors of this process open on `file`, or null where /proc is missing. */
+function openFdsOn(file: string): number | null {
+  let fds: string[];
   try {
-    return fsSync.readdirSync('/proc/self/fd').length;
+    fds = fsSync.readdirSync('/proc/self/fd');
   } catch {
     return null;
   }
+  return fds.filter((fd) => {
+    try {
+      return fsSync.readlinkSync(`/proc/self/fd/${fd}`) === file;
+    } catch {
+      return false; // closed while listing
+    }
+  }).length;
 }
-const fdTest = openFds() === null ? test.skip : test;
+const fdTest = openFdsOn('/') === null ? test.skip : test;
+
+/** destroy() closes in the background, so allow a moment; a real leak never reaches zero. */
+async function expectClosed(file: string) {
+  const deadline = Date.now() + 2_000;
+  while (openFdsOn(file) !== 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect(openFdsOn(file)).toBe(0);
+}
 
 async function sealedFile(size: number): Promise<{ identity: string; cipher: string; plain: Uint8Array }> {
   const dir = await tempDir('lazybro-age-');
@@ -46,21 +64,19 @@ describe('age streams', () => {
     expect(Buffer.concat(parts).equals(Buffer.from(plain))).toBe(true);
   });
 
-  fdTest('a file no identity can open is closed at once', async () => {
+  fdTest('a file no identity can open is closed', async () => {
     const { cipher } = await sealedFile(50_000);
     const stranger = await generateSecretKey();
-    const before = openFds();
     await expect(openFileStream([stranger], cipher)).rejects.toMatchObject({ code: 'wrong_key' });
-    expect(openFds()!).toBeLessThanOrEqual(before!);
+    await expectClosed(cipher);
   });
 
   fdTest('cancelling a half-read plaintext stream closes its file', async () => {
     const { identity, cipher } = await sealedFile(2_000_000);
-    const before = openFds();
     const reader = (await openFileStream([identity], cipher)).getReader();
     await reader.read();
+    expect(openFdsOn(cipher)).toBe(1);
     await reader.cancel();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(openFds()!).toBeLessThanOrEqual(before!);
+    await expectClosed(cipher);
   });
 });
