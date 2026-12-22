@@ -1,20 +1,26 @@
-# Bun 1.5 AOT evaluation (parked)
+# Bun 1.5 AOT evaluation (LazyBackup server: parked)
 
-**Status:** evaluated 2026-12-21 against Bun **1.5.0** and the
-`feat/dedup-streaming` tree at `52a1c5b`; adoption is **parked** because Bun's
-ahead-of-time compiler is still marked experimental and the Next.js server
-build has no size win yet. Re-check this page when `bun compile` is no longer
-experimental or when the Next.js/size picture changes.
+**Status (2026-12-22):**
+
+- **LazyBro: adopted.** Its binaries and the desktop app's agent compile with
+  Bun 1.5.0 AOT + `--trim` since
+  [#112](https://github.com/Ceneka/lazybackup/pull/112); see
+  [LazyBro: what was adopted](#lazybro-what-was-adopted).
+- **LazyBackup server: parked.** It stays on Bun 1.4.5 JIT. Bun still marks the
+  AOT compiler as experimental and the Next.js build gets larger, not smaller.
+  Re-check when either changes.
+
+The server was evaluated on 2026-12-21 with Bun 1.5.0 on the
+`feat/dedup-streaming` tree at `52a1c5b`.
 
 This is an internal engineering note, not an install guide. The user-facing
 docs stay in [`docs/README.md`](./README.md).
 
 ## TL;DR
 
-- **LazyBro (`bro/`): clear win with `bun compile --trim`.** The Docker image
-  drops from 125 MB to 69 MB, the standalone binary from 105 MiB (Bun 1.4 JIT)
-  to 57 MiB, cold start from ~95 ms to ~16 ms and idle RSS drops slightly.
-  The full e2e suite passes with the AOT-trimmed LazyBro image.
+- **LazyBro (`bro/`): clear win, adopted.** The Linux x64 binary drops from
+  105 MiB (Bun 1.4 JIT) to 57 MiB, cold start from ~95 ms to ~16 ms and idle
+  RSS drops slightly.
 - **LazyBackup (Next.js standalone): works, but not worth adopting yet.** The
   server compiles and runs, starts faster and uses less RSS, but the image is
   ~26 MB larger than the Bun 1.5 JIT image (+71 MB vs the Bun 1.4.5 image),
@@ -35,10 +41,8 @@ docs stay in [`docs/README.md`](./README.md).
   lists slow paths / what blocks trim; `--aot-order` records a startup profile;
   `--no-compile-runtime` emits only the compiled program (run with
   `bun --aot-program-file`).
-- **No cross-compilation:** `bun compile --target=...` refuses; pass `--no-aot`
-  to keep building for another target. LazyBro's release script and the
-  desktop sidecar build five targets from Linux, so full AOT needs a native
-  build per OS/arch (or `--no-aot` for the cross-compiled target).
+- **No cross-compilation:** `bun compile --target=...` refuses another platform
+  unless `--no-aot` is passed, so every OS/arch needs a native build.
 - AOT executables do not read `.env` or `bunfig.toml` by default, force
   `process.env.NODE_ENV` to `production` at build time, treat built-in
   prototypes as read-only, interpret `eval`/`new Function` without JIT, and
@@ -118,7 +122,7 @@ shared CI/dev host—treat them as relative, not laboratory absolute values.
 | `lbt-lazybro:dev` (Bun 1.4.5, runtime `bun run src/main.ts`) | 125.1 MB |
 | LazyBro source on Bun 1.5 | 169.3 MB (+35%) |
 | LazyBro AOT without trim | 84.8 MB |
-| **LazyBro AOT `--trim` production image** (Alpine + `libstdc++`/`libgcc`) | **68.8 MB (−45% vs 1.4.5, −59% vs 1.5 source)** |
+| **LazyBro AOT `--trim` trial image** (Alpine + `libstdc++`/`libgcc`) | **68.8 MB (−45% vs 1.4.5, −59% vs 1.5 source)** |
 | LazyBackup runner base, Bun 1.4.5 (current) | 291.7 MB |
 | LazyBackup runner base, Bun 1.5 JIT | 336.1 MB (+44.4 MB) |
 | LazyBackup AOT runner base (330.6 MB binary + Alpine/tools) | 362.6 MB (+70.9 vs 1.4.5, +26.5 vs 1.5 JIT) |
@@ -155,25 +159,44 @@ Request throughput for 500 sequential health requests was in the same noisy
   again after revisiting AOT and after merging this fix; a full AOT e2e was not
   run because the known failure was already reproduced.
 
-## Checklist for revisiting AOT
+## LazyBro: what was adopted
+
+Merged after 0.9.1, not in a release yet. Released 0.9.1 binaries (Bun 1.4.5 JIT)
+against the #112 CI builds:
+
+| Target | JIT | AOT + trim |
+|---|---:|---:|
+| Linux x64 | 105.3 MiB | 57.3 MiB |
+| Linux arm64 | 105.4 MiB | 56.6 MiB |
+| macOS arm64 | 86.2 MiB | 47.9 MiB |
+| macOS x64 | 94.8 MiB | 51.3 MiB |
+| Windows x64 | 111.2 MiB | 76.7 MiB |
+
+- System requirements did not change: glibc 2.17 and macOS 13. The Linux x64
+  binary, compiled on an AVX2 host, also runs on an emulated Nehalem CPU (no AVX).
+- `lazybro-binaries.yml` builds each target on its own runner, and
+  `bro/scripts/smoke-binary.ts` runs every binary (UI, API, SQLite, age, backup
+  and restore, quit), including the agent extracted from each desktop installer.
+- **Packaging trap:** `strip` fails on an AOT ELF binary and `patchelf` corrupts
+  it without an error (it then fails with `ENOEXEC`). `linuxdeploy` runs both for
+  the AppImage, so `bro/desktop/scripts/linuxdeploy-patchelf.sh` and `NO_STRIP=1`
+  leave the agent untouched. Expect the same from any tool that rewrites ELF files.
+- The binaries no longer read a `.env` file from the working directory.
+- LazyBro has no published Docker image; the image sizes above come from the e2e
+  suite's test images.
+
+## Checklist for revisiting AOT on the LazyBackup server
 
 1. Confirm `bun compile` is no longer experimental and check release notes for
-   cross-compilation and Next.js/`--trim` improvements.
-2. Re-run the full e2e suite against an AOT LazyBackup image; target 185/185.
-3. Re-measure LazyBackup image size/build time. Adopt only if the binary/image
-   wins or Bun adds `--external`/trim support for Next.js; otherwise keep the
-   JIT image.
-4. For LazyBro, switch the native targets to `bun compile --trim` (or a
-   forward-compatible flag) and give the release workflow a native runner per
-   target; keep `--no-aot` only for targets that must stay cross-compiled. Add
-   the Alpine runtime packages (`libstdc++`, `libgcc`, `ca-certificates`).
-5. Regenerate `bro/src/ui/index.html` under the chosen Bun version and re-run
-   `bun test` + the full e2e + desktop sidecar smoke on every platform.
-6. Re-check the docker-alpine CI job and `bun test --isolate` on musl with the
+   Next.js and `--trim` improvements.
+2. Re-run the full e2e suite against an AOT LazyBackup image; every test must pass.
+3. Re-measure image size and build time. Adopt only if the image gets smaller than
+   the JIT one.
+4. Build amd64 and arm64 images natively (AOT cannot cross-compile).
+5. Re-check the `docker-alpine` CI job and `bun test --isolate` on musl with the
    newer Bun.
-7. Keep the `resolveBunBinary` standalone guard in place (this PR):
-   `Bun.isStandaloneExecutable` identifies a compiled executable whose
-   `process.execPath` cannot run `bun -e`.
+6. Keep the `resolveBunBinary` standalone guard: `Bun.isStandaloneExecutable`
+   identifies an executable whose `process.execPath` cannot run `bun -e`.
 
 ## Reproduction notes
 
