@@ -17,6 +17,7 @@ import {
   isChunkManifestName,
   verifyChunkStore,
   type ChunkStore,
+  type DedupVerifyProgress,
   type DedupVerifyResult,
 } from '@/lib/dedup';
 import { requireDecryptIdentities } from '@/lib/crypto/keys';
@@ -50,6 +51,7 @@ export type DedupVerifyConfig = {
 };
 
 export type DedupVerifyHistoryRow = {
+  id?: string | null;
   artifactPath?: string | null;
   artifactSha256?: string | null;
   configSnapshot?: string | null;
@@ -72,6 +74,8 @@ export type BackupDedupVerifyResponse = {
 
 export type ExpectedManifestMap = {
   expected: Map<string, string>;
+  /** Manifest rel path → live history row ids pointing at it. */
+  historyIdsByRelPath: Map<string, string[]>;
   /** Live successful dedup runs found in history (under the destination base or not). */
   dedupRows: number;
   /** Dedup runs whose artifact is outside the current destination base or unparsable. */
@@ -105,6 +109,7 @@ export function buildExpectedManifestMap(
   }
 ): ExpectedManifestMap {
   const expected = new Map<string, string>();
+  const historyIdsByRelPath = new Map<string, string[]>();
   let dedupRows = 0;
   let ignoredRows = 0;
 
@@ -169,9 +174,14 @@ export function buildExpectedManifestMap(
       continue;
     }
     expected.set(relPath, sha);
+    if (row.id) {
+      const ids = historyIdsByRelPath.get(relPath) ?? [];
+      if (!ids.includes(row.id)) ids.push(row.id);
+      historyIdsByRelPath.set(relPath, ids);
+    }
   }
 
-  return { expected, dedupRows, ignoredRows };
+  return { expected, historyIdsByRelPath, dedupRows, ignoredRows };
 }
 
 function normalizeServer(row: ServerRow) {
@@ -184,12 +194,16 @@ function normalizeServer(row: ServerRow) {
   };
 }
 
-type OpenedVerifyStore = {
+export type OpenedVerifyStore = {
   store: ChunkStore;
   dispose: () => Promise<void>;
 };
 
-async function openVerifyStore(
+/**
+ * Open the chunk store for a backup's deduplicated destination (local, SSH or
+ * S3). Shared by verification and repair jobs.
+ */
+export async function openVerifyStore(
   config: DedupVerifyConfig,
   destinationKind: string,
   signal?: AbortSignal
@@ -269,20 +283,30 @@ async function openVerifyStore(
   }
 }
 
-/**
- * Verify a backup's deduplicated destination store. Never writes to the
- * destination (remote index/manifest caches may self-heal).
- */
-export async function verifyBackupDedup(
-  config: DedupVerifyConfig,
-  options: { readData?: boolean; signal?: AbortSignal } = {}
-): Promise<BackupDedupVerifyResponse> {
-  const destinationKind = config.destinationKind || 'local';
-  const readData = options.readData === true;
-  const checkedAt = new Date().toISOString();
+export type DedupVerifySupport =
+  | {
+      supported: true;
+      destinationKind: string;
+      mapping: ExpectedManifestMap;
+    }
+  | {
+      supported: false;
+      reason: string;
+      destinationKind: string;
+      mapping: ExpectedManifestMap;
+    };
 
+/**
+ * Load live history rows for the config, map them to manifests and report
+ * whether verification is available. Pure read: no destination access.
+ */
+export async function prepareDedupVerify(
+  config: DedupVerifyConfig
+): Promise<DedupVerifySupport> {
+  const destinationKind = config.destinationKind || 'local';
   const historyRows = await db
     .select({
+      id: backupHistory.id,
       artifactPath: backupHistory.artifactPath,
       artifactSha256: backupHistory.artifactSha256,
       configSnapshot: backupHistory.configSnapshot,
@@ -302,11 +326,7 @@ export async function verifyBackupDedup(
       supported: false,
       reason: 'This backup does not use deduplicated storage.',
       destinationKind,
-      readData,
-      checkedAt,
-      expectedManifests: 0,
-      ignoredHistoryRuns: 0,
-      result: null,
+      mapping,
     };
   }
   if (mapping.expected.size === 0 && mapping.ignoredRows > 0) {
@@ -314,11 +334,7 @@ export async function verifyBackupDedup(
       supported: false,
       reason: `${mapping.ignoredRows} deduplicated run(s) exist in history, but none of their artifacts are under the current destination (${config.destinationPath}). Check the old destination or update the backup's destination path.`,
       destinationKind,
-      readData,
-      checkedAt,
-      expectedManifests: 0,
-      ignoredHistoryRuns: mapping.ignoredRows,
-      result: null,
+      mapping,
     };
   }
   if (destinationKind === 'peer') {
@@ -327,33 +343,107 @@ export async function verifyBackupDedup(
       reason:
         'Verification is not available for Bro Space peer destinations yet; restores verify each pack and chunk they pull.',
       destinationKind,
-      readData,
-      checkedAt,
-      expectedManifests: mapping.expected.size,
-      ignoredHistoryRuns: mapping.ignoredRows,
-      result: null,
+      mapping,
+    };
+  }
+  if (
+    destinationKind !== 'local' &&
+    destinationKind !== 'server' &&
+    destinationKind !== 's3'
+  ) {
+    return {
+      supported: false,
+      reason: `Verification is not available for ${destinationKind} destination kind.`,
+      destinationKind,
+      mapping,
+    };
+  }
+  return { supported: true, destinationKind, mapping };
+}
+
+export type RunBackupDedupVerifyOptions = {
+  readData?: boolean;
+  /** Packs an earlier check found damaged: always read, even by a quick check. */
+  recheckPacks?: readonly string[];
+  signal?: AbortSignal;
+  onProgress?: (progress: DedupVerifyProgress) => void;
+  /** Test seam: override the opened chunk store. */
+  store?: ChunkStore;
+};
+
+export type RunBackupDedupVerifyOutcome = {
+  response: BackupDedupVerifyResponse;
+  mapping: ExpectedManifestMap;
+};
+
+/**
+ * Run one verification pass over a backup's deduplicated destination store and
+ * return both the response and the history mapping used for that pass. Never
+ * writes to the destination (remote index/manifest caches may self-heal).
+ */
+export async function runBackupDedupVerify(
+  config: DedupVerifyConfig,
+  options: RunBackupDedupVerifyOptions = {}
+): Promise<RunBackupDedupVerifyOutcome> {
+  const readData = options.readData === true;
+  const checkedAt = new Date().toISOString();
+  const support = await prepareDedupVerify(config);
+  const { destinationKind, mapping } = support;
+
+  if (!support.supported) {
+    return {
+      mapping,
+      response: {
+        supported: false,
+        reason: support.reason,
+        destinationKind,
+        readData,
+        checkedAt,
+        expectedManifests: mapping.expected.size,
+        ignoredHistoryRuns: mapping.ignoredRows,
+        result: null,
+      },
     };
   }
 
-  const opened = await openVerifyStore(config, destinationKind, options.signal);
+  const opened: OpenedVerifyStore = options.store
+    ? { store: options.store, dispose: async () => {} }
+    : await openVerifyStore(config, destinationKind, options.signal);
   try {
     const result = await verifyChunkStore({
       store: opened.store,
       identities: () => requireDecryptIdentities(),
       readData,
+      recheckPacks: options.recheckPacks,
       expectedManifests: mapping.expected,
       signal: options.signal,
+      onProgress: options.onProgress,
     });
     return {
-      supported: true,
-      destinationKind,
-      readData,
-      checkedAt,
-      expectedManifests: mapping.expected.size,
-      ignoredHistoryRuns: mapping.ignoredRows,
-      result,
+      mapping,
+      response: {
+        supported: true,
+        destinationKind,
+        readData,
+        checkedAt,
+        expectedManifests: mapping.expected.size,
+        ignoredHistoryRuns: mapping.ignoredRows,
+        result,
+      },
     };
   } finally {
     await opened.dispose();
   }
+}
+
+/**
+ * Verify a backup's deduplicated destination store. Never writes to the
+ * destination (remote index/manifest caches may self-heal).
+ */
+export async function verifyBackupDedup(
+  config: DedupVerifyConfig,
+  options: { readData?: boolean; signal?: AbortSignal } = {}
+): Promise<BackupDedupVerifyResponse> {
+  const outcome = await runBackupDedupVerify(config, options);
+  return outcome.response;
 }

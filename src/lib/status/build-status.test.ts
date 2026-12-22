@@ -62,6 +62,82 @@ function baseSnapshot(over: Partial<StatusSnapshot> = {}): StatusSnapshot {
   };
 }
 
+describe('buildStatusChecks - deduplicated storage verification', () => {
+  test('is hidden without dedup configs', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        dedupVerify: {
+          dedupConfigCount: 0,
+          problemConfigs: [],
+          uncheckedConfigs: [],
+          schedulingOff: true,
+        },
+      })
+    );
+    expect(checks.some((c) => c.id.startsWith('dedup-verify'))).toBe(false);
+  });
+
+  test('fails when the latest finished check has problems (names + link)', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        dedupVerify: {
+          dedupConfigCount: 2,
+          problemConfigs: [{ id: 'cfg-1', name: 'Nightly DB' }],
+          uncheckedConfigs: [],
+          schedulingOff: false,
+        },
+      })
+    );
+    const row = checks.find((c) => c.id === 'dedup-verify-problems');
+    expect(row?.severity).toBe('critical');
+    expect(row?.detail).toContain('Nightly DB');
+    expect(row?.href).toBe('/backups/cfg-1');
+    expect(summarizeStatusChecks(checks).overall).toBe('critical');
+  });
+
+  test('warns when an old dedup config was never checked and scheduling is off', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        dedupVerify: {
+          dedupConfigCount: 1,
+          problemConfigs: [],
+          uncheckedConfigs: [{ id: 'cfg-1', name: 'Old backup' }],
+          schedulingOff: true,
+        },
+      })
+    );
+    const row = checks.find((c) => c.id === 'dedup-verify-never');
+    expect(row?.severity).toBe('warn');
+    expect(row?.detail).toContain('Old backup');
+  });
+
+  test('ok otherwise (scheduling on or already checked)', () => {
+    const schedulingOn = buildStatusChecks(
+      baseSnapshot({
+        dedupVerify: {
+          dedupConfigCount: 1,
+          problemConfigs: [],
+          uncheckedConfigs: [{ id: 'cfg-1', name: 'Old backup' }],
+          schedulingOff: false,
+        },
+      })
+    );
+    expect(schedulingOn.some((c) => c.id === 'dedup-verify-ok' && c.severity === 'ok')).toBe(true);
+
+    const checked = buildStatusChecks(
+      baseSnapshot({
+        dedupVerify: {
+          dedupConfigCount: 1,
+          problemConfigs: [],
+          uncheckedConfigs: [],
+          schedulingOff: true,
+        },
+      })
+    );
+    expect(checked.some((c) => c.id === 'dedup-verify-ok' && c.severity === 'ok')).toBe(true);
+  });
+});
+
 describe('buildStatusChecks', () => {
   test('flags unlocked dashboard as critical', () => {
     const checks = buildStatusChecks(

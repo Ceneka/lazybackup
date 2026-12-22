@@ -5,7 +5,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import * as schema from '@/lib/db/schema';
-import { backupHistory, restoreRuns } from '@/lib/db/schema';
+import { backupHistory, restoreRuns, verifyRuns } from '@/lib/db/schema';
 import { sql } from 'drizzle-orm';
 import { runMaintenancePass, type MaintenanceDatabase } from './history-janitor';
 import { LOG_OUTPUT_TRIM_CHARS } from './plan';
@@ -62,6 +62,19 @@ async function makeDb(): Promise<TestDb> {
       start_time INTEGER NOT NULL,
       end_time INTEGER,
       status TEXT NOT NULL,
+      error_message TEXT,
+      log_output TEXT,
+      triggered_by TEXT
+    );
+    CREATE TABLE verify_runs (
+      id TEXT PRIMARY KEY NOT NULL,
+      config_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      read_data INTEGER NOT NULL DEFAULT 0,
+      start_time INTEGER NOT NULL,
+      end_time INTEGER,
+      status TEXT NOT NULL,
+      result TEXT,
       error_message TEXT,
       log_output TEXT,
       triggered_by TEXT
@@ -142,6 +155,39 @@ async function insertRestoreRun(
       ${values.status ?? 'failed'}, ${values.logOutput ?? null}
     )
   `)
+}
+
+async function insertVerifyRun(
+  database: MaintenanceDatabase,
+  values: {
+    id: string;
+    configId: string;
+    kind?: 'verify' | 'repair';
+    readData?: boolean;
+    status?: 'running' | 'waiting' | 'ok' | 'problems' | 'failed';
+    daysOld?: number;
+  }
+) {
+  const startTime = daysAgo(values.daysOld ?? 10);
+  const startSeconds = Math.floor(startTime.getTime() / 1000);
+  const endSeconds =
+    values.status === 'running' || values.status === 'waiting' ? null : startSeconds + 30;
+  await database.run(sql`
+    insert into verify_runs (
+      id, config_id, kind, read_data, start_time, end_time, status
+    ) values (
+      ${values.id}, ${values.configId}, ${values.kind ?? 'verify'},
+      ${values.readData ? 1 : 0}, ${startSeconds}, ${endSeconds},
+      ${values.status ?? 'ok'}
+    )
+  `);
+}
+
+async function remainingVerifyIds(database: MaintenanceDatabase): Promise<string[]> {
+  const rows = await database
+    .select({ id: verifyRuns.id })
+    .from(verifyRuns);
+  return rows.map((row) => row.id).sort();
 }
 
 async function remainingIds(database: MaintenanceDatabase): Promise<string[]> {
@@ -498,6 +544,75 @@ describe('runMaintenancePass - audit log', () => {
   });
 });
 
+
+describe('runMaintenancePass - verify runs', () => {
+  test('keeps newest 20 finished rows plus latest verify and latest deep verify', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    for (let index = 0; index < 22; index += 1) {
+      await insertVerifyRun(database, {
+        id: `r-${String(index).padStart(2, '0')}`,
+        configId: 'cfg-1',
+        kind: 'repair',
+        daysOld: 100 - index,
+      });
+    }
+    // Older than the top 20 but still the latest finished verify and deep verify.
+    await insertVerifyRun(database, {
+      id: 'verify-old',
+      configId: 'cfg-1',
+      kind: 'verify',
+      daysOld: 300,
+    });
+    await insertVerifyRun(database, {
+      id: 'deep-old',
+      configId: 'cfg-1',
+      kind: 'verify',
+      readData: true,
+      daysOld: 400,
+    });
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+    expect(result.deletedVerifyRuns).toBe(2);
+    const remaining = await remainingVerifyIds(database);
+    expect(remaining).toContain('deep-old');
+    expect(remaining).toContain('verify-old');
+    expect(remaining).toContain('r-21');
+    expect(remaining).not.toContain('r-01');
+    expect(remaining).not.toContain('r-00');
+    expect(remaining).toHaveLength(22);
+  });
+
+  test('never deletes running or waiting rows', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    await insertVerifyRun(database, {
+      id: 'running',
+      configId: 'cfg-1',
+      status: 'running',
+      daysOld: 400,
+    });
+    await insertVerifyRun(database, {
+      id: 'waiting',
+      configId: 'cfg-1',
+      status: 'waiting',
+      daysOld: 400,
+    });
+    for (let index = 0; index < 22; index += 1) {
+      await insertVerifyRun(database, {
+        id: `v-${String(index).padStart(2, '0')}`,
+        configId: 'cfg-1',
+        daysOld: 100 - index,
+      });
+    }
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+    const remaining = await remainingVerifyIds(database);
+    expect(remaining).toContain('running');
+    expect(remaining).toContain('waiting');
+    expect(result.deletedVerifyRuns).toBe(2);
+  });
+});
 
 describe('runMaintenancePass - orphan dedup catalogs', () => {
   test('removes catalogs whose config id no longer exists and keeps live ones', async () => {

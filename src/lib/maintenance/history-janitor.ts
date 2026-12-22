@@ -18,6 +18,7 @@ import {
   backupConfigs,
   backupHistory,
   restoreRuns,
+  verifyRuns,
 } from '@/lib/db/schema';
 import type { LibSQLDatabase } from 'drizzle-orm/libsql';
 import type * as schemaTypes from '@/lib/db/schema';
@@ -60,6 +61,7 @@ export type MaintenancePassResult = {
   keepPerBackup: number;
   deletedHistoryRows: number;
   deletedRestoreRuns: number;
+  deletedVerifyRuns: number;
   trimmedLogs: number;
   trimmedRestoreLogs: number;
   deletedAuditRows: number;
@@ -465,6 +467,66 @@ async function pruneDedupIndexCache(
   return deleted;
 }
 
+/** Verify rows kept per config: the newest finished runs plus newest verify/deep. */
+export const VERIFY_RUNS_KEPT_PER_CONFIG = 20;
+const VERIFY_RUNS_DELETE_BATCH = 500;
+
+/**
+ * Finished verification/repair rows: keep the newest 20 per config plus the
+ * latest finished verify and latest finished deep verify. Running and waiting
+ * rows are never pruned. Deletes directly (no route side effects).
+ */
+async function pruneVerifyRuns(database: MaintenanceDatabase): Promise<number> {
+  const rows = await database
+    .select({
+      id: verifyRuns.id,
+      configId: verifyRuns.configId,
+      kind: verifyRuns.kind,
+      readData: verifyRuns.readData,
+      startTime: verifyRuns.startTime,
+    })
+    .from(verifyRuns)
+    .where(inArray(verifyRuns.status, ['ok', 'problems', 'failed']));
+
+  const byConfig = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const list = byConfig.get(row.configId) ?? [];
+    list.push(row);
+    byConfig.set(row.configId, list);
+  }
+
+  const protectedIds = new Set<string>();
+  const toDelete: string[] = [];
+  for (const list of byConfig.values()) {
+    list.sort((a, b) => {
+      const diff = new Date(b.startTime).getTime() - new Date(a.startTime).getTime();
+      if (diff !== 0) return diff;
+      return b.id.localeCompare(a.id);
+    });
+    list.forEach((row, index) => {
+      if (index < VERIFY_RUNS_KEPT_PER_CONFIG) protectedIds.add(row.id);
+    });
+    const latestVerify = list.find((row) => row.kind === 'verify');
+    if (latestVerify) protectedIds.add(latestVerify.id);
+    const latestDeep = list.find((row) => row.kind === 'verify' && row.readData);
+    if (latestDeep) protectedIds.add(latestDeep.id);
+    for (const row of list) {
+      if (!protectedIds.has(row.id)) toDelete.push(row.id);
+    }
+  }
+
+  let deleted = 0;
+  for (let offset = 0; offset < toDelete.length; offset += VERIFY_RUNS_DELETE_BATCH) {
+    const batch = toDelete.slice(offset, offset + VERIFY_RUNS_DELETE_BATCH);
+    const removed = await database
+      .delete(verifyRuns)
+      .where(inArray(verifyRuns.id, batch))
+      .returning({ id: verifyRuns.id });
+    deleted += removed.length;
+  }
+  return deleted;
+}
+
 async function pruneAuditLog(database: MaintenanceDatabase, now: Date): Promise<number> {
   const cutoff = new Date(now.getTime() - AUDIT_LOG_RETENTION_DAYS * DAY_MS);
   const deleted = await database
@@ -519,6 +581,12 @@ export async function runMaintenancePass(
 
   const trimmedLogs = await trimOldLogsInTable(database, now, backupHistory);
   const trimmedRestoreLogs = await trimOldLogsInTable(database, now, restoreRuns);
+  let deletedVerifyRuns = 0;
+  try {
+    deletedVerifyRuns = await pruneVerifyRuns(database);
+  } catch (error) {
+    console.warn('Maintenance: verify run pruning failed:', error);
+  }
   const deletedAuditRows = await pruneAuditLog(database, now);
   const deletedDedupCatalogs = await pruneOrphanDedupCatalogs(
     database,
@@ -547,6 +615,7 @@ export async function runMaintenancePass(
   if (
     deletedHistoryRows > 0 ||
     deletedRestoreRuns > 0 ||
+    deletedVerifyRuns > 0 ||
     trimmedLogs > 0 ||
     trimmedRestoreLogs > 0 ||
     deletedAuditRows > 0 ||
@@ -568,7 +637,7 @@ export async function runMaintenancePass(
         // the next pass instead.
         const busy = await database.run(
           sql.raw(
-            "SELECT (SELECT COUNT(*) FROM backup_history WHERE status = 'running') + (SELECT COUNT(*) FROM restore_runs WHERE status = 'running') AS n"
+            "SELECT (SELECT COUNT(*) FROM backup_history WHERE status = 'running') + (SELECT COUNT(*) FROM restore_runs WHERE status = 'running') + (SELECT COUNT(*) FROM verify_runs WHERE status IN ('running', 'waiting')) AS n"
           )
         );
         const activeWork = Number((busy.rows[0] as Record<string, unknown> | undefined)?.n ?? 0);
@@ -593,6 +662,7 @@ export async function runMaintenancePass(
     keepPerBackup,
     deletedHistoryRows,
     deletedRestoreRuns,
+    deletedVerifyRuns,
     trimmedLogs,
     trimmedRestoreLogs,
     deletedAuditRows,
@@ -606,6 +676,7 @@ export async function runMaintenancePass(
   if (
     deletedHistoryRows > 0 ||
     deletedRestoreRuns > 0 ||
+    deletedVerifyRuns > 0 ||
     trimmedLogs > 0 ||
     trimmedRestoreLogs > 0 ||
     deletedAuditRows > 0 ||
@@ -613,7 +684,7 @@ export async function runMaintenancePass(
     deletedDedupIndexCaches > 0
   ) {
     console.log(
-      `🧹 Maintenance: deleted ${deletedHistoryRows} history row(s), deleted ${deletedRestoreRuns} restore row(s), trimmed ${trimmedLogs} log(s), trimmed ${trimmedRestoreLogs} restore log(s), deleted ${deletedAuditRows} audit row(s), removed ${deletedDedupCatalogs} orphan dedup catalog(s), removed ${deletedDedupIndexCaches} dedup index cache dir(s) in ${result.durationMs} ms` +
+      `🧹 Maintenance: deleted ${deletedHistoryRows} history row(s), deleted ${deletedRestoreRuns} restore row(s), deleted ${deletedVerifyRuns} verify row(s), trimmed ${trimmedLogs} log(s), trimmed ${trimmedRestoreLogs} restore log(s), deleted ${deletedAuditRows} audit row(s), removed ${deletedDedupCatalogs} orphan dedup catalog(s), removed ${deletedDedupIndexCaches} dedup index cache dir(s) in ${result.durationMs} ms` +
         (vacuumed ? ` (VACUUM ${vacuumDurationMs} ms)` : '')
     );
   }

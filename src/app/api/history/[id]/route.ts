@@ -1,6 +1,7 @@
 import { historyBackupConfigWith } from '@/lib/api/history-query';
 import { redactHistoryEntry } from '@/lib/api/redact';
 import { deliveryErrorForHistoryRow } from '@/lib/backup/history';
+import { artifactDamageForRow } from '@/lib/backup/artifact-damage';
 import {
   parseRestoreSnapshot,
   restoreDefaultsFromSnapshot,
@@ -67,6 +68,7 @@ export async function GET(
         : null;
     return NextResponse.json({
       ...redactHistoryEntry(historyEntry as unknown as Record<string, unknown>),
+      artifactDamage: artifactDamageForRow(historyEntry),
       ...(live
         ? { logOutput: live.log, liveLog: true, livePhase: live.phase }
         : {}),

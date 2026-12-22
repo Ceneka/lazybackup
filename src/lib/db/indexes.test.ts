@@ -117,6 +117,43 @@ describe('backup_history indexes', () => {
     ]);
   });
 
+  test('migrate creates the verify_runs table, indexes and artifact_damage', async () => {
+    const table = await client.execute('PRAGMA table_info(verify_runs)');
+    const columns = table.rows.map((row) => String(row.name));
+    for (const name of [
+      'config_id',
+      'kind',
+      'read_data',
+      'start_time',
+      'end_time',
+      'status',
+      'result',
+      'error_message',
+      'log_output',
+      'triggered_by',
+    ]) {
+      expect(columns).toContain(name);
+    }
+    expect(await indexColumns('idx_verify_runs_config_start')).toEqual([
+      'config_id',
+      'start_time',
+    ]);
+    expect(await indexColumns('idx_verify_runs_status_start')).toEqual([
+      'status',
+      'start_time',
+    ]);
+    const history = await client.execute('PRAGMA table_info(backup_history)');
+    const damage = history.rows.find((row) => row.name === 'artifact_damage');
+    expect(damage).toBeDefined();
+    expect(Number(damage?.notnull ?? 1)).toBe(0);
+    // Idempotent re-run keeps the table and indexes.
+    await runMigration();
+    expect(await indexColumns('idx_verify_runs_config_start')).toEqual([
+      'config_id',
+      'start_time',
+    ]);
+  });
+
   test('the peers pending query is covered by an index', async () => {
     // STRICT: the query planner must be able to use the mailbox_pending index.
     const plan = await testDb.run(

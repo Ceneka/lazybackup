@@ -75,6 +75,16 @@ export async function registerNode(): Promise<void> {
     );
   }
 
+  // Verifications/repairs also run in this process: fail leftover `running`
+  // rows (Bro `waiting` rows survive restarts and are not touched).
+  const { markInterruptedVerifyRuns } = await import('./lib/backup/verify-runs');
+  const interruptedVerifies = await markInterruptedVerifyRuns();
+  if (interruptedVerifies > 0) {
+    console.log(
+      `⚠️ Marked ${interruptedVerifies} interrupted verification run(s) as failed`
+    );
+  }
+
   // SSH keys generated in server/Git forms but never used are swept hourly.
   const { startProvisionalKeySweeper } = await import('./lib/ssh/provisional-keys');
   startProvisionalKeySweeper();
@@ -131,6 +141,10 @@ export async function registerNode(): Promise<void> {
   // First pass ~5 min after boot so startup catch-up can run, then every 10 min.
   const { startOverdueAlertChecker } = await import('./lib/notify/overdue-alert');
   startOverdueAlertChecker();
+  // Scheduled deduplicated-store verification: first tick ~15 min after boot,
+  // then hourly. Due configs run one at a time up to the global job cap.
+  const { startVerifyScheduler } = await import('./lib/maintenance/verify-scheduler');
+  startVerifyScheduler();
   // Opt-in: replay runs missed while the app was down, strictly one at a time.
   // Fire-and-forget so a long catch-up does not block startup.
   const { runMissedBackups } = await import('./lib/scheduler/catch-up');

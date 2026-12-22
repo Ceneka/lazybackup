@@ -9,6 +9,7 @@ import {
   HISTORY_RETENTION_DAYS_KEY,
   validateMaintenanceSetting,
 } from '@/lib/maintenance/settings';
+import { validateDedupVerifySetting } from '@/lib/maintenance/verify-settings';
 import {
   FAILURE_WEBHOOK_METHOD_KEY,
   FAILURE_WEBHOOK_URL_KEY,
@@ -87,6 +88,9 @@ function validateSettingValue(key: string, value: string | undefined): string | 
   if (key === HISTORY_RETENTION_DAYS_KEY || key === HISTORY_KEEP_PER_BACKUP_KEY) {
     return validateMaintenanceSetting(key, value);
   }
+
+  const verifyError = validateDedupVerifySetting(key, value);
+  if (verifyError) return verifyError;
 
   if (key === MAX_CONCURRENT_RUNS_SETTING_KEY) {
     return validateMaxConcurrentRuns(value);

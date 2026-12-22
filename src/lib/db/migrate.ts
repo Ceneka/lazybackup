@@ -841,6 +841,40 @@ export async function runMigration() {
       await db.run(sql`ALTER TABLE backup_history ADD COLUMN artifact_size INTEGER`);
     }
 
+    // --- dedup-trust-loop: verification/repair jobs + per-run damage marker ---
+    // `verify_runs` records every scheduled/manual check and repair. `waiting`
+    // is reserved for Bro Space object checks (survives restarts). The
+    // `artifact_damage` JSON on backup_history marks runs whose manifest is not
+    // restorable as the store stands; verify/repair jobs keep it in sync.
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS verify_runs (
+        id text PRIMARY KEY NOT NULL,
+        config_id text NOT NULL REFERENCES backup_configs(id) ON DELETE CASCADE,
+        kind text NOT NULL,
+        read_data integer NOT NULL DEFAULT 0,
+        start_time integer NOT NULL,
+        end_time integer,
+        status text NOT NULL,
+        result text,
+        error_message text,
+        log_output text,
+        triggered_by text
+      )
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_verify_runs_config_start
+        ON verify_runs(config_id, start_time)
+    `);
+    await db.run(sql`
+      CREATE INDEX IF NOT EXISTS idx_verify_runs_status_start
+        ON verify_runs(status, start_time)
+    `);
+    const verifyDamageInfo = await db.run(sql`PRAGMA table_info(backup_history)`);
+    const verifyDamageColumns = verifyDamageInfo.rows.map((row: any) => row.name);
+    if (!verifyDamageColumns.includes('artifact_damage')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN artifact_damage TEXT`);
+    }
+
     // Record the version that completed this migration pass. A failed or
     // interrupted migration keeps the old marker, so the next boot snapshots
     // again before retrying.

@@ -1,4 +1,5 @@
 import { ApiError, readApiError } from "@/lib/api/client-error"
+import type { ArtifactDamage } from "@/lib/backup/artifact-damage"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
@@ -55,6 +56,8 @@ export type BackupHistory = {
   retryState?: "pending" | "scheduled" | "recovered" | "exhausted" | null
   retryAt?: string | null
   recoveredByHistoryId?: string | null
+  /** Stored deduplicated data of this run is damaged (set by Verify/Repair). */
+  artifactDamage?: ArtifactDamage | null
   /** Contract C5 — restore defaults captured from the run itself. */
   restoreDefaults?: {
     targetPath: string | null

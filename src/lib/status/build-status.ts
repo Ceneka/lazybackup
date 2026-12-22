@@ -57,6 +57,14 @@ export type StatusSnapshot = {
     /** Days since the last successful restore; null when never restored. */
     lastSuccessAgeDays: number | null
   }
+  dedupVerify?: {
+    dedupConfigCount: number
+    /** Configs whose latest finished verification ended `problems`. */
+    problemConfigs: Array<{ id: string; name: string }>
+    /** Dedup configs older than 30 days that were never checked. */
+    uncheckedConfigs: Array<{ id: string; name: string }>
+    schedulingOff: boolean
+  }
   servers: {
     total: number
     passwordOnlyCount: number
@@ -388,6 +396,58 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       href: '/history',
       linkLabel: 'View restores',
     })
+  }
+
+  // --- Deduplicated storage verification ---
+  {
+    const dedupVerify = s.dedupVerify
+    if (dedupVerify && dedupVerify.dedupConfigCount > 0) {
+      if (dedupVerify.problemConfigs.length > 0) {
+        const listed = dedupVerify.problemConfigs.slice(0, 5)
+        const extra = dedupVerify.problemConfigs.length - listed.length
+        const names = listed.map((c) => c.name).join(', ')
+        checks.push({
+          id: 'dedup-verify-problems',
+          severity: 'critical',
+          title: 'Backup verification found problems',
+          detail:
+            extra > 0
+              ? `${names}, and ${extra} more — the latest deduplicated storage check found damaged data. Restores may fail until it is repaired or the next backup re-uploads the missing data.`
+              : `${names} — the latest deduplicated storage check found damaged data. Restores may fail until it is repaired or the next backup re-uploads the missing data.`,
+          href:
+            dedupVerify.problemConfigs.length === 1
+              ? `/backups/${dedupVerify.problemConfigs[0].id}`
+              : '/backups',
+          linkLabel: 'Review verification',
+        })
+      } else if (
+        dedupVerify.schedulingOff &&
+        dedupVerify.uncheckedConfigs.length > 0
+      ) {
+        const listed = dedupVerify.uncheckedConfigs.slice(0, 5)
+        const extra = dedupVerify.uncheckedConfigs.length - listed.length
+        const names = listed.map((c) => c.name).join(', ')
+        checks.push({
+          id: 'dedup-verify-never',
+          severity: 'warn',
+          title: 'Deduplicated storage has never been verified',
+          detail:
+            extra > 0
+              ? `${names}, and ${extra} more — older than 30 days with no completed check and automatic verification is off. Run a quick check from the backup page or set an interval in Data & maintenance.`
+              : `${names} — older than 30 days with no completed check and automatic verification is off. Run a quick check from the backup page or set an interval in Data & maintenance.`,
+          href: '/settings?tab=maintenance#maintenance',
+          linkLabel: 'Review maintenance',
+        })
+      } else {
+        checks.push({
+          id: 'dedup-verify-ok',
+          severity: 'ok',
+          title: 'Deduplicated storage verified',
+          detail: `Latest verification checks found no problems in ${dedupVerify.dedupConfigCount} deduplicated backup${dedupVerify.dedupConfigCount === 1 ? '' : 's'}.`,
+          href: '/backups',
+        })
+      }
+    }
   }
 
   // --- Disk space ---

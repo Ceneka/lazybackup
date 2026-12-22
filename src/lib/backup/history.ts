@@ -245,6 +245,13 @@ export async function updateBackupHistorySuccess(
       status: 'success',
       mailboxPending: effectivePending,
     });
+    // Fire-and-forget: if this backup has history rows marked as damaged, a
+    // quick verification after the run clears them once the new run healed them.
+    void import('./verify-runs')
+      .then(({ triggerAfterRunVerify }) => triggerAfterRunVerify(configId))
+      .catch((verifyError) => {
+        console.warn(`After-run verification trigger failed for ${configId}:`, verifyError);
+      });
   }
 
   return updatedEntry[0];

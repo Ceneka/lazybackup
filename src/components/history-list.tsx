@@ -1,6 +1,7 @@
 "use client"
 
 import { HistoryRestoreButton } from "@/components/history-restore-button"
+import { ArtifactDamageBadge } from "@/components/artifact-damage-badge"
 import { CancelRunButton } from "@/components/history-cancel-button"
 import { HistoryRetryBadge } from "@/components/history-retry-badge"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
@@ -29,6 +30,7 @@ import {
   historyDisplayStats,
   peerIdForHistoryRow,
 } from "@/lib/backup/delivery-state"
+import type { ArtifactDamage } from "@/lib/backup/artifact-damage"
 import { formatCount, formatDuration } from "@/lib/format/duration"
 import { usePeers, type PeerSummary } from "@/lib/hooks/usePeers"
 import { historyDeleteCopy, resolveFriendName } from "@/lib/peer/friend-copy"
@@ -62,6 +64,7 @@ export type HistoryListItem = {
   retryState?: "pending" | "scheduled" | "recovered" | "exhausted" | null
   retryAt?: string | null
   recoveredByHistoryId?: string | null
+  artifactDamage?: ArtifactDamage | null
   artifactPath?: string | null
   artifactRemoved?: boolean | null
   /** Server→server only: direct (ephemeral key) or relay (through this host). */
@@ -183,14 +186,19 @@ function statusBadge(item: HistoryListItem, peers: readonly PeerSummary[]) {
   const state = historyDeliveryState(item)
   if (state) {
     return (
-      <DeliveryBadge
-        state={state}
-        friendName={historyFriendName(item, peers)}
-        error={deliveryErrorFor({
-          deliveryError: item.deliveryError,
-          mailboxError: item.mailboxError,
-        })}
-      />
+      <div className="flex flex-wrap items-center justify-end gap-1">
+        <DeliveryBadge
+          state={state}
+          friendName={historyFriendName(item, peers)}
+          error={deliveryErrorFor({
+            deliveryError: item.deliveryError,
+            mailboxError: item.mailboxError,
+          })}
+        />
+        {item.artifactDamage ? (
+          <ArtifactDamageBadge damage={item.artifactDamage} />
+        ) : null}
+      </div>
     )
   }
   return (
@@ -201,6 +209,9 @@ function statusBadge(item: HistoryListItem, peers: readonly PeerSummary[]) {
         retryAt={item.retryAt}
         recoveredByHistoryId={item.recoveredByHistoryId}
       />
+      {item.artifactDamage ? (
+        <ArtifactDamageBadge damage={item.artifactDamage} />
+      ) : null}
       {transferModeBadge(item)}
     </div>
   )

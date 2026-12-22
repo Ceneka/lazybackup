@@ -2,6 +2,7 @@ import { historyBackupConfigWith } from '@/lib/api/history-query';
 import { parseHistoryListLimit, parseHistoryListOffset } from '@/lib/api/history-params';
 import { redactHistoryEntry } from '@/lib/api/redact';
 import { deliveryErrorForHistoryRow } from '@/lib/backup/history';
+import { artifactDamageForRow } from '@/lib/backup/artifact-damage';
 import { db } from '@/lib/db';
 import { backupConfigs, backupHistory, servers } from '@/lib/db/schema';
 import { zonedDayRange } from '@/lib/backup/local-date';
@@ -140,6 +141,7 @@ export async function GET(request: NextRequest) {
         const deliveryError = deliveryErrorForHistoryRow(deliveryRow, deliveryState);
         return {
           ...redactHistoryEntry(row as unknown as Record<string, unknown>),
+          artifactDamage: artifactDamageForRow(row),
           deliveryState,
           deliveryError,
           // Legacy key the UI still reads; same reason.

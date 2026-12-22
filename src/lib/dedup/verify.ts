@@ -100,6 +100,12 @@ export type VerifyChunkStoreOptions = {
   /** Read every pack once and verify its hash and every chunk blob. */
   readData?: boolean;
   /**
+   * Pack ids whose bytes are read even when `readData` is off: packs an earlier
+   * check found damaged. Listings cannot tell a corrupt pack of the right size
+   * from a healthy one, so without this a quick check would report them as fine.
+   */
+  recheckPacks?: readonly string[];
+  /**
    * Manifests expected to exist at the destination (rel path → sha256), e.g.
    * from the run history (`artifactSha256`). Missing or mismatched manifests
    * are errors; other manifests present at the destination are still verified.
@@ -725,19 +731,23 @@ export async function verifyChunkStore(
   }
 
   // --- Deep check: read every pack once and verify its bytes and blobs. ---
-  if (readData) {
+  const recheck = new Set(options.recheckPacks ?? []);
+  const dataPacks = readData
+    ? sortedPacks
+    : sortedPacks.filter((pack) => recheck.has(pack.name));
+  if (dataPacks.length > 0) {
     const packConcurrency = Math.max(
       1,
       Math.floor(options.concurrency ?? PACK_READ_CONCURRENCY)
     );
-    const totalPackBytes = sortedPacks.reduce((sum, pack) => sum + pack.size, 0);
+    const totalPackBytes = dataPacks.reduce((sum, pack) => sum + pack.size, 0);
     let dataPacksDone = 0;
     let dataBytesDone = 0;
     const emitData = (): void => {
       options.onProgress?.({
         phase: 'data',
         packsDone: dataPacksDone,
-        packsTotal: sortedPacks.length,
+        packsTotal: dataPacks.length,
         bytesDone: dataBytesDone,
         bytesTotal: totalPackBytes,
       });
@@ -803,7 +813,7 @@ export async function verifyChunkStore(
     };
 
     await mapWithConcurrency(
-      sortedPacks,
+      dataPacks,
       packConcurrency,
       async (pack: StoreObjectInfo): Promise<void> => {
         try {

@@ -29,7 +29,14 @@ import {
 } from '@/lib/auth/permissions'
 import { writeAuditLog, type AuditActor } from '@/lib/auth/audit'
 import { attachLastValidation, validateBackupConfig } from '@/lib/backup/validate'
-import { verifyBackupDedup } from '@/lib/backup/dedup-verify'
+import { artifactDamageForRow } from '@/lib/backup/artifact-damage'
+import {
+  VERIFY_TRIGGER_MCP,
+  loadVerifyConfig,
+  startRepairJob,
+  startVerifyJob,
+  getVerifyRunView,
+} from '@/lib/backup/verify-runs'
 import {
   previewRetention,
   retentionPolicyFromConfig,
@@ -638,6 +645,7 @@ export async function listHistoryOp(
   return jsonResult(
     rows.map((row) => ({
       ...row,
+      artifactDamage: artifactDamageForRow(row),
       deliveryState: deliveryStateForHistoryRow({
         ...row,
         trackedObjectKeys: trackedByHistory.get(row.id),
@@ -663,6 +671,7 @@ export async function getHistoryOp(_ctx: McpOpsContext, id: string) {
       : new Map<string, string[]>()
   return jsonResult({
     ...row,
+    artifactDamage: artifactDamageForRow(row),
     deliveryState: deliveryStateForHistoryRow({
       ...row,
       trackedObjectKeys: trackedByHistory.get(row.id),
@@ -1033,29 +1042,82 @@ export async function validateBackupOp(_ctx: McpOpsContext, id: string) {
   })
 }
 
-/** Verify a backup's deduplicated chunk store; allowed for read_only tokens. */
+/**
+ * Verify a backup's deduplicated chunk store as an async job. Allowed for
+ * read_only tokens; deep (`readData`) checks read every pack, so read_only
+ * tokens are refused those (they can still run quick checks). Waits by default;
+ * `wait=false` returns `{ verifyId, status: 'running' }`.
+ */
 export async function verifyBackupOp(
-  _ctx: McpOpsContext,
+  ctx: McpOpsContext,
   id: string,
-  readData = false
+  readData = false,
+  wait = true
 ) {
-  const config = await db.query.backupConfigs.findFirst({
-    where: eq(backupConfigs.id, id),
-    with: {
-      destinationServer: true,
-      destinationS3Profile: true,
-      destinationPeer: true,
-    },
-  })
+  if (readData && ctx.canWrite === false) {
+    return errorResult(
+      `${READ_ONLY_DENIED} Deep verification reads every pack and can cost egress; use a token without read_only (or a browser session), or run a quick check (readData=false).`
+    )
+  }
+  const config = await loadVerifyConfig(id)
   if (!config) return errorResult(`Backup not found: ${id}`)
   try {
-    const result = await verifyBackupDedup(config, { readData })
-    return jsonResult(result)
+    const job = await startVerifyJob({
+      config,
+      readData,
+      triggeredBy: VERIFY_TRIGGER_MCP,
+      manual: true,
+    })
+    if (!wait) {
+      return jsonResult({ verifyId: job.id, status: 'running' })
+    }
+    const row = await job.done
+    return jsonResult(row)
   } catch (error) {
     return errorResult(
       error instanceof Error ? error.message : 'Failed to verify deduplicated storage'
     )
   }
+}
+
+/** Get one verification/repair run (full row, live progress while running). */
+export async function getVerificationOp(_ctx: McpOpsContext, id: string) {
+  const view = await getVerifyRunView(id)
+  if (!view) return errorResult(`Verification not found: ${id}`)
+  return jsonResult(view)
+}
+
+/**
+ * Repair the damage found by the latest finished verification. Write tool:
+ * requires confirm=true and logs an audit row. Waits by default like
+ * verify_backup; `wait=false` returns `{ verifyId, status: 'running' }`.
+ */
+export async function repairBackupOp(
+  ctx: McpOpsContext,
+  id: string,
+  confirm: boolean,
+  wait = true
+) {
+  if (!confirm) {
+    return errorResult('Refusing to repair: pass confirm=true to proceed')
+  }
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'repair_backup', id, async () => {
+    const config = await loadVerifyConfig(id)
+    if (!config) throw new Error(`Backup not found: ${id}`)
+    const job = await startRepairJob({
+      config,
+      triggeredBy: VERIFY_TRIGGER_MCP,
+    })
+    if (!wait) {
+      return jsonResult({ verifyId: job.id, status: 'running' })
+    }
+    const row = await job.done
+    return jsonResult(row)
+  }).catch((error) =>
+    errorResult(error instanceof Error ? error.message : 'Failed to repair storage')
+  )
 }
 
 /** Operator safety posture; allowed for read_only tokens. */

@@ -263,6 +263,38 @@ export const backupHistory = sqliteTable('backup_history', {
   retryAttempt: integer('retry_attempt'),
   /** Successful history row that recovered this failed attempt. */
   recoveredByHistoryId: text('recovered_by_history_id'),
+  /**
+   * JSON `{ missingChunks, damagedChunks, verifyRunId, detectedAt }` when the
+   * latest verification found this run's manifest not restorable; null = no
+   * known damage. Synced by verify/repair jobs.
+   */
+  artifactDamage: text('artifact_damage'),
+});
+
+/**
+ * Verification and repair jobs for deduplicated destinations. Written
+ * `running` at start and always finished in a `finally` path. `waiting` is
+ * used by Bro Space object checks (Part D): such rows survive restarts.
+ */
+export const verifyRuns = sqliteTable('verify_runs', {
+  id: text('id').primaryKey().notNull(),
+  configId: text('config_id')
+    .notNull()
+    .references(() => backupConfigs.id, { onDelete: 'cascade' }),
+  kind: text('kind', { enum: ['verify', 'repair'] }).notNull(),
+  readData: integer('read_data', { mode: 'boolean' }).notNull().default(false),
+  startTime: integer('start_time', { mode: 'timestamp' }).notNull(),
+  endTime: integer('end_time', { mode: 'timestamp' }),
+  status: text('status', {
+    enum: ['running', 'waiting', 'ok', 'problems', 'failed'],
+  }).notNull(),
+  /** JSON result: verify payload, or `{ repair, verify }` for repairs. */
+  result: text('result'),
+  errorMessage: text('error_message'),
+  /** Same 512 KiB cap as backup history (tail kept). */
+  logOutput: text('log_output'),
+  /** `session`, `mcp`, token name, `schedule`, or `after-run`. */
+  triggeredBy: text('triggered_by'),
 });
 
 /**
@@ -611,6 +643,7 @@ export const backupConfigsRelations = relations(backupConfigs, ({ one, many }) =
   }),
   backupHistory: many(backupHistory),
   restoreRuns: many(restoreRuns),
+  verifyRuns: many(verifyRuns),
 }));
 
 export const peersRelations = relations(peers, ({ many }) => ({
@@ -649,5 +682,12 @@ export const restoreRunsRelations = relations(restoreRuns, ({ one }) => ({
   backupHistory: one(backupHistory, {
     fields: [restoreRuns.historyId],
     references: [backupHistory.id],
+  }),
+}));
+
+export const verifyRunsRelations = relations(verifyRuns, ({ one }) => ({
+  backupConfig: one(backupConfigs, {
+    fields: [verifyRuns.configId],
+    references: [backupConfigs.id],
   }),
 }));

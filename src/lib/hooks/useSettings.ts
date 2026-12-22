@@ -19,6 +19,8 @@ const SETTING_LABELS: Record<string, string> = {
   runMissedBackupsAfterStartup: "Run missed backups after startup",
   historyRetentionDays: "History retention (days)",
   historyKeepPerBackup: "History kept per backup",
+  dedupVerifyIntervalDays: "Quick storage check interval (days)",
+  dedupDeepVerifyIntervalDays: "Deep storage check interval (days)",
   maxConcurrentRuns: "Maximum concurrent backups",
   scheduledRunRetries: "Scheduled run retries",
   defaultSshKeyPath: "Default SSH key path",
