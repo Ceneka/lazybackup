@@ -36,6 +36,20 @@ export type StoreObjectInfo = {
   name: string;
   size: number;
   mtimeMs: number;
+  /** S3 ETag as listed (quotes kept); absent for local/SSH/peer listings. */
+  etag?: string;
+  /** Inode number (SSH manifest listings); a rename onto the name changes it. */
+  inode?: number;
+};
+
+/** What chunk GC needs from one manifest (see `readManifestLiveChunkIds`). */
+export type ManifestLiveChunkIds = {
+  /** Byte size of the manifest. */
+  manifestSize: number;
+  /** Concatenated 32-byte chunk ids to keep alive (empty when the manifest's `store` is elsewhere). */
+  ids: Uint8Array;
+  /** Manifest JSON bytes parsed by this call (0 when served from a local cache). */
+  parsedBytes: number;
 };
 
 export type ChunkStore = {
@@ -59,6 +73,11 @@ export type ChunkStore = {
   ): Promise<Uint8Array[]>;
   deletePacks(packIds: string[], signal?: AbortSignal): Promise<void>;
   deleteIndexes(names: string[], signal?: AbortSignal): Promise<void>;
+  /**
+   * Optional (index cache): drop the locally cached copy of `name` when the
+   * last read was served from it. True means "re-read it from the store".
+   */
+  evictCachedIndex?(name: string): Promise<boolean>;
   /** Optional pre-filter: drop packs that must not be deleted right now (e.g. open recall). */
   filterDeletablePackIds?(
     packIds: string[],
@@ -74,6 +93,20 @@ export type ChunkStore = {
   readManifest(relPath: string, signal?: AbortSignal): Promise<Uint8Array>;
   /** Relative manifest paths at depth 1 and 2, excluding the chunk store dir. */
   listManifests(signal?: AbortSignal): Promise<string[]>;
+  /**
+   * Optional: the same manifests as `listManifests` with size/mtime (and ETag
+   * on S3, inode on SSH), `name` being the rel path. Size 0 means unknown.
+   */
+  listManifestInfos?(signal?: AbortSignal): Promise<StoreObjectInfo[]>;
+  /**
+   * Optional (manifest cache): the chunk ids one manifest keeps alive, read
+   * and validated exactly like `parseChunkManifest` + `manifestStoreResolvesToStore`
+   * would, possibly from a local cache entry instead of the store.
+   */
+  readManifestLiveChunkIds?(
+    relPath: string,
+    signal?: AbortSignal
+  ): Promise<ManifestLiveChunkIds>;
   /** Remove stale temp objects. Returns the number removed. */
   sweepTemp(olderThanMs: number, signal?: AbortSignal): Promise<number>;
   /** Release cached clients / resources. Idempotent. */
@@ -144,6 +177,31 @@ function isNodeMissingError(error: unknown): boolean {
     error !== null &&
     (error as NodeJS.ErrnoException).code === 'ENOENT'
   );
+}
+
+
+/** Best-effort fsync of a directory after a rename (durability across power loss). */
+async function syncDirectory(dirPath: string): Promise<void> {
+  try {
+    const handle = await fs.open(dirPath, 'r');
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (
+      code !== 'EINVAL' &&
+      code !== 'ENOTSUP' &&
+      code !== 'EISDIR' &&
+      code !== 'EPERM' &&
+      code !== 'EACCES' &&
+      code !== 'EROFS'
+    ) {
+      throw error;
+    }
+  }
 }
 
 function randomTempName(): string {
@@ -309,6 +367,7 @@ export class LocalChunkStore implements ChunkStore {
       signal?.throwIfAborted();
       await fs.rename(tempPath, finalPath);
       tempCreated = false;
+      await syncDirectory(this.packsDir);
     } catch (error) {
       if (tempCreated) await fs.unlink(tempPath).catch(() => {});
       throw error;
@@ -334,6 +393,7 @@ export class LocalChunkStore implements ChunkStore {
       signal?.throwIfAborted();
       await fs.rename(tempPath, finalPath);
       tempCreated = false;
+      await syncDirectory(this.indexDir);
     } catch (error) {
       if (tempCreated) await fs.unlink(tempPath).catch(() => {});
       throw error;
@@ -447,6 +507,7 @@ export class LocalChunkStore implements ChunkStore {
       signal?.throwIfAborted();
       await fs.rename(tempPath, finalPath);
       tempCreated = false;
+      await syncDirectory(dir);
     } catch (error) {
       if (tempCreated) await fs.unlink(tempPath).catch(() => {});
       throw error;

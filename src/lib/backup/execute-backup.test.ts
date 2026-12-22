@@ -46,7 +46,7 @@ mock.module('./history', () => ({
   updateBackupHistoryFailure: updateFailure,
 }));
 
-const { executeBackup, shouldRunLifecycleCommands, lifecycleHookSkipReason } = await import(
+const { executeBackup, shouldRunLifecycleCommands, lifecycleHookSkipReason, diskPreflightDeps } = await import(
   `./index.ts?real=${Date.now()}`
 );
 import type { BackupConfigWithEndpoints } from './index';
@@ -363,6 +363,69 @@ describe('executeBackup', () => {
 
     // No version folder (nor copied source files) is created before the abort.
     expect(await fs.readdir(destRoot).catch(() => [])).toEqual([]);
+  });
+
+  describe('disk preflight', () => {
+    const GIB = 1024 * 1024 * 1024;
+    const prevMode = process.env.DISK_PREFLIGHT;
+    afterEach(() => {
+      delete diskPreflightDeps.statfn;
+      delete diskPreflightDeps.devfn;
+      delete diskPreflightDeps.lastRunSizes;
+      if (prevMode === undefined) delete process.env.DISK_PREFLIGHT;
+      else process.env.DISK_PREFLIGHT = prevMode;
+    });
+
+    function tightDiskConfig(marker: string) {
+      // Encrypted path → local: the archive is staged in the temp dir and the
+      // ciphertext lands at the destination (same disk here: 20 GiB together).
+      diskPreflightDeps.statfn = async () => ({ bavail: GIB, bsize: 1, blocks: 100 * GIB });
+      diskPreflightDeps.devfn = async () => 1;
+      diskPreflightDeps.lastRunSizes = async () => ({
+        totalSize: 10 * GIB,
+        transferredSize: 10 * GIB,
+        artifactSize: 10 * GIB,
+        artifactPath: path.join(tmpRoot, 'disk-dest', 'src.tar.gz.age'),
+      });
+      return baseLocalConfig({
+        sourcePath: path.join(tmpRoot, 'disk-src'),
+        destinationPath: path.join(tmpRoot, 'disk-dest'),
+        enableEncryption: true,
+        preBackupCommands: `touch ${JSON.stringify(marker)}\nexit 1`,
+      });
+    }
+
+    test('aborts before pre-backup commands when the archive cannot fit', async () => {
+      delete process.env.DISK_PREFLIGHT;
+      const marker = path.join(tmpRoot, 'disk-pre-ran.txt');
+      await expect(executeBackup(tightDiskConfig(marker), 'hist-disk-abort')).rejects.toThrow(
+        /^Not enough disk space to start this run: /
+      );
+
+      expect(await fs.stat(marker).then(() => true).catch(() => false)).toBe(false);
+      expect(updateSuccess).not.toHaveBeenCalled();
+      expect(updateFailure).toHaveBeenCalledTimes(1);
+      const [historyId, message, options] = updateFailure.mock.calls[0];
+      expect(historyId).toBe('hist-disk-abort');
+      expect(String(message)).toContain('has 1 GB free');
+      expect(String(message)).toContain('need 20 GB together');
+      expect(String(message)).toContain('DISK_PREFLIGHT=warn');
+      // One message: no redundant `Low disk space:` line in the log.
+      expect(options?.logOutput ?? '').not.toContain('Low disk space:');
+      expect(await fs.readdir(path.join(tmpRoot, 'disk-dest')).catch(() => [])).toEqual([]);
+    });
+
+    test('DISK_PREFLIGHT=warn only warns and lets the run start', async () => {
+      process.env.DISK_PREFLIGHT = 'warn';
+      const marker = path.join(tmpRoot, 'disk-pre-warn.txt');
+      await expect(executeBackup(tightDiskConfig(marker), 'hist-disk-warn')).rejects.toThrow(
+        /Pre-backup/i
+      );
+
+      expect(await fs.stat(marker).then(() => true).catch(() => false)).toBe(true);
+      const options = updateFailure.mock.calls[0][2];
+      expect(options?.logOutput).toContain('Low disk space:');
+    });
   });
 
   test('pre-backup commands after a failure still run for cleanup', async () => {

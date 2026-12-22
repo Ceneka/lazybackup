@@ -47,6 +47,11 @@ const reportSchema = z.object({
     .optional()
     .nullable()
     .transform((value) => value?.slice(0, 64) ?? null),
+  // Optional capabilities (e.g. ['object-check']); absent clears the stored list.
+  features: z
+    .array(z.string().trim().min(1).max(64))
+    .max(16)
+    .optional(),
 });
 
 export async function GET(request: NextRequest) {
@@ -95,6 +100,7 @@ export async function POST(request: NextRequest) {
       lastSyncAt: parsed.lastSyncAt ? new Date(parsed.lastSyncAt) : undefined,
       lastError: parsed.lastError,
       appVersion: parsed.appVersion,
+      features: parsed.features ?? null,
     });
     return NextResponse.json({
       ok: true,

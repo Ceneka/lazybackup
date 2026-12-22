@@ -5,7 +5,7 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import * as schema from '@/lib/db/schema';
-import { backupHistory, restoreRuns } from '@/lib/db/schema';
+import { backupHistory, restoreRuns, verifyRuns } from '@/lib/db/schema';
 import { sql } from 'drizzle-orm';
 import { runMaintenancePass, type MaintenanceDatabase } from './history-janitor';
 import { LOG_OUTPUT_TRIM_CHARS } from './plan';
@@ -62,6 +62,19 @@ async function makeDb(): Promise<TestDb> {
       start_time INTEGER NOT NULL,
       end_time INTEGER,
       status TEXT NOT NULL,
+      error_message TEXT,
+      log_output TEXT,
+      triggered_by TEXT
+    );
+    CREATE TABLE verify_runs (
+      id TEXT PRIMARY KEY NOT NULL,
+      config_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      read_data INTEGER NOT NULL DEFAULT 0,
+      start_time INTEGER NOT NULL,
+      end_time INTEGER,
+      status TEXT NOT NULL,
+      result TEXT,
       error_message TEXT,
       log_output TEXT,
       triggered_by TEXT
@@ -144,6 +157,39 @@ async function insertRestoreRun(
   `)
 }
 
+async function insertVerifyRun(
+  database: MaintenanceDatabase,
+  values: {
+    id: string;
+    configId: string;
+    kind?: 'verify' | 'repair';
+    readData?: boolean;
+    status?: 'running' | 'waiting' | 'ok' | 'problems' | 'failed';
+    daysOld?: number;
+  }
+) {
+  const startTime = daysAgo(values.daysOld ?? 10);
+  const startSeconds = Math.floor(startTime.getTime() / 1000);
+  const endSeconds =
+    values.status === 'running' || values.status === 'waiting' ? null : startSeconds + 30;
+  await database.run(sql`
+    insert into verify_runs (
+      id, config_id, kind, read_data, start_time, end_time, status
+    ) values (
+      ${values.id}, ${values.configId}, ${values.kind ?? 'verify'},
+      ${values.readData ? 1 : 0}, ${startSeconds}, ${endSeconds},
+      ${values.status ?? 'ok'}
+    )
+  `);
+}
+
+async function remainingVerifyIds(database: MaintenanceDatabase): Promise<string[]> {
+  const rows = await database
+    .select({ id: verifyRuns.id })
+    .from(verifyRuns);
+  return rows.map((row) => row.id).sort();
+}
+
 async function remainingIds(database: MaintenanceDatabase): Promise<string[]> {
   const rows = await database.select({ id: backupHistory.id }).from(backupHistory);
   return rows.map((row) => row.id).sort();
@@ -155,7 +201,7 @@ async function remainingRestoreIds(database: MaintenanceDatabase): Promise<strin
 }
 
 function pass(database: MaintenanceDatabase, retention: { retentionDays: number; keepPerBackup: number }) {
-  return runMaintenancePass({ database, now: NOW, retention, vacuum: false, dedupCatalogDir: null });
+  return runMaintenancePass({ database, now: NOW, retention, vacuum: false, dedupCatalogDir: null, dedupIndexCacheDir: null });
 }
 
 describe('runMaintenancePass - history pruning safety', () => {
@@ -298,7 +344,7 @@ describe('runMaintenancePass - history pruning safety', () => {
     await insertHistory(database, { id: 'newer', configId: 'cfg-1', daysOld: 5 });
     await insertHistory(database, { id: 'fresh', configId: 'cfg-1', daysOld: 1 });
 
-    const result = await runMaintenancePass({ database, now: NOW, vacuum: false, dedupCatalogDir: null });
+    const result = await runMaintenancePass({ database, now: NOW, vacuum: false, dedupCatalogDir: null, dedupIndexCacheDir: null });
 
     expect(result.retentionDays).toBe(10);
     expect(result.keepPerBackup).toBe(1);
@@ -499,15 +545,95 @@ describe('runMaintenancePass - audit log', () => {
 });
 
 
+describe('runMaintenancePass - verify runs', () => {
+  test('keeps newest 20 finished rows plus latest verify and latest deep verify', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    for (let index = 0; index < 22; index += 1) {
+      await insertVerifyRun(database, {
+        id: `r-${String(index).padStart(2, '0')}`,
+        configId: 'cfg-1',
+        kind: 'repair',
+        daysOld: 100 - index,
+      });
+    }
+    // Older than the top 20 but still the latest finished verify and deep verify.
+    await insertVerifyRun(database, {
+      id: 'verify-old',
+      configId: 'cfg-1',
+      kind: 'verify',
+      daysOld: 300,
+    });
+    await insertVerifyRun(database, {
+      id: 'deep-old',
+      configId: 'cfg-1',
+      kind: 'verify',
+      readData: true,
+      daysOld: 400,
+    });
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+    expect(result.deletedVerifyRuns).toBe(2);
+    const remaining = await remainingVerifyIds(database);
+    expect(remaining).toContain('deep-old');
+    expect(remaining).toContain('verify-old');
+    expect(remaining).toContain('r-21');
+    expect(remaining).not.toContain('r-01');
+    expect(remaining).not.toContain('r-00');
+    expect(remaining).toHaveLength(22);
+  });
+
+  test('never deletes running or waiting rows', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    await insertVerifyRun(database, {
+      id: 'running',
+      configId: 'cfg-1',
+      status: 'running',
+      daysOld: 400,
+    });
+    await insertVerifyRun(database, {
+      id: 'waiting',
+      configId: 'cfg-1',
+      status: 'waiting',
+      daysOld: 400,
+    });
+    for (let index = 0; index < 22; index += 1) {
+      await insertVerifyRun(database, {
+        id: `v-${String(index).padStart(2, '0')}`,
+        configId: 'cfg-1',
+        daysOld: 100 - index,
+      });
+    }
+
+    const result = await pass(database, { retentionDays: 0, keepPerBackup: 0 });
+    const remaining = await remainingVerifyIds(database);
+    expect(remaining).toContain('running');
+    expect(remaining).toContain('waiting');
+    expect(result.deletedVerifyRuns).toBe(2);
+  });
+});
+
 describe('runMaintenancePass - orphan dedup catalogs', () => {
   test('removes catalogs whose config id no longer exists and keeps live ones', async () => {
     const { database, dir } = await makeDb();
     await insertConfig(database, 'cfg-keep');
     const catalogDir = path.join(dir, 'cache', 'dedup-catalog');
     await fs.mkdir(path.join(catalogDir, 'nested.json.gz'), { recursive: true });
-    await fs.writeFile(path.join(catalogDir, 'cfg-keep.json.gz'), 'keep');
-    await fs.writeFile(path.join(catalogDir, 'cfg-gone.json.gz'), 'orphan');
+    await fs.mkdir(path.join(catalogDir, 'nested.ndjson.gz'), { recursive: true });
+    await fs.writeFile(path.join(catalogDir, 'cfg-keep.ndjson.gz'), 'keep');
+    await fs.writeFile(path.join(catalogDir, 'cfg-keep.json.gz'), 'keep legacy');
+    await fs.writeFile(path.join(catalogDir, 'cfg-gone.ndjson.gz'), 'orphan');
+    await fs.writeFile(path.join(catalogDir, 'cfg-gone-legacy.json.gz'), 'orphan legacy');
     await fs.writeFile(path.join(catalogDir, 'notes.txt'), 'unrelated');
+    // Temp files of interrupted writes: swept after 1 h, fresh ones kept.
+    const staleTemp = '.cfg-keep.ndjson.gz.0123456789ab.tmp';
+    const freshTemp = '.cfg-keep.ndjson.gz.ba9876543210.tmp';
+    await fs.writeFile(path.join(catalogDir, staleTemp), 'partial');
+    await fs.writeFile(path.join(catalogDir, freshTemp), 'partial');
+    const twoHoursAgo = new Date(NOW.getTime() - 2 * 60 * 60 * 1000);
+    await fs.utimes(path.join(catalogDir, staleTemp), twoHoursAgo, twoHoursAgo);
+    await fs.utimes(path.join(catalogDir, freshTemp), NOW, NOW);
 
     const result = await runMaintenancePass({
       database,
@@ -515,12 +641,16 @@ describe('runMaintenancePass - orphan dedup catalogs', () => {
       vacuum: false,
       retention: { retentionDays: 0, keepPerBackup: 0 },
       dedupCatalogDir: catalogDir,
+      dedupIndexCacheDir: null,
     });
 
-    expect(result.deletedDedupCatalogs).toBe(1);
+    expect(result.deletedDedupCatalogs).toBe(3);
     expect((await fs.readdir(catalogDir)).sort()).toEqual([
+      '.cfg-keep.ndjson.gz.ba9876543210.tmp',
       'cfg-keep.json.gz',
+      'cfg-keep.ndjson.gz',
       'nested.json.gz',
+      'nested.ndjson.gz',
       'notes.txt',
     ]);
   });
@@ -533,7 +663,82 @@ describe('runMaintenancePass - orphan dedup catalogs', () => {
       vacuum: false,
       retention: { retentionDays: 0, keepPerBackup: 0 },
       dedupCatalogDir: path.join(dir, 'missing'),
+      dedupIndexCacheDir: null,
     });
     expect(result.deletedDedupCatalogs).toBe(0);
+  });
+});
+
+describe('runMaintenancePass - dedup index cache', () => {
+  const HASH_A = 'a'.repeat(64);
+  const HASH_B = 'b'.repeat(64);
+
+  async function makeCacheDir(root: string, configId: string, hash: string, lastUsed: Date) {
+    const dir = path.join(root, configId, hash);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, `${'c'.repeat(64)}.idx~10~tok`), 'x'.repeat(10));
+    // Manifest chunk-id entries live in a subdir and age out with the destination dir.
+    await fs.mkdir(path.join(dir, 'manifests'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'manifests', `${'d'.repeat(40)}~10~${'e'.repeat(20)}`), 'x');
+    const marker = path.join(dir, '.last-used');
+    await fs.writeFile(marker, '');
+    await fs.utimes(marker, lastUsed, lastUsed);
+    return dir;
+  }
+
+  test('removes orphan config dirs and destination dirs idle for more than 30 days', async () => {
+    const { database, dir } = await makeDb();
+    await insertConfig(database, 'cfg-live');
+    const root = path.join(dir, 'cache', 'dedup-index');
+    await makeCacheDir(root, 'cfg-live', HASH_A, new Date(NOW.getTime() - 2 * DAY_MS));
+    await makeCacheDir(root, 'cfg-live', HASH_B, new Date(NOW.getTime() - 31 * DAY_MS));
+    await makeCacheDir(root, 'cfg-gone', HASH_A, new Date(NOW.getTime() - DAY_MS));
+
+    const result = await runMaintenancePass({
+      database,
+      now: NOW,
+      vacuum: false,
+      retention: { retentionDays: 0, keepPerBackup: 0 },
+      dedupCatalogDir: null,
+      dedupIndexCacheDir: root,
+    });
+
+    expect(result.deletedDedupIndexCaches).toBe(2);
+    expect(await fs.readdir(root)).toEqual(['cfg-live']);
+    expect(await fs.readdir(path.join(root, 'cfg-live'))).toEqual([HASH_A]);
+    expect(await fs.readdir(path.join(root, 'cfg-live', HASH_A, 'manifests'))).toHaveLength(1);
+  });
+
+  test('DEDUP_INDEX_CACHE=off removes every cache dir; a missing root is a no-op', async () => {
+    const { database, dir } = await makeDb();
+    await insertConfig(database, 'cfg-live');
+    const root = path.join(dir, 'cache', 'dedup-index');
+    await makeCacheDir(root, 'cfg-live', HASH_A, NOW);
+    const previous = process.env.DEDUP_INDEX_CACHE;
+    process.env.DEDUP_INDEX_CACHE = 'off';
+    try {
+      const result = await runMaintenancePass({
+        database,
+        now: NOW,
+        vacuum: false,
+        retention: { retentionDays: 0, keepPerBackup: 0 },
+        dedupCatalogDir: null,
+        dedupIndexCacheDir: root,
+      });
+      expect(result.deletedDedupIndexCaches).toBe(1);
+      expect(await fs.readdir(root)).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.DEDUP_INDEX_CACHE;
+      else process.env.DEDUP_INDEX_CACHE = previous;
+    }
+    const missing = await runMaintenancePass({
+      database,
+      now: NOW,
+      vacuum: false,
+      retention: { retentionDays: 0, keepPerBackup: 0 },
+      dedupCatalogDir: null,
+      dedupIndexCacheDir: path.join(dir, 'missing'),
+    });
+    expect(missing.deletedDedupIndexCaches).toBe(0);
   });
 });

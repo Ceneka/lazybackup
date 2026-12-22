@@ -4,7 +4,9 @@ import { and, asc, desc, eq, inArray, isNotNull } from 'drizzle-orm';
 import {
   assertCanStartBackup,
   findActiveRunningEntry,
+  getActiveStoreRepair,
   LinkedCopyRunningError,
+  StoreRepairRunningError,
   withBackupStartLock,
 } from './concurrent-run';
 import { createBackupHistoryEntry, updateBackupHistoryFailure } from './history';
@@ -235,6 +237,12 @@ export async function prepareLinkedCopyRun(
   // cannot start, and once the copy's running row exists the parent's own
   // `assertLinkedCopiesIdle` refuses. (Copy execution continues after release.)
   const historyEntry = await withBackupStartLock(parent.id, async () => {
+    // A store repair of the parent is exclusive: the copy reads the parent's
+    // destination output while repair retires damaged indexes/uploads salvage.
+    const parentRepair = getActiveStoreRepair(parent.id);
+    if (parentRepair) {
+      throw new StoreRepairRunningError(parentRepair.repairId);
+    }
     await assertParentNotRunning(parent);
     return withBackupStartLock(copy.id, async () => {
       await assertCanStartBackup(copy.id);
@@ -254,6 +262,8 @@ export async function prepareLinkedCopyRun(
         id: parentRun.id,
         artifactPath: parentRun.artifactPath!,
         artifactSha256: parentRun.artifactSha256,
+        totalSize: parentRun.totalSize,
+        artifactSize: parentRun.artifactSize,
       },
     },
     historyId: historyEntry.id,

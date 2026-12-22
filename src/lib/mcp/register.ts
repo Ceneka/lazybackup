@@ -199,6 +199,41 @@ export function registerLazyBackupTools(
   )
 
   server.registerTool(
+    'verify_backup',
+    {
+      title: 'Verify deduplicated storage',
+      description:
+        'Read-only: start an asynchronous verification job for the deduplicated chunk store of a backup (manifests, indexes, pack sizes, every chunk resolves; readData=true reads every pack once and verifies its sha256 and every chunk blob). Quick checks are allowed for read_only tokens; deep checks are refused for read_only tokens. Waits by default; pass wait=false to return {verifyId, status:"running"} and follow GET /api/verifications/:id.',
+      inputSchema: z.object({
+        id: z.string().describe('Backup config id'),
+        readData: z
+          .boolean()
+          .optional()
+          .describe('Read every pack once and verify pack hashes and chunk blobs (slow; not for read_only tokens)'),
+        wait: z
+          .boolean()
+          .optional()
+          .describe('Wait for the verification to finish (default true). false returns {verifyId, status:"running"}.'),
+      }),
+    },
+    async ({ id, readData, wait }) =>
+      ops.verifyBackupOp(c, id, readData ?? false, wait !== false)
+  )
+
+  server.registerTool(
+    'get_verification',
+    {
+      title: 'Get verification',
+      description:
+        'Read-only: get one verification or repair run by verifyId, including its log, parsed result and live progress while running. Allowed for read_only tokens.',
+      inputSchema: z.object({
+        id: z.string().describe('Verification run id (verifyId)'),
+      }),
+    },
+    async ({ id }) => ops.getVerificationOp(c, id)
+  )
+
+  server.registerTool(
     'list_history',
     {
       title: 'List history',
@@ -349,6 +384,25 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
         }),
       },
       async ({ id, enabled }) => ops.toggleBackupOp(c, id, enabled)
+    )
+
+    server.registerTool(
+      'repair_backup',
+      {
+        title: 'Repair deduplicated storage',
+        description:
+          'Write tool: repair the damage found by the latest finished verification of a backup (re-verify candidates, salvage healthy chunks into fresh packs, retire damaged indexes so the next backup uploads missing chunks again). Requires confirm=true. Waits by default; pass wait=false to return {verifyId, status:"running"}.',
+        inputSchema: z.object({
+          id: z.string().describe('Backup config id'),
+          confirm: z.boolean().describe('Must be true to repair'),
+          wait: z
+            .boolean()
+            .optional()
+            .describe('Wait for the repair to finish (default true). false returns {verifyId, status:"running"}.'),
+        }),
+      },
+      async ({ id, confirm, wait }) =>
+        ops.repairBackupOp(c, id, confirm, wait !== false)
     )
 
     server.registerTool(

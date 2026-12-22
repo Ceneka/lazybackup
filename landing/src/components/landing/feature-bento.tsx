@@ -56,20 +56,36 @@ function Check({ ok = true, label, detail }: { ok?: boolean; label: string; deta
 
 const also = [
   {
+    title: "Schedules",
+    desc: "Cron in your timezone, a shared run queue, automatic retries, and Pause / Resume from the card menu.",
+  },
+  {
+    title: "Retention",
+    desc: "Keep the newest N versions, one per day / week / month (GFS), or files by age. Preview what would be deleted first.",
+  },
+  {
+    title: "Alerts & pings",
+    desc: "Failure and overdue webhooks with presets for Discord, ntfy, Slack, Telegram, Gotify and Uptime Kuma. Healthchecks-style success pings.",
+  },
+  {
     title: "Status posture",
     desc: "A checklist of what's weak on this instance: no password, unexported keys, overdue schedules, password-only SSH.",
   },
   {
-    title: "Pause / Resume",
-    desc: "Stop a schedule from the card menu without opening the form. Validation results stay.",
+    title: "Bandwidth limit",
+    desc: "A per-backup cap so a run does not fill your uplink. Restores are never throttled.",
   },
   {
-    title: "Versioning & retention",
-    desc: "Timestamped folders with keep-N, or age-based file retention. Local and SSH versions hard-link unchanged files.",
+    title: "Cancel & time limits",
+    desc: "Stop a run from History, or abort runs that take longer than a limit you set.",
   },
   {
-    title: "Restore anywhere",
-    desc: "Paths, volumes, databases, and Git mirrors back onto the same host or a different one.",
+    title: "Prometheus metrics",
+    desc: "Last run, failures, overdue backups, sizes and free disk at /api/metrics.",
+  },
+  {
+    title: "Backup commands",
+    desc: "Run commands before a backup, after it lands, or when it fails, on the source host.",
   },
   {
     title: "Passkeys & app password",
@@ -78,14 +94,6 @@ const also = [
   {
     title: "Instance meta-backup",
     desc: "Back up LazyBackup itself: SQLite, age vault, and SSH keys, passphrase-wrapped. Can go to a Bro friend.",
-  },
-  {
-    title: "Pre-backup commands",
-    desc: "Run a command on the source first, like flushing a cache or stopping a worker.",
-  },
-  {
-    title: "Success pings",
-    desc: "Healthchecks-style pings after each good run, so silence itself raises an alarm.",
   },
 ] as const;
 
@@ -101,94 +109,73 @@ export function FeatureBento() {
             The boring parts, done properly.
           </h2>
           <p className="mt-4 text-lg leading-relaxed text-slate-400">
-            Checks before it runs, real errors when it fails, encryption you
-            hold the keys to, and an API your agents can use.
+            Streaming dedup, checks before it runs, restores that verify
+            first, encryption you hold the keys to, and an API your agents can
+            use.
           </p>
         </div>
 
         <div className="mt-14 grid gap-5 md:grid-cols-6">
           <Card
             className="md:col-span-3"
-            eyebrow="Validate"
-            title="Find out before 3 a.m., not at it"
+            eyebrow="Dedup"
+            title="Deduplicated, even on a small disk"
             visual={
-              <div className="rounded-xl border border-white/[0.06] bg-slate-950/70 px-4 py-2">
-                <ul className="divide-y divide-white/[0.05]">
-                  <Check label="Configuration" detail="server → this host · path · versioned" />
-                  <Check label="Cron schedule" detail="0 2 * * * → Daily at 02:00 (Europe/Madrid)" />
-                  <Check label="Source SSH" detail="deploy@prod-fra1.example.com · key auth" />
-                  <Check label="Source path on server" detail="/var/www/html exists, readable" />
-                  <Check label="Local destination" detail="/backups/prod/wordpress writable" />
-                </ul>
-                <p className="border-t border-white/[0.05] py-2 font-mono text-[11px] text-emerald-300/80">
-                  Validation passed · 5 checks · nothing transferred
-                </p>
+              <div className="rounded-xl border border-white/[0.06] bg-slate-950/70 px-4 py-3 font-mono text-[12px]">
+                <dl className="space-y-1.5">
+                  {[
+                    ["files listed", "184,302"],
+                    ["changed, read", "412"],
+                    ["new chunks stored", "61 MiB"],
+                    ["temp space", "~2 packs of 16 MiB"],
+                    ["temp archive", "none"],
+                  ].map(([k, v]) => (
+                    <div key={k} className="flex items-center justify-between gap-3">
+                      <dt className="text-slate-500">{k}</dt>
+                      <dd className="text-right text-emerald-300/90">{v}</dd>
+                    </div>
+                  ))}
+                </dl>
               </div>
             }
           >
-            One click probes SSH, paths, S3, Docker, and database credentials
-            without moving a byte. The result stays on the backup page.
+            Each run stores only new content-defined chunks, encrypted or not.
+            It streams with no temporary archive, so a server with little free
+            disk can still keep deduplicated backups. Folders, S3 prefixes and
+            Git mirrors read only what changed. Local, SSH, S3 and Bro Space
+            destinations.
           </Card>
 
           <Card
             className="md:col-span-3"
-            eyebrow="MCP"
-            title="Ask your agent how last night went"
+            eyebrow="No agent"
+            title="Direct when they can see each other"
             visual={
-              <div className="space-y-2.5 rounded-xl border border-white/[0.06] bg-slate-950/70 p-4 text-[13px]">
-                <p className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-br-md bg-emerald-400/15 px-3 py-2 text-emerald-50">
-                  Is anything failing?
-                </p>
-                <p className="w-fit rounded-md bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-slate-500">
-                  → get_status
-                </p>
-                <p className="w-fit max-w-[90%] rounded-2xl rounded-bl-md bg-white/[0.06] px-3 py-2 text-slate-200">
-                  Nginx configs failed 19h ago: SSH timed out on prod-fra1.
-                  Everything else succeeded. Run it again?
-                </p>
-                <p className="ml-auto w-fit rounded-2xl rounded-br-md bg-emerald-400/15 px-3 py-2 text-emerald-50">
-                  Yes
-                </p>
-                <p className="w-fit rounded-md bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-slate-500">
-                  → run_backup {"{"} id: &quot;nginx-configs&quot; {"}"}
-                </p>
-              </div>
-            }
-          >
-            A Streamable HTTP MCP server at{" "}
-            <code className="font-mono text-[13px] text-emerald-300/90">/mcp</code>.
-            Tokens are Read only, Read &amp; write, or shell. Destructive tools
-            need <code className="font-mono text-[13px] text-slate-300">confirm=true</code>.{" "}
-            <Link href="/blog/manage-backups-with-mcp" className="text-emerald-300 hover:text-emerald-200">
-              MCP guide →
-            </Link>
-          </Card>
-
-          <Card
-            className="md:col-span-2"
-            eyebrow="Alerts"
-            title="Failures land where you look"
-            visual={
-              <div className="space-y-3">
-                <div className="flex flex-wrap gap-1.5">
-                  {["Discord", "ntfy", "Slack", "Telegram", "Gotify", "Uptime Kuma"].map((p) => (
-                    <span
-                      key={p}
-                      className="rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-1 text-[12px] text-slate-300"
-                    >
-                      {p}
+              <div className="rounded-xl border border-white/[0.06] bg-slate-950/70 p-4">
+                <div className="flex items-center gap-3">
+                  <span className="shrink-0 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 font-mono text-[12px] text-slate-200">
+                    prod-fra1
+                  </span>
+                  <span className="min-w-0 flex-1 text-center">
+                    <span className="block font-mono text-[10px] leading-tight text-emerald-300/80">
+                      direct rsync
                     </span>
-                  ))}
+                    <span className="mt-1.5 block h-px bg-emerald-400/70" />
+                  </span>
+                  <span className="shrink-0 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 font-mono text-[12px] text-slate-200">
+                    staging-nyc1
+                  </span>
                 </div>
-                <p className="rounded-lg bg-slate-950/70 px-3 py-2 font-mono text-[12px] text-slate-400">
-                  <span className="text-cyan-300/90">{"{{backupName}}"}</span>:{" "}
-                  <span className="text-cyan-300/90">{"{{errorMessage}}"}</span>
+                <p className="mt-4 text-center font-mono text-[11px] text-slate-500">
+                  can&rsquo;t reach? pulls to this host, then pushes
                 </p>
               </div>
             }
           >
-            Presets fill the method, headers, and body. Templates use the real
-            backup name and error.
+            Nothing to install on your servers: everything runs over SSH from
+            one place. Between two servers, LazyBackup installs a short-lived
+            key so the source rsyncs straight to the destination, and removes
+            it when the run ends.
           </Card>
 
           <Card
@@ -216,7 +203,27 @@ export function FeatureBento() {
             }
           >
             Native client or <code className="font-mono text-[13px]">docker exec</code>.
+            From a server the dump streams over SSH and leaves nothing behind.
             Pick the container and credentials fill in from its environment.
+          </Card>
+
+          <Card
+            className="md:col-span-2"
+            eyebrow="Restore"
+            title="Checked before it touches anything"
+            visual={
+              <div className="rounded-xl border border-white/[0.06] bg-slate-950/70 px-4 py-2">
+                <ul className="divide-y divide-white/[0.05]">
+                  <Check label="Verify archive" detail="the whole archive, before any write" />
+                  <Check label="New location" detail="/var/www/html-restore-20261221-0930" />
+                  <Check ok={false} label="In place" detail="needs an explicit confirmation" />
+                </ul>
+              </div>
+            }
+          >
+            Paths, volumes, databases and Git mirrors from History, onto the
+            same host or another. Runs in the background with a live log and
+            Cancel.
           </Card>
 
           <Card
@@ -246,32 +253,48 @@ export function FeatureBento() {
 
           <Card
             className="md:col-span-3"
-            eyebrow="Server → Server"
-            title="Direct when they can see each other"
+            eyebrow="3-2-1"
+            title="One run, two destinations"
             visual={
-              <div className="rounded-xl border border-white/[0.06] bg-slate-950/70 p-4">
-                <div className="flex items-center gap-3">
-                  <span className="shrink-0 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 font-mono text-[12px] text-slate-200">
-                    prod-fra1
-                  </span>
-                  <span className="min-w-0 flex-1 text-center">
-                    <span className="block font-mono text-[10px] leading-tight text-emerald-300/80">
-                      direct rsync
-                    </span>
-                    <span className="mt-1.5 block h-px bg-emerald-400/70" />
-                  </span>
-                  <span className="shrink-0 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 font-mono text-[12px] text-slate-200">
-                    staging-nyc1
-                  </span>
+              <div className="space-y-2 rounded-xl border border-white/[0.06] bg-slate-950/70 p-4 font-mono text-[12px]">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="truncate text-slate-200">nightly-postgres</span>
+                  <span className="shrink-0 text-slate-500">→ /backups/db</span>
                 </div>
-                <p className="mt-4 text-center font-mono text-[11px] text-slate-500">
-                  can&rsquo;t reach? pulls to this host, then pushes
+                <div className="flex items-center justify-between gap-3 border-t border-white/[0.05] pt-2">
+                  <span className="truncate text-cyan-300/90">↳ linked copy</span>
+                  <span className="shrink-0 text-slate-500">→ s3://offsite/db</span>
+                </div>
+              </div>
+            }
+          >
+            Add a copy and every successful run lands again on a second
+            destination: an SSH server, S3 or a friend&rsquo;s disk, with its
+            own encryption, retention and history. A failing copy never touches
+            the parent.
+          </Card>
+
+          <Card
+            className="md:col-span-3"
+            eyebrow="Validate"
+            title="Find out before 3 a.m., not at it"
+            visual={
+              <div className="rounded-xl border border-white/[0.06] bg-slate-950/70 px-4 py-2">
+                <ul className="divide-y divide-white/[0.05]">
+                  <Check label="Configuration" detail="server → this host · path · versioned" />
+                  <Check label="Cron schedule" detail="0 2 * * * → Daily at 02:00 (Europe/Madrid)" />
+                  <Check label="Source SSH" detail="deploy@prod-fra1.example.com · key auth" />
+                  <Check label="Source path on server" detail="/var/www/html exists, readable" />
+                  <Check label="Local destination" detail="/backups/prod/wordpress writable" />
+                </ul>
+                <p className="border-t border-white/[0.05] py-2 font-mono text-[11px] text-emerald-300/80">
+                  Validation passed · 5 checks · nothing transferred
                 </p>
               </div>
             }
           >
-            LazyBackup installs a short-lived key on the destination so the
-            source rsyncs straight to it. The key is removed when the run ends.
+            One click probes SSH, paths, S3, Docker, and database credentials
+            without moving a byte. The result stays on the backup page.
           </Card>
 
           <Card
@@ -308,6 +331,40 @@ export function FeatureBento() {
             encrypted blobs. A recovery kit (<code className="font-mono text-[13px] text-slate-300">lbrk1.</code>) lets a fresh install fetch its instance backup back from a friend.{" "}
             <Link href="/bro" className="text-emerald-300 hover:text-emerald-200">
               Learn more →
+            </Link>
+          </Card>
+
+          <Card
+            className="md:col-span-3"
+            eyebrow="MCP"
+            title="Ask your agent how last night went"
+            visual={
+              <div className="space-y-2.5 rounded-xl border border-white/[0.06] bg-slate-950/70 p-4 text-[13px]">
+                <p className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-br-md bg-emerald-400/15 px-3 py-2 text-emerald-50">
+                  Is anything failing?
+                </p>
+                <p className="w-fit rounded-md bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-slate-500">
+                  → get_status
+                </p>
+                <p className="w-fit max-w-[90%] rounded-2xl rounded-bl-md bg-white/[0.06] px-3 py-2 text-slate-200">
+                  Nginx configs failed 19h ago: SSH timed out on prod-fra1.
+                  Everything else succeeded. Run it again?
+                </p>
+                <p className="ml-auto w-fit rounded-2xl rounded-br-md bg-emerald-400/15 px-3 py-2 text-emerald-50">
+                  Yes
+                </p>
+                <p className="w-fit rounded-md bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-slate-500">
+                  → run_backup {"{"} id: &quot;nginx-configs&quot; {"}"}
+                </p>
+              </div>
+            }
+          >
+            A Streamable HTTP MCP server at{" "}
+            <code className="font-mono text-[13px] text-emerald-300/90">/mcp</code>.
+            Tokens are Read only, Read &amp; write, or shell. Destructive tools
+            need <code className="font-mono text-[13px] text-slate-300">confirm=true</code>.{" "}
+            <Link href="/blog/manage-backups-with-mcp" className="text-emerald-300 hover:text-emerald-200">
+              MCP guide →
             </Link>
           </Card>
         </div>

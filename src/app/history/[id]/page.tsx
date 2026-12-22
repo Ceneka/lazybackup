@@ -2,6 +2,7 @@
 
 import { HistoryDownloadButton } from "@/components/history-download-button"
 import { CancelRunButton } from "@/components/history-cancel-button"
+import { ArtifactDamageAlert } from "@/components/artifact-damage-badge"
 import { HistoryRetryBadge } from "@/components/history-retry-badge"
 import { LiveLogPanel } from "@/components/live-log-panel"
 import {
@@ -404,6 +405,13 @@ export default function HistoryDetailPage() {
                   {query.data.errorMessage}
                 </AlertDescription>
               </Alert>
+            ) : null}
+
+            {query.data.artifactDamage ? (
+              <ArtifactDamageAlert
+                damage={query.data.artifactDamage}
+                backupId={query.data.configId}
+              />
             ) : null}
 
             {restoreResult ? (

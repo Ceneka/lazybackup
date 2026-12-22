@@ -26,7 +26,7 @@ const { clearBackupStorageStatsCache } = await import(
   '@/lib/backup/storage-stats'
 )
 const { APP_VERSION } = await import('@/lib/app-version')
-const { backupConfigs, backupHistory, restoreRuns } = schema
+const { backupConfigs, backupHistory, restoreRuns, verifyRuns } = schema
 
 const DAY = 24 * 60 * 60 * 1000
 const now = Date.now()
@@ -122,6 +122,27 @@ beforeAll(async () => {
     status: 'success',
     triggeredBy: 'session',
   })
+
+  await testDb.insert(verifyRuns).values([
+    {
+      id: 'verify-problem',
+      configId: 'cfg-ok',
+      kind: 'verify',
+      readData: false,
+      startTime: new Date(now - 4 * DAY),
+      endTime: new Date(now - 4 * DAY + 1000),
+      status: 'problems',
+    },
+    {
+      id: 'verify-ok-old',
+      configId: 'cfg-overdue',
+      kind: 'verify',
+      readData: true,
+      startTime: new Date(now - 2 * DAY),
+      endTime: new Date(now - 2 * DAY + 1000),
+      status: 'ok',
+    },
+  ])
 })
 
 afterAll(async () => {
@@ -192,6 +213,13 @@ describe('GET /api/metrics', () => {
     expect(body).toContain(
       `lazybackup_last_restore_success_timestamp_seconds ${Math.floor(
         (now - 3 * DAY) / 1000
+      )}`
+    )
+    // Dedup verification gauges.
+    expect(body).toContain('lazybackup_dedup_verify_problems 1')
+    expect(body).toContain(
+      `lazybackup_last_verify_success_timestamp_seconds ${Math.floor(
+        (now - 2 * DAY + 1000) / 1000
       )}`
     )
   })

@@ -255,11 +255,13 @@ describe('dedup path backups', () => {
     expect(history.logOutput).toContain('Incremental source:');
     expect(history.logOutput).toContain('2 files fetched');
     expect(history.logOutput).toContain('Archive: path-dedup.tar.gz');
+    // Local chunk stores are already local: no index cache line.
+    expect(history.logOutput).not.toContain('Index cache:');
     expect(history.logOutput).toContain('Size:');
     expect(
       (
         await fs.stat(
-          path.join(root, 'cache', 'dedup-catalog', 'cfg-path-dedup.json.gz')
+          path.join(root, 'cache', 'dedup-catalog', 'cfg-path-dedup.ndjson.gz')
         )
       ).isFile()
     ).toBe(true);
@@ -701,7 +703,7 @@ describe('linked copies with dedup', () => {
     const copy1 = await readHistory('hist-copy-versioned-1');
     expect(copy1.status).toBe('success');
     expect(copy1.logOutput).toContain('2 files fetched');
-    const catalogPath = path.join(root, 'cache', 'dedup-catalog', `${copy.id}.json.gz`);
+    const catalogPath = path.join(root, 'cache', 'dedup-catalog', `${copy.id}.ndjson.gz`);
     const catalog1 = await readDedupCatalog(copy.id);
     expect(catalog1.status).toBe('ok');
     if (catalog1.status === 'ok') {
@@ -907,5 +909,140 @@ describe('dedup hardening (A4/B2/B3/B6/B7)', () => {
     }).catch((err: unknown) => err);
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toMatch(/abort/i);
+  });
+});
+
+describe('full-tar fallback (step 3a)', () => {
+  test('a local tree with a non-UTF-8 name streams a full tar: no temp tree/archive, byte-for-byte restore', async () => {
+    const sourceDir = path.join(root, 'fulltar-src');
+    const destDir = path.join(storageRoot, 'fulltar-dest');
+    await fs.mkdir(path.join(sourceDir, 'sub'), { recursive: true });
+    const big = makeData(61, 3 * 1024 * 1024);
+    await fs.writeFile(path.join(sourceDir, 'sub', 'big.bin'), big);
+    await fs.writeFile(path.join(sourceDir, 'plain.txt'), 'plain\n');
+    const oddName = Buffer.from([0x6f, 0x64, 0x64, 0x2d, 0xe9, 0x2e, 0x74, 0x78, 0x74]); // "odd-\xe9.txt" (Latin-1)
+    await fs.writeFile(Buffer.concat([Buffer.from(`${sourceDir}/`), oddName]), 'latin1 name\n');
+
+    // Watch a TMPDIR set aside for this run: the old fallback staged the
+    // whole tree / a .tar.gz there.
+    const runTmp = path.join(root, 'fulltar-tmp');
+    await fs.mkdir(runTmp, { recursive: true });
+    const previousTmp = process.env.TMPDIR;
+    process.env.TMPDIR = runTmp;
+    const seen = new Set<string>();
+    const scan = async (dir: string, depth: number): Promise<void> => {
+      const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const entry of entries) {
+        seen.add(entry.name);
+        if (entry.isDirectory() && depth < 3) await scan(path.join(dir, entry.name), depth + 1);
+      }
+    };
+    let watching = true;
+    const watcher = (async () => {
+      while (watching) {
+        await scan(runTmp, 0);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+    })();
+    let history;
+    try {
+      const config = baseConfig({
+        id: 'cfg-fulltar',
+        name: 'Full tar',
+        sourcePath: sourceDir,
+        destinationPath: destDir,
+        enableDedup: true,
+      });
+      history = await runBackup(config, 'hist-fulltar-1');
+    } finally {
+      watching = false;
+      await watcher;
+      if (previousTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmp;
+    }
+    expect(history.status).toBe('success');
+    const log = history.logOutput ?? '';
+    expect(log).toMatch(
+      /Incremental source listing unavailable: .*non-UTF-8.*; streaming a full tar from the source \(no temporary copy\)/
+    );
+    expect(log).toContain('Archive built from a full source tar stream (tar-member-fastcdc-v1)');
+    expect(log).toMatch(/Full source tar: \d+ entries, 3 files/);
+    expect(log).not.toContain('using full transfer');
+    const offenders = [...seen].filter(
+      (name) =>
+        name.startsWith('lazybackup-path-') ||
+        name.startsWith('lazybackup-enc-') ||
+        name.endsWith('.tar.gz')
+    );
+    expect(offenders).toEqual([]);
+    const manifest = parseChunkManifest(await fs.readFile(history.artifactPath!));
+    expect(manifest.chunker.algorithm).toBe('tar-member-fastcdc-v1');
+
+    const restoreTarget = path.join(root, 'fulltar-restore');
+    await restorePathBackup('hist-fulltar-1', {
+      confirm: true,
+      targetPath: restoreTarget,
+      allowRetarget: true,
+    });
+    expect((await fs.readFile(path.join(restoreTarget, 'sub', 'big.bin'))).equals(big)).toBe(true);
+    expect(await fs.readFile(path.join(restoreTarget, 'plain.txt'), 'utf8')).toBe('plain\n');
+    const names = (await fs.readdir(restoreTarget, { encoding: 'buffer' })) as Buffer[];
+    expect(names.some((name) => name.equals(oddName))).toBe(true);
+    expect(
+      await fs.readFile(Buffer.concat([Buffer.from(`${restoreTarget}/`), oddName]), 'utf8')
+    ).toBe('latin1 name\n');
+  });
+
+  test('a single-file fallback archive restores through the normal path restore tree', async () => {
+    const { createFullTarPathProducer } = await import('./full-tar-dedup-path');
+    const { streamCommandOutput } = await import('@/lib/ssh/stream-command');
+    const { landChunkedArtifact, createLocalChunkStore, chunkManifestName } = await import(
+      '@/lib/dedup'
+    );
+    const dir = path.join(root, 'fulltar-single');
+    const destDir = path.join(storageRoot, 'fulltar-single-dest');
+    await fs.mkdir(dir, { recursive: true });
+    const file = path.join(dir, 'app.db');
+    const content = makeData(71, 400 * 1024);
+    await fs.writeFile(file, content);
+    const producer = createFullTarPathProducer({
+      rootName: 'app.db',
+      source: {
+        kind: 'local',
+        sourcePath: file,
+        rootType: 'file',
+        gzip: false,
+        run: (options) =>
+          streamCommandOutput({
+            argv: ['sh', '-c', options.command],
+            stdin: options.stdin,
+            signal: options.signal,
+            stderrLimit: options.stderrLimit,
+            label: options.label,
+          }),
+      },
+      excludePatterns: [],
+    });
+    const produced = producer.factory({ keyFingerprint: 'none', encrypted: false });
+    const landed = await landChunkedArtifact({
+      input: { kind: 'members', produce: produced.produce },
+      archiveName: 'single.tar.gz',
+      store: createLocalChunkStore({ baseDir: destDir }),
+      manifestRelPath: chunkManifestName('single.tar.gz'),
+      encryption: null,
+    });
+    const tree = await resolveLocalPathRestoreTree({
+      artifactPath: path.join(destDir, landed.manifestRelPath),
+      destinationKind: 'local',
+      enableDedup: true,
+      expectedSha256: landed.manifestSha256,
+    });
+    try {
+      expect(path.basename(tree.treePath)).toBe('app.db');
+      expect((await fs.stat(tree.treePath)).isFile()).toBe(true);
+      expect((await fs.readFile(tree.treePath)).equals(content)).toBe(true);
+    } finally {
+      if (tree.tempDir) await fs.rm(tree.tempDir, { recursive: true, force: true });
+    }
   });
 });

@@ -88,6 +88,21 @@ export async function deletePeerRunObjectsForHistory(historyId: string): Promise
     .where(eq(peerRunObjects.historyId, historyId));
 }
 
+/** Drop one tracking row (repair uploads on direct transport are delivered at once). */
+export async function deletePeerRunObject(
+  historyId: string,
+  objectKey: string
+): Promise<void> {
+  await db
+    .delete(peerRunObjects)
+    .where(
+      and(
+        eq(peerRunObjects.historyId, historyId),
+        eq(peerRunObjects.objectKey, objectKey)
+      )
+    );
+}
+
 export async function deletePeerRunObjectsForPeer(peerId: string): Promise<void> {
   await db.delete(peerRunObjects).where(eq(peerRunObjects.peerId, peerId));
 }

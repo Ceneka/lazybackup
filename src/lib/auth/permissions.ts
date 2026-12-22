@@ -148,6 +148,9 @@ export function isReadOnlyApiException(method: string, pathname: string): boolea
   // `/api/s3-profiles/test`, `/api/git-repos/test`, and
   // `/api/backups/database/test` accept arbitrary hosts/URLs and are excluded.
   if (/^\/api\/backups\/[^/]+\/validate$/.test(pathname)) return true
+  // Quick verification is metadata-only and side-effect free; the verify route
+  // itself refuses deep checks (readData) for read_only tokens with 403.
+  if (/^\/api\/backups\/[^/]+\/verify$/.test(pathname)) return true
   if (/^\/api\/servers\/[^/]+\/test$/.test(pathname)) return true
   if (/^\/api\/s3-profiles\/[^/]+\/test$/.test(pathname)) return true
   return false

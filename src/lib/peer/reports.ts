@@ -3,6 +3,7 @@ import { db } from '@/lib/db';
 import { backupHistory, peerRunObjects, peers } from '@/lib/db/schema';
 import { setDeliveryErrorForArtifact } from '@/lib/backup/history';
 import { parsePeerArtifactPath } from './delivery-state';
+import { serializePeerFeatures } from './features';
 
 /**
  * Peer status report (C3). LazyBro and full LazyBackup peers POST this to
@@ -19,6 +20,8 @@ export type PeerStatusReport = {
   lastSyncAt?: Date;
   lastError?: string | null;
   appVersion?: string | null;
+  /** Optional capabilities (validated short list). Omitted/null clears them. */
+  features?: string[] | null;
 };
 
 export const REMOTE_LAST_ERROR_MAX = 500;
@@ -117,6 +120,9 @@ export async function recordPeerReport(
         : {}),
       ...(report.lastSyncAt !== undefined ? { remoteLastSyncAt: report.lastSyncAt } : {}),
       ...(report.appVersion !== undefined ? { remoteAppVersion: report.appVersion } : {}),
+      ...(report.features !== undefined
+        ? { remoteFeatures: serializePeerFeatures(report.features) }
+        : {}),
       remoteReportedAt: now,
       lastSeenAt: now,
       lastActivityAt: now,

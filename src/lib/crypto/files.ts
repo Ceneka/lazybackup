@@ -91,3 +91,36 @@ export async function decryptLocalFile(
   const result = await decryptFileToPath(inputPath, dest, identities, options);
   return { outPath: dest, ...result };
 }
+
+/**
+ * Age-encrypt a byte stream to `recipients` on the fly (no file on either
+ * side). Backpressure flows through the web-stream bridge; an error on
+ * `input` errors the returned stream, and destroying the returned stream
+ * cancels `input`.
+ */
+export async function encryptReadableStream(
+  input: Readable,
+  recipients: string | string[]
+): Promise<Readable> {
+  const list = Array.isArray(recipients) ? recipients : [recipients];
+  if (list.length === 0) throw new Error('At least one age recipient is required');
+  const encrypter = new age.Encrypter();
+  for (const recipient of list) {
+    encrypter.addRecipient(recipient);
+  }
+  try {
+    const webIn = Readable.toWeb(input) as ReadableStream<Uint8Array>;
+    const encrypted = await encrypter.encrypt(webIn);
+    const output = Readable.fromWeb(encrypted as never);
+    // Readable.fromWeb cancels the web stream on destroy, which reaches the
+    // source through toWeb; destroy it directly as well so its resources
+    // (range prefetches, SSH reads) are released promptly.
+    output.once('close', () => {
+      if (!input.destroyed) input.destroy();
+    });
+    return output;
+  } catch (error) {
+    input.destroy();
+    throw error;
+  }
+}

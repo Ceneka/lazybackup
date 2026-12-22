@@ -15,14 +15,14 @@ import { SiteHeader } from "@/components/landing/site-header";
 export const metadata: Metadata = {
   title: "Compare",
   description:
-    "LazyBackup vs rsync/cron, and how it differs from Restic, Borg, and Duplicati—control plane for SSH boxes, Docker volumes, DB dumps, and MCP.",
+    "LazyBackup vs rsync/cron, Restic, Borg and Duplicati: agentless backups over SSH for folders, Docker volumes, database dumps and Git, with streaming dedup, a web UI and MCP.",
   alternates: {
     canonical: "/compare",
   },
   openGraph: {
     title: "Compare · LazyBackup",
     description:
-      "Not another dedup archive CLI. LazyBackup is a From→To control plane for SSH, Docker volumes, database dumps, S3, and MCP.",
+      "Streaming content-defined dedup like Restic, plus no agents, Docker volumes, database dumps, Git, S3, Bro Space and MCP in one web UI.",
     type: "website",
   },
 };
@@ -76,7 +76,7 @@ const vsRsyncRows = [
   {
     topic: "Incremental and versioned storage",
     rsync: "Possible with --link-dest or --backup-dir by hand; you track versions and pruning yourself.",
-    lazy: "Versioned local and SSH folders hard-link unchanged files. Non-versioned S3 uploads are skipped when the archive is unchanged, and re-sent at least weekly. Encrypted and S3 versions keep full copies.",
+    lazy: "Deduplicated storage (on by default for volumes, dumps, Git, S3 and Bro Space) stores each chunk once, encrypted or not, and folder, S3 and Git sources read only changed files. Folders to local or SSH keep a browsable mirror whose versions hard-link unchanged files.",
   },
   {
     topic: "When rsync wins",
@@ -85,18 +85,61 @@ const vsRsyncRows = [
   },
 ] as const;
 
-const otherTools = [
+type OtherTool = {
+  name: string;
+  blurb: string;
+  sections?: readonly { title: string; items: readonly string[] }[];
+};
+
+const otherTools: readonly OtherTool[] = [
   {
     name: "Restic / Borg",
     blurb:
-      "Excellent deduplicating archive tools. You push into a repository format with chunking, pruning, and (usually) repo passwords. LazyBackup is not competing on dedup: it lands path trees, .tar.gz volumes, and .sql.gz dumps at a destination path or S3 prefix—optionally age-encrypted—and tracks runs in History.",
+      "Mature deduplicating backup tools, each with its own repository format. LazyBackup now stores data in a similar way, so the choice comes down to what you back up and how you want to run it.",
+    sections: [
+      {
+        title: "What LazyBackup shares with them",
+        items: [
+          "Content-defined chunks, stored once in packs with an index per pack.",
+          "Encrypted chunks and indexes (age) when encryption is on.",
+          "Incremental reads: folders, S3 prefixes and Git mirrors only read new or changed files.",
+          "Streaming: no temporary archive or copy, about two 16 MiB packs of temp space.",
+          "Background verify checks (quick structure check, or deep read of every pack hash and chunk blob), scheduled checks, and repair that salvages healthy chunks so the next backup re-uploads the rest.",
+          "Pruning after retention: unreferenced packs are deleted and sparse packs repacked.",
+        ],
+      },
+      {
+        title: "Where LazyBackup differs",
+        items: [
+          "No agent: nothing to install on each server. Everything runs over SSH from one place.",
+          "It understands Docker volumes, database dumps (Postgres, MySQL, MariaDB, SQLite) and Git mirrors, not only files.",
+          "A web UI with schedules, history, one-click restores and failure alerts.",
+          "Server → server transfers, and S3 as a source or a destination.",
+          "Bro Space: encrypted offsite copies on a friend's disk.",
+          "Linked copies: the same run lands on a second destination for 3-2-1.",
+          "An MCP server, so agents can check status, validate and run backups.",
+          "Unencrypted backups can be rebuilt without LazyBackup, with jq, tail and head.",
+        ],
+      },
+      {
+        title: "Where Restic or Borg are still better",
+        items: [
+          "A mature repository format with many years in production. LazyBackup's format is younger.",
+          "Pack headers that can rebuild a lost index from the pack itself; LazyBackup's indexes are separate files (Repair salvages from readable indexes or the Bro sender catalog).",
+          "mount lets you browse snapshots as files.",
+          "More storage backends through rclone.",
+          "Desktop and laptop clients for Windows and macOS.",
+          "Whole-disk and workstation backups.",
+        ],
+      },
+    ],
   },
   {
     name: "Duplicati",
     blurb:
       "Desktop/server backup with many cloud backends and a full backup-set model. LazyBackup stays operator-focused on SSH boxes and container hosts: From→To endpoints, volume pack, DB dump, server→server relay, Status posture, and MCP—without replacing a general-purpose backup suite.",
   },
-] as const;
+];
 
 const wedge = [
   {
@@ -125,8 +168,8 @@ const wedge = [
     Icon: IconMcp,
   },
   {
-    title: "From → To, not a repo",
-    desc: "Endpoints and source types—not a proprietary chunk store. Destinations are paths or object prefixes.",
+    title: "From → To, dedup included",
+    desc: "Destinations are paths or object prefixes. Store deduplicated chunks there, or keep a browsable hard-linked mirror for folders.",
     Icon: IconArrows,
   },
 ] as const;
@@ -151,8 +194,8 @@ export default function ComparePage() {
               control plane
             </strong>{" "}
             for From→To transfers across SSH boxes, Docker volumes, database
-            dumps, S3, and MCP—not another deduplicating archive CLI. It still
-            uses rsync/scp under the hood for path jobs.
+            dumps, Git, S3, and MCP, with its own streaming deduplicated
+            storage. Plain folder jobs still use rsync/scp under the hood.
           </p>
           <div className="mt-8 flex flex-wrap gap-3">
             <Link
@@ -257,9 +300,9 @@ export default function ComparePage() {
               Briefly: Restic, Borg, Duplicati
             </h2>
             <p className="mt-2 text-slate-400">
-              Different jobs. Those tools excel at deduplicated backup
-              repositories. LazyBackup schedules and lands transfers between
-              endpoints you already operate.
+              Restic and Borg set the standard for deduplicated backups, and
+              LazyBackup now stores data the same way underneath. The
+              difference is what sits around the store.
             </p>
             <ul className="mt-8 space-y-6">
               {otherTools.map((tool) => (
@@ -268,13 +311,26 @@ export default function ComparePage() {
                   <p className="mt-2 leading-relaxed text-slate-400">
                     {tool.blurb}
                   </p>
+                  {tool.sections?.map((section) => (
+                    <div key={section.title} className="mt-5">
+                      <h4 className="text-sm font-medium text-slate-200">
+                        {section.title}
+                      </h4>
+                      <ul className="mt-2 list-disc space-y-1.5 pl-5 text-sm leading-relaxed text-slate-400 marker:text-slate-600">
+                        {section.items.map((item) => (
+                          <li key={item}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
                 </li>
               ))}
             </ul>
             <p className="mt-8 rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-3 text-sm text-slate-400">
-              Many operators run both: Restic/Borg for laptop or whole-disk
-              archives, LazyBackup for VPS path pulls, volume packs, and DB
-              dumps into a known folder or S3 prefix.
+              Running both is still common: Restic or Borg for laptops,
+              workstations and whole disks, LazyBackup for servers, Docker
+              volumes, database dumps and Git, landing deduplicated in a
+              folder, an S3 prefix or a friend&rsquo;s disk.
             </p>
           </div>
         </section>

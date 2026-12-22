@@ -223,6 +223,9 @@ export function activityView(status: BroStatus, view: ConnectionView, now = Date
   } else if (kind === 'deleting') {
     activity = 'Removing an old backup…';
     hint = 'Your friend removed it on their side, so LazyBro is clearing the copy here.';
+  } else if (kind === 'verifying') {
+    activity = 'Verifying stored backups…';
+    hint = 'Checking the copies kept here to confirm they are intact. Keep LazyBro open.';
   } else if (kind === 'checking') {
     activity = `Checking in with ${name}…`;
     hint = 'This only takes a moment.';

@@ -9,10 +9,12 @@ import {
 } from '@/lib/s3';
 import {
   assertSafeManifestRelPath,
+  createIndexCachedChunkStore,
   createLocalChunkStore,
   createS3ChunkStore,
   createSshChunkStore,
   gcChunkStore,
+  IndexCachedChunkStore,
   type GcChunkStoreOptions,
 } from '@/lib/dedup';
 import { createPeerChunkStore } from './dedup-peer-store';
@@ -181,6 +183,29 @@ function formatChunkGcLine(result: Awaited<ReturnType<typeof gcChunkStore>>): st
   return `Chunk GC: ${parts.join('; ')}`;
 }
 
+function joinGcLines(...lines: string[]): string {
+  return lines.filter(Boolean).join('\n');
+}
+
+/**
+ * Remote (S3/SSH) GC: index cache counters plus how many manifests GC took
+ * from the local manifest cache vs downloaded (and their bytes).
+ */
+function formatGcCacheLine(store: IndexCachedChunkStore): string {
+  const stats = store.indexCacheStats();
+  if (stats.listed === 0 && stats.manifestReads === 0 && stats.manifestCached === 0) return '';
+  const cache = store.indexCacheLogLine().replace(/^Index cache: /, '');
+  const extras: string[] = [];
+  if (stats.manifestPruned > 0) extras.push(`${stats.manifestPruned} pruned`);
+  if (stats.manifestHealed > 0) extras.push(`${stats.manifestHealed} re-read after a bad cached copy`);
+  const extra = extras.length > 0 ? `, ${extras.join(', ')}` : '';
+  return (
+    `Chunk GC index cache: ${cache}; manifests read: ${stats.manifestReads} downloaded ` +
+    `(${formatGcBytes(stats.manifestBytes)}), ${stats.manifestCached} from cache ` +
+    `(${formatGcBytes(stats.manifestCachedBytes)} not downloaded${extra})`
+  );
+}
+
 /** GC options shared by local/server/S3: identities are resolved lazily only when `.idx.age` exists. */
 function chunkStoreGcOptions(store: GcChunkStoreOptions['store']): GcChunkStoreOptions {
   return {
@@ -239,19 +264,31 @@ async function runDestinationChunkGc(options: {
       const privateKey = await resolvePrivateKeyForServer(serverConfig);
       const identity = await writeTemporarySshIdentityFile(privateKey);
       cleanupIdentity = identity.cleanup;
-      const store = createSshChunkStore({
-        session: destSsh,
-        basePath,
-        commandTarget: {
-          username: serverConfig.username,
-          host: serverConfig.host,
-          port: serverConfig.port,
-          identityKeyPath: identity.path,
-        },
-      });
+      const store = createIndexCachedChunkStore(
+        createSshChunkStore({
+          session: destSsh,
+          basePath,
+          commandTarget: {
+            username: serverConfig.username,
+            host: serverConfig.host,
+            port: serverConfig.port,
+            identityKeyPath: identity.path,
+          },
+        }),
+        {
+          configId: config.id,
+          identity: {
+            kind: 'ssh',
+            serverId: serverConfig.id,
+            host: serverConfig.host,
+            port: serverConfig.port,
+            basePath,
+          },
+        }
+      );
       try {
         const result = await gcChunkStore(chunkStoreGcOptions(store));
-        return { log: formatChunkGcLine(result), destSsh };
+        return { log: joinGcLines(formatChunkGcLine(result), formatGcCacheLine(store)), destSsh };
       } finally {
         await store.dispose().catch(() => {});
       }
@@ -266,10 +303,22 @@ async function runDestinationChunkGc(options: {
         };
       }
       const basePrefix = normalizeS3Prefix(config.destinationPath);
-      const store = createS3ChunkStore({ profile, prefix: basePrefix });
+      const store = createIndexCachedChunkStore(
+        createS3ChunkStore({ profile, prefix: basePrefix }),
+        {
+          configId: config.id,
+          identity: {
+            kind: 's3',
+            endpoint: profile.endpoint,
+            region: profile.region,
+            bucket: profile.bucket,
+            prefix: basePrefix,
+          },
+        }
+      );
       try {
         const result = await gcChunkStore(chunkStoreGcOptions(store));
-        return { log: formatChunkGcLine(result), destSsh };
+        return { log: joinGcLines(formatChunkGcLine(result), formatGcCacheLine(store)), destSsh };
       } finally {
         await store.dispose().catch(() => {});
       }

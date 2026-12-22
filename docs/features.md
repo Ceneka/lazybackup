@@ -2,42 +2,47 @@
 
 Full feature reference. For the overview, see the [README](../README.md) or [lazy.zic.ar/features](https://lazy.zic.ar/features).
 
-- **From → To** — Endpoints: this host, SSH servers, S3-compatible storage (MinIO, R2, B2, AWS, …), **Bro Space peers**, or Git remotes (source only)
+- **From → To** — No agent on your servers: everything runs over SSH from the LazyBackup host. Endpoints: this host, SSH servers, S3-compatible storage (MinIO, R2, B2, AWS, …), **Bro Space peers**, or Git remotes (source only)
 - **Server → Server** — Ephemeral SSH key for direct rsync, or relay via the LazyBackup host when peers can’t reach each other
-- **Server management** — Add, edit, and test VPS connections (password or SSH key auth; keys are parsed on save)
 - **Backup jobs** — Paths, Docker volumes, database dumps, Git bare mirrors, or the LazyBackup instance; 5-field cron schedules (validated on save); exclude patterns; pre-backup shell commands (a command exiting non-zero aborts the run before transferring and creates no recovery point), **post-backup** commands (run after a successful landing; a failure is logged but never fails the run) and **on-failure** commands (run when a run fails, skipped when you cancel it, run on a time limit). Lifecycle commands run on the same host as pre-backup commands and receive `LB_BACKUP_ID`, `LB_BACKUP_NAME`, `LB_HISTORY_ID`, `LB_STATUS`, `LB_ARTIFACT` and `LB_ERROR` as environment variables
-- **Docker volumes** — Discover named volumes on this host or a source server, pack as `.tar.gz` to a destination path/prefix, restore from History. A missing volume fails the run instead of producing an empty archive. Packing streams `tar czf -` to LazyBackup; an unencrypted local destination is written in place (partial file, renamed on success), while S3/peer/SSH/encrypted destinations stage in the host's temp directory.
-- **Database dumps** — Postgres / MySQL / MariaDB → `.sql.gz` (native client or `docker exec`); SQLite → `.sqlite.gz` (Bun `VACUUM INTO`, `sqlite3 .backup`, or a clearly-warned `cp` fallback); restore from History. PostgreSQL dumps are taken with `--clean --if-exists`, so an in-place restore over a database that still has the tables works; restores also strip the `SET transaction_timeout = …;` line emitted by `pg_dump` 17+ so an older server accepts a newer client's dump. A server source compresses on the server and **streams the dump straight to LazyBackup over SSH** — no dump file is written in the source's `/tmp`, only a one-byte pipeline status file and a `0600` password file (SQLite still needs a short-lived snapshot there because `.backup`/`VACUUM INTO` write a file; it is deleted afterwards). Dumps land `0600`; an unencrypted local destination is written directly (no second temp copy), other destinations stage in the host's temp directory. Remote restores stream the stored archive into the database client over SSH.
-- **S3 profiles** — Source prefixes and destination prefixes for path trees and archives; bucket names and endpoints validated on save
+- **Docker volumes** — Discover named volumes on this host or a source server, pack as `.tar.gz` to a destination path/prefix, restore from History. A missing volume fails the run instead of producing an empty archive. Packing streams `tar czf -` to LazyBackup; an unencrypted local destination is written in place (partial file, renamed on success), while S3/peer/SSH/encrypted destinations stage in the host's temp directory (deduplicated runs stream into the chunk store instead).
+- **Database dumps** — Postgres / MySQL / MariaDB → `.sql.gz` (native client or `docker exec`); SQLite → `.sqlite.gz` (Bun `VACUUM INTO`, `sqlite3 .backup`, or a clearly-warned `cp` fallback); restore from History. PostgreSQL dumps are taken with `--clean --if-exists`, so an in-place restore over a database that still has the tables works; restores also strip the `SET transaction_timeout = …;` line emitted by `pg_dump` 17+ so an older server accepts a newer client's dump. A server source compresses on the server and **streams the dump straight to LazyBackup over SSH** — no dump file is written in the source's `/tmp`, only a one-byte pipeline status file and a `0600` password file (SQLite still needs a short-lived snapshot there because `.backup`/`VACUUM INTO` write a file; it is deleted afterwards). Dumps land `0600`; an unencrypted local destination is written directly (no second temp copy), other destinations stage in the host's temp directory (deduplicated runs stream into the chunk store instead). Remote restores stream the stored archive into the database client over SSH.
 - **Git repositories** — Connections → Git; clone `--mirror` with a vault SSH key (or public HTTPS) and land `.tar.gz` anywhere; unreachable hosts fail in ~20 s
+- **S3 profiles** — Source prefixes and destination prefixes for path trees and archives; bucket names and endpoints validated on save
+- **Deduplicated storage** — Per-backup **Deduplicate storage** (`enableDedup`, on by default for new backups except folders to a local or SSH destination): packed archives (Docker volumes, database dumps, Git mirrors, and folder backups packed as `.tar.gz`) are split into content-defined chunks stored once in `<destination>/.lazybackup-chunks/`, and each run writes only new chunks plus a `<archive>.chunks.json` manifest. Runs **stream** into the chunk store: no temporary archive or copy, only about two ~16 MiB packs of temp space, so a host with little free disk can still deduplicate (`DEDUP_ARCHIVE_STAGING=auto|stream|stage`; `auto` stages the archive first only when the temp dir clearly has room). Folder sources on this host or an SSH server, S3 prefixes and Git mirrors are **incremental**: only new or changed files are read, using a local per-backup catalog (SSH sources need GNU find and GNU tar; without them one plain `tar` streams from the source, still with no temp copy). Restores and downloads stream from the chunk store too, with a full verification pass before the target is touched. **Verify** runs as a background job from the backup page, MCP `verify_backup` or `POST /api/backups/:id/verify` (quick metadata check, or deep check that reads every pack once and verifies its SHA-256 and every chunk blob), can be scheduled (quick weekly by default, deep opt-in under Settings → Data & maintenance), and **Repair** salvages healthy chunks from damaged packs and retires damaged indexes so the next backup re-uploads what was lost. Both work on local, SSH, S3 and Bro Space destinations; on Bro Space the friend checks its own disk. Works with age encryption (chunks encrypted individually) and Bro Space always encrypts and confirms delivery only after every pack/index/manifest object is ACKed; not for LazyBackup instance backups. See [Deduplicated storage](./dedup.md) and [trust model and comparison](./dedup-trust.md)
+- **Linked copies (3-2-1)** — **Add copy** re-lands a backup's latest successful output to a second destination after every run, with its own encryption, retention, history and restore. A failing copy never affects the parent
+- **Restore** — One-click restore of paths, volumes, databases and Git mirrors from History, back to the source or onto another host; paths default to a fresh copy and in-place restores need an explicit confirmation naming the target. Artifacts on S3, Bro or an SSH destination are pulled first, and SSH-destination pulls need key auth. Restores run as background jobs with a live log and **Cancel**, and archives are verified in full before the target is touched. Every attempt is recorded with its target and log, Status flags untested backups, and `/api/metrics` exports the last successful restore timestamp. LazyBackup instance archives are not restored automatically, but can be downloaded from History for the manual restore.
+- **Validate before run** — Probe SSH/S3/paths/DB without transferring (backup detail → Validate); last result is stored with a timestamp
+- **Encryption** — Age vault (active / retired / compromised keys), recovery recipients, passphrase-wrapped export (Settings → Encryption); works with local, server, and S3 destinations. Bro Space destinations are always age-encrypted, except LazyBackup instance archives, which are only passphrase-wrapped
+- **Bro Space** — Share encrypted backup space with a friend (Settings → Bro Space). Invite them to install **LazyBro**, or pair with another LazyBackup. Deduplicated backups on Bro Space can be verified and repaired too: the friend's app checks its own disk (update it for object checks); the hash it reports detects disk failures and lost objects, not a lying friend.
+- **MCP / API tokens** — Let Cursor, Claude, or other agents manage backups via Streamable HTTP MCP at `/mcp` (Settings → API & MCP)
+- **Instance backup** — Back up LazyBackup itself (SQLite + age vault + SSH key rows) as a schedulable job; the archive passphrase is required at save time for any non-local destination (and for a local destination outside `BACKUP_STORAGE_PATH`). Restore is manual; download the passphrase-wrapped archive from History.
+
+Everyday operations:
+
+- **Server management** — Add, edit, and test VPS connections (password or SSH key auth; keys are parsed on save)
+- **Automated scheduling** — In-process cron scheduler; set an app timezone so schedules run when you expect. Ticks spread deterministically over 0–30 s and share a global FIFO queue capped by *Run at most N backups at once* (default 3; manual runs take a slot but are never queued). Optional *Run missed backups after startup* replays runs skipped while the host was down through the same queue, and failed scheduled runs retry automatically (default 1 retry: 5 min, then 15/45 min up to 3; cancelled/disabled/config-error runs are not retried). While retrying, the failed run shows an amber **Retrying at HH:MM** badge and the failure webhook is deferred until the chain exhausts or hits a non-retryable error; a later success marks the failed attempt **Recovered by retry** (no alert). Retry chains survive a restart: future retries re-arm their timer, overdue/pending ones run shortly after boot through the same queue with a small stagger, and failures older than 24 hours are not retried; each chain still sends at most one failure webhook
 - **Versioned backups** — Optional timestamped snapshots with **count** retention (keep the newest N copies) or **smart** retention (keep the newest copy of each of the last N days, ISO weeks and months; restic-style, prunes after a successful run). **Preview** (edit form and backup page) lists the destination and shows exactly which versions would be kept or deleted — with the rule that keeps each one (`newest`, `daily 2026-12-10`, `weekly 2026-W49`, `monthly 2026-12`, `within newest N`) — before anything runs; unsaved form values can be previewed too
 - **File retention** — Optional age-based cleanup for dump-style destinations (keep a minimum number of files); mutually exclusive with versioning. The same preview lists the archives that the age/min-keep policy would delete, with their modification times
 - **Bandwidth limit** — Optional per-backup cap in MB/s so a run does not saturate your uplink. It throttles rsync/scp path copies, archive uploads to S3, Bro Space and SSH destinations, and streamed Docker-volume/database archives; restores always run unlimited
 - **Cancel and run time limits** — Stop a running backup or linked copy from History (or the backup page) with **Cancel run**; the transfer's child processes are killed, the run is recorded as failed with `Cancelled by user` and the failure webhook is **not** sent. Each backup can also set an optional **run time limit** (1–10080 minutes): a run that exceeds it is aborted with `Cancelled: run exceeded its time limit of N min` and *does* notify. Transfer SSH clients use `ConnectTimeout=20` plus server-alive probes (`30s × 6`), so a blackholed peer fails in about three minutes instead of hanging forever.
-- **Linked copies (3-2-1)** — **Add copy** re-lands a backup's latest successful output to a second destination after every run, with its own encryption, retention, history and restore. A failing copy never affects the parent
-- **Automated scheduling** — In-process cron scheduler; set an app timezone so schedules run when you expect. Ticks spread deterministically over 0–30 s and share a global FIFO queue capped by *Run at most N backups at once* (default 3; manual runs take a slot but are never queued). Optional *Run missed backups after startup* replays runs skipped while the host was down through the same queue, and failed scheduled runs retry automatically (default 1 retry: 5 min, then 15/45 min up to 3; cancelled/disabled/config-error runs are not retried). While retrying, the failed run shows an amber **Retrying at HH:MM** badge and the failure webhook is deferred until the chain exhausts or hits a non-retryable error; a later success marks the failed attempt **Recovered by retry** (no alert). Retry chains survive a restart: future retries re-arm their timer, overdue/pending ones run shortly after boot through the same queue with a small stagger, and failures older than 24 hours are not retried; each chain still sends at most one failure webhook
 - **History & dashboard** — Track runs, view logs, next run times, storage usage, and success rates; run logs keep the last 512 KiB (tail + truncation marker). When a non-versioned destination reuses a fixed artifact name, older runs are marked **Replaced by a newer run** so a restore cannot silently return the newest bytes. Logs older than 30 days are trimmed to their last 16 KB. Each backup’s storage card is cached per backup (5 min, Refresh re-measures); remote server/S3/Bro destinations derive totals from the run history (marked **Estimated from history**), and deduplicated backups show unique vs logical bytes with the ratio.
-- **Restore** — One-click restore of paths, volumes, databases and Git mirrors from History, back to the source or onto another host; paths default to a fresh copy and in-place restores need an explicit confirmation naming the target. Artifacts on S3, Bro or an SSH destination are pulled first, and SSH-destination pulls need key auth. Every attempt is recorded with its target and log, Status flags untested backups, and `/api/metrics` exports the last successful restore timestamp. LazyBackup instance archives are not restored automatically, but can be downloaded from History for the manual restore.
-- **Validate before run** — Probe SSH/S3/paths/DB without transferring (backup detail → Validate); last result is stored with a timestamp
-- **Failure webhooks** — Customizable HTTPS webhook on backup failure (method, headers, `{{tag}}` body/URL templates; Discord / Telegram / Gotify / Kuma / ntfy / Slack presets)
+- **Failure webhooks** — Customizable HTTPS webhook on backup failure, overdue backups and deduplicated-storage verification problems (`backup.verify_failed`; method, headers, `{{tag}}` body/URL templates; Discord / Telegram / Gotify / Kuma / ntfy / Slack presets)
 - **Success pings** — Optional Healthchecks.io / Uptime Kuma-style ping (GET, POST or PUT) when a backup is actually delivered (Bro Space: after your friend confirms it stored it)
 - **Optional app password** — Single-operator lock (set on first run or later in Settings); session cookie lasts 30 days
-- **MCP / API tokens** — Let Cursor, Claude, or other agents manage backups via Streamable HTTP MCP at `/mcp` (Settings → API & MCP)
-- **Encryption** — Age vault (active / retired / compromised keys), recovery recipients, passphrase-wrapped export (Settings → Encryption); works with local, server, and S3 destinations. Bro Space destinations are always age-encrypted, except LazyBackup instance archives, which are only passphrase-wrapped
-- **Deduplicated storage** — Per-backup **Deduplicate storage** (`enableDedup`, on by default for new backups except folders to a local or SSH destination): packed archives (Docker volumes, database dumps, Git mirrors, and folder backups packed as `.tar.gz`) are split into content-defined chunks stored once in `<destination>/.lazybackup-chunks/`, and each run writes only new chunks plus a `<archive>.chunks.json` manifest. Folder backups from this host or an SSH source are incremental at the source when dedup is on: only new/changed files are fetched and streamed as member-independent tar chunks (`tar-member-fastcdc-v1`), using a local per-backup catalog and no full-tree temp copy/archive (source servers need GNU find and GNU tar, otherwise the run falls back to the full transfer with a log line); S3 sources keep the temp-dir path. Works with age encryption (chunks encrypted individually) and local, SSH, S3 or Bro Space destinations (Bro Space always encrypts and confirms delivery only after every pack/index/manifest object is ACKed); not for LazyBackup instance backups. Restore and download rebuild the original archive transparently for local/SSH/S3. See [Deduplicated storage](./dedup.md)
-- **Instance backup** — Back up LazyBackup itself (SQLite + age vault + SSH key rows) as a schedulable job; the archive passphrase is required at save time for any non-local destination (and for a local destination outside `BACKUP_STORAGE_PATH`). Restore is manual; download the passphrase-wrapped archive from History.
 - **Passkeys** — WebAuthn login alongside or instead of the app password (Settings → Sign-in & access)
-- **Bro Space** — Share encrypted backup space with a friend (Settings → Bro Space). Invite them to install **LazyBro**, or pair with another LazyBackup.
 - **Update check** — Settings → About & updates, the dashboard and Status compare the running version with the latest GitHub release (one cached check per ~24 h; **Check now** forces a refresh at most once every 60 s; `DISABLE_UPDATE_CHECK=true` opts out). The dashboard shows a slim, dismissible upgrade banner once per release with the `docker compose pull && docker compose up -d` hint. A maintainer-curated advisory feed (`security/advisories.json`, same fetch) flags affected versions: the banner becomes a non-dismissible warning, Status raises a critical (high/critical) or warning (low/medium) check, and Prometheus exports `lazybackup_update_available` and `lazybackup_security_advisories_affecting` from the cache.
 
 ## Deduplicated storage
 
-Opt-in per backup. The packed archive of a Docker volume, database dump, Git
+On by default for new backups, except folders landing on a local or SSH
+destination (they keep the browsable hard-linked mirror); any backup can switch
+it on or off. The packed archive of a Docker volume, database dump, Git
 mirror or folder backup (packed as `.tar.gz` instead of an rsync mirror) is cut
 into content-defined chunks (`fastcdc-gear32-v1`, 64 KiB / 128 KiB avg /
-512 KiB; incremental path backups use `tar-member-fastcdc-v1`, which chunks
-each tar member independently so unchanged files keep identical chunks) and
-saved once in ~16 MiB packs under
+512 KiB; incremental folder, S3 and Git sources use `tar-member-fastcdc-v1`,
+which chunks each tar member independently so unchanged files keep identical
+chunks) and saved once in ~16 MiB packs under
 `<destination>/.lazybackup-chunks/packs/<sha256>.pack` with one index per pack
 under `index/<packId>.idx` (`.idx.age` when encrypted; encrypted blobs are
 individually age-encrypted). Each run's artifact is a strict JSON manifest v2
@@ -47,15 +52,68 @@ encrypted download still returns `.age`).
 
 Not available for `lazybackup_instance` backups. Path
 backups with dedup are no longer browsable mirrors (`deleteExtraneous` and
-`--link-dest` do not apply), and unchanged-upload skipping is bypassed. A
-deduplicated folder backup from this host or an SSH source lists metadata and
-fetches only new/changed regular files (no full-tree temp dir or archive file);
-the per-backup source catalog lives at
-`<instanceDataDir>/cache/dedup-catalog/<configId>.json.gz` and is reset when the
-destination, archive root or age key/recipients change. SSH sources need GNU
-find and GNU tar; without them the run logs `Incremental source listing
-unavailable (needs GNU find and tar): …; using full transfer` and falls back to
-the classic temp-dir transfer. S3 sources always use the classic transfer.
+`--link-dest` do not apply), and unchanged-upload skipping is bypassed.
+
+- **Streaming, little temp space.** Docker volume tars and database dumps are
+  piped straight into the chunk store, so the host temp dir only holds about
+  two ~16 MiB packs instead of the whole archive. `DEDUP_ARCHIVE_STAGING=auto`
+  (default) stages the archive first only when the temp dir has at least
+  max(2 × the backup's last successful run, that size + 1 GiB) free, which lets
+  the dump finish at source speed; `stream` or `stage` forces a mode, and each
+  run logs its choice in a `Deduplicated landing: …` line. The same setting
+  governs restores, downloads and deduplicated linked copies (see
+  [configuration](configuration.md)).
+- **Incremental sources.** A deduplicated folder backup from this host or an
+  SSH source lists metadata and fetches only new/changed regular files, with no
+  full-tree temp dir or archive file. The per-backup source catalog lives at
+  `<instanceDataDir>/cache/dedup-catalog/<configId>.ndjson.gz` and is reset when
+  the destination, archive root, age key/recipients, source or exclude
+  patterns change. SSH sources need GNU find and GNU tar; without them (or for
+  a single file, non-UTF-8 names or very large listings) the run logs
+  `Incremental source listing unavailable…; streaming a full tar from the source
+  (no temporary copy)` and streams one plain `tar` from the source instead:
+  every file is read and sent, but nothing is staged. S3 prefixes are
+  incremental too (unchanged size, ETag and modification time are reused
+  without a download), and Git mirrors stream the updated mirror while reusing
+  unchanged files without reading them.
+- **Streamed restores and downloads.** Restores read the archive straight from
+  the chunk store: a full verification pass (every chunk, the total size and
+  the content hash) runs before the target is touched, then the restore pass.
+  Downloads stream to the browser. `auto` stages instead only when the temp dir
+  clearly has room.
+- **Low memory and fewer requests.** Chunk ids are kept in compact binary
+  tables, and S3/SSH destinations keep a local cache of pack indexes so a run
+  downloads only new ones (`DEDUP_INDEX_CACHE=off` disables it,
+  `DEDUP_INDEX_CACHE_DIR` moves it).
+- **Verify and repair before you need it.** Verify runs in the background
+  (backup page **Verify** button, MCP `verify_backup`, `POST
+  /api/backups/:id/verify`; results and live progress via
+  `GET /api/verifications/:id`, cancelable). Quick verifies every manifest
+  against the run history, parses/decrypts every index, checks pack sizes and
+  that every referenced chunk resolves (and re-reads packs already known to be
+  damaged); deep (`readData=true`) also reads every pack once and checks its
+  SHA-256 and every chunk blob. A quick check cannot see a same-size change in
+  a pack not already flagged; deep can. Checks can be scheduled under
+  Settings → Data & maintenance (`dedupVerifyIntervalDays`, default 7;
+  `dedupDeepVerifyIntervalDays`, default 0/off, max 365), notify the failure
+  webhook with `backup.verify_failed` once per new set of damage, show in
+  Status and Prometheus (`lazybackup_dedup_verify_problems`,
+  `lazybackup_last_verify_success_timestamp_seconds`), mark affected history
+  rows **Damaged**, and run a quick check after a successful backup when
+  damaged rows exist. Errors point at missing/corrupt objects; orphan
+  packs/indexes and unreferenced packs are warnings. **Repair** (backup page,
+  MCP `repair_backup`, `POST /api/backups/:id/repair` with `confirm: true`)
+  re-checks candidates, salvages healthy chunks from damaged packs into new
+  packs and deletes damaged indexes so the next backup re-uploads lost data; it
+  does not invent missing data, and old runs that need it stay Damaged. Repair
+  is exclusive with backups, restores and linked copies (409). Bro Space
+  destinations are supported: the friend's app checks its own disk (a deep
+  check transfers no backup data; it must advertise `object-check`, otherwise
+  Verify asks to update it); mailbox checks wait for the friend, survive
+  restarts and expire after 7 days, while direct peers answer immediately. The
+  friend computes the hash, so this detects disk failures and lost objects, not
+  a lying friend; only a restore proves the data.
+
 Retention works on manifests as usual; after retention a conservative GC
 removes fully dead packs, orphan packs and stale indexes/temps older than 1 hour
 (skipping the whole destination if any manifest/index is unreadable or a live
@@ -80,6 +138,7 @@ Archive backups are verified during the run, not only on restore day:
 - **S3** — uploads send a SHA-256 checksum, then `HEAD` the object and compare its size (and the stored checksum for a single-part upload). Providers that reject checksum headers (older MinIO, B2, Garage, …) are retried once without them and verified by size; the run log says so.
 - **SSH destinations** — the pushed file is re-read with `sha256sum` (fallback `shasum -a 256`) through the existing SSH control session. A mismatch fails the run; a destination with neither tool logs `Remote checksum not verified (no sha256sum/shasum)` and continues.
 - **Bro Space** — direct uploads send the digest in `X-Lazybro-Sha256`; mailbox deliveries are already confirmed end to end by the ACK checksum.
+- **Deduplicated stores** — S3 packs/indexes/manifests send `ChecksumSHA256` and HEAD-check the uploaded object's size; SSH uploads verify the temp file's byte size and (when `sha256sum`/`shasum` exists) SHA-256 before the atomic rename; local files are fsynced (and their directory synced) before rename. **Verify** and scheduled checks cover the store at rest (see above). Repacking in GC verifies every chunk before copying it and aborts the repack on a corrupt chunk instead of writing it into a new pack.
 
 Each check leaves one compact `Verified: …` line in the run log. Plain path trees (rsync and per-file S3 uploads) are not included.
 
@@ -95,7 +154,10 @@ Long-running instances stay small without losing anything restorable:
   artifact, a `running` run, a Bro Space delivery still waiting for its ACK, the
   latest successful run of each backup, and a linked copy's parent run are
   never deleted. Old finished restore attempts are pruned with the same age and
-  keep floor, always keeping the latest successful restore per backup.
+  keep floor, always keeping the latest successful restore per backup. Finished
+  verification/repair runs are pruned too, keeping the newest 20 per backup
+  plus its latest verify and latest deep verify; running and waiting rows are
+  always kept.
 - **Log trimming**: logs older than 30 days keep only their last 16 KB (same
   truncation marker as the 512 KB per-run cap), for both backup history and
   restore attempts.
@@ -106,9 +168,23 @@ Long-running instances stay small without losing anything restorable:
 - **Crash leftovers** are swept at startup: plaintext temps in the host temp
   directory and aborted `.partial` archives under `BACKUP_STORAGE_PATH`, only
   when older than an hour and never following symlinks.
-- **Disk warnings**: every run logs `Low disk space: …` (without failing) when
-  the temp dir or a local destination has less free space than
-  `max(1 GiB, 2 × the last successful run)`. Status warns under 10% or 5 GiB
+- **Disk warnings and aborts**: every run logs `Low disk space: …` (without
+  failing), one line per tight filesystem, saying what the space is for and
+  how to fix it. A run that is certain not to fit is refused before it starts
+  (before pre-backup commands): a whole archive must land on a filesystem of
+  this host (staged in the temp dir, or a non-deduplicated archive at a local
+  destination, summed when they share a disk) and the free space is below the
+  last run's archive. Deduplicated destinations, streams, folder trees, SQLite
+  snapshots and first runs never abort, the failure stays retryable, and
+  `DISK_PREFLIGHT=warn` keeps it warning-only. The temp dir is only checked when the run writes there: staged archives,
+  local SQLite snapshots and relays need `max(1 GiB, 2 × the last successful
+  run)`, streamed deduplicated runs 256 MiB, plain rsync transfers and dumps
+  written in place nothing. A local destination is checked against twice the
+  last run's new deduplicated data, changed files (plain folder trees) or
+  archive size, and a shared filesystem gets one summed line. A server SQLite
+  source warns when its snapshot directory (`${TMPDIR:-/tmp}` there) is
+  smaller than the database. Move the host temp dir with `TMPDIR`
+  ([configuration](configuration.md#temp-directory-tmpdir)). Status warns under 10% or 5 GiB
   free and fails the check under 2% or 1 GiB for both the backup storage root
   and the temp directory. The dashboard shows free/total for the storage
   filesystem, and Prometheus exposes `lazybackup_storage_free_bytes` /

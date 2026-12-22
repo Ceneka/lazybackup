@@ -10,31 +10,37 @@ import * as age from 'age-encryption';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import type { peers, servers, s3Profiles } from '@/lib/db/schema';
 import { createHash, randomBytes } from 'crypto';
+import { encryptLocalFile } from '@/lib/crypto/files';
 import { requireDecryptIdentities, requireEncryptRecipients } from '@/lib/crypto/keys';
 import {
   CHUNK_STORE_DIR,
   MAX_INDEX_BYTES,
   MAX_MANIFEST_BYTES,
   assertSafeManifestRelPath,
+  createIndexCachedChunkStore,
   createLocalChunkStore,
   createS3ChunkStore,
   createSshChunkStore,
   deriveLocalManifestLocation,
   deriveRemoteManifestLocation,
   deriveS3ManifestLocation,
+  indexCacheLogLine,
   indexFileName,
   isChunkManifestName,
   isChunkMissingError,
   isEncryptedIndexName,
   isSafeIndexName,
   manifestStoreResolvesToStore,
-  materializeChunkedArtifact,
   packIdFromIndexName,
+  planChunkedArtifact,
+  writeChunkedArtifactPlan,
   parseChunkIndex,
   parseChunkManifest,
   readBoundedS3Body,
+  summarizeChunkManifest,
   type ChunkIndex,
   type ChunkManifest,
+  type ChunkManifestSummary,
   type ChunkStore,
 } from '@/lib/dedup';
 import { readFileBounded } from '@/lib/dedup/store';
@@ -58,6 +64,7 @@ import { streamRemoteCommandToFile } from '@/lib/ssh/stream-command';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import type { Readable } from 'stream';
 import {
   isRestoreError,
   mapS3DownloadError,
@@ -85,6 +92,8 @@ export type MaterializeDedupArtifactOptions = {
   enableDedup?: boolean | null;
   /** Run history id (peer recalls/retry context). */
   historyId?: string | null;
+  /** Backup config that owns the run (scopes the S3/SSH index cache; none without it). */
+  configId?: string | null;
   signal?: AbortSignal;
 };
 
@@ -152,7 +161,7 @@ function derivePeerManifestLocation(
 type PreparedPeerDedup = {
   tempDir: string;
   manifestBytes: Uint8Array;
-  manifest: ChunkManifest;
+  manifest: ChunkManifestSummary;
   manifestRelPath: string;
   store: ChunkStore;
   identities: string[] | undefined;
@@ -580,7 +589,7 @@ async function preparePeerDedupStore(
     return {
       tempDir,
       manifestBytes,
-      manifest,
+      manifest: summarizeChunkManifest(manifest),
       manifestRelPath,
       store: localStore,
       identities,
@@ -736,9 +745,39 @@ function mapMaterializeError(error: unknown, artifactPath: string): Error {
   return error instanceof Error ? error : new Error(message);
 }
 
-export async function materializeDedupArtifact(
+export type DedupArtifactSource = {
+  archiveName: string;
+  /** The manifest without its chunk list (the plan keeps compact ids). */
+  manifest: ChunkManifestSummary;
+  /** Stored blob bytes one pass reads from the chunk store. */
+  storedBytes: number;
+  /** Plaintext size after gunzip (sealed for encrypted manifests). */
+  rawSize: number;
+  encrypted: boolean;
+  /** Exact byte length `open()` emits when known (unencrypted manifests). */
+  emittedBytes: number | null;
+  /**
+   * Stream the materialized plain `.gz` (decrypted for age manifests). Each
+   * call is one verified pass over the chunk store; errors destroy the stream
+   * with the same restore error a staged materialization would throw.
+   */
+  open: (signal?: AbortSignal) => Readable;
+  /** Release the S3 lease / SSH session / identity file / peer temp store. */
+  dispose: () => Promise<void>;
+  /** `Index cache: …` line for S3/SSH destinations (null for local/peer). */
+  indexCacheLog?: string | null;
+};
+
+/**
+ * Open a deduplicated artifact for streaming: read + verify the manifest from
+ * its endpoint (local, S3, SSH destination, Bro peer), plan every chunk, and
+ * keep the endpoint resources alive until `dispose()`. Planning errors
+ * (missing chunk, bad index, missing identities, invalid manifest, pending
+ * Bro recall) are thrown here, before any byte is emitted.
+ */
+export async function openDedupArtifactSource(
   options: MaterializeDedupArtifactOptions
-): Promise<{ localPath: string; tempDir: string }> {
+): Promise<DedupArtifactSource> {
   const artifactPath = options.artifactPath;
   const kind = options.destinationKind || 'local';
   if (!isChunkManifestArtifactPath(artifactPath, options.enableDedup)) {
@@ -754,10 +793,23 @@ export async function materializeDedupArtifact(
   let ssh: SshSession | null = null;
   let store: ChunkStore | null = null;
   let identities: string[] | undefined;
+  let disposed = false;
+  const dispose = async (): Promise<void> => {
+    if (disposed) return;
+    disposed = true;
+    await store?.dispose?.().catch(() => {});
+    await cleanupIdentity?.().catch(() => {});
+    ssh?.dispose();
+    if (tempDir) {
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  };
 
   try {
     let manifestBytes: Uint8Array;
-    let manifest: ChunkManifest;
+    // Summaries only: the plan re-parses the verified bytes into compact ids,
+    // so no parsed chunk list lives beside it during planning or streaming.
+    let manifest: ChunkManifestSummary;
     let manifestRelPath: string;
 
     if (kind === 'local') {
@@ -778,7 +830,7 @@ export async function materializeDedupArtifact(
         throw error;
       }
       verifyManifestBytes(manifestBytes, artifactPath, options.expectedSha256);
-      manifest = parseManifestOrThrow(manifestBytes, artifactPath);
+      manifest = summarizeChunkManifest(parseManifestOrThrow(manifestBytes, artifactPath));
       const location = deriveLocalManifestLocation(manifestPath, manifest.store);
       if (!location) throw invalidStoreLocation(artifactPath, manifest.store);
       store = createLocalChunkStore({ baseDir: location.base });
@@ -811,10 +863,22 @@ export async function materializeDedupArtifact(
         options.signal
       );
       verifyManifestBytes(manifestBytes, artifactPath, options.expectedSha256);
-      manifest = parseManifestOrThrow(manifestBytes, artifactPath);
+      manifest = summarizeChunkManifest(parseManifestOrThrow(manifestBytes, artifactPath));
       const location = deriveS3ManifestLocation(parsed.key, manifest.store);
       if (!location) throw invalidStoreLocation(artifactPath, manifest.store);
-      store = createS3ChunkStore({ profile, prefix: location.base });
+      store = createIndexCachedChunkStore(
+        createS3ChunkStore({ profile, prefix: location.base }),
+        {
+          configId: options.configId ?? null,
+          identity: {
+            kind: 's3',
+            endpoint: profile.endpoint,
+            region: profile.region,
+            bucket: profile.bucket,
+            prefix: location.base,
+          },
+        }
+      );
       manifestRelPath = location.manifestRelPath;
     } else if (kind === 'server') {
       const server = assertServerDestPullable(options.destinationServer);
@@ -823,52 +887,69 @@ export async function materializeDedupArtifact(
       const privateKey = await resolvePrivateKeyForServer(serverConfig);
       const identity = await writeTemporarySshIdentityFile(privateKey);
       cleanupIdentity = identity.cleanup;
-      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-dedup-'));
-      const probePath = path.join(tempDir, '.manifest.read');
+      const probeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-dedup-manifest-'));
+      const probePath = path.join(probeDir, '.manifest.read');
       try {
-        await streamRemoteCommandToFile({
-          username: server.username,
-          host: server.host,
-          port: server.port,
-          identityKeyPath: identity.path,
-          remoteCommand: `cat ${remotePathShellWord(artifactPath)}`,
-          outputPath: probePath,
-          signal: options.signal,
-          maxBytes: MAX_MANIFEST_BYTES,
-        });
-      } catch (error) {
-        const message = describeError(error);
-        if (/No such file|does not exist|not found|Cannot open|cat:/i.test(message)) {
-          throw restoreRequestError(
-            `Backup artifact not found on dest server: ${artifactPath}`,
-            'artifact-missing'
-          );
+        try {
+          await streamRemoteCommandToFile({
+            username: server.username,
+            host: server.host,
+            port: server.port,
+            identityKeyPath: identity.path,
+            remoteCommand: `cat ${remotePathShellWord(artifactPath)}`,
+            outputPath: probePath,
+            signal: options.signal,
+            maxBytes: MAX_MANIFEST_BYTES,
+          });
+        } catch (error) {
+          const message = describeError(error);
+          if (/No such file|does not exist|not found|Cannot open|cat:/i.test(message)) {
+            throw restoreRequestError(
+              `Backup artifact not found on dest server: ${artifactPath}`,
+              'artifact-missing'
+            );
+          }
+          throw error;
         }
-        throw error;
+        manifestBytes = await readFileBounded(
+          probePath,
+          MAX_MANIFEST_BYTES,
+          `Chunk manifest ${artifactPath}`
+        );
+      } finally {
+        await fs.rm(probeDir, { recursive: true, force: true }).catch(() => {});
       }
-      manifestBytes = await readFileBounded(
-        probePath,
-        MAX_MANIFEST_BYTES,
-        `Chunk manifest ${artifactPath}`
-      );
-      await fs.rm(probePath, { force: true });
       verifyManifestBytes(manifestBytes, artifactPath, options.expectedSha256);
-      manifest = parseManifestOrThrow(manifestBytes, artifactPath);
+      manifest = summarizeChunkManifest(parseManifestOrThrow(manifestBytes, artifactPath));
       const location = deriveRemoteManifestLocation(artifactPath, manifest.store);
       if (!location) throw invalidStoreLocation(artifactPath, manifest.store);
-      store = createSshChunkStore({
-        session: ssh,
-        basePath: location.base,
-        commandTarget: {
-          username: server.username,
-          host: server.host,
-          port: server.port,
-          identityKeyPath: identity.path,
-        },
-      });
+      store = createIndexCachedChunkStore(
+        createSshChunkStore({
+          session: ssh,
+          basePath: location.base,
+          commandTarget: {
+            username: server.username,
+            host: server.host,
+            port: server.port,
+            identityKeyPath: identity.path,
+          },
+        }),
+        {
+          configId: options.configId ?? null,
+          identity: {
+            kind: 'ssh',
+            serverId: server.id,
+            host: server.host,
+            port: server.port,
+            basePath: location.base,
+          },
+        }
+      );
       manifestRelPath = location.manifestRelPath;
     } else if (kind === 'peer') {
       const prepared = await preparePeerDedupStore(options, artifactPath);
+      // The peer's packs were fetched into this temp store; it stays until
+      // dispose() because every pass reads from it.
       tempDir = prepared.tempDir;
       manifestBytes = prepared.manifestBytes;
       manifest = prepared.manifest;
@@ -882,51 +963,94 @@ export async function materializeDedupArtifact(
       );
     }
 
-    // The manifest was read, hash-checked and parsed once above; pass the
-    // verified bytes into materialization so it never re-reads from storage.
-    const encrypted = manifest.encryption === 'age';
-    let reencryptRecipients: string[] | undefined;
-    if (encrypted) {
-      // Encrypted manifests always need identities to verify sealed metadata
-      // and chunks; a download (decrypt=false) re-wraps the result as .age.
+    // Encrypted manifests always need identities to verify sealed metadata
+    // and chunks.
+    if (manifest.encryption === 'age') {
       identities = identities ?? (await requireDecryptIdentities());
-      if (options.decrypt === false) {
-        reencryptRecipients = await requireEncryptRecipients();
-      }
     }
 
-    if (!tempDir) {
-      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-dedup-'));
-    }
-    const outputDir = tempDir;
-    const materialized = await materializeChunkedArtifact({
+    // The manifest was read, hash-checked and parsed once above; the plan
+    // reuses the verified bytes so it never re-reads them from storage.
+    const plan = await planChunkedArtifact({
       store,
       manifestRelPath,
       expectedManifestSha256: options.expectedSha256 ?? null,
       manifestBytes,
-      outputDir,
       identities,
-      reencryptRecipients,
       signal: options.signal,
     });
+    const mapError = (error: unknown) => mapMaterializeError(error, artifactPath);
+    return {
+      archiveName: plan.archiveName,
+      manifest: plan.manifest,
+      storedBytes: plan.storedBytes,
+      rawSize: plan.rawSize,
+      encrypted: plan.encrypted,
+      emittedBytes: plan.emittedBytes,
+      open: (signal?: AbortSignal) => {
+        if (disposed) throw new Error('Deduplicated artifact source was disposed');
+        return plan.open({ signal, mapError });
+      },
+      dispose,
+      indexCacheLog: indexCacheLogLine(store),
+    };
+  } catch (error) {
+    await dispose();
+    throw mapMaterializeError(error, artifactPath);
+  }
+}
+
+/**
+ * Stage a deduplicated artifact as a plain `.gz` in a fresh temp dir (or, for
+ * downloads of encrypted manifests, a re-encrypted `<archive>.age`). Uses the
+ * same plan as streaming: open the source, write one pass to the temp file.
+ */
+export async function materializeDedupArtifact(
+  options: MaterializeDedupArtifactOptions
+): Promise<{ localPath: string; tempDir: string }> {
+  const source = await openDedupArtifactSource(options);
+  return stageDedupArtifactSource(source, options);
+}
+
+/** Write one pass of an opened source into a new temp dir; disposes the source. */
+export async function stageDedupArtifactSource(
+  source: DedupArtifactSource,
+  options: Pick<MaterializeDedupArtifactOptions, 'artifactPath' | 'decrypt' | 'signal'>
+): Promise<{ localPath: string; tempDir: string }> {
+  let tempDir: string | null = null;
+  try {
+    let reencryptRecipients: string[] | undefined;
+    if (source.encrypted && options.decrypt === false) {
+      reencryptRecipients = await requireEncryptRecipients();
+    }
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-dedup-'));
+    const outputDir = tempDir;
+    const plainPath = await writeChunkedArtifactPlan(
+      { archiveName: source.archiveName, open: ({ signal } = {}) => source.open(signal) },
+      outputDir,
+      options.signal
+    );
+    let localPath = plainPath;
     if (reencryptRecipients) {
+      const encryptedFile = await encryptLocalFile(
+        plainPath,
+        reencryptRecipients,
+        `${plainPath}.age`,
+        { signal: options.signal }
+      );
+      localPath = encryptedFile.outPath;
       // Do not leave the plaintext archive beside the .age copy in temp.
-      const plainPath = path.join(outputDir, manifest.archive);
-      if (materialized.localPath !== plainPath) {
-        await fs.rm(plainPath, { force: true }).catch(() => {});
-      }
+      await fs.rm(plainPath, { force: true }).catch(() => {});
     }
     const finalTempDir = outputDir;
     tempDir = null;
-    return { localPath: materialized.localPath, tempDir: finalTempDir };
+    return { localPath, tempDir: finalTempDir };
   } catch (error) {
     if (tempDir) {
       await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
-    throw mapMaterializeError(error, artifactPath);
+    throw mapMaterializeError(error, options.artifactPath);
   } finally {
-    await store?.dispose?.().catch(() => {});
-    await cleanupIdentity?.().catch(() => {});
-    ssh?.dispose();
+    await source.dispose();
   }
 }

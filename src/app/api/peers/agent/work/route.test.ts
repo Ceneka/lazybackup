@@ -6,6 +6,7 @@ const realStaging = { ...(await import('@/lib/peer/staging')) };
 const realRetention = { ...(await import('@/lib/peer/retention')) };
 const realRecall = { ...(await import('@/lib/peer/recall')) };
 const realPairing = { ...(await import('@/lib/peer/pairing')) };
+const realChecks = { ...(await import('@/lib/peer/checks')) };
 
 let authorized = true;
 let peerRow: Record<string, unknown> = {};
@@ -26,6 +27,9 @@ mock.module('@/lib/peer/staging', () => ({
   listStagedObjects: async () => [],
   stagingUsedBytes: async () => 0,
 }));
+mock.module('@/lib/peer/checks', () => ({
+  listPendingPeerChecksForWork: async () => [],
+}));
 
 const { GET } = await import('@/app/api/peers/agent/work/route');
 
@@ -34,6 +38,7 @@ afterAll(() => {
   mock.module('@/lib/peer/recall', () => realRecall);
   mock.module('@/lib/peer/retention', () => realRetention);
   mock.module('@/lib/peer/staging', () => realStaging);
+  mock.module('@/lib/peer/checks', () => realChecks);
 });
 
 function request(): NextRequest {

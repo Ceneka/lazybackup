@@ -1,12 +1,21 @@
 import { shellSingleQuote } from '@/lib/ssh/rsync';
 import {
+  streamCommandOutputToStream,
+  streamFileToCommandInput,
   streamFileToRemoteCommand,
   streamRemoteCommandToFile,
+  streamRemoteCommandToStream,
   type SshCommandTarget,
   type StreamSpawn,
 } from '@/lib/ssh/stream-command';
 import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
+import {
+  restoreInputStreamOptions,
+  verifyGzipRestoreInput,
+  type RestoreArtifactInput,
+  type RestoreArtifactStreamInput,
+} from '@/lib/backup/restore-input';
 import {
   ArchiveSelfTestError,
   createArtifactInspector,
@@ -19,6 +28,7 @@ import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { finished, pipeline } from 'stream/promises';
+import { Transform, type Writable } from 'stream';
 import { promisify } from 'util';
 import { createGzip } from 'zlib';
 import type { SshSession } from '@/lib/ssh/session';
@@ -446,6 +456,26 @@ export function buildPackDatabaseStreamCommand(
   );
 }
 
+/**
+ * Host-side command that writes the dump's gzip stream to stdout (deduplicated
+ * streaming landing on this host). Native clients keep the process PATH (the
+ * binaries may live outside the standard dirs); docker exec uses the same
+ * standard PATH as the file variant. The exit status covers the dump stage.
+ */
+export function buildLocalPackDatabaseStreamCommand(
+  conn: DatabaseConnection,
+  options?: { passwordFile?: string }
+): string {
+  if (conn.engine === 'sqlite') {
+    return buildPackSqliteStreamCommand(conn.database);
+  }
+  assertValidDatabaseName(conn.database);
+  const dumpPart = buildDumpPart(conn, options?.passwordFile);
+  return buildDumpToStdoutWithStatus(
+    conn.client === 'docker' ? `${REMOTE_STANDARD_PATH} ${dumpPart}` : dumpPart
+  );
+}
+
 /** Client side of a restore: the command that consumes SQL on stdin. */
 function buildRestoreClientPart(conn: DatabaseConnection, passwordFile?: string): string {
   let clientArgs = buildRestoreClientArgs(conn);
@@ -527,10 +557,12 @@ export function buildRestoreDatabaseCommand(
  */
 export function buildRestoreDatabaseStreamCommand(
   conn: DatabaseConnection,
-  options?: { passwordFile?: string }
+  options?: { passwordFile?: string; expectedRawBytes?: number | null }
 ): string {
   if (conn.engine === 'sqlite') {
-    return buildRestoreSqliteStreamCommand(conn.database);
+    return buildRestoreSqliteStreamCommand(conn.database, {
+      expectedRawBytes: options?.expectedRawBytes,
+    });
   }
   assertValidDatabaseName(conn.database);
   const restorePart = buildRestoreClientPart(conn, options?.passwordFile);
@@ -616,17 +648,38 @@ export function archiveFileNameForDatabase(
 }
 
 /**
+ * One stderr warning (never fatal) when the snapshot dir has less free space
+ * than the database file. POSIX/BusyBox tools only; any failing probe skips it.
+ */
+const SQLITE_SNAPSHOT_SPACE_WARNING =
+  'WARNING: low space for the SQLite snapshot: %s has %s MiB free but the database is %s MiB; the backup may fail. Point TMPDIR at a larger disk on that host (for an SSH source, e.g. in /etc/environment).';
+
+function sqliteSnapshotSpaceCheck(quotedDb: string): string {
+  return [
+    `sz=$({ stat -c %s ${quotedDb} || wc -c < ${quotedDb}; } 2>/dev/null | tr -d ' \t')`,
+    `; fk=$(df -Pk "$tdir" 2>/dev/null | awk 'NR==2 {print $4}')`,
+    `; if [ -n "$sz" ] && [ -n "$fk" ] && [ "$sz" -eq "$sz" ] 2>/dev/null && [ "$fk" -eq "$fk" ] 2>/dev/null && [ "$fk" -lt $(( (sz + 1023) / 1024 )) ]; then printf ${shellSingleQuote(
+      `${SQLITE_SNAPSHOT_SPACE_WARNING}\n`
+    )} "$tdir" "$((fk / 1024))" "$((sz / 1048576))" >&2; fi`,
+  ].join(' ');
+}
+
+/**
  * SQLite pack pipeline. `.backup`/`VACUUM INTO` can only write a file, so a
- * temporary snapshot of the database's size is unavoidable on the source; it is
- * removed on every exit path. The compressed archive itself goes to `redirect`
- * (a file, or stdout when streamed to the LazyBackup host).
+ * temporary snapshot of the database's size is unavoidable on the source; it
+ * goes to `${TMPDIR:-/tmp}` (warned when that looks too small) and is removed
+ * on every exit path, including a killed run. The compressed archive itself
+ * goes to `redirect` (a file, or stdout when streamed to the LazyBackup host).
  */
 function buildPackSqliteScript(dbPath: string, redirect: string): string {
   assertValidSqlitePath(dbPath);
   const quotedDb = shellSingleQuote(dbPath.trim());
   return [
     REMOTE_STANDARD_PATH,
-    'tmp=$(mktemp /tmp/lazybackup-sqlite-XXXXXX)',
+    'tdir="${TMPDIR:-/tmp}" tmp=',
+    `; trap '[ -z "$tmp" ] || rm -f "$tmp"; exit 143' HUP INT TERM`,
+    `; ${sqliteSnapshotSpaceCheck(quotedDb)}`,
+    '; tmp=$(mktemp "$tdir/lazybackup-sqlite-XXXXXX") || exit 1',
     `; if command -v sqlite3 >/dev/null 2>&1; then sqlite3 ${quotedDb} ".backup $tmp"; else echo ${shellSingleQuote(
       'WARNING: sqlite3 is not installed on the source host; falling back to cp of the live SQLite file. The backup can be inconsistent if the database is being written. Install sqlite3 for a consistent snapshot.'
     )} >&2; cp ${quotedDb} "$tmp"; fi`,
@@ -821,8 +874,18 @@ export async function packSqliteSnapshotLocal(
  * The decompressed database still needs a temp file next to the target for the
  * atomic rename, so the target host needs free space equal to the database.
  */
-function buildRestoreSqliteScript(dbPath: string, source: string): string {
+function buildRestoreSqliteScript(
+  dbPath: string,
+  source: string,
+  expectedRawBytes?: number | null
+): string {
   assertValidSqlitePath(dbPath);
+  if (
+    expectedRawBytes != null &&
+    (!Number.isSafeInteger(expectedRawBytes) || expectedRawBytes < 0)
+  ) {
+    throw new Error(`Invalid expected SQLite restore size: ${expectedRawBytes}`);
+  }
   const target = dbPath.trim();
   const quotedDb = shellSingleQuote(target);
   const sourceArg = source ? ` ${source}` : '';
@@ -836,10 +899,21 @@ function buildRestoreSqliteScript(dbPath: string, source: string): string {
   // Decompress next to the target and rename only on success. Writing the
   // archive straight over the live file truncates it even when gzip fails
   // halfway, destroying the database the restore was supposed to fix.
+  // A single-pass stream restore also requires the decompressed size to match
+  // the manifest's raw size before the rename: the deduplicated stream holds
+  // its last chunk back until every check passed, so a failed stream that
+  // closed stdin at a gzip member boundary can never look complete.
+  const sizeGate =
+    expectedRawBytes != null
+      ? ` && { sz=$(wc -c < "$tmp" | tr -d ' \t'); [ "$sz" = "${expectedRawBytes}" ] || { echo "lazybackup: restored SQLite stream is incomplete ($sz of ${expectedRawBytes} bytes)" >&2; false; }; }`
+      : '';
   return [
     `${REMOTE_STANDARD_PATH} mkdir -p "$(dirname -- ${quotedDb})"`,
+    // A killed restore (cancel) must not leave the database-sized temp file
+    // next to the target.
+    `&& tmp= && trap '[ -z "$tmp" ] || rm -f "$tmp"; exit 143' HUP INT TERM`,
     `&& tmp=$(mktemp ${tempTemplate})`,
-    `&& { gzip -dc${sourceArg} > "$tmp" && mv -f "$tmp" ${quotedDb} && rm -f ${staleSidecars}; ec=$?`,
+    `&& { gzip -dc${sourceArg} > "$tmp"${sizeGate} && mv -f "$tmp" ${quotedDb} && rm -f ${staleSidecars}; ec=$?`,
     `; [ "$ec" -eq 0 ] || rm -f "$tmp"; exit "$ec"; }`,
   ].join(' ');
 }
@@ -848,9 +922,15 @@ export function buildRestoreSqliteCommand(dbPath: string, archiveFilePath: strin
   return buildRestoreSqliteScript(dbPath, shellSingleQuote(archiveFilePath));
 }
 
-/** Restore SQLite from a gzip stream on stdin (temp snapshot next to target). */
-export function buildRestoreSqliteStreamCommand(dbPath: string): string {
-  return buildRestoreSqliteScript(dbPath, '');
+/**
+ * Restore SQLite from a gzip stream on stdin (temp snapshot next to target).
+ * `expectedRawBytes` (decompressed size) gates the rename when known.
+ */
+export function buildRestoreSqliteStreamCommand(
+  dbPath: string,
+  options?: { expectedRawBytes?: number | null }
+): string {
+  return buildRestoreSqliteScript(dbPath, '', options?.expectedRawBytes);
 }
 
 export function buildSqliteTestCommand(dbPath: string): string {
@@ -1307,12 +1387,205 @@ export async function packDatabaseDumpRemote(options: {
   }
 }
 
+export type StreamedDatabaseDump = {
+  /** gzip bytes written into the sink. */
+  bytes: number;
+  stdout: string;
+  stderr: string;
+  /** Hash + self-test computed on the streamed bytes (single pass). */
+  inspection: ArtifactInspection;
+};
+
+/** gzip/write failure after the SQLite snapshot (no cp fallback: bytes already left). */
+class SqliteStreamWriteError extends Error {}
+
+function countingTransform(onBytes: (count: number) => void): Transform {
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      onBytes(chunk.length);
+      callback(null, chunk);
+    },
+  });
+}
+
+/**
+ * Like {@link packDatabaseDumpLocal}, but writes the gzip stream into `sink`
+ * instead of a file (deduplicated landing without a temporary archive). The
+ * promise resolves only after the dump command exited 0 (its pipeline status
+ * covers the dump stage, not just gzip) and the archive self-test passed;
+ * any failure rejects. `sink` is written to but its completion is owned by
+ * the caller (see `lib/backup/dedup-archive-stream.ts`).
+ */
+export async function streamDatabaseDumpLocal(
+  conn: DatabaseConnection,
+  options: {
+    sink: Writable;
+    signal?: AbortSignal;
+    archiveName?: string;
+    /** Test seam for the dump command (shell pipelines). */
+    spawnImpl?: StreamSpawn;
+    /** Test seam: whether the `sqlite3` CLI is available on this host. */
+    sqlite3Available?: () => Promise<boolean>;
+  }
+): Promise<StreamedDatabaseDump> {
+  const archiveName = options.archiveName ?? archiveFileNameForDatabase(conn.database, conn.engine);
+  const inspector = createArtifactInspector(archiveName);
+  const runShell = (command: string) =>
+    streamCommandOutputToStream({
+      argv: ['/bin/sh', '-c', command],
+      outputStream: options.sink,
+      signal: options.signal,
+      spawnImpl: options.spawnImpl,
+      label: 'Database dump',
+      outputTransform: inspector,
+    });
+  try {
+    options.signal?.throwIfAborted();
+    let streamed: { bytes: number; stderr: string };
+    if (conn.engine === 'sqlite') {
+      const hasCli = await (options.sqlite3Available ?? localSqlite3Available)();
+      if (hasCli) {
+        streamed = await runShell(buildLocalPackDatabaseStreamCommand(conn));
+      } else {
+        try {
+          streamed = await streamSqliteSnapshotLocal(conn.database, {
+            sink: options.sink,
+            inspector,
+            signal: options.signal,
+          });
+        } catch (snapshotError) {
+          if (
+            snapshotError instanceof ArchiveSelfTestError ||
+            snapshotError instanceof SqliteStreamWriteError ||
+            options.signal?.aborted
+          ) {
+            throw snapshotError;
+          }
+          // The snapshot itself failed before any byte was written: same cp
+          // fallback (and warning) as the file variant.
+          const fallback = await runShell(buildLocalPackDatabaseStreamCommand(conn));
+          streamed = {
+            ...fallback,
+            stderr: `${formatSqliteFallbackWarning(snapshotError)}\n${fallback.stderr}`,
+          };
+        }
+      }
+    } else {
+      streamed = await withLocalPasswordFile(conn, (passwordFile) =>
+        runShell(buildLocalPackDatabaseStreamCommand(conn, { passwordFile }))
+      );
+    }
+    const inspection = await inspector.result();
+    return { bytes: streamed.bytes, stdout: '', stderr: streamed.stderr, inspection };
+  } catch (error) {
+    if (error instanceof ArchiveSelfTestError) throw error;
+    throw new Error(
+      `Failed to dump database ${conn.database}: ${
+        error instanceof Error ? error.message : 'Command failed'
+      }`
+    );
+  }
+}
+
+/**
+ * Bun `VACUUM INTO` snapshot (kept in a temp dir: SQLite can only snapshot to
+ * a file) gzipped into `sink`; the compressed archive is never staged.
+ */
+async function streamSqliteSnapshotLocal(
+  dbPath: string,
+  options: { sink: Writable; inspector: Transform; signal?: AbortSignal }
+): Promise<{ bytes: number; stderr: string }> {
+  assertValidSqlitePath(dbPath);
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-sqlite-'));
+  const snapshotPath = path.join(tmpDir, 'snapshot.db');
+  try {
+    const result = await snapshotSqliteLocal(dbPath, snapshotPath);
+    let bytes = 0;
+    try {
+      await pipeline(
+        createReadStream(snapshotPath),
+        createGzip(),
+        options.inspector,
+        countingTransform((count) => {
+          bytes += count;
+        }),
+        options.sink,
+        ...(options.signal ? [{ signal: options.signal }] : [])
+      );
+    } catch (error) {
+      if (error instanceof ArchiveSelfTestError) throw error;
+      throw new SqliteStreamWriteError(
+        error instanceof Error ? error.message : String(error)
+      );
+    }
+    return { bytes, stderr: result.stderr };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Like {@link packDatabaseDumpRemote}, but pipes the SSH stdout into `sink`
+ * (no file on this host). Resolves only when the remote command exited 0 —
+ * its pipeline status file makes a failed pg_dump/mysqldump exit non-zero
+ * even though gzip closed its stream cleanly — and the self-test passed.
+ */
+export async function streamDatabaseDumpRemote(options: {
+  ssh: SshSession;
+  conn: DatabaseConnection;
+  sink: Writable;
+  target: SshCommandTarget;
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+  bandwidthLimitKbps?: number | null;
+  archiveName?: string;
+  /** Test seam: wraps the remote password file handling. */
+  withPasswordFile?: <T>(fn: (passwordFile: string) => Promise<T>) => Promise<T>;
+}): Promise<StreamedDatabaseDump> {
+  const { ssh, conn, target } = options;
+  try {
+    const inspector = createArtifactInspector(options.archiveName ?? '');
+    const run = (remoteCommand: string) =>
+      streamRemoteCommandToStream({
+        ...target,
+        remoteCommand,
+        outputStream: options.sink,
+        signal: options.signal,
+        spawnImpl: options.spawnImpl,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
+        outputTransform: inspector,
+      });
+    const withPasswordFile =
+      options.withPasswordFile ??
+      (<T>(fn: (passwordFile: string) => Promise<T>) => withRemotePasswordFile(ssh, conn, fn));
+    const streamed =
+      conn.engine === 'sqlite'
+        ? await run(buildPackDatabaseStreamCommand(conn))
+        : await withPasswordFile((passwordFile) =>
+            run(buildPackDatabaseStreamCommand(conn, { passwordFile }))
+          );
+    const inspection = await inspector.result();
+    return { bytes: streamed.bytes, stdout: '', stderr: streamed.stderr, inspection };
+  } catch (error) {
+    if (error instanceof ArchiveSelfTestError) throw error;
+    throw new Error(
+      `Failed to dump database ${conn.database}: ${
+        error instanceof Error ? error.message : 'Command failed'
+      }`
+    );
+  }
+}
+
 export async function restoreDatabaseLocal(
   conn: DatabaseConnection,
-  archiveFilePath: string,
-  options?: { signal?: AbortSignal }
+  input: RestoreArtifactInput,
+  options?: { signal?: AbortSignal; spawnImpl?: StreamSpawn }
 ): Promise<{ stdout: string; stderr: string }> {
   options?.signal?.throwIfAborted();
+  if (input.kind === 'stream') {
+    return restoreDatabaseLocalFromStream(conn, input, options);
+  }
+  const archiveFilePath = input.path;
   if (conn.engine === 'sqlite') {
     const cmd = buildRestoreDatabaseCommand(conn, archiveFilePath);
     const result = await runArgv(
@@ -1360,6 +1633,79 @@ export async function restoreDatabaseLocal(
 }
 
 /**
+ * Local restore from a reopenable stream (deduplicated artifact, no staged
+ * archive). Non-SQLite: one full gunzip verification pass, then the load pass
+ * through the same status-checked pipeline as remote restores (password via a
+ * 0600 file). SQLite: one pass into the temp file next to the target, renamed
+ * only when the decompressed size matches the manifest's raw size.
+ */
+async function restoreDatabaseLocalFromStream(
+  conn: DatabaseConnection,
+  input: RestoreArtifactStreamInput,
+  options?: { signal?: AbortSignal; spawnImpl?: StreamSpawn }
+): Promise<{ stdout: string; stderr: string }> {
+  const signal = options?.signal;
+  try {
+    if (conn.engine === 'sqlite' && input.rawSize == null) {
+      // No commit gate available: verify the whole stream first.
+      await verifyGzipStreamInput(input, signal);
+    } else if (conn.engine !== 'sqlite') {
+      await verifyGzipStreamInput(input, signal);
+    }
+    signal?.throwIfAborted();
+    const run = (command: string) =>
+      streamFileToCommandInput({
+        argv: ['/bin/sh', '-c', command],
+        ...restoreInputStreamOptions(input, signal),
+        signal,
+        spawnImpl: options?.spawnImpl,
+        label: 'Database restore',
+        // SQLite: closing stdin is enough (the size gate refuses the rename and
+        // the script removes its temp file); killing could race the cleanup.
+        keepRunningOnInputError: conn.engine === 'sqlite',
+      });
+    const streamed =
+      conn.engine === 'sqlite'
+        ? await run(
+            buildRestoreDatabaseStreamCommand(conn, { expectedRawBytes: input.rawSize })
+          )
+        : await withLocalPasswordFile(conn, (passwordFile) =>
+            run(buildRestoreDatabaseStreamCommand(conn, { passwordFile }))
+          );
+    return { stdout: '', stderr: streamed.stderr };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new Error(
+      `Failed to restore database ${conn.database}: ${
+        error instanceof Error ? error.message : 'Command failed'
+      }`
+    );
+  }
+}
+
+/**
+ * Verification pass over a stream input: full streaming gunzip (concatenated
+ * members accepted) read to the end, so the chunk store's final size/content
+ * check also ran. Nothing has touched the target yet.
+ */
+async function verifyGzipStreamInput(
+  input: RestoreArtifactStreamInput,
+  signal?: AbortSignal
+): Promise<void> {
+  try {
+    await verifyGzipRestoreInput(input, signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw new Error(
+      `archive failed the gzip integrity check: ${
+        error instanceof Error ? error.message : String(error)
+      }`
+    );
+  }
+  signal?.throwIfAborted();
+}
+
+/**
  * Fail early when a local dump is not a complete gzip. `gzip` is already a
  * dependency of local database restores; if the binary is missing, skip the
  * pre-check (the streamed remote command still propagates decompressor errors).
@@ -1393,26 +1739,33 @@ async function assertLocalGzipArchive(
 export async function restoreDatabaseRemote(options: {
   ssh: SshSession;
   conn: DatabaseConnection;
-  inputPath: string;
+  /** Local dump file, or a reopenable stream (verify pass, then load pass). */
+  input: RestoreArtifactInput;
   target: SshCommandTarget;
   signal?: AbortSignal;
   spawnImpl?: StreamSpawn;
 }): Promise<{ stderr: string }> {
-  const { ssh, conn, inputPath, target } = options;
+  const { ssh, conn, input, target } = options;
   try {
     options.signal?.throwIfAborted();
-    if (conn.engine !== 'sqlite') {
-      await assertLocalGzipArchive(inputPath, options.signal);
-      options.signal?.throwIfAborted();
+    if (input.kind === 'file') {
+      if (conn.engine !== 'sqlite') {
+        await assertLocalGzipArchive(input.path, options.signal);
+        options.signal?.throwIfAborted();
+      }
+    } else if (conn.engine !== 'sqlite' || input.rawSize == null) {
+      await verifyGzipStreamInput(input, options.signal);
     }
+    const expectedRawBytes = input.kind === 'stream' ? input.rawSize : null;
     const streamed =
       conn.engine === 'sqlite'
         ? await streamFileToRemoteCommand({
             ...target,
-            remoteCommand: buildRestoreDatabaseStreamCommand(conn),
-            inputPath,
+            remoteCommand: buildRestoreDatabaseStreamCommand(conn, { expectedRawBytes }),
+            ...restoreInputStreamOptions(input, options.signal),
             signal: options.signal,
             spawnImpl: options.spawnImpl,
+            keepRunningOnInputError: input.kind === 'stream',
           })
         : await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
             const remoteCommand = buildRestoreDatabaseStreamCommand(conn, {
@@ -1421,7 +1774,7 @@ export async function restoreDatabaseRemote(options: {
             return streamFileToRemoteCommand({
               ...target,
               remoteCommand,
-              inputPath,
+              ...restoreInputStreamOptions(input, options.signal),
               signal: options.signal,
               spawnImpl: options.spawnImpl,
             });

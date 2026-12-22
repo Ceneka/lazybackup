@@ -21,7 +21,7 @@ Example `mcp.json` (replace host and token):
 }
 ```
 
-Tokens can manage backups and servers. **Remote shell** (`exec_command` / `POST /api/servers/:id/exec`), **setting or changing backup commands** (`preBackupCommands`, `postBackupCommands`, `onFailureCommands`), **backing up a local path outside `BACKUP_STORAGE_PATH`**, and **retargeted restores** require the opt-in **Allow remote command execution** permission (browser sessions always have it). A Bearer token without it may only restore a run onto its original target (same path, database, volume, and host). Prefer HTTPS or a trusted LAN. Revoke tokens anytime from the same Settings tab. Destructive MCP tools (`delete_*`, `restore_history`, `exec_command`) require `confirm: true`. `cancel_run` and `cancel_restore` (write permission) stop a backup or restore that is active in this process; a backup ends failed with `Cancelled by user` and does not fire the failure webhook, while a cancelled restore ends failed with `Cancelled by user` and notes that the target may be partially modified. `restore_history` waits for the restore by default; pass `wait: false` to start it asynchronously and get `{ restoreId, status: "running" }` (follow with `GET /api/restores/:id`). Read-only tokens do not see the mutating tools including `cancel_restore`.
+Tokens can manage backups and servers. **Remote shell** (`exec_command` / `POST /api/servers/:id/exec`), **setting or changing backup commands** (`preBackupCommands`, `postBackupCommands`, `onFailureCommands`), **backing up a local path outside `BACKUP_STORAGE_PATH`**, and **retargeted restores** require the opt-in **Allow remote command execution** permission (browser sessions always have it). A Bearer token without it may only restore a run onto its original target (same path, database, volume, and host). Prefer HTTPS or a trusted LAN. Revoke tokens anytime from the same Settings tab. Destructive MCP tools (`delete_*`, `restore_history`, `exec_command`) require `confirm: true`. `cancel_run` and `cancel_restore` (write permission) stop a backup or restore that is active in this process; a backup ends failed with `Cancelled by user` and does not fire the failure webhook, while a cancelled restore ends failed with `Cancelled by user` and notes that the target may be partially modified. `restore_history` waits for the restore by default; pass `wait: false` to start it asynchronously and get `{ restoreId, status: "running" }` (follow with `GET /api/restores/:id`). `verify_backup` starts a verification job and waits by default; pass `wait: false` to get `{ verifyId, status: "running" }` and follow `get_verification` / `GET /api/verifications/:id`. `repair_backup` is a write tool (requires `confirm: true`; waits by default, `wait: false` returns `{ verifyId, status: "running" }`). Read-only tokens do not see the mutating tools including `cancel_restore` and `repair_backup`.
 
 Why local paths: `sourceKind=local` outside the backup storage root reads this host's own filesystem (the instance SQLite database, `~/.ssh`, application secrets), and the resulting artifact can be downloaded. The same applies to a local SQLite database file. Local destinations are likewise validated at save time: they must be under `BACKUP_STORAGE_PATH` unless `ALLOW_ARBITRARY_LOCAL_PATHS=true`.
 
@@ -30,7 +30,7 @@ An **authorize_keys** token may add/remove its own OpenSSH public key in a serve
 `read_only` and is implied by `remote_exec`; treat it as **shell-level access** to that server.
 Each call is audited with the key fingerprint.
 
-A **read_only** token can list/inspect, run `validate_backup`, preview a retention policy (`preview_retention` / `GET /api/backups/:id/retention-preview` — read-only, it lists the destination but deletes nothing), and test endpoints that are already stored (by id). It cannot create/run/delete backups, cannot download backup artifacts (`GET /api/history/[id]/download` returns 403 — contents are data, not monitoring), and cannot call ad-hoc probe endpoints that accept a caller-supplied host or URL (`POST /api/servers/test`, `/api/s3-profiles/test`, `/api/git-repos/test`, `/api/backups/database/test`, MCP `test_database`) — those would otherwise be usable for SSRF / port scanning. Registering a new passkey also requires a fresh password/passkey check.
+A **read_only** token can list/inspect, run `validate_backup`, preview a retention policy (`preview_retention` / `GET /api/backups/:id/retention-preview` — read-only, it lists the destination but deletes nothing), run a **quick** deduplicated-store verification (`verify_backup` with `readData: false` / `POST /api/backups/:id/verify`), read verification runs (`get_verification` / `GET /api/backups/:id/verify` / `GET /api/verifications/:id`), and test endpoints that are already stored (by id). Deep verification (`readData: true`) is refused with 403 for `read_only` tokens because it reads every pack and can cost egress; so is `repair_backup` / `POST /api/backups/:id/repair`. A read_only token cannot create/run/delete backups, cannot download backup artifacts (`GET /api/history/[id]/download` returns 403 — contents are data, not monitoring), and cannot call ad-hoc probe endpoints that accept a caller-supplied host or URL (`POST /api/servers/test`, `/api/s3-profiles/test`, `/api/git-repos/test`, `/api/backups/database/test`, MCP `test_database`) — those would otherwise be usable for SSRF / port scanning. Registering a new passkey also requires a fresh password/passkey check.
 
 ## Prometheus metrics
 
@@ -55,7 +55,11 @@ overdue, running, last run/success timestamps, last run outcome, duration,
 size, and `lazybackup_backup_runs_total{status="success|failed"}` counters.
 `lazybackup_backup_last_run_success` is omitted while a run is in progress,
 and `lazybackup_storage_bytes` only appears after LazyBackup has warmed its
-local storage cache — the endpoint never walks the disk. The release gauges
+local storage cache — the endpoint never walks the disk. Deduplicated
+verification adds `lazybackup_dedup_verify_problems` (backups whose latest
+finished verification found problems) and
+`lazybackup_last_verify_success_timestamp_seconds` (most recent successful
+verification; omitted when never verified successfully). The release gauges
 work the same way: `lazybackup_update_available` (1/0) and
 `lazybackup_security_advisories_affecting` (count) appear once the ~24 h
 update/security check has finished, and a scrape never triggers a fetch.
@@ -78,4 +82,10 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "Backup {{ $labels.backup_name }} is overdue"
+      - alert: LazyBackupVerifyProblems
+        expr: lazybackup_dedup_verify_problems > 0
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "Deduplicated backup verification found problems"
 ```

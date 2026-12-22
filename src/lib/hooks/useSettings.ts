@@ -19,6 +19,8 @@ const SETTING_LABELS: Record<string, string> = {
   runMissedBackupsAfterStartup: "Run missed backups after startup",
   historyRetentionDays: "History retention (days)",
   historyKeepPerBackup: "History kept per backup",
+  dedupVerifyIntervalDays: "Quick storage check interval (days)",
+  dedupDeepVerifyIntervalDays: "Deep storage check interval (days)",
   maxConcurrentRuns: "Maximum concurrent backups",
   scheduledRunRetries: "Scheduled run retries",
   defaultSshKeyPath: "Default SSH key path",
@@ -194,6 +196,7 @@ export function useSettings() {
         trimmedRestoreLogs: number
         deletedAuditRows: number
         deletedDedupCatalogs?: number
+        deletedDedupIndexCaches?: number
         vacuumed: boolean
         durationMs: number
       }
@@ -205,6 +208,10 @@ export function useSettings() {
         `${data.trimmedLogs + data.trimmedRestoreLogs} log${data.trimmedLogs + data.trimmedRestoreLogs === 1 ? "" : "s"} trimmed`,
         `${data.deletedAuditRows} audit row${data.deletedAuditRows === 1 ? "" : "s"} pruned`,
       ]
+      const staleCaches = (data.deletedDedupCatalogs ?? 0) + (data.deletedDedupIndexCaches ?? 0)
+      if (staleCaches > 0) {
+        parts.push(`${staleCaches} stale dedup cache${staleCaches === 1 ? "" : "s"} removed`)
+      }
       toast.success(`Maintenance finished in ${Math.round(data.durationMs / 1000)}s`, {
         description: `${parts.join(" · ")}${data.vacuumed ? " · database compacted" : ""}`,
       })

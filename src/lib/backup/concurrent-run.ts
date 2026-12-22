@@ -1,5 +1,5 @@
 import { db } from '@/lib/db';
-import { backupHistory } from '@/lib/db/schema';
+import { backupConfigs, backupHistory } from '@/lib/db/schema';
 import { and, eq, inArray } from 'drizzle-orm';
 import {
   DEFAULT_STALE_RUNNING_MS,
@@ -77,6 +77,11 @@ export function isBackupAlreadyRunningError(
  * Also refuses while a restore of the same config is in flight (in-process registry).
  */
 export async function assertCanStartBackup(configId: string): Promise<void> {
+  const activeRepair = activeStoreRepairs.get(configId);
+  if (activeRepair) {
+    throw new StoreRepairRunningError(activeRepair.repairId);
+  }
+
   const activeRestore = findActiveRestoreEntry([...activeRestores.values()], configId);
   if (activeRestore) {
     throw new RestoreRunningForBackupError(activeRestore.historyId);
@@ -146,6 +151,7 @@ export type ActiveRestore = {
 type GlobalWithConcurrentRunLocks = typeof globalThis & {
   __lazybackupBackupStartQueues?: Map<string, Promise<void>>;
   __lazybackupActiveRestores?: Map<string, ActiveRestore>;
+  __lazybackupActiveStoreRepairs?: Map<string, ActiveStoreRepair>;
 };
 const concurrentRunGlobal = globalThis as GlobalWithConcurrentRunLocks;
 const startQueues: Map<string, Promise<void>> =
@@ -154,6 +160,17 @@ const startQueues: Map<string, Promise<void>> =
 const activeRestores: Map<string, ActiveRestore> =
   concurrentRunGlobal.__lazybackupActiveRestores ??
   (concurrentRunGlobal.__lazybackupActiveRestores = new Map<string, ActiveRestore>());
+const activeStoreRepairs: Map<string, ActiveStoreRepair> =
+  concurrentRunGlobal.__lazybackupActiveStoreRepairs ??
+  (concurrentRunGlobal.__lazybackupActiveStoreRepairs = new Map<string, ActiveStoreRepair>());
+
+export type ActiveStoreRepair = {
+  configId: string;
+  /** verify_runs id of the repair job (or a generated id in tests). */
+  repairId: string;
+  startedAt: number;
+  token: symbol;
+};
 
 /** Pure helper: an in-flight restore that writes `configId`'s target, if any. */
 export function findActiveRestoreEntry<T extends { configId: string; configIds?: string[] }>(
@@ -198,17 +215,50 @@ export class RestoreRunningForBackupError extends RestoreConflictError {
   }
 }
 
+/** A store repair (verify_runs kind='repair') is exclusive for its config. */
+export class StoreRepairRunningError extends RestoreConflictError {
+  readonly historyId: string;
+
+  constructor(historyId: string) {
+    super(`Cannot run while a storage repair of this backup is in progress (${historyId})`);
+    this.name = 'StoreRepairRunningError';
+    this.historyId = historyId;
+  }
+}
+
+export class BackupRunningForRepairError extends RestoreConflictError {
+  readonly historyId: string;
+
+  constructor(historyId: string) {
+    super(`Cannot repair while a backup of this configuration is running (history ${historyId})`);
+    this.name = 'BackupRunningForRepairError';
+    this.historyId = historyId;
+  }
+}
+
+export class RestoreRunningForRepairError extends RestoreConflictError {
+  readonly historyId: string;
+
+  constructor(historyId: string) {
+    super(`Cannot repair while a restore of this configuration is running (restore ${historyId})`);
+    this.name = 'RestoreRunningForRepairError';
+    this.historyId = historyId;
+  }
+}
+
 /** Either conflict that should answer "run backup" with HTTP 409. */
 export function isBackupStartConflictError(
   error: unknown
 ): error is
   | BackupAlreadyRunningError
   | RestoreRunningForBackupError
-  | LinkedCopyRunningError {
+  | LinkedCopyRunningError
+  | StoreRepairRunningError {
   return (
     isBackupAlreadyRunningError(error) ||
     error instanceof RestoreRunningForBackupError ||
-    error instanceof LinkedCopyRunningError
+    error instanceof LinkedCopyRunningError ||
+    error instanceof StoreRepairRunningError
   );
 }
 
@@ -236,6 +286,15 @@ export async function beginRestore(options: {
 
   if (activeRestores.has(historyId)) {
     throw new RestoreAlreadyRunningError(historyId);
+  }
+
+  // A store repair is exclusive: no restore may touch the same config while it
+  // retires damaged indexes / uploads salvaged packs.
+  const activeRepair = configIds
+    .map((id) => activeStoreRepairs.get(id))
+    .find((entry): entry is ActiveStoreRepair => Boolean(entry));
+  if (activeRepair) {
+    throw new StoreRepairRunningError(activeRepair.repairId);
   }
 
   // Different runs of one config restore onto the same target (source path,
@@ -288,7 +347,86 @@ export async function beginRestore(options: {
   };
 }
 
-/** Test helper: drop all in-process restore reservations. */
+/** True when a store repair holds the exclusive reservation for `configId`. */
+export function isStoreRepairActive(configId: string): boolean {
+  return activeStoreRepairs.has(configId);
+}
+
+/** Active store repair entry for a config, if any. */
+export function getActiveStoreRepair(configId: string): ActiveStoreRepair | null {
+  return activeStoreRepairs.get(configId) ?? null;
+}
+
+/**
+ * Reserve a store repair slot synchronously (so two repairs/backups/restores
+ * cannot both pass), then check that no backup (including a running linked
+ * copy of this config) or restore of the config is in flight. Returns the
+ * idempotent release fn; callers release it in `finally`.
+ */
+export async function beginStoreRepair(
+  configId: string,
+  repairId?: string
+): Promise<() => void> {
+  const existing = activeStoreRepairs.get(configId);
+  if (existing) {
+    throw new StoreRepairRunningError(existing.repairId);
+  }
+
+  const token = Symbol(configId);
+  const entry: ActiveStoreRepair = {
+    configId,
+    repairId: repairId ?? crypto.randomUUID(),
+    startedAt: Date.now(),
+    token,
+  };
+  activeStoreRepairs.set(configId, entry);
+
+  const release = () => {
+    if (activeStoreRepairs.get(configId)?.token === token) {
+      activeStoreRepairs.delete(configId);
+    }
+  };
+
+  try {
+    const activeRestore = findActiveRestoreEntry(
+      [...activeRestores.values()],
+      configId
+    );
+    if (activeRestore) {
+      throw new RestoreRunningForRepairError(activeRestore.historyId);
+    }
+
+    const copies = await db.query.backupConfigs.findMany({
+      where: eq(backupConfigs.copyOfConfigId, configId),
+      columns: { id: true },
+    });
+    const configIds = [configId, ...copies.map((copy) => copy.id)];
+    // Backups (and linked copies, under their parent's lock) check for a repair
+    // and insert their `running` row while holding the start lock. Taking it
+    // here means any start that did not see this reservation is visible now.
+    const running = await withBackupStartLock(configId, () =>
+      db.query.backupHistory.findMany({
+        where: and(
+          inArray(backupHistory.configId, configIds),
+          eq(backupHistory.status, 'running')
+        ),
+        columns: { id: true, status: true, startTime: true },
+      })
+    );
+    const active = findActiveRunningEntry(running);
+    if (active) {
+      throw new BackupRunningForRepairError(active.id);
+    }
+  } catch (error) {
+    release();
+    throw error;
+  }
+
+  return release;
+}
+
+/** Test helper: drop all in-process restore and repair reservations. */
 export function resetRestoreLocksForTests(): void {
   activeRestores.clear();
+  activeStoreRepairs.clear();
 }

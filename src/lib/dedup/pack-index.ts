@@ -185,6 +185,54 @@ export const packIndexSchema = z
 export type ChunkIndex = z.infer<typeof packIndexSchema>;
 export type ChunkIndexEntry = ChunkIndex['chunks'][number];
 
+const INDEX_KEYS = ['format', 'version', 'pack', 'packSize', 'encryption', 'chunks'] as const;
+
+function isStrictInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0);
+}
+
+/**
+ * Allocation-light check of a `JSON.parse` result against {@link packIndexSchema}.
+ * It never accepts anything the schema refuses (it is stricter on a few
+ * impossible-in-practice inputs, which then go through the schema); a
+ * differential test pins that. Zod copies every entry and dominated index
+ * scans of large stores.
+ */
+export function isValidPackIndexFast(raw: unknown): raw is ChunkIndex {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  if (Object.getPrototypeOf(raw) !== Object.prototype) return false;
+  const object = raw as Record<string, unknown>;
+  if (Object.keys(object).length !== INDEX_KEYS.length) return false;
+  for (const key of INDEX_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(object, key)) return false;
+  }
+  if (object.format !== PACK_INDEX_FORMAT || object.version !== PACK_INDEX_VERSION) return false;
+  if (typeof object.pack !== 'string' || !HEX64_RE.test(object.pack)) return false;
+  const packSize = object.packSize;
+  if (!isStrictInteger(packSize) || packSize < 1 || packSize > MAX_PACK_BYTES) return false;
+  if (object.encryption !== 'none' && object.encryption !== 'age') return false;
+  const chunks = object.chunks;
+  if (!Array.isArray(chunks) || chunks.length < 1 || chunks.length > MAX_INDEX_ENTRIES) {
+    return false;
+  }
+  const seen = new Set<string>();
+  let expectedOffset = 0;
+  for (let i = 0; i < chunks.length; i += 1) {
+    const entry: unknown = chunks[i];
+    if (!Array.isArray(entry) || entry.length !== 3) return false;
+    const id: unknown = entry[0];
+    const offset: unknown = entry[1];
+    const length: unknown = entry[2];
+    if (typeof id !== 'string' || !HEX64_RE.test(id)) return false;
+    if (!isStrictInteger(offset) || offset !== expectedOffset) return false;
+    if (!isStrictInteger(length) || length < 1 || length > MAX_STORED_CHUNK_BYTES) return false;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    expectedOffset = offset + length;
+  }
+  return expectedOffset === packSize;
+}
+
 export type ParseChunkIndexOptions = {
   /** Expected pack id (from the index file name). */
   packId: string;
@@ -223,14 +271,20 @@ export function parseChunkIndex(
       );
     }
   }
-  const result = packIndexSchema.safeParse(raw);
-  if (!result.success) {
-    const issues = result.error.issues
-      .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
-      .join('; ');
-    throw new Error(`Invalid chunk index: ${issues}`);
+  let index: ChunkIndex;
+  if (isValidPackIndexFast(raw)) {
+    index = raw;
+  } else {
+    // The schema decides (and words the error) whenever the fast check refuses.
+    const result = packIndexSchema.safeParse(raw);
+    if (!result.success) {
+      const issues = result.error.issues
+        .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+        .join('; ');
+      throw new Error(`Invalid chunk index: ${issues}`);
+    }
+    index = result.data;
   }
-  const index = result.data;
   if (index.pack !== options.packId) {
     throw new Error(
       `Invalid chunk index: pack ${index.pack} does not match file name pack id ${options.packId}`

@@ -1,6 +1,7 @@
 import path from 'path';
 import { createReadStream } from 'fs';
 import { createGunzip } from 'zlib';
+import type { Readable } from 'stream';
 import { extract, type Header } from 'tar-stream';
 
 const MAX_ARCHIVE_MEMBERS = 500_000;
@@ -12,7 +13,7 @@ export type TarMember = {
   linkTarget?: string;
 };
 
-function safeArchivePath(raw: string, label: string): string {
+export function safeArchivePath(raw: string, label: string): string {
   if (!raw || raw.includes('\0') || raw.includes('\\')) {
     throw new Error(`Unsafe tar ${label}: invalid path encoding`);
   }
@@ -169,14 +170,19 @@ function validateStreamedHeader(header: Header): void {
  * time: no member list and no count limit, only a per-member path cap.
  */
 export async function assertSafeTarGzArchiveStreaming(
-  archivePath: string,
+  archive: string | Readable,
   options?: { signal?: AbortSignal }
 ): Promise<void> {
   const signal = options?.signal;
-  signal?.throwIfAborted();
+  if (signal?.aborted) {
+    if (typeof archive !== 'string') archive.destroy();
+    signal.throwIfAborted();
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
-    const source = createReadStream(archivePath);
+    // A Readable (deduplicated artifact pass) is consumed to its end, so its
+    // own integrity checks complete before this resolves.
+    const source = typeof archive === 'string' ? createReadStream(archive) : archive;
     const gunzip = createGunzip();
     const parser = extract();
 

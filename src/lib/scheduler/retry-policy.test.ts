@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  DISK_PREFLIGHT_ENV,
+  archiveAbortNeeds,
+  formatDiskAbortMessage,
+  type RunDiskPlan,
+} from '@/lib/maintenance/run-disk-plan'
+import {
   SCHEDULED_RETRY_BACKOFF_MS,
   decideScheduledRetry,
   isCancelledFailure,
@@ -152,5 +158,43 @@ describe('helpers', () => {
     expect(normalizeRetryCount(2.9)).toBe(2)
     expect(normalizeRetryCount(9)).toBe(3)
     expect(normalizeRetryCount(Number.NaN)).toBe(0)
+  })
+})
+
+describe('disk preflight aborts stay retryable', () => {
+  // Another job's retention can free the space before the retry fires.
+  const GIB = 1024 * 1024 * 1024
+  const plans: RunDiskPlan[] = [
+    { temp: 'stage', stage: 'archive', destination: 'archive' },
+    { temp: 'stage', stage: 'dedup-stage', destination: 'dedup' },
+    { temp: 'stage', stage: 'git', destination: 'archive' },
+    { temp: 'stage', stage: 'instance', destination: 'archive' },
+    { temp: 'stage', stage: 'linked-copy', destination: 'archive' },
+  ]
+  const targets = ['temp', 'destination', 'shared'] as const
+
+  test('no abort message matches a non-retryable or cancelled pattern', () => {
+    expect(DISK_PREFLIGHT_ENV).toBe('DISK_PREFLIGHT')
+    for (const plan of plans) {
+      const needs = archiveAbortNeeds(
+        plan,
+        { totalSize: 10 * GIB, artifactSize: 10 * GIB, artifactPath: '/backups/x.tar.gz' },
+        { localDestination: true }
+      )
+      for (const target of targets) {
+        const message = formatDiskAbortMessage(
+          { target, path: '/var/lib/lazybackup/backups', freeBytes: GIB, needBytes: 20 * GIB },
+          plan,
+          needs
+        )
+        expect(isNonRetryableFailure(message)).toBe(false)
+        expect(isCancelledFailure(message)).toBe(false)
+        expect(decide({ errorMessage: message })).toEqual({
+          retry: true,
+          attempt: 1,
+          delayMs: SCHEDULED_RETRY_BACKOFF_MS[0],
+        })
+      }
+    }
   })
 })

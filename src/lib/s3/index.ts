@@ -144,25 +144,59 @@ export type S3ObjectInfo = {
   key: string;
   size: number;
   lastModifiedMs: number;
+  /** ETag as listed (quoted, as the provider returned it); empty when absent. */
+  etag?: string;
 };
 
-async function listObjectsUnderPrefixWithClient(
-  client: S3Client,
+/** Minimal client surface used by the listing helper (tests pass a fake). */
+export type S3SendClient = {
+  send(command: any, options?: { abortSignal?: AbortSignal }): Promise<any>;
+};
+
+
+function nextS3ContinuationToken(
+  result: { IsTruncated?: boolean; NextContinuationToken?: string },
+  seenTokens: Set<string>,
+  label: string
+): string | undefined {
+  if (!result.IsTruncated) return undefined;
+  const token = result.NextContinuationToken;
+  if (!token) {
+    throw new Error(`S3 listing of ${label} was truncated without a continuation token`);
+  }
+  if (seenTokens.has(token)) {
+    throw new Error(`S3 listing of ${label} repeated a continuation token`);
+  }
+  seenTokens.add(token);
+  return token;
+}
+
+/**
+ * List every object under `prefix/` (folder markers ending in `/` skipped).
+ * Shared by `downloadPrefix` and the incremental S3 path source so both see
+ * the same tree.
+ */
+export async function listObjectsUnderPrefixWithClient(
+  client: S3SendClient,
   bucket: string,
-  prefix: string
+  prefix: string,
+  options?: { signal?: AbortSignal }
 ): Promise<S3ObjectInfo[]> {
   const normalized = normalizeS3Prefix(prefix);
   const listPrefix = normalized ? `${normalized}/` : '';
   const objects: S3ObjectInfo[] = [];
 
   let continuationToken: string | undefined;
+  const seenTokens = new Set<string>();
   do {
+    options?.signal?.throwIfAborted();
     const result = await client.send(
       new ListObjectsV2Command({
         Bucket: bucket,
         Prefix: listPrefix,
         ContinuationToken: continuationToken,
-      })
+      }),
+      options?.signal ? { abortSignal: options.signal } : undefined
     );
     for (const obj of result.Contents || []) {
       if (!obj.Key || obj.Key.endsWith('/')) continue;
@@ -170,9 +204,14 @@ async function listObjectsUnderPrefixWithClient(
         key: obj.Key,
         size: obj.Size ?? 0,
         lastModifiedMs: obj.LastModified?.getTime() ?? 0,
+        etag: obj.ETag ?? '',
       });
     }
-    continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
+    continuationToken = nextS3ContinuationToken(
+      result,
+      seenTokens,
+      listPrefix || '/'
+    );
   } while (continuationToken);
 
   return objects;
@@ -199,6 +238,7 @@ export async function listVersionPrefixesWithClient(
   const versions: Array<{ name: string; prefix: string; lastModifiedMs: number }> = [];
 
   let continuationToken: string | undefined;
+  const seenTokens = new Set<string>();
   do {
     const result = await client.send(
       new ListObjectsV2Command({
@@ -222,7 +262,11 @@ export async function listVersionPrefixesWithClient(
         lastModifiedMs: 0,
       });
     }
-    continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
+    continuationToken = nextS3ContinuationToken(
+      result,
+      seenTokens,
+      listPrefix || '/'
+    );
   } while (continuationToken);
 
   const unparsed = versions.filter((version) => parseVersionDirName(version.name) === null);

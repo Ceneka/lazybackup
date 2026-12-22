@@ -6,15 +6,19 @@ import { getEncryptionKeyStatus } from '@/lib/crypto/keys'
 import { parseRestoreTargetSummary, type RestoreTargetSummary } from '@/lib/backup/restore-target-summary'
 import { isScheduleOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
-import { backupHistory, restoreRuns, settings } from '@/lib/db/schema'
+import { backupHistory, restoreRuns, settings, verifyRuns } from '@/lib/db/schema'
 import { gatherDiskSpaceSnapshot } from '@/lib/maintenance/disk-space'
+import {
+  dedupVerifySchedulingEnabled,
+  readDedupVerifyIntervals,
+} from '@/lib/maintenance/verify-settings'
 import { FAILURE_WEBHOOK_URL_KEY } from '@/lib/notify/failure-webhook'
 import { getQueuedRuns } from '@/lib/scheduler/run-queue-service'
 import type { QueuedRunSnapshot } from '@/lib/scheduler/run-queue'
 import { getAppTimezone } from '@/lib/settings/timezone'
 import { getAppUpdateInfo } from '@/lib/version/check-update'
 import type { SecurityAdvisory } from '@/lib/version/advisories'
-import { and, desc, eq, gte, inArray, isNull, ne, or } from 'drizzle-orm'
+import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from 'drizzle-orm'
 import {
   buildStatusChecks,
   summarizeStatusChecks,
@@ -121,6 +125,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     failedRecent,
     lastRestoreRow,
     timeZone,
+    verifyIntervals,
   ] = await Promise.all([
     getPasswordHash(),
     countPasskeys(),
@@ -132,6 +137,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
         enabled: true,
         sourceType: true,
         enableEncryption: true,
+        enableDedup: true,
         destinationKind: true,
         instanceBackupPassphrase: true,
         schedule: true,
@@ -178,6 +184,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       },
     }),
     getAppTimezone(),
+    readDedupVerifyIntervals(db),
   ])
 
   const hasPassword = Boolean(passwordHash)
@@ -263,6 +270,51 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     ? daysSince(lastRestoreRow.startTime)
     : null
 
+  const dedupConfigs = allConfigs.filter((c) => c.enableDedup)
+  const dedupVerifyProblems: Array<{ id: string; name: string }> = []
+  const dedupVerifyUnchecked: Array<{ id: string; name: string }> = []
+  if (dedupConfigs.length > 0) {
+    const dedupIds = dedupConfigs.map((c) => c.id)
+    const finishedChecks = await db
+      .select({
+        configId: verifyRuns.configId,
+        status: verifyRuns.status,
+        startTime: verifyRuns.startTime,
+      })
+      .from(verifyRuns)
+      .where(
+        and(
+          inArray(verifyRuns.configId, dedupIds),
+          inArray(verifyRuns.status, ['ok', 'problems'])
+        )
+      )
+      .orderBy(desc(verifyRuns.startTime), desc(sql`rowid`))
+    const latestStatusByConfig = new Map<string, string>()
+    const checkedIds = new Set<string>()
+    for (const row of finishedChecks) {
+      checkedIds.add(row.configId)
+      if (!latestStatusByConfig.has(row.configId)) {
+        latestStatusByConfig.set(row.configId, row.status)
+      }
+    }
+    const thirtyDaysAgo = now.getTime() - 30 * 24 * 60 * 60 * 1000
+    for (const config of dedupConfigs) {
+      if (latestStatusByConfig.get(config.id) === 'problems') {
+        dedupVerifyProblems.push({ id: config.id, name: config.name })
+      }
+      const createdAtMs = config.createdAt
+        ? new Date(config.createdAt).getTime()
+        : Number.NaN
+      if (
+        !checkedIds.has(config.id) &&
+        Number.isFinite(createdAtMs) &&
+        createdAtMs < thirtyDaysAgo
+      ) {
+        dedupVerifyUnchecked.push({ id: config.id, name: config.name })
+      }
+    }
+  }
+
   const disk = await gatherDiskSpaceSnapshot()
   const diskSnapshot = {
     storage: {
@@ -317,6 +369,12 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     },
     restores: {
       lastSuccessAgeDays: lastRestoreAgeDays,
+    },
+    dedupVerify: {
+      dedupConfigCount: dedupConfigs.length,
+      problemConfigs: dedupVerifyProblems,
+      uncheckedConfigs: dedupVerifyUnchecked,
+      schedulingOff: !dedupVerifySchedulingEnabled(verifyIntervals),
     },
     servers: {
       total: allServers.length,

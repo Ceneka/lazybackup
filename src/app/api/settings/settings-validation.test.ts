@@ -188,6 +188,37 @@ describe('POST /api/settings webhook validation', () => {
     expect(writes).toHaveLength(5)
   })
 
+  test('validates the dedup verification interval settings', async () => {
+    for (const [key, value] of [
+      ['dedupVerifyIntervalDays', '-1'],
+      ['dedupVerifyIntervalDays', 'abc'],
+      ['dedupVerifyIntervalDays', '1.5'],
+      ['dedupVerifyIntervalDays', '366'],
+      ['dedupDeepVerifyIntervalDays', '-5'],
+      ['dedupDeepVerifyIntervalDays', '366'],
+    ] as const) {
+      const response = await POST(request({ key, value }))
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({
+        error: expect.stringContaining(key),
+      })
+    }
+    expect(writes).toHaveLength(0)
+
+    for (const [key, value] of [
+      ['dedupVerifyIntervalDays', '0'],
+      ['dedupVerifyIntervalDays', '7'],
+      ['dedupVerifyIntervalDays', '365'],
+      ['dedupVerifyIntervalDays', ''],
+      ['dedupDeepVerifyIntervalDays', '0'],
+      ['dedupDeepVerifyIntervalDays', '30'],
+    ] as const) {
+      const response = await POST(request({ key, value }))
+      expect(response.status).toBe(201)
+    }
+    expect(writes).toHaveLength(6)
+  })
+
   test('validates maxConcurrentRuns as an integer from 1 to 20', async () => {
     for (const value of ['0', '21', '3.5', '-1', 'abc', '']) {
       const response = await POST(request({ key: 'maxConcurrentRuns', value }))

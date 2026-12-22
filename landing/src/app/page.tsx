@@ -28,14 +28,14 @@ export const metadata: Metadata = {
     absolute: "LazyBackup — From → To backups for your servers",
   },
   description:
-    "Self-hosted From→To backups for local, SSH, and S3: paths, Docker volumes, databases—health at a glance, pause/resume, safer restores, age vault, Bro Space, MCP.",
+    "Self-hosted From→To backups for local, SSH, and S3: paths, Docker volumes, databases, Git—no agents, streaming dedup, safer restores, age vault, Bro Space, MCP.",
   alternates: {
     canonical: "/",
   },
   openGraph: {
     title: "LazyBackup — From → To backups for your servers",
     description:
-      "From→To backups with health at a glance, pause/resume, safer restores, age vault, Bro Space, and MCP—self-hosted.",
+      "From→To backups with no agents, streaming dedup, safer restores, age vault, Bro Space, and MCP—self-hosted.",
     url: SITE_URL,
     images: [OG_IMAGE],
   },
@@ -43,7 +43,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "LazyBackup — From → To backups for your servers",
     description:
-      "Self-hosted From→To backups with backup health, pause/resume, safer restores, age encryption, and MCP.",
+      "Self-hosted From→To backups with no agents, streaming dedup, safer restores, age encryption, and MCP.",
     images: [OG_IMAGE.url],
   },
 };

@@ -108,6 +108,33 @@ describe('renderPrometheusMetrics', () => {
     )
   })
 
+  test('renders dedup verification gauges when provided', () => {
+    const body = render({
+      dedupVerifyProblems: 2,
+      lastVerifySuccessAtMs: Date.UTC(2026, 0, 5, 4, 3, 2),
+    })
+    expect(body).toContain('# TYPE lazybackup_dedup_verify_problems gauge')
+    expect(body).toContain('lazybackup_dedup_verify_problems 2')
+    expect(body).toContain(
+      `lazybackup_last_verify_success_timestamp_seconds ${Math.floor(
+        Date.UTC(2026, 0, 5, 4, 3, 2) / 1000
+      )}`
+    )
+    expect(render()).not.toContain('lazybackup_dedup_verify_problems')
+    expect(render()).not.toContain('lazybackup_last_verify_success_timestamp_seconds')
+  })
+
+  test('rebuilds the latest successful restore timestamp per scrape', () => {
+    const body = render({
+      lastRestoreSuccessAtMs: Date.UTC(2026, 0, 4, 0, 0, 0),
+    })
+    expect(body).toContain(
+      `lazybackup_last_restore_success_timestamp_seconds ${Math.floor(
+        Date.UTC(2026, 0, 4, 0, 0, 0) / 1000
+      )}`
+    )
+  })
+
   test('escapes label values in every family', () => {
     const body = render({
       backups: [backup({ name: 'prod "db"\\nightly\ncopy' })],

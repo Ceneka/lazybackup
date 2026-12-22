@@ -77,6 +77,32 @@ describe('GET /api/history/[id] restoreDefaults (contract C5)', () => {
     });
   });
 
+  test('exposes artifactDamage as a parsed object', async () => {
+    historyFixture = {
+      id: 'h-damaged',
+      status: 'success',
+      artifactPath: '/backups/app/db.sql.gz.chunks.json',
+      artifactDamage: JSON.stringify({
+        missingChunks: 2,
+        damagedChunks: 3,
+        verifyRunId: 'v-1',
+        detectedAt: '2026-12-22T00:00:00.000Z',
+      }),
+      backupConfig: null,
+    };
+    const response = await GET(request('h-damaged'), {
+      params: Promise.resolve({ id: 'h-damaged' }),
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { artifactDamage: unknown };
+    expect(body.artifactDamage).toEqual({
+      missingChunks: 2,
+      damagedChunks: 3,
+      verifyRunId: 'v-1',
+      detectedAt: '2026-12-22T00:00:00.000Z',
+    });
+  });
+
   test('returns null for legacy rows without a snapshot', async () => {
     historyFixture = {
       id: 'h-legacy',

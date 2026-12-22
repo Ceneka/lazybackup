@@ -16,7 +16,10 @@ export const FAILURE_WEBHOOK_BODY_KEY = 'failureWebhookBody';
 
 export const WEBHOOK_TIMEOUT_MS = 5_000;
 
-export type BackupWebhookEvent = 'backup.failed' | 'backup.overdue';
+export type BackupWebhookEvent =
+  | 'backup.failed'
+  | 'backup.overdue'
+  | 'backup.verify_failed';
 
 export type BackupFailedPayload = {
   event: BackupWebhookEvent;
@@ -97,6 +100,24 @@ export function buildBackupOverduePayload(input: {
   };
 }
 
+export function buildVerifyFailedPayload(input: {
+  /** verify_runs id of the check that found problems. */
+  verifyId: string;
+  errorMessage: string;
+  configId?: string | null;
+  backupName?: string | null;
+  endedAt?: Date;
+}): BackupFailedPayload {
+  return {
+    event: 'backup.verify_failed',
+    backupName: input.backupName ?? null,
+    configId: input.configId ?? null,
+    historyId: input.verifyId,
+    errorMessage: input.errorMessage,
+    endedAt: (input.endedAt ?? new Date()).toISOString(),
+  };
+}
+
 export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKey, string> {
   return {
     event: payload.event,
@@ -107,7 +128,12 @@ export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKe
     endedAt: payload.endedAt,
     retryAttempts:
       payload.retryAttempts !== undefined ? String(payload.retryAttempts) : '0',
-    title: payload.event === 'backup.overdue' ? 'Backup overdue' : 'Backup failed',
+    title:
+      payload.event === 'backup.overdue'
+        ? 'Backup overdue'
+        : payload.event === 'backup.verify_failed'
+          ? 'Backup verification found problems'
+          : 'Backup failed',
   };
 }
 

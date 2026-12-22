@@ -36,6 +36,10 @@ export type MetricsSnapshot = {
   storageBytes: number | null
   /** Start of the most recent successful restore; null when never restored. */
   lastRestoreSuccessAtMs: number | null
+  /** Configs whose latest finished verification ended `problems`. */
+  dedupVerifyProblems?: number | null
+  /** End (or start) of the most recent successful verification; null when never. */
+  lastVerifySuccessAtMs?: number | null
   /** Free/total bytes on the filesystem holding BACKUP_STORAGE_PATH (statfs). */
   storageFreeBytes?: number | null
   storageTotalBytes?: number | null
@@ -231,6 +235,28 @@ export function renderPrometheusMetrics(snapshot: MetricsSnapshot): string {
         'Unix timestamp of the most recent successful restore. Missing when never restored.',
         'gauge',
         [{ labels: {}, value: seconds(snapshot.lastRestoreSuccessAtMs) }]
+      )
+    )
+  }
+
+  if (typeof snapshot.dedupVerifyProblems === 'number') {
+    families.push(
+      family(
+        'lazybackup_dedup_verify_problems',
+        'Number of deduplicated backups whose latest finished verification found problems.',
+        'gauge',
+        [{ labels: {}, value: snapshot.dedupVerifyProblems }]
+      )
+    )
+  }
+
+  if (typeof snapshot.lastVerifySuccessAtMs === 'number') {
+    families.push(
+      family(
+        'lazybackup_last_verify_success_timestamp_seconds',
+        'Unix timestamp of the most recent successful deduplicated storage verification. Missing when never verified successfully.',
+        'gauge',
+        [{ labels: {}, value: seconds(snapshot.lastVerifySuccessAtMs) }]
       )
     )
   }

@@ -1,5 +1,7 @@
 /**
- * Land an existing `.gz` artifact into a chunk store.
+ * Land a `.gz` artifact into a chunk store: an existing file, a live gzip byte
+ * stream (`input.kind = 'stream'`, e.g. a dump piped straight from its
+ * producer so no full archive is staged on disk), or tar members.
  *
  * The gzip stream is decompressed, split into FastCDC chunks, and each chunk is
  * stored once as an independent gzip member (optionally age-encrypted). New
@@ -15,11 +17,13 @@ import { createReadStream } from 'fs';
 import fs from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
+import { Transform, type Readable, type TransformCallback } from 'stream';
 import { createGunzip, gzip } from 'zlib';
 import { assertAgeRecipient } from '@/lib/crypto/age';
 import { createBandwidthGate } from './bandwidth';
 import { CHUNKER_TAR_MEMBER_V1, CHUNKER_V1, chunkStream } from './chunker';
 import { keyedChunkId } from './chunk-id';
+import { ChunkTable, NO_VALUE, Uint32List, createParseGarbageHint } from './chunk-table';
 import { mapWithConcurrency } from './concurrency';
 import {
   CHUNK_MANIFEST_FORMAT,
@@ -30,7 +34,7 @@ import {
   assertSafeManifestRelPath,
   chunkManifestName,
   chunkStoreRelPathForManifest,
-  serializeChunkManifest,
+  serializeChunkManifestFromIds,
   serializeSealedChunkMetadata,
   type ChunkManifest,
 } from './manifest';
@@ -42,7 +46,6 @@ import {
   isSafeIndexName,
   packIdFromIndexName,
   parseChunkIndex,
-  type ChunkIndex,
 } from './pack-index';
 import {
   buildPackIndex,
@@ -51,6 +54,7 @@ import {
   type PackBuilder,
   type SealedPack,
 } from './pack-builder';
+import { readIndexDecoded } from './index-cache';
 import type { ChunkStore } from './store';
 
 const INDEX_READ_CONCURRENCY = 8;
@@ -80,18 +84,56 @@ export type MemberChunkRef = {
   plainSha256: string;
 };
 
+/** Bytes of the little-endian `rawSize` prefix of a packed chunk ref. */
+export const PACKED_REF_SIZE_BYTES = 4;
+/** Packed ref when the id IS the plaintext sha256 (unencrypted): rawSize u32 LE + id. */
+export const PACKED_REF_ID_BYTES = PACKED_REF_SIZE_BYTES + 32;
+/** Packed ref with a keyed id (encrypted): rawSize u32 LE + id + plaintext sha256. */
+export const PACKED_REF_ID_SHA256_BYTES = PACKED_REF_SIZE_BYTES + 64;
+export type PackedRefBytes = typeof PACKED_REF_ID_BYTES | typeof PACKED_REF_ID_SHA256_BYTES;
+
+/**
+ * Called once per chunk of a `bytes` member, in order, right after the chunk
+ * was recorded. The id/plaintext digest bytes are borrowed (valid only during
+ * the call): copy them.
+ */
+export type MemberChunkRefSink = (
+  rawSize: number,
+  id: Uint8Array,
+  idOffset: number,
+  plainSha256: Uint8Array,
+  plainOffset: number
+) => void;
+
 export type MemberItem =
   | { kind: 'reuse'; chunks: MemberChunkRef[] }
+  | {
+      /**
+       * Reused chunks as packed refs in the context's `packedRefBytes` layout
+       * (validated like `reuse`). A file may span several items.
+       */
+      kind: 'reusePacked';
+      records: Uint8Array;
+    }
   | {
       kind: 'bytes';
       data: AsyncIterable<Uint8Array>;
       /** Receives the refs of the chunks produced from this member (in order). */
       onChunks?: (chunks: MemberChunkRef[]) => void;
+      /** Binary alternative to `onChunks` (no per-chunk objects). */
+      onChunkRef?: MemberChunkRefSink;
     };
 
 export type MemberProducerContext = {
   /** True when a chunk id is already at the destination or written earlier this run. */
   hasChunk: (id: string) => boolean;
+  /** Same as `hasChunk` for the raw 32-byte id at `bytes[offset..]` (no hex). */
+  hasChunkId: (bytes: Uint8Array, offset?: number) => boolean;
+  /**
+   * Layout of `reusePacked` records: 36 bytes when ids are the plaintext
+   * sha256 (unencrypted), 68 when ids are keyed HMACs (encrypted).
+   */
+  packedRefBytes: PackedRefBytes;
   /** Aborts when the run is cancelled or landing fails. */
   signal: AbortSignal;
 };
@@ -103,6 +145,23 @@ export type LandChunkedArtifactMembersInput = {
   ) => AsyncIterable<MemberItem> | Promise<AsyncIterable<MemberItem>>;
   /** Extra log lines supplied by the producer (inserted before the stats line). */
   extraLog?: () => string | string[] | null | undefined;
+};
+
+export type LandChunkedArtifactStreamContext = {
+  /** Aborts when the run is cancelled or landing fails: stop the producer. */
+  signal: AbortSignal;
+};
+
+/**
+ * Live gzip byte stream (same chunker and manifest as a `.gz` file). `open` is
+ * called once, after the destination indexes were read, so the producer only
+ * starts when landing can consume it. The stream must END only after the
+ * producer fully succeeded and ERROR otherwise: an error before the end means
+ * no manifest is written.
+ */
+export type LandChunkedArtifactStreamInput = {
+  kind: 'stream';
+  open: (ctx: LandChunkedArtifactStreamContext) => Readable | Promise<Readable>;
 };
 
 type LandChunkedArtifactSharedOptions = {
@@ -124,7 +183,10 @@ type LandChunkedArtifactSharedOptions = {
 export type LandChunkedArtifactOptions = LandChunkedArtifactSharedOptions &
   (
     | { localFilePath: string; input?: undefined }
-    | { localFilePath?: undefined; input: LandChunkedArtifactMembersInput }
+    | {
+        localFilePath?: undefined;
+        input: LandChunkedArtifactMembersInput | LandChunkedArtifactStreamInput;
+      }
   );
 
 export type LandChunkedArtifactStats = {
@@ -219,6 +281,45 @@ async function assertGzipMagic(filePath: string): Promise<void> {
   }
 }
 
+/**
+ * Pass-through that fails a live stream whose first bytes are not the gzip
+ * magic (or that ends before two bytes), with the same message as file mode.
+ */
+function createGzipMagicCheck(archiveName: string): Transform {
+  const head: Buffer[] = [];
+  let headBytes = 0;
+  let checked = false;
+  const notGzip = () =>
+    new Error(
+      `Cannot chunk artifact ${archiveName}: input is not a gzip stream (missing 1f 8b magic)`
+    );
+  return new Transform({
+    transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback) {
+      if (checked) {
+        callback(null, chunk);
+        return;
+      }
+      head.push(chunk);
+      headBytes += chunk.length;
+      if (headBytes < 2) {
+        callback();
+        return;
+      }
+      const joined = Buffer.concat(head);
+      head.length = 0;
+      checked = true;
+      if (joined[0] !== 0x1f || joined[1] !== 0x8b) {
+        callback(notGzip());
+        return;
+      }
+      callback(null, joined);
+    },
+    flush(callback: TransformCallback) {
+      callback(checked ? null : notGzip());
+    },
+  });
+}
+
 async function decryptAgeBytes(bytes: Uint8Array, identities: string[]): Promise<Buffer> {
   const decrypter = new age.Decrypter();
   for (const identity of identities) decrypter.addIdentity(identity);
@@ -232,18 +333,28 @@ function describeError(error: unknown): string {
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
+// Chunk table columns used by landing (one entry per chunk id known this run).
+/** Sorted position of the index holding the smallest pack id with this chunk, or NO_VALUE. */
+const COL_EXISTING = 0;
+/** 1-based ordinal (in `newPackIds`) of the pack this run wrote the chunk into, or 0. */
+const COL_NEW_PACK = 1;
+/** Flags (Uint8 column 0). */
+const FLAG_SEEN = 1;
+const FLAG_NEW = 2;
+
 export async function landChunkedArtifact(
   options: LandChunkedArtifactOptions
 ): Promise<LandChunkedArtifactResult> {
   const { archiveName, store, manifestRelPath, input } = options;
   const localFilePath = options.localFilePath;
-  const memberMode = input !== undefined;
-  if (memberMode && input.kind !== 'members') {
+  if (input !== undefined && input.kind !== 'members' && input.kind !== 'stream') {
     throw new Error(`Unsupported land input kind: ${String((input as { kind?: unknown }).kind)}`);
   }
-  if (memberMode === Boolean(localFilePath)) {
+  if ((input !== undefined) === Boolean(localFilePath)) {
     throw new Error('landChunkedArtifact requires exactly one of localFilePath or input');
   }
+  const memberMode = input?.kind === 'members';
+  const streamInput = input?.kind === 'stream' ? input : null;
   const chunkerParams = memberMode ? CHUNKER_TAR_MEMBER_V1 : CHUNKER_V1;
   const encrypted = options.encryption !== null && options.encryption !== undefined;
   const decryptIdentities = options.identities ?? options.decryptIdentities;
@@ -276,17 +387,17 @@ export async function landChunkedArtifact(
     for (const recipient of encryption.recipients) assertAgeRecipient(recipient);
   }
 
-  if (!memberMode) {
-    await assertGzipMagic(localFilePath!);
+  if (localFilePath) {
+    await assertGzipMagic(localFilePath);
   }
   options.signal?.throwIfAborted();
 
   // Resolve existing chunks from the pack indexes of the run's mode (plain for
   // plain runs, age-encrypted for encrypted runs). A bad index is ignored with
   // a log line so its chunks are simply re-uploaded, never referenced.
-  const warnings: string[] = [];
-  const existingIds = new Set<string>();
-  const existingPackByChunk = new Map<string, string>();
+  // Each worker folds its index into the compact table right after parsing and
+  // keeps nothing else; a chunk in several packs keeps the smallest pack id.
+  const table = new ChunkTable({ u32Columns: [NO_VALUE, 0], u8Columns: 1 });
   const packList = await store.listPacks(options.signal);
   const indexList = await store.listIndexes(options.signal);
   options.signal?.throwIfAborted();
@@ -295,12 +406,12 @@ export async function landChunkedArtifact(
     .filter((info) => isSafeIndexName(info.name) && isEncryptedIndexName(info.name) === encrypted)
     .slice()
     .sort((a, b) => a.name.localeCompare(b.name));
+  const indexPackIds = relevantIndexes.map((info) => packIdFromIndexName(info.name)!);
+  const garbageHint = createParseGarbageHint();
   const indexScan = await mapWithConcurrency(
     relevantIndexes,
     INDEX_READ_CONCURRENCY,
-    async (
-      info
-    ): Promise<{ index: ChunkIndex } | { warning: string } | null> => {
+    async (info, position): Promise<{ warning: string } | null> => {
       options.signal?.throwIfAborted();
       const name = info.name;
       const packId = packIdFromIndexName(name)!;
@@ -312,48 +423,75 @@ export async function landChunkedArtifact(
         return ignore(`pack ${packId}.pack is missing`);
       }
       try {
-        let bytes: Uint8Array = await store.readIndex(name, options.signal);
-        if (encrypted) {
-          if (!decryptIdentities || decryptIdentities.length === 0) {
-            throw new Error('age identities are required to decrypt the index');
+        // A cached copy that fails any check is dropped and re-read once.
+        const index = await readIndexDecoded(
+          store,
+          name,
+          async (raw) => {
+            let bytes: Uint8Array = raw;
+            if (encrypted) {
+              if (!decryptIdentities || decryptIdentities.length === 0) {
+                throw new Error('age identities are required to decrypt the index');
+              }
+              bytes = await decryptAgeBytes(bytes, decryptIdentities);
+              if (bytes.byteLength > MAX_INDEX_BYTES) {
+                throw new Error(
+                  `Chunk index ${name} exceeds maximum size of ${MAX_INDEX_BYTES} bytes`
+                );
+              }
+            }
+            const parsed = parseChunkIndex(bytes, {
+              packId,
+              encryption: encrypted ? 'age' : 'none',
+            });
+            if (parsed.packSize !== pack.size) {
+              throw new Error(
+                `packSize ${parsed.packSize} does not match pack size ${pack.size}`
+              );
+            }
+            return parsed;
+          },
+          options.signal
+        );
+        garbageHint(info.size);
+        // Synchronous: concurrent workers never interleave inside this loop.
+        for (const entry of index.chunks) {
+          const slot = table.insertHex(entry[0]);
+          if (table.inserted) {
+            table.setU32(COL_EXISTING, slot, position);
+            continue;
           }
-          bytes = await decryptAgeBytes(bytes, decryptIdentities);
-          if (bytes.byteLength > MAX_INDEX_BYTES) {
-            throw new Error(
-              `Chunk index ${name} exceeds maximum size of ${MAX_INDEX_BYTES} bytes`
-            );
+          const previous = table.getU32(COL_EXISTING, slot);
+          if (previous === NO_VALUE || packId < indexPackIds[previous]!) {
+            table.setU32(COL_EXISTING, slot, position);
           }
         }
-        const index = parseChunkIndex(bytes, {
-          packId,
-          encryption: encrypted ? 'age' : 'none',
-        });
-        if (index.packSize !== pack.size) {
-          return ignore(
-            `packSize ${index.packSize} does not match pack size ${pack.size}`
-          );
-        }
-        return { index };
+        return null;
       } catch (error) {
         if (options.signal?.aborted) throw error;
         return ignore(describeError(error));
       }
     }
   );
+  const warnings: string[] = [];
   for (const scanned of indexScan) {
-    if (!scanned) continue;
-    if ('warning' in scanned) {
-      warnings.push(scanned.warning);
-      continue;
-    }
-    for (const [id] of scanned.index.chunks) {
-      existingIds.add(id);
-      const previous = existingPackByChunk.get(id);
-      if (!previous || scanned.index.pack < previous) {
-        existingPackByChunk.set(id, scanned.index.pack);
-      }
-    }
+    if (scanned) warnings.push(scanned.warning);
   }
+  /** True when the chunk is at the destination or was written earlier this run. */
+  const isKnownEntry = (slot: number): boolean =>
+    table.getU32(COL_EXISTING, slot) !== NO_VALUE ||
+    (table.getU8(0, slot) & FLAG_NEW) !== 0;
+  const hasChunkHex = (id: string): boolean => {
+    const slot = table.findHex(id);
+    return slot >= 0 && isKnownEntry(slot);
+  };
+  const hasChunkId = (bytes: Uint8Array, offset = 0): boolean => {
+    const slot = table.find(bytes, offset);
+    return slot >= 0 && isKnownEntry(slot);
+  };
+  const packedRefBytes: PackedRefBytes = encrypted
+    ? PACKED_REF_ID_SHA256_BYTES
+    : PACKED_REF_ID_BYTES;
 
   const controller = new AbortController();
   const externalSignal = options.signal;
@@ -377,11 +515,18 @@ export async function landChunkedArtifact(
   let stagingDir: string | null = null;
   let packCounter = 0;
   const packState: { current: PackBuilder | null } = { current: null };
-  const newPackByChunk = new Map<string, string>();
+  const newPackIds: string[] = [];
 
-  const seenNew = new Set<string>();
-  const seenAll = new Set<string>();
-  const chunkIds: string[] = [];
+  /** Table entry of every chunk of the archive, in manifest order. */
+  const chunkEntries = new Uint32List();
+  let uniqueChunks = 0;
+  const markSeen = (slot: number): void => {
+    const flags = table.getU8(0, slot);
+    if ((flags & FLAG_SEEN) === 0) {
+      table.setU8(0, slot, flags | FLAG_SEEN);
+      uniqueChunks += 1;
+    }
+  };
   const contentHash = createHash('sha256');
   let rawBytes = 0;
   let newChunks = 0;
@@ -498,7 +643,13 @@ export async function landChunkedArtifact(
 
   const sealAndSchedulePack = async (builder: PackBuilder): Promise<void> => {
     const sealed = await builder.seal();
-    for (const [id] of sealed.entries) newPackByChunk.set(id, sealed.packId);
+    newPackIds.push(sealed.packId);
+    const ordinal = newPackIds.length;
+    for (const [id] of sealed.entries) {
+      const slot = table.findHex(id);
+      if (slot < 0) throw new Error(`Internal error: chunk ${id} is not tracked`);
+      table.setU32(COL_NEW_PACK, slot, ordinal);
+    }
     schedulePackUpload(sealed);
   };
 
@@ -538,8 +689,20 @@ export async function landChunkedArtifact(
     }
   };
 
+  const validatePackedRecords = (records: Uint8Array): void => {
+    if (!(records instanceof Uint8Array) || records.byteLength % packedRefBytes !== 0) {
+      throw new Error(
+        `Invalid reused chunk records: length must be a multiple of ${packedRefBytes} bytes`
+      );
+    }
+  };
+
   /** Chunk one independent unit (member bytes for tar-member mode) and record it. */
-  const consumeChunk = async (chunk: Buffer): Promise<MemberChunkRef> => {
+  const consumeChunk = async (
+    chunk: Buffer,
+    onChunkRef?: MemberChunkRefSink,
+    wantRef = true
+  ): Promise<MemberChunkRef | null> => {
     signal.throwIfAborted();
     if (uploadError) throw uploadError;
 
@@ -559,12 +722,19 @@ export async function landChunkedArtifact(
     const id = encrypted
       ? keyedChunkId(options.encryption!.chunkKey, chunk)
       : plainSha256;
-    chunkIds.push(id);
-    assertArchiveChunkCount(chunkIds.length);
-    seenAll.add(id);
+    const slot = table.insertHex(id);
+    chunkEntries.push(slot);
+    assertArchiveChunkCount(chunkEntries.length);
+    markSeen(slot);
+    if (onChunkRef) {
+      const key = table.keyLocation(slot);
+      // Unencrypted ids are the plaintext sha256; keyed ids carry it separately.
+      if (encrypted) onChunkRef(chunk.length, key.bytes, key.offset, digest!, 0);
+      else onChunkRef(chunk.length, key.bytes, key.offset, key.bytes, key.offset);
+    }
 
-    if (!(existingIds.has(id) || seenNew.has(id))) {
-      seenNew.add(id);
+    if (!isKnownEntry(slot)) {
+      table.setU8(0, slot, table.getU8(0, slot) | FLAG_NEW);
       newChunks += 1;
       newRawBytes += chunk.length;
 
@@ -589,23 +759,53 @@ export async function landChunkedArtifact(
         }
       });
     }
-    return { id, rawSize: chunk.length, plainSha256 };
+    return wantRef ? { id, rawSize: chunk.length, plainSha256 } : null;
   };
 
-  let source: ReturnType<typeof createReadStream> | null = null;
+  let source: Readable | null = null;
   let gunzip: ReturnType<typeof createGunzip> | null = null;
+  let magicCheck: Transform | null = null;
+  let onStreamAbort: (() => void) | null = null;
 
   try {
     let members: AsyncIterable<MemberItem> | null = null;
-    if (memberMode) {
-      members = await input!.produce({
-        hasChunk: (id) => existingIds.has(id) || seenNew.has(id),
+    if (input?.kind === 'members') {
+      members = await input.produce({
+        hasChunk: hasChunkHex,
+        hasChunkId,
+        packedRefBytes,
         signal,
       });
-    } else {
-      source = createReadStream(localFilePath!);
+    } else if (streamInput) {
+      signal.throwIfAborted();
+      const opened = await streamInput.open({ signal });
+      source = opened;
       gunzip = createGunzip();
-      const readStream = source;
+      magicCheck = createGzipMagicCheck(archiveName);
+      const unzip = gunzip;
+      const magic = magicCheck;
+      opened.on('error', (error) => {
+        magic.destroy(error);
+      });
+      magic.on('error', (error) => {
+        unzip.destroy(error);
+      });
+      unzip.on('error', () => {
+        opened.destroy();
+      });
+      // A producer that ignores the signal must still not hang the landing.
+      onStreamAbort = () => {
+        const reason =
+          signal.reason instanceof Error ? signal.reason : new Error('Operation aborted');
+        opened.destroy(reason);
+      };
+      if (signal.aborted) onStreamAbort();
+      else signal.addEventListener('abort', onStreamAbort, { once: true });
+      opened.pipe(magic).pipe(unzip);
+    } else {
+      const readStream = createReadStream(localFilePath!);
+      source = readStream;
+      gunzip = createGunzip();
       const unzip = gunzip;
       readStream.on('error', (error) => {
         unzip.destroy(error);
@@ -625,23 +825,53 @@ export async function landChunkedArtifact(
             signal.throwIfAborted();
             if (uploadError) throw uploadError;
             validateMemberChunkRef(ref);
-            if (!existingIds.has(ref.id) && !seenNew.has(ref.id)) {
+            const slot = table.findHex(ref.id);
+            if (slot < 0 || !isKnownEntry(slot)) {
               throw new Error(
                 `Reused chunk ${ref.id} is not present in the destination`
               );
             }
             contentHash.update(Buffer.from(ref.plainSha256, 'hex'));
             rawBytes += ref.rawSize;
-            chunkIds.push(ref.id);
-            assertArchiveChunkCount(chunkIds.length);
-            seenAll.add(ref.id);
+            chunkEntries.push(slot);
+            assertArchiveChunkCount(chunkEntries.length);
+            markSeen(slot);
+          }
+        } else if (item.kind === 'reusePacked') {
+          const records = item.records;
+          validatePackedRecords(records);
+          const plainOffset =
+            packedRefBytes === PACKED_REF_ID_BYTES ? PACKED_REF_SIZE_BYTES : PACKED_REF_SIZE_BYTES + 32;
+          const view = new DataView(records.buffer, records.byteOffset, records.byteLength);
+          for (let offset = 0; offset < records.byteLength; offset += packedRefBytes) {
+            signal.throwIfAborted();
+            if (uploadError) throw uploadError;
+            const rawSize = view.getUint32(offset, true);
+            if (rawSize < 1 || rawSize > chunkerParams.max) {
+              throw new Error(
+                `Invalid reused chunk size for ${Buffer.from(records.subarray(offset + 4, offset + 36)).toString('hex')}: ${rawSize}`
+              );
+            }
+            const slot = table.find(records, offset + PACKED_REF_SIZE_BYTES);
+            if (slot < 0 || !isKnownEntry(slot)) {
+              throw new Error(
+                `Reused chunk ${Buffer.from(records.subarray(offset + 4, offset + 36)).toString('hex')} is not present in the destination`
+              );
+            }
+            contentHash.update(records.subarray(offset + plainOffset, offset + plainOffset + 32));
+            rawBytes += rawSize;
+            chunkEntries.push(slot);
+            assertArchiveChunkCount(chunkEntries.length);
+            markSeen(slot);
           }
         } else if (item.kind === 'bytes') {
-          const refs: MemberChunkRef[] = [];
+          const sink = item.onChunkRef;
+          const refs: MemberChunkRef[] | null = item.onChunks ? [] : null;
           for await (const chunk of chunkStream(item.data, CHUNKER_TAR_MEMBER_V1)) {
-            refs.push(await consumeChunk(chunk));
+            const ref = await consumeChunk(chunk, sink, refs !== null);
+            if (refs && ref) refs.push(ref);
           }
-          item.onChunks?.(refs);
+          if (refs) item.onChunks?.(refs);
         } else {
           throw new Error(
             `Unsupported member item kind: ${String((item as { kind?: unknown }).kind)}`
@@ -672,13 +902,31 @@ export async function landChunkedArtifact(
     if (uploadError) throw uploadError;
     signal.throwIfAborted();
 
-    const manifestPackSet = new Set<string>();
-    for (const id of chunkIds) {
-      const packId = newPackByChunk.get(id) ?? existingPackByChunk.get(id);
-      if (!packId) {
-        throw new Error(`Internal error: chunk ${id} has no recorded pack location`);
+    // `packs` hint: the pack holding each chunk (this run's pack first, else
+    // the smallest existing pack id), sorted and unique.
+    const usedNewPacks = new Uint8Array(newPackIds.length + 1);
+    const usedExisting = new Uint8Array(indexPackIds.length);
+    for (let i = 0; i < chunkEntries.length; i += 1) {
+      const slot = chunkEntries.get(i);
+      const newPack = table.getU32(COL_NEW_PACK, slot);
+      if (newPack !== 0) {
+        usedNewPacks[newPack] = 1;
+        continue;
       }
-      manifestPackSet.add(packId);
+      const existing = table.getU32(COL_EXISTING, slot);
+      if (existing === NO_VALUE) {
+        throw new Error(
+          `Internal error: chunk ${table.keyHex(slot)} has no recorded pack location`
+        );
+      }
+      usedExisting[existing] = 1;
+    }
+    const manifestPackSet = new Set<string>();
+    for (let ordinal = 1; ordinal < usedNewPacks.length; ordinal += 1) {
+      if (usedNewPacks[ordinal]) manifestPackSet.add(newPackIds[ordinal - 1]!);
+    }
+    for (let position = 0; position < usedExisting.length; position += 1) {
+      if (usedExisting[position]) manifestPackSet.add(indexPackIds[position]!);
     }
     const manifestPacks = [...manifestPackSet].sort();
 
@@ -698,10 +946,9 @@ export async function landChunkedArtifact(
       },
       store: chunkStoreRelPathForManifest(manifestRelPath),
       packs: manifestPacks,
-      chunks: chunkIds,
     };
 
-    let manifest: ChunkManifest;
+    let manifest: Omit<ChunkManifest, 'chunks'>;
     if (encrypted) {
       const encrypter = new age.Encrypter();
       for (const recipient of options.encryption!.recipients) {
@@ -722,14 +969,18 @@ export async function landChunkedArtifact(
       };
     }
 
-    const manifestBytes = serializeChunkManifest(manifest);
+    const manifestBytes = serializeChunkManifestFromIds(manifest, {
+      count: chunkEntries.length,
+      hexAt: (index) => table.keyHex(chunkEntries.get(index)),
+      writeHexAt: (index, out, offset) =>
+        table.writeKeyHex(chunkEntries.get(index), out, offset),
+    });
     const manifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
     signal.throwIfAborted();
     await store.putManifest(manifestRelPath, manifestBytes, signal);
 
-    const uniqueChunks = seenAll.size;
     const stats: LandChunkedArtifactStats = {
-      chunks: chunkIds.length,
+      chunks: chunkEntries.length,
       uniqueChunks,
       newChunks,
       reusedChunks: uniqueChunks - newChunks,
@@ -738,7 +989,7 @@ export async function landChunkedArtifact(
       newStoredBytes,
       packsWritten,
     };
-    const extraLogRaw = input?.extraLog?.();
+    const extraLogRaw = input?.kind === 'members' ? input.extraLog?.() : null;
     const extraLogLines =
       extraLogRaw == null
         ? []
@@ -764,13 +1015,16 @@ export async function landChunkedArtifact(
   } catch (error) {
     controller.abort(error instanceof Error ? error : new Error(String(error)));
     source?.destroy();
+    magicCheck?.destroy();
     gunzip?.destroy();
     await appendChain.catch(() => {});
     await waitForUploads();
     throw error;
   } finally {
     externalSignal?.removeEventListener('abort', onExternalAbort);
+    if (onStreamAbort) signal.removeEventListener('abort', onStreamAbort);
     source?.destroy();
+    magicCheck?.destroy();
     gunzip?.destroy();
     if (packState.current) {
       const builder = packState.current;

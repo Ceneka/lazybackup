@@ -92,6 +92,24 @@ describe('LocalChunkStore packs/indexes', () => {
     );
   });
 
+  test('putPack replaces an existing orphan pack with the same id', async () => {
+    const dir = await tempDir();
+    const store = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });
+    const good = Buffer.from('good pack bytes');
+    const packId = sha256(good);
+    const badSource = await writeTempPack(dir, Buffer.from('corrupt old pack'), 'bad.tmp');
+    await store.putPack(packId, badSource);
+    const storedPath = path.join(store.packsDir, packFileName(packId));
+    expect((await fs.readFile(storedPath)).toString()).toBe('corrupt old pack');
+
+    const goodSource = await writeTempPack(dir, good, 'good.tmp');
+    await store.putPack(packId, goodSource);
+    expect((await fs.readFile(storedPath)).equals(good)).toBe(true);
+    expect((await store.listPacks()).find((pack) => pack.name === packId)?.size).toBe(
+      good.length
+    );
+  });
+
   test('readPackRanges returns exact positioned slices and rejects bad requests', async () => {
     const dir = await tempDir();
     const store = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });

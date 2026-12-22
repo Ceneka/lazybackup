@@ -3,11 +3,11 @@ import { peekBackupStorageStats } from '@/lib/backup/storage-stats'
 import { storageDiskSpace } from '@/lib/maintenance/disk-space'
 import { isBackupOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
-import { backupConfigs, backupHistory, restoreRuns } from '@/lib/db/schema'
+import { backupConfigs, backupHistory, restoreRuns, verifyRuns } from '@/lib/db/schema'
 import { getQueuedRunCount } from '@/lib/scheduler/run-queue-service'
 import { getAppTimezone } from '@/lib/settings/timezone'
 import { peekAppUpdateInfo } from '@/lib/version/check-update'
-import { asc, count, desc, eq, inArray, sql } from 'drizzle-orm'
+import { and, asc, count, desc, eq, inArray, sql } from 'drizzle-orm'
 import type { BackupMetricsInput, MetricsSnapshot } from './prometheus'
 
 type HistoryRow = {
@@ -45,7 +45,15 @@ function secondsBetween(start: Date, end: Date | null): number | null {
  * stays harmless.
  */
 export async function gatherMetrics(): Promise<MetricsSnapshot> {
-  const [configs, rankedRows, runCounts, lastRestoreRows, timeZone] = await Promise.all([
+  const [
+    configs,
+    rankedRows,
+    runCounts,
+    lastRestoreRows,
+    timeZone,
+    latestVerifyStatuses,
+    lastVerifyOk,
+  ] = await Promise.all([
     db
       .select({
         id: backupConfigs.id,
@@ -103,6 +111,34 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
       .orderBy(desc(restoreRuns.startTime))
       .limit(1),
     getAppTimezone(),
+    // Latest finished verification per config: count configs with problems.
+    (async () => {
+      const ranked = db.$with('metrics_verify').as(
+        db
+          .select({
+            configId: verifyRuns.configId,
+            status: verifyRuns.status,
+            rank: sql<number>`row_number() over (
+              partition by ${verifyRuns.configId}
+              order by ${verifyRuns.startTime} desc, rowid desc
+            )`.as('rank'),
+          })
+          .from(verifyRuns)
+          .where(inArray(verifyRuns.status, ['ok', 'problems']))
+      )
+      return db
+        .with(ranked)
+        .select({ configId: ranked.configId, status: ranked.status })
+        .from(ranked)
+        .where(eq(ranked.rank, 1))
+    })(),
+    // Global most recent successful verification timestamp.
+    db
+      .select({ startTime: verifyRuns.startTime, endTime: verifyRuns.endTime })
+      .from(verifyRuns)
+      .where(and(eq(verifyRuns.kind, 'verify'), eq(verifyRuns.status, 'ok')))
+      .orderBy(desc(verifyRuns.startTime), desc(sql`rowid`))
+      .limit(1),
   ])
 
   const rowsByConfig = new Map<string, HistoryRow[]>()
@@ -171,6 +207,12 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
     storageBytes: storage ? storage.totalBytes : null,
     lastRestoreSuccessAtMs: lastRestoreRows[0]
       ? lastRestoreRows[0].startTime.getTime()
+      : null,
+    dedupVerifyProblems: latestVerifyStatuses.filter(
+      (row) => row.status === 'problems'
+    ).length,
+    lastVerifySuccessAtMs: lastVerifyOk[0]
+      ? (lastVerifyOk[0].endTime ?? lastVerifyOk[0].startTime).getTime()
       : null,
     storageFreeBytes: storageDisk?.freeBytes ?? null,
     storageTotalBytes: storageDisk?.totalBytes ?? null,

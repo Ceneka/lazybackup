@@ -34,9 +34,13 @@ export {
   parseSealedChunkMetadata,
   sealedChunkMetadataSchema,
   serializeChunkManifest,
+  serializeChunkManifestFromIds,
   serializeSealedChunkMetadata,
   stripChunkManifestSuffix,
+  summarizeChunkManifest,
   type ChunkManifest,
+  type ChunkManifestIdSource,
+  type ChunkManifestSummary,
   type SealedChunkMetadata,
 } from './manifest';
 export {
@@ -110,6 +114,23 @@ export {
   type SshChunkStreamFile,
 } from './store-ssh';
 export {
+  DEDUP_INDEX_CACHE_DIR_ENV,
+  DEDUP_INDEX_CACHE_ENV,
+  INDEX_CACHE_MARKER,
+  INDEX_CACHE_MAX_IDLE_MS,
+  IndexCachedChunkStore,
+  createIndexCachedChunkStore,
+  dedupIndexCacheRootFromEnv,
+  indexCacheIdentityHash,
+  indexCacheLogLine,
+  isDedupIndexCacheDisabled,
+  readIndexDecoded,
+  removeDedupIndexCache,
+  type DedupIndexCacheIdentity,
+  type IndexCacheStats,
+  type IndexCachedChunkStoreOptions,
+} from './index-cache';
+export {
   PackBuilder,
   buildPackIndex,
   createPackBuilder,
@@ -124,12 +145,19 @@ export {
   type LandChunkedArtifactOptions,
   type LandChunkedArtifactResult,
   type LandChunkedArtifactStats,
+  type LandChunkedArtifactStreamContext,
+  type LandChunkedArtifactStreamInput,
   type MemberChunkRef,
   type MemberItem,
   type MemberProducerContext,
 } from './land';
 export {
   materializeChunkedArtifact,
+  planChunkedArtifact,
+  writeChunkedArtifactPlan,
+  type ChunkedArtifactPlan,
+  type OpenChunkedArtifactOptions,
+  type PlanChunkedArtifactOptions,
   type MaterializeChunkedArtifactOptions,
   type MaterializeChunkedArtifactResult,
 } from './materialize';
@@ -141,12 +169,35 @@ export {
   type GcRecipientsProvider,
 } from './gc';
 export {
+  verifyChunkStore,
+  type DedupVerifyDamage,
+  type DedupVerifyIssue,
+  type DedupVerifyIssueCode,
+  type DedupVerifyProgress,
+  type DedupVerifyResult,
+  type VerifyChunkStoreOptions,
+} from './verify';
+export {
+  repairChunkStore,
+  type RepairChunkStoreOptions,
+  type RepairChunkStoreResult,
+} from './repair';
+export {
+  verifyStoredChunk,
+  type VerifyStoredChunkOptions,
+  type VerifyStoredChunkResult,
+} from './chunk-verify';
+export {
   DEDUP_CATALOG_ALGORITHM,
   DEDUP_CATALOG_MISMATCH_LABEL,
   DEDUP_CATALOG_VERSION,
   dedupCatalogMismatch,
-  dedupCatalogSchema,
+  dedupCatalogHeader,
+  dedupCatalogHeaderSchema,
   emptyDedupCatalog,
+  openDedupCatalogReader,
+  openDedupCatalogWriter,
+  sweepStaleDedupCatalogTemps,
   normalizeDedupCatalogExcludePatterns,
   readDedupCatalog,
   writeDedupCatalog,
@@ -154,6 +205,9 @@ export {
   keyFingerprintForChunkKey,
   type DedupCatalog,
   type DedupCatalogChunkRef,
+  type DedupCatalogHeader,
+  type DedupCatalogFileMeta,
+  type DedupCatalogRefMode,
   type DedupCatalogExpected,
   type DedupCatalogFileEntry,
   type DedupCatalogMismatch,

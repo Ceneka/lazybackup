@@ -49,7 +49,13 @@ import { scheduleQuit } from './quit';
 import { sweepPartialFiles } from './stream';
 import { JsonLimitError, readRequestJson, SMALL_JSON_BODY_BYTES } from './json-limit';
 import { setTransferLimitKBps, TRANSFER_KBPS_MAX } from './throttle';
-import { getSyncStatus, requestSyncNow, startSyncLoop, syncOnce } from './sync';
+import {
+  abortSyncForShutdown,
+  getSyncStatus,
+  requestSyncNow,
+  startSyncLoop,
+  syncOnce,
+} from './sync';
 import { handleOwnApi } from './own/api';
 import { faviconResponse } from './favicon';
 import { createOwnService, defaultPartBytes } from './own/service';
@@ -367,6 +373,7 @@ function serveOn(port: number) {
         // Answer first; the timer stops the server after the response is sent.
         scheduleQuit({
           stop: () => {
+            abortSyncForShutdown();
             updateChecker.stop();
             srv.stop();
             closeDb();

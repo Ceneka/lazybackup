@@ -263,7 +263,75 @@ export const backupHistory = sqliteTable('backup_history', {
   retryAttempt: integer('retry_attempt'),
   /** Successful history row that recovered this failed attempt. */
   recoveredByHistoryId: text('recovered_by_history_id'),
+  /**
+   * JSON `{ missingChunks, damagedChunks, verifyRunId, detectedAt }` when the
+   * latest verification found this run's manifest not restorable; null = no
+   * known damage. Synced by verify/repair jobs.
+   */
+  artifactDamage: text('artifact_damage'),
 });
+
+/**
+ * Verification and repair jobs for deduplicated destinations. Written
+ * `running` at start and always finished in a `finally` path. `waiting` is
+ * used by Bro Space object checks (Part D): such rows survive restarts.
+ */
+export const verifyRuns = sqliteTable('verify_runs', {
+  id: text('id').primaryKey().notNull(),
+  configId: text('config_id')
+    .notNull()
+    .references(() => backupConfigs.id, { onDelete: 'cascade' }),
+  kind: text('kind', { enum: ['verify', 'repair'] }).notNull(),
+  readData: integer('read_data', { mode: 'boolean' }).notNull().default(false),
+  startTime: integer('start_time', { mode: 'timestamp' }).notNull(),
+  endTime: integer('end_time', { mode: 'timestamp' }),
+  status: text('status', {
+    enum: ['running', 'waiting', 'ok', 'problems', 'failed'],
+  }).notNull(),
+  /** JSON result: verify payload, or `{ repair, verify }` for repairs. */
+  result: text('result'),
+  errorMessage: text('error_message'),
+  /** Same 512 KiB cap as backup history (tail kept). */
+  logOutput: text('log_output'),
+  /** `session`, `mcp`, token name, `schedule`, or `after-run`. */
+  triggeredBy: text('triggered_by'),
+});
+
+/**
+ * One on-disk object check requested from a Bro Space peer while verifying a
+ * deduplicated backup (Part D). Rows are created when a verify job enters
+ * `waiting` and completed by POST /api/peers/agent/check (mailbox) or checked
+ * synchronously via POST /api/peers/store/check (direct). Deleting the run
+ * cascades its checks; cancelling/expiring a waiting run drops its pending rows.
+ */
+export const peerChecks = sqliteTable(
+  'peer_checks',
+  {
+    id: text('id').primaryKey().notNull(),
+    peerId: text('peer_id')
+      .notNull()
+      .references(() => peers.id, { onDelete: 'cascade' }),
+    verifyRunId: text('verify_run_id')
+      .notNull()
+      .references(() => verifyRuns.id, { onDelete: 'cascade' }),
+    objectKey: text('object_key').notNull(),
+    expectSize: integer('expect_size').notNull(),
+    expectSha256: text('expect_sha256').notNull(),
+    /** True when the friend hashes its own copy (deep verify or known-damage recheck). */
+    hash: integer('hash', { mode: 'boolean' }).notNull().default(false),
+    status: text('status', { enum: ['pending', 'done'] }).notNull().default('pending'),
+    exists: integer('exists', { mode: 'boolean' }),
+    size: integer('size'),
+    sha256: text('sha256'),
+    error: text('error'),
+    createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  },
+  (t) => [
+    index('idx_peer_checks_peer_status').on(t.peerId, t.status),
+    index('idx_peer_checks_run_status').on(t.verifyRunId, t.status),
+  ]
+);
 
 /**
  * Restore attempts, one row per `POST /api/history/[id]/restore` (and MCP
@@ -387,6 +455,8 @@ export const peers = sqliteTable('peers', {
   remoteLastSyncAt: integer('remote_last_sync_at', { mode: 'timestamp' }),
   remoteAppVersion: text('remote_app_version'),
   remoteReportedAt: integer('remote_reported_at', { mode: 'timestamp' }),
+  /** JSON array of optional capabilities reported by the peer's ping (e.g. ["object-check"]). */
+  remoteFeatures: text('remote_features'),
   /** Session asked for the friend's object inventory (cleared when a report lands). */
   inventoryRequestedAt: integer('inventory_requested_at', { mode: 'timestamp_ms' }),
   /** When the friend last reported its object inventory for this peer. */
@@ -611,6 +681,7 @@ export const backupConfigsRelations = relations(backupConfigs, ({ one, many }) =
   }),
   backupHistory: many(backupHistory),
   restoreRuns: many(restoreRuns),
+  verifyRuns: many(verifyRuns),
 }));
 
 export const peersRelations = relations(peers, ({ many }) => ({
@@ -649,5 +720,12 @@ export const restoreRunsRelations = relations(restoreRuns, ({ one }) => ({
   backupHistory: one(backupHistory, {
     fields: [restoreRuns.historyId],
     references: [backupHistory.id],
+  }),
+}));
+
+export const verifyRunsRelations = relations(verifyRuns, ({ one }) => ({
+  backupConfig: one(backupConfigs, {
+    fields: [verifyRuns.configId],
+    references: [backupConfigs.id],
   }),
 }));

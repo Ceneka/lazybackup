@@ -2,7 +2,7 @@
 
 import type { OwnJob } from './own';
 
-export type ActivityKind = 'idle' | 'checking' | 'downloading' | 'uploading' | 'deleting';
+export type ActivityKind = 'idle' | 'checking' | 'verifying' | 'downloading' | 'uploading' | 'deleting';
 
 export type SyncActivity = {
   kind: ActivityKind;

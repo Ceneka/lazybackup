@@ -731,7 +731,10 @@ describe('gcChunkStore', () => {
     const baseDir = path.join(dir, 'dest');
     const store = createLocalChunkStore({ baseDir });
     const { identity, recipient } = await generateAgeKeyPair();
-    const blob = Buffer.from('opaque-encrypted-live-blob');
+    const rawChunk = Buffer.from('encrypted live chunk data');
+    const encrypter = new age.Encrypter();
+    encrypter.addRecipient(recipient);
+    const blob = Buffer.from(await encrypter.encrypt(gzipSync(rawChunk)));
     const id = 'e'.repeat(64);
     const oldPack = await writePack(
       store,
@@ -860,6 +863,51 @@ describe('gcChunkStore', () => {
       outputDir: path.join(dir, 'out-after-converge'),
     });
     expect(gunzipSync(await fs.readFile(after.localPath)).equals(raw)).toBe(true);
+  });
+
+  test('a corrupt blob stops the whole repack, nothing is retired and a deep Verify is asked for', async () => {
+    const dir = await tempDir();
+    const baseDir = path.join(dir, 'dest');
+    const store = createLocalChunkStore({ baseDir });
+    const rawGood = Buffer.from('healthy live chunk '.repeat(300));
+    const goodBlob = gzipSync(rawGood);
+    const goodId = sha256(rawGood);
+    const badRaw = Buffer.from('corrupt live chunk payload');
+    const badId = sha256(badRaw);
+    const badBlob = Buffer.from('this is not a gzip member');
+    const deadBlob = Buffer.alloc(20_000, 7);
+    const corruptPack = await writePack(store, dir, [
+      { id: badId, bytes: badBlob },
+      { id: sha256(Buffer.from('dead-big')), bytes: deadBlob },
+    ]);
+    const healthyPack = await writePack(store, dir, [
+      { id: goodId, bytes: goodBlob },
+      { id: sha256(Buffer.from('dead-small')), bytes: deadBlob },
+    ]);
+    const raw = Buffer.concat([rawGood, badRaw]);
+    await writeManifest(
+      store,
+      manualManifest([goodId, badId], raw.length, sha256(raw), 'corrupt-repack.gz')
+    );
+    const corruptPackPath = path.join(store.packsDir, packFileName(corruptPack.packId));
+    const corruptIndexName = indexFileName(corruptPack.packId, false);
+    const beforePack = await fs.readFile(corruptPackPath);
+    const beforeIndex = await store.readIndex(corruptIndexName);
+
+    const result = await gcChunkStore({ store, minAgeMs: 0 });
+    expect(result.skipped).toBe(false);
+    expect(result.repackedPacks).toBe(0);
+    expect(result.repackWrittenPacks).toBe(0);
+    expect(result.repackSkippedReason).toContain(packFileName(corruptPack.packId));
+    expect(result.repackSkippedReason).toMatch(/deep Verify/i);
+    expect((await store.listPacks()).map((pack) => pack.name).sort()).toEqual(
+      [healthyPack.packId, corruptPack.packId].sort()
+    );
+    expect((await store.listIndexes()).map((index) => index.name)).toContain(
+      corruptIndexName
+    );
+    expect((await fs.readFile(corruptPackPath)).equals(beforePack)).toBe(true);
+    expect(Buffer.from(await store.readIndex(corruptIndexName)).equals(beforeIndex)).toBe(true);
   });
 
   test('stale temp files in packs/index are swept by GC', async () => {

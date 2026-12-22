@@ -23,6 +23,10 @@ import { CancelRunButton } from "@/components/history-cancel-button"
 import { QueryState } from "@/components/ui/query-state"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
 import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
+import type { ArtifactDamage } from "@/lib/backup/artifact-damage"
+import { ArtifactDamageBadge } from "@/components/artifact-damage-badge"
+import { DedupVerifyButton } from "@/components/dedup-verify-dialog"
+import { isDedupVerifyDestinationSupported } from "@/lib/dedup-verify-view"
 import {
   deliveryErrorFor,
   deriveDeliveryState,
@@ -314,10 +318,13 @@ export default function BackupDetailPage() {
   const lastRestore = lastRestoreQuery.data?.restores?.[0]
   const latestRun = latestHistoryQuery.data?.history?.[0] as
     | {
+        id: string
         startTime: string
         status?: string | null
         artifactPath?: string | null
         artifactRemoved?: boolean | null
+        artifactDamage?: ArtifactDamage | null
+        errorSnippet?: string | null
         mailboxPending?: boolean | null
         deliveryState?: string | null
         deliveryError?: string | null
@@ -624,7 +631,37 @@ export default function BackupDetailPage() {
                       )}
                     </DetailField>
                     <DetailField label="Last run">
-                      {backup.latestRun ? (
+                      {latestRun ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <RunStatusBadge
+                            status={(latestRun.status ||
+                              "failed") as BackupRunStatus}
+                          />
+                          {latestRun.artifactDamage ? (
+                            <ArtifactDamageBadge
+                              damage={latestRun.artifactDamage}
+                            />
+                          ) : null}
+                          <span
+                            className="text-sm text-muted-foreground"
+                            title={latestRun.startTime}
+                          >
+                            {formatRelativeTime(latestRun.startTime)}
+                          </span>
+                          <Link
+                            href={`/history/${latestRun.id}`}
+                            className="text-sm underline underline-offset-2 hover:no-underline"
+                          >
+                            View log
+                          </Link>
+                          {latestRun.status === "failed" &&
+                          latestRun.errorSnippet ? (
+                            <p className="w-full break-words text-xs text-destructive">
+                              {latestRun.errorSnippet}
+                            </p>
+                          ) : null}
+                        </div>
+                      ) : backup.latestRun ? (
                         <div className="flex flex-wrap items-center gap-2">
                           <RunStatusBadge status={backup.latestRun.status} />
                           <span
@@ -847,6 +884,14 @@ export default function BackupDetailPage() {
                     <ShieldCheckIcon />
                     Validate
                   </LoadingButton>
+
+                  {(backup.enableDedup || storage?.dedup) &&
+                  isDedupVerifyDestinationSupported(backup.destinationKind) ? (
+                    <DedupVerifyButton
+                      backupId={backup.id}
+                      destinationKind={backup.destinationKind}
+                    />
+                  ) : null}
 
                   <DetailActionLink href={`/backups/${backup.id}/edit`}>
                     <PencilIcon />

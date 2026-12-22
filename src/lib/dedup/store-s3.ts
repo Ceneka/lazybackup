@@ -7,12 +7,15 @@
  * Packs are streamed with a single PutObject (`ContentLength` + `ChecksumSHA256` from the
  * pack id); indexes and manifests are small PutObject calls with checksums.
  * Providers that reject checksum headers are retried once without them and the
- * decision is remembered for the rest of the store's lifetime. Pack reads use
- * one bounded Range GetObject per requested range.
+ * decision is remembered for the rest of the store's lifetime. Every upload is
+ * size-checked with HEAD before it is considered stored (write-only
+ * credentials that cannot HEAD are tolerated). Pack reads use one bounded Range
+ * GetObject per requested range.
  */
 import {
   DeleteObjectsCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   type S3Client,
@@ -65,7 +68,7 @@ export type S3ChunkStoreOptions = {
   label?: string;
 };
 
-type ListedObject = { key: string; size: number; lastModifiedMs: number };
+type ListedObject = { key: string; size: number; lastModifiedMs: number; etag?: string };
 
 type BoundedBody = {
   transformToWebStream?: () => ReadableStream<Uint8Array>;
@@ -207,6 +210,32 @@ export class S3ChunkStore implements ChunkStore {
     return joinS3Key(this.basePrefix, relPath);
   }
 
+  private async verifyUploadedSize(
+    key: string,
+    expectedSize: number,
+    description: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const { client } = await this.getClient();
+    let head: { ContentLength?: number } = {};
+    try {
+      head = await client.send(
+        new HeadObjectCommand({ Bucket: this.profile.bucket, Key: key }),
+        { abortSignal: signal }
+      );
+    } catch (error) {
+      const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata
+        ?.httpStatusCode;
+      if (status === 403) return;
+      throw error;
+    }
+    if (typeof head.ContentLength === 'number' && head.ContentLength !== expectedSize) {
+      throw new Error(
+        `S3 upload verification failed for ${description}: expected ${expectedSize} bytes, the object has ${head.ContentLength}`
+      );
+    }
+  }
+
   private async putBytes(
     key: string,
     bytes: Uint8Array,
@@ -243,10 +272,16 @@ export class S3ChunkStore implements ChunkStore {
         // headers instead of paying a rejected request first.
         this.checksumDisabled = true;
         await send(false);
-        return;
+      } else {
+        throw error;
       }
-      throw error;
     }
+    await this.verifyUploadedSize(
+      key,
+      bytes.byteLength,
+      `s3://${this.profile.bucket}/${key}`,
+      signal
+    );
   }
 
   async putPack(
@@ -297,10 +332,16 @@ export class S3ChunkStore implements ChunkStore {
           retry?.body.destroy();
           throw retryError;
         }
-        return;
+      } else {
+        throw error;
       }
-      throw error;
     }
+    await this.verifyUploadedSize(
+      key,
+      stat.size,
+      `pack ${packName} (s3://${this.profile.bucket}/${key})`,
+      signal
+    );
   }
 
   private async listAll(
@@ -329,10 +370,18 @@ export class S3ChunkStore implements ChunkStore {
           key: obj.Key,
           size: obj.Size ?? 0,
           lastModifiedMs: obj.LastModified?.getTime() ?? 0,
+          ...(obj.ETag ? { etag: obj.ETag } : {}),
         });
       }
       for (const cp of result.CommonPrefixes ?? []) {
         if (cp.Prefix) commonPrefixes.push(cp.Prefix);
+      }
+      if (result.IsTruncated && !result.NextContinuationToken) {
+        // A partial listing must never look complete (GC orphan detection and
+        // the index cache prune both rely on it).
+        throw new Error(
+          `S3 listing of ${prefix || '/'} in ${this.label} was truncated without a continuation token`
+        );
       }
       continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
     } while (continuationToken);
@@ -371,7 +420,12 @@ export class S3ChunkStore implements ChunkStore {
     const result: StoreObjectInfo[] = [];
     for (const obj of objects) {
       if (!isSafeIndexName(obj.key)) continue;
-      result.push({ name: obj.key, size: obj.size, mtimeMs: obj.lastModifiedMs });
+      result.push({
+        name: obj.key,
+        size: obj.size,
+        mtimeMs: obj.lastModifiedMs,
+        ...(obj.etag ? { etag: obj.etag } : {}),
+      });
     }
     result.sort((a, b) => a.name.localeCompare(b.name));
     return result;
@@ -560,13 +614,26 @@ export class S3ChunkStore implements ChunkStore {
   }
 
   async listManifests(signal?: AbortSignal): Promise<string[]> {
+    return (await this.listManifestInfos(signal)).map((info) => info.name);
+  }
+
+  /** Manifests at depth 1 and 2 with size, LastModified and ETag (sorted by rel path). */
+  async listManifestInfos(signal?: AbortSignal): Promise<StoreObjectInfo[]> {
     signal?.throwIfAborted();
     const rootPrefix = this.basePrefix ? `${this.basePrefix}/` : '';
     const root = await this.listAll(rootPrefix, '/', signal);
-    const manifests = new Set<string>();
+    const manifests = new Map<string, StoreObjectInfo>();
+    const add = (rel: string, obj: ListedObject) => {
+      manifests.set(rel, {
+        name: rel,
+        size: obj.size,
+        mtimeMs: obj.lastModifiedMs,
+        ...(obj.etag ? { etag: obj.etag } : {}),
+      });
+    };
     for (const obj of root.objects) {
       const rel = obj.key.slice(rootPrefix.length);
-      if (rel && !rel.includes('/') && isChunkManifestName(rel)) manifests.add(rel);
+      if (rel && !rel.includes('/') && isChunkManifestName(rel)) add(rel, obj);
     }
     for (const commonPrefix of root.commonPrefixes) {
       const childName = commonPrefix.slice(rootPrefix.length).replace(/\/+$/, '');
@@ -584,11 +651,13 @@ export class S3ChunkStore implements ChunkStore {
         if (!obj.key.startsWith(childPrefix)) continue;
         const rel = obj.key.slice(childPrefix.length);
         if (rel && !rel.includes('/') && isChunkManifestName(rel)) {
-          manifests.add(`${childName}/${rel}`);
+          add(`${childName}/${rel}`, obj);
         }
       }
     }
-    return [...manifests].sort();
+    return [...manifests.values()].sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+    );
   }
 
   async sweepTemp(olderThanMs: number, signal?: AbortSignal): Promise<number> {

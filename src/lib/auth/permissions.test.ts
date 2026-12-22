@@ -513,6 +513,7 @@ describe('isReadOnlyApiException', () => {
 
   test('allows validate and tests of stored endpoints by id', () => {
     expect(isReadOnlyApiException('POST', '/api/backups/abc/validate')).toBe(true)
+    expect(isReadOnlyApiException('POST', '/api/backups/abc/verify')).toBe(true)
     expect(isReadOnlyApiException('POST', '/api/servers/abc/test')).toBe(true)
     expect(isReadOnlyApiException('POST', '/api/s3-profiles/abc/test')).toBe(true)
   })

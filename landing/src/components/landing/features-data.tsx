@@ -326,28 +326,13 @@ export const detailedFeatures: readonly DetailedFeature[] = [
     title: "From → To transfers",
     tags: ["sourceKind", "destinationKind", "local|server|s3|peer"],
     summary:
-      "Every backup is a transfer between endpoints. Sources: local host, SSH server, or S3 object prefix. Destinations: local, server, S3, or Bro peer.",
+      "Every backup is a transfer between endpoints, with no agent on your servers: LazyBackup reaches them over SSH from one place. Sources: local host, SSH server, S3 object prefix, or Git remote. Destinations: local, server, S3, or Bro peer.",
     points: [
       "Directions include local↔local, local↔server, server↔server, and any side with S3 (S3 sources are path/prefix only).",
       "Default for new jobs remains Server → Local under /backups/<server-slug>/<backup-slug>.",
-      "Destination uniqueness is per endpoint: local path, (destinationServerId, path), or (destinationS3ProfileId, prefix).",
+      "Destination uniqueness is per endpoint: local path, (destinationServerId, path), (destinationS3ProfileId, prefix), or (destinationPeerId, prefix).",
     ],
     Icon: IconArrows,
-  },
-  {
-    id: "source-types",
-    title: "Source types",
-    tags: ["path", "docker_volume", "database", "lazybackup_instance", "git_repo"],
-    summary:
-      "Five source types. Destinations are always paths or object prefixes—never “to a volume.”",
-    points: [
-      "path — filesystem tree or S3 prefix; rsync preferred, scp fallback.",
-      "docker_volume — named volume on a source server or this host; alpine packs .tar.gz and streams it over SSH, so nothing is written to the source’s /tmp (not a consistent live-DB backup). The official image has no Docker CLI: for volumes on the same machine, add the host as a Server over SSH.",
-      "database — Postgres / MySQL / MariaDB logical dump → .sql.gz via native client or docker exec (local or server). SQLite → .sqlite.gz (native file / sqlite3 .backup only).",
-      "lazybackup_instance — packs SQLite + age vault + SSH keys; optional age passphrase wrap (not the instance age key).",
-      "git_repo — git clone --mirror on the LazyBackup host (vault SSH key for SSH remotes), tar the bare mirror, then land it like a volume archive. Pre-backup commands and rsync --delete do not apply.",
-    ],
-    Icon: IconBackup,
   },
   {
     id: "server-to-server",
@@ -363,17 +348,86 @@ export const detailedFeatures: readonly DetailedFeature[] = [
     Icon: IconRelay,
   },
   {
-    id: "s3",
-    title: "S3-compatible profiles",
-    tags: ["@aws-sdk/client-s3", "forcePathStyle"],
+    id: "source-types",
+    title: "Source types",
+    tags: ["path", "docker_volume", "database", "lazybackup_instance", "git_repo"],
     summary:
-      "MinIO, Cloudflare R2, Backblaze B2, AWS, and other S3-compatible endpoints as source prefixes or destinations.",
+      "Five source types. Destinations are always paths or object prefixes—never “to a volume.”",
     points: [
-      "Custom endpoint + region + path-style for MinIO/R2/B2.",
-      "S3 sources only support sourceType=path (object prefix).",
-      "Encrypted artifacts and instance archives land as ordinary objects under a prefix.",
+      "path — filesystem tree or S3 prefix; rsync preferred, scp fallback.",
+      "docker_volume — named volume on a source server or this host; alpine packs .tar.gz and streams it over SSH, so nothing is written to the source’s /tmp (not a consistent live-DB backup). The official image has no Docker CLI: for volumes on the same machine, add the host as a Server over SSH.",
+      "database — Postgres / MySQL / MariaDB logical dump → .sql.gz via native client or docker exec (local or server). SQLite → .sqlite.gz (native file / sqlite3 .backup only). A server source streams the dump over SSH; only SQLite keeps a short-lived snapshot on the source.",
+      "lazybackup_instance — packs SQLite + age vault + SSH keys; optional age passphrase wrap (not the instance age key).",
+      "git_repo — a persistent git clone --mirror on the LazyBackup host (vault SSH key for SSH remotes), fetched incrementally, then landed like a volume archive. Pre-backup commands and rsync --delete do not apply.",
     ],
-    Icon: IconCloud,
+    Icon: IconBackup,
+  },
+  {
+    id: "dedup",
+    title: "Deduplicated storage",
+    tags: ["enableDedup", ".lazybackup-chunks", "tar-member-fastcdc-v1", "DEDUP_ARCHIVE_STAGING"],
+    summary:
+      "Content-defined chunks stored once in ~16 MiB packs at the destination. Runs stream into the chunk store, so they need about two packs of temp space and no temporary archive. On by default for new backups, except folders to a local or SSH destination.",
+    points: [
+      "Docker volumes, database dumps, Git mirrors, and folder backups (packed as .tar.gz) are cut into chunks under <destination>/.lazybackup-chunks/. Each run writes only new chunks plus an <archive>.chunks.json manifest.",
+      "Streaming: volume tars and dumps go straight into packs, so the host temp dir holds about two 16 MiB packs instead of the whole archive. In auto mode the archive is staged first only when the temp dir clearly has room (the dump then finishes faster). DEDUP_ARCHIVE_STAGING=stream|stage forces a mode; each run logs its choice.",
+      "Incremental sources: folders on this host or an SSH server (GNU find and tar), S3 prefixes, and Git mirrors list metadata first and read only new or changed files. Unchanged files reuse their chunks from a local catalog. Without GNU tools, one plain tar streams from the source, still with no temp copy.",
+      "Restores and downloads stream from the chunk store too: a full verification pass first, then the restore pass, so a damaged backup never touches the target. Encrypted downloads are re-encrypted on the fly.",
+      "Verify and repair before you need it: the backup page's Verify action (also MCP verify_backup and POST /api/backups/:id/verify) runs a quick metadata check or a deep check that reads every pack once and verifies its SHA-256 and every chunk blob. Checks run in the background, can be scheduled (quick weekly by default, deep opt-in), and Repair salvages healthy chunks from damaged packs so the next backup re-uploads missing data. On Bro Space the friend checks its own disk.",
+      "Works with age encryption (chunks and indexes encrypted) and on local, SSH, S3, and Bro Space destinations. Not for LazyBackup instance backups. Server → server dedup runs relay through this host.",
+      "Low memory: chunk ids live in compact binary tables, and S3/SSH destinations keep a local cache of pack indexes so a run downloads only new ones (DEDUP_INDEX_CACHE=off disables it).",
+      "After retention, a conservative GC deletes unreferenced packs and repacks sparse ones. On Bro Space, a restore recalls whole packs from your friend.",
+      "Unencrypted backups can be rebuilt without LazyBackup using bash, jq, tail, and head (plus age for encrypted ones). The recipe is in docs/dedup.md.",
+      "A folder backup with dedup is a .tar.gz archive, not a browsable mirror. For folders to local or SSH, the hard-linked mirror is usually the better pick.",
+    ],
+    Icon: IconLayers,
+  },
+  {
+    id: "linked-copies",
+    title: "Linked copies (3-2-1)",
+    tags: ["copyOfConfigId", "Add copy"],
+    summary:
+      "A second destination for an existing backup. After every successful parent run, the copy lands that run's output again, with its own encryption, retention, and history.",
+    points: [
+      "Open a backup → Add copy and pick a local path, SSH server, S3 prefix, or Bro Space friend. The copy has no source and no schedule of its own.",
+      "Copies run one at a time right after the parent succeeds. A failing copy records its own failed run and never changes the parent's result; a copy that cannot start is recorded as failed and alerts.",
+      "Folder parents copy the parent's destination tree with the normal rsync, push, or server → server transfers. Volume, database, and Git parents pull, verify, and decrypt the parent artifact, then land it.",
+      "Restoring a copy run targets the parent's original source, exactly like restoring the parent run.",
+      "Rules: no chains, no LazyBackup instance parents, the parent cannot land on Bro Space, and the copy needs a different destination.",
+    ],
+    Icon: IconBackup,
+  },
+  {
+    id: "integrity",
+    title: "Verified archives",
+    tags: ["Archive self-test", "ChecksumSHA256", "sha256sum"],
+    summary:
+      "Archive backups are checked during the run, not only on restore day. Each check leaves one Verified: line in the run log.",
+    points: [
+      "Before landing, the packed archive is streamed through gzip, and .tar.gz archives also have every tar header walked. A corrupt archive fails the run with Archive self-test failed; nothing broken is encrypted, uploaded, or renamed into place.",
+      "S3 uploads send a SHA-256 checksum, then HEAD the object and compare its size (and checksum for single-part uploads). Providers that reject checksum headers are retried once and verified by size.",
+      "SSH destinations re-hash the pushed file with sha256sum (or shasum -a 256). A mismatch fails the run.",
+      "Bro Space direct uploads send the digest in X-Lazybro-Sha256; mailbox deliveries are confirmed by the ACK checksum. Plain path trees are not included.",
+    ],
+    Icon: IconShield,
+  },
+  {
+    id: "restore",
+    title: "Restore",
+    tags: ["POST /api/history/:id/restore", "GET /api/history/:id/download"],
+    summary:
+      "Path, volume, database, and Git mirror restore from History. The dialog shows the run and From → To; artifacts can be local, on S3, on Bro, or on an SSH destination with key auth.",
+    points: [
+      "Restores run as background jobs with a live log, the current phase, and Cancel (dialog, History, POST /api/restores/:id/cancel, or MCP cancel_restore). Every attempt is recorded with its target and log.",
+      "Archives are verified in full before the target is touched. Folder restores default to a fresh <path>-restore-<date> copy; restoring in place needs a confirmation that names the target.",
+      "The dialog summarizes the selected run (date, size) and the From → To endpoints. Path restores are a merge: files at the target that are not in the backup are not deleted.",
+      "Restoring to a different host or path asks for an extra confirmation. Results stay on the page with a clear error.",
+      "Path: rsync/push the backed-up tree back to the local path, SSH host, or S3 source prefix. History offers a host picker to restore onto a different server (key auth required).",
+      "Docker volume: push/extract into a named volume on the original source or a retargeted host (SSH server, or this host with the Docker CLI).",
+      "Database: pipe into psql/mysql/sqlite (native or docker exec) on the original or a retargeted host.",
+      ".age archives decrypt automatically. Download the artifact from History without restoring in place. Password-only SSH destinations cannot pull for restore or download.",
+    ],
+    Icon: IconRestore,
   },
   {
     id: "encryption",
@@ -410,6 +464,48 @@ export const detailedFeatures: readonly DetailedFeature[] = [
     Icon: IconUsers,
   },
   {
+    id: "mcp",
+    title: "MCP & API tokens",
+    tags: ["/mcp", "Authorization: Bearer", "read_only", "remote_exec", "authorize_keys"],
+    summary:
+      "Streamable HTTP MCP on the same instance so coding agents manage backups without a local bridge. Tokens carry an access level.",
+    points: [
+      "Create tokens under Settings → API / MCP with an access level: Read only, Read & write, or Read, write & shell. Unrestricted tokens are labelled Full access (shown once; hashed at rest; revoke anytime).",
+      "Tokens cannot mint tokens—CRUD requires a browser session. A new token survives switching Settings tabs.",
+      "Read only may list/get, validate, and test_*; it cannot mutate. Read & write adds create/edit/run/delete. Read, write & shell adds exec_command and pre-backup commands (remote_exec).",
+      "authorize_keys works with Read only and is implied by shell: a client can add its own SSH public key to a server’s authorized_keys, audited with the fingerprint.",
+      "validate_backup probes endpoints without transferring (persists lastValidation). get_status returns the Status posture snapshot. Destructive tools (delete_*, restore_history, exec_command) require confirm=true. Audit log without secrets.",
+    ],
+    Icon: IconMcp,
+  },
+  {
+    id: "validate",
+    title: "Validate before run",
+    tags: ["POST /api/backups/:id/validate", "lastValidation"],
+    summary:
+      "Dry-run connectivity and credentials without transferring data. Open a backup → Validate; the last result is stored for later.",
+    points: [
+      "Probes SSH reachability / key capability, local or remote paths, S3 profile access, and database dump credentials as applicable.",
+      "Password-only SSH servers are reported as warnings—tests still connect, but path transfers need a key.",
+      "Returns pass / fail / warn checks with messages—no rsync, pack, or dump side effects.",
+      "lastValidatedAt / lastValidationOk / lastValidationChecks persist on the config; cleared when you edit the job.",
+    ],
+    Icon: IconValidate,
+  },
+  {
+    id: "s3",
+    title: "S3-compatible profiles",
+    tags: ["@aws-sdk/client-s3", "forcePathStyle"],
+    summary:
+      "MinIO, Cloudflare R2, Backblaze B2, AWS, and other S3-compatible endpoints as source prefixes or destinations.",
+    points: [
+      "Custom endpoint + region + path-style for MinIO/R2/B2.",
+      "S3 sources only support sourceType=path (object prefix). With deduplicated storage, an S3 source reads only new or changed objects.",
+      "Encrypted artifacts and instance archives land as ordinary objects under a prefix.",
+    ],
+    Icon: IconCloud,
+  },
+  {
     id: "instance-backup",
     title: "Instance meta-backup",
     tags: ["lazybackup_instance", "instanceBackupPassphrase"],
@@ -422,36 +518,6 @@ export const detailedFeatures: readonly DetailedFeature[] = [
       "Restore is manual (replace DB / import keys), except the recovery kit path: /recover on a fresh install restores the instance after a restart.",
     ],
     Icon: IconLayers,
-  },
-  {
-    id: "status",
-    title: "Status posture",
-    tags: ["GET /api/status", "/status"],
-    summary:
-      "Operator checklist derived from stored config—not a separate monitoring agent.",
-    points: [
-      "Critical / warn / info / ok checks for unlocked UI, missing age key, unexported keys, no recovery recipients, missing or stale instance backup, missed (overdue) schedules, password-only SSH servers, recent failures, webhooks, remote_exec tokens.",
-      "The dashboard carries the same signals: last successful backup, overdue schedules, a short needs-attention list, and an alert when every backup is disabled.",
-      "Each row deep-links to Settings, Backups, or History.",
-      "Refreshes about every minute from a single session-authenticated API.",
-    ],
-    Icon: IconShield,
-  },
-  {
-    id: "restore",
-    title: "Restore",
-    tags: ["POST /api/history/:id/restore", "GET /api/history/:id/download"],
-    summary:
-      "Path, volume, database, and Git mirror restore from History. The dialog shows the run and From → To; artifacts can be local, on S3, on Bro, or on an SSH destination with key auth.",
-    points: [
-      "The dialog summarizes the selected run (date, size) and the From → To endpoints. Path restores are a merge: files at the target that are not in the backup are not deleted.",
-      "Restoring to a different host or path asks for an extra confirmation. Results stay on the page with a clear error.",
-      "Path: rsync/push the backed-up tree back to the local path, SSH host, or S3 source prefix. History offers a host picker to restore onto a different server (key auth required).",
-      "Docker volume: push/extract into a named volume on the original source or a retargeted host (SSH server, or this host with the Docker CLI).",
-      "Database: pipe into psql/mysql/sqlite (native or docker exec) on the original or a retargeted host.",
-      ".age archives decrypt automatically. Download the artifact from History without restoring in place. Password-only SSH destinations cannot pull for restore or download.",
-    ],
-    Icon: IconRestore,
   },
   {
     id: "history",
@@ -467,6 +533,35 @@ export const detailedFeatures: readonly DetailedFeature[] = [
       "Times and day buckets use the app timezone.",
     ],
     Icon: IconClock,
+  },
+  {
+    id: "health",
+    title: "Backup health & pause/resume",
+    tags: ["latestRun", "nextRun", "scheduleLabel", "Paused"],
+    summary:
+      "Every backup card answers what happened last time and what runs next; pause a schedule without opening the edit form.",
+    points: [
+      "Cards show the last run (success, failed, running, never run), the next run or Paused, and a warning when validation failed.",
+      "Pause / Resume from the card menu or the backup detail page—stored validation results are kept.",
+      "The detail page shows a live “Running since…” banner with a link to the log, plus encryption and file-retention settings.",
+      "Dashboard shows last successful backup, overdue schedules, a short needs-attention list, and an alert when every backup is disabled.",
+      "API: GET /api/backups and /api/backups/:id include latestRun, nextRun, and scheduleLabel.",
+    ],
+    Icon: IconActivity,
+  },
+  {
+    id: "status",
+    title: "Status posture",
+    tags: ["GET /api/status", "/status"],
+    summary:
+      "Operator checklist derived from stored config—not a separate monitoring agent.",
+    points: [
+      "Critical / warn / info / ok checks for unlocked UI, missing age key, unexported keys, no recovery recipients, missing or stale instance backup, missed (overdue) schedules, password-only SSH servers, recent failures, webhooks, remote_exec tokens.",
+      "The dashboard carries the same signals: last successful backup, overdue schedules, a short needs-attention list, and an alert when every backup is disabled.",
+      "Each row deep-links to Settings, Backups, or History.",
+      "Refreshes about every minute from a single session-authenticated API.",
+    ],
+    Icon: IconShield,
   },
   {
     id: "servers",
@@ -491,42 +586,30 @@ export const detailedFeatures: readonly DetailedFeature[] = [
     points: [
       "5-field cron in the app timezone; invalid expressions block saving. Step expressions get correct labels (Every 6 hours, not Daily at */6:00).",
       "New Backup offers preset chips and VPS path / volume recipes for a first job. Switching source type, server, or destination clears stale paths, containers, or forced encryption.",
-      "Versioning: YYYY-MM-DD_HH-mm-ss subfolders with count-based keep.",
+      "Versioning: YYYY-MM-DD_HH-mm-ss subfolders named in the app timezone, with count retention (newest N) or GFS (newest per day, ISO week, and month). Preview lists which versions would be kept or deleted, and why, before anything runs.",
       "Incremental versions: on local and SSH destinations, plain (unencrypted) folder trees hard-link files unchanged since the previous version, so 30 versions cost about one copy plus the changes. Encrypted, S3 and scp-only backups keep full copies. Storage totals count shared files once.",
       "Unchanged S3 uploads are skipped: a non-versioned S3 backup without file retention whose archive matches the last delivered one records 0 bytes transferred, and the bytes are re-sent at least once a week. Bro destinations always keep versions, so they upload every run.",
       "File retention: age + min-keep for dump-style destinations (not with versioning)—local, remote SSH, S3, and Bro mailbox.",
-      "Pre-backup commands: SSH or local shell; Bearer tokens need remote_exec to set/change them.",
+      "Pre-backup, post-backup, and on-failure commands: SSH or local shell, with LB_* environment variables; Bearer tokens need remote_exec to set/change them.",
     ],
     Icon: IconClock,
   },
   {
-    id: "health",
-    title: "Backup health & pause/resume",
-    tags: ["latestRun", "nextRun", "scheduleLabel", "Paused"],
+    id: "operations",
+    title: "Operations",
+    tags: ["bandwidthLimitKbps", "runTimeoutMinutes", "maxConcurrentRuns", "GET /api/metrics"],
     summary:
-      "Every backup card answers what happened last time and what runs next; pause a schedule without opening the edit form.",
+      "The day-to-day controls most backup tools have, in one place.",
     points: [
-      "Cards show the last run (success, failed, running, never run), the next run or Paused, and a warning when validation failed.",
-      "Pause / Resume from the card menu or the backup detail page—stored validation results are kept.",
-      "The detail page shows a live “Running since…” banner with a link to the log, plus encryption and file-retention settings.",
-      "Dashboard shows last successful backup, overdue schedules, a short needs-attention list, and an alert when every backup is disabled.",
-      "API: GET /api/backups and /api/backups/:id include latestRun, nextRun, and scheduleLabel.",
+      "Bandwidth limit: an optional per-backup cap for rsync/scp copies, archive uploads, and streamed volume/database archives. Restores are never throttled.",
+      "Cancel and time limits: Cancel run stops a backup from History; an optional run time limit (1–10080 minutes) aborts runs that take too long. A cancel sends no failure webhook, a time limit does.",
+      "Run queue and retries: scheduled runs share a queue (default 3 at once, with a 0–30 s jitter). Failed scheduled runs retry with 5/15/45 min backoff, and retries survive a restart. Runs missed while the host was down can be replayed at startup (opt-in).",
+      "Prometheus: GET /api/metrics exposes last run, failures, overdue backups, sizes, free disk, the last successful restore, and update/security gauges.",
+      "History maintenance prunes old runs whose artifacts are gone, trims old logs, and checkpoints the database. Startup sweeps stale temp files, and runs warn in their log when disk space looks tight.",
+      "The web UI works on phones and can be added to the home screen.",
+      "Update check against GitHub releases and a security advisory feed (DISABLE_UPDATE_CHECK=true opts out).",
     ],
     Icon: IconActivity,
-  },
-  {
-    id: "validate",
-    title: "Validate before run",
-    tags: ["POST /api/backups/:id/validate", "lastValidation"],
-    summary:
-      "Dry-run connectivity and credentials without transferring data. Open a backup → Validate; the last result is stored for later.",
-    points: [
-      "Probes SSH reachability / key capability, local or remote paths, S3 profile access, and database dump credentials as applicable.",
-      "Password-only SSH servers are reported as warnings—tests still connect, but path transfers need a key.",
-      "Returns pass / fail / warn checks with messages—no rsync, pack, or dump side effects.",
-      "lastValidatedAt / lastValidationOk / lastValidationChecks persist on the config; cleared when you edit the job.",
-    ],
-    Icon: IconValidate,
   },
   {
     id: "webhooks",
@@ -539,6 +622,7 @@ export const detailedFeatures: readonly DetailedFeature[] = [
       "Failure presets: Default JSON, Discord, Telegram, Uptime Kuma push, ntfy, Slack—presets fill the form; the change applies on Save.",
       "Success pings: Healthchecks-style GET (or POST) on backup.succeeded; Discord, ntfy, and Telegram presets share the same channel templates.",
       "Empty POST/PUT body sends the built-in backup.failed JSON. HTTPS required (http only for localhost/LAN). Send test notification to verify.",
+      "Overdue alerts: the same webhook sends backup.overdue once when a scheduled backup stops running (on by default, silent without a URL).",
     ],
     Icon: IconWebhook,
   },
@@ -555,21 +639,6 @@ export const detailedFeatures: readonly DetailedFeature[] = [
       "Middleware checks the session in-process on the Node.js runtime (no HTTP self-fetch).",
     ],
     Icon: IconPasskey,
-  },
-  {
-    id: "mcp",
-    title: "MCP & API tokens",
-    tags: ["/mcp", "Authorization: Bearer", "read_only", "remote_exec", "authorize_keys"],
-    summary:
-      "Streamable HTTP MCP on the same instance so coding agents manage backups without a local bridge. Tokens carry an access level.",
-    points: [
-      "Create tokens under Settings → API / MCP with an access level: Read only, Read & write, or Read, write & shell. Unrestricted tokens are labelled Full access (shown once; hashed at rest; revoke anytime).",
-      "Tokens cannot mint tokens—CRUD requires a browser session. A new token survives switching Settings tabs.",
-      "Read only may list/get, validate, and test_*; it cannot mutate. Read & write adds create/edit/run/delete. Read, write & shell adds exec_command and pre-backup commands (remote_exec).",
-      "authorize_keys works with Read only and is implied by shell: a client can add its own SSH public key to a server’s authorized_keys, audited with the fingerprint.",
-      "validate_backup probes endpoints without transferring (persists lastValidation). get_status returns the Status posture snapshot. Destructive tools (delete_*, restore_history, exec_command) require confirm=true. Audit log without secrets.",
-    ],
-    Icon: IconMcp,
   },
 ] as const;
 

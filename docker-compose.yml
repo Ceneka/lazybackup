@@ -29,6 +29,10 @@ services:
       # only for the bind mount below; inside the container backups always live at
       # /backups (and /app/backups).
       BACKUP_STORAGE_PATH: /backups
+      # Host temp dir for staged archives / SQLite snapshots (default /tmp).
+      # Point it at a mounted volume if /tmp is small, e.g. with
+      # `- ./tmp:/data/tmp` under volumes:
+      # TMPDIR: /data/tmp
       # HTTPS only (leave unset for plain HTTP/LAN):
       # AUTH_COOKIE_SECURE: "true"
       # ENABLE_HSTS: "true"   # prefer HSTS at the reverse proxy instead

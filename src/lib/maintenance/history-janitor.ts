@@ -1,5 +1,15 @@
 import { parseRestoreSnapshot } from '@/lib/backup/restore-snapshot';
-import { dedupCatalogRootFromEnv } from '@/lib/dedup/catalog';
+import {
+  dedupCatalogConfigIdFromFileName,
+  dedupCatalogRootFromEnv,
+  sweepStaleDedupCatalogTemps,
+} from '@/lib/dedup/catalog';
+import {
+  INDEX_CACHE_MARKER,
+  INDEX_CACHE_MAX_IDLE_MS,
+  dedupIndexCacheRootFromEnv,
+  isDedupIndexCacheDisabled,
+} from '@/lib/dedup/index-cache';
 import type { Dirent } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
@@ -8,6 +18,7 @@ import {
   backupConfigs,
   backupHistory,
   restoreRuns,
+  verifyRuns,
 } from '@/lib/db/schema';
 import type { LibSQLDatabase } from 'drizzle-orm/libsql';
 import type * as schemaTypes from '@/lib/db/schema';
@@ -50,10 +61,13 @@ export type MaintenancePassResult = {
   keepPerBackup: number;
   deletedHistoryRows: number;
   deletedRestoreRuns: number;
+  deletedVerifyRuns: number;
   trimmedLogs: number;
   trimmedRestoreLogs: number;
   deletedAuditRows: number;
   deletedDedupCatalogs: number;
+  /** Dedup index cache dirs removed (orphan configs, idle destinations, cache disabled). */
+  deletedDedupIndexCaches: number;
   checkpointed: boolean;
   vacuumed: boolean;
   vacuumDurationMs: number | null;
@@ -69,6 +83,8 @@ export type MaintenancePassOptions = {
   vacuum?: boolean;
   /** Override the dedup-catalog directory (tests); undefined uses the instance cache. */
   dedupCatalogDir?: string | null;
+  /** Override the dedup index cache root (tests); undefined uses the env / instance cache. */
+  dedupIndexCacheDir?: string | null;
 };
 
 async function resolveDatabase(database?: MaintenanceDatabase): Promise<MaintenanceDatabase> {
@@ -348,7 +364,8 @@ async function trimOldLogsInTable(
  */
 async function pruneOrphanDedupCatalogs(
   database: MaintenanceDatabase,
-  catalogDir: string | null
+  catalogDir: string | null,
+  now: Date
 ): Promise<number> {
   if (!catalogDir) return 0;
   let entries: Dirent[];
@@ -365,10 +382,9 @@ async function pruneOrphanDedupCatalogs(
   let deleted = 0;
   for (const entry of entries) {
     if (!entry.isFile()) continue;
-    const match = /^(.+)\.json\.gz$/.exec(entry.name);
-    if (!match) continue;
-    const configId = match[1]!;
-    if (existing.has(configId)) continue;
+    // `<id>.ndjson.gz` (v3) and the v2 `<id>.json.gz` written by v0.9.1.
+    const configId = dedupCatalogConfigIdFromFileName(entry.name);
+    if (configId === null || existing.has(configId)) continue;
     try {
       await fs.unlink(path.join(catalogDir, entry.name));
       deleted += 1;
@@ -377,6 +393,136 @@ async function pruneOrphanDedupCatalogs(
         console.warn(`Maintenance: could not remove orphan dedup catalog ${entry.name}:`, error);
       }
     }
+  }
+  // Temp files of a catalog write interrupted by a crash (writes take seconds).
+  try {
+    deleted += await sweepStaleDedupCatalogTemps(catalogDir, now);
+  } catch (error) {
+    console.warn('Maintenance: could not sweep stale dedup catalog temp files:', error);
+  }
+  return deleted;
+}
+
+/**
+ * Age out the S3/SSH dedup index cache (`<root>/<configId>/<destinationHash>/`):
+ * config dirs without a config row, destination dirs whose `.last-used`
+ * marker (or the dir itself) is older than 30 days, and everything when
+ * `DEDUP_INDEX_CACHE=off`. Never touches the destinations themselves.
+ */
+async function pruneDedupIndexCache(
+  database: MaintenanceDatabase,
+  rootDir: string | null,
+  now: Date
+): Promise<number> {
+  if (!rootDir) return 0;
+  let configDirs: Dirent[];
+  try {
+    configDirs = (await fs.readdir(rootDir, { withFileTypes: true })) as Dirent[];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw error;
+  }
+  const disabled = isDedupIndexCacheDisabled();
+  const rows = await database.select({ id: backupConfigs.id }).from(backupConfigs);
+  const existing = new Set(rows.map((row) => row.id));
+  const cutoffMs = now.getTime() - INDEX_CACHE_MAX_IDLE_MS;
+  let deleted = 0;
+  const remove = async (target: string): Promise<void> => {
+    try {
+      await fs.rm(target, { recursive: true, force: true });
+      deleted += 1;
+    } catch (error) {
+      console.warn(`Maintenance: could not remove dedup index cache ${target}:`, error);
+    }
+  };
+  for (const configDir of configDirs) {
+    if (!configDir.isDirectory()) continue;
+    const configPath = path.join(rootDir, configDir.name);
+    if (disabled || !existing.has(configDir.name)) {
+      await remove(configPath);
+      continue;
+    }
+    let destinationDirs: Dirent[];
+    try {
+      destinationDirs = (await fs.readdir(configPath, { withFileTypes: true })) as Dirent[];
+    } catch {
+      continue;
+    }
+    for (const destinationDir of destinationDirs) {
+      if (!destinationDir.isDirectory()) continue;
+      const destinationPath = path.join(configPath, destinationDir.name);
+      let lastUsedMs: number | null = null;
+      try {
+        lastUsedMs = (await fs.stat(path.join(destinationPath, INDEX_CACHE_MARKER))).mtimeMs;
+      } catch {
+        try {
+          lastUsedMs = (await fs.stat(destinationPath)).mtimeMs;
+        } catch {
+          continue;
+        }
+      }
+      if (lastUsedMs < cutoffMs) await remove(destinationPath);
+    }
+  }
+  return deleted;
+}
+
+/** Verify rows kept per config: the newest finished runs plus newest verify/deep. */
+export const VERIFY_RUNS_KEPT_PER_CONFIG = 20;
+const VERIFY_RUNS_DELETE_BATCH = 500;
+
+/**
+ * Finished verification/repair rows: keep the newest 20 per config plus the
+ * latest finished verify and latest finished deep verify. Running and waiting
+ * rows are never pruned. Deletes directly (no route side effects).
+ */
+async function pruneVerifyRuns(database: MaintenanceDatabase): Promise<number> {
+  const rows = await database
+    .select({
+      id: verifyRuns.id,
+      configId: verifyRuns.configId,
+      kind: verifyRuns.kind,
+      readData: verifyRuns.readData,
+      startTime: verifyRuns.startTime,
+    })
+    .from(verifyRuns)
+    .where(inArray(verifyRuns.status, ['ok', 'problems', 'failed']));
+
+  const byConfig = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const list = byConfig.get(row.configId) ?? [];
+    list.push(row);
+    byConfig.set(row.configId, list);
+  }
+
+  const protectedIds = new Set<string>();
+  const toDelete: string[] = [];
+  for (const list of byConfig.values()) {
+    list.sort((a, b) => {
+      const diff = new Date(b.startTime).getTime() - new Date(a.startTime).getTime();
+      if (diff !== 0) return diff;
+      return b.id.localeCompare(a.id);
+    });
+    list.forEach((row, index) => {
+      if (index < VERIFY_RUNS_KEPT_PER_CONFIG) protectedIds.add(row.id);
+    });
+    const latestVerify = list.find((row) => row.kind === 'verify');
+    if (latestVerify) protectedIds.add(latestVerify.id);
+    const latestDeep = list.find((row) => row.kind === 'verify' && row.readData);
+    if (latestDeep) protectedIds.add(latestDeep.id);
+    for (const row of list) {
+      if (!protectedIds.has(row.id)) toDelete.push(row.id);
+    }
+  }
+
+  let deleted = 0;
+  for (let offset = 0; offset < toDelete.length; offset += VERIFY_RUNS_DELETE_BATCH) {
+    const batch = toDelete.slice(offset, offset + VERIFY_RUNS_DELETE_BATCH);
+    const removed = await database
+      .delete(verifyRuns)
+      .where(inArray(verifyRuns.id, batch))
+      .returning({ id: verifyRuns.id });
+    deleted += removed.length;
   }
   return deleted;
 }
@@ -435,13 +581,32 @@ export async function runMaintenancePass(
 
   const trimmedLogs = await trimOldLogsInTable(database, now, backupHistory);
   const trimmedRestoreLogs = await trimOldLogsInTable(database, now, restoreRuns);
+  let deletedVerifyRuns = 0;
+  try {
+    deletedVerifyRuns = await pruneVerifyRuns(database);
+  } catch (error) {
+    console.warn('Maintenance: verify run pruning failed:', error);
+  }
   const deletedAuditRows = await pruneAuditLog(database, now);
   const deletedDedupCatalogs = await pruneOrphanDedupCatalogs(
     database,
     options.dedupCatalogDir === undefined
       ? dedupCatalogRootFromEnv()
-      : options.dedupCatalogDir
+      : options.dedupCatalogDir,
+    now
   );
+  let deletedDedupIndexCaches = 0;
+  try {
+    deletedDedupIndexCaches = await pruneDedupIndexCache(
+      database,
+      options.dedupIndexCacheDir === undefined
+        ? dedupIndexCacheRootFromEnv()
+        : options.dedupIndexCacheDir,
+      now
+    );
+  } catch (error) {
+    console.warn('Maintenance: dedup index cache cleanup failed:', error);
+  }
 
   let checkpointed = false;
   let vacuumed = false;
@@ -450,6 +615,7 @@ export async function runMaintenancePass(
   if (
     deletedHistoryRows > 0 ||
     deletedRestoreRuns > 0 ||
+    deletedVerifyRuns > 0 ||
     trimmedLogs > 0 ||
     trimmedRestoreLogs > 0 ||
     deletedAuditRows > 0 ||
@@ -471,7 +637,7 @@ export async function runMaintenancePass(
         // the next pass instead.
         const busy = await database.run(
           sql.raw(
-            "SELECT (SELECT COUNT(*) FROM backup_history WHERE status = 'running') + (SELECT COUNT(*) FROM restore_runs WHERE status = 'running') AS n"
+            "SELECT (SELECT COUNT(*) FROM backup_history WHERE status = 'running') + (SELECT COUNT(*) FROM restore_runs WHERE status = 'running') + (SELECT COUNT(*) FROM verify_runs WHERE status IN ('running', 'waiting')) AS n"
           )
         );
         const activeWork = Number((busy.rows[0] as Record<string, unknown> | undefined)?.n ?? 0);
@@ -496,10 +662,12 @@ export async function runMaintenancePass(
     keepPerBackup,
     deletedHistoryRows,
     deletedRestoreRuns,
+    deletedVerifyRuns,
     trimmedLogs,
     trimmedRestoreLogs,
     deletedAuditRows,
     deletedDedupCatalogs,
+    deletedDedupIndexCaches,
     checkpointed,
     vacuumed,
     vacuumDurationMs,
@@ -508,13 +676,15 @@ export async function runMaintenancePass(
   if (
     deletedHistoryRows > 0 ||
     deletedRestoreRuns > 0 ||
+    deletedVerifyRuns > 0 ||
     trimmedLogs > 0 ||
     trimmedRestoreLogs > 0 ||
     deletedAuditRows > 0 ||
-    deletedDedupCatalogs > 0
+    deletedDedupCatalogs > 0 ||
+    deletedDedupIndexCaches > 0
   ) {
     console.log(
-      `🧹 Maintenance: deleted ${deletedHistoryRows} history row(s), deleted ${deletedRestoreRuns} restore row(s), trimmed ${trimmedLogs} log(s), trimmed ${trimmedRestoreLogs} restore log(s), deleted ${deletedAuditRows} audit row(s), removed ${deletedDedupCatalogs} orphan dedup catalog(s) in ${result.durationMs} ms` +
+      `🧹 Maintenance: deleted ${deletedHistoryRows} history row(s), deleted ${deletedRestoreRuns} restore row(s), deleted ${deletedVerifyRuns} verify row(s), trimmed ${trimmedLogs} log(s), trimmed ${trimmedRestoreLogs} restore log(s), deleted ${deletedAuditRows} audit row(s), removed ${deletedDedupCatalogs} orphan dedup catalog(s), removed ${deletedDedupIndexCaches} dedup index cache dir(s) in ${result.durationMs} ms` +
         (vacuumed ? ` (VACUUM ${vacuumDurationMs} ms)` : '')
     );
   }
