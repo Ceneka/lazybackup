@@ -21,7 +21,11 @@ import {
 import { PeerRecallPendingError } from '@/lib/peer/recall-pending';
 import { eq } from 'drizzle-orm';
 import { capLogOutput, LOG_OUTPUT_MAX_CHARS } from './log-cap';
-import type { RestoreTargetSummary } from './restore-target-summary';
+import {
+  parseRestoreTargetSummary,
+  type RestoreTargetSummary,
+} from './restore-target-summary';
+import type { RestoreFailureNotice } from '@/lib/notify/failure-webhook';
 import { RUN_CANCELLED_BY_USER_MESSAGE, cancellationErrorFromSignal } from './run-control';
 import { acquireRestoreControl } from './restore-control';
 
@@ -207,6 +211,29 @@ export function pendingRestoreResultCountForTests(): number {
   return pendingStore().size;
 }
 
+export type RestoreFailureNotifier = (
+  notice: RestoreFailureNotice
+) => void | Promise<unknown>;
+
+/**
+ * Fire-and-forget `restore.failed` webhook. Dynamic import keeps startup and
+ * restore flows from loading the webhook/pinned-fetch graph eagerly; a broken
+ * webhook can never change the restore result.
+ */
+function fireRestoreFailureNotification(
+  notice: RestoreFailureNotice,
+  notifier?: RestoreFailureNotifier
+): void {
+  const task = notifier
+    ? Promise.resolve().then(() => notifier(notice))
+    : import('@/lib/notify/failure-webhook').then(({ notifyRestoreFailure }) =>
+        notifyRestoreFailure(notice)
+      );
+  void task.catch((error) => {
+    console.error('Restore failure webhook notify error:', error);
+  });
+}
+
 export type RestoreRunnerContext = {
   restoreId: string | null;
   signal: AbortSignal;
@@ -248,6 +275,8 @@ export async function startRestoreJob<T extends { log?: string | null }>(
      * never expose the restoreId to poll, so they can skip it.
      */
     rememberPending?: boolean;
+    /** Test/system seam for the fire-and-forget restore.failed webhook. */
+    notifyFailure?: RestoreFailureNotifier;
   } = {}
 ): Promise<RestoreJobHandle<T>> {
   const database = input.database;
@@ -401,6 +430,21 @@ export async function startRestoreJob<T extends { log?: string | null }>(
           at: new Date().toISOString(),
         });
       }
+      // User cancels are deliberate and never page anyone. Everything else is a
+      // failed restore attempt and sends `restore.failed` (fire-and-forget).
+      if (!cancellation) {
+        fireRestoreFailureNotification(
+          {
+            restoreId: id,
+            historyId: input.historyId,
+            configId: input.configId,
+            errorMessage: failureMessage,
+            target: input.target,
+            endedAt: new Date(),
+          },
+          options.notifyFailure
+        );
+      }
       throw cancellation ?? error;
     } finally {
       if (id) finishLiveRun('restore', id);
@@ -426,10 +470,12 @@ export async function startRestoreJob<T extends { log?: string | null }>(
  */
 export async function withRestoreRun<T extends { log?: string | null }>(
   input: StartRestoreRunInput,
-  operation: () => Promise<T>
+  operation: () => Promise<T>,
+  options: { notifyFailure?: RestoreFailureNotifier } = {}
 ): Promise<{ restoreId: string | null; result: T }> {
   const job = await startRestoreJob(input, () => operation(), {
     rememberPending: false,
+    notifyFailure: options.notifyFailure,
   });
   const result = await job.done;
   return { restoreId: job.restoreId, result };
@@ -440,7 +486,12 @@ export async function withRestoreRun<T extends { log?: string | null }>(
  * At boot every `running` row is therefore failed, like interrupted backups.
  */
 export async function markInterruptedRestoreRuns(
-  options: { database?: RestoreRunDb; now?: Date } = {}
+  options: {
+    database?: RestoreRunDb;
+    now?: Date;
+    /** Test seam for the fire-and-forget restore.failed webhook. */
+    notifyFailure?: RestoreFailureNotifier;
+  } = {}
 ): Promise<number> {
   const database = options.database ?? (await import('@/lib/db')).db;
   const now = options.now ?? new Date();
@@ -453,7 +504,28 @@ export async function markInterruptedRestoreRuns(
       errorMessage: INTERRUPTED_RESTORE_MESSAGE,
     })
     .where(eq(restoreRuns.status, 'running'))
-    .returning({ id: restoreRuns.id });
+    .returning({
+      id: restoreRuns.id,
+      historyId: restoreRuns.historyId,
+      configId: restoreRuns.configId,
+      targetSummary: restoreRuns.targetSummary,
+    });
+
+  // Each row transitions running → failed exactly once, so a restart never
+  // duplicates this alert. Fire-and-forget; webhook failures never affect boot.
+  for (const row of updated) {
+    fireRestoreFailureNotification(
+      {
+        restoreId: row.id,
+        historyId: row.historyId ?? '',
+        configId: row.configId,
+        errorMessage: INTERRUPTED_RESTORE_MESSAGE,
+        target: parseRestoreTargetSummary(row.targetSummary) ?? undefined,
+        endedAt: now,
+      },
+      options.notifyFailure
+    );
+  }
 
   return updated.length;
 }

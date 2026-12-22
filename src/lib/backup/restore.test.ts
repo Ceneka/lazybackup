@@ -1,4 +1,5 @@
 import { describe, expect, mock, test , afterAll} from 'bun:test';
+import { spawnSync } from 'child_process';
 import { createWriteStream } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
@@ -681,6 +682,66 @@ describe('restorePathBackup guards and local restore', () => {
       const body = await fs.readFile(path.join(target, 'file.txt'), 'utf8');
       expect(body).toBe('payload');
       expect(result.log).toMatch(/Restore completed successfully/i);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('preserveMetadata in the run snapshot keeps hard links and xattrs on restore', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-meta-restore-'));
+    const artifact = path.join(root, 'artifact');
+    const target = path.join(root, 'target');
+    await fs.mkdir(artifact);
+    const file = path.join(artifact, 'data.txt');
+    await fs.writeFile(file, 'restore metadata payload');
+    await fs.link(file, path.join(artifact, 'data-hardlink.txt'));
+    const setXattr = spawnSync('setfattr', [
+      '-n',
+      'user.lazybackup-restore-test',
+      '-v',
+      'restored',
+      file,
+    ]);
+    const xattrSupported = setXattr.status === 0;
+    const snapshot = buildRestoreSnapshot({
+      sourceKind: 'local',
+      sourceType: 'path',
+      sourcePath: target,
+      destinationKind: 'local',
+      destinationPath: path.join(root, 'backups'),
+      preserveMetadata: true,
+    });
+    historyFixture = {
+      id: 'h-meta-restore',
+      status: 'success',
+      artifactPath: artifact,
+      configSnapshot: JSON.stringify(snapshot),
+      backupConfig: {
+        sourceType: 'path',
+        sourceKind: 'local',
+        sourcePath: target,
+        destinationKind: 'local',
+        destinationPath: path.join(root, 'backups'),
+      },
+    };
+    try {
+      await restorePathBackup('h-meta-restore', { confirm: true });
+      const restored = path.join(target, 'data.txt');
+      const hardlink = path.join(target, 'data-hardlink.txt');
+      const restoredStat = await fs.stat(restored);
+      const linkStat = await fs.stat(hardlink);
+      expect(linkStat.ino).toBe(restoredStat.ino);
+      expect(restoredStat.nlink).toBeGreaterThanOrEqual(2);
+      if (xattrSupported) {
+        const value = spawnSync('getfattr', [
+          '--only-values',
+          '-n',
+          'user.lazybackup-restore-test',
+          restored,
+        ]);
+        expect(value.status).toBe(0);
+        expect(value.stdout.toString().trim()).toBe('restored');
+      }
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

@@ -2,8 +2,10 @@ import { describe, expect, test } from 'bun:test';
 import {
   buildFindCommand,
   assertLinkDest,
+  assertRsyncMetadataCapabilities,
   buildRsyncArgv,
   buildRsyncCommand,
+  parseRsyncVersionCapabilities,
   buildScpArgv,
   remotePathShellWord,
   runRsync,
@@ -229,5 +231,65 @@ describe('link-dest', () => {
     for (const bad of ['/etc', '../../x', '../2026-08-07', '--rsync-path=x', '../2026-08-07_10-00-00/..']) {
       expect(() => assertLinkDest(bad)).toThrow();
     }
+  });
+});
+
+
+describe('preserveMetadata rsync options', () => {
+  test('adds -H -A -X -S --numeric-ids only when enabled', () => {
+    const plain = buildRsyncArgv({ sourcePath: '/src/', destinationPath: '/dest' });
+    for (const flag of ['-H', '-A', '-X', '-S', '--numeric-ids']) {
+      expect(plain).not.toContain(flag);
+    }
+    const kept = buildRsyncArgv({
+      sourcePath: '/src/',
+      destinationPath: '/dest',
+      preserveMetadata: true,
+    });
+    expect(kept.slice(0, 8)).toEqual([
+      '-avz',
+      '--stats',
+      '--safe-links',
+      '-H',
+      '-A',
+      '-X',
+      '-S',
+      '--numeric-ids',
+    ]);
+  });
+
+  test('parses ACL/xattr support from rsync --version', () => {
+    expect(
+      parseRsyncVersionCapabilities(
+        'rsync  version 3.2.8  protocol version 31\nCapabilities:\n  ACLs, xattrs, hardlinks'
+      )
+    ).toEqual({ acls: true, xattrs: true });
+    expect(
+      parseRsyncVersionCapabilities('  no ACLs, xattrs, hardlinks')
+    ).toEqual({ acls: false, xattrs: true });
+    expect(
+      parseRsyncVersionCapabilities('  ACLs, no xattrs, hardlinks')
+    ).toEqual({ acls: true, xattrs: false });
+  });
+
+  test('missing ACL or xattr support produces an actionable error', () => {
+    expect(() =>
+      assertRsyncMetadataCapabilities(
+        { available: true, acls: false, xattrs: true, detail: 'rsync 3.0' },
+        'source server box'
+      )
+    ).toThrow(/source server box does not support ACLs.*ACL and xattr support.*preserveMetadata/i);
+    expect(() =>
+      assertRsyncMetadataCapabilities(
+        { available: true, acls: true, xattrs: false, detail: 'rsync 3.0' },
+        'destination server box'
+      )
+    ).toThrow(/does not support xattrs/);
+    expect(() =>
+      assertRsyncMetadataCapabilities(
+        { available: false, acls: false, xattrs: false, detail: 'ENOENT' },
+        'the LazyBackup host'
+      )
+    ).toThrow(/rsync is not available on the LazyBackup host/);
   });
 });

@@ -5,6 +5,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { assertSafePathString } from '@/lib/backup/local-paths';
 import { assertBandwidthLimitKbps } from '@/lib/backup/bandwidth';
+import { PRESERVE_METADATA_RSYNC_FLAGS } from '@/lib/backup/preserve-metadata';
 import { ensureKnownHostsFile, sshStrictHostKeyCliOptions } from './known-hosts';
 
 const execFileAsync = promisify(execFile);
@@ -144,6 +145,8 @@ export function buildRsyncArgv(options: {
   rsh?: string;
   /** Remove dest files that no longer exist at source (rsync --delete, not --delete-excluded) */
   deleteExtraneous?: boolean;
+  /** Add -H -A -X -S --numeric-ids (hard links, ACLs, xattrs, sparse files, numeric ids). */
+  preserveMetadata?: boolean;
   /**
    * Previous version folder, relative to the destination (`../<version>`):
    * unchanged files are hard-linked from it instead of copied again.
@@ -155,6 +158,9 @@ export function buildRsyncArgv(options: {
   const sourcePath = assertSafePositionalPath(options.sourcePath, 'Source path');
   const destinationPath = assertSafePositionalPath(options.destinationPath, 'Destination path');
   const args = ['-avz', '--stats', '--safe-links'];
+  if (options.preserveMetadata) {
+    args.push(...PRESERVE_METADATA_RSYNC_FLAGS);
+  }
   if (options.bandwidthLimitKbps != null) {
     args.push(`--bwlimit=${assertBandwidthLimitKbps(options.bandwidthLimitKbps)}`);
   }
@@ -179,6 +185,176 @@ export function buildRsyncArgv(options: {
   }
   args.push(sourcePath, destinationPath);
   return args;
+}
+
+export type RsyncMetadataCapabilities = {
+  available: boolean;
+  acls: boolean;
+  xattrs: boolean;
+  /** First line of `rsync --version` or the probe error, for error messages. */
+  detail: string;
+};
+
+/**
+ * Parse `rsync --version` capability flags. Output lists `ACLs` / `xattrs`
+ * when compiled with support and `no ACLs` / `no xattrs` when not.
+ */
+export function parseRsyncVersionCapabilities(output: string): {
+  acls: boolean;
+  xattrs: boolean;
+} {
+  const text = output || '';
+  const lower = text.toLowerCase();
+  const has = (name: string): boolean => {
+    if (new RegExp(`\\bno\\s+${name}\\b`).test(lower)) return false;
+    return new RegExp(`\\b${name}\\b`).test(lower);
+  };
+  return { acls: has('acls'), xattrs: has('xattrs') };
+}
+
+function firstVersionLine(output: string): string {
+  const line = output
+    .split(/\r?\n/)
+    .map((entry) => entry.trim())
+    .find(Boolean);
+  if (!line) return '';
+  return line.length > 120 ? `${line.slice(0, 119)}…` : line;
+}
+
+function probeErrorDetail(error: unknown): string {
+  if (error instanceof Error) {
+    const line = error.message.split(/\r?\n/, 1)[0]?.trim();
+    return line || error.name || 'probe failed';
+  }
+  return String(error || 'probe failed');
+}
+
+/** Probe the local rsync binary's ACL/xattr support. Never throws. */
+export async function probeLocalRsyncCapabilities(): Promise<RsyncMetadataCapabilities> {
+  try {
+    const { stdout, stderr } = await execFileAsync('rsync', ['--version'], {
+      timeout: 5000,
+      maxBuffer: 1024 * 1024,
+    });
+    const output = `${stdout || ''}${stderr ? `\n${stderr}` : ''}`;
+    const parsed = parseRsyncVersionCapabilities(output);
+    return {
+      available: true,
+      ...parsed,
+      detail: firstVersionLine(output),
+    };
+  } catch (error) {
+    return {
+      available: false,
+      acls: false,
+      xattrs: false,
+      detail: probeErrorDetail(error),
+    };
+  }
+}
+
+/** Human explanation of missing metadata support, or null when supported. */
+export function rsyncMetadataCapabilityProblem(
+  caps: RsyncMetadataCapabilities,
+  label: string
+): string | null {
+  if (!caps.available) {
+    return `rsync is not available on ${label}${caps.detail ? ` (${caps.detail})` : ''}`;
+  }
+  const missing: string[] = [];
+  if (!caps.acls) missing.push('ACLs');
+  if (!caps.xattrs) missing.push('xattrs');
+  if (missing.length === 0) return null;
+  return `rsync on ${label} does not support ${missing.join(' and ')}${
+    caps.detail ? ` (${caps.detail})` : ''
+  }`;
+}
+
+/** Throw an actionable error unless rsync on the endpoint supports ACLs and xattrs. */
+export function assertRsyncMetadataCapabilities(
+  caps: RsyncMetadataCapabilities,
+  label: string
+): void {
+  const problem = rsyncMetadataCapabilityProblem(caps, label);
+  if (!problem) return;
+  const hint = caps.available
+    ? 'Install or upgrade rsync built with ACL and xattr support, or disable preserveMetadata.'
+    : 'Install rsync (with ACL and xattr support) or disable preserveMetadata.';
+  throw new Error(
+    `preserveMetadata requires rsync with ACLs and xattrs support on both ends, but ${problem}. ${hint}`
+  );
+}
+
+export type RsyncExecTarget = {
+  execCommand(command: string): Promise<{
+    code?: number | null;
+    stdout?: string;
+    stderr?: string;
+  }>;
+};
+
+const REMOTE_RSYNC_PATH =
+  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
+
+/**
+ * Probe the remote rsync binary's ACL/xattr support (`rsync --version`).
+ * Never throws; returns `available:false` with detail when rsync is absent.
+ */
+export async function probeRemoteRsyncCapabilities(
+  ssh: RsyncExecTarget
+): Promise<RsyncMetadataCapabilities> {
+  try {
+    const result = await ssh.execCommand(`${REMOTE_RSYNC_PATH} rsync --version`);
+    const output = `${result.stdout || ''}${result.stderr ? `\n${result.stderr}` : ''}`;
+    if (result.code !== 0 && result.code !== null && result.code !== undefined) {
+      const line = (result.stderr || result.stdout || '')
+        .split(/\r?\n/)
+        .map((entry) => entry.trim())
+        .find(Boolean);
+      return {
+        available: false,
+        acls: false,
+        xattrs: false,
+        detail: line ? line.slice(0, 120) : `exit ${result.code}`,
+      };
+    }
+    const parsed = parseRsyncVersionCapabilities(output);
+    const line = output
+      .split(/\r?\n/)
+      .map((entry) => entry.trim())
+      .find(Boolean);
+    return {
+      available: true,
+      ...parsed,
+      detail: line ? line.slice(0, 120) : '',
+    };
+  } catch (error) {
+    const detail =
+      error instanceof Error
+        ? error.message.split(/\r?\n/, 1)[0]?.trim() || error.name
+        : String(error);
+    return { available: false, acls: false, xattrs: false, detail: detail.slice(0, 120) };
+  }
+}
+
+/** Assert the remote rsync on `label` supports ACLs and xattrs (actionable error). */
+export async function assertRemoteRsyncMetadataSupport(
+  ssh: RsyncExecTarget,
+  label: string
+): Promise<void> {
+  assertRsyncMetadataCapabilities(await probeRemoteRsyncCapabilities(ssh), label);
+}
+
+/** Actionable error when an endpoint has no rsync (SCP fallback cannot keep metadata). */
+export function rsyncMetadataMissingRsyncError(label: string): Error {
+  return new Error(
+    `preserveMetadata requires rsync on ${label}, but rsync was not found (the SCP fallback cannot preserve ACLs, xattrs, hard links or sparse files). Install rsync on ${label} or disable preserveMetadata.`
+  );
+}
+
+/** Assert the LazyBackup host's rsync supports ACLs and xattrs. */
+export async function assertLocalRsyncMetadataSupport(): Promise<void> {
+  assertRsyncMetadataCapabilities(await probeLocalRsyncCapabilities(), 'the LazyBackup host');
 }
 
 /**

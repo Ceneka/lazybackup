@@ -72,6 +72,7 @@ function fakeExport() {
         enableEncryption: true,
         enableDedup: true,
         deleteExtraneous: false,
+        preserveMetadata: true,
         enableVersioning: true,
         versionsToKeep: 5,
         enableFileRetention: false,
@@ -155,6 +156,7 @@ describe('buildConfigExport', () => {
       hasInstanceBackupPassphrase: true,
       bandwidthLimitKbps: 2048,
       enableDedup: true,
+      preserveMetadata: true,
       copyOfConfigId: null,
     })
   })

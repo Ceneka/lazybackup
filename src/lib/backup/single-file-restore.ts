@@ -15,10 +15,14 @@ import type { S3ProfileConfig } from '@/lib/s3';
 import { normalizeS3Prefix } from './destination';
 import type { SshSession } from '@/lib/ssh/session';
 import {
+  assertLocalRsyncMetadataSupport,
+  assertRsyncMetadataCapabilities,
   buildRsyncArgv,
   buildScpArgv,
   formatRshArgument,
+  probeRemoteRsyncCapabilities,
   remotePathShellWord,
+  rsyncMetadataMissingRsyncError,
   runRsync,
   runScp,
   sshCliArgv,
@@ -51,14 +55,23 @@ const defaultDeps: SingleFileRestoreDeps = { runRsync, runScp };
 export async function restoreSingleFileLocal(
   file: string,
   target: string,
-  options?: { signal?: AbortSignal; deps?: Partial<SingleFileRestoreDeps> }
+  options?: {
+    signal?: AbortSignal;
+    preserveMetadata?: boolean;
+    deps?: Partial<SingleFileRestoreDeps>;
+  }
 ): Promise<{ stdout: string; stderr: string }> {
   const deps = { ...defaultDeps, ...options?.deps };
+  if (options?.preserveMetadata) await assertLocalRsyncMetadataSupport();
   const existing = await fs.lstat(target).catch(() => null);
   if (existing?.isDirectory()) throw targetIsDirectoryError(target);
   await fs.mkdir(path.dirname(target), { recursive: true });
   return deps.runRsync(
-    buildRsyncArgv({ sourcePath: file, destinationPath: target }),
+    buildRsyncArgv({
+      sourcePath: file,
+      destinationPath: target,
+      preserveMetadata: options?.preserveMetadata,
+    }),
     { signal: options?.signal }
   );
 }
@@ -71,13 +84,19 @@ export async function buildSingleFilePushArgv(options: {
   target: string;
   keyPath: string;
   knownHostsPath?: string;
+  preserveMetadata?: boolean;
 }): Promise<string[]> {
   const remoteTarget = `${sshUserHost(options.server.username, options.server.host)}:${options.target}`;
   if (options.method === 'rsync') {
     const rsh = formatRshArgument(
       await sshCliArgv({ port: options.server.port, keyPath: options.keyPath })
     );
-    return buildRsyncArgv({ sourcePath: options.file, destinationPath: remoteTarget, rsh });
+    return buildRsyncArgv({
+      sourcePath: options.file,
+      destinationPath: remoteTarget,
+      rsh,
+      preserveMetadata: options.preserveMetadata,
+    });
   }
   if (!options.knownHostsPath) throw new Error('knownHostsPath is required for scp');
   return [
@@ -107,9 +126,21 @@ export async function restoreSingleFileToServer(options: {
   scpAvailable: boolean;
   knownHostsPath: () => Promise<string>;
   signal?: AbortSignal;
+  preserveMetadata?: boolean;
   deps?: Partial<SingleFileRestoreDeps>;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const deps = { ...defaultDeps, ...options.deps };
+  const serverLabel = `destination server ${options.server.username}@${options.server.host}`;
+  if (options.preserveMetadata && !options.rsyncAvailable) {
+    throw rsyncMetadataMissingRsyncError(serverLabel);
+  }
+  if (options.preserveMetadata) {
+    await assertLocalRsyncMetadataSupport();
+    assertRsyncMetadataCapabilities(
+      await probeRemoteRsyncCapabilities(options.ssh),
+      serverLabel
+    );
+  }
   const quoted = remotePathShellWord(options.target);
   const parent = path.posix.dirname(options.target);
   const prepared = await options.ssh.execCommand(
@@ -130,6 +161,7 @@ export async function restoreSingleFileToServer(options: {
       server: options.server,
       target: options.target,
       keyPath: options.keyPath,
+      preserveMetadata: options.preserveMetadata,
     });
     const result = await deps.runRsync(argv, { signal: options.signal });
     return { ...result, method: 'rsync' };

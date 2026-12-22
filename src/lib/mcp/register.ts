@@ -9,7 +9,8 @@ sourceType: path | docker_volume (server or this host’s Docker) | database (po
 S3 sources only support sourceType=path. Destinations are paths or S3 prefixes.
 lazybackup_instance may use Bro destinations; instanceBackupPassphrase wraps the archive (required for Bro and other non-local destinations, never age-vault encrypted).
 Versioned destinations: versionRetentionMode=count keeps the newest versionsToKeep; versionRetentionMode=gfs keeps the newest copy per day/week/month (gfsKeepDaily/gfsKeepWeekly/gfsKeepMonthly, at least one > 0).
-SSH key required on every server endpoint used in a transfer.`
+SSH key required on every server endpoint used in a transfer.
+preserveMetadata=true (default false) adds rsync -H -A -X -S --numeric-ids on plain path backups between local/SSH server endpoints (hard links, ACLs, xattrs, sparse files, numeric ids); rejected with enableDedup, enableEncryption, S3/Bro destinations or non-path backups; linked copies inherit their parent's value.`
 
 const DISCOVER_FIRST = `Never invent server names, volume names, container names, or IDs.
 Always resolve with find_server / list_servers / list_docker_volumes / list_docker_containers first.

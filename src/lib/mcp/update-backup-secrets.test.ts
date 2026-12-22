@@ -525,6 +525,46 @@ describe('MCP restore retarget permission', () => {
   })
 })
 
+describe('updateBackupOp preserveMetadata', () => {
+  test('omitted keeps the stored value and partial dedup enable is rejected', async () => {
+    configFixture = {
+      ...pathConfig(),
+      id: 'cfg-meta',
+      enabled: true,
+      enableEncryption: false,
+      enableDedup: false,
+      deleteExtraneous: false,
+      preserveMetadata: true,
+      enableVersioning: false,
+      enableFileRetention: false,
+      dbPassword: null,
+      instanceBackupPassphrase: null,
+      preBackupCommands: null,
+      postBackupCommands: null,
+      onFailureCommands: null,
+    }
+
+    const renamed = await updateBackupOp(ctx, 'cfg-meta', pathConfig({ name: 'Renamed' }))
+    expect('isError' in renamed).toBe(false)
+    expect(lastUpdate().preserveMetadata).toBe(true)
+
+    const rejected = await updateBackupOp(ctx, 'cfg-meta', pathConfig({ enableDedup: true }))
+    expect('isError' in rejected).toBe(true)
+    if ('isError' in rejected) {
+      expect(rejected.content[0]?.text).toMatch(/preserveMetadata cannot be combined with deduplicated storage/i)
+    }
+
+    const cleared = await updateBackupOp(
+      ctx,
+      'cfg-meta',
+      pathConfig({ enableDedup: true, preserveMetadata: null })
+    )
+    expect('isError' in cleared).toBe(false)
+    expect(lastUpdate().preserveMetadata).toBe(false)
+    expect(lastUpdate().enableDedup).toBe(true)
+  })
+})
+
 describe('updateBackupOp linked copies', () => {
   test('a partial update keeps the stored parent instead of failing on the schedule', async () => {
     configFixture = {
