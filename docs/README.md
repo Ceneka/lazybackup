@@ -12,6 +12,7 @@
 | [MCP and API tokens](./mcp.md) | Connecting agents, token permissions, Prometheus metrics |
 | [Notifications](./notifications.md) | Failure webhooks and success pings |
 | [HTTP API notes](./api.md) | Secret redaction, conventions, CSRF rules |
+| [Bun 1.5 AOT evaluation](./bun-1.5-aot.md) | Research note: AOT in LazyBro (adopted) and in the LazyBackup server (parked), with sizes and a checklist |
 
 Release notes live in [CHANGELOG.md](../CHANGELOG.md); contributor setup in
 [CONTRIBUTING.md](../CONTRIBUTING.md) and [AGENTS.md](../AGENTS.md).

@@ -969,16 +969,43 @@ async function isExecutableFile(candidate: string): Promise<boolean> {
 }
 
 /**
+ * The running Bun CLI that can execute a `bun -e` script, or null when this
+ * process is Node or a compiled standalone Bun executable (`bun build
+ * --compile` / `bun compile`). A standalone binary still reports
+ * `process.versions.bun`, but its `process.execPath` is the app itself:
+ * spawning it with `-e` would start another copy of the server instead of
+ * running the script.
+ */
+export function runningBunCli(identity: {
+  bunVersion?: string;
+  standalone?: boolean;
+  execPath?: string;
+} = {
+  bunVersion: process.versions.bun,
+  standalone:
+    (globalThis as { Bun?: { isStandaloneExecutable?: boolean } }).Bun
+      ?.isStandaloneExecutable === true,
+  execPath: process.execPath,
+}): string | null {
+  if (!identity.bunVersion || identity.standalone) {
+    return null;
+  }
+  return identity.execPath ?? null;
+}
+
+/**
  * Absolute path to a Bun binary that can run a `bun -e` script.
  *
  * Development and the Docker image run this app under Bun, but `next start`
- * runs on Node, where `process.execPath` is `node`. Fall back to an explicit
- * override, then `bun` on PATH, then the default install location. Resolved
- * once per process: the binary does not change while the server runs.
+ * runs on Node, where `process.execPath` is `node`, and a standalone Bun
+ * executable is not the Bun CLI either. Fall back to an explicit override,
+ * then `bun` on PATH, then the default install location. Resolved once per
+ * process: the binary does not change while the server runs.
  */
 export async function resolveBunBinary(): Promise<string | null> {
-  if (process.versions.bun) {
-    return process.execPath;
+  const running = runningBunCli();
+  if (running) {
+    return running;
   }
   bunBinaryPromise ??= (async () => {
     const override = process.env.BUN_BINARY?.trim();
