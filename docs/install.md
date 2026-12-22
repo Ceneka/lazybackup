@@ -112,3 +112,33 @@ Behavior changes worth knowing:
 - **Bro Space:** public peer URLs must be `https://`.
 - **Unknown `/api/*` paths** return JSON `404`; unsupported methods on static API paths return
   JSON `405` + `Allow` (dynamic routes keep Next's empty 405).
+
+## Restore an instance by hand
+
+You need an instance archive (`lazybackup-instance-<timestamp>.tar.gz.age`), its passphrase, and the
+[`age`](https://age-encryption.org) command. Download the archive from History while the instance
+still works, or copy it from wherever the backup stores it.
+
+```bash
+mkdir restored && age -d lazybackup-instance-<timestamp>.tar.gz.age | tar -xz -C restored
+
+docker compose stop lazybackup       # stop LazyBackup before touching its data
+docker compose run --rm --no-deps --entrypoint sh -v "$PWD/restored:/restored:ro" lazybackup -c '
+  cd /app/data && mkdir -p old && mv data.db* old/
+  cp /restored/data.db* . && chmod 600 data.db*'
+docker compose start lazybackup
+```
+
+Without Docker, stop LazyBackup and do the same in the folder that holds `data.db`.
+
+- **Move `data.db-wal` and `data.db-shm` away with the old `data.db`.** If they stay, SQLite applies
+  them to the restored database, and the instance can come back empty or without its password.
+- Keep the new files owned by the same user as the old ones.
+- Log in with the **old** app password. Servers, backups, history, encryption keys and SSH keys saved
+  in LazyBackup are all inside `data.db`. `age-vault.json` and `ssh-keys.json` in the archive are
+  extra copies; you do not need to import them.
+- SSH keys that LazyBackup only knew by file path are not in the archive. Put those files back yourself.
+- Backups stored in `/backups` on the lost machine are not in the archive either. Backups on servers,
+  S3 or a friend's disk can be restored as soon as the instance is back.
+
+If a Bro Space friend stores the archive, the [recovery kit](./bro-space.md) does this from the browser.

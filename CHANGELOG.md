@@ -24,6 +24,11 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 ### Changed
 
 - **Clearer database dump limits** — PostgreSQL dumps use `--no-owner --no-acl` and do not include ownership/privileges/ACLs, roles or cluster-global objects; MySQL/MariaDB dumps include scheduled events only when `SHOW EVENTS` succeeds (otherwise one warning names the needed `GRANT EVENT`).
+- **Docs: restore an instance by hand** — `docs/install.md` now has tested,
+  step-by-step instructions for rebuilding LazyBackup from a downloaded instance
+  archive. The old text left out moving the previous `data.db-wal`/`data.db-shm`
+  files away, which could bring the instance back empty. The docs also list the
+  extra privileges MySQL 8 needs for dumps and restores.
 - **Docs: instance recovery from a friend** — `docs/features.md`, `docs/usage.md` and `docs/bro-space.md` now document the `lbrk1.` recovery kit and `/recover` flow (fresh install, friend's running LazyBro at the same address, archive fetch and passphrase, staged database swap on restart, and its limits) alongside manual instance restore.
 - **Deduplicated Docker volume and database backups no longer need temp space for the whole archive** — the dump or volume tar is streamed straight into the chunk store, so the host only needs room for a couple of ~16 MiB packs instead of the full compressed archive in `/tmp` (local destinations had lost their direct write when dedup became the default). When `/tmp` clearly has room, the archive is still staged first so the dump finishes faster; each run logs which mode it used, and `DEDUP_ARCHIVE_STAGING=stream|stage` forces one.
 - **Deduplicated Git backups no longer build a temporary archive** — the updated mirror is streamed straight into the chunk store and files that did not change since the last run (old packfiles) are reused without being read, so a run needs only a couple of ~16 MiB packs of temp space. Restores and downloads are unchanged. The first deduplicated Git run after upgrading uploads most of the repository again once (the chunking format changes); older backups stay restorable. If the mirror changes while it is being read, the run fails instead of storing an inconsistent copy.
