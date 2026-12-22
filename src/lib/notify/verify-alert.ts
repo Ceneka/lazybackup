@@ -27,6 +27,10 @@ import { nanoid } from 'nanoid';
 
 export const VERIFY_ALERT_STATE_KEY = 'dedupVerifyAlertState';
 
+/** Stored errorMessage for verify/restore-test rows interrupted by a restart. */
+export const INTERRUPTED_VERIFY_MESSAGE =
+  'Interrupted: LazyBackup restarted while this verification was in progress.';
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function parseVerifyAlertState(
@@ -210,7 +214,7 @@ export async function notifyVerifyProblems(
     const previous = await db.query.verifyRuns.findFirst({
       where: and(
         eq(verifyRuns.configId, input.configId),
-        eq(verifyRuns.kind, 'verify'),
+        ne(verifyRuns.kind, 'restore_test'),
         ne(verifyRuns.id, input.verifyRunId),
         inArray(verifyRuns.status, ['ok', 'problems'])
       ),
@@ -269,9 +273,9 @@ export type RestoreTestFailureNotifyInput = {
 };
 
 /**
- * Send `backup.restore_test_failed` once per failing streak. Cancellations and
- * "unavailable here" outcomes never alert; a success or unavailable outcome
- * ends the streak.
+ * Send `backup.restore_test_failed` once per failing streak. Only a real
+ * `ok` ends the streak; cancellations, `unavailable` outcomes and rows
+ * interrupted by a restart neither alert nor break it.
  */
 export async function notifyRestoreTestFailure(
   input: RestoreTestFailureNotifyInput,
@@ -293,11 +297,14 @@ export async function notifyRestoreTestFailure(
         inArray(verifyRuns.status, ['ok', 'failed', 'unavailable'])
       ),
       orderBy: [desc(verifyRuns.startTime), desc(sql`rowid`)],
-      columns: { status: true, result: true },
+      columns: { status: true, result: true, errorMessage: true },
       limit: 20,
     });
     for (const previous of previousRows) {
+      if (previous.status === 'unavailable') continue;
+      if (previous.status === 'ok') break;
       if (previous.status === 'failed') {
+        if (previous.errorMessage === INTERRUPTED_VERIFY_MESSAGE) continue;
         let wasCancelled = false;
         try {
           const parsed = previous.result ? JSON.parse(previous.result) : null;
@@ -311,8 +318,6 @@ export async function notifyRestoreTestFailure(
         if (wasCancelled) continue;
         return false;
       }
-      // A clean or unavailable test ended the previous streak: alert once.
-      break;
     }
 
     const deps = resolveAlertDeps(overrides);

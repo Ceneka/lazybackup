@@ -34,6 +34,7 @@ mock.module('@/lib/db', () => ({ db: testDb }));
 const { runMigration } = await import('@/lib/db/migrate');
 const { backupConfigs, settings, verifyRuns } = schema;
 const {
+  INTERRUPTED_VERIFY_MESSAGE,
   buildVerifyProblemsErrorMessage,
   notifyStaleScheduledVerificationFailure,
   notifyRestoreTestFailure,
@@ -136,6 +137,7 @@ function insertRun(values: {
   endTime?: Date | null;
   result?: unknown;
   triggeredBy?: string;
+  errorMessage?: string | null;
 }) {
   return ensureConfig(values.configId).then(() =>
     testDb.insert(verifyRuns).values({
@@ -147,6 +149,7 @@ function insertRun(values: {
       endTime: values.endTime ?? values.startTime,
       status: values.status,
       result: values.result === undefined ? null : JSON.stringify(values.result),
+      errorMessage: values.errorMessage ?? null,
       triggeredBy: values.triggeredBy ?? 'session',
     })
   );
@@ -306,6 +309,61 @@ describe('notifyVerifyProblems dedupe', () => {
       { loadWebhook: async () => null, send: async () => ({ ok: true }) }
     );
     expect(noWebhook).toBe(false);
+  });
+});
+
+describe('notifyVerifyProblems after a repair', () => {
+  test('uses the verify payload of a repair OK as the previous check', async () => {
+    const configId = 'cfg-repair-ok';
+    const damage = verifyResult();
+    await insertRun({
+      id: 'v-old',
+      configId,
+      status: 'problems',
+      startTime: new Date(NOW.getTime() - 120_000),
+      result: damage,
+    });
+    await insertRun({
+      id: 'r-ok',
+      configId,
+      kind: 'repair',
+      status: 'ok',
+      startTime: new Date(NOW.getTime() - 60_000),
+      result: {
+        repair: { checkedPacks: 1 },
+        verify: {
+          ok: true,
+          readData: false,
+          issues: [],
+          errorCount: 0,
+          warningCount: 0,
+          damage: { packs: [], indexes: [], manifests: [], truncated: false },
+        },
+      },
+    });
+    const sent: BackupFailedPayload[] = [];
+    const ok = await notifyVerifyProblems(
+      {
+        verifyRunId: 'v-new',
+        configId,
+        configName: 'Daily',
+        readData: true,
+        status: 'problems',
+        result: damage,
+        endedAt: NOW,
+      },
+      {
+        loadWebhook: async () => webhookConfig(),
+        send: async (_config, payload) => {
+          sent.push(payload);
+          return { ok: true };
+        },
+        now: () => NOW,
+        logError: () => {},
+      }
+    );
+    expect(ok).toBe(true);
+    expect(sent).toHaveLength(1);
   });
 });
 
@@ -518,7 +576,7 @@ describe('notifyRestoreTestFailure', () => {
     expect(afterOk.sent).toHaveLength(1);
   });
 
-  test('never alerts for cancellations or unavailable outcomes; cancelled rows do not break a streak', async () => {
+  test('never alerts for cancellations or unavailable outcomes; skipped rows do not break a streak', async () => {
     const configId = 'cfg-rt-cancel';
     const cancelled = await notify({
       verifyRunId: 'rtc1',
@@ -558,5 +616,57 @@ describe('notifyRestoreTestFailure', () => {
     const again = await notify({ verifyRunId: 'rtf2', configId });
     expect(again.ok).toBe(false);
     expect(again.sent).toHaveLength(0);
+
+    // An unavailable row in the middle of a failing streak neither alerts nor
+    // ends the streak (so the next real failure does not alert a second time).
+    const unavailableConfig = 'cfg-rt-unavailable-streak';
+    await insertRun({
+      id: 'rtf3',
+      configId: unavailableConfig,
+      kind: 'restore_test',
+      status: 'failed',
+      startTime: new Date(NOW.getTime() - 120_000),
+      result: restoreResult(),
+    });
+    await insertRun({
+      id: 'rtu2',
+      configId: unavailableConfig,
+      kind: 'restore_test',
+      status: 'unavailable',
+      startTime: new Date(NOW.getTime() - 60_000),
+      result: restoreResult({ status: 'unavailable', ok: false }),
+    });
+    const afterUnavailable = await notify({
+      verifyRunId: 'rtf4',
+      configId: unavailableConfig,
+    });
+    expect(afterUnavailable.ok).toBe(false);
+    expect(afterUnavailable.sent).toHaveLength(0);
+
+    // A row interrupted by a restart is ignored the same way.
+    const interruptedConfig = 'cfg-rt-interrupted-streak';
+    await insertRun({
+      id: 'rtf5',
+      configId: interruptedConfig,
+      kind: 'restore_test',
+      status: 'failed',
+      startTime: new Date(NOW.getTime() - 120_000),
+      result: restoreResult(),
+    });
+    await insertRun({
+      id: 'rti1',
+      configId: interruptedConfig,
+      kind: 'restore_test',
+      status: 'failed',
+      startTime: new Date(NOW.getTime() - 60_000),
+      result: null,
+      errorMessage: INTERRUPTED_VERIFY_MESSAGE,
+    });
+    const afterInterrupted = await notify({
+      verifyRunId: 'rtf6',
+      configId: interruptedConfig,
+    });
+    expect(afterInterrupted.ok).toBe(false);
+    expect(afterInterrupted.sent).toHaveLength(0);
   });
 });

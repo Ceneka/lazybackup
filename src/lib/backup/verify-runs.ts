@@ -24,6 +24,7 @@ import {
 } from '@/lib/dedup';
 import { requireDecryptIdentities, requireEncryptRecipients } from '@/lib/crypto/keys';
 import {
+  INTERRUPTED_VERIFY_MESSAGE,
   notifyRestoreTestFailure,
   notifyStaleScheduledVerificationFailure,
   notifyVerifyProblems,
@@ -87,8 +88,7 @@ export const VERIFY_TRIGGER_AFTER_RUN = 'after-run';
 export const RESTORE_TEST_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 export const RESTORE_TEST_TIMEOUT_MESSAGE = 'Restore test exceeded its time limit of 2 hours';
 
-export const INTERRUPTED_VERIFY_MESSAGE =
-  'Interrupted: LazyBackup restarted while this verification was in progress.';
+export { INTERRUPTED_VERIFY_MESSAGE };
 export const VERIFY_KEPT_RUNNING_MESSAGE =
   'Verification failed: the backup kept running during the check.';
 export const MAX_CONCURRENT_VERIFY_JOBS = 2;
@@ -1193,7 +1193,7 @@ async function latestKnownDamage(configId: string): Promise<LatestKnownDamage | 
   const row = await db.query.verifyRuns.findFirst({
     where: and(
       eq(verifyRuns.configId, configId),
-      eq(verifyRuns.kind, 'verify'),
+      ne(verifyRuns.kind, 'restore_test'),
       inArray(verifyRuns.status, ['ok', 'problems'])
     ),
     orderBy: [desc(verifyRuns.startTime), desc(sql`rowid`)],
