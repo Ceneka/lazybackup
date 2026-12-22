@@ -459,11 +459,9 @@ export async function probeMysqlEventsRemote(options: {
         options.signal ? { signal: options.signal } : undefined
       );
     });
-    if (
-      result.code === 0 ||
-      (result.code === null && !result.signal) ||
-      (result.code === undefined && !result.signal)
-    ) {
+    // An unknown exit status is not proof of access: `--events` without the
+    // privilege would fail the whole dump.
+    if (result.code === 0) {
       return { includeEvents: true, warning: null };
     }
     return mysqlEventsProbeFailed(conn, oneLineProbeReason(null, result));
