@@ -994,7 +994,8 @@ export function buildSshTreeDownloadCommand(
 
 /**
  * Stream a tar.gz of the selected tree entries. The selection is validated
- * before the stream starts; symlinks escaping the backup root are skipped.
+ * before the stream starts; symlinks escaping the backup root are skipped for
+ * local/S3 trees and archived as links (never followed) by the remote tar.
  */
 export async function createTreeTarGzStream(
   loc: TreeLocation,
