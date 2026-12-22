@@ -348,9 +348,12 @@ async function waitForBackupIdle(configId: string, signal: AbortSignal): Promise
   for (;;) {
     signal.throwIfAborted();
     const active = await findRunningBackup(configId);
-    if (!active) return;
+    if (!active) break;
     await sleepAbortable(BACKUP_IDLE_POLL_MS, signal);
   }
+  // History times have one-second precision: a short run that started and ended
+  // in this second would count as active in every retry made within it.
+  await sleepAbortable(1000 - (Date.now() % 1000), signal);
 }
 
 function hasTransientMetadataErrors(issues: readonly DedupVerifyIssue[]): boolean {

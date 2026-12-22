@@ -561,6 +561,32 @@ describe('verify concurrency with backups', () => {
     expect((view.result as { readData: boolean }).readData).toBe(true);
   });
 
+  test('a short backup in the same second does not hide real damage', async () => {
+    const configId = await insertConfig();
+    const seeded = await seedHealthyStore(configId);
+    await fs.unlink(path.join(seeded.destinationDir, 'db.sql.gz.chunks.json'));
+    const config = await testDb.query.backupConfigs.findFirst({
+      where: eq(backupConfigs.id, configId),
+    });
+    await Bun.sleep(1000 - (Date.now() % 1000));
+    await testDb.insert(backupHistory).values({
+      id: nextId('hist-short'),
+      configId,
+      startTime: new Date(),
+      status: 'success',
+      endTime: new Date(),
+    });
+    const job = await startVerifyJob({
+      config: config as never,
+      readData: false,
+      triggeredBy: 'after-run',
+      manual: false,
+    });
+    const view = await job.done;
+    expect(view.errorMessage).toBeNull();
+    expect(view.status).toBe('problems');
+  });
+
   test('fails with "the backup kept running" after 3 attempts', async () => {
     const configId = await insertConfig();
     const seeded = await seedHealthyStore(configId);
