@@ -27,7 +27,7 @@ import {
 import { cleanupRemoteOldFiles } from '@/lib/ssh/ephemeral';
 import type { SshSession } from '@/lib/ssh/session';
 import { expandLocalPath } from './local-paths';
-import { waitForActiveRestoreTests } from './concurrent-run';
+import { isRestoreTestActive } from './concurrent-run';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import {
@@ -389,6 +389,16 @@ export async function applyDestinationRetention(options: {
   const destinationKind = config.destinationKind || 'local';
   let destSsh = options.destSsh ?? null;
   let fileRetentionLog = '';
+  // A restore test is reading the destination right now: deleting versions,
+  // files or dedup packs underneath it would corrupt the test (or make it fail
+  // falsely). Skip retention and GC for this run; the next run applies them.
+  if (isRestoreTestActive(config.id)) {
+    return {
+      fileRetentionLog:
+        'Retention skipped: a restore test is reading this backup; the next run applies it',
+      destSsh,
+    };
+  }
   // Count ("keep last N") and smart (daily/weekly/monthly) share one policy
   // object and one deletion path; the mode only changes which versions survive.
   const versionRetention = versionRetentionPolicyFromConfig(config);
@@ -403,9 +413,6 @@ export async function applyDestinationRetention(options: {
     pruneVersions && versionRetention.mode === 'gfs' ? await getAppTimezone() : undefined;
 
   try {
-    // A restore test reads the latest artifact; let it finish before retention
-    // or chunk GC deletes old versions. The backup waits, never fails.
-    await waitForActiveRestoreTests(config.id);
     if (destinationKind === 'local' && options.localDestination) {
       if (pruneVersions) {
         const baseDir = path.dirname(options.localDestination);

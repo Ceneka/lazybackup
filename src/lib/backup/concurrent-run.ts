@@ -177,8 +177,8 @@ export type ActiveRestoreTest = {
 };
 
 /**
- * A restore test reserves a config against repair (and keeps backup
- * retention/GC waiting) but never blocks a backup from starting: a scheduled
+ * A restore test reserves a config against repair (backup retention/GC is
+ * skipped for that run) but never blocks a backup from starting: a scheduled
  * run must not be lost because a test is reading the previous artifact.
  */
 export class RestoreTestRunningError extends RestoreError {
@@ -227,32 +227,6 @@ export function getActiveRestoreTest(configId: string): ActiveRestoreTest | null
   return activeRestoreTests.get(configId) ?? null;
 }
 
-/**
- * Wait until no restore test of the config is reading its artifact (called
- * before retention/GC deletes old versions). Backups wait rather than fail.
- */
-export async function waitForActiveRestoreTests(
-  configId: string,
-  signal?: AbortSignal
-): Promise<void> {
-  for (;;) {
-    signal?.throwIfAborted();
-    if (!activeRestoreTests.has(configId)) return;
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(done, 500);
-      const onAbort = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        reject(signal?.reason instanceof Error ? signal.reason : new Error('Aborted'));
-      };
-      function done() {
-        signal?.removeEventListener('abort', onAbort);
-        resolve();
-      }
-      signal?.addEventListener('abort', onAbort, { once: true });
-    });
-  }
-}
 
 export type ActiveStoreRepair = {
   configId: string;

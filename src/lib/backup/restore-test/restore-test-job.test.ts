@@ -64,7 +64,6 @@ const {
   beginStoreRepair,
   isRestoreTestActive,
   resetRestoreLocksForTests,
-  waitForActiveRestoreTests,
 } = await import('@/lib/backup/concurrent-run');
 const { GET: getRestoreTest, POST: postRestoreTest } = await import(
   '@/app/api/backups/[id]/restore-test/route'
@@ -202,15 +201,8 @@ describe('restore test jobs', () => {
     });
     await expect(assertCanStartBackup(configId)).resolves.toBeUndefined();
 
-    let waited = true;
-    const waiting = waitForActiveRestoreTests(configId).then(() => {
-      waited = false;
-    });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(waited).toBe(true);
     release();
-    await waiting;
-    expect(waited).toBe(false);
+    expect(isRestoreTestActive(configId)).toBe(false);
     await expect(beginStoreRepair(configId, 'repair-2')).resolves.toBeTypeOf('function');
   });
 

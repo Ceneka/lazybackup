@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import type { SshSession } from '@/lib/ssh/session';
 import { applyDestinationRetention, type RetentionConfig } from './retention-apply';
+import { beginRestoreTest, resetRestoreLocksForTests } from './concurrent-run';
 
 let root: string;
 
@@ -12,6 +13,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  resetRestoreLocksForTests();
   await fs.rm(root, { recursive: true, force: true });
 });
 
@@ -102,5 +104,48 @@ describe('applyDestinationRetention failure reporting', () => {
     });
 
     expect(result.fileRetentionLog).toContain('Retention failed:');
+  });
+});
+
+describe('applyDestinationRetention during a restore test', () => {
+  test('skips retention and chunk GC while a test is active, then applies on the next run', async () => {
+    const base = path.join(root, 'backups');
+    const oldVersion = path.join(base, '2026-01-01_00-00-00');
+    const newVersion = path.join(base, '2026-01-02_00-00-00');
+    await fs.mkdir(oldVersion, { recursive: true });
+    await fs.mkdir(newVersion, { recursive: true });
+    await fs.writeFile(path.join(oldVersion, 'old.txt'), 'old');
+    await fs.writeFile(path.join(newVersion, 'new.txt'), 'new');
+    const config = baseConfig({
+      id: 'cfg-restore-test-retention',
+      destinationKind: 'local',
+      destinationPath: base,
+      enableVersioning: true,
+      versionRetentionMode: 'count',
+      versionsToKeep: 1,
+    });
+    const release = await beginRestoreTest(config.id, 'test-1');
+    try {
+      const skipped = await applyDestinationRetention({
+        config,
+        localDestination: newVersion,
+        artifactPath: newVersion,
+      });
+      expect(skipped.fileRetentionLog).toBe(
+        'Retention skipped: a restore test is reading this backup; the next run applies it'
+      );
+      expect(await fs.readdir(base)).toEqual(
+        expect.arrayContaining(['2026-01-01_00-00-00', '2026-01-02_00-00-00'])
+      );
+    } finally {
+      release();
+    }
+    const applied = await applyDestinationRetention({
+      config,
+      localDestination: newVersion,
+      artifactPath: newVersion,
+    });
+    expect(applied.fileRetentionLog).not.toContain('Retention skipped');
+    expect(await fs.readdir(base)).toEqual(['2026-01-02_00-00-00']);
   });
 });
