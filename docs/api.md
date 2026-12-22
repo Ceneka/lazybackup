@@ -87,9 +87,12 @@ only a restore proves the data.
 Restore tests reuse `verify_runs` with `kind: "restore_test"` and status
 `running | ok | failed | unavailable` (plus the usual `logOutput`, live
 `progress`/`livePhase` while running, `triggeredBy`, cancel and
-`GET /api/verifications/:id`). `unavailable` means the test cannot run in this
-deployment (no Docker, not enough temp space, unsupported Bro peer) and is not
-a damaged-backup result. The run's result payload is
+`GET /api/verifications/:id`). `unavailable` means the test could not run or
+was disrupted by the environment (no Docker, missing image/extension, container
+start/readiness/OOM failure, not enough Docker or temp space, the 2-hour
+timeout, unsupported Bro peer, or a backup changing the artifact during the
+test) and is not a damaged-backup result; only real load failures are `failed`.
+The run's result payload is
 `{ kind: "restore_test", ok, status, checkedAt, historyId, sourceType, summary,
 durationMs, engine?, image?, host?, cancelled?, unavailableReason?, details }`.
 
@@ -102,12 +105,15 @@ durationMs, engine?, image?, host?, cancelled?, unavailableReason?, details }`.
   `read_only` tokens → 403; `lazybackup_instance` → 400; no successful run →
   400; another verify/repair/restore-test of the config or a repair in progress
   → 409. A running backup does not block the test (it tests the previous
-  artifact; retention/GC waits for the test), and a running test blocks a
-  backup only at its retention/GC stage.
+  artifact; retention/GC of a backup run is skipped while the test is active and
+  applied by the next run), and a running test never blocks a backup.
 - POSTs that set/change a non-empty `restoreTestImage` through a Bearer token
   require `remote_exec`; clearing it does not. `restoreTestIntervalDays`
   (`null`/0 off, 1–365) opts a backup into the scheduled job (at most one
-  restore test running globally, same 24 h failed-attempt cooldown as verify).
+  restore test running globally; only `ok` satisfies the interval and
+  `unavailable`/`failed` retry after the 24 h attempt gap). Peer destinations
+  cannot be scheduled (400 with a validation issue on `restoreTestIntervalDays`,
+  including partial PUTs).
 
 ## Retention preview
 

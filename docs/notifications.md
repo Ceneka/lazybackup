@@ -35,11 +35,13 @@ Configure how often checks run under **Settings → Data & maintenance → Dedup
 
 The failure webhook also receives `backup.restore_test_failed` when a restore
 test fails to load the backup (a real restore failure, not user cancellation
-and not an `unavailable` outcome such as no Docker or not enough temp space).
-It fires once per failing streak: a successful (or unavailable) test ends the
-streak, and repeated failures or cancelled attempts do not re-alert. The usual
-tags apply (`title: "Backup restore test failed"`, `historyId` = the restore
-test's verify run id, `errorMessage` includes the plain summary). Unavailable
+and not an `unavailable` outcome such as no Docker, a missing image/extension,
+not enough disk space, a timeout or a backup changing during the test).
+It fires once per failing streak: only a successful test ends the streak;
+repeated failures, cancellations, `unavailable` outcomes and tests interrupted
+by a restart neither alert nor break the streak. The usual tags apply
+(`title: "Backup restore test failed"`, `historyId` = the restore test's
+verify run id, `errorMessage` includes the plain summary). Unavailable
 scheduled restore tests are shown as a Status warning instead and never send
 this webhook.
 

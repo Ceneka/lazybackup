@@ -153,15 +153,20 @@ test** on the backup page, or call `POST /api/backups/:id/restore-test` / MCP
 - **PostgreSQL, MySQL and MariaDB** load the dump into a disposable container
   with `--network none`, no published ports or bind mounts, an anonymous data
   volume, a random password and an event scheduler disabled for MySQL/MariaDB.
-  The image comes from the source container when `dbClient=docker`, otherwise
-  from the dump version header (`postgres:16`, `mysql:8.0`, `mariadb:11.4`);
-  set `restoreTestImage` for PostGIS/pgvector or other variants. The load uses
-  the same verified pipeline as a real restore (`ON_ERROR_STOP`,
+  The image comes from the source container when `dbClient=docker` and the
+  test runs on the same host as that container, otherwise from the dump version
+  header (`postgres:16`, `mysql:8.0`, `mariadb:11.4`); set `restoreTestImage`
+  for PostGIS/pgvector or other variants. Before loading, the free space of the
+  Docker host's data root is checked (`2.5 ×` the estimated raw dump `+ 1 GiB`)
+  so a large restore test does not fill a production disk. The load uses the
+  same verified pipeline as a real restore (`ON_ERROR_STOP`,
   `transaction_timeout` filter, MySQL `DEFINER` stripping), then reports exact
   table/row counts (with a bounded-time approximate fallback) and checks that
   a non-empty dump actually created its tables. Empty databases are valid.
   Docker runs on the source server when it has Docker, otherwise on this host;
-  no Docker means **unavailable**, not a failed backup.
+  no Docker, a missing/unpullable image, a container that exits or is not ready,
+  an OOM-killed container, a missing extension in the image, or not enough
+  Docker disk space means **unavailable**, not a failed backup.
 - **SQLite** decompresses to a temporary file and runs `PRAGMA integrity_check`
   plus a table count.
 - **Docker volumes and packed path/Git archives** verify every tar member and
@@ -171,20 +176,28 @@ test** on the backup page, or call `POST /api/backups/:id/restore-test` / MCP
   `git fsck` and count refs.
 - **Path trees** (unpacked mirrors/prefixes) walk the complete tree, compare
   file/byte counts with the run history and completely read a bounded sample;
-  the result says exactly how many files were sampled.
+  the result says exactly how many files were sampled. Extra files (a mirror
+  keeping files deleted at the source) are noted, never failures; missing files
+  fail only when they exceed what skipped symlinks explain (and file retention
+  is off). An absent, empty or unreadable tree still fails.
 - **Never touches the real data:** the source, destination, database and volume
   are only read (or pulled to temp). Containers and temp dirs are removed on
-  success, failure, cancel and the 2-hour timeout; startup and the maintenance
-  janitor remove crash leftovers, and Docker containers carry exact labels for
-  this instance so other instances on the same host are untouched. A restore
-  test reserves its backup against repair and makes backup retention/GC wait,
-  but never aborts a backup.
-- **Errors are distinct:** a failed load is `failed` (and sends
-  `backup.restore_test_failed` once per failing streak; cancels are silent);
-  no Docker/not enough temp space/Bro Space peer artifacts are `unavailable`
-  and shown as a Status warning when scheduled. `lazybackup_instance` backups
-  are rejected with 400. A recent successful restore test also satisfies the
-  90-day restore confidence warning.
+  success, failure, cancel and the 2-hour timeout; startup (in the background)
+  and the maintenance janitor remove crash leftovers, and Docker containers
+  carry exact labels for this instance so other instances on the same host are
+  untouched. A restore test reserves its backup against repair and skips
+  retention/GC for a backup run while the test reads the destination (the next
+  run applies it), but never aborts or holds up a backup.
+- **Errors are distinct:** only a real restore failure (bad SQL, gzip, hash or
+  archive) is `failed` and sends `backup.restore_test_failed` once per failing
+  streak; cancels are silent. Environment/time/race problems are `unavailable`
+  and shown as a Status warning when scheduled: no Docker, missing image or
+  extension, container start/readiness/OOM failure, not enough Docker or temp
+  disk space, the 2-hour timeout, a backup changing the artifact mid-test, and
+  Bro Space peer artifacts (scheduling a restore test for a peer destination is
+  rejected with 400). `lazybackup_instance` backups are rejected with 400. A
+  recent successful restore test also satisfies the 90-day restore confidence
+  warning.
 
 ## History retention & disk health
 
