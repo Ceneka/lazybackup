@@ -24,6 +24,7 @@ export type BackupWebhookEvent =
   | 'backup.failed'
   | 'backup.overdue'
   | 'backup.verify_failed'
+  | 'backup.restore_test_failed'
   | 'restore.failed';
 
 export type BackupFailedPayload = {
@@ -127,6 +128,24 @@ export function buildVerifyFailedPayload(input: {
   };
 }
 
+export function buildRestoreTestFailedPayload(input: {
+  /** verify_runs id of the failed restore test. */
+  verifyId: string;
+  errorMessage: string;
+  configId?: string | null;
+  backupName?: string | null;
+  endedAt?: Date;
+}): BackupFailedPayload {
+  return {
+    event: 'backup.restore_test_failed',
+    backupName: input.backupName ?? null,
+    configId: input.configId ?? null,
+    historyId: input.verifyId,
+    errorMessage: input.errorMessage,
+    endedAt: (input.endedAt ?? new Date()).toISOString(),
+  };
+}
+
 export function buildRestoreFailedPayload(input: {
   restoreId?: string | null;
   historyId?: string | null;
@@ -165,6 +184,8 @@ export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKe
         ? 'Backup overdue'
         : payload.event === 'backup.verify_failed'
           ? 'Backup verification found problems'
+          : payload.event === 'backup.restore_test_failed'
+            ? 'Backup restore test failed'
           : payload.event === 'restore.failed'
             ? 'Restore failed'
             : 'Backup failed',

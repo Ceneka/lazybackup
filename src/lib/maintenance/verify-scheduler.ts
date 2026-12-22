@@ -28,13 +28,16 @@ export type VerifySchedulerConfig = {
   enableDedup: boolean;
   destinationKind?: string | null;
   copyOfConfigId?: string | null;
+  sourceType?: string | null;
+  /** Per-backup scheduled restore test interval in days (null/0 = off). */
+  restoreTestIntervalDays?: number | null;
   createdAt?: Date | string | null;
   /** Destination peer when destinationKind === 'peer' (capability gate). */
   destinationPeer?: { remoteFeatures?: string | null } | null;
 };
 
 export type VerifyRunSummary = {
-  kind: 'verify' | 'repair';
+  kind: 'verify' | 'repair' | 'restore_test';
   readData: boolean;
   status: string;
   startTime: Date | string;
@@ -165,6 +168,61 @@ export function planVerifyScheduler(input: VerifySchedulerPlanInput): VerifySche
   }));
 }
 
+export type RestoreTestSchedulerPlanItem = {
+  configId: string;
+  configName: string;
+};
+
+export type RestoreTestSchedulerPlanInput = {
+  configs: readonly VerifySchedulerConfig[];
+  runsByConfig: ReadonlyMap<string, readonly VerifyRunSummary[]>;
+  configsWithSuccessfulRun: ReadonlySet<string>;
+  now: Date;
+};
+
+/**
+ * Pure due planner for per-backup restore tests. A config opts in with
+ * restoreTestIntervalDays > 0; only an `ok` test satisfies the interval, while
+ * failures and `unavailable` outcomes retry after the 24 h attempt gap (same
+ * as verify); any active verify/repair/restore-test row blocks a new test.
+ * Bro Space peer destinations cannot be restore-tested and are skipped.
+ */
+export function planRestoreTestScheduler(
+  input: RestoreTestSchedulerPlanInput
+): RestoreTestSchedulerPlanItem[] {
+  const nowMs = input.now.getTime();
+  const planned: Array<RestoreTestSchedulerPlanItem & { dueSince: number }> = [];
+  for (const config of input.configs) {
+    if (!config.enabled) continue;
+    if (config.sourceType === 'lazybackup_instance') continue;
+    if ((config.destinationKind || 'local') === 'peer') continue;
+    const intervalDays = config.restoreTestIntervalDays ?? 0;
+    if (!Number.isInteger(intervalDays) || intervalDays <= 0 || intervalDays > 365) continue;
+    if (!input.configsWithSuccessfulRun.has(config.id)) continue;
+    const runs = input.runsByConfig.get(config.id) ?? [];
+    if (runs.some((run) => run.status === 'running' || run.status === 'waiting')) {
+      continue;
+    }
+    const restoreRuns = runs.filter((run) => run.kind === 'restore_test');
+    const lastAttemptMs = latestBy(restoreRuns, (run) => toMs(run.startTime));
+    if (lastAttemptMs !== null && nowMs - lastAttemptMs < VERIFY_MIN_ATTEMPT_GAP_MS) {
+      continue;
+    }
+    const finishedMs = latestBy(
+      restoreRuns.filter((run) => run.status === 'ok'),
+      finishedEndMs
+    );
+    if (finishedMs !== null && nowMs - finishedMs <= intervalDays * DAY_MS) continue;
+    planned.push({
+      configId: config.id,
+      configName: config.name,
+      dueSince: finishedMs ?? 0,
+    });
+  }
+  planned.sort((a, b) => a.dueSince - b.dueSince || a.configId.localeCompare(b.configId));
+  return planned.map(({ configId, configName }) => ({ configId, configName }));
+}
+
 export type VerifySchedulerDependencies = {
   loadConfigs: () => Promise<VerifySchedulerConfig[]>;
   loadRuns: (
@@ -174,6 +232,9 @@ export type VerifySchedulerDependencies = {
   loadIntervals: () => Promise<DedupVerifyIntervals>;
   activeJobCount: () => number | Promise<number>;
   startJob: (configId: string, readData: boolean) => Promise<'started' | 'skipped'>;
+  /** Global cap: at most one restore test at a time. */
+  activeRestoreTestCount?: () => number | Promise<number>;
+  startRestoreTestJob?: (configId: string) => Promise<'started' | 'skipped'>;
   now: () => Date;
   logError: (message: string, error?: unknown) => void;
 };
@@ -187,6 +248,8 @@ async function defaultLoadConfigs(): Promise<VerifySchedulerConfig[]> {
       enableDedup: true,
       destinationKind: true,
       copyOfConfigId: true,
+      sourceType: true,
+      restoreTestIntervalDays: true,
       createdAt: true,
     },
     with: {
@@ -252,6 +315,40 @@ function defaultDependencies(): VerifySchedulerDependencies {
       const { activeVerifyJobCount } = await import('@/lib/backup/verify-runs');
       return activeVerifyJobCount();
     },
+    activeRestoreTestCount: async () => {
+      const { activeRestoreTestJobCount } = await import('@/lib/backup/verify-runs');
+      return activeRestoreTestJobCount();
+    },
+    startRestoreTestJob: async (configId) => {
+      const {
+        VERIFY_TRIGGER_SCHEDULE,
+        VerifyJobError,
+        loadVerifyConfig,
+        startRestoreTestJob,
+      } = await import('@/lib/backup/verify-runs');
+      const config = await loadVerifyConfig(configId);
+      if (!config) return 'skipped';
+      if (!config.enabled) return 'skipped';
+      if (config.sourceType === 'lazybackup_instance') return 'skipped';
+      if ((config.destinationKind || 'local') === 'peer') return 'skipped';
+      if (
+        !Number.isInteger(config.restoreTestIntervalDays ?? 0) ||
+        (config.restoreTestIntervalDays ?? 0) <= 0
+      ) {
+        return 'skipped';
+      }
+      try {
+        const job = await startRestoreTestJob({
+          config,
+          triggeredBy: VERIFY_TRIGGER_SCHEDULE,
+        });
+        void job.done.catch(() => {});
+        return 'started';
+      } catch (error) {
+        if (error instanceof VerifyJobError) return 'skipped';
+        throw error;
+      }
+    },
     startJob: async (configId, readData) => {
       const {
         DedupVerifyUnsupportedError,
@@ -309,22 +406,28 @@ export async function runVerifySchedulerTick(
 
   try {
     const intervals = await deps.loadIntervals();
-    if (intervals.quickDays <= 0 && intervals.deepDays <= 0) {
-      return { started: 0, skippedCapacity: 0 };
-    }
+    const verifySchedulingOn = intervals.quickDays > 0 || intervals.deepDays > 0;
     const configs = await deps.loadConfigs();
     const configIds = configs.map((config) => config.id);
     const [runsByConfig, successful] = await Promise.all([
       deps.loadRuns(configIds),
       deps.loadSuccessfulConfigIds(configIds),
     ]);
-    const plan = planVerifyScheduler({
+    const plan = verifySchedulingOn
+      ? planVerifyScheduler({
+          configs,
+          runsByConfig,
+          configsWithSuccessfulRun: successful,
+          now: deps.now(),
+          quickIntervalDays: intervals.quickDays,
+          deepIntervalDays: intervals.deepDays,
+        })
+      : [];
+    const restorePlan = planRestoreTestScheduler({
       configs,
       runsByConfig,
       configsWithSuccessfulRun: successful,
       now: deps.now(),
-      quickIntervalDays: intervals.quickDays,
-      deepIntervalDays: intervals.deepDays,
     });
 
     let started = 0;
@@ -343,6 +446,30 @@ export async function runVerifySchedulerTick(
           `Scheduled verification of "${item.configName}" failed to start:`,
           error
         );
+      }
+    }
+
+    // Restore tests: at most one at a time; one start per tick.
+    if (restorePlan.length > 20) restorePlan.length = 20;
+    if (restorePlan.length > 0 && deps.startRestoreTestJob) {
+      const activeRestore = deps.activeRestoreTestCount
+        ? await deps.activeRestoreTestCount()
+        : 0;
+      if (activeRestore === 0) {
+        for (const item of restorePlan) {
+          try {
+            const result = await deps.startRestoreTestJob(item.configId);
+            if (result === 'started') {
+              started += 1;
+              break;
+            }
+          } catch (error) {
+            deps.logError(
+              `Scheduled restore test of "${item.configName}" failed to start:`,
+              error
+            );
+          }
+        }
       }
     }
     return { started, skippedCapacity };

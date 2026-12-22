@@ -57,6 +57,7 @@ import {
 } from '@/lib/backup/path-stream-restore';
 import { streamFileToCommandInput, streamFileToRemoteCommand } from '@/lib/ssh/stream-command';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
+import { extractTarGzArchive } from './tar-extract';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
 import { landGitMirrorDedup } from '@/lib/backup/git-dedup-source';
@@ -604,7 +605,7 @@ function parseHistoryRestoreSnapshot(value: string | null | undefined): RestoreC
   return parseRestoreSnapshot(value);
 }
 
-function assertHistoryArtifactRestorable(entry: {
+export function assertHistoryArtifactRestorable(entry: {
   artifactRemoved?: boolean | null;
   artifactRemovedReason?: string | null;
 }): void {
@@ -4728,52 +4729,6 @@ export function looksLikePathArchiveName(name: string): boolean {
     lower.endsWith('.tgz') ||
     lower.endsWith('.age')
   );
-}
-
-async function extractTarGzArchive(
-  archivePath: string,
-  signal?: AbortSignal
-): Promise<{ treePath: string; tempDir: string }> {
-  signal?.throwIfAborted();
-  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-path-extract-'));
-  try {
-    signal?.throwIfAborted();
-    const externalSymlinks = await assertSafeTarGzArchive(archivePath, {
-      allowExternalSymlinks: true,
-      signal,
-    });
-    signal?.throwIfAborted();
-    await execFileAsync(
-      'tar',
-      ['-xzf', archivePath, '-C', tempDir],
-      {
-        maxBuffer: 10 * 1024 * 1024,
-        ...(signal ? { signal } : {}),
-      }
-    );
-    // Drop symlinks that point outside the extracted tree (same data-loss semantics as
-    // rsync --safe-links on plain path backups, but without failing the whole restore).
-    for (const member of externalSymlinks) {
-      const name = member.name.replace(/^\.\//, '').replace(/\/+$/, '');
-      if (!name || name === '.') continue;
-      const target = path.join(tempDir, name);
-      const stat = await fs.lstat(target).catch(() => null);
-      if (stat?.isSymbolicLink()) {
-        console.warn(
-          `Skipping external symlink during restore: ${name} -> ${member.linkTarget}`
-        );
-        await fs.rm(target, { force: true });
-      }
-    }
-  } catch (error) {
-    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
-    throw error;
-  }
-  const entries = await fs.readdir(tempDir);
-  if (entries.length === 1) {
-    return { treePath: path.join(tempDir, entries[0]!), tempDir };
-  }
-  return { treePath: tempDir, tempDir };
 }
 
 /**

@@ -156,6 +156,10 @@ export const backupConfigs = sqliteTable('backup_configs', {
   bandwidthLimitKbps: integer('bandwidth_limit_kbps'),
   /** Optional wall-clock limit in minutes; NULL = no limit. Aborts a hung run. */
   runTimeoutMinutes: integer('run_timeout_minutes'),
+  /** Scheduled restore test interval in days (NULL/0 = off; 1–365). */
+  restoreTestIntervalDays: integer('restore_test_interval_days'),
+  /** Optional Docker image used for restore-test database containers. */
+  restoreTestImage: text('restore_test_image'),
   enableVersioning: integer('enable_versioning', { mode: 'boolean' }).notNull().default(false),
   versionsToKeep: integer('versions_to_keep').default(5),
   /**
@@ -283,12 +287,18 @@ export const verifyRuns = sqliteTable('verify_runs', {
   configId: text('config_id')
     .notNull()
     .references(() => backupConfigs.id, { onDelete: 'cascade' }),
-  kind: text('kind', { enum: ['verify', 'repair'] }).notNull(),
+  /**
+   * `verify` (dedup storage integrity), `repair` or `restore_test` (restore a
+   * backup into a disposable target and check it loads).
+   */
+  kind: text('kind', { enum: ['verify', 'repair', 'restore_test'] }).notNull(),
   readData: integer('read_data', { mode: 'boolean' }).notNull().default(false),
   startTime: integer('start_time', { mode: 'timestamp' }).notNull(),
   endTime: integer('end_time', { mode: 'timestamp' }),
   status: text('status', {
-    enum: ['running', 'waiting', 'ok', 'problems', 'failed'],
+    // `unavailable`: restore test could not run here (no Docker / no temp
+    // space / unsupported destination). Not a damaged backup.
+    enum: ['running', 'waiting', 'ok', 'problems', 'failed', 'unavailable'],
   }).notNull(),
   /** JSON result: verify payload, or `{ repair, verify }` for repairs. */
   result: text('result'),

@@ -410,3 +410,75 @@ describe('buildStatusChecks', () => {
     expect(tmp?.severity).toBe('critical');
   });
 });
+
+describe('buildStatusChecks - restore tests', () => {
+  test('a recent successful restore test satisfies the 90-day restore confidence check', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        restores: { lastSuccessAgeDays: null },
+        restoreTests: {
+          scheduledConfigs: 1,
+          failedConfigs: [],
+          unavailableConfigs: [],
+          lastSuccessAgeDays: 5,
+        },
+      })
+    );
+    expect(checks.some((c) => c.id === 'restore-untested')).toBe(false);
+    const ok = checks.find((c) => c.id === 'restore-tested');
+    expect(ok?.severity).toBe('ok');
+    expect(ok?.detail).toContain('restore test');
+    expect(checks.some((c) => c.id === 'restore-test-ok')).toBe(true);
+  });
+
+  test('a recent restore test also satisfies a stale manual restore', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        restores: { lastSuccessAgeDays: 120 },
+        restoreTests: {
+          scheduledConfigs: 1,
+          failedConfigs: [],
+          unavailableConfigs: [],
+          lastSuccessAgeDays: 3,
+        },
+      })
+    );
+    expect(checks.some((c) => c.id === 'restore-stale')).toBe(false);
+    expect(checks.find((c) => c.id === 'restore-tested')?.severity).toBe('ok');
+  });
+
+  test('warns about failed and unavailable restore tests for scheduled backups', () => {
+    const failedChecks = buildStatusChecks(
+      baseSnapshot({
+        restoreTests: {
+          scheduledConfigs: 1,
+          failedConfigs: [{ id: 'cfg-1', name: 'Nightly DB', summary: 'Restore test failed: boom' }],
+          unavailableConfigs: [],
+          lastSuccessAgeDays: null,
+        },
+      })
+    );
+    const failed = failedChecks.find((c) => c.id === 'restore-test-failed');
+    expect(failed?.severity).toBe('warn');
+    expect(failed?.detail).toContain('Nightly DB');
+    expect(failed?.detail).toContain('boom');
+    expect(failed?.href).toBe('/backups/cfg-1');
+
+    const unavailableChecks = buildStatusChecks(
+      baseSnapshot({
+        restoreTests: {
+          scheduledConfigs: 1,
+          failedConfigs: [],
+          unavailableConfigs: [
+            { id: 'cfg-2', name: 'Weekly DB', reason: 'No Docker engine is available' },
+          ],
+          lastSuccessAgeDays: null,
+        },
+      })
+    );
+    const unavailable = unavailableChecks.find((c) => c.id === 'restore-test-unavailable');
+    expect(unavailable?.severity).toBe('warn');
+    expect(unavailable?.detail).toContain('Weekly DB');
+    expect(unavailable?.detail).toContain('No Docker engine');
+  });
+});

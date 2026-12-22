@@ -684,6 +684,11 @@ export function backupToFormData(backup: Backup): BackupFormData {
     bandwidthLimitMbps: formatBandwidthLimitInput(backup.bandwidthLimitKbps),
     runTimeoutMinutes:
       backup.runTimeoutMinutes != null ? String(backup.runTimeoutMinutes) : "",
+    restoreTestIntervalDays:
+      backup.restoreTestIntervalDays != null
+        ? String(backup.restoreTestIntervalDays)
+        : "",
+    restoreTestImage: backup.restoreTestImage || "",
     // Peer destinations must keep old runs restorable: versioning is forced on.
     enableVersioning: Boolean(backup.enableVersioning) || backup.destinationKind === "peer",
     versionsToKeep: backup.versionsToKeep ?? 5,
@@ -1242,6 +1247,10 @@ export function BackupConfigForm({
         return "bandwidthLimit"
       case "runTimeoutMinutes":
         return "runTimeoutMinutes"
+      case "restoreTestIntervalDays":
+        return "restoreTestIntervalDays"
+      case "restoreTestImage":
+        return "restoreTestImage"
       default:
         return null
     }
@@ -1285,6 +1294,8 @@ export function BackupConfigForm({
       versionsToKeep: "Versions to keep",
       bandwidthLimitKbps: "Bandwidth limit",
       runTimeoutMinutes: "Run time limit",
+      restoreTestIntervalDays: "Restore test interval",
+      restoreTestImage: "Restore test image",
       versionRetentionMode: "Version retention",
       gfsKeepDaily: "Daily versions",
       gfsKeepWeekly: "Weekly versions",
@@ -3212,6 +3223,64 @@ export function BackupConfigForm({
             retrying until SSH keepalives give up (about 3 minutes of silence).
           </p>
         </div>
+
+        {formData.sourceType !== "lazybackup_instance" &&
+          formData.destinationKind !== "peer" && (
+        <div className="space-y-1 rounded-md border p-3">
+          <div className="text-sm font-medium">Restore test</div>
+          <p className="text-xs text-muted-foreground">
+            Optionally restore the latest successful run into a disposable target on a
+            schedule and check that it actually loads. Never writes to the source,
+            destination, database or volume.
+          </p>
+          <div className="grid gap-3 sm:grid-cols-[minmax(0,12rem)_minmax(0,1fr)]">
+            <div className="space-y-1">
+              <label htmlFor="restoreTestIntervalDays" className="block text-sm font-medium">
+                Every
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id="restoreTestIntervalDays"
+                  type="number"
+                  min={0}
+                  max={365}
+                  step="1"
+                  className={`${inputClass} sm:w-24`}
+                  placeholder="Off"
+                  value={formData.restoreTestIntervalDays}
+                  onChange={(e) => updateField("restoreTestIntervalDays", e.target.value)}
+                  aria-invalid={Boolean(fieldError("restoreTestIntervalDays"))}
+                />
+                <span className="text-sm text-muted-foreground">days</span>
+              </div>
+              <FieldError message={fieldError("restoreTestIntervalDays")} />
+              <p className="text-xs text-muted-foreground">Empty or 0 = off.</p>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="restoreTestImage" className="block text-sm font-medium">
+                Restore test image <span className="font-normal text-muted-foreground">(optional)</span>
+              </label>
+              <input
+                id="restoreTestImage"
+                type="text"
+                className={inputClass}
+                placeholder="e.g. postgis/postgis:16-3.4"
+                value={formData.restoreTestImage}
+                onChange={(e) => updateField("restoreTestImage", e.target.value)}
+                spellCheck={false}
+                autoCapitalize="off"
+                aria-invalid={Boolean(fieldError("restoreTestImage"))}
+              />
+              <FieldError message={fieldError("restoreTestImage")} />
+              <p className="text-xs text-muted-foreground">
+                Database dumps load into a disposable Docker container. By default the
+                source container image or the version in the dump header is used; set an
+                image here for extensions (PostGIS, pgvector) or a MariaDB/MySQL variant.
+              </p>
+            </div>
+          </div>
+        </div>
+        )}
       </div>
 
       <div className="flex justify-end gap-2 pt-2">
@@ -3258,6 +3327,11 @@ export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
     bandwidthLimitMbps: formatBandwidthLimitInput(parent.bandwidthLimitKbps),
     runTimeoutMinutes:
       parent.runTimeoutMinutes != null ? String(parent.runTimeoutMinutes) : "",
+    restoreTestIntervalDays:
+      parent.restoreTestIntervalDays != null
+        ? String(parent.restoreTestIntervalDays)
+        : "",
+    restoreTestImage: parent.restoreTestImage || "",
     enableVersioning: Boolean(parent.enableVersioning),
     versionsToKeep: parent.versionsToKeep ?? 5,
     versionRetentionMode: parent.versionRetentionMode === "gfs" ? "gfs" : "count",
@@ -3305,6 +3379,8 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     preserveMetadata: false,
     bandwidthLimitMbps: "",
     runTimeoutMinutes: "",
+    restoreTestIntervalDays: "",
+    restoreTestImage: "",
     enableVersioning: false,
     versionsToKeep: 5,
     versionRetentionMode: "count",

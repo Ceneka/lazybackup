@@ -487,11 +487,12 @@ async function pruneVerifyRuns(database: MaintenanceDatabase): Promise<number> {
       id: verifyRuns.id,
       configId: verifyRuns.configId,
       kind: verifyRuns.kind,
+      status: verifyRuns.status,
       readData: verifyRuns.readData,
       startTime: verifyRuns.startTime,
     })
     .from(verifyRuns)
-    .where(inArray(verifyRuns.status, ['ok', 'problems', 'failed']));
+    .where(inArray(verifyRuns.status, ['ok', 'problems', 'failed', 'unavailable']));
 
   const byConfig = new Map<string, typeof rows>();
   for (const row of rows) {
@@ -515,6 +516,13 @@ async function pruneVerifyRuns(database: MaintenanceDatabase): Promise<number> {
     if (latestVerify) protectedIds.add(latestVerify.id);
     const latestDeep = list.find((row) => row.kind === 'verify' && row.readData);
     if (latestDeep) protectedIds.add(latestDeep.id);
+    // Keep the latest restore test and the latest successful restore test.
+    const latestRestoreTest = list.find((row) => row.kind === 'restore_test');
+    if (latestRestoreTest) protectedIds.add(latestRestoreTest.id);
+    const latestRestoreTestOk = list.find(
+      (row) => row.kind === 'restore_test' && row.status === 'ok'
+    );
+    if (latestRestoreTestOk) protectedIds.add(latestRestoreTestOk.id);
     for (const row of list) {
       if (!protectedIds.has(row.id)) toDelete.push(row.id);
     }
@@ -612,6 +620,33 @@ export async function runMaintenancePass(
   } catch (error) {
     console.warn('Maintenance: dedup index cache cleanup failed:', error);
   }
+  // Crash leftovers: stale lazybackup-* temp dirs and containers labeled for
+  // this instance's restore tests. Both are best-effort and never fail a pass.
+  // Injected test databases skip the filesystem/Docker cleanup (they need the
+  // real app environment / are noise in unit tests).
+  if (options.database === undefined) {
+    try {
+      const { cleanupLocalRestoreTestContainers } = await import(
+        '@/lib/backup/restore-test/command'
+      );
+      const removed = await cleanupLocalRestoreTestContainers();
+      if (removed > 0) {
+        console.log(`Maintenance: removed ${removed} stale restore-test container(s)`);
+      }
+    } catch (error) {
+      console.warn('Maintenance: restore-test container cleanup failed:', error);
+    }
+    try {
+      const { sweepStaleAppTemps } = await import('@/lib/maintenance/temp-sweep');
+      const swept = await sweepStaleAppTemps();
+      if (swept.tempDirsRemoved > 0) {
+        console.log(`Maintenance: removed ${swept.tempDirsRemoved} stale temp dir(s)`);
+      }
+    } catch (error) {
+      console.warn('Maintenance: temp sweep failed:', error);
+    }
+  }
+
   let deletedArchiveIndexes = 0;
   try {
     const liveHistory = await database

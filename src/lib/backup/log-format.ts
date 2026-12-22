@@ -119,6 +119,50 @@ export function buildFileRetentionLog(deletedFiles: string[]): string {
   ].join('\n');
 }
 
+export type BackupSkippedSymlinks = {
+  source: 'rsync' | 's3' | null;
+  count: number;
+  /** Byte length of the skipped symlink targets (rsync counts them in Total file size). */
+  targetBytes: number;
+  /** How many `- name -> target` detail lines were found in the log. */
+  detailLines: number;
+};
+
+/**
+ * Parse the warning block `combineBackupLog` adds for symlinks omitted during
+ * a path backup:
+ *   WARNING: rsync skipped N symlink(s) that point outside the backed-up tree (--safe-links):
+ *   - name -> target
+ * or the S3 warning (`N symlink(s) were not uploaded ...`).
+ */
+export function parseBackupSkippedSymlinks(
+  logOutput: string | null | undefined
+): BackupSkippedSymlinks {
+  const text = logOutput ?? '';
+  const rsync = /WARNING: rsync skipped (\d+) symlink\(s\)[^\n]*\n?/.exec(text);
+  if (rsync) {
+    const count = Number(rsync[1]);
+    const after = text.slice(rsync.index + rsync[0].length);
+    let targetBytes = 0;
+    let detailLines = 0;
+    for (const line of after.split(/\r?\n/)) {
+      if (!line.startsWith('- ')) break;
+      detailLines += 1;
+      const entry = line.slice(2);
+      const arrow = entry.lastIndexOf(' -> ');
+      if (arrow !== -1) {
+        targetBytes += Buffer.byteLength(entry.slice(arrow + 4), 'utf8');
+      }
+    }
+    return { source: 'rsync', count, targetBytes, detailLines };
+  }
+  const s3 = /WARNING: (\d+) symlink\(s\) were not uploaded/.exec(text);
+  if (s3) {
+    return { source: 's3', count: Number(s3[1]), targetBytes: 0, detailLines: 0 };
+  }
+  return { source: null, count: 0, targetBytes: 0, detailLines: 0 };
+}
+
 export type UnsafeSymlinkWarning = { name: string; target: string };
 
 /**

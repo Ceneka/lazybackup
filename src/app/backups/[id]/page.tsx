@@ -26,6 +26,7 @@ import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
 import type { ArtifactDamage } from "@/lib/backup/artifact-damage"
 import { ArtifactDamageBadge } from "@/components/artifact-damage-badge"
 import { DedupVerifyButton } from "@/components/dedup-verify-dialog"
+import { RestoreTestButton } from "@/components/restore-test-dialog"
 import { isDedupVerifyDestinationSupported } from "@/lib/dedup-verify-view"
 import {
   deliveryErrorFor,
@@ -778,6 +779,15 @@ export default function BackupDetailPage() {
                     <DetailField label="Bandwidth limit">
                       {formatBandwidthLimit(backup.bandwidthLimitKbps)}
                     </DetailField>
+                    <DetailField label="Restore test">
+                      <span className="text-sm">
+                        {backup.restoreTestIntervalDays &&
+                        backup.restoreTestIntervalDays > 0
+                          ? `Every ${backup.restoreTestIntervalDays} day${backup.restoreTestIntervalDays === 1 ? "" : "s"}`
+                          : "Off"}
+                        {backup.restoreTestImage ? ` · image ${backup.restoreTestImage}` : ""}
+                      </span>
+                    </DetailField>
                     {backup && destinationKindOf(backup) === "peer" ? (
                       <DetailField label="Last delivery">
                         {latestRun ? (
@@ -890,6 +900,14 @@ export default function BackupDetailPage() {
                     <DedupVerifyButton
                       backupId={backup.id}
                       destinationKind={backup.destinationKind}
+                    />
+                  ) : null}
+
+                  {backup.sourceType !== "lazybackup_instance" ? (
+                    <RestoreTestButton
+                      backupId={backup.id}
+                      intervalDays={backup.restoreTestIntervalDays ?? null}
+                      image={backup.restoreTestImage ?? null}
                     />
                   ) : null}
 

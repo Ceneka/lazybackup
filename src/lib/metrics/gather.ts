@@ -53,6 +53,7 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
     timeZone,
     latestVerifyStatuses,
     lastVerifyOk,
+    latestRestoreTestOkRows,
   ] = await Promise.all([
     db
       .select({
@@ -124,7 +125,12 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
             )`.as('rank'),
           })
           .from(verifyRuns)
-          .where(inArray(verifyRuns.status, ['ok', 'problems']))
+          .where(
+            and(
+              eq(verifyRuns.kind, 'verify'),
+              inArray(verifyRuns.status, ['ok', 'problems'])
+            )
+          )
       )
       return db
         .with(ranked)
@@ -139,7 +145,39 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
       .where(and(eq(verifyRuns.kind, 'verify'), eq(verifyRuns.status, 'ok')))
       .orderBy(desc(verifyRuns.startTime), desc(sql`rowid`))
       .limit(1),
+    // Most recent successful restore test per config.
+    (async () => {
+      const ranked = db.$with('metrics_restore_test').as(
+        db
+          .select({
+            configId: verifyRuns.configId,
+            startTime: verifyRuns.startTime,
+            rank: sql<number>`row_number() over (
+              partition by ${verifyRuns.configId}
+              order by ${verifyRuns.startTime} desc, rowid desc
+            )`.as('rank'),
+          })
+          .from(verifyRuns)
+          .where(
+            and(
+              eq(verifyRuns.kind, 'restore_test'),
+              eq(verifyRuns.status, 'ok')
+            )
+          )
+      )
+      return db
+        .with(ranked)
+        .select({ configId: ranked.configId, startTime: ranked.startTime })
+        .from(ranked)
+        .where(eq(ranked.rank, 1))
+    })(),
   ])
+  const restoreTestOkByConfig = new Map(
+    latestRestoreTestOkRows.map((row) => [
+      row.configId,
+      row.startTime.getTime(),
+    ])
+  )
 
   const rowsByConfig = new Map<string, HistoryRow[]>()
   for (const row of rankedRows) {
@@ -179,6 +217,7 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
       lastSuccessAtMs: latestSuccess
         ? latestSuccess.startTime.getTime()
         : null,
+      lastRestoreTestSuccessAtMs: restoreTestOkByConfig.get(config.id) ?? null,
       lastDurationSeconds: latestFinished
         ? secondsBetween(latestFinished.startTime, latestFinished.endTime)
         : null,

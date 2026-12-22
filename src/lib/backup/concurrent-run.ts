@@ -5,7 +5,7 @@ import {
   DEFAULT_STALE_RUNNING_MS,
   type RunningHistoryLike,
 } from './stale-running';
-import { RestoreConflictError } from './restore-errors';
+import { RestoreError, RestoreConflictError } from './restore-errors';
 
 function toMillis(value: Date | string | number): number {
   if (value instanceof Date) return value.getTime();
@@ -152,6 +152,7 @@ type GlobalWithConcurrentRunLocks = typeof globalThis & {
   __lazybackupBackupStartQueues?: Map<string, Promise<void>>;
   __lazybackupActiveRestores?: Map<string, ActiveRestore>;
   __lazybackupActiveStoreRepairs?: Map<string, ActiveStoreRepair>;
+  __lazybackupActiveRestoreTests?: Map<string, ActiveRestoreTest>;
 };
 const concurrentRunGlobal = globalThis as GlobalWithConcurrentRunLocks;
 const startQueues: Map<string, Promise<void>> =
@@ -163,6 +164,69 @@ const activeRestores: Map<string, ActiveRestore> =
 const activeStoreRepairs: Map<string, ActiveStoreRepair> =
   concurrentRunGlobal.__lazybackupActiveStoreRepairs ??
   (concurrentRunGlobal.__lazybackupActiveStoreRepairs = new Map<string, ActiveStoreRepair>());
+const activeRestoreTests: Map<string, ActiveRestoreTest> =
+  concurrentRunGlobal.__lazybackupActiveRestoreTests ??
+  (concurrentRunGlobal.__lazybackupActiveRestoreTests = new Map<string, ActiveRestoreTest>());
+
+export type ActiveRestoreTest = {
+  configId: string;
+  /** verify_runs id of the restore-test job. */
+  testId: string;
+  startedAt: number;
+  token: symbol;
+};
+
+/**
+ * A restore test reserves a config against repair (backup retention/GC is
+ * skipped for that run) but never blocks a backup from starting: a scheduled
+ * run must not be lost because a test is reading the previous artifact.
+ */
+export class RestoreTestRunningError extends RestoreError {
+  readonly testId: string;
+
+  constructor(testId: string) {
+    super(`A restore test of this backup is running (${testId}); try again when it finishes`, {
+      statusCode: 409,
+      code: 'conflict',
+    });
+    this.name = 'RestoreTestRunningError';
+    this.testId = testId;
+  }
+}
+
+/** Reserve a restore-test slot for a config (exclusive with repair). */
+export async function beginRestoreTest(
+  configId: string,
+  testId?: string
+): Promise<() => void> {
+  const existing = activeRestoreTests.get(configId);
+  if (existing) throw new RestoreTestRunningError(existing.testId);
+  const activeRepair = activeStoreRepairs.get(configId);
+  if (activeRepair) throw new StoreRepairRunningError(activeRepair.repairId);
+
+  const token = Symbol(configId);
+  const entry: ActiveRestoreTest = {
+    configId,
+    testId: testId ?? crypto.randomUUID(),
+    startedAt: Date.now(),
+    token,
+  };
+  activeRestoreTests.set(configId, entry);
+  return () => {
+    if (activeRestoreTests.get(configId)?.token === token) {
+      activeRestoreTests.delete(configId);
+    }
+  };
+}
+
+export function isRestoreTestActive(configId: string): boolean {
+  return activeRestoreTests.has(configId);
+}
+
+export function getActiveRestoreTest(configId: string): ActiveRestoreTest | null {
+  return activeRestoreTests.get(configId) ?? null;
+}
+
 
 export type ActiveStoreRepair = {
   configId: string;
@@ -371,6 +435,10 @@ export async function beginStoreRepair(
   if (existing) {
     throw new StoreRepairRunningError(existing.repairId);
   }
+  const activeTest = activeRestoreTests.get(configId);
+  if (activeTest) {
+    throw new RestoreTestRunningError(activeTest.testId);
+  }
 
   const token = Symbol(configId);
   const entry: ActiveStoreRepair = {
@@ -429,4 +497,5 @@ export async function beginStoreRepair(
 export function resetRestoreLocksForTests(): void {
   activeRestores.clear();
   activeStoreRepairs.clear();
+  activeRestoreTests.clear();
 }

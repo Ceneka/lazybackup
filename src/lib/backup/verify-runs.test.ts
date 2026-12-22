@@ -773,6 +773,71 @@ describe('repair jobs and exclusivity', () => {
   });
 });
 
+describe('latestKnownDamage after a repair', () => {
+  test('uses the verify result of a repair OK instead of an older damaged verify', async () => {
+    const configId = await insertConfig();
+    await seedHealthyStore(configId);
+    const config = await testDb.query.backupConfigs.findFirst({
+      where: eq(backupConfigs.id, configId),
+    });
+    const packId = 'a'.repeat(64);
+    await testDb.insert(verifyRuns).values({
+      id: nextId('verify-old'),
+      configId,
+      kind: 'verify',
+      readData: true,
+      startTime: new Date(Date.now() - 120_000),
+      endTime: new Date(Date.now() - 120_000),
+      status: 'problems',
+      result: JSON.stringify({
+        ok: false,
+        readData: true,
+        issues: [
+          {
+            severity: 'error',
+            code: 'pack-corrupt',
+            message: 'pack is corrupt',
+            object: packId,
+          },
+        ],
+        errorCount: 1,
+        warningCount: 0,
+        damage: {
+          packs: [packId],
+          indexes: [],
+          manifests: [],
+          truncated: false,
+        },
+      }),
+    });
+    await testDb.insert(verifyRuns).values({
+      id: nextId('repair-ok'),
+      configId,
+      kind: 'repair',
+      readData: false,
+      startTime: new Date(Date.now() - 60_000),
+      endTime: new Date(Date.now() - 60_000),
+      status: 'ok',
+      result: JSON.stringify({
+        repair: { checkedPacks: 1 },
+        verify: {
+          ok: true,
+          readData: false,
+          issues: [],
+          errorCount: 0,
+          warningCount: 0,
+          damage: { packs: [], indexes: [], manifests: [], truncated: false },
+        },
+      }),
+    });
+    const error = await startRepairJob({
+      config: config as never,
+      triggeredBy: 'session',
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(RepairNotAvailableError);
+  });
+});
+
 describe('after-run verification trigger', () => {
   test('starts a quick verify only when rows are damaged and clears them once healed', async () => {
     const configId = await insertConfig();

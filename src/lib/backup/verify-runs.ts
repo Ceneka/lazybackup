@@ -24,12 +24,22 @@ import {
 } from '@/lib/dedup';
 import { requireDecryptIdentities, requireEncryptRecipients } from '@/lib/crypto/keys';
 import {
+  INTERRUPTED_VERIFY_MESSAGE,
+  notifyRestoreTestFailure,
   notifyStaleScheduledVerificationFailure,
   notifyVerifyProblems,
   extractVerifyPayload,
 } from '@/lib/notify/verify-alert';
-import { and, desc, eq, gt, gte, inArray, isNotNull, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, gte, inArray, isNotNull, ne, or, sql } from 'drizzle-orm';
 import type { ExpectedManifestMap } from './dedup-verify';
+import { classifyRestoreTestInfrastructureError } from './restore-test/errors';
+import type { RestoreTestResultPayload } from './restore-test/types';
+import {
+  isRestoreTestResult,
+  RestoreTestRequestError,
+  RestoreTestUnavailableError,
+} from './restore-test/types';
+import type { runRestoreTest } from './restore-test/runner';
 import {
   openVerifyStore,
   prepareDedupVerify,
@@ -54,7 +64,11 @@ import {
   loadPeerChecksForRun,
   type NewPeerCheck,
 } from '@/lib/peer/checks';
-import { beginStoreRepair, findActiveRunningEntry } from './concurrent-run';
+import {
+  beginRestoreTest,
+  beginStoreRepair,
+  findActiveRunningEntry,
+} from './concurrent-run';
 import { capLogOutput, LOG_OUTPUT_MAX_CHARS } from './log-cap';
 import {
   BackupCancelledError,
@@ -71,9 +85,10 @@ export const VERIFY_TRIGGER_SESSION = 'session';
 export const VERIFY_TRIGGER_MCP = 'mcp';
 export const VERIFY_TRIGGER_SCHEDULE = 'schedule';
 export const VERIFY_TRIGGER_AFTER_RUN = 'after-run';
+export const RESTORE_TEST_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+export const RESTORE_TEST_TIMEOUT_MESSAGE = 'Restore test exceeded its time limit of 2 hours';
 
-export const INTERRUPTED_VERIFY_MESSAGE =
-  'Interrupted: LazyBackup restarted while this verification was in progress.';
+export { INTERRUPTED_VERIFY_MESSAGE };
 export const VERIFY_KEPT_RUNNING_MESSAGE =
   'Verification failed: the backup kept running during the check.';
 export const MAX_CONCURRENT_VERIFY_JOBS = 2;
@@ -97,9 +112,10 @@ export type RepairResultPayload = {
 };
 
 export type VerifyRunResult = VerifyResultPayload | RepairResultPayload;
+export type StoredVerifyResult = VerifyRunResult | RestoreTestResultPayload;
 
 export type VerifyRunView = Omit<VerifyRunRow, 'result'> & {
-  result: VerifyRunResult | null;
+  result: StoredVerifyResult | null;
   progress?: DedupVerifyProgress | null;
   livePhase?: string | null;
   liveLog?: boolean;
@@ -195,6 +211,7 @@ type VerifyJobEntry = {
   phase: string | null;
   log: string;
   releaseRepair?: () => void;
+  releaseRestoreTest?: () => void;
 };
 
 type GlobalWithVerifyJobs = typeof globalThis & {
@@ -257,6 +274,15 @@ export function activeVerifyJobCount(): number {
   return jobRegistry().size;
 }
 
+/** Active restore-test jobs in this process (scheduler cap: one at a time). */
+export function activeRestoreTestJobCount(): number {
+  let count = 0;
+  for (const entry of jobRegistry().values()) {
+    if (entry.kind === 'restore_test') count += 1;
+  }
+  return count;
+}
+
 /** Test helper: abort and drop every in-process job registration. */
 export function resetVerifyJobsForTests(): void {
   for (const entry of jobRegistry().values()) {
@@ -286,6 +312,9 @@ export type LoadVerifyConfigRow = VerifyConfig & {
   id: string;
   name: string;
   enabled: boolean;
+  sourceType?: string | null;
+  restoreTestIntervalDays?: number | null;
+  restoreTestImage?: string | null;
 };
 
 /** Load a backup config with the destination relations verification needs. */
@@ -386,12 +415,12 @@ function toVerifyResultPayload(response: BackupDedupVerifyResponse): VerifyResul
   };
 }
 
-export function parseStoredVerifyResult(raw: string | null | undefined): VerifyRunResult | null {
+export function parseStoredVerifyResult(raw: string | null | undefined): StoredVerifyResult | null {
   if (!raw?.trim()) return null;
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return parsed as VerifyRunResult;
+    return parsed as StoredVerifyResult;
   } catch {
     return null;
   }
@@ -424,7 +453,7 @@ async function finishVerifyRunRow(
   outcome: {
     status: VerifyRunStatus;
     errorMessage?: string | null;
-    result?: VerifyRunResult | null;
+    result?: StoredVerifyResult | null;
     logOutput?: string | null;
     endTime: Date;
   }
@@ -525,7 +554,7 @@ async function syncArtifactDamage(options: {
 type JobOutcome = {
   status: VerifyRunStatus;
   errorMessage: string | null;
-  result: VerifyRunResult | null;
+  result: StoredVerifyResult | null;
   mapping: ExpectedManifestMap | null;
   /** False when known damage could not be fully re-read, so markers stay. */
   canClearDamaged?: boolean;
@@ -942,6 +971,7 @@ async function executeRepairJob(
 
 function fallbackResultPayload(outcome: JobOutcome): VerifyResultPayload | null {
   if (!outcome.result) return null;
+  if (isRestoreTestResult(outcome.result)) return null;
   if ('verify' in outcome.result) return outcome.result.verify;
   return outcome.result;
 }
@@ -1003,7 +1033,7 @@ async function runJobAndCleanup(
     );
 
     const payload = fallbackResultPayload(outcome);
-    if (payload && outcome.mapping) {
+    if (entry.kind !== 'restore_test' && payload && outcome.mapping) {
       try {
         await syncArtifactDamage({
           configId: entry.configId,
@@ -1018,37 +1048,57 @@ async function runJobAndCleanup(
       }
     }
 
-    try {
-      await notifyVerifyProblems({
-        verifyRunId: entry.id,
-        configId: entry.configId,
-        configName: config.name ?? null,
-        readData: entry.readData,
-        status: outcome.status,
-        result: outcome.result,
-        endedAt: outcome.endTime,
-      });
-    } catch (error) {
-      console.warn('Failed to notify verification problems:', error);
-    }
-    if (entry.kind === 'verify' && outcome.status === 'failed') {
+    if (entry.kind === 'restore_test') {
       try {
-        await notifyStaleScheduledVerificationFailure({
+        const restoreResult =
+          outcome.result && isRestoreTestResult(outcome.result)
+            ? outcome.result
+            : null;
+        await notifyRestoreTestFailure({
           verifyRunId: entry.id,
           configId: entry.configId,
           configName: config.name ?? null,
-          kind: entry.kind,
-          readData: entry.readData,
-          triggeredBy: entry.triggeredBy,
           status: outcome.status,
+          result: outcome.result,
           errorMessage: outcome.errorMessage,
+          cancelled: restoreResult?.cancelled === true,
           endedAt: outcome.endTime,
         });
       } catch (error) {
-        console.warn('Failed to notify scheduled verification failure:', error);
+        console.warn('Failed to notify restore test failure:', error);
+      }
+    } else {
+      try {
+        await notifyVerifyProblems({
+          verifyRunId: entry.id,
+          configId: entry.configId,
+          configName: config.name ?? null,
+          readData: entry.readData,
+          status: outcome.status,
+          result: outcome.result,
+          endedAt: outcome.endTime,
+        });
+      } catch (error) {
+        console.warn('Failed to notify verification problems:', error);
+      }
+      if (entry.kind === 'verify' && outcome.status === 'failed') {
+        try {
+          await notifyStaleScheduledVerificationFailure({
+            verifyRunId: entry.id,
+            configId: entry.configId,
+            configName: config.name ?? null,
+            kind: entry.kind,
+            readData: entry.readData,
+            triggeredBy: entry.triggeredBy,
+            status: outcome.status,
+            errorMessage: outcome.errorMessage,
+            endedAt: outcome.endTime,
+          });
+        } catch (error) {
+          console.warn('Failed to notify scheduled verification failure:', error);
+        }
       }
     }
-
     let view: VerifyRunView | null = null;
     try {
       view = await getVerifyRunView(entry.id);
@@ -1075,6 +1125,11 @@ async function runJobAndCleanup(
       entry.releaseRepair?.();
     } finally {
       entry.releaseRepair = undefined;
+    }
+    try {
+      entry.releaseRestoreTest?.();
+    } finally {
+      entry.releaseRestoreTest = undefined;
     }
   }
 }
@@ -1138,6 +1193,7 @@ async function latestKnownDamage(configId: string): Promise<LatestKnownDamage | 
   const row = await db.query.verifyRuns.findFirst({
     where: and(
       eq(verifyRuns.configId, configId),
+      ne(verifyRuns.kind, 'restore_test'),
       inArray(verifyRuns.status, ['ok', 'problems'])
     ),
     orderBy: [desc(verifyRuns.startTime), desc(sql`rowid`)],
@@ -1255,6 +1311,340 @@ export async function startRepairJob(input: StartRepairJobInput): Promise<Verify
     entry.releaseRepair = undefined;
     throw error;
   }
+}
+
+function appendRestoreTestLog(entry: VerifyJobEntry, line: string): void {
+  if (!line) return;
+  const text = line.endsWith('\n') ? line : `${line}\n`;
+  entry.log = appendCapped(entry.log, text);
+}
+
+export async function hasBackupChangedSinceRestoreTestStarted(options: {
+  configId: string;
+  testedHistoryId: string | null;
+  startedAt: Date;
+}): Promise<boolean> {
+  if (options.testedHistoryId) {
+    const tested = await db.query.backupHistory.findFirst({
+      where: eq(backupHistory.id, options.testedHistoryId),
+      columns: { id: true, configId: true, artifactRemoved: true },
+    });
+    if (
+      !tested ||
+      tested.configId !== options.configId ||
+      tested.artifactRemoved
+    ) {
+      return true;
+    }
+  }
+  const sinceMs = Math.floor(options.startedAt.getTime() / 1000) * 1000;
+  const rows = await db.query.backupHistory.findMany({
+    where: and(
+      eq(backupHistory.configId, options.configId),
+      ...(options.testedHistoryId
+        ? [ne(backupHistory.id, options.testedHistoryId)]
+        : []),
+      or(
+        eq(backupHistory.status, 'running'),
+        gte(backupHistory.startTime, new Date(sinceMs)),
+        gte(backupHistory.endTime, new Date(sinceMs))
+      )
+    ),
+    columns: { id: true, status: true, startTime: true, endTime: true },
+  });
+  return rows.length > 0;
+}
+
+async function executeRestoreTestJob(
+  entry: VerifyJobEntry,
+  config: LoadVerifyConfigRow,
+  historyId: string | null,
+  runOverride?: typeof runRestoreTest
+): Promise<JobOutcome> {
+  const append = (line: string) => appendRestoreTestLog(entry, line);
+  const started = Date.now();
+  append('Starting restore test…');
+  const signal = entry.controller.signal;
+  let testedHistoryId: string | null = historyId;
+
+  const unavailableOutcome = (options: {
+    message: string;
+    reason?: string;
+    details?: Record<string, unknown>;
+    originalError?: string;
+  }): JobOutcome => {
+    append(`Restore test could not run here: ${options.message}`);
+    const payload: RestoreTestResultPayload = {
+      kind: 'restore_test',
+      ok: false,
+      status: 'unavailable',
+      checkedAt: new Date().toISOString(),
+      historyId: testedHistoryId,
+      sourceType: config.sourceType ?? 'unknown',
+      summary: options.message,
+      durationMs: Date.now() - started,
+      unavailableReason: options.message,
+      details: {
+        ...(options.details ?? {}),
+        ...(options.reason ? { reason: options.reason } : {}),
+        ...(options.originalError ? { originalError: options.originalError } : {}),
+      },
+    };
+    return {
+      status: 'unavailable',
+      errorMessage: options.message,
+      result: payload,
+      mapping: null,
+      endTime: new Date(),
+    };
+  };
+
+  try {
+    // Running a restore test while a backup runs is allowed: it tests the
+    // previous successful artifact and the backup's retention/GC is skipped
+    // while the test reads the destination (neither blocks nor fails the other).
+    signal.throwIfAborted();
+    const run = runOverride ?? (await import('./restore-test/runner')).runRestoreTest;
+    const outcome = await run({
+      configId: entry.configId,
+      historyId,
+      runId: entry.id,
+      signal,
+      log: (line) => append(line),
+      phase: (phase) => {
+        entry.phase = phase;
+      },
+      onHistorySelected: (history) => {
+        testedHistoryId = history.id;
+      },
+    });
+    signal.throwIfAborted();
+    const durationMs = Date.now() - started;
+    const payload: RestoreTestResultPayload = {
+      kind: 'restore_test',
+      ok: outcome.status === 'ok',
+      status: outcome.status,
+      checkedAt: new Date().toISOString(),
+      historyId: outcome.historyId,
+      sourceType: config.sourceType ?? 'unknown',
+      summary: outcome.summary,
+      durationMs,
+      engine: outcome.engine ?? null,
+      image: outcome.image ?? null,
+      host: outcome.host ?? null,
+      ...(outcome.status === 'unavailable'
+        ? { unavailableReason: outcome.unavailableReason ?? outcome.summary }
+        : {}),
+      details: outcome.details,
+    };
+    append(
+      outcome.status === 'ok'
+        ? `Restore test passed: ${outcome.summary}`
+        : `Restore test could not run here: ${outcome.summary}`
+    );
+    return {
+      status: outcome.status,
+      errorMessage:
+        outcome.status === 'unavailable'
+          ? outcome.unavailableReason ?? outcome.summary
+          : null,
+      result: payload,
+      mapping: null,
+      endTime: new Date(),
+    };
+  } catch (error) {
+    const timedOut =
+      signal.aborted &&
+      !(signal.reason instanceof BackupCancelledError) &&
+      signal.reason instanceof Error;
+    const cancelledError = cancellationErrorFromSignal(signal);
+    if (error instanceof RestoreTestUnavailableError && !signal.aborted) {
+      return unavailableOutcome({
+        message: error.message,
+        reason: error.reason,
+        details: error.details,
+      });
+    }
+    if (timedOut) {
+      return unavailableOutcome({
+        message: (signal.reason as Error).message,
+        reason: 'timeout',
+      });
+    }
+    const cancelledUser = Boolean(
+      cancelledError && cancelledError.reason === 'user' && !timedOut
+    );
+    const message = cancelledError
+      ? cancelledError.message
+      : error instanceof Error
+        ? error.message
+        : String(error);
+    if (cancelledUser) {
+      append(`${RUN_CANCELLED_BY_USER_MESSAGE}. Restore test was interrupted.`);
+      const payload: RestoreTestResultPayload = {
+        kind: 'restore_test',
+        ok: false,
+        status: 'failed',
+        checkedAt: new Date().toISOString(),
+        historyId: testedHistoryId,
+        sourceType: config.sourceType ?? 'unknown',
+        summary: 'Restore test was cancelled',
+        durationMs: Date.now() - started,
+        cancelled: true,
+        details: {},
+      };
+      return {
+        status: 'failed',
+        errorMessage: message,
+        result: payload,
+        mapping: null,
+        endTime: new Date(),
+      };
+    }
+
+    // Environment/resource errors are not a broken backup.
+    const infrastructure = classifyRestoreTestInfrastructureError(error);
+    if (infrastructure) {
+      return unavailableOutcome({
+        message: infrastructure.message,
+        reason: infrastructure.reason,
+        details: infrastructure.details,
+      });
+    }
+
+    // A backup of this config ran while the test was reading the destination,
+    // or retention removed/replaced the tested run: the failure may be a race,
+    // not backup damage. Keep the original error in the log.
+    const changed = await hasBackupChangedSinceRestoreTestStarted({
+      configId: entry.configId,
+      testedHistoryId,
+      startedAt: entry.startedAt,
+    }).catch(() => false);
+    if (changed) {
+      const changedMessage =
+        'The backup changed while it was being tested; it will be tested again';
+      append(`Restore test failed: ${message}`);
+      append(`Restore test could not run here: ${changedMessage}`);
+      const payload: RestoreTestResultPayload = {
+        kind: 'restore_test',
+        ok: false,
+        status: 'unavailable',
+        checkedAt: new Date().toISOString(),
+        historyId: testedHistoryId,
+        sourceType: config.sourceType ?? 'unknown',
+        summary: changedMessage,
+        durationMs: Date.now() - started,
+        unavailableReason: changedMessage,
+        details: { reason: 'backup-changed', originalError: message },
+      };
+      return {
+        status: 'unavailable',
+        errorMessage: changedMessage,
+        result: payload,
+        mapping: null,
+        endTime: new Date(),
+      };
+    }
+
+    append(`Restore test failed: ${message}`);
+    const payload: RestoreTestResultPayload = {
+      kind: 'restore_test',
+      ok: false,
+      status: 'failed',
+      checkedAt: new Date().toISOString(),
+      historyId: testedHistoryId,
+      sourceType: config.sourceType ?? 'unknown',
+      summary: `Restore test failed: ${message}`,
+      durationMs: Date.now() - started,
+      cancelled: false,
+      details: {},
+    };
+    return {
+      status: 'failed',
+      errorMessage: message,
+      result: payload,
+      mapping: null,
+      endTime: new Date(),
+    };
+  }
+}
+
+export type StartRestoreTestJobInput = {
+  config: LoadVerifyConfigRow;
+  historyId?: string | null;
+  triggeredBy: string;
+  /** Test seams. */
+  timeoutMs?: number;
+  run?: typeof runRestoreTest;
+};
+
+/**
+ * Start a restore test as an async verify_runs job (`kind='restore_test'`).
+ * Single-flight with verify/repair of the same config, exclusive with repair,
+ * and wait-able when a backup is running. Throws `VerifyJobError` for 400/404/409.
+ */
+export async function startRestoreTestJob(
+  input: StartRestoreTestJobInput
+): Promise<VerifyJobHandle> {
+  if (input.config.sourceType === 'lazybackup_instance') {
+    throw new VerifyJobError(
+      'Restore tests are not available for LazyBackup instance backups. Restore the archive manually to verify it.',
+      400
+    );
+  }
+  const entry = reserveEntry({
+    id: crypto.randomUUID(),
+    configId: input.config.id,
+    kind: 'restore_test',
+    readData: false,
+    triggeredBy: input.triggeredBy,
+  });
+  let release: (() => void) | null = null;
+  try {
+    const waitingId = await findWaitingVerifyRow(input.config.id);
+    if (waitingId) throw new VerifyAlreadyRunningError(waitingId);
+    try {
+      const { findRestoreTestHistory } = await import('./restore-test/runner');
+      await findRestoreTestHistory(input.config.id, input.historyId ?? null);
+    } catch (error) {
+      if (error instanceof RestoreTestRequestError) {
+        throw new VerifyJobError(error.message, error.status);
+      }
+      throw error;
+    }
+    release = await beginRestoreTest(input.config.id, entry.id);
+    entry.releaseRestoreTest = release;
+    await recordQuietly(() => createVerifyRunRow(entry), 'start');
+  } catch (error) {
+    releaseEntry(entry);
+    try {
+      release?.();
+    } catch {
+      // ignore
+    }
+    entry.releaseRestoreTest = undefined;
+    throw error;
+  }
+  const timer = setTimeout(() => {
+    if (!entry.controller.signal.aborted) {
+      entry.controller.abort(new Error(RESTORE_TEST_TIMEOUT_MESSAGE));
+    }
+  }, input.timeoutMs ?? RESTORE_TEST_TIMEOUT_MS);
+  timer.unref?.();
+  const done = runJobAndCleanup(entry, input.config, async () => {
+    try {
+      return await executeRestoreTestJob(
+        entry,
+        input.config,
+        input.historyId ?? null,
+        input.run
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+  void done.catch(() => {});
+  return { id: entry.id, done };
 }
 
 /**
@@ -1411,8 +1801,9 @@ export async function getVerifyRunView(id: string): Promise<VerifyRunView | null
 }
 
 /** Strip the heavy damage lists from a stored result for list responses. */
-export function stripVerifyResultForList(result: VerifyRunResult | null): unknown {
+export function stripVerifyResultForList(result: StoredVerifyResult | null): unknown {
   if (!result) return null;
+  if (isRestoreTestResult(result)) return result;
   const stripPayload = (payload: unknown): unknown => {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
     const copy = { ...(payload as Record<string, unknown>) };
@@ -1449,11 +1840,49 @@ export type BackupVerifySummary = {
   lastDeepOk: string | null;
 };
 
+export type BackupRestoreTestSummary = {
+  runs: Array<Omit<VerifyRunRow, 'result' | 'logOutput'> & { result: unknown }>;
+  running: RunningVerifySnapshot | null;
+  lastSuccess: string | null;
+  lastFinished: string | null;
+};
+
+function snapshotFromEntry(entry: VerifyJobEntry): RunningVerifySnapshot {
+  return {
+    id: entry.id,
+    configId: entry.configId,
+    kind: entry.kind,
+    readData: entry.readData,
+    status: 'running',
+    triggeredBy: entry.triggeredBy,
+    startTime: entry.startedAt,
+    progress: entry.progress,
+    phase: entry.phase,
+  };
+}
+
+function snapshotFromRow(row: VerifyRunRow): RunningVerifySnapshot {
+  return {
+    id: row.id,
+    configId: row.configId,
+    kind: row.kind,
+    readData: row.readData,
+    status: row.status === 'waiting' ? 'waiting' : 'running',
+    triggeredBy: row.triggeredBy,
+    startTime: row.startTime,
+    progress: null,
+    phase: null,
+  };
+}
+
 /** GET /api/backups/:id/verify payload. */
 export async function getBackupVerifySummary(configId: string): Promise<BackupVerifySummary> {
   const [rows, latestOk, latestDeepOk, activeRow] = await Promise.all([
     db.query.verifyRuns.findMany({
-      where: eq(verifyRuns.configId, configId),
+      where: and(
+        eq(verifyRuns.configId, configId),
+        ne(verifyRuns.kind, 'restore_test')
+      ),
       orderBy: [desc(verifyRuns.startTime), desc(sql`rowid`)],
       limit: 20,
     }),
@@ -1479,38 +1908,20 @@ export async function getBackupVerifySummary(configId: string): Promise<BackupVe
     db.query.verifyRuns.findFirst({
       where: and(
         eq(verifyRuns.configId, configId),
+        ne(verifyRuns.kind, 'restore_test'),
         inArray(verifyRuns.status, ['running', 'waiting'])
       ),
       orderBy: [desc(verifyRuns.startTime), desc(sql`rowid`)],
     }),
   ]);
 
-  const active = activeEntryByConfig(configId);
+  const rawActive = activeEntryByConfig(configId);
+  const active = rawActive && rawActive.kind !== 'restore_test' ? rawActive : null;
   let running: RunningVerifySnapshot | null = null;
   if (active) {
-    running = {
-      id: active.id,
-      configId: active.configId,
-      kind: active.kind,
-      readData: active.readData,
-      status: 'running',
-      triggeredBy: active.triggeredBy,
-      startTime: active.startedAt,
-      progress: active.progress,
-      phase: active.phase,
-    };
+    running = snapshotFromEntry(active);
   } else if (activeRow && (activeRow.status === 'running' || activeRow.status === 'waiting')) {
-    running = {
-      id: activeRow.id,
-      configId: activeRow.configId,
-      kind: activeRow.kind,
-      readData: activeRow.readData,
-      status: activeRow.status,
-      triggeredBy: activeRow.triggeredBy,
-      startTime: activeRow.startTime,
-      progress: null,
-      phase: null,
-    };
+    running = snapshotFromRow(activeRow);
   }
 
   const timeOf = (row: { startTime: Date; endTime: Date | null } | undefined) =>
@@ -1521,6 +1932,56 @@ export async function getBackupVerifySummary(configId: string): Promise<BackupVe
     running,
     lastOk: timeOf(latestOk),
     lastDeepOk: timeOf(latestDeepOk),
+  };
+}
+
+/** GET /api/backups/:id/restore-test payload. */
+export async function getBackupRestoreTestSummary(
+  configId: string
+): Promise<BackupRestoreTestSummary> {
+  const [rows, latestSuccess, activeRow] = await Promise.all([
+    db.query.verifyRuns.findMany({
+      where: and(
+        eq(verifyRuns.configId, configId),
+        eq(verifyRuns.kind, 'restore_test')
+      ),
+      orderBy: [desc(verifyRuns.startTime), desc(sql`rowid`)],
+      limit: 20,
+    }),
+    db.query.verifyRuns.findFirst({
+      where: and(
+        eq(verifyRuns.configId, configId),
+        eq(verifyRuns.kind, 'restore_test'),
+        eq(verifyRuns.status, 'ok')
+      ),
+      orderBy: [desc(verifyRuns.startTime), desc(sql`rowid`)],
+      columns: { startTime: true, endTime: true },
+    }),
+    db.query.verifyRuns.findFirst({
+      where: and(
+        eq(verifyRuns.configId, configId),
+        eq(verifyRuns.kind, 'restore_test'),
+        inArray(verifyRuns.status, ['running', 'waiting'])
+      ),
+      orderBy: [desc(verifyRuns.startTime), desc(sql`rowid`)],
+    }),
+  ]);
+  const activeEntry = activeEntryByConfig(configId);
+  const active = activeEntry && activeEntry.kind === 'restore_test' ? activeEntry : null;
+  let running: RunningVerifySnapshot | null = null;
+  if (active) {
+    running = snapshotFromEntry(active);
+  } else if (activeRow && (activeRow.status === 'running' || activeRow.status === 'waiting')) {
+    running = snapshotFromRow(activeRow);
+  }
+  const timeOf = (row: { startTime: Date; endTime: Date | null } | undefined) =>
+    row ? new Date(row.endTime ?? row.startTime).toISOString() : null;
+  const serialized = rows.map(serializeVerifyRunForList);
+  return {
+    runs: serialized,
+    running,
+    lastSuccess: timeOf(latestSuccess),
+    lastFinished: serialized.length > 0 ? timeOf(rows[0]) : null,
   };
 }
 

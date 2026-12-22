@@ -3,6 +3,7 @@ import {
   RemoteExecPermissionError,
   assertCanBackUpLocalSource,
   assertCanSetLifecycleCommands,
+  assertCanSetRestoreTestImage,
   resolveAuth,
 } from '@/lib/auth';
 import {
@@ -130,6 +131,7 @@ export async function POST(request: NextRequest) {
     await assertLinkedCopyRules(validatedData);
     await assertBackupConfigReferences(validatedData);
     assertCanSetLifecycleCommands(auth, validatedData);
+    assertCanSetRestoreTestImage(auth, validatedData.restoreTestImage);
     assertCanBackUpLocalSource(
       auth,
       localSourceRequiresRemoteExec(validatedData)

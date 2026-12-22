@@ -57,6 +57,17 @@ export type StatusSnapshot = {
     /** Days since the last successful restore; null when never restored. */
     lastSuccessAgeDays: number | null
   }
+  /** Per-backup restore tests (scheduled opt-in). */
+  restoreTests?: {
+    /** Enabled backups with an interval configured. */
+    scheduledConfigs: number
+    /** Backups whose latest finished restore test failed. */
+    failedConfigs: Array<{ id: string; name: string; summary: string | null }>
+    /** Scheduled backups whose latest restore test could not run here. */
+    unavailableConfigs: Array<{ id: string; name: string; reason: string }>
+    /** Days since the last successful restore test; null when never. */
+    lastSuccessAgeDays: number | null
+  }
   dedupVerify?: {
     dedupConfigCount: number
     /** Configs whose latest finished verification ended `problems`. */
@@ -365,37 +376,111 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
   }
 
   // --- Restore confidence (informational: never a failure) ---
-  if (s.restores.lastSuccessAgeDays === null) {
+  const manualRestoreAge = s.restores.lastSuccessAgeDays
+  const restoreTestAge = s.restoreTests?.lastSuccessAgeDays ?? null
+  const effectiveRestoreAge =
+    manualRestoreAge == null
+      ? restoreTestAge
+      : restoreTestAge == null
+        ? manualRestoreAge
+        : Math.min(manualRestoreAge, restoreTestAge)
+  if (effectiveRestoreAge === null) {
     checks.push({
       id: 'restore-untested',
       severity: 'warn',
       title: 'Backups have never been restore-tested',
       detail:
-        'A backup you never restored is only a guess. Restore a recent run to a scratch path to verify it.',
+        'A backup you never restored is only a guess. Restore a recent run to a scratch path or enable a restore test on the backup to verify it.',
       href: '/history',
       linkLabel: 'Pick a run to restore',
     })
-  } else if (s.restores.lastSuccessAgeDays > RESTORE_STALE_DAYS) {
+  } else if (effectiveRestoreAge > RESTORE_STALE_DAYS) {
     checks.push({
       id: 'restore-stale',
       severity: 'warn',
       title: 'Last successful restore is old',
-      detail: `The last restore succeeded ${s.restores.lastSuccessAgeDays} days ago (threshold ${RESTORE_STALE_DAYS}). Restore a recent run to a scratch path to re-check it.`,
+      detail: `The last restore (manual or restore test) succeeded ${effectiveRestoreAge} days ago (threshold ${RESTORE_STALE_DAYS}). Restore a recent run to a scratch path or run a restore test to re-check it.`,
       href: '/history',
       linkLabel: 'Pick a run to restore',
     })
   } else {
+    const sourceNote =
+      manualRestoreAge == null && restoreTestAge != null
+        ? 'A restore test succeeded'
+        : restoreTestAge != null &&
+            manualRestoreAge != null &&
+            restoreTestAge < manualRestoreAge
+          ? 'A restore test succeeded'
+          : 'A restore succeeded'
     checks.push({
       id: 'restore-tested',
       severity: 'ok',
       title: 'Restore tested recently',
       detail:
-        s.restores.lastSuccessAgeDays === 0
-          ? 'A restore succeeded today.'
-          : `Last successful restore ${s.restores.lastSuccessAgeDays} day${s.restores.lastSuccessAgeDays === 1 ? '' : 's'} ago.`,
+        effectiveRestoreAge === 0
+          ? `${sourceNote} today.`
+          : `${sourceNote} ${effectiveRestoreAge} day${effectiveRestoreAge === 1 ? '' : 's'} ago.`,
       href: '/history',
       linkLabel: 'View restores',
     })
+  }
+
+  // --- Restore test failures / unavailable scheduled tests ---
+  if (s.restoreTests) {
+    if (s.restoreTests.failedConfigs.length > 0) {
+      const listed = s.restoreTests.failedConfigs.slice(0, 5)
+      const extra = s.restoreTests.failedConfigs.length - listed.length
+      const names = listed.map((c) => c.name).join(', ')
+      const firstSummary = listed[0]?.summary ? ` — ${listed[0].summary}` : ''
+      checks.push({
+        id: 'restore-test-failed',
+        severity: 'warn',
+        title:
+          s.restoreTests.failedConfigs.length === 1
+            ? 'Restore test failed'
+            : 'Restore tests failed',
+        detail:
+          (extra > 0
+            ? `${names}, and ${extra} more failed a restore test.`
+            : `${names} failed a restore test.`) + firstSummary,
+        href:
+          s.restoreTests.failedConfigs.length === 1
+            ? `/backups/${s.restoreTests.failedConfigs[0].id}`
+            : '/backups',
+        linkLabel: 'Review backup',
+      })
+    }
+    if (s.restoreTests.unavailableConfigs.length > 0) {
+      const listed = s.restoreTests.unavailableConfigs.slice(0, 5)
+      const extra = s.restoreTests.unavailableConfigs.length - listed.length
+      const names = listed.map((c) => c.name).join(', ')
+      const firstReason = listed[0]?.reason ? ` — ${listed[0].reason}` : ''
+      checks.push({
+        id: 'restore-test-unavailable',
+        severity: 'warn',
+        title: 'Scheduled restore test cannot run here',
+        detail:
+          (extra > 0
+            ? `${names}, and ${extra} more could not run their restore test.`
+            : `${names} could not run its restore test.`) + firstReason,
+        href:
+          s.restoreTests.unavailableConfigs.length === 1
+            ? `/backups/${s.restoreTests.unavailableConfigs[0].id}`
+            : '/backups',
+        linkLabel: 'Review backup',
+      })
+    } else if (
+      s.restoreTests.scheduledConfigs > 0 &&
+      s.restoreTests.failedConfigs.length === 0
+    ) {
+      checks.push({
+        id: 'restore-test-ok',
+        severity: 'ok',
+        title: 'Restore tests passing',
+        detail: `${s.restoreTests.scheduledConfigs} backup${s.restoreTests.scheduledConfigs === 1 ? '' : 's'} with scheduled restore tests have no recent failures.`,
+        href: '/backups',
+      })
+    }
   }
 
   // --- Deduplicated storage verification ---

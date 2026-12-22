@@ -92,6 +92,12 @@ export type OperatorStatusPayload = {
       target: RestoreTargetSummary | null
     } | null
   }
+  restoreTests: {
+    scheduledConfigs: Array<{ id: string; name: string; intervalDays: number }>
+    failedConfigs: Array<{ id: string; name: string; summary: string | null }>
+    unavailableConfigs: Array<{ id: string; name: string; reason: string }>
+    lastSuccess: { verifyId: string; configId: string; startTime: string; ageDays: number } | null
+  }
   servers: {
     total: number
     passwordOnlyCount: number
@@ -124,6 +130,8 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     webhookRow,
     failedRecent,
     lastRestoreRow,
+    latestRestoreTestOk,
+    latestRestoreTestRows,
     timeZone,
     verifyIntervals,
   ] = await Promise.all([
@@ -143,6 +151,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
         schedule: true,
         createdAt: true,
         copyOfConfigId: true,
+        restoreTestIntervalDays: true,
       },
     }),
     db.query.servers.findMany({
@@ -183,6 +192,52 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
         targetSummary: true,
       },
     }),
+    db.query.verifyRuns.findFirst({
+      where: and(
+        eq(verifyRuns.kind, 'restore_test'),
+        eq(verifyRuns.status, 'ok')
+      ),
+      orderBy: [desc(verifyRuns.startTime), desc(sql`rowid`)],
+      columns: { id: true, configId: true, startTime: true, endTime: true },
+    }),
+    (async () => {
+      const ranked = db.$with('status_restore_test_latest').as(
+        db
+          .select({
+            id: verifyRuns.id,
+            configId: verifyRuns.configId,
+            status: verifyRuns.status,
+            result: verifyRuns.result,
+            errorMessage: verifyRuns.errorMessage,
+            startTime: verifyRuns.startTime,
+            endTime: verifyRuns.endTime,
+            rank: sql<number>`row_number() over (
+              partition by ${verifyRuns.configId}
+              order by ${verifyRuns.startTime} desc, rowid desc
+            )`.as('rank'),
+          })
+          .from(verifyRuns)
+          .where(
+            and(
+              eq(verifyRuns.kind, 'restore_test'),
+              inArray(verifyRuns.status, ['ok', 'failed', 'unavailable'])
+            )
+          )
+      )
+      return db
+        .with(ranked)
+        .select({
+          id: ranked.id,
+          configId: ranked.configId,
+          status: ranked.status,
+          result: ranked.result,
+          errorMessage: ranked.errorMessage,
+          startTime: ranked.startTime,
+          endTime: ranked.endTime,
+        })
+        .from(ranked)
+        .where(eq(ranked.rank, 1))
+    })(),
     getAppTimezone(),
     readDedupVerifyIntervals(db),
   ])
@@ -269,6 +324,71 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
   const lastRestoreAgeDays = lastRestoreRow
     ? daysSince(lastRestoreRow.startTime)
     : null
+  const lastRestoreTestAgeDays = latestRestoreTestOk
+    ? daysSince(latestRestoreTestOk.startTime)
+    : null
+  const effectiveRestoreAgeDays =
+    lastRestoreAgeDays == null
+      ? lastRestoreTestAgeDays
+      : lastRestoreTestAgeDays == null
+        ? lastRestoreAgeDays
+        : Math.min(lastRestoreAgeDays, lastRestoreTestAgeDays)
+
+  const scheduledRestoreTestConfigs = allConfigs
+    .filter((c) => c.enabled && (c.restoreTestIntervalDays ?? 0) > 0)
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      intervalDays: c.restoreTestIntervalDays ?? 0,
+    }))
+  const restoreTestFailedConfigs: OperatorStatusPayload['restoreTests']['failedConfigs'] = []
+  const restoreTestUnavailableConfigs: OperatorStatusPayload['restoreTests']['unavailableConfigs'] = []
+  const scheduledIds = new Set(scheduledRestoreTestConfigs.map((c) => c.id))
+  for (const row of latestRestoreTestRows) {
+    const config = allConfigs.find((c) => c.id === row.configId)
+    if (!config) continue
+    if (row.status === 'failed') {
+      let summary: string | null = row.errorMessage?.trim() || null
+      try {
+        const parsed = row.result ? JSON.parse(row.result) : null
+        if (parsed && typeof parsed === 'object' && typeof parsed.summary === 'string') {
+          summary = parsed.summary
+        }
+      } catch {
+        // keep errorMessage
+      }
+      restoreTestFailedConfigs.push({ id: config.id, name: config.name, summary })
+    } else if (row.status === 'unavailable' && scheduledIds.has(row.configId)) {
+      let reason = row.errorMessage?.trim() || 'Not available on this host'
+      try {
+        const parsed = row.result ? JSON.parse(row.result) : null
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          typeof parsed.unavailableReason === 'string' &&
+          parsed.unavailableReason.trim()
+        ) {
+          reason = parsed.unavailableReason.trim()
+        }
+      } catch {
+        // keep errorMessage
+      }
+      restoreTestUnavailableConfigs.push({ id: config.id, name: config.name, reason })
+    }
+  }
+  const restoreTestSummary: OperatorStatusPayload['restoreTests'] = {
+    scheduledConfigs: scheduledRestoreTestConfigs,
+    failedConfigs: restoreTestFailedConfigs,
+    unavailableConfigs: restoreTestUnavailableConfigs,
+    lastSuccess: latestRestoreTestOk
+      ? {
+          verifyId: latestRestoreTestOk.id,
+          configId: latestRestoreTestOk.configId,
+          startTime: new Date(latestRestoreTestOk.startTime).toISOString(),
+          ageDays: lastRestoreTestAgeDays ?? 0,
+        }
+      : null,
+  }
 
   const dedupConfigs = allConfigs.filter((c) => c.enableDedup)
   const dedupVerifyProblems: Array<{ id: string; name: string }> = []
@@ -285,6 +405,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       .where(
         and(
           inArray(verifyRuns.configId, dedupIds),
+          eq(verifyRuns.kind, 'verify'),
           inArray(verifyRuns.status, ['ok', 'problems'])
         )
       )
@@ -368,7 +489,13 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       overdueSchedules,
     },
     restores: {
-      lastSuccessAgeDays: lastRestoreAgeDays,
+      lastSuccessAgeDays: effectiveRestoreAgeDays,
+    },
+    restoreTests: {
+      scheduledConfigs: scheduledRestoreTestConfigs.length,
+      failedConfigs: restoreTestFailedConfigs,
+      unavailableConfigs: restoreTestUnavailableConfigs,
+      lastSuccessAgeDays: lastRestoreTestAgeDays,
     },
     dedupVerify: {
       dedupConfigCount: dedupConfigs.length,
@@ -457,6 +584,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
           }
         : null,
     },
+    restoreTests: restoreTestSummary,
     servers: {
       total: allServers.length,
       passwordOnlyCount,

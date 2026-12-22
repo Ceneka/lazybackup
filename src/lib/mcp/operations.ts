@@ -16,6 +16,7 @@ import {
 import { cancelRestore } from '@/lib/backup/restore-control'
 import { beginRestore } from '@/lib/backup/concurrent-run'
 import { backupConfigSchema, retentionPolicySchema } from '@/lib/backup/schema'
+import { assertCanSetRestoreTestImage } from '@/lib/auth/permissions'
 import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys'
 import { cancelRun } from '@/lib/backup/run-control'
 import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup'
@@ -36,6 +37,7 @@ import {
   VERIFY_TRIGGER_MCP,
   loadVerifyConfig,
   startRepairJob,
+  startRestoreTestJob,
   startVerifyJob,
   getVerifyRunView,
 } from '@/lib/backup/verify-runs'
@@ -180,6 +182,22 @@ function assertMcpCanSetLifecycleCommands(
   )
 }
 
+function assertMcpCanSetRestoreTestImage(
+  ctx: McpOpsContext,
+  incoming: string | null | undefined,
+  existing?: string | null
+) {
+  assertCanSetRestoreTestImage(
+    {
+      authorized: true,
+      via: ctx.canRemoteExec ? 'session' : 'bearer',
+      apiToken: ctx.canRemoteExec ? undefined : { permissions: [] },
+    },
+    incoming,
+    existing
+  )
+}
+
 function assertMcpCanRetargetLifecycleCommands(
   ctx: McpOpsContext,
   incoming: {
@@ -255,6 +273,7 @@ export async function createBackupOp(ctx: McpOpsContext, input: unknown) {
     assertSavableLocalDestination(validatedData)
     await assertLinkedCopyRules(validatedData)
     assertMcpCanSetLifecycleCommands(ctx, validatedData)
+    assertMcpCanSetRestoreTestImage(ctx, validatedData.restoreTestImage)
     assertMcpCanBackUpLocalSource(ctx, localSourceRequiresRemoteExec(validatedData))
     await assertTransferServersHaveKeys(validatedData)
     const conflictingBackup = await findExactDestinationConflict(
@@ -353,6 +372,13 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
       destinationKind: validatedData.destinationKind,
     })
     assertMcpCanSetLifecycleCommands(ctx, validatedData, existing)
+    assertMcpCanSetRestoreTestImage(
+      ctx,
+      rawInput && Object.prototype.hasOwnProperty.call(rawInput, 'restoreTestImage')
+        ? validatedData.restoreTestImage
+        : undefined,
+      existing.restoreTestImage
+    )
     assertMcpCanBackUpLocalSource(
       ctx,
       localSourceChangeRequiresRemoteExec({ previous: existing, next: validatedData })
@@ -1169,6 +1195,35 @@ export async function repairBackupOp(
   }).catch((error) =>
     errorResult(error instanceof Error ? error.message : 'Failed to repair storage')
   )
+}
+
+/** Run a restore test: load a backup into a disposable target and verify it. */
+export async function testRestoreOp(
+  ctx: McpOpsContext,
+  id: string,
+  historyId?: string | null,
+  wait = true
+) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  const config = await loadVerifyConfig(id)
+  if (!config) return errorResult(`Backup not found: ${id}`)
+  try {
+    const job = await startRestoreTestJob({
+      config,
+      historyId: historyId ?? null,
+      triggeredBy: VERIFY_TRIGGER_MCP,
+    })
+    if (!wait) {
+      return jsonResult({ verifyId: job.id, status: 'running' })
+    }
+    const row = await job.done
+    return jsonResult(row)
+  } catch (error) {
+    return errorResult(
+      error instanceof Error ? error.message : 'Failed to restore-test backup'
+    )
+  }
 }
 
 /** Operator safety posture; allowed for read_only tokens. */

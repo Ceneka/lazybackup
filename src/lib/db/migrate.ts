@@ -880,6 +880,19 @@ export async function runMigration() {
       CREATE INDEX IF NOT EXISTS idx_verify_runs_status_start
         ON verify_runs(status, start_time)
     `);
+    // --- restore tests: scheduled verification + disposable restore targets ---
+    const restoreTestInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    const restoreTestColumns = restoreTestInfo.rows.map((row: any) => row.name);
+    if (!restoreTestColumns.includes('restore_test_interval_days')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN restore_test_interval_days INTEGER`
+      );
+    }
+    if (!restoreTestColumns.includes('restore_test_image')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN restore_test_image TEXT`
+      );
+    }
     const verifyDamageInfo = await db.run(sql`PRAGMA table_info(backup_history)`);
     const verifyDamageColumns = verifyDamageInfo.rows.map((row: any) => row.name);
     if (!verifyDamageColumns.includes('artifact_damage')) {

@@ -13,6 +13,14 @@ export function parseRunTimeoutMinutes(value: string | null | undefined): number
   return Number.isFinite(parsed) ? parsed : null
 }
 
+/** "7" → 7; empty → null (off). Server validates 0–365. */
+export function parseRestoreTestIntervalDays(value: string | null | undefined): number | null {
+  const trimmed = value?.trim()
+  if (!trimmed) return null
+  const parsed = Number(trimmed)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
 export type BackupFormData = {
   name: string
   sourceKind: SourceKind
@@ -52,6 +60,10 @@ export type BackupFormData = {
   bandwidthLimitMbps: string
   /** Optional run time limit in minutes; empty = no limit. */
   runTimeoutMinutes: string
+  /** Scheduled restore test interval in days; empty/0 = off. */
+  restoreTestIntervalDays: string
+  /** Optional Docker image for the disposable database restore test. */
+  restoreTestImage: string
   enableVersioning: boolean
   versionsToKeep: number
   versionRetentionMode: "count" | "gfs"
@@ -113,6 +125,11 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       preserveMetadata: false,
       bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
       runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
+      restoreTestIntervalDays:
+        data.destinationKind === "peer"
+          ? null
+          : parseRestoreTestIntervalDays(data.restoreTestIntervalDays),
+      restoreTestImage: (data.restoreTestImage ?? "").trim() || null,
       enableVersioning:
         data.destinationKind === "peer" ? true : data.enableVersioning,
       versionsToKeep: data.versionsToKeep,
@@ -223,6 +240,11 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       }) === null,
     bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
     runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
+    restoreTestIntervalDays:
+      data.destinationKind === "peer"
+        ? null
+        : parseRestoreTestIntervalDays(data.restoreTestIntervalDays),
+    restoreTestImage: (data.restoreTestImage ?? "").trim() || null,
     enableVersioning: data.destinationKind === "peer" ? true : data.enableVersioning,
     versionsToKeep: data.versionsToKeep,
     versionRetentionMode: data.versionRetentionMode,

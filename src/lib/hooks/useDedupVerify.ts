@@ -1,5 +1,6 @@
 import { ApiError, readApiError } from "@/lib/api/client-error"
 import type {
+  BackupRestoreTestSummary,
   BackupVerifySummary,
   VerifyRunDetail,
 } from "@/lib/dedup-verify-view"
@@ -11,6 +12,8 @@ export const dedupVerifyKeys = {
   all: ["dedupVerify"] as const,
   summary: (backupId: string) =>
     ["dedupVerify", "backup", backupId] as const,
+  restoreTestSummary: (backupId: string) =>
+    ["dedupVerify", "restoreTest", "backup", backupId] as const,
   run: (verifyId: string) => ["dedupVerify", "run", verifyId] as const,
 }
 
@@ -29,6 +32,9 @@ export function invalidateAfterVerifyJob(
 ): void {
   void queryClient.invalidateQueries({
     queryKey: dedupVerifyKeys.summary(backupId),
+  })
+  void queryClient.invalidateQueries({
+    queryKey: dedupVerifyKeys.restoreTestSummary(backupId),
   })
   void queryClient.invalidateQueries({ queryKey: ["history"] })
   void queryClient.invalidateQueries({ queryKey: ["status"] })
@@ -55,6 +61,61 @@ export function useBackupVerifySummary(
       const running = query.state.data?.running
       if (!running) return false
       return running.status === "waiting" ? 15_000 : 2_000
+    },
+  })
+}
+
+/**
+ * Latest restore-test runs of a backup, the active one (if any), and last
+ * successful/finished timestamps.
+ */
+export function useBackupRestoreTestSummary(
+  backupId: string,
+  options: { enabled?: boolean } = {}
+) {
+  return useQuery({
+    queryKey: dedupVerifyKeys.restoreTestSummary(backupId),
+    queryFn: async () =>
+      readJsonOrThrow<BackupRestoreTestSummary>(
+        await fetch(`/api/backups/${backupId}/restore-test`),
+        "Failed to load restore test runs"
+      ),
+    enabled: Boolean(backupId) && options.enabled !== false,
+    refetchInterval: (query) => {
+      const running = query.state.data?.running
+      return running ? 2_000 : false
+    },
+  })
+}
+
+/** Start a restore test of the latest successful run (or a given history row). */
+export function useStartRestoreTest(backupId: string) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (options: { historyId?: string } = {}) => {
+      const response = await fetch(`/api/backups/${backupId}/restore-test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ historyId: options.historyId }),
+      })
+      if (!response.ok) {
+        const { message } = await readApiError(response)
+        throw new ApiError(message || "Failed to start restore test", {
+          status: response.status,
+        })
+      }
+      const body = (await response.json().catch(() => null)) as {
+        verifyId?: unknown
+      } | null
+      if (!body || typeof body.verifyId !== "string" || !body.verifyId) {
+        throw new Error("The server did not return a restore test id")
+      }
+      return body.verifyId
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: dedupVerifyKeys.restoreTestSummary(backupId),
+      })
     },
   })
 }

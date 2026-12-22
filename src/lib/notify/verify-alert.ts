@@ -9,6 +9,7 @@
  */
 import { createHash } from 'crypto';
 import {
+  buildRestoreTestFailedPayload,
   buildVerifyFailedPayload,
   loadFailureWebhookConfig,
   postFailureWebhook,
@@ -25,6 +26,10 @@ import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 
 export const VERIFY_ALERT_STATE_KEY = 'dedupVerifyAlertState';
+
+/** Stored errorMessage for verify/restore-test rows interrupted by a restart. */
+export const INTERRUPTED_VERIFY_MESSAGE =
+  'Interrupted: LazyBackup restarted while this verification was in progress.';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -209,6 +214,7 @@ export async function notifyVerifyProblems(
     const previous = await db.query.verifyRuns.findFirst({
       where: and(
         eq(verifyRuns.configId, input.configId),
+        ne(verifyRuns.kind, 'restore_test'),
         ne(verifyRuns.id, input.verifyRunId),
         inArray(verifyRuns.status, ['ok', 'problems'])
       ),
@@ -251,6 +257,97 @@ export async function notifyVerifyProblems(
   } catch (error) {
     const deps = resolveAlertDeps(overrides);
     deps.logError('Verification failure webhook notify error:', error);
+    return false;
+  }
+}
+
+export type RestoreTestFailureNotifyInput = {
+  verifyRunId: string;
+  configId: string;
+  configName?: string | null;
+  status: string;
+  result: unknown;
+  errorMessage?: string | null;
+  cancelled?: boolean;
+  endedAt?: Date;
+};
+
+/**
+ * Send `backup.restore_test_failed` once per failing streak. Only a real
+ * `ok` ends the streak; cancellations, `unavailable` outcomes and rows
+ * interrupted by a restart neither alert nor break it.
+ */
+export async function notifyRestoreTestFailure(
+  input: RestoreTestFailureNotifyInput,
+  overrides: VerifyAlertOverrides = {}
+): Promise<boolean> {
+  try {
+    if (input.status !== 'failed' || input.cancelled) return false;
+    const result =
+      input.result && typeof input.result === 'object'
+        ? (input.result as { cancelled?: unknown; summary?: unknown })
+        : null;
+    if (result?.cancelled === true) return false;
+
+    const previousRows = await db.query.verifyRuns.findMany({
+      where: and(
+        eq(verifyRuns.configId, input.configId),
+        eq(verifyRuns.kind, 'restore_test'),
+        ne(verifyRuns.id, input.verifyRunId),
+        inArray(verifyRuns.status, ['ok', 'failed', 'unavailable'])
+      ),
+      orderBy: [desc(verifyRuns.startTime), desc(sql`rowid`)],
+      columns: { status: true, result: true, errorMessage: true },
+      limit: 20,
+    });
+    for (const previous of previousRows) {
+      if (previous.status === 'unavailable') continue;
+      if (previous.status === 'ok') break;
+      if (previous.status === 'failed') {
+        if (previous.errorMessage === INTERRUPTED_VERIFY_MESSAGE) continue;
+        let wasCancelled = false;
+        try {
+          const parsed = previous.result ? JSON.parse(previous.result) : null;
+          wasCancelled =
+            parsed &&
+            typeof parsed === 'object' &&
+            (parsed as { cancelled?: unknown }).cancelled === true;
+        } catch {
+          // Malformed previous result: treat as a real failure.
+        }
+        if (wasCancelled) continue;
+        return false;
+      }
+    }
+
+    const deps = resolveAlertDeps(overrides);
+    const webhook = await deps.loadWebhook();
+    if (!webhook) return false;
+    const label = input.configName ? `"${input.configName}"` : 'backup';
+    const summary =
+      typeof result?.summary === 'string' && result.summary.trim()
+        ? result.summary.trim()
+        : input.errorMessage?.trim() || 'the restore test failed';
+    const payload = buildRestoreTestFailedPayload({
+      verifyId: input.verifyRunId,
+      errorMessage: `Restore test of ${label} failed: ${summary}`,
+      configId: input.configId,
+      backupName: input.configName ?? null,
+      endedAt: input.endedAt ?? deps.now(),
+    });
+    const sent = await deps.send(webhook, payload);
+    if (!sent.ok) {
+      deps.logError(
+        `Restore test failure webhook failed for backup "${input.configName ?? input.configId}": ${
+          sent.error ?? 'unknown error'
+        }`
+      );
+      return false;
+    }
+    return true;
+  } catch (error) {
+    const deps = resolveAlertDeps(overrides);
+    deps.logError('Restore test failure webhook notify error:', error);
     return false;
   }
 }

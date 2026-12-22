@@ -48,6 +48,7 @@ const WRITE_TOOLS = [
   'cancel_restore',
   'toggle_backup',
   'restore_history',
+  'test_restore',
   'repair_backup',
   'create_server',
   'update_server',
