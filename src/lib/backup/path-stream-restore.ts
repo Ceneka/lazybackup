@@ -100,8 +100,12 @@ export type PathRestoreScan = {
   layout: PathRestoreLayout;
   members: number;
   regularFiles: number;
+  /** Hard-link members (each becomes another file path when extracted). */
+  hardlinkMembers: number;
   /** Data bytes of regular file members. */
   fileBytes: number;
+  /** Regular-file bytes plus each hard-link path's target size (extracted tree total). */
+  extractedFileBytes: number;
   externalSymlinks: number;
   /** Keys of hard-link targets (small; S3 restores re-read those objects). */
   hardlinkTargets: Set<string>;
@@ -345,6 +349,7 @@ export async function scanPathRestoreArchive(
   let fileBytes = 0;
   let externalSymlinks = 0;
   let fileSize = 0;
+  const fileSizesByKey = new Map<string, number>();
   let completed = false;
   let endReason: 'marker' | 'eof' | null = null;
   try {
@@ -363,6 +368,7 @@ export async function scanPathRestoreArchive(
       if (member.kind === 'file') {
         regularFiles += 1;
         fileBytes += size;
+        if (member.key) fileSizesByKey.set(member.key, size);
       }
       if (member.key === '') continue;
       if (!names.has(member.key)) {
@@ -451,11 +457,16 @@ export async function scanPathRestoreArchive(
       layout = { kind: 'file', fileKey: component, fileName: display, size: fileSize };
     }
   }
+  const extractedFileBytes =
+    fileBytes +
+    hardlinks.reduce((sum, link) => sum + (fileSizesByKey.get(link.linkKey) ?? 0), 0);
   return {
     layout,
     members,
     regularFiles,
+    hardlinkMembers: hardlinks.length,
     fileBytes,
+    extractedFileBytes,
     externalSymlinks,
     hardlinkTargets,
   };
