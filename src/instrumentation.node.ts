@@ -91,19 +91,12 @@ export async function registerNode(): Promise<void> {
   // (markInterruptedVerifyRuns already covered all verify_runs kinds.)
 
   // Crash-clean stale restore-test containers (label = this instance only).
-  try {
-    const { cleanupLocalRestoreTestContainers } = await import(
-      './lib/backup/restore-test/command'
-    );
-    const removedContainers = await cleanupLocalRestoreTestContainers();
-    if (removedContainers > 0) {
-      console.log(
-        `🧹 Removed ${removedContainers} stale restore-test container(s)`
-      );
-    }
-  } catch (error) {
-    console.warn('Failed to clean stale restore-test containers:', error);
-  }
+  // Fire-and-forget: a hung Docker daemon must not delay startup. The cleanup
+  // skips containers owned by a restore test that started in the meantime.
+  const { startRestoreTestContainerCleanup } = await import(
+    './lib/backup/restore-test/command'
+  );
+  startRestoreTestContainerCleanup();
 
   // SSH keys generated in server/Git forms but never used are swept hourly.
   const { startProvisionalKeySweeper } = await import('./lib/ssh/provisional-keys');

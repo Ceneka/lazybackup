@@ -295,6 +295,9 @@ export async function cleanupRestoreTestContainers(
       ) {
         continue;
       }
+      // Re-check right before removing: a test that just started owns its
+      // container through the active registry.
+      if (activeRestoreTestContainers().has(name)) continue;
       const removedResult = await host.exec(
         `${REMOTE_STANDARD_PATH} docker rm -fv ${shellSingleQuote(name)}`,
         { timeoutMs: 30_000 }
@@ -454,4 +457,30 @@ export async function cleanupLocalRestoreTestContainers(): Promise<number> {
   } finally {
     await host.dispose();
   }
+}
+
+/**
+ * Fire-and-forget startup cleanup: `docker info` can hang for its 20 s timeout
+ * when the daemon is unresponsive, and a restart must not wait for it.
+ */
+export function startRestoreTestContainerCleanup(
+  options: {
+    cleanup?: () => Promise<number>;
+    log?: (line: string) => void;
+    warn?: (message: string, error?: unknown) => void;
+  } = {}
+): void {
+  const cleanup = options.cleanup ?? cleanupLocalRestoreTestContainers;
+  const log = options.log ?? ((line: string) => console.log(line));
+  const warn =
+    options.warn ?? ((message: string, error?: unknown) => console.warn(message, error));
+  void cleanup()
+    .then((removed) => {
+      if (removed > 0) {
+        log(`🧹 Removed ${removed} stale restore-test container(s)`);
+      }
+    })
+    .catch((error) => {
+      warn('Failed to clean stale restore-test containers:', error);
+    });
 }

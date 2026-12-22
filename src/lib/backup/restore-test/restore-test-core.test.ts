@@ -21,9 +21,13 @@ const { checkRestoreArchive, gunzipInputToFile } = await import('./archive');
 const { testSqliteRestoreArtifact } = await import('./sqlite');
 const { testGitRestoreArtifact } = await import('./git');
 const { testLocalPathTree } = await import('./tree');
-const { cleanupRestoreTestContainers, restoreTestContainerName } = await import(
-  './command'
-);
+const {
+  cleanupRestoreTestContainers,
+  markRestoreTestContainerActive,
+  restoreTestContainerName,
+  startRestoreTestContainerCleanup,
+  unmarkRestoreTestContainerActive,
+} = await import('./command');
 const {
   collectMysqlStats,
   collectPostgresStats,
@@ -402,6 +406,61 @@ describe('restore-test cleanup', () => {
     expect(removed).toHaveLength(1);
     expect(removed[0]).toContain('lazybackup-restore-test-1');
     expect(removed[0]).toContain('rm -fv');
+  });
+
+  test('cleanup never removes a container marked active by a running test', async () => {
+    const name = 'lazybackup-restore-test-active';
+    markRestoreTestContainerActive(name);
+    const removed: string[] = [];
+    const host: RestoreTestDockerHost = {
+      kind: 'local',
+      label: 'this host',
+      display: 'this host',
+      dispose: async () => {},
+      exec: async (command) => {
+        if (command.includes('docker ps')) {
+          return { code: 0, stdout: 'aaaaaaaaaaaa\n', stderr: '' };
+        }
+        if (command.includes('docker inspect')) {
+          return {
+            code: 0,
+            stdout: `inst-1|run-1|/${name}\n`,
+            stderr: '',
+          };
+        }
+        if (command.includes('docker rm')) {
+          removed.push(command);
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    };
+    try {
+      const count = await cleanupRestoreTestContainers(host, 'inst-1');
+      expect(count).toBe(0);
+      expect(removed).toEqual([]);
+    } finally {
+      unmarkRestoreTestContainerActive(name);
+    }
+  });
+
+  test('startup container cleanup runs in the background without blocking', async () => {
+    let resolveCleanup: ((removed: number) => void) | null = null;
+    const cleanupPromise = new Promise<number>((resolve) => {
+      resolveCleanup = resolve;
+    });
+    const logs: string[] = [];
+    const started = Date.now();
+    startRestoreTestContainerCleanup({
+      cleanup: () => cleanupPromise,
+      log: (line) => logs.push(line),
+      warn: () => {},
+    });
+    expect(Date.now() - started).toBeLessThan(100);
+    expect(logs).toEqual([]);
+    resolveCleanup!(2);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(logs).toEqual(['🧹 Removed 2 stale restore-test container(s)']);
   });
 
   test('container names always carry the restore-test prefix and a safe suffix', () => {
