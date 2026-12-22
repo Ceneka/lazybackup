@@ -1,6 +1,13 @@
 import { db } from '@/lib/db';
 import { backupHistory } from '@/lib/db/schema';
 import { and, eq, inArray, ne } from 'drizzle-orm';
+import { removeArchiveIndex } from './archive-index';
+
+async function removeArchiveIndexesBestEffort(historyIds: readonly string[]): Promise<void> {
+  for (const id of historyIds) {
+    await removeArchiveIndex(id).catch(() => false);
+  }
+}
 
 /** Why a history row's artifact no longer exists at the destination. */
 export const ARTIFACT_REMOVED_BY_VERSION_RETENTION = 'removed by version retention';
@@ -67,6 +74,7 @@ export async function markSupersededArtifacts(options: {
       )
     )
     .returning({ id: backupHistory.id });
+  await removeArchiveIndexesBestEffort(updated.map((row) => row.id));
   return updated.length;
 }
 
@@ -93,6 +101,7 @@ export async function markArtifactsRemoved(
       .update(backupHistory)
       .set({ artifactRemoved: true, artifactRemovedReason: reason })
       .where(inArray(backupHistory.id, ids));
+    await removeArchiveIndexesBestEffort(ids);
     return ids.length;
   } catch (error) {
     console.warn(`Failed to mark artifacts removed by retention: ${error}`);

@@ -6,6 +6,7 @@ import {
 } from '@/lib/backup/history-schema';
 import { httpStatusForRestoreError } from '@/lib/backup/restore-errors';
 import { buildRestoreTargetSummary } from '@/lib/backup/restore-target-summary';
+import { normalizeSelectionPaths } from '@/lib/backup/archive-content';
 import {
   effectiveRestoreConfig,
   parseRestoreSnapshot,
@@ -151,7 +152,7 @@ export async function POST(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const { volumeName, databaseName, targetPath, allowRetarget, targetServerId } =
+    const { volumeName, databaseName, targetPath, allowRetarget, targetServerId, includePaths } =
       restoreHistorySchema.parse(body);
 
     if (targetPath !== undefined && !isNormalizedTargetPath(targetPath)) {
@@ -261,6 +262,27 @@ export async function POST(
       );
     }
 
+    let normalizedIncludePaths: string[] | undefined;
+    if (includePaths !== undefined) {
+      if (sourceType !== 'path' && sourceType !== 'docker_volume') {
+        return NextResponse.json(
+          {
+            error:
+              'Selective restore (includePaths) is only supported for path and Docker volume backups',
+          },
+          { status: 400 }
+        );
+      }
+      try {
+        normalizedIncludePaths = normalizeSelectionPaths(includePaths);
+      } catch (error) {
+        return NextResponse.json(
+          { error: error instanceof Error ? error.message : 'Invalid includePaths' },
+          { status: 400 }
+        );
+      }
+    }
+
     const target = buildRestoreTargetSummary({
       sourceKind: effective.sourceKind,
       sourceType,
@@ -268,7 +290,13 @@ export async function POST(
       sourcePath: effective.sourcePath,
       dbName: effective.dbName,
       volumeName: effective.volumeName,
-      request: { targetPath, targetServerId, databaseName, volumeName },
+      request: {
+        targetPath,
+        targetServerId,
+        databaseName,
+        volumeName,
+        includePaths: normalizedIncludePaths,
+      },
       retargeted,
     });
 
@@ -311,6 +339,7 @@ export async function POST(
             const restored = await restoreDockerVolumeBackup(id, {
               ...restoreOptions,
               volumeName,
+              includePaths: normalizedIncludePaths,
             });
             return { body: { volumeName: restored.volumeName }, log: restored.log };
           }
@@ -318,6 +347,7 @@ export async function POST(
             const restored = await restorePathBackup(id, {
               ...restoreOptions,
               targetPath,
+              includePaths: normalizedIncludePaths,
             });
             return { body: { targetPath: restored.targetPath }, log: restored.log };
           }

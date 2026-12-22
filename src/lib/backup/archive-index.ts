@@ -735,6 +735,8 @@ export type BuildArchiveIndexBaseOptions = {
   signal?: AbortSignal;
   cacheRoot?: string | null;
   createdAt?: string;
+  /** Optional progress callback (uncompressed bytes processed). */
+  onProgress?: (info: { processedBytes: number; totalBytes: number | null }) => void;
 };
 
 function indexHeaderFromOptions(options: BuildArchiveIndexBaseOptions): ArchiveIndexHeader {
@@ -804,6 +806,32 @@ function normalizeEntryForIndex(
 }
 
 /**
+ * Streaming path mapper for consumers that walk a tar stream directly:
+ * normalizes member paths and strips the single archive root folder of path
+ * backups exactly like the index builder. Returns null for the root itself.
+ */
+export function createArchivePathMapper(
+  candidateRootName: string | null | undefined
+): (header: ParsedTarHeader) => { path: string; pathB64?: string; bytes: Buffer } | null {
+  const stripper = createRootStripper(candidateRootName);
+  return (header) => {
+    const normalized = normalizeArchivePathBytes(header.nameBytes);
+    if (normalized.length === 0) return null;
+    const entry = archiveEntryFromHeader(header, 0, 0);
+    if (!entry) return null;
+    const rawPath = normalized;
+    const adjusted = stripper.apply(entry, rawPath);
+    if (!adjusted) return null;
+    const bytes = entryPathBytes(adjusted);
+    return {
+      path: adjusted.path,
+      ...(adjusted.pathB64 ? { pathB64: adjusted.pathB64 } : {}),
+      bytes,
+    };
+  };
+}
+
+/**
  * Build the index from a sequential uncompressed tar stream (one full pass).
  * Returns the entry count; the cache file is written atomically at commit.
  */
@@ -823,8 +851,17 @@ export async function buildArchiveIndexFromTarStream(
   }
   const stripper = createRootStripper(options.candidateRootName);
   let endReason: 'marker' | 'eof' | null = null;
+  let processedBytes = 0;
+  const countedTar = (async function* (): AsyncGenerator<Buffer, void, void> {
+    for await (const chunk of options.tar) {
+      options.signal?.throwIfAborted();
+      processedBytes += chunk.length;
+      options.onProgress?.({ processedBytes, totalBytes: null });
+      yield chunk;
+    }
+  })();
   try {
-    for await (const member of tarMembers(options.tar, {
+    for await (const member of tarMembers(countedTar, {
       onEnd: (reason) => {
         endReason = reason;
       },
@@ -848,7 +885,11 @@ export async function buildArchiveIndexFromTarStream(
       throw new Error('Archive index build failed: tar archive has no end-of-archive marker (truncated?)');
     }
     await writer.commit();
-    await enforceArchiveIndexCacheCap({ root: options.cacheRoot });
+    const writtenPath = resolveArchiveIndexPath(options.historyId, { root: options.cacheRoot });
+    await enforceArchiveIndexCacheCap({
+      root: options.cacheRoot,
+      keepPaths: writtenPath ? [writtenPath] : [],
+    });
     return { entries: writer.entryCount };
   } catch (error) {
     await writer.abort();
@@ -968,13 +1009,18 @@ export async function buildArchiveIndexFromRawRanges(
         if (adjusted) await writer.addEntry(adjusted);
       }
       offset = memberEnd;
+      options.onProgress?.({ processedBytes: offset, totalBytes: totalSize });
     }
     options.signal?.throwIfAborted();
     if (!sawZero) {
       throw new Error('Archive index build failed: tar archive has no end-of-archive marker (truncated?)');
     }
     await writer.commit();
-    await enforceArchiveIndexCacheCap({ root: options.cacheRoot });
+    const writtenPath = resolveArchiveIndexPath(options.historyId, { root: options.cacheRoot });
+    await enforceArchiveIndexCacheCap({
+      root: options.cacheRoot,
+      keepPaths: writtenPath ? [writtenPath] : [],
+    });
     return { entries: writer.entryCount };
   } catch (error) {
     await writer.abort();

@@ -303,6 +303,24 @@ export function registerLazyBackupTools(
   // Mutating tools omitted from tools/list when the token is read_only (still denied at call time).
   if (canWrite) {
     server.registerTool(
+      'list_backup_files',
+      {
+        title: 'List backup files',
+        description:
+          'List or search the files inside a successful path or docker_volume backup run (artifact contents are data, so tokens with read_only do not see or call this tool). Returns {status:"ready",entries,nextCursor}, or {status:"indexing"} while an archive index is being built in the background, or {status:"waiting",recallId} when a Bro Space recall is pending.',
+        inputSchema: z.object({
+          historyId: z.string().describe('History entry id'),
+          path: z.string().optional().describe('Directory relative to the backup root (omit for root)'),
+          search: z.string().optional().describe('Case-insensitive substring search'),
+          cursor: z.string().optional().describe('nextCursor from the previous page'),
+          limit: z.number().int().min(1).max(500).optional(),
+        }),
+      },
+      async ({ historyId, path, search, cursor, limit }) =>
+        ops.listBackupFilesOp(c, historyId, { path, search, cursor, limit })
+    )
+
+    server.registerTool(
       'create_backup',
       {
         title: 'Create backup',
@@ -434,6 +452,14 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
             .string()
             .optional()
             .describe('Restore onto this server instead of the original source'),
+          includePaths: z
+            .array(z.string())
+            .min(1)
+            .max(1000)
+            .optional()
+            .describe(
+              'Selective restore (path and docker_volume only): relative paths to restore instead of the whole backup'
+            ),
           wait: z
             .boolean()
             .optional()
@@ -442,12 +468,13 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
             ),
         }),
       },
-      async ({ id, confirm, targetPath, volumeName, databaseName, targetServerId, wait }) =>
+      async ({ id, confirm, targetPath, volumeName, databaseName, targetServerId, includePaths, wait }) =>
         ops.restoreHistoryOp(c, id, confirm, {
           targetPath,
           volumeName,
           databaseName,
           targetServerId,
+          includePaths,
           wait,
         })
     )

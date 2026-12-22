@@ -279,6 +279,7 @@ export function useRestoreBackupHistory() {
       targetPath,
       allowRetarget,
       targetServerId,
+      includePaths,
       retry,
       wait,
     }: {
@@ -288,6 +289,8 @@ export function useRestoreBackupHistory() {
       targetPath?: string
       allowRetarget?: boolean
       targetServerId?: string | null
+      /** Selective restore: relative paths to restore instead of the whole backup. */
+      includePaths?: string[]
       /** Forget a failed friend recall and ask again (server: `retry: true`). */
       retry?: boolean
       /** Await the restore result synchronously (server: `wait: true`). */
@@ -303,6 +306,7 @@ export function useRestoreBackupHistory() {
           targetPath,
           allowRetarget,
           targetServerId,
+          ...(includePaths && includePaths.length > 0 ? { includePaths } : {}),
           ...(retry ? { retry: true } : {}),
           ...(wait ? { wait: true } : {}),
         }),

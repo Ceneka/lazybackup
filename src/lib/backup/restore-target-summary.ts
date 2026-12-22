@@ -19,6 +19,8 @@ export type RestoreTargetSummary = {
   volume: string | null;
   /** The request left the run's original target (or asked `allowRetarget`). */
   retargeted: boolean;
+  /** Selective restore: number of requested paths (absent/null for a full restore). */
+  selectionCount?: number | null;
 };
 
 export type RestoreTargetRequestFields = {
@@ -26,6 +28,7 @@ export type RestoreTargetRequestFields = {
   databaseName?: string | null;
   volumeName?: string | null;
   targetServerId?: string | null;
+  includePaths?: readonly string[] | null;
 };
 
 function trimmed(value: string | null | undefined): string | null {
@@ -95,6 +98,9 @@ export function buildRestoreTargetSummary(input: {
     database,
     volume,
     retargeted: input.retargeted,
+    ...(input.request.includePaths
+      ? { selectionCount: input.request.includePaths.length }
+      : {}),
   };
 }
 
@@ -150,5 +156,8 @@ export function parseRestoreTargetSummary(
     database: stringOrNull(obj.database),
     volume: stringOrNull(obj.volume),
     retargeted: obj.retargeted === true,
+    ...(typeof obj.selectionCount === 'number' && Number.isSafeInteger(obj.selectionCount)
+      ? { selectionCount: obj.selectionCount }
+      : {}),
   };
 }
