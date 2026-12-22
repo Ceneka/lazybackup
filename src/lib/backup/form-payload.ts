@@ -121,9 +121,10 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       deleteExtraneous: false,
       bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
       runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
-      restoreTestIntervalDays: parseRestoreTestIntervalDays(
-        data.restoreTestIntervalDays
-      ),
+      restoreTestIntervalDays:
+        data.destinationKind === "peer"
+          ? null
+          : parseRestoreTestIntervalDays(data.restoreTestIntervalDays),
       restoreTestImage: (data.restoreTestImage ?? "").trim() || null,
       enableVersioning:
         data.destinationKind === "peer" ? true : data.enableVersioning,
@@ -225,9 +226,10 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       data.deleteExtraneous,
     bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
     runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
-    restoreTestIntervalDays: parseRestoreTestIntervalDays(
-      data.restoreTestIntervalDays
-    ),
+    restoreTestIntervalDays:
+      data.destinationKind === "peer"
+        ? null
+        : parseRestoreTestIntervalDays(data.restoreTestIntervalDays),
     restoreTestImage: (data.restoreTestImage ?? "").trim() || null,
     enableVersioning: data.destinationKind === "peer" ? true : data.enableVersioning,
     versionsToKeep: data.versionsToKeep,

@@ -119,6 +119,58 @@ describe('restore test config schema', () => {
     ).toBe(false);
   });
 
+  test('rejects scheduling a restore test for Bro Space peer destinations (create and partial PUT)', () => {
+    const peer = {
+      ...baseConfig(),
+      destinationKind: 'peer',
+      destinationPeerId: 'peer-1',
+      restoreTestIntervalDays: 7,
+    };
+    const rejected = backupConfigSchema.safeParse(peer);
+    expect(rejected.success).toBe(false);
+    if (!rejected.success) {
+      expect(rejected.error.issues[0]?.path).toEqual(['restoreTestIntervalDays']);
+      expect(rejected.error.issues[0]?.message).toContain('Bro Space peer');
+    }
+    expect(
+      backupConfigSchema.safeParse({ ...peer, restoreTestIntervalDays: null }).success
+    ).toBe(true);
+
+    const existingPeer = existingConfig({
+      destinationKind: 'peer',
+      destinationPeerId: 'peer-1',
+      restoreTestIntervalDays: null,
+    });
+    const partial = buildBackupConfigUpdate(
+      existingPeer,
+      backupConfigUpdateSchema.parse({ name: 'Renamed peer' })
+    );
+    expect(partial.update).not.toHaveProperty('restoreTestIntervalDays');
+    expect(() =>
+      buildBackupConfigUpdate(
+        existingPeer,
+        backupConfigUpdateSchema.parse({ restoreTestIntervalDays: 7 })
+      )
+    ).toThrow(/Bro Space peer/);
+
+    const scheduledLocal = existingConfig();
+    expect(() =>
+      buildBackupConfigUpdate(
+        scheduledLocal,
+        backupConfigUpdateSchema.parse({
+          destinationKind: 'peer',
+          destinationPeerId: 'peer-1',
+        })
+      )
+    ).toThrow(/Bro Space peer/);
+    expect(
+      buildBackupConfigUpdate(
+        scheduledLocal,
+        backupConfigUpdateSchema.parse({ name: 'Still local' })
+      ).candidate.restoreTestIntervalDays
+    ).toBe(7);
+  });
+
   test('PUT merge keeps omitted values, clears null, and updates values', () => {
     const existing = existingConfig();
     const kept = buildBackupConfigUpdate(
@@ -220,6 +272,10 @@ describe('restore test config schema', () => {
     const payload = formDataToPayload(form);
     expect(payload.restoreTestIntervalDays).toBe(14);
     expect(payload.restoreTestImage).toBe('postgres:16');
+    expect(
+      formDataToPayload({ ...form, destinationKind: 'peer', destinationPeerId: 'peer-1' })
+        .restoreTestIntervalDays
+    ).toBeNull();
     expect(
       formDataToPayload({ ...form, restoreTestIntervalDays: '', restoreTestImage: '' })
     ).toMatchObject({ restoreTestIntervalDays: null, restoreTestImage: null });

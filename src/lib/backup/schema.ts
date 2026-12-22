@@ -340,6 +340,13 @@ export const backupConfigSchema = backupConfigObjectSchema
           path: ['destinationPeerId'],
         });
       }
+      if ((data.restoreTestIntervalDays ?? 0) > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Scheduled restore tests are not available for Bro Space peer destinations',
+          path: ['restoreTestIntervalDays'],
+        });
+      }
     }
 
     if (data.enableDedup && data.sourceType === 'lazybackup_instance') {

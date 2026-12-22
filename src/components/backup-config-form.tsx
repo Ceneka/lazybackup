@@ -3168,7 +3168,8 @@ export function BackupConfigForm({
           </p>
         </div>
 
-        {formData.sourceType !== "lazybackup_instance" && (
+        {formData.sourceType !== "lazybackup_instance" &&
+          formData.destinationKind !== "peer" && (
         <div className="space-y-1 rounded-md border p-3">
           <div className="text-sm font-medium">Restore test</div>
           <p className="text-xs text-muted-foreground">

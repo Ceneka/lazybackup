@@ -54,21 +54,11 @@ describe('planRestoreTestScheduler', () => {
     expect(planned).toEqual([{ configId: 'due', configName: 'Nightly DB' }]);
   });
 
-  test('a recent successful or unavailable test is not due; old one is; failed cools down 24h', () => {
+  test('only an ok test satisfies the interval; unavailable and failed retry after 24h', () => {
     expect(
       planRestoreTestScheduler({
         configs: [config()],
         runsByConfig: new Map([['cfg-1', [run({ endTime: new Date(NOW.getTime() - 2 * DAY) })]]]),
-        configsWithSuccessfulRun: new Set(['cfg-1']),
-        now: NOW,
-      })
-    ).toEqual([]);
-    expect(
-      planRestoreTestScheduler({
-        configs: [config()],
-        runsByConfig: new Map([
-          ['cfg-1', [run({ status: 'unavailable', endTime: new Date(NOW.getTime() - 2 * DAY) })]],
-        ]),
         configsWithSuccessfulRun: new Set(['cfg-1']),
         now: NOW,
       })
@@ -81,6 +71,34 @@ describe('planRestoreTestScheduler', () => {
         now: NOW,
       })
     ).toHaveLength(1);
+
+    const unavailableOld = run({
+      status: 'unavailable',
+      startTime: new Date(NOW.getTime() - 2 * DAY),
+      endTime: new Date(NOW.getTime() - 2 * DAY + 1000),
+    });
+    expect(
+      planRestoreTestScheduler({
+        configs: [config()],
+        runsByConfig: new Map([['cfg-1', [unavailableOld]]]),
+        configsWithSuccessfulRun: new Set(['cfg-1']),
+        now: NOW,
+      })
+    ).toHaveLength(1);
+
+    const unavailableRecent = run({
+      status: 'unavailable',
+      startTime: new Date(NOW.getTime() - 12 * 60 * 60 * 1000),
+      endTime: new Date(NOW.getTime() - 12 * 60 * 60 * 1000 + 1000),
+    });
+    expect(
+      planRestoreTestScheduler({
+        configs: [config()],
+        runsByConfig: new Map([['cfg-1', [unavailableRecent]]]),
+        configsWithSuccessfulRun: new Set(['cfg-1']),
+        now: NOW,
+      })
+    ).toEqual([]);
 
     const failedRecent = run({
       status: 'failed',
@@ -109,6 +127,32 @@ describe('planRestoreTestScheduler', () => {
         now: NOW,
       })
     ).toHaveLength(1);
+
+    // A recent ok still satisfies the interval even if an unavailable retry
+    // followed it, as long as the 24h attempt gap has passed.
+    const okOld = run({
+      startTime: new Date(NOW.getTime() - 8 * DAY),
+      endTime: new Date(NOW.getTime() - 8 * DAY + 1000),
+    });
+    expect(
+      planRestoreTestScheduler({
+        configs: [config()],
+        runsByConfig: new Map([['cfg-1', [okOld, unavailableOld]]]),
+        configsWithSuccessfulRun: new Set(['cfg-1']),
+        now: NOW,
+      })
+    ).toHaveLength(1);
+  });
+
+  test('skips Bro Space peer destinations', () => {
+    expect(
+      planRestoreTestScheduler({
+        configs: [config({ destinationKind: 'peer' })],
+        runsByConfig: new Map(),
+        configsWithSuccessfulRun: new Set(['cfg-1']),
+        now: NOW,
+      })
+    ).toEqual([]);
   });
 
   test('any active verify/repair/restore-test row blocks scheduling', () => {

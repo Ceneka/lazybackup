@@ -182,8 +182,10 @@ export type RestoreTestSchedulerPlanInput = {
 
 /**
  * Pure due planner for per-backup restore tests. A config opts in with
- * restoreTestIntervalDays > 0; failures cool down for 24 h (same as verify);
- * any active verify/repair/restore-test row blocks a new test.
+ * restoreTestIntervalDays > 0; only an `ok` test satisfies the interval, while
+ * failures and `unavailable` outcomes retry after the 24 h attempt gap (same
+ * as verify); any active verify/repair/restore-test row blocks a new test.
+ * Bro Space peer destinations cannot be restore-tested and are skipped.
  */
 export function planRestoreTestScheduler(
   input: RestoreTestSchedulerPlanInput
@@ -193,6 +195,7 @@ export function planRestoreTestScheduler(
   for (const config of input.configs) {
     if (!config.enabled) continue;
     if (config.sourceType === 'lazybackup_instance') continue;
+    if ((config.destinationKind || 'local') === 'peer') continue;
     const intervalDays = config.restoreTestIntervalDays ?? 0;
     if (!Number.isInteger(intervalDays) || intervalDays <= 0 || intervalDays > 365) continue;
     if (!input.configsWithSuccessfulRun.has(config.id)) continue;
@@ -206,7 +209,7 @@ export function planRestoreTestScheduler(
       continue;
     }
     const finishedMs = latestBy(
-      restoreRuns.filter((run) => run.status === 'ok' || run.status === 'unavailable'),
+      restoreRuns.filter((run) => run.status === 'ok'),
       finishedEndMs
     );
     if (finishedMs !== null && nowMs - finishedMs <= intervalDays * DAY_MS) continue;
@@ -327,6 +330,7 @@ function defaultDependencies(): VerifySchedulerDependencies {
       if (!config) return 'skipped';
       if (!config.enabled) return 'skipped';
       if (config.sourceType === 'lazybackup_instance') return 'skipped';
+      if ((config.destinationKind || 'local') === 'peer') return 'skipped';
       if (
         !Number.isInteger(config.restoreTestIntervalDays ?? 0) ||
         (config.restoreTestIntervalDays ?? 0) <= 0
