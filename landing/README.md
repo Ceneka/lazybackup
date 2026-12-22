@@ -45,6 +45,7 @@ Root directory = `landing` still has the parent repo on disk.)
 ## Routes
 
 - `/` — product landing
+- `/from/<site>` — same page as `/` (canonical `/`), one path per place we post a link, so visits can be told apart in Cloudflare Web Analytics (it drops query strings, so `utm_*` does not work). Add new ones in `src/app/from/[site]/page.tsx`
 - `/features` — detailed feature walkthrough
 - `/compare` — LazyBackup vs rsync/cron (and briefly Restic/Borg/Duplicati)
 - `/bro` — Bro Space: offsite backups at a friend's place, recovery kit, limits

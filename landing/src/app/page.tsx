@@ -7,6 +7,7 @@ import {
   GITHUB_URL,
   OG_IMAGE,
   SITE_URL,
+  XDA_REVIEW_URL,
 } from "@/components/landing/features-data";
 import { FlowHero } from "@/components/landing/flow-hero";
 import { InstallTabs } from "@/components/landing/install-tabs";
@@ -172,6 +173,24 @@ export default function Home() {
                 <span className="mx-1 text-slate-700">·</span>amd64 + arm64
               </span>
             </p>
+            <figure className="mt-8 max-w-xl border-l-2 border-emerald-400/40 pl-4">
+              <blockquote className="text-sm leading-relaxed text-slate-300">
+                &ldquo;One of the best tools aimed at solving that problem that
+                I&rsquo;ve come across lately.&rdquo;
+              </blockquote>
+              <figcaption className="mt-1.5 text-sm text-slate-500">
+                Featured on{" "}
+                <a
+                  href={XDA_REVIEW_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-emerald-300 underline-offset-4 transition hover:text-emerald-200 hover:underline"
+                >
+                  XDA
+                </a>
+                , November 2026
+              </figcaption>
+            </figure>
           </div>
           <div className="min-w-0">
             <FlowHero />
