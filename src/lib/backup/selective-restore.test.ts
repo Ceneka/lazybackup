@@ -640,7 +640,8 @@ describe('file browser + selective restore for a deduplicated archive', () => {
     for (const name of packNames) {
       const full = path.join(packsDir, name);
       const bytes = await fs.readFile(full);
-      bytes.fill(0x42, 0, Math.min(bytes.length, 32));
+      // Damage every chunk: which one holds config.php depends on tar's readdir order.
+      bytes.fill(0x42);
       await fs.writeFile(full, bytes);
     }
     const target2 = path.join(caseDir, 'restore-corrupt');
