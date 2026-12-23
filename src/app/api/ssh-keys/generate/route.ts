@@ -4,21 +4,16 @@ import {
   buildAuthorizedKeysInstallCommand,
   generateStoredEd25519KeyPair,
 } from '@/lib/ssh/generate-key';
+import { sshKeyGenerateSchema } from '@/lib/ssh/ssh-key-schemas';
 import { nanoid } from 'nanoid';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-
-const generateSchema = z.object({
-  name: z.string().min(1).max(120).optional(),
-  /** Created from a server/Git form: removed if nothing uses it within 24 h. */
-  provisional: z.boolean().optional(),
-});
 
 /** POST /api/ssh-keys/generate — create an Ed25519 key and return a paste-on-host install command. */
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json().catch(() => ({}));
-    const { name: requestedName, provisional } = generateSchema.parse(body);
+    const { name: requestedName, provisional } = sshKeyGenerateSchema.parse(body);
 
     const id = nanoid();
     const name =

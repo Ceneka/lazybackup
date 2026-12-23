@@ -7,17 +7,10 @@ import {
   validatePrivateKeyPath,
   validateSshKeyMaterial,
 } from '@/lib/ssh/key-validate';
+import { sshKeyUpdateSchema } from '@/lib/ssh/ssh-key-schemas';
 import { eq } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-
-// SSH key validation schema for updates
-const sshKeyUpdateSchema = z.object({
-  name: z.string().min(1, 'Name is required').optional(),
-  privateKeyPath: z.string().optional(),
-  publicKeyPath: z.string().optional(),
-  privateKeyContent: z.string().optional(),
-});
 
 /** 400 with a field path the form can highlight (same shape as Zod issues). */
 function fieldError(field: string, message: string) {

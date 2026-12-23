@@ -6,6 +6,7 @@ import {
   validatePrivateKeyMaterial,
   validatePrivateKeyPath,
 } from '@/lib/ssh/key-validate';
+import { sshKeyCreateSchema } from '@/lib/ssh/ssh-key-schemas';
 import { promises as fs } from 'fs';
 import { nanoid } from 'nanoid';
 import { NextRequest, NextResponse } from 'next/server';
@@ -19,14 +20,6 @@ interface SystemSSHKey {
   privateKeyPath: string;
   publicKeyPath?: string;
 }
-
-// SSH key validation schema
-const sshKeySchema = z.object({
-  name: z.string().min(1, 'Name is required'),
-  privateKeyPath: z.string().optional(),
-  publicKeyPath: z.string().optional(),
-  privateKeyContent: z.string().optional(),
-});
 
 /** 400 with a field path the form can highlight (same shape as Zod issues). */
 function fieldError(field: string, message: string) {
@@ -122,7 +115,7 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
 
     // Validate the request body
-    const validatedData = sshKeySchema.parse(body);
+    const validatedData = sshKeyCreateSchema.parse(body);
 
     const privateKeyContent = validatedData.privateKeyContent?.trim()
       ? validatedData.privateKeyContent
