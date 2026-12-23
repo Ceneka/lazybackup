@@ -24,6 +24,193 @@ export type BlogPost = {
 
 export const posts: BlogPost[] = [
   {
+    slug: "lazybackup-0-10-0-restore-tests",
+    title: "LazyBackup 0.10.0: know it restores before you need it",
+    description:
+      "0.10.0 adds restore tests that load a backup into a throwaway target, Browse files to restore only the files you need, verify and repair for deduplicated storage, optional metadata preservation, failed-restore alerts and MySQL/MariaDB events.",
+    date: "2026-12-23",
+    dateLabel: "Dec 23, 2026",
+    readingMinutes: 7,
+    tags: ["release", "restore", "dedup"],
+    cover: {
+      src: "/screenshots/restore-test.png",
+      alt: "Backup detail of a Postgres backup with the Restore test dialog open showing Restore test passed with the tables and rows that were loaded",
+    },
+    body: [
+      {
+        type: "p",
+        text: "A backup run that ends green proves one thing: bytes were copied. It does not prove the dump loads, the archive extracts, or the file you deleted last week is still there. 0.10.0 closes that gap with restore tests, makes individual files reachable with Browse files and selective restore, and adds verification and repair for deduplicated storage.",
+      },
+      {
+        type: "callout",
+        text: "Summary: restore tests load the latest run into a throwaway target on demand or on a schedule; Browse files restores only the files you pick; Verify and Repair check and heal deduplicated storage; plain folder backups can preserve hard links, ACLs, xattrs, sparse files and numeric owners.",
+      },
+      {
+        type: "h2",
+        text: "A green run is not a restore",
+      },
+      {
+        type: "p",
+        text: "Every backup tool can copy a bad source or write an archive that does not load. A truncated dump, a corrupt pack or a path tree that lost files all leave a successful-looking history row. Checks during the run catch an archive that cannot be read back; a restore test goes further and proves the backup loads where it matters.",
+      },
+      {
+        type: "h2",
+        text: "Restore tests",
+      },
+      {
+        type: "p",
+        text: "Open a backup and click Restore test. LazyBackup takes the latest successful run with a stored artifact (or a chosen historyId through the API or MCP), resolves it exactly like a restore, loads it into something disposable, checks the result and removes the target. It never writes to the source, the destination, the real database or the volume.",
+      },
+      {
+        type: "img",
+        src: "/screenshots/restore-test.png",
+        alt: "Postgres backup detail with the Restore test dialog open showing Restore test passed with the tables and rows that were loaded",
+        caption:
+          "Restore test on a Postgres backup — the latest run loaded into a throwaway container and checked.",
+      },
+      {
+        type: "p",
+        text: "What each source does:",
+      },
+      {
+        type: "ul",
+        items: [
+          "PostgreSQL, MySQL and MariaDB load the dump into a temporary Docker container with --network none, no published ports or bind mounts, an anonymous volume, a random password and the MySQL/MariaDB event scheduler off. The image comes from the source container when the source uses Docker exec on the same host; otherwise it comes from the dump header (postgres:16, mysql:8.0, mariadb:11.4). Set Restore test image for PostGIS, pgvector or another variant. Free space on the Docker host is checked first, and the result reports tables and rows.",
+          "SQLite decompresses to a temporary file, runs PRAGMA integrity_check and counts tables.",
+          "Docker volume, path and Git archives are verified and extracted to a temp directory, comparing files and bytes with the archive; Git mirrors also run git fsck. When temp space is short it checks the complete archive by reading it instead of extracting.",
+          "Plain path trees and S3 prefixes are walked completely, counts are compared with the run history, and a bounded sample (up to 32 files / 32 MiB) is read end to end. Extra files are noted, never failures; missing files fail only beyond what skipped symlinks explain.",
+        ],
+      },
+      {
+        type: "h2",
+        text: "Failed is not the same as unavailable",
+      },
+      {
+        type: "p",
+        text: "A restore test that cannot run is not proof that the backup is broken. LazyBackup separates the two:",
+      },
+      {
+        type: "ul",
+        items: [
+          "failed means the backup itself did not restore: bad SQL, a gzip or hash error, a corrupt archive, or missing tables where a non-empty dump should have created them. The failure webhook gets backup.restore_test_failed once per failing streak.",
+          "unavailable means the environment or a race prevented the test: no Docker, not enough Docker or temp space, a missing or unpullable image, a missing database extension, a container that exits or is OOM-killed, the 2-hour timeout, the backup changing while it is read, or a Bro Space peer destination. Status warns about scheduled tests that cannot run without calling the backup damaged.",
+          "Cancelling a restore test stays silent. Restore tests are not available for Bro Space peer destinations or LazyBackup instance backups; restore those manually from History.",
+        ],
+      },
+      {
+        type: "h2",
+        text: "Schedule it or run it by hand",
+      },
+      {
+        type: "p",
+        text: "Set a Restore test interval (1–365 days) on the backup; a Restore test image is optional. The scheduler runs one restore test at a time. Only an ok result resets the interval; failed and unavailable attempts retry after 24 hours. A recent successful restore test also satisfies the 90-day restore-confidence check on Status, and Prometheus exports lazybackup_last_restore_test_success_timestamp_seconds. A restore test reserves the backup against Repair and skips retention/GC for a backup run while the destination is read; it never blocks or fails a backup.",
+      },
+      {
+        type: "code",
+        lang: "text",
+        code: `# MCP: start a test and return a verifyId (omit wait:false to wait)
+test_restore { "id": "<backup id>", "wait": false }
+
+# REST: write token or browser session
+POST /api/backups/<backup id>/restore-test
+GET  /api/verifications/<verifyId>`,
+      },
+      {
+        type: "h2",
+        text: "Get back one file, not the whole backup",
+      },
+      {
+        type: "p",
+        text: "Restoring a 40 GB volume to recover one config file is a bad afternoon. On a successful path or Docker volume run, History now has Browse files: open folders, search, tick the files you want, download them or restore them over the target. Nothing else at the target is changed or deleted.",
+      },
+      {
+        type: "img",
+        src: "/screenshots/browse-files.png",
+        alt: "Browse files dialog on a successful folder run in History with a folder open, files selected, and Download and Restore selected buttons",
+        caption:
+          "Browse files on a folder run — pick the files, download them or open the restore dialog with that selection.",
+      },
+      {
+        type: "p",
+        text: "Downloads are always plaintext, even when the backup is encrypted: a single file comes back as its bytes, and a folder or multiple files stream as a tar.gz. For restore, Restore selected… opens the normal restore dialog with the selection shown and sent as includePaths; paths stay relative under the target and folders include their descendants. Missing paths are rejected before anything is written, and existing files that are not selected are left alone.",
+      },
+      {
+        type: "ul",
+        items: [
+          "Works on local, SSH, S3 and Bro Space destinations, for plain trees, archives, deduplicated backups and encrypted backups. A deduplicated backup reads only the chunks covering the selected files; Bro Space recalls only the packs and indexes needed for that selection.",
+          "Path trees are listed live one directory at a time. Search is bounded (200 directories, 20,000 entries, 5 seconds, 200 results) and says when it stopped early. A symlink in any path component is rejected. Archives get a disposable local member index, built on demand in the background.",
+          "API and MCP: GET /api/history/:id/files, GET /api/history/:id/files/download, and includePaths on POST /api/history/:id/restore; MCP list_backup_files and restore_history with includePaths. read_only tokens get 403 on file listing and download because file names and contents are data.",
+          "Not available for database dumps, Git mirrors or LazyBackup instance archives: download the archive or use the normal restore.",
+        ],
+      },
+      {
+        type: "h2",
+        text: "Verify and repair deduplicated storage",
+      },
+      {
+        type: "p",
+        text: "Deduplicated backups now check themselves. A quick check verifies manifests, indexes, pack sizes and that every chunk resolves to a pack; it also re-reads packs already known to be damaged. A deep check reads every pack once, checks its SHA-256 and decodes every chunk blob. Quick checks run weekly by default; deep checks are opt-in under Settings → Data & maintenance because reading every pack on S3 costs egress.",
+      },
+      {
+        type: "img",
+        src: "/screenshots/dedup-verify.png",
+        alt: "Deduplicated backup detail with the Verify deduplicated storage dialog open showing a passed deep check",
+        caption:
+          "Verify deduplicated storage — quick metadata check or a deep read of every pack and chunk.",
+      },
+      {
+        type: "p",
+        text: "When a check finds damage, affected history rows get a Damaged badge and the failure webhook gets backup.verify_failed once per new damage signature. Repair salvages every healthy chunk from damaged packs into fresh packs and retires damaged indexes, so the next backup uploads the missing chunks again. It never invents data: chunks whose source is gone stay lost, and old runs that need them stay marked Damaged. Repair is exclusive with backups, restores and linked copies of that backup. On Bro Space your friend's app checks its own disk; deep checks transfer no backup data, and the friend needs LazyBro or LazyBackup 0.10.0. The friend computes the hash, so this catches disk failures and lost objects, not a lying friend; only a restore proves the data.",
+      },
+      {
+        type: "p",
+        text: "Prometheus exports lazybackup_dedup_verify_problems and lazybackup_last_verify_success_timestamp_seconds. The full trust model is in docs/dedup-trust.md.",
+      },
+      {
+        type: "h2",
+        text: "Also in 0.10.0",
+      },
+      {
+        type: "ul",
+        items: [
+          "Preserve all file metadata: optional Keep ACLs, extended attributes, hard links and sparse files on plain folder backups between local and SSH endpoints (rsync -H -A -X -S --numeric-ids). Validate checks both endpoints, runs fail instead of degrading, and it is not available with dedup or encryption.",
+          "Failed restore alerts: the failure webhook sends restore.failed with the restore id and target, including restores left running by a restart. Cancelled restores stay silent.",
+          "MySQL and MariaDB scheduled events are included when a SHOW EVENTS probe succeeds; without the EVENT privilege the dump still runs and the log names the GRANT EVENT needed.",
+          "Deduplicated backups and restores with almost no temp space: archives stream into and out of the chunk store, using about two ~16 MiB packs instead of a full archive. DEDUP_ARCHIVE_STAGING=stream|stage forces a mode; auto stages only when the temp dir has room.",
+          "Incremental dedup from S3 and Git: only new or changed objects and pack files are read.",
+          "Runs that cannot fit do not start: when a whole archive must be written on this host and free space is below what the last run needed, the run stops before touching anything and names the disk. DISK_PREFLIGHT=warn keeps the old warning.",
+          "Fixed: a plain folder backup of a single file restores to the exact target path; a killed restore's hidden sibling folder is cleaned up at next start; deduplicated uploads are checked for size and SHA-256 where possible; GC repack verifies every chunk before copying it.",
+        ],
+      },
+      {
+        type: "h2",
+        text: "Upgrading",
+      },
+      {
+        type: "p",
+        text: "Pull the release image and recreate the container; schema additions apply automatically on start. Behavior worth knowing:",
+      },
+      {
+        type: "ul",
+        items: [
+          "The first deduplicated run of each Git, S3 and folder backup after upgrading reads everything once to build its incremental catalog and caches. Later runs read only new or changed data.",
+          "Verification of Bro Space backups runs on the friend's device and needs LazyBro or LazyBackup 0.10.0 there. Update the friend's app; older apps get a clear update message.",
+          "Database contents could end up in run logs. Up to 0.9.1, a native PostgreSQL, MySQL or MariaDB dump taken directly on the LazyBackup host (not from an SSH server, not docker exec, not SQLite) copied the dump itself into the run log, where anyone who could open History — including a read_only API token — could read it. Upgrading removes that data from stored logs. Snapshots of the old database (data.db.pre-*) and earlier instance backups may still contain it; delete the ones you do not need.",
+        ],
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `docker compose pull && docker compose up -d`,
+      },
+      {
+        type: "link",
+        href: "/changelog",
+        text: "Full 0.10.0 changelog and security advisory →",
+      },
+    ],
+  },
+  {
     slug: "lazybackup-0-5-0-bro-recovery",
     title: "LazyBackup 0.5.0: recover from a friend, and only send what changed",
     description:
@@ -90,13 +277,13 @@ export const posts: BlogPost[] = [
       {
         type: "ul",
         items: [
-          "Versioned folder backups to a local or SSH destination hard-link files that did not change since the previous version. The run log says “Incremental: unchanged files hard-linked from …”. Thirty versions cost about one copy plus the changes, and storage totals count shared files once. Encrypted, S3 and scp-only backups still keep full copies.",
-          "Non-versioned S3 backups without file retention skip the upload when the archive is identical to the last delivered one. The run records 0 bytes transferred and “upload skipped”. The bytes are still re-sent at least once a week, so a remote copy that went missing is repaired.",
+          "Versioned folder backups to a local or SSH destination hard-link files that did not change since the previous version. The run log says “Incremental: unchanged files hard-linked from …”. Thirty versions cost about one copy plus the changes, and storage totals count shared files once. Encrypted, S3 and scp-only backups without deduplicated storage still keep full archive copies.",
+          "Bro and S3 backups without file retention skip the upload when the archive is identical to the last delivered one; versioned Bro and S3 runs reuse the previous version's object instead of filling a new folder. The run records 0 bytes transferred and “upload skipped”. The bytes are still re-sent at least once a week, so a remote copy that went missing is repaired.",
         ],
       },
       {
         type: "p",
-        text: "Where skips happen: idle Postgres or SQLite dumps, and an unchanged volume or folder archive. Where they do not: MySQL and MariaDB dumps, because mysqldump writes its run time into the file by default, so the bytes differ on every run. Git mirrors are cloned fresh each run, so they are never skipped. Versioned and file-retention backups always upload each run.",
+        text: "Where skips happen: idle Postgres or SQLite dumps, and an unchanged volume or folder archive, on Bro and S3 destinations without file retention. Where they do not: MySQL and MariaDB dumps, because mysqldump writes its run time into the file by default, so the bytes differ on every run; file-retention backups; LazyBackup instance archives; and deduplicated backups (which already store chunks once). Git mirrors are persistent and fetched incrementally, so they are not cloned fresh every run.",
       },
       {
         type: "h2",
@@ -287,9 +474,9 @@ export const posts: BlogPost[] = [
       {
         type: "img",
         src: "/screenshots/mcp-api.png",
-        alt: "Settings API tab with the access-level choices and existing tokens labelled Full access and Read only",
+        alt: "Settings API & MCP tab with the access-level choices and existing tokens labelled Full access and Read only",
         caption:
-          "Settings → API — choose the token’s access level before it exists.",
+          "Settings → API & MCP — choose the token’s access level before it exists.",
       },
       {
         type: "h2",
@@ -332,7 +519,7 @@ docker compose pull && docker compose up -d`,
       {
         type: "ul",
         items: [
-          "Settings → General saves only when you click Save changes. Webhook presets only fill the form until you click Save webhook settings.",
+          "Settings → General saves only when you click Save changes. On Settings → Notifications, webhook presets only fill the form until you click Save webhook settings.",
           "New API tokens require an access level—Read only, Read & write, or Read, write & shell. Existing unrestricted tokens show as Full access.",
           "Dashboard and History day filters, chart buckets, and scheduled times use the app timezone. Success rate counts finished runs only, so running jobs cannot skew it.",
           "The backup form rejects invalid cron expressions at save time instead of storing a schedule that never runs.",
@@ -663,14 +850,14 @@ Land:  age ciphertext → local mailbox staging → peer pull → ack`,
         type: "ol",
         items: [
           "Enable an app password (recommended) so the UI and API aren’t open on the network.",
-          "Open Settings → API (API tokens & MCP).",
+          "Open Settings → API & MCP (API tokens & MCP).",
           "Create a token and choose an access level—the plaintext stays in the banner at the top of Settings until you hide it or leave the page.",
           "Revoke anytime from the same list if a laptop or agent is gone.",
         ],
       },
       {
         type: "p",
-        text: "Tokens are created with an explicit access level. Read only can inspect, validate_backup, and test_*—it cannot mutate, and write tools are omitted from its MCP catalog. Read & write can create, edit, run, and delete backups and connections but has no remote shell. Read, write & shell adds exec_command and pre-backup commands. Nothing is preselected, and older unrestricted tokens are labelled Full access. Treat write tokens like the app password. Prefer HTTPS, or keep the instance on a trusted LAN.",
+        text: "Tokens are created with an explicit access level. Read only can inspect, call validate_backup, preview_retention, get_verification, run a quick verify_backup, and call test_server on a stored server—it cannot mutate, call test_database with ad-hoc credentials, or use any write tool (test_restore, repair_backup, list_backup_files and restore_history are omitted from its MCP catalog). Read & write can create, edit, run, and delete backups and servers, test ad-hoc database credentials, restore including selected files, run restore tests, verify, and list backup files, but has no remote shell. Read, write & shell adds exec_command and pre-backup commands. Nothing is preselected, and older unrestricted tokens are labelled Full access. Treat write tokens like the app password. Prefer HTTPS, or keep the instance on a trusted LAN.",
       },
       {
         type: "h2",
@@ -717,11 +904,12 @@ Land:  age ciphertext → local mailbox staging → peer pull → ack`,
         items: [
           "Inspect: list_backups, get_backup, list_history, get_history, get_dashboard, get_status, list_servers, list_s3_profiles",
           "Discover: find_server, list_docker_volumes, list_docker_containers, get_container_db_hints",
-          "Probe: validate_backup, test_server, test_database (allowed for read-only tokens)",
-          "Operate: run_backup, toggle_backup",
-          "Manage: create_backup, update_backup, create_server, update_server",
+          "Probe: validate_backup, preview_retention, verify_backup, get_verification, test_server (read-only allowed); test_database (write only)",
+          "Operate: run_backup, toggle_backup, cancel_run, test_restore, cancel_restore",
+          "Manage: create_backup, update_backup, create_server, update_server, convert_server_to_key",
+          "Files and restore: list_backup_files (hidden from read_only), restore_history with includePaths",
           "Shell (needs shell access): exec_command",
-          "Destructive (need confirm=true): delete_backup, delete_server, restore_history",
+          "Destructive (need confirm=true): delete_backup, delete_server, repair_backup, restore_history, exec_command",
         ],
       },
       {
@@ -762,7 +950,7 @@ If anything failed in the last day, summarize the error from history.`,
       },
       {
         type: "callout",
-        text: "Deploy LazyBackup, open Settings → API, hit Add to Cursor, and ask your agent to manage backups on the box you already trust.",
+        text: "Deploy LazyBackup, open Settings → API & MCP, hit Add to Cursor, and ask your agent to manage backups on the box you already trust.",
       },
     ],
   },
@@ -1030,7 +1218,7 @@ Out:   something like app_2026-08-11_….sql.gz`,
     body: [
       {
         type: "p",
-        text: "Cron backups fail quietly if nobody is watching History. LazyBackup can POST (or GET) a failure notification when a job ends badly—one URL under Settings → General, optional headers and body templates, and presets for the tools homelab operators already run.",
+        text: "Cron backups fail quietly if nobody is watching History. LazyBackup can POST (or GET) a failure notification when a job ends badly — one URL under Settings → Notifications, optional headers and body templates, and presets for the tools homelab operators already run. The same webhook also sends overdue alerts, verification failures, restore-test failures and failed-restore alerts.",
       },
       {
         type: "callout",
@@ -1043,7 +1231,7 @@ Out:   something like app_2026-08-11_….sql.gz`,
       {
         type: "ol",
         items: [
-          "Open Settings → General",
+          "Open Settings → Notifications",
           "Find Failure webhook (method, URL, headers, body)",
           "Pick a preset or start from Default JSON—it fills the form, nothing is saved yet",
           "Send test notification (it uses the values on screen), then click Save webhook settings",
@@ -1052,7 +1240,7 @@ Out:   something like app_2026-08-11_….sql.gz`,
       {
         type: "img",
         src: "/screenshots/settings.png",
-        alt: "Settings → General with the failure webhook section and presets",
+        alt: "LazyBackup Settings — failure webhooks are configured under Notifications",
         caption: "Settings holds the webhook URL once for the whole instance—not per backup.",
       },
       {
@@ -1066,11 +1254,14 @@ Out:   something like app_2026-08-11_….sql.gz`,
       {
         type: "ul",
         items: [
-          "{{event}} — always backup.failed for this path",
+          "{{event}} — backup.failed, backup.overdue, backup.verify_failed, backup.restore_test_failed or restore.failed",
+          "{{title}} — short event label, e.g. Backup failed or Restore failed",
           "{{backupName}} — job name (may be empty)",
-          "{{configId}} / {{historyId}} — IDs for deep links or log correlation",
+          "{{configId}} / {{historyId}} — IDs for deep links or log correlation (for verifications and restore tests, historyId carries the verify id)",
           "{{errorMessage}} — failure text from the run",
           "{{endedAt}} — ISO timestamp",
+          "{{retryAttempts}} — retries used by a scheduled-run failure chain",
+          "{{restoreId}} / {{restoreTarget}} — restore failures only",
         ],
       },
       {
@@ -1112,7 +1303,7 @@ Header: Content-Type: application/json`,
         type: "code",
         lang: "json",
         code: `{
-  "content": "**Backup failed:** {{backupName}}\\n\`\`\`{{errorMessage}}\`\`\`\\n_History:_ \`{{historyId}}\` · {{endedAt}}"
+  "content": "**{{title}}:** {{backupName}}\\n\`\`\`{{errorMessage}}\`\`\`\\n_History:_ \`{{historyId}}\` · {{endedAt}}"
 }`,
       },
       {
@@ -1250,11 +1441,11 @@ Body:   (unused for GET)`,
         lang: "text",
         code: `From:  Server (or local) → Database dump → .sql.gz
 To:    S3 profile → prefix e.g. backups/app-db/
-Relay: always via the LazyBackup host (upload after dump)`,
+Relay: via the LazyBackup host (dedup streams into the chunk store; otherwise upload after dump)`,
       },
       {
         type: "p",
-        text: "S3 transfers always relay through the LazyBackup host: dump to a temp file, then upload. There is no direct server→bucket pipe that skips the host.",
+        text: "S3 transfers always relay through the LazyBackup host: the dump lands in the host temp dir first, or with deduplication enabled streams straight into the chunk store (about two ~16 MiB packs of temp space). There is no direct server→bucket pipe that skips the host.",
       },
       {
         type: "h2",
@@ -1263,6 +1454,7 @@ Relay: always via the LazyBackup host (upload after dump)`,
       {
         type: "ul",
         items: [
+          "Deduplicate storage — on by default for new S3 backups; chunks are stored once under the prefix's .lazybackup-chunks/ and each run writes only new chunks plus an <archive>.chunks.json manifest",
           "File retention — age + min-keep on the destination prefix so old dumps are deleted from the bucket",
           "Versioning — timestamped sub-prefixes if you prefer snapshot folders over flat dump files",
           "age encryption — optional enableEncryption so the object is ciphertext before upload (needs an active key in Settings → Encryption)",
@@ -1284,7 +1476,7 @@ Relay: always via the LazyBackup host (upload after dump)`,
       },
       {
         type: "p",
-        text: "From History → Restore on a successful database run, LazyBackup downloads the artifact from S3 first, then pipes into psql/mysql (native or docker exec). The restore dialog shows the run and target and warns that existing objects may conflict or be overwritten. Encrypted .age objects decrypt with vault identities automatically.",
+        text: "From History → Restore on a successful database run, LazyBackup resolves the artifact from S3 first (for a deduplicated run, the chunks its manifest names are read and verified), then pipes into psql/mysql (native or docker exec). The restore dialog shows the run and target and warns that existing objects may conflict or be overwritten. Encrypted .age objects decrypt with vault identities automatically.",
       },
       {
         type: "h2",

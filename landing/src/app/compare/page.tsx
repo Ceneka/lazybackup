@@ -15,14 +15,14 @@ import { SiteHeader } from "@/components/landing/site-header";
 export const metadata: Metadata = {
   title: "Compare",
   description:
-    "LazyBackup vs rsync/cron, Restic, Borg and Duplicati: agentless backups over SSH for folders, Docker volumes, database dumps and Git, with streaming dedup, a web UI and MCP.",
+    "LazyBackup vs rsync/cron, Restic, Borg and Duplicati: agentless backups over SSH for folders, Docker volumes, database dumps and Git, with streaming dedup, restore tests, selective restore, a web UI and MCP.",
   alternates: {
     canonical: "/compare",
   },
   openGraph: {
     title: "Compare · LazyBackup",
     description:
-      "Streaming content-defined dedup like Restic, plus no agents, Docker volumes, database dumps, Git, S3, Bro Space and MCP in one web UI.",
+      "Streaming content-defined dedup like Restic, plus no agents, Docker volumes, database dumps, Git, S3, restore tests, selective restore, Bro Space and MCP in one web UI.",
     type: "website",
   },
 };
@@ -79,6 +79,16 @@ const vsRsyncRows = [
     lazy: "Deduplicated storage (on by default for volumes, dumps, Git, S3 and Bro Space) stores each chunk once, encrypted or not, and folder, S3 and Git sources read only changed files. Folders to local or SSH keep a browsable mirror whose versions hard-link unchanged files.",
   },
   {
+    topic: "Proving it restores",
+    rsync: "You try a restore by hand, or find out when you actually need the files.",
+    lazy: "Restore tests load the latest run into a throwaway container or temp folder, by hand or on a schedule, check it and clean up.",
+  },
+  {
+    topic: "Getting one file back",
+    rsync: "Copy the file back from the mirror by hand, if it is still there.",
+    lazy: "Browse files on a folder or Docker volume run in History: explore, search, download, or restore only the selected files. Nothing else at the target is changed or deleted.",
+  },
+  {
     topic: "When rsync wins",
     rsync: "One-off syncs, existing battle-tested scripts, maximum DIY control.",
     lazy: "Use LazyBackup when you want the same transfers with UI, schedules, and restore—not when you only need a single rsync line.",
@@ -114,6 +124,7 @@ const otherTools: readonly OtherTool[] = [
           "No agent: nothing to install on each server. Everything runs over SSH from one place.",
           "It understands Docker volumes, database dumps (Postgres, MySQL, MariaDB, SQLite) and Git mirrors, not only files.",
           "A web UI with schedules, history, one-click restores and failure alerts.",
+          "Restore tests that load the latest run into a throwaway container or temp folder, and Browse files to restore only selected files from a folder or volume run.",
           "Server → server transfers, and S3 as a source or a destination.",
           "Bro Space: encrypted offsite copies on a friend's disk.",
           "Linked copies: the same run lands on a second destination for 3-2-1.",
@@ -126,7 +137,7 @@ const otherTools: readonly OtherTool[] = [
         items: [
           "A mature repository format with many years in production. LazyBackup's format is younger.",
           "Pack headers that can rebuild a lost index from the pack itself; LazyBackup's indexes are separate files (Repair salvages from readable indexes or the Bro sender catalog).",
-          "mount lets you browse snapshots as files.",
+          "mount exposes a snapshot as a filesystem; LazyBackup's Browse files works per run on folder and volume backups.",
           "More storage backends through rclone.",
           "Desktop and laptop clients for Windows and macOS.",
           "Whole-disk and workstation backups.",
@@ -137,7 +148,7 @@ const otherTools: readonly OtherTool[] = [
   {
     name: "Duplicati",
     blurb:
-      "Desktop/server backup with many cloud backends and a full backup-set model. LazyBackup stays operator-focused on SSH boxes and container hosts: From→To endpoints, volume pack, DB dump, server→server relay, Status posture, and MCP—without replacing a general-purpose backup suite.",
+      "Desktop/server backup with many cloud backends and a full backup-set model. LazyBackup stays operator-focused on SSH boxes and container hosts: From→To endpoints, volume pack, DB dump, server→server relay, restore tests, selective restore, Status posture, and MCP—without replacing a general-purpose backup suite.",
   },
 ];
 
@@ -149,7 +160,7 @@ const wedge = [
   },
   {
     title: "Docker volumes + DB dumps",
-    desc: "Named-volume alpine packs and logical dumps, streamed over SSH from the source server (or run on this host with the Docker CLI). Restore from History—local, S3, Bro, or SSH dest with a key; retarget onto a different host with an explicit confirmation.",
+    desc: "Named-volume alpine packs and logical dumps, streamed over SSH from the source server (or run on this host with the Docker CLI). Restore from History—local, S3, Bro, or SSH dest with a key; retarget onto a different host with an explicit confirmation. Restore tests load the latest run into a throwaway container.",
     Icon: IconDocker,
   },
   {
@@ -164,7 +175,7 @@ const wedge = [
   },
   {
     title: "MCP for agents",
-    desc: "Point Cursor/Claude at /mcp with a Bearer token. Read only / Read & write / shell access levels; validate_backup and get_status. Destructive tools require confirm=true.",
+    desc: "Point Cursor/Claude at /mcp with a Bearer token. Read only / Read & write / shell access levels; validate_backup, verify_backup, test_restore, get_status and selective restore. Destructive tools require confirm=true.",
     Icon: IconMcp,
   },
   {

@@ -6,6 +6,7 @@ import {
   LOG_SECTION,
 } from '@/lib/backup/log-format';
 import { resolveLocalBackupPath } from '@/lib/backup/destination';
+import { buildRestoreSnapshot } from '@/lib/backup/restore-snapshot';
 import { generateAgeKeyPair } from '@/lib/crypto/age';
 import { db } from '@/lib/db';
 import { generateStoredEd25519KeyPair } from '@/lib/ssh/generate-key';
@@ -22,6 +23,7 @@ import {
   servers,
   settings,
   sshKeys,
+  verifyRuns,
 } from '@/lib/db/schema';
 import { formatBytes } from '@/lib/utils';
 import { createHash } from 'crypto';
@@ -241,6 +243,101 @@ async function writeSparseFile(filePath: string, bytes: number, mtime: Date): Pr
   await fs.utimes(filePath, mtime, mtime);
 }
 
+function demoFileContent(seed: string, bytes: number): Buffer {
+  const header = Buffer.from(`LazyBackup demo fixture: ${seed}\n`, 'utf8');
+  const buffer = Buffer.allocUnsafe(bytes);
+  header.copy(buffer, 0, 0, Math.min(header.length, bytes));
+  let value = createHash('sha256').update(seed).digest()[0] ?? 1;
+  for (let i = header.length; i < bytes; i += 1) {
+    value = (value * 31 + 17) & 0xff;
+    buffer[i] = value;
+  }
+  return buffer;
+}
+
+type DemoWordpressFile = { path: string; bytes: number; ageDays: number };
+
+const WORDPRESS_DEMO_FILES: DemoWordpressFile[] = [
+  { path: '.htaccess', bytes: 2_481, ageDays: 45 },
+  { path: 'index.php', bytes: 405, ageDays: 12 },
+  { path: 'license.txt', bytes: 19_936, ageDays: 210 },
+  { path: 'readme.html', bytes: 7_412, ageDays: 210 },
+  { path: 'wp-config.php', bytes: 3_126, ageDays: 30 },
+  { path: 'wp-admin/admin.php', bytes: 4_924, ageDays: 12 },
+  { path: 'wp-admin/admin-ajax.php', bytes: 3_077, ageDays: 12 },
+  { path: 'wp-admin/css/admin.css', bytes: 32_900, ageDays: 12 },
+  { path: 'wp-admin/images/wordpress-logo.svg', bytes: 8_060, ageDays: 200 },
+  { path: 'wp-admin/js/common.js', bytes: 44_120, ageDays: 12 },
+  { path: 'wp-includes/class-wp-query.php', bytes: 57_840, ageDays: 12 },
+  { path: 'wp-includes/functions.php', bytes: 12_340, ageDays: 12 },
+  { path: 'wp-includes/images/blank.gif', bytes: 87, ageDays: 200 },
+  { path: 'wp-includes/version.php', bytes: 812, ageDays: 12 },
+  { path: 'wp-content/index.php', bytes: 28, ageDays: 190 },
+  { path: 'wp-content/plugins/contact-form.php', bytes: 23_110, ageDays: 25 },
+  { path: 'wp-content/plugins/seo-tools.php', bytes: 41_560, ageDays: 25 },
+  { path: 'wp-content/themes/site/footer.php', bytes: 2_480, ageDays: 15 },
+  { path: 'wp-content/themes/site/functions.php', bytes: 6_340, ageDays: 9 },
+  { path: 'wp-content/themes/site/header.php', bytes: 3_210, ageDays: 15 },
+  { path: 'wp-content/themes/site/screenshot.png', bytes: 412_000, ageDays: 60 },
+  { path: 'wp-content/themes/site/style.css', bytes: 14_820, ageDays: 9 },
+  { path: 'wp-content/themes/twentytwentyfive/style.css', bytes: 22_400, ageDays: 180 },
+  { path: 'wp-content/themes/twentytwentyfive/theme.json', bytes: 18_730, ageDays: 180 },
+  { path: 'wp-content/uploads/2025/08/archive-photo.jpg', bytes: 888_000, ageDays: 480 },
+  { path: 'wp-content/uploads/2026/11/hero.webp', bytes: 612_000, ageDays: 38 },
+  { path: 'wp-content/uploads/2026/11/logo.svg', bytes: 5_920, ageDays: 70 },
+  { path: 'wp-content/uploads/2026/11/team-photo.jpg', bytes: 1_240_000, ageDays: 35 },
+  { path: 'wp-content/uploads/2026/12/banner-1920.webp', bytes: 298_000, ageDays: 1 },
+  { path: 'wp-content/uploads/2026/12/gift-guide.jpg', bytes: 742_000, ageDays: 7 },
+  { path: 'wp-content/uploads/2026/12/newsletter-december.pdf', bytes: 384_000, ageDays: 2 },
+  { path: 'wp-content/uploads/2026/12/office-opening.jpg', bytes: 963_000, ageDays: 5 },
+  { path: 'wp-content/uploads/2026/12/press-kit.zip', bytes: 512_000, ageDays: 10 },
+  { path: 'wp-content/uploads/2026/12/product-launch.jpg', bytes: 1_840_000, ageDays: 3 },
+  { path: 'wp-content/uploads/2026/12/team-retreat.jpg', bytes: 1_510_000, ageDays: 14 },
+  { path: 'wp-content/uploads/2026/12/team-retreat.webp', bytes: 216_000, ageDays: 14 },
+  { path: 'wp-content/upgrade/index.php', bytes: 28, ageDays: 190 },
+];
+
+async function setTreeMtimes(root: string, versionDate: Date): Promise<void> {
+  const dates = new Map<string, Date>();
+  async function walk(dir: string): Promise<Date | null> {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    let newest: Date | null = null;
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const child = await walk(full);
+        if (child && (!newest || child > newest)) newest = child;
+      } else {
+        const stat = await fs.stat(full);
+        if (!newest || stat.mtime > newest) newest = stat.mtime;
+      }
+    }
+    if (newest) {
+      dates.set(dir, newest);
+    }
+    return newest;
+  }
+  await walk(root);
+  // Directories get the newest mtime inside them; the version root keeps the run time.
+  const ordered = [...dates.entries()].sort((a, b) => b[0].length - a[0].length);
+  for (const [dir, date] of ordered) {
+    if (dir === root) continue;
+    await fs.utimes(dir, date, date);
+  }
+  await fs.utimes(root, versionDate, versionDate);
+}
+
+async function writeWordpressTree(root: string, versionDate: Date): Promise<void> {
+  for (const file of WORDPRESS_DEMO_FILES) {
+    const full = path.join(root, file.path);
+    await fs.mkdir(path.dirname(full), { recursive: true });
+    const mtime = new Date(versionDate.getTime() - file.ageDays * DAY);
+    await fs.writeFile(full, demoFileContent(file.path, file.bytes));
+    await fs.utimes(full, mtime, mtime);
+  }
+  await setTreeMtimes(root, versionDate);
+}
+
 /**
  * Optional demo files so Storage cards and destination listings have real data
  * to summarize. Only runs when BACKUP_STORAGE_PATH is explicitly configured;
@@ -254,7 +351,8 @@ async function seedLocalStorageFixtures(
     redis: string;
     nginx: string;
     blog: string;
-  }
+  },
+  wpVersionTimes: Date[]
 ): Promise<void> {
   if (!storageRoot || storageRoot === '/' || storageRoot === '/backups') return;
 
@@ -281,17 +379,10 @@ async function seedLocalStorageFixtures(
     );
   }
 
-  const wpVersions = [hoursAgo(22), hoursAgo(46), hoursAgo(70)];
-  for (const [index, date] of wpVersions.entries()) {
+  for (const date of wpVersionTimes) {
     const dir = path.join(dests.wordpress, versionDir(date));
     await fs.mkdir(dir, { recursive: true });
-    await writeSparseFile(
-      path.join(dir, 'wordpress-site.tar.gz.age'),
-      (2.1 + index * 0.08) * GB,
-      date
-    );
-    await writeSparseFile(path.join(dir, 'manifest.json'), 9_400, date);
-    await fs.utimes(dir, date, date);
+    await writeWordpressTree(dir, date);
   }
 
   const pgFiles: Array<[string, number, Date]> = [
@@ -354,7 +445,8 @@ async function demoPrivateKey(): Promise<string> {
 export async function seedDemoData(): Promise<SeedDemoResult> {
   const now = new Date();
 
-  // Cascade deletes configs + history.
+  // Cascade deletes configs + history + verify/restore-test runs.
+  await db.delete(verifyRuns);
   await db.delete(backupConfigs);
   await db.delete(peerInvites);
   await db.delete(peers);
@@ -660,7 +752,8 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
     brassets: nanoid(),
   };
 
-  const wpVersion = versionDir(hoursAgo(22));
+  const wpVersionTimes = [hoursAgo(22), hoursAgo(46), hoursAgo(70)];
+  const wpVersion = versionDir(wpVersionTimes[0]!);
   const pgFile = `postgres-app_${sqlStamp(hoursAgo(3))}_0100.sql.gz`;
   const redisVersion = versionDir(hoursAgo(28));
   const nginxVersion = versionDir(hoursAgo(19));
@@ -696,7 +789,7 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
           id: 'encryption',
           label: 'Encryption',
           status: 'pass',
-          message: 'Active age key plus 1 recovery recipient.',
+          message: 'Off for this folder mirror; the age vault has an active key.',
         },
         {
           id: 'retention',
@@ -813,7 +906,8 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       dbUser: null,
       dbPassword: null,
       enabled: true,
-      enableEncryption: true,
+      enableEncryption: false,
+      enableDedup: false,
       deleteExtraneous: false,
       enableVersioning: true,
       versionsToKeep: 7,
@@ -1027,6 +1121,8 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       retentionMaxAge: 30,
       retentionMaxAgeUnit: 'days',
       retentionMinKeep: 7,
+      restoreTestIntervalDays: 7,
+      restoreTestImage: 'postgres:17-alpine',
       lastValidatedAt: validation.postgres.at,
       lastValidationOk: validation.postgres.ok,
       lastValidationChecks: JSON.stringify(validation.postgres.checks),
@@ -1169,6 +1265,7 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       dbPassword: null,
       enabled: true,
       enableEncryption: true,
+      enableDedup: true,
       deleteExtraneous: false,
       enableVersioning: false,
       versionsToKeep: 5,
@@ -1176,6 +1273,28 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       retentionMaxAge: 30,
       retentionMaxAgeUnit: 'days',
       retentionMinKeep: 5,
+      lastValidatedAt: hoursAgo(20),
+      lastValidationOk: true,
+      lastValidationChecks: JSON.stringify([
+        {
+          id: 'source-endpoint',
+          label: 'Source repository',
+          status: 'pass',
+          message: 'lazybackup (mirror) reachable — ls-remote succeeded.',
+        },
+        {
+          id: 'destination',
+          label: 'Destination',
+          status: 'pass',
+          message: 'S3 bucket lazybackup is reachable.',
+        },
+        {
+          id: 'schedule',
+          label: 'Schedule',
+          status: 'pass',
+          message: 'Daily at 04:30 Europe/Madrid.',
+        },
+      ]),
       createdAt: daysAgo(30),
       updatedAt: now,
     },
@@ -1232,6 +1351,8 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
     withPreBackup?: boolean;
     withRetention?: boolean;
     artifactPath?: string | null;
+    artifactSize?: number | null;
+    configSnapshot?: string | null;
     mailboxPending?: boolean;
     logOutput?: string;
     kind?: 'path' | 'database' | 'volume' | 'git' | 's3' | 'bro';
@@ -1243,6 +1364,26 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
   };
 
   const historyRows: HistSpec[] = [];
+
+  const gitDedupSnapshot = (start: Date) =>
+    JSON.stringify(
+      buildRestoreSnapshot(
+        {
+          sourceKind: 'git',
+          sourceType: 'git_repo',
+          sourceGitRepoId: lazybackupRepoId,
+          sourcePath: 'git-mirror',
+          destinationKind: 's3',
+          destinationS3ProfileId: minioId,
+          destinationPath: 'git/lazybackup/',
+          enableEncryption: true,
+          enableDedup: true,
+          enableVersioning: false,
+          preserveMetadata: false,
+        },
+        { capturedAt: start }
+      )
+    );
 
   const failMessages = {
     wordpress:
@@ -1280,13 +1421,13 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
   const artifactFor = (kind: HistSpec['kind'], start: Date) => {
     switch (kind) {
       case 'path':
-        return `${localDest.wordpress}/${versionDir(start)}/wordpress-site.tar.gz.age`;
+        return `${localDest.wordpress}/${versionDir(start)}`;
       case 'database':
         return `${localDest.postgres}/postgres-app_${sqlStamp(start)}_0100.sql.gz`;
       case 'volume':
         return `${localDest.redis}/${versionDir(start)}/redis-data.tar.gz`;
       case 'git':
-        return `s3://${minioBucket}/git/lazybackup/lazybackup-mirror-${dateStamp(start)}.tar.gz.age`;
+        return `s3://${minioBucket}/git/lazybackup/lazybackup-mirror-${dateStamp(start)}.tar.gz.chunks.json`;
       case 's3':
         return `s3://${r2Bucket}/prod/wordpress/wordpress-site-${dateStamp(start)}.tar.gz.age`;
       case 'bro':
@@ -1371,6 +1512,7 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
         errorMessage = failMessages.git;
       }
 
+      const gitDedup = status === 'success' && job.kind === 'git';
       historyRows.push({
         configId: job.configId,
         kind: job.kind,
@@ -1384,6 +1526,12 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
         withPreBackup: job.withPreBackup,
         withRetention: job.withRetention,
         artifactPath: status === 'success' ? artifactFor(job.kind, start) : null,
+        ...(gitDedup
+          ? {
+              artifactSha256: sha256Hex(`git-manifest-${day}`),
+              configSnapshot: gitDedupSnapshot(start),
+            }
+          : {}),
         mailboxPending: false,
       });
     }
@@ -1492,7 +1640,9 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       fileCount: 1,
       totalSize: 126_000_000,
       transferredSize: 126_000_000,
-      artifactPath: `s3://${minioBucket}/git/lazybackup/lazybackup-mirror-latest.tar.gz.age`,
+      artifactPath: `s3://${minioBucket}/git/lazybackup/lazybackup-mirror-${dateStamp(hoursAgo(12))}.tar.gz.chunks.json`,
+      artifactSha256: sha256Hex('git-manifest-latest'),
+      configSnapshot: gitDedupSnapshot(hoursAgo(12)),
     },
     {
       key: 'nginx-failed',
@@ -1521,7 +1671,7 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       fileCount: 19102,
       totalSize: 2_512_000_000,
       transferredSize: 186_000_000,
-      artifactPath: `${localDest.wordpress}/${wpVersion}/wordpress-site.tar.gz.age`,
+      artifactPath: `${localDest.wordpress}/${wpVersion}`,
     },
     {
       key: 'redis-success',
@@ -1747,6 +1897,8 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       errorMessage: row.errorMessage ?? null,
       logOutput,
       artifactPath: row.artifactPath ?? null,
+      artifactSize: row.artifactSize ?? null,
+      configSnapshot: row.configSnapshot ?? null,
       mailboxPending: Boolean(row.mailboxPending),
       uploadSkipped: Boolean(row.uploadSkipped),
       artifactUploadedAt: row.artifactUploadedAt ?? null,
@@ -1761,7 +1913,210 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
     await db.insert(backupHistory).values(historyValues.slice(i, i + chunk));
   }
 
-  await seedLocalStorageFixtures(storageRoot, localDest);
+  const pgSuccesses = historyValues
+    .filter((row) => row.configId === backupIds.postgres && row.status === 'success')
+    .sort((a, b) => b.startTime.getTime() - a.startTime.getTime());
+  const latestPg = pgSuccesses[0]!;
+  const olderPgFor = (days: number) =>
+    pgSuccesses.find((row) => row.startTime.getTime() <= daysAgo(days, 0, 0).getTime()) ??
+    latestPg;
+
+  const restoreTestResult = (options: {
+    historyId: string;
+    historyArtifact: string | null;
+    start: Date;
+    durationMs: number;
+    rows: number;
+  }) => {
+    const image = 'postgres:17-alpine';
+    const tables = 24;
+    const end = new Date(options.start.getTime() + options.durationMs);
+    const rowsLabel = `${(options.rows / 1000).toFixed(1).replace(/\.0$/, '')} K`;
+    const note = `Loaded into a temporary ${image} container: ${tables} tables, ${rowsLabel} rows`;
+    const seconds = Math.max(0, options.durationMs) / 1000;
+    const durationLabel = seconds < 10 ? `${Math.round(seconds * 10) / 10} s` : `${Math.round(seconds)} s`;
+    const summary = `${note}, ${durationLabel}`;
+    const result = {
+      kind: 'restore_test' as const,
+      ok: true,
+      status: 'ok' as const,
+      checkedAt: end.toISOString(),
+      historyId: options.historyId,
+      sourceType: 'database',
+      summary,
+      durationMs: options.durationMs,
+      engine: 'postgres',
+      image,
+      host: 'server' as const,
+      details: {
+        engine: 'postgres',
+        image,
+        hostKind: 'server',
+        hostLabel: 'Production · fra1 (prod-fra1.example.com)',
+        tables,
+        rows: options.rows,
+        rowsExact: true,
+        dumpHadTables: true,
+        durationMs: options.durationMs - 350,
+      },
+    };
+    const logOutput = [
+      'Starting restore test…',
+      `Restore test for run ${options.historyId} (database) from ${options.historyArtifact ?? '(unknown artifact)'}`,
+      'Docker host: Production · fra1 (prod-fra1.example.com)',
+      `${note}.`,
+      `Restore test passed: ${summary}`,
+    ].join('\n');
+    return { result, logOutput, end };
+  };
+
+  const gitVerifyResult = (options: {
+    readData: boolean;
+    checkedAt: Date;
+    manifests: number;
+    references: number;
+    liveChunks: number;
+    indexes: number;
+    packs: number;
+    packBytes: number;
+  }) => ({
+    destinationKind: 's3',
+    checkedAt: options.checkedAt.toISOString(),
+    expectedManifests: options.manifests,
+    ignoredHistoryRuns: 0,
+    ok: true,
+    readData: options.readData,
+    label: `s3://${minioBucket}/git/lazybackup`,
+    manifests: { count: options.manifests, references: options.references },
+    indexes: { count: options.indexes },
+    packs: { count: options.packs, bytes: options.packBytes, orphans: 0 },
+    chunks: { live: options.liveChunks, missing: 0 },
+    issues: [],
+    errorCount: 0,
+    warningCount: 0,
+    damage: { packs: [], indexes: [], truncated: false, manifests: [] },
+  });
+
+  const verifyValues: (typeof verifyRuns.$inferInsert)[] = [];
+
+  const restoreTestRows = [
+    {
+      start: hoursAgo(1),
+      durationMs: 41_200,
+      rows: 184_730,
+      history: latestPg,
+      triggeredBy: 'schedule',
+    },
+    {
+      start: daysAgo(7, 1, 45),
+      durationMs: 39_800,
+      rows: 183_900,
+      history: olderPgFor(7),
+      triggeredBy: 'schedule',
+    },
+    {
+      start: daysAgo(14, 1, 40),
+      durationMs: 43_500,
+      rows: 182_600,
+      history: olderPgFor(14),
+      triggeredBy: 'session',
+    },
+  ];
+  for (const row of restoreTestRows) {
+    const { result, logOutput, end } = restoreTestResult({
+      historyId: row.history.id,
+      historyArtifact: row.history.artifactPath ?? null,
+      start: row.start,
+      durationMs: row.durationMs,
+      rows: row.rows,
+    });
+    verifyValues.push({
+      id: nanoid(),
+      configId: backupIds.postgres,
+      kind: 'restore_test',
+      readData: false,
+      startTime: row.start,
+      endTime: end,
+      status: 'ok',
+      result: JSON.stringify(result),
+      errorMessage: null,
+      logOutput,
+      triggeredBy: row.triggeredBy,
+    });
+  }
+
+  const gitVerifyRows = [
+    {
+      start: hoursAgo(6),
+      durationMs: 92_000,
+      readData: true,
+      manifests: 14,
+      references: 1_792,
+      liveChunks: 1_148,
+      indexes: 16,
+      packs: 16,
+      packBytes: 134_000_000,
+      triggeredBy: 'schedule',
+    },
+    {
+      start: daysAgo(8, 4, 12),
+      durationMs: 3_400,
+      readData: false,
+      manifests: 11,
+      references: 1_408,
+      liveChunks: 986,
+      indexes: 12,
+      packs: 12,
+      packBytes: 106_000_000,
+      triggeredBy: 'schedule',
+    },
+    {
+      start: daysAgo(15, 4, 10),
+      durationMs: 2_800,
+      readData: false,
+      manifests: 7,
+      references: 896,
+      liveChunks: 712,
+      indexes: 8,
+      packs: 8,
+      packBytes: 71_000_000,
+      triggeredBy: 'session',
+    },
+  ];
+  for (const row of gitVerifyRows) {
+    const end = new Date(row.start.getTime() + row.durationMs);
+    const result = gitVerifyResult({
+      readData: row.readData,
+      checkedAt: end,
+      manifests: row.manifests,
+      references: row.references,
+      liveChunks: row.liveChunks,
+      indexes: row.indexes,
+      packs: row.packs,
+      packBytes: row.packBytes,
+    });
+    const logOutput = [
+      `Starting ${row.readData ? 'deep' : 'quick'} verification of the deduplicated store...`,
+      `Checked ${row.manifests} backup records, ${row.indexes} indexes and ${row.packs} packs.`,
+      `Verification finished: OK.`,
+    ].join('\n');
+    verifyValues.push({
+      id: nanoid(),
+      configId: backupIds.git,
+      kind: 'verify',
+      readData: row.readData,
+      startTime: row.start,
+      endTime: end,
+      status: 'ok',
+      result: JSON.stringify(result),
+      errorMessage: null,
+      logOutput,
+      triggeredBy: row.triggeredBy,
+    });
+  }
+  await db.insert(verifyRuns).values(verifyValues);
+
+  await seedLocalStorageFixtures(storageRoot, localDest, wpVersionTimes);
 
   // Settings: timezone + notifications + Bro address. Auth keys are untouched.
   await upsertSetting('timezone', 'Europe/Madrid', now);

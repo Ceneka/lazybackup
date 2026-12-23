@@ -15,7 +15,7 @@ const questions = [
   },
   {
     q: "Can you get it back?",
-    a: "Restore from History onto the same host or another one. You see what will be overwritten before anything is touched.",
+    a: "Scheduled restore tests tell you before you need it. When you do, restore everything or just the files you pick, onto the same host or another one.",
   },
 ] as const;
 

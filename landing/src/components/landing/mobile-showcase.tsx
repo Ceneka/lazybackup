@@ -13,13 +13,18 @@ const phones = [
     title: "Read the real error",
     desc: "A failed run opens on its actual message, here an SSH timeout, with source and destination below.",
     alt: "Failed backup run on a phone in dark mode with the SSH timeout error at the top, the Nginx configs run summary, and its source and destination.",
-    raised: true,
   },
   {
     src: "/screenshots/mobile-restore-dialog.png",
     title: "Restore safely",
     desc: "Restores default to a fresh copy next to the original; overwriting needs an explicit choice.",
     alt: "Restore dialog on a phone with Restore to a new location selected, the original path shown for in-place restore, and the target host and path.",
+  },
+  {
+    src: "/screenshots/mobile-browse-files.png",
+    title: "Pick one file",
+    desc: "Browse a folder or volume run, search, download, or restore only the files you selected.",
+    alt: "Browse backup files dialog on a phone with a folder open, files selected, and Download and Restore selected buttons.",
   },
 ] as const;
 
@@ -68,12 +73,12 @@ export function MobileShowcase() {
           </p>
         </div>
 
-        <div className="mx-auto mt-14 flex max-w-5xl snap-x snap-mandatory gap-6 overflow-x-auto px-[15vw] pb-4 md:grid md:snap-none md:grid-cols-3 md:gap-10 md:overflow-visible md:px-0 md:pb-0">
+        <div className="mx-auto mt-14 flex max-w-5xl snap-x lg:max-w-6xl snap-mandatory gap-6 overflow-x-auto px-[15vw] pb-4 md:grid md:snap-none md:grid-cols-2 md:gap-8 md:overflow-visible md:px-0 md:pb-0 lg:grid-cols-4 lg:gap-6">
           {phones.map((phone, i) => (
             <figure
               key={phone.src}
               className={`w-[70vw] max-w-[300px] shrink-0 snap-center md:w-auto md:max-w-none ${
-                "raised" in phone && phone.raised ? "md:-translate-y-8" : "md:translate-y-4"
+                i % 2 === 1 ? "md:-translate-y-8" : "md:translate-y-4"
               }`}
             >
               <Phone src={phone.src} alt={phone.alt} priority={i === 1} />

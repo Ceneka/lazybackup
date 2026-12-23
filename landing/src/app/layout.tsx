@@ -20,7 +20,7 @@ export const metadata: Metadata = {
     template: "%s · LazyBackup",
   },
   description:
-    "Self-hosted From→To backups for local, SSH, and S3: paths, Docker volumes, databases—health at a glance, pause/resume, safer restores, age vault, Bro Space (offsite at a friend's place), MCP.",
+    "Self-hosted From→To backups for local, SSH, and S3: paths, Docker volumes, databases—health at a glance, pause/resume, restore tests, selective restore, safer restores, age vault, Bro Space (offsite at a friend's place), MCP.",
   icons: {
     icon: [
       { url: "/favicon.ico" },
@@ -31,7 +31,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "LazyBackup — From → To backups for your servers",
     description:
-      "From→To backups with health at a glance, pause/resume, safer restores, age vault, Bro Space, passkeys, and MCP—self-hosted.",
+      "From→To backups with health at a glance, pause/resume, restore tests, selective restore, safer restores, age vault, Bro Space, passkeys, and MCP—self-hosted.",
     type: "website",
     url: SITE_URL,
     siteName: "LazyBackup",
@@ -42,7 +42,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "LazyBackup — From → To backups for your servers",
     description:
-      "Self-hosted From→To backups with backup health, pause/resume, safer restores, age encryption, and MCP.",
+      "Self-hosted From→To backups with backup health, pause/resume, restore tests, selective restore, age encryption, and MCP.",
     images: [OG_IMAGE.url],
   },
   keywords: [
@@ -52,6 +52,9 @@ export const metadata: Metadata = {
     "docker volume restore",
     "backup health dashboard",
     "pause backup schedule",
+    "restore test backup",
+    "browse backup files",
+    "selective restore",
     "safe restore",
     "age encryption backup",
     "s3 backup self hosted",

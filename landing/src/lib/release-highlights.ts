@@ -37,7 +37,7 @@ export const lazybackupHighlights: ReleaseHighlights = {
   ],
   summary:
     "restore tests that prove a backup works, browsing a backup to restore only the files you need, verification and repair of deduplicated storage, and deduplicated backups and restores that barely use temp space",
-  post: null,
+  post: "/blog/lazybackup-0-10-0-restore-tests",
 };
 
 export const lazybroHighlights: ReleaseHighlights = {

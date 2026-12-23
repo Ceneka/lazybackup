@@ -28,14 +28,14 @@ export const metadata: Metadata = {
     absolute: "LazyBackup — From → To backups for your servers",
   },
   description:
-    "Self-hosted From→To backups for local, SSH, and S3: paths, Docker volumes, databases, Git—no agents, streaming dedup, safer restores, age vault, Bro Space, MCP.",
+    "Self-hosted From→To backups for local, SSH, and S3: paths, Docker volumes, databases, Git—no agents, streaming dedup, restore tests, selective restore, age vault, Bro Space, MCP.",
   alternates: {
     canonical: "/",
   },
   openGraph: {
     title: "LazyBackup — From → To backups for your servers",
     description:
-      "From→To backups with no agents, streaming dedup, safer restores, age vault, Bro Space, and MCP—self-hosted.",
+      "From→To backups with no agents, streaming dedup, restore tests, browse files and selective restore, age vault, Bro Space, and MCP—self-hosted.",
     url: SITE_URL,
     images: [OG_IMAGE],
   },
@@ -43,7 +43,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "LazyBackup — From → To backups for your servers",
     description:
-      "Self-hosted From→To backups with no agents, streaming dedup, safer restores, age encryption, and MCP.",
+      "Self-hosted From→To backups with no agents, streaming dedup, restore tests, selective restore, age encryption, and MCP.",
     images: [OG_IMAGE.url],
   },
 };
@@ -144,9 +144,9 @@ export default function Home() {
             <p className="mt-6 max-w-xl text-lg leading-relaxed text-slate-400">
               A self-hosted panel that copies files, Docker volumes, databases,
               and Git repos from any server to any disk, SSH host, S3
-              bucket, or a friend&rsquo;s machine over Bro Space. It checks the route before it runs, shows every
-              backup&rsquo;s last and next run, and tells you the moment one
-              fails.
+              bucket, or a friend&rsquo;s machine over Bro Space. It checks the route before it runs, can test that
+              a backup really restores, shows every backup&rsquo;s last and next
+              run, and tells you the moment one fails.
             </p>
             <div className="mt-9 flex flex-wrap items-center gap-3">
               <Link

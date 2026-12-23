@@ -35,9 +35,24 @@ const screenshots = [
     alt: "Failed backup run detail with the error alert at the top, run summary, timestamps, log, restore, and download actions",
   },
   {
+    src: "/screenshots/browse-files.png",
+    title: "Browse files",
+    alt: "Browse files dialog on a successful folder run in History with a folder open, files selected, and Download and Restore selected buttons",
+  },
+  {
     src: "/screenshots/restore-dialog.png",
     title: "Restore",
     alt: "Restore dialog for a successful run showing the run date and size, From and To endpoints, merge note, and confirmation",
+  },
+  {
+    src: "/screenshots/restore-test.png",
+    title: "Restore test",
+    alt: "Postgres backup detail with the Restore test dialog open showing Restore test passed with the tables and rows that were loaded",
+  },
+  {
+    src: "/screenshots/dedup-verify.png",
+    title: "Verify dedup storage",
+    alt: "Deduplicated backup detail with the Verify deduplicated storage dialog open showing a passed deep check",
   },
   {
     src: "/screenshots/connections.png",
@@ -116,8 +131,9 @@ export function ScreenshotsGallery() {
             See it in action
           </h2>
           <p className="mt-4 text-lg text-slate-400">
-            Dashboard health, Pause / Resume, safer restores, Bro Space invites and
-            recovery kits, incremental history, age vault, and MCP—on your own host.
+            Dashboard health, Browse files, restore tests, verify and repair,
+            safer restores, Bro Space invites and recovery kits, age vault, and
+            MCP—on your own host.
           </p>
         </div>
 

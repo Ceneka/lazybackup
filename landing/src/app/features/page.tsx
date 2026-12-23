@@ -14,14 +14,14 @@ import { LATEST_VERSION } from "@/lib/version";
 export const metadata: Metadata = {
   title: "Features",
   description:
-    "Technical reference for LazyBackup: agentless From→To endpoints, streaming deduplicated storage, linked copies, verified archives, safer restores, age vault, Bro Space, MCP.",
+    "Technical reference for LazyBackup: agentless From→To endpoints, streaming deduplicated storage, restore tests, Browse files and selective restore, verify and repair, linked copies, verified archives, file metadata preservation, age vault, Bro Space, MCP.",
   alternates: {
     canonical: "/features",
   },
   openGraph: {
     title: "Features · LazyBackup",
     description:
-      "Endpoints, streaming dedup, linked copies, verified archives, safer restores, age vault, Bro Space, and MCP—reference-style.",
+      "Endpoints, streaming dedup, restore tests, selective restore, verify and repair, linked copies, verified archives, age vault, Bro Space, and MCP—reference-style.",
     type: "website",
     url: `${SITE_URL}/features`,
     images: [OG_IMAGE],
@@ -30,7 +30,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "Features · LazyBackup",
     description:
-      "From→To endpoints, streaming dedup, linked copies, safer restores, age vault, Bro Space, and MCP—reference-style.",
+      "From→To endpoints, streaming dedup, restore tests, selective restore, verify and repair, age vault, Bro Space, and MCP—reference-style.",
     images: [OG_IMAGE.url],
   },
 };
@@ -52,8 +52,9 @@ export default function FeaturesPage() {
           <p className="mt-4 max-w-2xl text-base leading-relaxed text-slate-400">
             Reference for what the self-hosted app implements today. Prefer this
             page over marketing blurbs when wiring backups, health checks,
-            restores, deduplicated storage, validation, webhooks, encryption,
-            or MCP.
+            restores, restore tests, Browse files and selective restore,
+            deduplicated storage verification and repair, validation, webhooks,
+            encryption, metadata preservation, or MCP.
           </p>
           <p className="mt-3 max-w-2xl text-sm text-slate-500">
             Version {LATEST_VERSION} adds {lazybackupHighlights.summary}.

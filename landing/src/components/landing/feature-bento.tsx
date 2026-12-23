@@ -65,11 +65,11 @@ const also = [
   },
   {
     title: "Alerts & pings",
-    desc: "Failure and overdue webhooks with presets for Discord, ntfy, Slack, Telegram, Gotify and Uptime Kuma. Healthchecks-style success pings.",
+    desc: "Failure, overdue, restore-failure, verification and restore-test webhooks with presets for Discord, ntfy, Slack, Telegram, Gotify and Uptime Kuma. Healthchecks-style success pings.",
   },
   {
     title: "Status posture",
-    desc: "A checklist of what's weak on this instance: no password, unexported keys, overdue schedules, password-only SSH.",
+    desc: "A checklist of what's weak on this instance: no password, unexported keys, overdue schedules, password-only SSH, restore tests failed or unavailable, damaged dedup storage.",
   },
   {
     title: "Bandwidth limit",
@@ -81,7 +81,7 @@ const also = [
   },
   {
     title: "Prometheus metrics",
-    desc: "Last run, failures, overdue backups, sizes and free disk at /api/metrics.",
+    desc: "Last run, failures, overdue backups, restore-test success, verify problems, sizes and free disk at /api/metrics.",
   },
   {
     title: "Backup commands",
@@ -94,6 +94,14 @@ const also = [
   {
     title: "Instance meta-backup",
     desc: "Back up LazyBackup itself: SQLite, age vault, and SSH keys, passphrase-wrapped. Can go to a Bro friend.",
+  },
+  {
+    title: "Metadata preservation",
+    desc: "Hard links, ACLs, extended attributes, sparse files and numeric owners on plain folder backups between local and SSH hosts. Not with dedup or encryption.",
+  },
+  {
+    title: "Restore alerts",
+    desc: "A failed restore sends restore.failed with the restore id and target, including one interrupted by a restart. Cancelled restores stay silent.",
   },
 ] as const;
 
@@ -109,13 +117,102 @@ export function FeatureBento() {
             The boring parts, done properly.
           </h2>
           <p className="mt-4 text-lg leading-relaxed text-slate-400">
-            Streaming dedup, checks before it runs, restores that verify
-            first, encryption you hold the keys to, and an API your agents can
+            Restore tests and selective restores, streaming dedup, checks before
+            it runs, encryption you hold the keys to, and an API your agents can
             use.
           </p>
         </div>
 
         <div className="mt-14 grid gap-5 md:grid-cols-6">
+          <Card
+            className="md:col-span-3"
+            eyebrow="Restore tests"
+            title="Know it restores before you need it"
+            visual={
+              <div className="rounded-xl border border-white/[0.06] bg-slate-950/70 px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] text-slate-500">
+                    Nightly Postgres
+                  </span>
+                  <span className="rounded-full bg-emerald-400/15 px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-emerald-300">
+                    Restore test passed
+                  </span>
+                </div>
+                <ul className="mt-1 divide-y divide-white/[0.05]">
+                  <Check
+                    label="Disposable container"
+                    detail="postgres:16 · no network · no ports"
+                  />
+                  <Check
+                    label="Checked"
+                    detail="42 tables · 12,480 rows"
+                  />
+                  <Check
+                    label="Cleaned up"
+                    detail="source, destination and live DB untouched"
+                  />
+                </ul>
+              </div>
+            }
+          >
+            Restore the latest run into a throwaway container or temp folder, on
+            demand or on a schedule. A database that loads its tables and rows,
+            files that match, a Git mirror that passes{" "}
+            <code className="font-mono text-[13px] text-slate-300">git fsck</code>.
+            If Docker or disk space is missing it says unavailable, not failed.
+          </Card>
+
+          <Card
+            className="md:col-span-3"
+            eyebrow="Browse files"
+            title="Get back one file, not the whole backup"
+            visual={
+              <div className="rounded-xl border border-white/[0.06] bg-slate-950/70 px-4 py-3 font-mono text-[11px]">
+                <p className="text-slate-500">site-backup / var/www/html</p>
+                <ul className="mt-2 space-y-1.5">
+                  {[
+                    { on: true, name: "wp-config.php", size: "1.8 KB" },
+                    { on: false, name: "uploads/2026/11/hero.jpg", size: "" },
+                    { on: true, name: "uploads/2026/11/report.pdf", size: "412 KB" },
+                    { on: false, name: "cache/", size: "" },
+                  ].map((row) => (
+                    <li
+                      key={row.name}
+                      className={`flex items-center gap-2 ${
+                        row.on ? "text-slate-200" : "text-slate-600"
+                      }`}
+                    >
+                      <span
+                        className={`flex h-3 w-3 shrink-0 items-center justify-center rounded-sm border text-[8px] ${
+                          row.on
+                            ? "border-emerald-400/60 bg-emerald-400/20 text-emerald-300"
+                            : "border-white/15"
+                        }`}
+                        aria-hidden
+                      >
+                        {row.on ? "✓" : ""}
+                      </span>
+                      <span className="truncate">{row.name}</span>
+                      {row.size ? (
+                        <span className="ml-auto shrink-0 text-slate-500">{row.size}</span>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+                <div className="mt-3 flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2 font-sans text-[11px] text-slate-400">
+                  <span>2 selected</span>
+                  <span className="text-emerald-300">Restore selected…</span>
+                </div>
+              </div>
+            }
+          >
+            Open Browse files on a folder or Docker volume run in History:
+            explore, search, download, or restore only the files you pick.
+            Everything else at the target stays untouched. Works with local, SSH,
+            S3 and Bro Space destinations, deduplicated and encrypted backups
+            too; a deduplicated backup reads only the chunks the selection needs.
+          </Card>
+
           <Card
             className="md:col-span-3"
             eyebrow="Dedup"

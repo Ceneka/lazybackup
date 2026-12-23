@@ -152,6 +152,61 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
     ],
   },
   {
+    file: "browse-files.png",
+    path: "/history/{history.wordpress-success}",
+    waitFor: "Backup Details",
+    actions: [
+      { type: "click", text: "Browse files" },
+      { type: "waitForText", text: "Browse backup files" },
+      { type: "click", text: "wp-content/" },
+      { type: "waitForText", text: "uploads/" },
+      { type: "click", text: "uploads/" },
+      { type: "waitForText", text: "2026/" },
+      { type: "click", text: "2026/" },
+      { type: "waitForText", text: "12/" },
+      { type: "click", text: "12/" },
+      { type: "waitForText", text: "product-launch.jpg" },
+      {
+        type: "click",
+        selector:
+          'input[aria-label="Select wp-content/uploads/2026/12/product-launch.jpg"]',
+      },
+      {
+        type: "click",
+        selector:
+          'input[aria-label="Select wp-content/uploads/2026/12/newsletter-december.pdf"]',
+      },
+      {
+        type: "click",
+        selector:
+          'input[aria-label="Select wp-content/uploads/2026/12/team-retreat.jpg"]',
+      },
+      { type: "wait", ms: 200 },
+    ],
+  },
+  {
+    file: "restore-test.png",
+    path: "/backups/{backups.postgres}",
+    waitFor: "PostgreSQL · app DB",
+    actions: [
+      { type: "click", text: "Restore test" },
+      { type: "waitForText", text: "Restore test passed" },
+      { type: "waitForText", text: "triggered by Schedule" },
+      { type: "wait", ms: 250 },
+    ],
+  },
+  {
+    file: "dedup-verify.png",
+    path: "/backups/{backups.git}",
+    waitFor: "Static site (Git mirror)",
+    actions: [
+      { type: "click", text: "Verify" },
+      { type: "waitForText", text: "Storage looks healthy" },
+      { type: "waitForText", text: "Deep check" },
+      { type: "wait", ms: 250 },
+    ],
+  },
+  {
     file: "connections.png",
     path: "/connections?tab=servers",
     waitFor: "Bootstrap key (ed25519)",
@@ -290,6 +345,41 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
     actions: [
       { type: "click", text: "Restore path" },
       { type: "waitForText", text: "Restore path tree?" },
+    ],
+  },
+  {
+    file: "mobile-browse-files.png",
+    path: "/history/{history.wordpress-success}",
+    mobile: true,
+    waitFor: "Backup Details",
+    actions: [
+      { type: "click", text: "Browse files" },
+      { type: "waitForText", text: "Browse backup files" },
+      { type: "click", text: "wp-content/" },
+      { type: "waitForText", text: "uploads/" },
+      { type: "click", text: "uploads/" },
+      { type: "waitForText", text: "2026/" },
+      { type: "click", text: "2026/" },
+      { type: "waitForText", text: "12/" },
+      { type: "click", text: "12/" },
+      { type: "waitForText", text: "product-launch.jpg" },
+      {
+        type: "click",
+        selector:
+          'input[aria-label="Select wp-content/uploads/2026/12/product-launch.jpg"]',
+      },
+      {
+        type: "click",
+        selector:
+          'input[aria-label="Select wp-content/uploads/2026/12/newsletter-december.pdf"]',
+      },
+      {
+        type: "click",
+        selector:
+          'input[aria-label="Select wp-content/uploads/2026/12/team-retreat.jpg"]',
+      },
+      { type: "scrollTo", selector: 'button:has-text("Restore selected")', block: "end" },
+      { type: "wait", ms: 200 },
     ],
   },
   {

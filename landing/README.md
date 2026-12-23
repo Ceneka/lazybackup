@@ -51,6 +51,7 @@ Root directory = `landing` still has the parent repo on disk.)
 - `/bro` — Bro Space: offsite backups at a friend's place, recovery kit, limits
 - `/changelog` — user-facing release notes (from repo `CHANGELOG.md`)
 - `/blog` — guides and product notes
+- `/blog/lazybackup-0-10-0-restore-tests` — v0.10.0 restore tests, Browse files, verify/repair and metadata preservation
 - `/blog/lazybackup-0-5-0-bro-recovery` — v0.5.0 Bro Space recovery kit, incremental storage, guest controls
 - `/blog/lazybackup-0-3-0-ui-ux` — v0.3.0 UI/UX release (health, restores, settings)
 - `/blog/introducing-lazybackup` — product presentation
@@ -121,7 +122,10 @@ Bro friend and versioned runs; `bro-retention` is 984×2060 so both the To panel
 and the retention presets fit. Stop the dev server when done; the disposable DB and storage path keep
 `data.db` and the repo `backups/` untouched. The seed only writes demo placeholder
 files when `BACKUP_STORAGE_PATH` is set, and cleans only its own marked fixture
-directories on re-runs.
+directories on re-runs. Those fixtures include a versioned WordPress folder tree
+for `browse-files` / `mobile-browse-files`, a passed PostgreSQL restore test
+(`restore-test`) and passed quick/deep dedup checks on the deduplicated Git
+mirror backup (`dedup-verify`).
 
 ### LazyBro app shots
 
