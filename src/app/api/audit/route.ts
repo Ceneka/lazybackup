@@ -2,18 +2,8 @@ import { isSessionAuthorized } from '@/lib/auth'
 import { db } from '@/lib/db'
 import { auditLog } from '@/lib/db/schema'
 import { and, desc, eq, lt, or, type SQL } from 'drizzle-orm'
+import { auditQuerySchema } from '@/lib/auth/schemas'
 import { NextRequest, NextResponse } from 'next/server'
-import { z } from 'zod'
-
-const DEFAULT_LIMIT = 50
-const MAX_LIMIT = 200
-
-const auditQuerySchema = z.object({
-  cursor: z.string().min(1).optional(),
-  limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT),
-  action: z.string().min(1).max(200).optional(),
-  tokenId: z.string().min(1).max(200).optional(),
-})
 
 type AuditCursor = { createdAt: string; id: string }
 

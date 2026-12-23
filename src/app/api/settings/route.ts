@@ -30,26 +30,13 @@ import {
   validateMaxConcurrentRuns,
   validateScheduledRunRetries,
 } from '@/lib/scheduler/run-settings';
+import { settingsBodySchema } from '@/lib/settings/schemas';
 import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
 const sensitiveKeySet = new Set<string>(SENSITIVE_SETTING_KEYS);
-
-// Setting validation schema
-const settingSchema = z.object({
-  key: z.string().min(1, 'Key is required'),
-  value: z.string().optional(),
-});
-
-// Batch write: { settings: { key: value, … } } — used by the notification presets
-// so four fields are applied atomically instead of four separate POSTs.
-const batchSettingsSchema = z.object({
-  settings: z.record(z.string().min(1), z.string()),
-});
-
-const settingsBodySchema = z.union([batchSettingsSchema, settingSchema]);
 
 function isSensitiveKey(key: string): boolean {
   return sensitiveKeySet.has(key);

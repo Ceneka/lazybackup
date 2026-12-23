@@ -9,14 +9,11 @@ import {
   updateAuthorizedKeyOnServer,
   type AuthorizeKeyAction,
 } from '@/lib/ssh/authorize-key'
+import { authorizeKeySchema } from '@/lib/ssh/request-schemas'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 
 export const runtime = 'nodejs'
-
-const bodySchema = z.object({
-  publicKey: z.string().min(1, 'publicKey is required').max(8_192),
-})
 
 async function handle(
   request: NextRequest,
@@ -36,7 +33,7 @@ async function handle(
       return NextResponse.json({ error: AUTHORIZE_KEYS_DENIED }, { status: 403 })
     }
 
-    const body = bodySchema.parse(await request.json())
+    const body = authorizeKeySchema.parse(await request.json())
     const actor = auth.apiToken
       ? { tokenId: auth.apiToken.id, tokenName: auth.apiToken.name }
       : auth.via === 'session'

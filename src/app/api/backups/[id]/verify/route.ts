@@ -8,16 +8,11 @@ import {
   startVerifyJob,
   verifyTriggeredBy,
 } from '@/lib/backup/verify-runs';
+import { verifyBodySchema } from '@/lib/backup/request-schemas';
 import { eq } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
-import { z } from 'zod';
 
 export const revalidate = 0;
-
-const verifyBodySchema = z.object({
-  readData: z.boolean().optional(),
-  wait: z.boolean().optional(),
-});
 
 function notNodeRuntimeResponse(): NextResponse | null {
   if (process.env.NEXT_RUNTIME && process.env.NEXT_RUNTIME !== 'nodejs') {

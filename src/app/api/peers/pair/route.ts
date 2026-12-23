@@ -6,27 +6,9 @@ import {
 } from '@/lib/net/capped-json';
 import { clientKeyFromRequest } from '@/lib/auth/rate-limit';
 import { consumeIpRateLimit } from '@/lib/net/ip-throttle';
+import { peerPairSchema } from '@/lib/peer/schemas';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-
-const pairSchema = z.object({
-  code: z.string().min(1),
-  secret: z.string().min(1),
-  acceptor: z.object({
-    peerId: z.string().min(1),
-    /** Required for mode=host; omit for LazyBro client */
-    baseUrl: z.union([z.string().url(), z.literal('')]).optional(),
-    mode: z.enum(['client', 'host']).optional().default('host'),
-    label: z.string().min(1).max(80),
-    inboundToken: z.string().min(20),
-    quotaBytes: z.number().int().positive(),
-    /** Stable LazyBro client id (base64url, 43 chars); lets a re-pair reuse this row. */
-    clientId: z
-      .string()
-      .regex(/^[A-Za-z0-9_-]{43}$/, 'must be 43 base64url characters')
-      .optional(),
-  }),
-});
 
 /**
  * POST /api/peers/pair — called by accepting bro / LazyBro (no session).
@@ -40,7 +22,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = pairSchema.parse(
+    const body = peerPairSchema.parse(
       await readCappedRequestJson(request, PEER_PAIR_JSON_LIMIT)
     );
     const result = await completePairFromAcceptor({

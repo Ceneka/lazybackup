@@ -8,6 +8,7 @@ import {
   loadPeerChecksForPeer,
 } from '@/lib/peer/checks';
 import { authenticatePeerBearer, touchPeerSeen } from '@/lib/peer/pairing';
+import { peerAgentCheckSchema } from '@/lib/peer/schemas';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
@@ -24,21 +25,7 @@ import { z } from 'zod';
  */
 export const revalidate = 0;
 
-const CHECK_RESULTS_MAX = 500;
 const CHECK_BODY_LIMIT = 1024 * 1024;
-
-const resultSchema = z.object({
-  id: z.string().min(1).max(128),
-  key: z.string().min(1).max(1024),
-  exists: z.boolean(),
-  size: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
-  sha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional(),
-  error: z.string().max(1000).optional(),
-});
-
-const checkResultsSchema = z.object({
-  results: z.array(resultSchema).min(1).max(CHECK_RESULTS_MAX),
-});
 
 export async function POST(request: NextRequest) {
   const auth = await authenticatePeerBearer(request.headers.get('authorization'));
@@ -48,7 +35,7 @@ export async function POST(request: NextRequest) {
   const peer = auth.peer;
 
   try {
-    const body = checkResultsSchema.parse(
+    const body = peerAgentCheckSchema.parse(
       await readCappedRequestJson(request, CHECK_BODY_LIMIT)
     );
     const ids = body.results.map((item) => item.id);

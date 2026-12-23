@@ -2,6 +2,7 @@ import { CappedJsonError, readCappedRequestJson } from '@/lib/net/capped-json';
 import { checkPeerObjectsOnDisk } from '@/lib/peer/object-check';
 import { authenticatePeerBearer, touchPeerSeen } from '@/lib/peer/pairing';
 import { assertSafePeerObjectKey } from '@/lib/peer/storage';
+import { peerStoreCheckSchema } from '@/lib/peer/schemas';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
@@ -15,13 +16,7 @@ import { z } from 'zod';
  */
 export const revalidate = 0;
 
-const STORE_CHECK_MAX_KEYS = 100;
 const STORE_CHECK_BODY_LIMIT = 256 * 1024;
-
-const checkSchema = z.object({
-  keys: z.array(z.string().min(1).max(1024)).min(1).max(STORE_CHECK_MAX_KEYS),
-  hash: z.boolean().optional(),
-});
 
 export async function POST(request: NextRequest) {
   const auth = await authenticatePeerBearer(request.headers.get('authorization'));
@@ -31,7 +26,7 @@ export async function POST(request: NextRequest) {
   const peer = auth.peer;
 
   try {
-    const body = checkSchema.parse(
+    const body = peerStoreCheckSchema.parse(
       await readCappedRequestJson(request, STORE_CHECK_BODY_LIMIT)
     );
     const keys: string[] = [];

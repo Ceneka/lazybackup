@@ -14,16 +14,9 @@ import {
   type FailureWebhookConfig,
 } from '@/lib/notify/failure-webhook';
 import { type WebhookHttpMethod } from '@/lib/notify/presets';
+import { notificationTestBodySchema } from '@/lib/settings/schemas';
 import { eq } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
-import { z } from 'zod';
-
-const bodySchema = z.object({
-  url: z.string().optional(),
-  method: z.enum(['GET', 'POST', 'PUT']).optional(),
-  headers: z.string().optional(),
-  body: z.string().optional(),
-});
 
 async function settingValue(key: string): Promise<string> {
   const row = await db.query.settings.findFirst({
@@ -57,7 +50,7 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    const parsed = bodySchema.safeParse(rawBody);
+    const parsed = notificationTestBodySchema.safeParse(rawBody);
     if (!parsed.success) {
       return NextResponse.json(
         { error: 'Validation error', details: parsed.error.issues },

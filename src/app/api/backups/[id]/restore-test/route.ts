@@ -10,15 +10,10 @@ import {
 } from '@/lib/backup/verify-runs';
 import { eq } from 'drizzle-orm';
 import { isAuthorized } from '@/lib/auth';
+import { restoreTestBodySchema } from '@/lib/backup/request-schemas';
 import { NextRequest, NextResponse } from 'next/server';
-import { z } from 'zod';
 
 export const revalidate = 0;
-
-const restoreTestBodySchema = z.object({
-  historyId: z.string().min(1).nullable().optional(),
-  wait: z.boolean().optional(),
-});
 
 function notNodeRuntimeResponse(): NextResponse | null {
   if (process.env.NEXT_RUNTIME && process.env.NEXT_RUNTIME !== 'nodejs') {

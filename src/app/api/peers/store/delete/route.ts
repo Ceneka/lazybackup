@@ -2,6 +2,7 @@ import { authenticatePeerBearer, touchPeerSeen } from '@/lib/peer/pairing';
 import { deletePeerObjectFiles } from '@/lib/peer/storage';
 import { publicUploadErrorMessage } from '@/lib/peer/upload-errors';
 import { CappedJsonError, readCappedRequestJson } from '@/lib/net/capped-json';
+import { peerStoreDeleteSchema } from '@/lib/peer/schemas';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
@@ -11,13 +12,7 @@ import { z } from 'zod';
  * Response: {"deleted": n, "usedBytes": n}. Auth: Bearer lbpeer_… (checked here).
  */
 
-const MAX_KEYS = 500;
-const MAX_KEY_CHARS = 512;
 const DELETE_BODY_LIMIT = 512 * 1024;
-
-const deleteSchema = z.object({
-  keys: z.array(z.string().min(1).max(MAX_KEY_CHARS)).min(1).max(MAX_KEYS),
-});
 
 export async function POST(request: NextRequest) {
   const auth = await authenticatePeerBearer(request.headers.get('authorization'));
@@ -27,7 +22,7 @@ export async function POST(request: NextRequest) {
   const peer = auth.peer;
 
   try {
-    const body = deleteSchema.parse(await readCappedRequestJson(request, DELETE_BODY_LIMIT));
+    const body = peerStoreDeleteSchema.parse(await readCappedRequestJson(request, DELETE_BODY_LIMIT));
     const result = await deletePeerObjectFiles(peer.id, body.keys);
     await touchPeerSeen(peer.id);
     return NextResponse.json(result);

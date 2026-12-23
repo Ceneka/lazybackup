@@ -14,15 +14,9 @@ import {
 } from '@/lib/peer/retention';
 import { deleteStagedObject, stagedObjectDigest } from '@/lib/peer/staging';
 import { assertSafePeerObjectKey } from '@/lib/peer/storage';
+import { peerAgentAckSchema } from '@/lib/peer/schemas';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-
-const ackSchema = z.object({
-  key: z.string().min(1),
-  size: z.number().int().nonnegative().optional(),
-  sha256: z.string().min(1).optional(),
-  exists: z.boolean().optional(),
-});
 
 /**
  * POST /api/peers/agent/ack — Bro confirms a staged pull (sha256) or a retention delete
@@ -36,7 +30,7 @@ export async function POST(request: NextRequest) {
   await touchPeerSeen(peer.id);
 
   try {
-    const body = ackSchema.parse(
+    const body = peerAgentAckSchema.parse(
       await readCappedRequestJson(request, PEER_PAIR_JSON_LIMIT)
     );
     const key = assertSafePeerObjectKey(body.key);
