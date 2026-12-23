@@ -1,11 +1,3 @@
-import { findExactDestinationConflict } from '@/lib/backup/destination-guard'
-import { copyOfConfigIdChangeIssue } from '@/lib/backup/linked-copy'
-import { assertLinkedCopyRules, assertParentCanKeepCopies } from '@/lib/backup/linked-copy-rules'
-import {
-  assertSavableLocalDestination,
-  localSourceChangeRequiresRemoteExec,
-  localSourceRequiresRemoteExec,
-} from '@/lib/backup/local-paths'
 import { restoreRequestIsRetarget } from '@/lib/backup/restore-target'
 import { effectiveRestoreConfig, parseRestoreSnapshot } from '@/lib/backup/restore-snapshot'
 import { buildRestoreTargetSummary } from '@/lib/backup/restore-target-summary'
@@ -15,24 +7,60 @@ import {
 } from '@/lib/backup/restore-runs'
 import { cancelRestore } from '@/lib/backup/restore-control'
 import { beginRestore } from '@/lib/backup/concurrent-run'
-import { backupConfigSchema, retentionPolicySchema } from '@/lib/backup/schema'
-import { assertCanSetRestoreTestImage } from '@/lib/auth/permissions'
-import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys'
+import { retentionPolicySchema } from '@/lib/backup/schema'
+import {
+  READ_ONLY_DENIED,
+  REMOTE_EXEC_DENIED,
+  assertCanRetargetRestore,
+  type ApiTokenPermission,
+  type AuthPermissionView,
+} from '@/lib/auth/permissions'
 import { cancelRun } from '@/lib/backup/run-control'
 import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup'
 import { listHistoryFiles } from '@/lib/backup/file-browser'
 import { normalizeSelectionPaths } from '@/lib/backup/archive-content'
-import {
-  READ_ONLY_DENIED,
-  REMOTE_EXEC_DENIED,
-  assertCanBackUpLocalSource,
-  assertCanRetargetLifecycleCommands,
-  assertCanRetargetRestore,
-  assertCanSetLifecycleCommands,
-} from '@/lib/auth/permissions'
 import { writeAuditLog, type AuditActor } from '@/lib/auth/audit'
 import { attachLastValidation, validateBackupConfig } from '@/lib/backup/validate'
 import { artifactDamageForRow } from '@/lib/backup/artifact-damage'
+import { loadHistoryDetail } from '@/lib/backup/history-detail'
+import { deleteHistoryEntry } from '@/lib/backup/delete-history'
+import { listRestoreRuns, loadRestoreDetail } from '@/lib/backup/restore-query'
+import { getHistoryStats } from '@/lib/backup/history-stats'
+import { getBackupStorageSummary } from '@/lib/backup/storage-query'
+import { getCachedBackupStorageStats } from '@/lib/backup/storage-stats'
+import { cancelVerificationById } from '@/lib/backup/verify-cancel'
+import { createBackupConfig } from '@/lib/backup/create-config'
+import { updateBackupConfig } from '@/lib/backup/update-config'
+import { deleteBackupConfig } from '@/lib/backup/delete-config'
+import { backupConfigJsonSchema } from '@/lib/backup/json-schema'
+import {
+  createS3Profile,
+  deleteS3Profile,
+  getS3ProfileDetail,
+  listS3Profiles,
+  testStoredS3Profile,
+  updateS3Profile,
+} from '@/lib/s3/profile-service'
+import {
+  createGitRepo,
+  deleteGitRepo,
+  getGitRepoDetail,
+  listGitRepos,
+  testGitRepoById,
+  updateGitRepo,
+} from '@/lib/git/repo-service'
+import {
+  createServer,
+  deleteServer,
+  updateServer,
+} from '@/lib/ssh/server-service'
+import {
+  deleteSshKey,
+  generateSshKey,
+  getSshKeyInstallCommand,
+  getSshKeyView,
+  listSshKeys,
+} from '@/lib/ssh/key-service'
 import {
   VERIFY_TRIGGER_MCP,
   loadVerifyConfig,
@@ -40,6 +68,7 @@ import {
   startRestoreTestJob,
   startVerifyJob,
   getVerifyRunView,
+  getBackupVerifySummary,
 } from '@/lib/backup/verify-runs'
 import {
   previewRetention,
@@ -51,28 +80,26 @@ import { PeerRecallPendingError, peerRecallWaitingResponse } from '@/lib/peer/re
 import { deliveryStateForHistoryRow } from '@/lib/peer/delivery-state'
 import { listPeerRunObjectKeysByHistory } from '@/lib/peer/run-objects'
 import { publicPeerColumns } from '@/lib/api/history-query'
-import { redactBackup, redactS3, redactServer } from '@/lib/api/redact'
+import {
+  redactBackup,
+  redactGitRepo,
+  redactS3,
+  redactServer,
+  redactSettingsForBearer,
+} from '@/lib/api/redact'
+import { SENSITIVE_SETTING_KEYS } from '@/lib/auth/constants'
 import { db } from '@/lib/db'
 import {
   backupConfigs,
   backupHistory,
   restoreRuns,
-  s3Profiles,
   servers,
-  sshKeys,
+  settings,
 } from '@/lib/db/schema'
 import { scheduleBackup, stopBackup } from '@/lib/scheduler'
 import { execRemoteCommand } from '@/lib/ssh/exec-remote'
 import { convertServerToKeyAuth } from '@/lib/ssh/convert-to-key'
-import {
-  serverInputSchema,
-  validateServerCredentials,
-  validateSshKeyMaterial,
-} from '@/lib/ssh/key-validate'
-import { claimSshKey } from '@/lib/ssh/provisional-keys'
-import { and, desc, eq, or } from 'drizzle-orm'
-import { nanoid } from 'nanoid'
-import { z } from 'zod'
+import { and, desc, eq } from 'drizzle-orm'
 
 const backupWithEndpoints = {
   server: true,
@@ -88,7 +115,8 @@ const LOG_TRUNCATE = 4000
 export function truncateLog(log: string | null | undefined, max = LOG_TRUNCATE): string | null {
   if (!log) return null
   if (log.length <= max) return log
-  return `${log.slice(0, max)}\n…[truncated ${log.length - max} chars]`
+  const dropped = log.length - max
+  return `[truncated ${dropped} earlier chars]…\n${log.slice(-max)}`
 }
 
 function jsonResult(data: unknown) {
@@ -158,95 +186,32 @@ function denyIfReadOnly(ctx: McpOpsContext) {
   return null
 }
 
-function assertMcpCanSetLifecycleCommands(
-  ctx: McpOpsContext,
-  incoming: {
-    preBackupCommands?: string | null
-    postBackupCommands?: string | null
-    onFailureCommands?: string | null
-  },
-  existing?: {
-    preBackupCommands?: string | null
-    postBackupCommands?: string | null
-    onFailureCommands?: string | null
+export function mcpAuthView(ctx: McpOpsContext): AuthPermissionView {
+  const via = ctx.via
+  if (via === 'session' || via === 'unlocked') {
+    return { authorized: true, via }
   }
-) {
-  assertCanSetLifecycleCommands(
-    {
-      authorized: true,
-      via: ctx.canRemoteExec ? 'session' : 'bearer',
-      apiToken: ctx.canRemoteExec ? undefined : { permissions: [] },
-    },
-    incoming,
-    existing
-  )
+  const permissions: ApiTokenPermission[] = []
+  if (ctx.canRemoteExec) permissions.push('remote_exec')
+  if (ctx.canWrite === false) permissions.push('read_only')
+  return { authorized: true, via: 'bearer', apiToken: { permissions } }
 }
 
-function assertMcpCanSetRestoreTestImage(
-  ctx: McpOpsContext,
-  incoming: string | null | undefined,
-  existing?: string | null
-) {
-  assertCanSetRestoreTestImage(
-    {
-      authorized: true,
-      via: ctx.canRemoteExec ? 'session' : 'bearer',
-      apiToken: ctx.canRemoteExec ? undefined : { permissions: [] },
-    },
-    incoming,
-    existing
-  )
-}
-
-function assertMcpCanRetargetLifecycleCommands(
-  ctx: McpOpsContext,
-  incoming: {
-    preBackupCommands?: string | null
-    postBackupCommands?: string | null
-    onFailureCommands?: string | null
-  },
-  existing: {
-    preBackupCommands?: string | null
-    postBackupCommands?: string | null
-    onFailureCommands?: string | null
-  },
-  sourceEndpointChanged: boolean
-) {
-  assertCanRetargetLifecycleCommands(
-    {
-      authorized: true,
-      via: ctx.canRemoteExec ? 'session' : 'bearer',
-      apiToken: ctx.canRemoteExec ? undefined : { permissions: [] },
-    },
-    incoming,
-    existing,
-    sourceEndpointChanged
-  )
-}
-
-function assertMcpCanBackUpLocalSource(
-  ctx: McpOpsContext,
-  outsideBackupStorage: boolean
-) {
-  assertCanBackUpLocalSource(
-    {
-      authorized: true,
-      via: ctx.canRemoteExec ? 'session' : 'bearer',
-      apiToken: ctx.canRemoteExec ? undefined : { permissions: [] },
-    },
-    outsideBackupStorage
-  )
+/** Issue messages prefixed with their field, so an agent knows what to fix. */
+function mcpErrorMessage(error: unknown, fallback: string): string {
+  const issues = (error as { issues?: unknown } | null)?.issues
+  if (Array.isArray(issues) && issues.length > 0) {
+    return (issues as { path?: PropertyKey[]; message?: string }[])
+      .map(({ path, message }) =>
+        path?.length ? `${path.map(String).join('.')}: ${message}` : message
+      )
+      .join('; ')
+  }
+  return error instanceof Error ? error.message : fallback
 }
 
 function assertMcpCanRetargetRestore(ctx: McpOpsContext, retargets: boolean) {
-  assertCanRetargetRestore(
-    {
-      authorized: true,
-      via: ctx.canRemoteExec ? 'session' : 'bearer',
-      apiToken: ctx.canRemoteExec ? undefined : { permissions: [] },
-    },
-    retargets
-  )
+  assertCanRetargetRestore(mcpAuthView(ctx), retargets)
 }
 
 export async function listBackupsOp(_ctx: McpOpsContext) {
@@ -269,49 +234,12 @@ export async function createBackupOp(ctx: McpOpsContext, input: unknown) {
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'create_backup', undefined, async () => {
-    const validatedData = backupConfigSchema.parse(input)
-    assertSavableLocalDestination(validatedData)
-    await assertLinkedCopyRules(validatedData)
-    assertMcpCanSetLifecycleCommands(ctx, validatedData)
-    assertMcpCanSetRestoreTestImage(ctx, validatedData.restoreTestImage)
-    assertMcpCanBackUpLocalSource(ctx, localSourceRequiresRemoteExec(validatedData))
-    await assertTransferServersHaveKeys(validatedData)
-    const conflictingBackup = await findExactDestinationConflict(
-      validatedData.destinationPath,
-      undefined,
-      {
-        destinationKind: validatedData.destinationKind,
-        destinationServerId: validatedData.destinationServerId,
-        destinationS3ProfileId: validatedData.destinationS3ProfileId,
-        destinationPeerId: validatedData.destinationPeerId,
-      }
-    )
-    if (conflictingBackup) {
-      throw new Error(
-        `Destination path is already used by backup "${conflictingBackup.name}"`
-      )
-    }
-
-    const newConfig = {
-      id: nanoid(),
-      ...validatedData,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    }
-    await db.insert(backupConfigs).values(newConfig)
-
-    const completeConfig = await db.query.backupConfigs.findFirst({
-      where: eq(backupConfigs.id, newConfig.id),
-      with: backupWithEndpoints,
-    })
-    if (completeConfig?.enabled) {
-      await scheduleBackup(completeConfig)
-    }
+    const completeConfig = await createBackupConfig(input, mcpAuthView(ctx))
     return jsonResult({
       created: redactBackupForMcp(completeConfig as unknown as Record<string, unknown>),
     })
   }).catch((error) =>
-    errorResult(error instanceof Error ? error.message : 'Failed to create backup')
+    errorResult(mcpErrorMessage(error, 'Failed to create backup'))
   )
 }
 
@@ -319,140 +247,12 @@ export async function updateBackupOp(ctx: McpOpsContext, id: string, input: unkn
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'update_backup', id, async () => {
-    const existing = await db.query.backupConfigs.findFirst({
-      where: eq(backupConfigs.id, id),
-    })
-    if (!existing) throw new Error(`Backup not found: ${id}`)
-    // A copy is never re-parented; keep the stored parent when the caller omits it.
-    const rawInput =
-      input && typeof input === 'object' && !Array.isArray(input)
-        ? (input as Record<string, unknown>)
-        : null
-    const rawCopyOf = rawInput?.copyOfConfigId
-    const copyChange = copyOfConfigIdChangeIssue(
-      existing.copyOfConfigId,
-      rawCopyOf as string | null | undefined
-    )
-    if (copyChange) throw new Error(copyChange.message)
-    // The create schema requires a schedule unless `copyOfConfigId` is present,
-    // and a partial update of a copy may not send it: inject the stored parent
-    // before parsing (a different value is still rejected above).
-    // Same for enableDedup: an omitted flag keeps the stored value instead of
-    // taking the new-backup default (which could flip an existing config).
-    const withCopyOf =
-      rawInput && existing.copyOfConfigId && rawCopyOf === undefined
-        ? { ...rawInput, copyOfConfigId: existing.copyOfConfigId }
-        : input
-    let inputToParse =
-      rawInput && rawInput.enableDedup === undefined
-        ? { ...(withCopyOf as Record<string, unknown>), enableDedup: Boolean(existing.enableDedup) }
-        : withCopyOf
-    // preserveMetadata: omitted keeps the stored value; null resets to false
-    // (same partial-update rule as REST PUT).
-    if (rawInput && rawInput.preserveMetadata === undefined) {
-      inputToParse = {
-        ...(inputToParse as Record<string, unknown>),
-        preserveMetadata: Boolean(existing.preserveMetadata),
-      }
-    } else if (rawInput && rawInput.preserveMetadata === null) {
-      inputToParse = {
-        ...(inputToParse as Record<string, unknown>),
-        preserveMetadata: false,
-      }
-    }
-    const validatedData = backupConfigSchema.parse(inputToParse)
-    assertSavableLocalDestination(validatedData)
-    await assertLinkedCopyRules({
-      ...validatedData,
-      copyOfConfigId: existing.copyOfConfigId,
-      copyId: id,
-    })
-    await assertParentCanKeepCopies({
-      id,
-      destinationKind: validatedData.destinationKind,
-    })
-    assertMcpCanSetLifecycleCommands(ctx, validatedData, existing)
-    assertMcpCanSetRestoreTestImage(
-      ctx,
-      rawInput && Object.prototype.hasOwnProperty.call(rawInput, 'restoreTestImage')
-        ? validatedData.restoreTestImage
-        : undefined,
-      existing.restoreTestImage
-    )
-    assertMcpCanBackUpLocalSource(
-      ctx,
-      localSourceChangeRequiresRemoteExec({ previous: existing, next: validatedData })
-    )
-    const sourceEndpointChanged =
-      (validatedData.sourceKind ?? 'server') !== (existing.sourceKind ?? 'server') ||
-      (validatedData.serverId ?? null) !== (existing.serverId ?? null)
-    assertMcpCanRetargetLifecycleCommands(
-      ctx,
-      validatedData,
-      existing,
-      sourceEndpointChanged
-    )
-    await assertTransferServersHaveKeys(validatedData)
-
-    const conflictingBackup = await findExactDestinationConflict(
-      validatedData.destinationPath,
-      id,
-      {
-        destinationKind: validatedData.destinationKind,
-        destinationServerId: validatedData.destinationServerId,
-        destinationS3ProfileId: validatedData.destinationS3ProfileId,
-        destinationPeerId: validatedData.destinationPeerId,
-      }
-    )
-    if (conflictingBackup) {
-      throw new Error(
-        `Destination path is already used by backup "${conflictingBackup.name}"`
-      )
-    }
-
-    // GET redacts secrets, so a full-config update round-trips blank values.
-    // Keep the stored one when blank; clear it when the source type stops using it.
-    const dbPassword =
-      validatedData.sourceType === 'database' && validatedData.dbEngine !== 'sqlite'
-        ? validatedData.dbPassword && String(validatedData.dbPassword).trim()
-          ? validatedData.dbPassword
-          : existing.dbPassword ?? null
-        : null
-    const instanceBackupPassphrase =
-      validatedData.sourceType === 'lazybackup_instance'
-        ? validatedData.instanceBackupPassphrase &&
-          String(validatedData.instanceBackupPassphrase).trim()
-          ? validatedData.instanceBackupPassphrase
-          : existing.instanceBackupPassphrase ?? null
-        : null
-
-    stopBackup(id)
-    await db
-      .update(backupConfigs)
-      .set({
-        ...validatedData,
-        copyOfConfigId: existing.copyOfConfigId ?? null,
-        dbPassword,
-        instanceBackupPassphrase,
-        lastValidatedAt: null,
-        lastValidationOk: null,
-        lastValidationChecks: null,
-        updatedAt: new Date(),
-      })
-      .where(eq(backupConfigs.id, id))
-
-    const updated = await db.query.backupConfigs.findFirst({
-      where: eq(backupConfigs.id, id),
-      with: backupWithEndpoints,
-    })
-    if (updated?.enabled && !updated.copyOfConfigId) {
-      await scheduleBackup(updated)
-    }
+    const updated = await updateBackupConfig(id, input, mcpAuthView(ctx))
     return jsonResult({
       updated: redactBackupForMcp(updated as unknown as Record<string, unknown>),
     })
   }).catch((error) =>
-    errorResult(error instanceof Error ? error.message : 'Failed to update backup')
+    errorResult(mcpErrorMessage(error, 'Failed to update backup'))
   )
 }
 
@@ -467,62 +267,15 @@ export async function deleteBackupOp(
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'delete_backup', id, async () => {
-    const existing = await db.query.backupConfigs.findFirst({
-      where: eq(backupConfigs.id, id),
+    const result = await deleteBackupConfig(id)
+    return jsonResult({
+      deleted: true,
+      id: result.id,
+      name: result.name,
+      copiesDeleted: result.copiesDeleted,
     })
-    if (!existing) throw new Error(`Backup not found: ${id}`)
-    stopBackup(id)
-    // Copies belong to the parent: delete them (and queue their peer deletes)
-    // before the parent row goes away.
-    const copies = await db.query.backupConfigs.findMany({
-      where: eq(backupConfigs.copyOfConfigId, id),
-      columns: { id: true },
-    })
-    for (const copy of copies) {
-      stopBackup(copy.id)
-      try {
-        const { enqueuePeerDeletesForConfig } = await import('@/lib/peer/retention')
-        await enqueuePeerDeletesForConfig(copy.id)
-      } catch (peerError) {
-        console.warn('Failed to queue peer deletes for linked copy:', peerError)
-      }
-    }
-    if (copies.length > 0) {
-      await db.delete(backupConfigs).where(eq(backupConfigs.copyOfConfigId, id))
-    }
-    try {
-      const { enqueuePeerDeletesForConfig } = await import('@/lib/peer/retention')
-      await enqueuePeerDeletesForConfig(id)
-    } catch (peerError) {
-      console.warn('Failed to queue peer deletes for backup config:', peerError)
-    }
-    await db.delete(backupConfigs).where(eq(backupConfigs.id, id))
-    try {
-      const { removeDedupCatalog } = await import('@/lib/dedup/catalog')
-      await removeDedupCatalog(id)
-      for (const copy of copies) await removeDedupCatalog(copy.id)
-    } catch (catalogError) {
-      console.warn('Failed to remove dedup source catalog:', catalogError)
-    }
-    try {
-      const { removeDedupIndexCache } = await import('@/lib/dedup/index-cache')
-      await removeDedupIndexCache(id)
-      for (const copy of copies) await removeDedupIndexCache(copy.id)
-    } catch (cacheError) {
-      console.warn('Failed to remove dedup index cache:', cacheError)
-    }
-    try {
-      const { markBackupDestinationSummaryDirty } = await import(
-        '@/lib/backup/storage-stats'
-      )
-      markBackupDestinationSummaryDirty(id)
-      for (const copy of copies) markBackupDestinationSummaryDirty(copy.id)
-    } catch (dirtyError) {
-      console.warn('Failed to mark destination summary dirty:', dirtyError)
-    }
-    return jsonResult({ deleted: true, id, name: existing.name, copiesDeleted: copies.length })
   }).catch((error) =>
-    errorResult(error instanceof Error ? error.message : 'Failed to delete backup')
+    errorResult(mcpErrorMessage(error, 'Failed to delete backup'))
   )
 }
 
@@ -696,32 +449,23 @@ export async function listHistoryOp(
   )
 }
 
-export async function getHistoryOp(_ctx: McpOpsContext, id: string) {
-  const row = await db.query.backupHistory.findFirst({
-    where: eq(backupHistory.id, id),
-    with: {
-      backupConfig: { with: backupWithEndpoints },
-    },
-  })
-  if (!row) return errorResult(`History entry not found: ${id}`)
-  const trackedByHistory =
-    typeof row.artifactPath === 'string' && row.artifactPath.startsWith('peer://')
-      ? await listPeerRunObjectKeysByHistory([row.id]).catch(
-          () => new Map<string, string[]>()
-        )
-      : new Map<string, string[]>()
-  return jsonResult({
-    ...row,
-    artifactDamage: artifactDamageForRow(row),
-    deliveryState: deliveryStateForHistoryRow({
-      ...row,
-      trackedObjectKeys: trackedByHistory.get(row.id),
-    }),
-    logOutput: truncateLog(row.logOutput),
-    backupConfig: row.backupConfig
-      ? redactBackupForMcp(row.backupConfig as unknown as Record<string, unknown>)
-      : null,
-  })
+export async function getHistoryOp(
+  _ctx: McpOpsContext,
+  id: string,
+  opts: { logOffset?: number; logLimit?: number } = {}
+) {
+  try {
+    const payload = await loadHistoryDetail(id, {
+      logOffset: opts.logOffset,
+      logLimit: opts.logLimit,
+    })
+    if (!payload) return errorResult(`History entry not found: ${id}`)
+    return jsonResult(payload)
+  } catch (error) {
+    return errorResult(
+      error instanceof Error ? error.message : 'Failed to fetch history entry'
+    )
+  }
 }
 
 export async function listBackupFilesOp(
@@ -920,41 +664,17 @@ export async function listServersOp(_ctx: McpOpsContext) {
   return jsonResult(all.map((s) => redactServer(s as unknown as Record<string, unknown>)))
 }
 
-// Server payload: same shape/limits as the REST API (port bounds, credential rules).
-const serverSchema = serverInputSchema
-
 export async function createServerOp(ctx: McpOpsContext, input: unknown) {
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'create_server', undefined, async () => {
-    const validated = serverSchema.parse(input)
-    if (validated.authType === 'key' && validated.sshKeyId) {
-      const key = await db.query.sshKeys.findFirst({
-        where: eq(sshKeys.id, validated.sshKeyId),
-      })
-      if (!key) throw new Error('Selected SSH key not found')
-      const storedKeyCheck = await validateSshKeyMaterial(key)
-      if (!storedKeyCheck.ok) {
-        throw new Error(`Selected SSH key is unusable: ${storedKeyCheck.message}`)
-      }
-    }
-    const credentialCheck = await validateServerCredentials(validated)
-    if (!credentialCheck.ok) throw new Error(credentialCheck.message)
-    const newServer = {
-      id: nanoid(),
-      ...validated,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    }
-    await db.insert(servers).values(newServer)
-    // A stored key referenced by this server is now really used; stop the sweep.
-    await claimSshKey(newServer.sshKeyId)
+    const newServer = await createServer(input)
     return jsonResult({
       created: redactServer(newServer as unknown as Record<string, unknown>),
       note: 'Password-only servers cannot execute transfers — attach an SSH key for backups.',
     })
   }).catch((error) =>
-    errorResult(error instanceof Error ? error.message : 'Failed to create server')
+    errorResult(mcpErrorMessage(error, 'Failed to create server'))
   )
 }
 
@@ -962,54 +682,12 @@ export async function updateServerOp(ctx: McpOpsContext, id: string, input: unkn
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'update_server', id, async () => {
-    const validated = serverSchema.parse(input)
-    const existing = await db.query.servers.findFirst({ where: eq(servers.id, id) })
-    if (!existing) throw new Error(`Server not found: ${id}`)
-
-    // Blank secrets mean "keep the stored value"; explicit null clears.
-    const password = validated.password?.trim() ? validated.password : existing.password
-    const privateKey = validated.privateKey?.trim()
-      ? validated.privateKey
-      : existing.privateKey
-    const sshKeyId =
-      validated.sshKeyId !== undefined
-        ? validated.sshKeyId?.trim() || null
-        : existing.sshKeyId
-    const systemKeyPath =
-      validated.systemKeyPath !== undefined
-        ? validated.systemKeyPath?.trim() || null
-        : existing.systemKeyPath
-
-    if (validated.authType === 'key' && sshKeyId) {
-      const key = await db.query.sshKeys.findFirst({ where: eq(sshKeys.id, sshKeyId) })
-      if (!key) throw new Error('Selected SSH key not found')
-      const storedKeyCheck = await validateSshKeyMaterial(key)
-      if (!storedKeyCheck.ok) {
-        throw new Error(`Selected SSH key is unusable: ${storedKeyCheck.message}`)
-      }
-    }
-
-    const credentialCheck = await validateServerCredentials({
-      authType: validated.authType,
-      password,
-      privateKey,
-      sshKeyId,
-      systemKeyPath,
-    })
-    if (!credentialCheck.ok) throw new Error(credentialCheck.message)
-
-    await db
-      .update(servers)
-      .set({ ...validated, password, privateKey, sshKeyId, systemKeyPath, updatedAt: new Date() })
-      .where(eq(servers.id, id))
-    // A stored key referenced by this server is now really used; stop the sweep.
-    await claimSshKey(validated.authType === 'key' ? sshKeyId : null)
-    const updated = await db.query.servers.findFirst({ where: eq(servers.id, id) })
+    const updated = await updateServer(id, input)
     return jsonResult({
       updated: redactServer(updated as unknown as Record<string, unknown>),
     })
   }).catch((error) =>
-    errorResult(error instanceof Error ? error.message : 'Failed to update server')
+    errorResult(mcpErrorMessage(error, 'Failed to update server'))
   )
 }
 
@@ -1041,28 +719,15 @@ export async function deleteServerOp(
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'delete_server', id, async () => {
-    const existing = await db.query.servers.findFirst({ where: eq(servers.id, id) })
-    if (!existing) throw new Error(`Server not found: ${id}`)
-
-    const referencing = await db.query.backupConfigs.findMany({
-      where: or(eq(backupConfigs.serverId, id), eq(backupConfigs.destinationServerId, id)),
-      columns: { id: true, name: true },
-    })
-    if (referencing.length > 0) {
-      throw new Error(
-        `Server is used by backups: ${referencing.map((b) => b.name).join(', ')}. Delete or reassign those first.`
-      )
-    }
-
-    await db.delete(servers).where(eq(servers.id, id))
+    const existing = await deleteServer(id)
     return jsonResult({ deleted: true, id, name: existing.name })
   }).catch((error) =>
-    errorResult(error instanceof Error ? error.message : 'Failed to delete server')
+    errorResult(mcpErrorMessage(error, 'Failed to delete server'))
   )
 }
 
 export async function listS3ProfilesOp(_ctx: McpOpsContext) {
-  const profiles = await db.select().from(s3Profiles)
+  const profiles = await listS3Profiles()
   return jsonResult(profiles.map((p) => redactS3ForMcp(p as unknown as Record<string, unknown>)))
 }
 
@@ -1071,7 +736,7 @@ export async function getDashboardOp(_ctx: McpOpsContext) {
   const allBackups = await db
     .select({ id: backupConfigs.id, enabled: backupConfigs.enabled })
     .from(backupConfigs)
-  const allS3 = await db.select({ id: s3Profiles.id }).from(s3Profiles)
+  const allS3 = await listS3Profiles()
   const recent = await db.query.backupHistory.findMany({
     orderBy: [desc(backupHistory.startTime)],
     limit: 5,
@@ -1299,5 +964,350 @@ export async function execCommandOp(
     return jsonResult(result)
   }).catch((error) =>
     errorResult(error instanceof Error ? error.message : 'Failed to execute command')
+  )
+}
+
+// --- Shared-service REST parity tools ---
+
+export async function getS3ProfileOp(_ctx: McpOpsContext, id: string) {
+  try {
+    const { profile, usedByBackups } = await getS3ProfileDetail(id)
+    return jsonResult({
+      ...redactS3ForMcp(profile as unknown as Record<string, unknown>),
+      usedByBackups,
+    })
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to fetch S3 profile'))
+  }
+}
+
+export async function testS3ProfileOp(ctx: McpOpsContext, id: string) {
+  return audited(ctx.actor, 'test_s3_profile', id, async () => {
+    return jsonResult(await testStoredS3Profile(id))
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'S3 connection test failed'))
+  )
+}
+
+export async function createS3ProfileOp(ctx: McpOpsContext, input: unknown) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'create_s3_profile', undefined, async () => {
+    const created = await createS3Profile(input)
+    return jsonResult({
+      created: redactS3ForMcp(created as unknown as Record<string, unknown>),
+    })
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to create S3 profile'))
+  )
+}
+
+export async function updateS3ProfileOp(ctx: McpOpsContext, id: string, input: unknown) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'update_s3_profile', id, async () => {
+    const updated = await updateS3Profile(id, input)
+    return jsonResult({
+      updated: updated
+        ? redactS3ForMcp(updated as unknown as Record<string, unknown>)
+        : updated,
+    })
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to update S3 profile'))
+  )
+}
+
+export async function deleteS3ProfileOp(
+  ctx: McpOpsContext,
+  id: string,
+  confirm: boolean
+) {
+  if (!confirm) {
+    return errorResult('Refusing to delete: pass confirm=true to proceed')
+  }
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'delete_s3_profile', id, async () => {
+    const profile = await deleteS3Profile(id)
+    return jsonResult({ deleted: true, id: profile.id, name: profile.name })
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to delete S3 profile'))
+  )
+}
+
+export async function listGitReposOp(_ctx: McpOpsContext) {
+  try {
+    const repos = await listGitRepos()
+    return jsonResult(
+      repos.map((repo) => redactGitRepo(repo as unknown as Record<string, unknown>))
+    )
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to fetch Git repositories'))
+  }
+}
+
+export async function getGitRepoOp(_ctx: McpOpsContext, id: string) {
+  try {
+    const { repo, usedByBackups } = await getGitRepoDetail(id)
+    return jsonResult({
+      ...redactGitRepo(repo as unknown as Record<string, unknown>),
+      usedByBackups,
+    })
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to fetch Git repository'))
+  }
+}
+
+export async function testGitRepoOp(ctx: McpOpsContext, id: string) {
+  return audited(ctx.actor, 'test_git_repo', id, async () => {
+    return jsonResult(await testGitRepoById(id))
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Git connection failed'))
+  )
+}
+
+export async function createGitRepoOp(ctx: McpOpsContext, input: unknown) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'create_git_repo', undefined, async () => {
+    const created = await createGitRepo(input)
+    return jsonResult({
+      created: redactGitRepo(created as unknown as Record<string, unknown>),
+    })
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to create Git repository'))
+  )
+}
+
+export async function updateGitRepoOp(ctx: McpOpsContext, id: string, input: unknown) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'update_git_repo', id, async () => {
+    const updated = await updateGitRepo(id, input)
+    return jsonResult({
+      updated: updated
+        ? redactGitRepo(updated as unknown as Record<string, unknown>)
+        : updated,
+    })
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to update Git repository'))
+  )
+}
+
+export async function deleteGitRepoOp(
+  ctx: McpOpsContext,
+  id: string,
+  confirm: boolean
+) {
+  if (!confirm) {
+    return errorResult('Refusing to delete: pass confirm=true to proceed')
+  }
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'delete_git_repo', id, async () => {
+    const repo = await deleteGitRepo(id)
+    return jsonResult({ deleted: true, id: repo.id, name: repo.name })
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to delete Git repository'))
+  )
+}
+
+export async function listSshKeysOp(
+  _ctx: McpOpsContext,
+  opts?: { includeSystem?: boolean } | boolean
+) {
+  try {
+    const includeSystem =
+      typeof opts === 'boolean' ? opts : Boolean(opts?.includeSystem)
+    return jsonResult(await listSshKeys(includeSystem))
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to fetch SSH keys'))
+  }
+}
+
+export async function getSshKeyOp(_ctx: McpOpsContext, id: string) {
+  try {
+    return jsonResult(await getSshKeyView(id))
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to fetch SSH key'))
+  }
+}
+
+export async function getSshKeyInstallCommandOp(ctx: McpOpsContext, id: string) {
+  return audited(ctx.actor, 'get_ssh_key_install_command', id, async () => {
+    return jsonResult(await getSshKeyInstallCommand(id))
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to build install command'))
+  )
+}
+
+export async function generateSshKeyOp(ctx: McpOpsContext, input: unknown) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'generate_ssh_key', undefined, async () => {
+    return jsonResult(await generateSshKey(input))
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to generate SSH key'))
+  )
+}
+
+export async function deleteSshKeyOp(
+  ctx: McpOpsContext,
+  id: string,
+  confirm: boolean
+) {
+  if (!confirm) {
+    return errorResult('Refusing to delete: pass confirm=true to proceed')
+  }
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'delete_ssh_key', id, async () => {
+    const key = await deleteSshKey(id)
+    return jsonResult({ deleted: true, id: key.id })
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to delete SSH key'))
+  )
+}
+
+export async function deleteHistoryOp(
+  ctx: McpOpsContext,
+  id: string,
+  confirm: boolean
+) {
+  if (!confirm) {
+    return errorResult('Refusing to delete: pass confirm=true to proceed')
+  }
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'delete_history', id, async () => {
+    const result = await deleteHistoryEntry(id)
+    return jsonResult({ deleted: true, id: result.id, message: result.message })
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to delete history entry'))
+  )
+}
+
+export async function listRestoresOp(
+  _ctx: McpOpsContext,
+  opts: { configId?: string; historyId?: string; limit?: number } = {}
+) {
+  try {
+    return jsonResult(
+      await listRestoreRuns({
+        configId: opts.configId,
+        historyId: opts.historyId,
+        limit: opts.limit,
+      })
+    )
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to fetch restore runs'))
+  }
+}
+
+export async function getRestoreOp(
+  _ctx: McpOpsContext,
+  id: string,
+  opts: { logOffset?: number; logLimit?: number } = {}
+) {
+  try {
+    const result = await loadRestoreDetail(id, {
+      logOffset: opts.logOffset,
+      logLimit: opts.logLimit,
+    })
+    if (result.kind === 'notFound') return errorResult(`Restore not found: ${id}`)
+    return jsonResult(result.payload)
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to fetch restore run'))
+  }
+}
+
+export async function listVerificationsOp(_ctx: McpOpsContext, id: string) {
+  try {
+    const config = await db.query.backupConfigs.findFirst({
+      where: eq(backupConfigs.id, id),
+      columns: { id: true },
+    })
+    if (!config) return errorResult(`Backup not found: ${id}`)
+    return jsonResult(await getBackupVerifySummary(id))
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to load verification runs'))
+  }
+}
+
+export async function cancelVerificationOp(ctx: McpOpsContext, id: string) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'cancel_verification', id, async () => {
+    const outcome = await cancelVerificationById(id)
+    if (!outcome.ok) throw new Error(outcome.error)
+    return jsonResult({ cancelled: true })
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to cancel verification run'))
+  )
+}
+
+export async function getHistoryStatsOp(
+  _ctx: McpOpsContext,
+  opts?: { chartData?: boolean } | boolean
+) {
+  try {
+    const chartData = typeof opts === 'boolean' ? opts : Boolean(opts?.chartData)
+    return jsonResult(await getHistoryStats({ chartData }))
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to fetch backup statistics'))
+  }
+}
+
+export async function getStorageOp(_ctx: McpOpsContext) {
+  try {
+    return jsonResult(await getCachedBackupStorageStats())
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to fetch storage stats'))
+  }
+}
+
+export async function getBackupStorageOp(
+  _ctx: McpOpsContext,
+  id: string,
+  opts: { refresh?: boolean } = {}
+) {
+  try {
+    return jsonResult(
+      await getBackupStorageSummary(id, { refresh: opts.refresh === true })
+    )
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to summarize backup destination'))
+  }
+}
+
+export async function getSettingsOp(_ctx: McpOpsContext) {
+  try {
+    const allSettings = await db.select().from(settings)
+    const sensitive = new Set<string>(SENSITIVE_SETTING_KEYS)
+    const settingsObject = allSettings.reduce(
+      (acc, setting) => {
+        if (!sensitive.has(setting.key)) acc[setting.key] = setting.value
+        return acc
+      },
+      {} as Record<string, string | null>
+    )
+    return jsonResult(redactSettingsForBearer(settingsObject))
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to fetch settings'))
+  }
+}
+
+export async function getBackupSchemaOp(_ctx: McpOpsContext) {
+  return jsonResult(backupConfigJsonSchema())
+}
+
+export async function runMaintenanceOp(ctx: McpOpsContext) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'run_maintenance', undefined, async () => {
+    const { runMaintenancePass } = await import('@/lib/maintenance/history-janitor')
+    return jsonResult(await runMaintenancePass())
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Maintenance pass failed'))
   )
 }

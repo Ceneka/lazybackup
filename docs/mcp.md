@@ -21,7 +21,7 @@ Example `mcp.json` (replace host and token):
 }
 ```
 
-Tokens can manage backups and servers. **Remote shell** (`exec_command` / `POST /api/servers/:id/exec`), **setting or changing backup commands** (`preBackupCommands`, `postBackupCommands`, `onFailureCommands`), **backing up a local path outside `BACKUP_STORAGE_PATH`**, and **retargeted restores** require the opt-in **Allow remote command execution** permission (browser sessions always have it). A Bearer token without it may only restore a run onto its original target (same path, database, volume, and host). Prefer HTTPS or a trusted LAN. Revoke tokens anytime from the same Settings tab. Destructive MCP tools (`delete_*`, `restore_history`, `exec_command`) require `confirm: true`. `cancel_run` and `cancel_restore` (write permission) stop a backup or restore that is active in this process; a backup ends failed with `Cancelled by user` and does not fire the failure webhook, while a cancelled restore ends failed with `Cancelled by user` and notes that the target may be partially modified. `restore_history` waits for the restore by default; pass `wait: false` to start it asynchronously and get `{ restoreId, status: "running" }` (follow with `GET /api/restores/:id`). `verify_backup` starts a verification job and waits by default; pass `wait: false` to get `{ verifyId, status: "running" }` and follow `get_verification` / `GET /api/verifications/:id`. `repair_backup` is a write tool (requires `confirm: true`; waits by default, `wait: false` returns `{ verifyId, status: "running" }`). `test_restore` runs a restore test of the latest successful run (or `historyId`) into a disposable target and waits by default; pass `wait: false` to get `{ verifyId, status: "running" }` and follow `get_verification`. It is a write tool (not available to read-only tokens) because it runs containers/shells, and setting `restoreTestImage` on create/update also requires `remote_exec`. Read-only tokens do not see the mutating tools including `cancel_restore`, `repair_backup` and `test_restore`.
+Tokens can manage backups, servers, S3 profiles, Git repositories and SSH keys. **Remote shell** (`exec_command` / `POST /api/servers/:id/exec`), **setting or changing backup commands** (`preBackupCommands`, `postBackupCommands`, `onFailureCommands`), **backing up a local path outside `BACKUP_STORAGE_PATH`**, and **retargeted restores** require the opt-in **Allow remote command execution** permission (browser sessions always have it). A Bearer token without it may only restore a run onto its original target (same path, database, volume, and host). Prefer HTTPS or a trusted LAN. Revoke tokens anytime from the same Settings tab. Destructive MCP tools (`delete_*`, `restore_history`, `exec_command`) require `confirm: true`. `cancel_run` and `cancel_restore` (write permission) stop a backup or restore that is active in this process; a backup ends failed with `Cancelled by user` and does not fire the failure webhook, while a cancelled restore ends failed with `Cancelled by user` and notes that the target may be partially modified. `restore_history` waits for the restore by default; pass `wait: false` to start it asynchronously and get `{ restoreId, status: "running" }` (follow with `GET /api/restores/:id`). `verify_backup` starts a verification job and waits by default; pass `wait: false` to get `{ verifyId, status: "running" }` and follow `get_verification` / `GET /api/verifications/:id`. `repair_backup` is a write tool (requires `confirm: true`; waits by default, `wait: false` returns `{ verifyId, status: "running" }`). `test_restore` runs a restore test of the latest successful run (or `historyId`) into a disposable target and waits by default; pass `wait: false` to get `{ verifyId, status: "running" }` and follow `get_verification`. It is a write tool (not available to read-only tokens) because it runs containers/shells, and setting `restoreTestImage` on create/update also requires `remote_exec`. Read-only tokens do not see the mutating tools including `cancel_restore`, `repair_backup` and `test_restore`.
 
 Why local paths: `sourceKind=local` outside the backup storage root reads this host's own filesystem (the instance SQLite database, `~/.ssh`, application secrets), and the resulting artifact can be downloaded. The same applies to a local SQLite database file. Local destinations are likewise validated at save time: they must be under `BACKUP_STORAGE_PATH` unless `ALLOW_ARBITRARY_LOCAL_PATHS=true`.
 
@@ -37,6 +37,23 @@ Write tokens can browse a path/volume run's files with `list_backup_files`
 ready/indexing/waiting states as the REST route) and pass `includePaths` to
 `restore_history` for a selective restore. See
 [Browse files and selective restore](./selective-restore.md).
+
+`get_history` and `get_restore` return the **end** of the log, where errors are.
+Pass `logOffset` / `logLimit` to read the rest (`logStart` and `logTotalChars`
+tell you where you are). `update_backup`, `update_server`, `update_s3_profile`
+and `update_git_repo` only change the fields you send. `get_backup_schema`
+returns every field `create_backup` accepts.
+
+## Tools
+
+This table is generated from the code. The REST equivalent of each tool is in the
+[API reference](./api-reference.md).
+
+<!-- mcp-tools:start -->
+<!-- mcp-tools:end -->
+
+Left out on purpose: encryption keys, Bro Space, API tokens, sign-in and settings
+changes. Most of those need a browser session anyway.
 
 ## Prometheus metrics
 

@@ -9,9 +9,15 @@ import { writeAuditLog, type AuditActor } from '@/lib/auth/audit'
 import { READ_ONLY_DENIED } from '@/lib/auth/permissions'
 import { db } from '@/lib/db'
 import { servers } from '@/lib/db/schema'
-import { inspectContainerDatabaseHints, listDockerContainers } from '@/lib/docker/containers'
-import { listDockerVolumes } from '@/lib/docker/volumes'
+import {
+  inspectContainerDatabaseHints,
+  inspectLocalContainerDatabaseHints,
+  listDockerContainers,
+  listLocalDockerContainers,
+} from '@/lib/docker/containers'
+import { listDockerVolumes, listLocalDockerVolumes } from '@/lib/docker/volumes'
 import { connectToServer } from '@/lib/ssh'
+import { testStoredServer } from '@/lib/ssh/server-service'
 import { eq } from 'drizzle-orm'
 
 export type McpOpsContext = {
@@ -118,7 +124,15 @@ async function loadServer(serverId: string) {
   return server
 }
 
-export async function listDockerVolumesOp(ctx: McpOpsContext, serverId: string) {
+export async function listDockerVolumesOp(ctx: McpOpsContext, serverId?: string) {
+  if (!serverId) {
+    return audited(ctx.actor, 'list_docker_volumes', undefined, async () => {
+      const volumes = await listLocalDockerVolumes()
+      return jsonResult({ volumes })
+    }).catch((error) =>
+      errorResult(error instanceof Error ? error.message : 'Failed to list Docker volumes')
+    )
+  }
   return audited(ctx.actor, 'list_docker_volumes', serverId, async () => {
     const server = await loadServer(serverId)
     const ssh = await connectToServer(server)
@@ -138,7 +152,17 @@ export async function listDockerVolumesOp(ctx: McpOpsContext, serverId: string) 
   )
 }
 
-export async function listDockerContainersOp(ctx: McpOpsContext, serverId: string) {
+export async function listDockerContainersOp(ctx: McpOpsContext, serverId?: string) {
+  if (!serverId) {
+    return audited(ctx.actor, 'list_docker_containers', undefined, async () => {
+      const containers = await listLocalDockerContainers()
+      return jsonResult({ containers })
+    }).catch((error) =>
+      errorResult(
+        error instanceof Error ? error.message : 'Failed to list Docker containers'
+      )
+    )
+  }
   return audited(ctx.actor, 'list_docker_containers', serverId, async () => {
     const server = await loadServer(serverId)
     const ssh = await connectToServer(server)
@@ -162,9 +186,29 @@ export async function listDockerContainersOp(ctx: McpOpsContext, serverId: strin
 
 export async function getContainerDbHintsOp(
   ctx: McpOpsContext,
-  serverId: string,
+  serverId: string | undefined,
   container: string
 ) {
+  if (!serverId) {
+    return audited(
+      ctx.actor,
+      'get_container_db_hints',
+      container,
+      async () => {
+        const hints = await inspectLocalContainerDatabaseHints(container)
+        const includePassword = mcpIncludeDbHintPassword(ctx.via)
+        return jsonResult({
+          hints: redactDbHints(hints as unknown as Record<string, unknown>, {
+            includePassword,
+          }),
+        })
+      }
+    ).catch((error) =>
+      errorResult(
+        error instanceof Error ? error.message : 'Failed to inspect container DB hints'
+      )
+    )
+  }
   return audited(ctx.actor, 'get_container_db_hints', `${serverId}:${container}`, async () => {
     const server = await loadServer(serverId)
     const ssh = await connectToServer(server)
@@ -195,9 +239,7 @@ export async function testServerOp(ctx: McpOpsContext, serverId: string) {
   // Only targets an already-stored server id (no caller-supplied host), so a
   // read_only token cannot use this as an arbitrary SSRF/port-scan primitive.
   return audited(ctx.actor, 'test_server', serverId, async () => {
-    const server = await loadServer(serverId)
-    const { testServerBackupCapabilities } = await import('@/lib/ssh')
-    const result = await testServerBackupCapabilities(server)
+    const { server, result } = await testStoredServer(serverId)
     return jsonResult({
       serverId,
       serverName: server.name,

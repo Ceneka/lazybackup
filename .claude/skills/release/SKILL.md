@@ -32,6 +32,8 @@ gh run list --branch main --limit 3                    # main CI must be green
 - Read the actual diffs (not just subjects) for anything user-facing.
   For dependency bumps, read the commit bodies / Dependabot PRs for advisories
   (GHSA ids, CVEs) — those go under **Security**.
+- New or changed routes, fields or settings must have gone through the
+  `api-sync` skill; `bun run docs:api --check` must pass.
 - Uncommitted or untracked files in the tree are never part of a release; leave
   them alone and don't `git add -A`.
 
