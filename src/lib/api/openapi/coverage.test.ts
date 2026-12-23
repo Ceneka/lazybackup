@@ -158,6 +158,22 @@ describe('operation registry coverage', () => {
     expect(unreferenced).toEqual([])
   })
 
+  test('read_only tokens see a tool exactly when they may call an operation it covers', () => {
+    const readable = new Set(
+      ALL_OPERATIONS.filter((op) => op.access === 'read' && 'tool' in op.mcp).map((op) =>
+        'tool' in op.mcp ? op.mcp.tool : ''
+      )
+    )
+    const covered = new Set(
+      ALL_OPERATIONS.map((op) => ('tool' in op.mcp ? op.mcp.tool : ''))
+    )
+    const mismatched = collectMcpTools()
+      .filter((tool) => covered.has(tool.name))
+      .filter((tool) => (tool.access === 'read') !== readable.has(tool.name))
+      .map((tool) => `${tool.name}: ${tool.access}`)
+    expect(mismatched).toEqual([])
+  })
+
   test('MCP_ONLY_TOOLS entries have honest reasons', () => {
     for (const [name, reason] of Object.entries(MCP_ONLY_TOOLS)) {
       expect(name.trim().length).toBeGreaterThan(0)

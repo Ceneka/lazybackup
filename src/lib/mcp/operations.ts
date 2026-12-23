@@ -1,3 +1,4 @@
+import { getAllowedLocalStorageRoots } from '@/lib/backup/local-paths'
 import { restoreRequestIsRetarget } from '@/lib/backup/restore-target'
 import { effectiveRestoreConfig, parseRestoreSnapshot } from '@/lib/backup/restore-snapshot'
 import { buildRestoreTargetSummary } from '@/lib/backup/restore-target-summary'
@@ -68,6 +69,7 @@ import {
   startRestoreTestJob,
   startVerifyJob,
   getVerifyRunView,
+  getBackupRestoreTestSummary,
   getBackupVerifySummary,
 } from '@/lib/backup/verify-runs'
 import {
@@ -1234,6 +1236,19 @@ export async function listVerificationsOp(_ctx: McpOpsContext, id: string) {
   }
 }
 
+export async function listRestoreTestsOp(_ctx: McpOpsContext, id: string) {
+  try {
+    const config = await db.query.backupConfigs.findFirst({
+      where: eq(backupConfigs.id, id),
+      columns: { id: true },
+    })
+    if (!config) return errorResult(`Backup not found: ${id}`)
+    return jsonResult(await getBackupRestoreTestSummary(id))
+  } catch (error) {
+    return errorResult(mcpErrorMessage(error, 'Failed to load restore test runs'))
+  }
+}
+
 export async function cancelVerificationOp(ctx: McpOpsContext, id: string) {
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
@@ -1260,7 +1275,10 @@ export async function getHistoryStatsOp(
 
 export async function getStorageOp(_ctx: McpOpsContext) {
   try {
-    return jsonResult(await getCachedBackupStorageStats())
+    return jsonResult({
+      ...(await getCachedBackupStorageStats()),
+      allowedLocalRoots: getAllowedLocalStorageRoots(),
+    })
   } catch (error) {
     return errorResult(mcpErrorMessage(error, 'Failed to fetch storage stats'))
   }

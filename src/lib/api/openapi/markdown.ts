@@ -99,6 +99,11 @@ function schemaNotes(schema: Schema | undefined, extra?: string): string {
     notes.push(schema.description.trim())
   }
   if (extra) notes.push(extra)
+  // `X | null` keeps its limits on the non-null branch.
+  const branches = ((schema.anyOf as Schema[] | undefined) ?? []).filter(
+    (branch) => branch.type !== 'null'
+  )
+  if (branches.length === 1) schema = { ...branches[0], ...schema }
   if (Array.isArray(schema.enum)) {
     notes.push(`enum: ${(schema.enum as unknown[]).map((v) => `\`${String(v)}\``).join(', ')}`)
   }

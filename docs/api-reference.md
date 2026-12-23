@@ -77,7 +77,7 @@ Curl examples assume `export LB_URL=http://localhost:3000` plus `LB_TOKEN` (API 
 | Method | Path | Access | MCP tool |
 |--------|------|--------|----------|
 | `POST` | `/api/backups/{id}/repair` | write | `repair_backup` |
-| `GET` | `/api/backups/{id}/restore-test` | read | `test_restore` |
+| `GET` | `/api/backups/{id}/restore-test` | read | `list_restore_tests` |
 | `POST` | `/api/backups/{id}/restore-test` | write | `test_restore` |
 | `GET` | `/api/backups/{id}/verify` | read | `list_verifications` |
 | `POST` | `/api/backups/{id}/verify` | read | `verify_backup` |
@@ -1007,51 +1007,51 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
-| `name` | string | yes |  |
-| `sourceKind` | string | no | enum: `local`, `server`, `s3`, `git` · default: `"server"` |
-| `serverId` | string \| null | no |  |
-| `sourceS3ProfileId` | string \| null | no |  |
-| `sourceGitRepoId` | string \| null | no |  |
-| `destinationKind` | string | no | enum: `local`, `server`, `s3`, `peer` · default: `"local"` |
-| `destinationServerId` | string \| null | no |  |
-| `destinationS3ProfileId` | string \| null | no |  |
-| `destinationPeerId` | string \| null | no |  |
-| `sourceType` | string | no | enum: `path`, `docker_volume`, `database`, `lazybackup_instance`, `git_repo` · default: `"path"` |
-| `sourcePath` | string | no | default: `""` |
-| `destinationPath` | string | yes |  |
-| `schedule` | string | no |  |
-| `excludePatterns` | string \| null | no |  |
-| `preBackupCommands` | string \| null | no |  |
-| `postBackupCommands` | string \| null | no |  |
-| `onFailureCommands` | string \| null | no |  |
-| `dbEngine` | string \| null | no |  |
-| `dbClient` | string \| null | no |  |
-| `dbContainer` | string \| null | no |  |
-| `dbHost` | string \| null | no |  |
-| `dbPort` | integer \| null | no |  |
-| `dbUser` | string \| null | no |  |
-| `dbPassword` | string \| null | no |  |
-| `instanceBackupPassphrase` | string \| null | no |  |
-| `enabled` | boolean | no | default: `true` |
-| `enableEncryption` | boolean | no | default: `false` |
-| `enableDedup` | boolean | no |  |
-| `deleteExtraneous` | boolean | no | default: `false` |
-| `preserveMetadata` | boolean | no | default: `false` |
-| `bandwidthLimitKbps` | integer \| null | no |  |
-| `runTimeoutMinutes` | integer \| null | no |  |
-| `restoreTestIntervalDays` | integer \| null | no |  |
-| `restoreTestImage` | string \| null | no |  |
-| `enableVersioning` | boolean | no | default: `false` |
-| `versionsToKeep` | number \| null | no | default: `5` |
-| `versionRetentionMode` | string | no | enum: `count`, `gfs` · default: `"count"` |
-| `gfsKeepDaily` | integer \| null | no | default: `7` |
-| `gfsKeepWeekly` | integer \| null | no | default: `4` |
-| `gfsKeepMonthly` | integer \| null | no | default: `12` |
-| `enableFileRetention` | boolean | no | default: `false` |
-| `retentionMaxAge` | number \| null | no | default: `30` |
-| `retentionMaxAgeUnit` | string \| null | no | default: `"days"` |
-| `retentionMinKeep` | number \| null | no | default: `5` |
-| `copyOfConfigId` | string \| null | no |  |
+| `name` | string | yes | Display name |
+| `sourceKind` | string | no | Where the data is read from · enum: `local`, `server`, `s3`, `git` · default: `"server"` |
+| `serverId` | string \| null | no | Source server id, when `sourceKind` is `server` |
+| `sourceS3ProfileId` | string \| null | no | Source S3 profile id, when `sourceKind` is `s3` |
+| `sourceGitRepoId` | string \| null | no | Git repository id, when `sourceKind` is `git` |
+| `destinationKind` | string | no | Where the backup is stored; `peer` is Bro Space · enum: `local`, `server`, `s3`, `peer` · default: `"local"` |
+| `destinationServerId` | string \| null | no | Destination server id, when `destinationKind` is `server` |
+| `destinationS3ProfileId` | string \| null | no | Destination S3 profile id, when `destinationKind` is `s3` |
+| `destinationPeerId` | string \| null | no | Bro Space peer id, when `destinationKind` is `peer` |
+| `sourceType` | string | no | What is backed up; `s3` sources only support `path`, `lazybackup_instance` is local only · enum: `path`, `docker_volume`, `database`, `lazybackup_instance`, `git_repo` · default: `"path"` |
+| `sourcePath` | string | no | Folder or file, S3 prefix, Docker volume name, database name, or SQLite file, depending on `sourceType` · default: `""` |
+| `destinationPath` | string | yes | Folder or prefix; must not be used by another backup. Local paths must be under `BACKUP_STORAGE_PATH` |
+| `schedule` | string | no | 5-field cron in the app timezone; required unless `copyOfConfigId` is set |
+| `excludePatterns` | string \| null | no | rsync-style patterns, one per line; `path` sources only |
+| `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
+| `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
+| `onFailureCommands` | string \| null | no | Shell commands run when a run fails. Tokens need `remote_exec` |
+| `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
+| `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`) · enum: `native`, `docker` |
+| `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker` |
+| `dbHost` | string \| null | no | Database host as seen by the dump tool |
+| `dbPort` | integer \| null | no | Database port; empty uses the engine default · 1–65535 |
+| `dbUser` | string \| null | no | Database user |
+| `dbPassword` | string \| null | no | Database password; never returned. Blank on update keeps the stored one |
+| `instanceBackupPassphrase` | string \| null | no | Passphrase for `lazybackup_instance` archives; required unless the destination is local. Never returned |
+| `enabled` | boolean | no | Run on schedule · default: `true` |
+| `enableEncryption` | boolean | no | Encrypt with the active age key before storing; always on for `peer` · default: `false` |
+| `enableDedup` | boolean | no | Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination |
+| `deleteExtraneous` | boolean | no | Delete files at the destination that are gone from the source; plain folder backups only · default: `false` |
+| `preserveMetadata` | boolean | no | Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only · default: `false` |
+| `bandwidthLimitKbps` | integer \| null | no | Transfer cap in KiB/s; null is unlimited · 1–10000000 |
+| `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
+| `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
+| `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
+| `enableVersioning` | boolean | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention` · default: `false` |
+| `versionsToKeep` | number \| null | no | Versions to keep in `count` mode · default: `5` · 1–100 |
+| `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` · default: `"count"` |
+| `gfsKeepDaily` | integer \| null | no | Daily versions to keep in `gfs` mode · default: `7` · 0–1000 |
+| `gfsKeepWeekly` | integer \| null | no | Weekly versions to keep in `gfs` mode · default: `4` · 0–1000 |
+| `gfsKeepMonthly` | integer \| null | no | Monthly versions to keep in `gfs` mode · default: `12` · 0–1000 |
+| `enableFileRetention` | boolean | no | Delete files older than `retentionMaxAge` · default: `false` |
+| `retentionMaxAge` | number \| null | no | Maximum file age, in `retentionMaxAgeUnit` · default: `30` · 1–3650 |
+| `retentionMaxAgeUnit` | string \| null | no | Unit of `retentionMaxAge` · enum: `days`, `months` · default: `"days"` |
+| `retentionMinKeep` | number \| null | no | Newest files always kept, whatever their age · default: `5` · 1–10000 |
+| `copyOfConfigId` | string \| null | no | Create a linked copy of this backup: it stores the parent’s output in a second place after each run. Source and schedule are ignored; cannot be changed later |
 
 **Example**
 
@@ -1087,7 +1087,7 @@ Ad-hoc database probe via native client or `docker exec`. `useStoredPassword: tr
 | `dbClient` | string | yes | enum: `native`, `docker` |
 | `dbContainer` | string \| null | no |  |
 | `dbHost` | string \| null | no |  |
-| `dbPort` | integer \| null | no |  |
+| `dbPort` | integer \| null | no | 1–65535 |
 | `dbUser` | string | no |  |
 | `dbPassword` | string \| null | no |  |
 | `sourcePath` | string | yes |  |
@@ -1231,51 +1231,51 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
-| `name` | string | no |  |
-| `sourceKind` | string | no | enum: `local`, `server`, `s3`, `git` |
-| `serverId` | string \| null | no |  |
-| `sourceS3ProfileId` | string \| null | no |  |
-| `sourceGitRepoId` | string \| null | no |  |
-| `destinationKind` | string | no | enum: `local`, `server`, `s3`, `peer` |
-| `destinationServerId` | string \| null | no |  |
-| `destinationS3ProfileId` | string \| null | no |  |
-| `destinationPeerId` | string \| null | no |  |
-| `sourceType` | string | no | enum: `path`, `docker_volume`, `database`, `lazybackup_instance`, `git_repo` |
-| `sourcePath` | string | no |  |
-| `destinationPath` | string | no |  |
-| `schedule` | string | no |  |
-| `excludePatterns` | string \| null | no |  |
-| `preBackupCommands` | string \| null | no |  |
-| `postBackupCommands` | string \| null | no |  |
-| `onFailureCommands` | string \| null | no |  |
-| `dbEngine` | string \| null | no |  |
-| `dbClient` | string \| null | no |  |
-| `dbContainer` | string \| null | no |  |
-| `dbHost` | string \| null | no |  |
-| `dbPort` | integer \| null | no |  |
-| `dbUser` | string \| null | no |  |
-| `dbPassword` | string \| null | no |  |
-| `instanceBackupPassphrase` | string \| null | no |  |
-| `enabled` | boolean \| null | no |  |
-| `enableEncryption` | boolean \| null | no |  |
-| `enableDedup` | boolean \| null | no |  |
-| `deleteExtraneous` | boolean \| null | no |  |
-| `preserveMetadata` | boolean \| null | no |  |
-| `bandwidthLimitKbps` | integer \| null | no |  |
-| `runTimeoutMinutes` | integer \| null | no |  |
-| `restoreTestIntervalDays` | integer \| null | no |  |
-| `restoreTestImage` | string \| null | no |  |
-| `enableVersioning` | boolean \| null | no |  |
-| `versionsToKeep` | number \| null | no |  |
-| `versionRetentionMode` | string | no | enum: `count`, `gfs` |
-| `gfsKeepDaily` | integer \| null | no |  |
-| `gfsKeepWeekly` | integer \| null | no |  |
-| `gfsKeepMonthly` | integer \| null | no |  |
-| `enableFileRetention` | boolean \| null | no |  |
-| `retentionMaxAge` | number \| null | no |  |
-| `retentionMaxAgeUnit` | string \| null | no |  |
-| `retentionMinKeep` | number \| null | no |  |
-| `copyOfConfigId` | string \| null | no |  |
+| `name` | string | no | Display name |
+| `sourceKind` | string | no | Where the data is read from · enum: `local`, `server`, `s3`, `git` |
+| `serverId` | string \| null | no | Source server id, when `sourceKind` is `server` |
+| `sourceS3ProfileId` | string \| null | no | Source S3 profile id, when `sourceKind` is `s3` |
+| `sourceGitRepoId` | string \| null | no | Git repository id, when `sourceKind` is `git` |
+| `destinationKind` | string | no | Where the backup is stored; `peer` is Bro Space · enum: `local`, `server`, `s3`, `peer` |
+| `destinationServerId` | string \| null | no | Destination server id, when `destinationKind` is `server` |
+| `destinationS3ProfileId` | string \| null | no | Destination S3 profile id, when `destinationKind` is `s3` |
+| `destinationPeerId` | string \| null | no | Bro Space peer id, when `destinationKind` is `peer` |
+| `sourceType` | string | no | What is backed up; `s3` sources only support `path`, `lazybackup_instance` is local only · enum: `path`, `docker_volume`, `database`, `lazybackup_instance`, `git_repo` |
+| `sourcePath` | string | no | Folder or file, S3 prefix, Docker volume name, database name, or SQLite file, depending on `sourceType` |
+| `destinationPath` | string | no | Folder or prefix; must not be used by another backup. Local paths must be under `BACKUP_STORAGE_PATH` |
+| `schedule` | string | no | 5-field cron in the app timezone; required unless `copyOfConfigId` is set |
+| `excludePatterns` | string \| null | no | rsync-style patterns, one per line; `path` sources only |
+| `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
+| `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
+| `onFailureCommands` | string \| null | no | Shell commands run when a run fails. Tokens need `remote_exec` |
+| `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
+| `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`) · enum: `native`, `docker` |
+| `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker` |
+| `dbHost` | string \| null | no | Database host as seen by the dump tool |
+| `dbPort` | integer \| null | no | Database port; empty uses the engine default · 1–65535 |
+| `dbUser` | string \| null | no | Database user |
+| `dbPassword` | string \| null | no | Database password; never returned. Blank on update keeps the stored one |
+| `instanceBackupPassphrase` | string \| null | no | Passphrase for `lazybackup_instance` archives; required unless the destination is local. Never returned |
+| `enabled` | boolean \| null | no | Run on schedule |
+| `enableEncryption` | boolean \| null | no | Encrypt with the active age key before storing; always on for `peer` |
+| `enableDedup` | boolean \| null | no | Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination |
+| `deleteExtraneous` | boolean \| null | no | Delete files at the destination that are gone from the source; plain folder backups only |
+| `preserveMetadata` | boolean \| null | no | Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only |
+| `bandwidthLimitKbps` | integer \| null | no | Transfer cap in KiB/s; null is unlimited · 1–10000000 |
+| `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
+| `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
+| `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
+| `enableVersioning` | boolean \| null | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention` |
+| `versionsToKeep` | number \| null | no | Versions to keep in `count` mode · 1–100 |
+| `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` |
+| `gfsKeepDaily` | integer \| null | no | Daily versions to keep in `gfs` mode · 0–1000 |
+| `gfsKeepWeekly` | integer \| null | no | Weekly versions to keep in `gfs` mode · 0–1000 |
+| `gfsKeepMonthly` | integer \| null | no | Monthly versions to keep in `gfs` mode · 0–1000 |
+| `enableFileRetention` | boolean \| null | no | Delete files older than `retentionMaxAge` |
+| `retentionMaxAge` | number \| null | no | Maximum file age, in `retentionMaxAgeUnit` · 1–3650 |
+| `retentionMaxAgeUnit` | string \| null | no | Unit of `retentionMaxAge` · enum: `days`, `months` |
+| `retentionMinKeep` | number \| null | no | Newest files always kept, whatever their age · 1–10000 |
+| `copyOfConfigId` | string \| null | no | Create a linked copy of this backup: it stores the parent’s output in a second place after each run. Source and schedule are ignored; cannot be changed later |
 
 **Example**
 
@@ -1385,8 +1385,9 @@ curl -sS -X POST "$LB_URL/api/backups/<id>/run" \
 - **400** — Linked copy cannot start (e.g. parent has no successful run)
 - **401** — Missing or invalid credentials
 - **403** — Token permissions or step-up refused the request
+- **404** — Backup configuration not found
 - **409** — Already running, restore active or linked copy running (`historyId` included)
-- **500** — Failed to run backup (e.g. unknown config id)
+- **500** — Failed to run backup
 
 Example response (200):
 
@@ -1522,7 +1523,7 @@ curl -sS -X POST "$LB_URL/api/backups/<id>/repair" \
 
 Newest 20 restore-test runs (without logs), the active one and last success/finished timestamps. Allowed for `read_only` tokens.
 
-**Access:** `read` · **MCP:** `test_restore`
+**Access:** `read` · **MCP:** `list_restore_tests`
 
 **Parameters**
 
@@ -3919,7 +3920,7 @@ Browser session only. Discriminated by `action`. `recoveryKit` needs a locked se
 |-------|------|----------|-------|
 | `action` | string | yes |  |
 | `peerId` | string | yes |  |
-| `storeLimitGb` | number \| null | yes |  |
+| `storeLimitGb` | number \| null | yes | ≤ 100000 |
 
 
 **Option 13: object**
@@ -4144,9 +4145,9 @@ Peer bearer only. Records the friend's usage/quota, pending work counts, last sy
 | `quotaBytes` | integer | no | 0–1000000000000000 |
 | `pendingPulls` | integer | no | 0–1000000 |
 | `pendingRecalls` | integer | no | 0–1000000 |
-| `lastSyncAt` | string \| null | no |  |
-| `lastError` | string \| null | no |  |
-| `appVersion` | string \| null | no |  |
+| `lastSyncAt` | string \| null | no | max 64 chars |
+| `lastError` | string \| null | no | max 4000 chars |
+| `appVersion` | string \| null | no | max 64 chars |
 | `features` | string[] | no |  |
 
 **Example**

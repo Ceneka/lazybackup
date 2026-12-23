@@ -23,7 +23,6 @@ const READ_TOOLS = [
   'list_docker_containers',
   'get_container_db_hints',
   'test_server',
-  'test_database',
   'list_backups',
   'get_backup',
   'validate_backup',
@@ -35,6 +34,7 @@ const READ_TOOLS = [
   'list_restores',
   'get_restore',
   'list_verifications',
+  'list_restore_tests',
   'get_history_stats',
   'get_storage',
   'get_backup_storage',
@@ -55,6 +55,7 @@ const READ_TOOLS = [
 ] as const
 
 const WRITE_TOOLS = [
+  'test_database',
   'list_backup_files',
   'create_backup',
   'update_backup',

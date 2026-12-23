@@ -122,33 +122,6 @@ export function registerLazyBackupTools(
     async ({ serverId }) => discovery.testServerOp(c, serverId)
   )
 
-  server.registerTool(
-    'test_database',
-    {
-      title: 'Test database connection',
-      description:
-        'Run SELECT 1 via native client or docker exec without saving a backup. Call after get_container_db_hints and before create_backup for database sources. Ad-hoc credentials are not available to read_only tokens — use validate_backup on a stored config instead.',
-      inputSchema: z.object({
-        sourceKind: z.enum(['local', 'server']).default('server'),
-        serverId: z.string().optional(),
-        dbEngine: z.enum(['postgres', 'mysql', 'mariadb', 'sqlite']),
-        dbClient: z.enum(['native', 'docker']),
-        dbContainer: z.string().optional(),
-        dbHost: z
-          .string()
-          .optional()
-          .describe(
-            'DB hostname as seen by the dump client. For dbClient=docker this is from inside the container (127.0.0.1, docker-network name, or VPS private IP).'
-          ),
-        dbPort: z.number().int().optional(),
-        dbUser: z.string().optional(),
-        dbPassword: z.string().optional(),
-        sourcePath: z.string().describe('Database name, or filesystem path when dbEngine=sqlite'),
-      }),
-    },
-    async (args) => discovery.testDatabaseOp(c, args)
-  )
-
   // --- Backups (read / probe; always registered) ---
 
   server.registerTool(
@@ -310,12 +283,25 @@ export function registerLazyBackupTools(
     {
       title: 'List verifications',
       description:
-        'List recent verification and restore-test runs for a backup (same payload as GET /api/backups/:id/verify). Allowed for read_only tokens.',
+        'List recent deduplicated-storage checks and repairs of a backup, with the last clean check. Use list_restore_tests for restore tests.',
       inputSchema: z.object({
         id: z.string().describe('Backup config id'),
       }),
     },
     async ({ id }) => ops.listVerificationsOp(c, id)
+  )
+
+  server.registerTool(
+    'list_restore_tests',
+    {
+      title: 'List restore tests',
+      description:
+        'List recent restore tests of a backup, with the last successful one. Read the full log of one with get_verification.',
+      inputSchema: z.object({
+        id: z.string().describe('Backup config id'),
+      }),
+    },
+    async ({ id }) => ops.listRestoreTestsOp(c, id)
   )
 
   server.registerTool(
@@ -336,7 +322,7 @@ export function registerLazyBackupTools(
     {
       title: 'Storage summary',
       description:
-        'Local backup storage totals under BACKUP_STORAGE_PATH (same payload as GET /api/dashboard/storage, cached).',
+        'Local backup storage totals and free space (cached), plus allowedLocalRoots: the folders a local destinationPath must be under.',
       inputSchema: z.object({}),
     },
     async () => ops.getStorageOp(c)
@@ -513,6 +499,33 @@ export function registerLazyBackupTools(
 
   // Mutating tools omitted from tools/list when the token is read_only (still denied at call time).
   if (canWrite) {
+    server.registerTool(
+      'test_database',
+      {
+        title: 'Test database connection',
+        description:
+          'Run SELECT 1 via native client or docker exec without saving a backup. Call after get_container_db_hints and before create_backup for database sources. Ad-hoc credentials are not available to read_only tokens — use validate_backup on a stored config instead.',
+        inputSchema: z.object({
+          sourceKind: z.enum(['local', 'server']).default('server'),
+          serverId: z.string().optional(),
+          dbEngine: z.enum(['postgres', 'mysql', 'mariadb', 'sqlite']),
+          dbClient: z.enum(['native', 'docker']),
+          dbContainer: z.string().optional(),
+          dbHost: z
+            .string()
+            .optional()
+            .describe(
+              'DB hostname as seen by the dump client. For dbClient=docker this is from inside the container (127.0.0.1, docker-network name, or VPS private IP).'
+            ),
+          dbPort: z.number().int().optional(),
+          dbUser: z.string().optional(),
+          dbPassword: z.string().optional(),
+          sourcePath: z.string().describe('Database name, or filesystem path when dbEngine=sqlite'),
+        }),
+      },
+      async (args) => discovery.testDatabaseOp(c, args)
+    )
+
     server.registerTool(
       'list_backup_files',
       {

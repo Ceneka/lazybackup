@@ -18,6 +18,7 @@ import {
   PRESERVE_METADATA_COPY_ISSUE,
   preserveMetadataCombinationIssue,
 } from './preserve-metadata';
+import { describeFields } from './schema-docs';
 import { z } from 'zod';
 
 /** Database name: alphanumeric start, then alnum / _ $ - */
@@ -224,7 +225,7 @@ export const retentionPolicySchema = z
 
 export type RetentionPolicyInput = z.input<typeof retentionPolicySchema>;
 
-const backupConfigObjectSchema = z.object({
+const backupConfigObjectSchema = z.object(describeFields({
   ...backupConfigFields,
   sourceKind: backupConfigFields.sourceKind.default('server'),
   destinationKind: backupConfigFields.destinationKind.default('local'),
@@ -241,7 +242,7 @@ const backupConfigObjectSchema = z.object({
   restoreTestIntervalDays: backupConfigFields.restoreTestIntervalDays.default(null),
   restoreTestImage: backupConfigFields.restoreTestImage.default(null),
   ...retentionPolicyFields,
-});
+}));
 
 export const backupConfigSchema = backupConfigObjectSchema
   .superRefine((data, ctx) => {
@@ -696,7 +697,7 @@ export const backupConfigSchema = backupConfigObjectSchema
  * The update helper maps null on NOT NULL boolean columns to their default.
  */
 export const backupConfigUpdateSchema = z
-  .object({
+  .object(describeFields({
     ...backupConfigFields,
     enabled: z.boolean().nullable(),
     enableEncryption: z.boolean().nullable(),
@@ -705,7 +706,7 @@ export const backupConfigUpdateSchema = z
     preserveMetadata: z.boolean().nullable(),
     enableVersioning: z.boolean().nullable(),
     enableFileRetention: z.boolean().nullable(),
-  })
+  }))
   .partial();
 
 export type BackupConfigValues = z.output<typeof backupConfigSchema>;
