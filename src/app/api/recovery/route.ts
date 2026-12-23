@@ -1,3 +1,4 @@
+import { recoveryPostSchema } from '@/lib/recovery/schemas';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { isSessionAuthorized } from '@/lib/auth';
@@ -11,13 +12,6 @@ import {
   requireRecoveryPeer,
   stageInstanceRestore,
 } from '@/lib/recovery/service';
-
-const postSchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('importKit'), kit: z.string().min(1).max(20_000) }),
-  z.object({ action: z.literal('requestInventory') }),
-  z.object({ action: z.literal('fetch'), objectKey: z.string().min(1).max(2048) }),
-  z.object({ action: z.literal('stage'), passphrase: z.string().min(1).max(1024) }),
-]);
 
 const NO_STORE = { 'Cache-Control': 'no-store' };
 
@@ -61,7 +55,7 @@ export async function POST(request: NextRequest) {
   const denied = await requireSession(request);
   if (denied) return denied;
   try {
-    const body = postSchema.parse(await readCappedRequestJson(request, PEER_PAIR_JSON_LIMIT));
+    const body = recoveryPostSchema.parse(await readCappedRequestJson(request, PEER_PAIR_JSON_LIMIT));
 
     if (body.action === 'importKit') {
       const imported = await importRecoveryKit(body.kit);

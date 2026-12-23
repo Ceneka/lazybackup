@@ -18,18 +18,9 @@ import { eq } from 'drizzle-orm';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { peerRecallSchema } from '@/lib/peer/schemas';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-
-const bodySchema = z.object({
-  peerId: z.string().min(1),
-  objectKey: z.string().min(1),
-  historyId: z.string().optional(),
-  /** Max ms to wait for Bro (default 15min). Soft 202 if still pending. */
-  waitMs: z.number().int().positive().max(60 * 60 * 1000).optional(),
-  /** Forget a previously failed recall and ask the friend again. */
-  retry: z.boolean().optional(),
-});
 
 /**
  * POST /api/peers/recall — session: create recall and wait for Bro (soft timeout).
@@ -41,7 +32,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = bodySchema.parse(
+    const body = peerRecallSchema.parse(
       await readCappedRequestJson(request, PEER_PAIR_JSON_LIMIT)
     );
     const peer = await db.query.peers.findFirst({ where: eq(peers.id, body.peerId) });

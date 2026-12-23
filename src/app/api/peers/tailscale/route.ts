@@ -1,6 +1,7 @@
 import { isSessionAuthorized } from '@/lib/auth';
 import { getRequestOrigin } from '@/lib/net/request-origin';
 import { getInstanceBaseUrl, setInstanceBaseUrl } from '@/lib/peer/pairing';
+import { peerTailscalePostSchema } from '@/lib/peer/schemas';
 import {
   getTailscaleStatus,
   joinTailscaleWithAuthKey,
@@ -52,24 +53,13 @@ export async function GET(request: NextRequest) {
   }
 }
 
-const postSchema = z.discriminatedUnion('action', [
-  z.object({
-    action: z.literal('useSuggestedUrl'),
-  }),
-  z.object({
-    action: z.literal('join'),
-    authKey: z.string().min(10),
-    /** Also save suggested URL as instance base URL when connected */
-    setInstanceUrl: z.boolean().optional().default(true),
-  }),
-]);
 
 export async function POST(request: NextRequest) {
   const denied = await requireSession(request);
   if (denied) return denied;
 
   try {
-    const body = postSchema.parse(await request.json());
+    const body = peerTailscalePostSchema.parse(await request.json());
 
     if (body.action === 'useSuggestedUrl') {
       const status = await getTailscaleStatus(tailscaleHint(request));

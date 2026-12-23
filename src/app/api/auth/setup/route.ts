@@ -17,18 +17,9 @@ import {
   recordAuthSuccess,
 } from '@/lib/auth/rate-limit'
 import { hasJsonContentType } from '@/lib/auth/request-content'
+import { setupSchema } from '@/lib/auth/schemas'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
-
-const setupSchema = z.union([
-  z.object({
-    skip: z.literal(true),
-  }),
-  z.object({
-    password: z.string().min(1),
-    skip: z.literal(true).optional(),
-  }),
-])
 
 function tooManyAttempts(retryAfterSec: number) {
   return NextResponse.json(

@@ -731,6 +731,9 @@ export const databaseConnectionTestSchema = z
     dbPassword: z.string().nullable().optional(),
     /** Database name, or filesystem path when dbEngine=sqlite */
     sourcePath: z.string().min(1, 'Database name is required'),
+    /** Test with the database password stored on backup `backupId` (same target only). */
+    useStoredPassword: z.boolean().optional(),
+    backupId: z.string().optional(),
   })
   .superRefine((data, ctx) => {
     if (data.sourceKind === 'server' && (!data.serverId || !data.serverId.trim())) {
