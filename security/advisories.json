@@ -1,3 +1,12 @@
 {
-  "advisories": []
+  "advisories": [
+    {
+      "id": "LB-2026-001",
+      "severity": "medium",
+      "summary": "Run logs of native PostgreSQL, MySQL and MariaDB dumps taken on the LazyBackup host include the database contents, readable by anyone with History access, including read_only API tokens. Upgrading also cleans the stored logs.",
+      "affected": "<0.10.0",
+      "fixed": "0.10.0",
+      "url": "https://github.com/Ceneka/lazybackup/releases/tag/v0.10.0"
+    }
+  ]
 }
