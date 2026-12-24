@@ -1,7 +1,4 @@
-import { db } from '@/lib/db';
-import { s3Profiles } from '@/lib/db/schema';
-import { testS3Connection } from '@/lib/s3';
-import { eq } from 'drizzle-orm';
+import { S3ProfileNotFoundError, testStoredS3Profile } from '@/lib/s3/profile-service';
 import { NextRequest, NextResponse } from 'next/server';
 
 // GET /api/s3-profiles/:id/test
@@ -11,16 +8,13 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
-    const profile = await db.query.s3Profiles.findFirst({
-      where: eq(s3Profiles.id, id),
-    });
-    if (!profile) {
-      return NextResponse.json({ error: 'S3 profile not found' }, { status: 404 });
-    }
-    await testS3Connection(profile);
-    return NextResponse.json({ success: true, message: 'S3 connection OK' });
+    const result = await testStoredS3Profile(id);
+    return NextResponse.json(result);
   } catch (error) {
     console.error('S3 profile test failed:', error);
+    if (error instanceof S3ProfileNotFoundError) {
+      return NextResponse.json({ error: 'S3 profile not found' }, { status: 404 });
+    }
     return NextResponse.json(
       {
         error: error instanceof Error ? error.message : 'S3 connection failed',

@@ -5,14 +5,10 @@ import {
   startRepairJob,
   verifyTriggeredBy,
 } from '@/lib/backup/verify-runs';
+import { repairBodySchema } from '@/lib/backup/request-schemas';
 import { NextRequest, NextResponse } from 'next/server';
-import { z } from 'zod';
 
 export const revalidate = 0;
-
-const repairBodySchema = z.object({
-  confirm: z.literal(true),
-});
 
 function errorStatus(error: unknown): number | null {
   if (error instanceof VerifyJobError) return error.status;

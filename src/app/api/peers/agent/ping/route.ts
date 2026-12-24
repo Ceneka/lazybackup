@@ -8,7 +8,8 @@ import {
   rotationHintFor,
   touchPeerSeen,
 } from '@/lib/peer/pairing';
-import { recordPeerReport, REMOTE_LAST_ERROR_MAX } from '@/lib/peer/reports';
+import { peerAgentPingSchema } from '@/lib/peer/schemas';
+import { recordPeerReport } from '@/lib/peer/reports';
 import { effectiveStoreLimitBytes } from '@/lib/peer/store-policy';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
@@ -20,39 +21,6 @@ import { z } from 'zod';
  * Old clients that only GET keep working.
  */
 
-const MAX_BYTES = 1_000_000_000_000_000; // 1 PB, far above any real quota
-const MAX_PENDING = 1_000_000;
-
-const reportSchema = z.object({
-  usedBytes: z.number().int().nonnegative().max(MAX_BYTES).optional(),
-  quotaBytes: z.number().int().nonnegative().max(MAX_BYTES).optional(),
-  pendingPulls: z.number().int().nonnegative().max(MAX_PENDING).optional(),
-  pendingRecalls: z.number().int().nonnegative().max(MAX_PENDING).optional(),
-  lastSyncAt: z
-    .string()
-    .max(64)
-    .refine((value) => !Number.isNaN(Date.parse(value)), 'Invalid ISO timestamp')
-    .optional()
-    .nullable(),
-  // Truncate rather than reject: a long log line must not break reporting.
-  lastError: z
-    .string()
-    .max(4000)
-    .optional()
-    .nullable()
-    .transform((value) => value?.slice(0, REMOTE_LAST_ERROR_MAX) ?? null),
-  appVersion: z
-    .string()
-    .max(64)
-    .optional()
-    .nullable()
-    .transform((value) => value?.slice(0, 64) ?? null),
-  // Optional capabilities (e.g. ['object-check']); absent clears the stored list.
-  features: z
-    .array(z.string().trim().min(1).max(64))
-    .max(16)
-    .optional(),
-});
 
 export async function GET(request: NextRequest) {
   const auth = await authenticatePeerBearer(request.headers.get('authorization'));
@@ -89,7 +57,7 @@ export async function POST(request: NextRequest) {
   const peer = auth.peer;
 
   try {
-    const parsed = reportSchema.parse(
+    const parsed = peerAgentPingSchema.parse(
       await readCappedRequestJson(request, PEER_STATUS_JSON_LIMIT)
     );
     await recordPeerReport(peer.id, {

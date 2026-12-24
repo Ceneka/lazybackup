@@ -15,9 +15,18 @@ export const s3ProfileSchema = s3ProfileBaseSchema.transform((data) =>
   normalizeS3ProfileFields(data)
 );
 
-/** Update: empty/missing secretAccessKey means keep the existing secret. */
-export const s3ProfileUpdateSchema = s3ProfileBaseSchema
-  .extend({
+/**
+ * Update: every field optional (omitted keeps the stored value); blank or
+ * omitted secretAccessKey keeps the existing secret. Runs through the same
+ * field validation as create for the keys present.
+ */
+export const s3ProfileUpdateSchema = z
+  .object({
+    name: s3ProfileBaseSchema.shape.name.optional(),
+    endpoint: s3ProfileBaseSchema.shape.endpoint.optional(),
+    region: z.string().trim().min(1).optional(),
+    bucket: s3ProfileBaseSchema.shape.bucket.optional(),
+    accessKeyId: s3ProfileBaseSchema.shape.accessKeyId.optional(),
     secretAccessKey: z.string().optional(),
-  })
-  .transform((data) => normalizeS3ProfileFields(data));
+    forcePathStyle: z.boolean().optional(),
+  });

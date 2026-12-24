@@ -51,6 +51,17 @@ mock.module('@/lib/db', () => ({
         return { where: async () => undefined }
       },
     }),
+    select: () => ({
+      from: () => ({
+        where: async () => [
+          { id: 'srv-1' },
+          { id: 'parent-1' },
+          { id: 'parent-2' },
+          { id: 's3p-1' },
+          { id: 'git-1' },
+        ],
+      }),
+    }),
   },
 }))
 
@@ -546,7 +557,8 @@ describe('updateBackupOp preserveMetadata', () => {
 
     const renamed = await updateBackupOp(ctx, 'cfg-meta', pathConfig({ name: 'Renamed' }))
     expect('isError' in renamed).toBe(false)
-    expect(lastUpdate().preserveMetadata).toBe(true)
+    // Omitted field is not part of the patch, so the stored value survives.
+    expect(lastUpdate()).not.toHaveProperty('preserveMetadata')
 
     const rejected = await updateBackupOp(ctx, 'cfg-meta', pathConfig({ enableDedup: true }))
     expect('isError' in rejected).toBe(true)
@@ -608,11 +620,12 @@ describe('updateBackupOp linked copies', () => {
 
     expect('isError' in result).toBe(false)
     expect(updates).toHaveLength(1)
+    // copyOfConfigId is not part of the patch (the stored column stays as is).
     expect(lastUpdate()).toMatchObject({
       name: 'Renamed copy',
       destinationPath: '/backups/copy-2',
-      copyOfConfigId: 'parent-1',
     })
+    expect(lastUpdate()).not.toHaveProperty('copyOfConfigId')
   })
 
   test('a different copyOfConfigId is still rejected', async () => {

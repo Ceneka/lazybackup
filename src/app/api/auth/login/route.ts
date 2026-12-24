@@ -13,12 +13,9 @@ import {
   recordAuthSuccess,
 } from '@/lib/auth/rate-limit'
 import { hasJsonContentType } from '@/lib/auth/request-content'
+import { loginSchema } from '@/lib/auth/schemas'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
-
-const loginSchema = z.object({
-  password: z.string().min(1, 'Password is required'),
-})
 
 function tooManyAttempts(retryAfterSec: number) {
   return NextResponse.json(

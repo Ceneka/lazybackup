@@ -1,25 +1,17 @@
 import { redactServer } from '@/lib/api/redact';
 import { db } from '@/lib/db';
-import { backupConfigs, servers, sshKeys } from '@/lib/db/schema';
+import { backupConfigs, servers } from '@/lib/db/schema';
 import {
-  serverInputSchema,
-  validateServerCredentials,
-  validateSshKeyMaterial,
-} from '@/lib/ssh/key-validate';
-import { claimSshKey } from '@/lib/ssh/provisional-keys';
+  ServerFieldValidationError,
+  ServerInUseError,
+  ServerNotFoundError,
+  backupRolesForServer,
+  deleteServer,
+  updateServer,
+} from '@/lib/ssh/server-service';
 import { eq, or } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-
-function backupRolesForServer(
-  backup: { serverId: string | null; destinationServerId: string | null },
-  serverId: string
-): Array<'source' | 'destination'> {
-  const roles: Array<'source' | 'destination'> = [];
-  if (backup.serverId === serverId) roles.push('source');
-  if (backup.destinationServerId === serverId) roles.push('destination');
-  return roles;
-}
 
 /** 400 with a field path the form can highlight (same shape as Zod issues). */
 function fieldError(field: string, message: string) {
@@ -88,98 +80,7 @@ export async function PUT(
   try {
     const { id } = await params;
     const body = await request.json();
-
-    // Validate the request body
-    const validatedData = serverInputSchema.parse(body);
-
-    // Check if server exists
-    const existingServer = await db.query.servers.findFirst({
-      where: eq(servers.id, id),
-    });
-
-    if (!existingServer) {
-      return NextResponse.json(
-        { error: 'Server not found' },
-        { status: 404 }
-      );
-    }
-
-    // Blank secrets on update mean "keep the stored value"; explicit null clears.
-    const password =
-      validatedData.password && validatedData.password.trim()
-        ? validatedData.password
-        : existingServer.password;
-    const privateKey =
-      validatedData.privateKey && validatedData.privateKey.trim()
-        ? validatedData.privateKey
-        : existingServer.privateKey;
-    const sshKeyId =
-      validatedData.sshKeyId !== undefined
-        ? validatedData.sshKeyId?.trim() || null
-        : existingServer.sshKeyId;
-    const systemKeyPath =
-      validatedData.systemKeyPath !== undefined
-        ? validatedData.systemKeyPath?.trim() || null
-        : existingServer.systemKeyPath;
-
-    // A stored key must exist and hold material the OpenSSH client can actually load.
-    if (validatedData.authType === 'key' && sshKeyId) {
-      const storedKey = await db.query.sshKeys.findFirst({
-        where: eq(sshKeys.id, sshKeyId),
-      });
-
-      if (!storedKey) {
-        return fieldError('sshKeyId', 'Selected SSH key not found');
-      }
-
-      const storedKeyCheck = await validateSshKeyMaterial(storedKey);
-      if (!storedKeyCheck.ok) {
-        return fieldError(
-          'sshKeyId',
-          `Selected SSH key is unusable: ${storedKeyCheck.message}`
-        );
-      }
-    }
-
-    // Key auth needs usable key material; password auth needs a password.
-    const credentialCheck = await validateServerCredentials({
-      authType: validatedData.authType,
-      password,
-      privateKey,
-      sshKeyId,
-      systemKeyPath,
-    });
-    if (!credentialCheck.ok) {
-      return fieldError(credentialCheck.field, credentialCheck.message);
-    }
-
-    // Update the server
-    await db.update(servers)
-      .set({
-        name: validatedData.name,
-        host: validatedData.host,
-        port: validatedData.port,
-        username: validatedData.username,
-        authType: validatedData.authType,
-        password: validatedData.authType === 'password' ? password ?? null : null,
-        privateKey:
-          validatedData.authType === 'key'
-            ? privateKey?.trim() || null
-            : null,
-        sshKeyId: validatedData.authType === 'key' ? sshKeyId : null,
-        systemKeyPath:
-          validatedData.authType === 'key' ? systemKeyPath : null,
-        updatedAt: new Date(),
-      })
-      .where(eq(servers.id, id));
-
-    // A key picked in the form is now really used; stop the provisional sweep.
-    await claimSshKey(validatedData.authType === 'key' ? sshKeyId : null);
-
-    // Get the updated server
-    const updatedServer = await db.query.servers.findFirst({
-      where: eq(servers.id, id),
-    });
+    const updatedServer = await updateServer(id, body);
 
     return NextResponse.json(
       updatedServer
@@ -188,6 +89,14 @@ export async function PUT(
     );
   } catch (error) {
     console.error('Failed to update server:', error);
+
+    if (error instanceof ServerNotFoundError) {
+      return NextResponse.json({ error: 'Server not found' }, { status: 404 });
+    }
+
+    if (error instanceof ServerFieldValidationError) {
+      return fieldError(error.field, error.message);
+    }
 
     if (error instanceof z.ZodError) {
       return NextResponse.json(
@@ -210,53 +119,26 @@ export async function DELETE(
 ) {
   try {
     const { id } = await params;
+    await deleteServer(id);
+    return NextResponse.json({ success: true });
+  } catch (error) {
+    console.error('Failed to delete server:', error);
 
-    // Check if server exists
-    const existingServer = await db.query.servers.findFirst({
-      where: eq(servers.id, id),
-    });
-
-    if (!existingServer) {
-      return NextResponse.json(
-        { error: 'Server not found' },
-        { status: 404 }
-      );
+    if (error instanceof ServerNotFoundError) {
+      return NextResponse.json({ error: 'Server not found' }, { status: 404 });
     }
 
-    const referencingBackups = await db.query.backupConfigs.findMany({
-      where: or(
-        eq(backupConfigs.serverId, id),
-        eq(backupConfigs.destinationServerId, id)
-      ),
-      columns: {
-        id: true,
-        name: true,
-        serverId: true,
-        destinationServerId: true,
-      },
-    });
-
-    if (referencingBackups.length > 0) {
+    if (error instanceof ServerInUseError) {
       return NextResponse.json(
         {
           error:
             'Server is used by backup configurations. Delete or reassign those backups first.',
-          backups: referencingBackups.map((backup) => ({
-            id: backup.id,
-            name: backup.name,
-            roles: backupRolesForServer(backup, id),
-          })),
+          backups: error.backups,
         },
         { status: 409 }
       );
     }
 
-    // Delete the server
-    await db.delete(servers).where(eq(servers.id, id));
-
-    return NextResponse.json({ success: true });
-  } catch (error) {
-    console.error('Failed to delete server:', error);
     return NextResponse.json(
       { error: 'Failed to delete server' },
       { status: 500 }

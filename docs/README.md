@@ -11,7 +11,8 @@
 | [Bro Space](./bro-space.md) | Peer storage with a friend, LazyBro, Tailscale behind CGNAT |
 | [MCP and API tokens](./mcp.md) | Connecting agents, token permissions, Prometheus metrics |
 | [Notifications](./notifications.md) | Failure webhooks and success pings |
-| [HTTP API notes](./api.md) | Secret redaction, conventions, CSRF rules |
+| [HTTP API](./api.md) | Quick start, token permissions, errors, partial updates and conventions |
+| [HTTP API reference](./api-reference.md) | Every REST operation with parameters, fields, curl examples and responses (generated) |
 | [Bun 1.5 AOT evaluation](./bun-1.5-aot.md) | Research note: AOT in LazyBro (adopted) and in the LazyBackup server (parked), with sizes and a checklist |
 
 Release notes live in [CHANGELOG.md](../CHANGELOG.md); contributor setup in

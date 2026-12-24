@@ -1,25 +1,17 @@
 import { redactBackup } from '@/lib/api/redact';
 import {
   RemoteExecPermissionError,
-  assertCanBackUpLocalSource,
-  assertCanSetLifecycleCommands,
-  assertCanSetRestoreTestImage,
   resolveAuth,
 } from '@/lib/auth';
 import {
   BackupConfigReferenceError,
-  assertBackupConfigReferences,
 } from '@/lib/backup/config-update';
-import { findExactDestinationConflict } from '@/lib/backup/destination-guard';
+import { DestinationConflictError } from '@/lib/backup/config-errors';
+import { createBackupConfig } from '@/lib/backup/create-config';
 import {
   LocalDestinationInvalidError,
-  assertSavableLocalDestination,
-  localSourceRequiresRemoteExec,
 } from '@/lib/backup/local-paths';
 import { LinkedCopyValidationError } from '@/lib/backup/linked-copy';
-import { assertLinkedCopyRules } from '@/lib/backup/linked-copy-rules';
-import { backupConfigSchema } from '@/lib/backup/schema';
-import { assertTransferServersHaveKeys } from '@/lib/backup/assert-transfer-keys';
 import { TransferKeyRequiredError } from '@/lib/backup/transfer-keys';
 import { attachLastValidation } from '@/lib/backup/validate';
 import { listLatestRunsByConfig } from '@/lib/backup/latest-run';
@@ -28,26 +20,22 @@ import { isBackupOverdue } from '@/lib/cron/overdue';
 import { db } from '@/lib/db';
 import { backupConfigs } from '@/lib/db/schema';
 import { getAppTimezone } from '@/lib/settings/timezone';
-import { eq } from 'drizzle-orm';
-import { nanoid } from 'nanoid';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-
-const backupWithEndpoints = {
-  server: true,
-  destinationServer: true,
-  sourceS3Profile: true,
-  destinationS3Profile: true,
-  destinationPeer: true,
-  sourceGitRepo: true,
-} as const;
 
 // GET /api/backups - List all backup configurations
 export async function GET() {
   try {
     const [configs, timeZone] = await Promise.all([
       db.query.backupConfigs.findMany({
-        with: backupWithEndpoints,
+        with: {
+          server: true,
+          destinationServer: true,
+          sourceS3Profile: true,
+          destinationS3Profile: true,
+          destinationPeer: true,
+          sourceGitRepo: true,
+        },
       }),
       getAppTimezone(),
     ]);
@@ -123,71 +111,7 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-
-    // Validate the request body. Linked copies omit the schedule (the parent
-    // triggers them); the schema stores a placeholder for that case.
-    const validatedData = backupConfigSchema.parse(body);
-    assertSavableLocalDestination(validatedData);
-    await assertLinkedCopyRules(validatedData);
-    await assertBackupConfigReferences(validatedData);
-    assertCanSetLifecycleCommands(auth, validatedData);
-    assertCanSetRestoreTestImage(auth, validatedData.restoreTestImage);
-    assertCanBackUpLocalSource(
-      auth,
-      localSourceRequiresRemoteExec(validatedData)
-    );
-    await assertTransferServersHaveKeys(validatedData);
-
-    const conflictingBackup = await findExactDestinationConflict(
-      validatedData.destinationPath,
-      undefined,
-      {
-        destinationKind: validatedData.destinationKind,
-        destinationServerId: validatedData.destinationServerId,
-        destinationS3ProfileId: validatedData.destinationS3ProfileId,
-        destinationPeerId: validatedData.destinationPeerId,
-      }
-    );
-    if (conflictingBackup) {
-      return NextResponse.json(
-        {
-          error: `Destination path is already used by backup "${conflictingBackup.name}"`,
-          conflictingBackup,
-        },
-        { status: 409 }
-      );
-    }
-
-    // Create a new backup configuration
-    const newConfig = {
-      id: nanoid(),
-      ...validatedData,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    };
-
-    // Insert the backup configuration into the database
-    await db.insert(backupConfigs).values(newConfig);
-
-    // Get the complete configuration with server details
-    const completeConfig = await db.query.backupConfigs.findFirst({
-      where: eq(backupConfigs.id, newConfig.id),
-      with: backupWithEndpoints,
-    });
-
-    if (process.env.NEXT_RUNTIME !== 'nodejs') {
-      return NextResponse.json(
-        { error: 'Not in Node.js environment' },
-        { status: 500 }
-      );
-    }
-
-    const { scheduleBackup } = await import('@/lib/scheduler');
-
-    // Schedule the backup if enabled
-    if (completeConfig && completeConfig.enabled) {
-      await scheduleBackup(completeConfig);
-    }
+    const completeConfig = await createBackupConfig(body, auth);
 
     return NextResponse.json(
       completeConfig
@@ -202,6 +126,16 @@ export async function POST(request: NextRequest) {
     );
   } catch (error) {
     console.error('Failed to create backup configuration:', error);
+
+    if (error instanceof DestinationConflictError) {
+      return NextResponse.json(
+        {
+          error: error.message,
+          conflictingBackup: error.conflictingBackup,
+        },
+        { status: 409 }
+      );
+    }
 
     if (error instanceof BackupConfigReferenceError) {
       return NextResponse.json(

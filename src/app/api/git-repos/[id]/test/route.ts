@@ -1,8 +1,4 @@
-import { db } from '@/lib/db';
-import { gitRepos } from '@/lib/db/schema';
-import { testGitRepo } from '@/lib/git/mirror';
-import { resolvePrivateKeyForSshKeyId } from '@/lib/ssh';
-import { eq } from 'drizzle-orm';
+import { GitRepoNotFoundError, testGitRepoById } from '@/lib/git/repo-service';
 import { NextRequest, NextResponse } from 'next/server';
 
 // GET /api/git-repos/:id/test
@@ -12,23 +8,13 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
-    const repo = await db.query.gitRepos.findFirst({
-      where: eq(gitRepos.id, id),
-    });
-    if (!repo) {
-      return NextResponse.json({ error: 'Git repository not found' }, { status: 404 });
-    }
-    const keyContent = repo.sshKeyId
-      ? await resolvePrivateKeyForSshKeyId(repo.sshKeyId)
-      : null;
-    const result = await testGitRepo({ url: repo.url, keyContent });
-    return NextResponse.json({
-      success: true,
-      message: result.refCount === 1 ? '1 ref' : `${result.refCount} refs`,
-      refCount: result.refCount,
-    });
+    const result = await testGitRepoById(id);
+    return NextResponse.json(result);
   } catch (error) {
     console.error('Git repo test failed:', error);
+    if (error instanceof GitRepoNotFoundError) {
+      return NextResponse.json({ error: 'Git repository not found' }, { status: 404 });
+    }
     return NextResponse.json(
       { error: error instanceof Error ? error.message : 'Git connection failed' },
       { status: 400 }
