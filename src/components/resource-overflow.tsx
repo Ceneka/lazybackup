@@ -9,16 +9,16 @@ import {
   EyeIcon,
   FolderPlusIcon,
   PauseIcon,
+  PencilIcon,
   PlayIcon,
-  SettingsIcon,
   TrashIcon,
 } from "lucide-react"
 import Link from "next/link"
 
 type QuickActions = ReturnType<typeof useResourceQuickActions>
 
-const gearClassName =
-  "inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+const editClassName =
+  "inline-flex size-8 max-md:size-9 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
 
 export function ResourceQuickActionBar({
   editHref,
@@ -33,8 +33,8 @@ export function ResourceQuickActionBar({
 }) {
   return (
     <div className="flex shrink-0 items-center gap-0.5">
-      <Link href={editHref} title="Edit" className={gearClassName}>
-        <SettingsIcon className="h-4 w-4" />
+      <Link href={editHref} title="Edit" className={editClassName}>
+        <PencilIcon className="h-4 w-4" />
         <span className="sr-only">{editLabel}</span>
       </Link>
       <OverflowMenu items={overflow} flash={flash} />

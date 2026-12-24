@@ -27,7 +27,7 @@ export function CancelRunButton({
   className,
 }: {
   historyId: string
-  size?: "sm" | "default"
+  size?: "sm" | "default" | "icon"
   variant?: "outline" | "ghost" | "destructive"
   className?: string
 }) {
@@ -43,9 +43,11 @@ export function CancelRunButton({
           variant={variant}
           className={className}
           disabled={cancelRun.isPending}
+          aria-label={size === "icon" ? "Cancel run" : undefined}
+          title={size === "icon" ? "Cancel run" : undefined}
         >
-          <BanIcon className="h-3.5 w-3.5" />
-          Cancel run
+          <BanIcon className={size === "icon" ? "h-4 w-4" : "h-3.5 w-3.5"} />
+          {size === "icon" ? null : "Cancel run"}
         </Button>
       </AlertDialogTrigger>
       <AlertDialogContent>

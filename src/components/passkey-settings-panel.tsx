@@ -1,5 +1,6 @@
 "use client"
 
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { LoadingButton } from "@/components/ui/loading-button"
 import { Input } from "@/components/ui/input"
@@ -135,10 +136,7 @@ export function PasskeySettingsPanel() {
   return (
     <Card id="passkeys" className="w-full scroll-mt-24">
       <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <KeyRoundIcon className="h-5 w-5" />
-          Passkeys
-        </CardTitle>
+        <CardTitle>Passkeys</CardTitle>
         <CardDescription>
           Sign in with a device passkey (Touch ID, Windows Hello, security key).
           Works alongside or instead of the app password.
@@ -151,16 +149,17 @@ export function PasskeySettingsPanel() {
           isDataEmpty={(data) => data.length === 0}
           emptyMessage="No passkeys registered"
           emptyDescription="Register a passkey below to sign in without typing a password."
-          emptyIcon={<KeyRoundIcon className="h-12 w-12 text-muted-foreground" />}
+          emptyIcon={<KeyRoundIcon className="h-8 w-8 text-muted-foreground" />}
+          className="py-6"
         >
-          <ul className="space-y-2">
+          <ul className="divide-y">
             {passkeys.map((pk) => (
               <li
                 key={pk.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-2 text-sm"
+                className="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0 text-sm"
               >
-                <div>
-                  <div className="font-medium">{pk.name}</div>
+                <div className="min-w-0">
+                  <div className="break-words font-medium">{pk.name}</div>
                   <div className="text-xs text-muted-foreground">
                     Added {new Date(pk.createdAt).toLocaleString()}
                     {pk.lastUsedAt
@@ -187,8 +186,9 @@ export function PasskeySettingsPanel() {
                 >
                   <Button
                     type="button"
-                    variant="destructive"
+                    variant="outline"
                     size="sm"
+                    className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                     disabled={
                       authStatusLoading || lastPasskeyWithoutPassword || remove.isPending
                     }
@@ -209,24 +209,28 @@ export function PasskeySettingsPanel() {
         ) : null}
 
         <div className="max-w-md space-y-3">
-          <Label htmlFor="passkey-name">Name (optional)</Label>
-          <Input
-            id="passkey-name"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="e.g. Laptop"
-          />
+          <div className="space-y-2">
+            <Label htmlFor="passkey-name">Name (optional)</Label>
+            <Input
+              id="passkey-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="e.g. Laptop"
+            />
+          </div>
 
           {!locked && (
-            <p className="rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-sm">
-              Set an app password first, then add passkeys. Unprotected instances
-              cannot register authenticators.
-            </p>
+            <Alert variant="warning">
+              <AlertDescription>
+                Set an app password first, then add passkeys. Unprotected
+                instances cannot register authenticators.
+              </AlertDescription>
+            </Alert>
           )}
 
           {locked && (
-            <div className="space-y-2 rounded-md border p-3">
-              <p className="text-sm font-medium">
+            <div className="space-y-3">
+              <p className="text-sm text-muted-foreground">
                 Confirm it&apos;s you before registering a passkey
               </p>
               {auth.data?.hasPassword && (
@@ -254,7 +258,7 @@ export function PasskeySettingsPanel() {
                     disabled={verifyingPasskey}
                     onClick={() => void verifyPasskey()}
                   >
-                    <FingerprintIcon className="mr-2 h-4 w-4" />
+                    <FingerprintIcon className="h-4 w-4" />
                     {verifyingPasskey ? "Waiting for passkey…" : "Verify with passkey"}
                   </Button>
                   {stepUpToken && (

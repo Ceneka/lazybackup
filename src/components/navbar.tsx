@@ -149,7 +149,7 @@ export function Navbar() {
               onClick={() => auth.logout.mutate()}
               disabled={auth.logout.isPending}
             >
-              <LogOutIcon className="mr-2 h-4 w-4" />
+              <LogOutIcon className="h-4 w-4" />
               <span className="hidden lg:inline">Logout</span>
             </Button>
           )}
@@ -170,9 +170,14 @@ export function Navbar() {
             <SheetContent
               side="right"
               showOverlay={false}
-              className="flex w-[min(100vw-2rem,20rem)] flex-col gap-0 border-l p-0 sm:max-w-sm"
+              // Radix skips links and would focus Logout first.
+              onOpenAutoFocus={(event) => {
+                event.preventDefault()
+                if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus()
+              }}
+              className="flex outline-none w-[min(100vw-2rem,20rem)] flex-col gap-0 border-l p-0 sm:max-w-sm"
             >
-              <SheetHeader className="border-b px-5 py-4 text-left">
+              <SheetHeader className="h-14 justify-center gap-0 border-b px-5 py-0 text-left">
                 <SheetTitle className="text-base">
                   <Logo withWordmark className="gap-2 [&_svg]:h-6 [&_svg]:w-6" />
                 </SheetTitle>

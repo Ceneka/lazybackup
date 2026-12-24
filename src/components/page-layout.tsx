@@ -26,22 +26,24 @@ export function PageHeader({
   actions?: ReactNode
   className?: string
 }) {
+  // Title and actions share the first row on every width; the description runs
+  // full width below them on phones so a button never squeezes it.
   return (
     <div
       className={cn(
-        "flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between",
+        "grid grid-cols-[minmax(9rem,1fr)_auto] items-center gap-x-4 gap-y-1 sm:items-start",
         className
       )}
     >
-      <div className="min-w-0 space-y-1">
-        <h1 className="text-2xl font-bold tracking-tight">{title}</h1>
-        {description ? (
-          <div className="text-sm text-muted-foreground">{description}</div>
-        ) : null}
-      </div>
+      <h1 className="min-w-0 text-2xl font-bold tracking-tight">{title}</h1>
       {actions ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-2 sm:max-w-none sm:justify-end">
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-2 sm:row-span-2">
           {actions}
+        </div>
+      ) : null}
+      {description ? (
+        <div className="col-span-full text-sm text-muted-foreground sm:col-span-1 sm:col-start-1">
+          {description}
         </div>
       ) : null}
     </div>

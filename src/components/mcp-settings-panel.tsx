@@ -1,5 +1,6 @@
 "use client"
 
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -31,7 +32,8 @@ import {
   buildVsCodeInstallLink,
 } from "@/lib/mcp/install-links"
 import { cn } from "@/lib/utils"
-import { FingerprintIcon, KeyIcon, TrashIcon } from "lucide-react"
+import { AlertTriangleIcon, FingerprintIcon, KeyIcon, TrashIcon } from "lucide-react"
+import { format } from "date-fns"
 import { useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
 
@@ -47,7 +49,7 @@ const ACCESS_OPTIONS: Array<{
     value: "read_only",
     label: "Read only",
     description:
-      "Inspect status and configuration, validate backups, and test connections. Cannot change anything.",
+      "Inspect status and configuration, validate backups, and test connections. Cannot change anything or run ad-hoc connection probes.",
     permissions: ["read_only"],
   },
   {
@@ -92,7 +94,7 @@ const PERMISSION_BADGES: Record<
 function formatDate(value: string | null | undefined) {
   if (!value) return '—'
   try {
-    return new Date(value).toLocaleString()
+    return format(new Date(value), "MMM d, yyyy, HH:mm")
   } catch {
     return value
   }
@@ -199,24 +201,23 @@ export function McpSettingsPanel() {
         <CardHeader>
           <CardTitle>API tokens &amp; MCP</CardTitle>
           <CardDescription>
-            Create a token so Cursor, Claude, or other agents can manage this LazyBackup
-            instance over MCP at <code className="text-xs">/mcp</code>. Tokens can manage
-            backups and servers; remote shell (<code className="text-xs">exec_command</code>)
-            and changing pre-backup commands require an explicit permission. A{' '}
-            <code className="text-xs">read_only</code> token can inspect and validate but
-            cannot mutate (write tools are omitted from the MCP catalog), and cannot run
-            ad-hoc connection probes. Prefer HTTPS (or a trusted LAN) when exposing the
+            Create a token so Cursor, Claude, or other agents can manage this
+            LazyBackup instance over MCP at <code className="text-xs">/mcp</code>.
+            Remote shell and changing pre-backup commands require an explicit
+            permission. Prefer HTTPS (or a trusted LAN) when exposing the
             instance.
           </CardDescription>
         </CardHeader>
-        <CardContent className="space-y-6">
+        <CardContent className="space-y-5">
           {!locked && (
-            <p className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-sm">
-              Set an app password or passkey before creating API tokens. Unprotected
-              instances cannot mint tokens.
-            </p>
+            <Alert variant="warning">
+              <AlertDescription>
+                Set an app password or passkey before creating API tokens.
+                Unprotected instances cannot mint tokens.
+              </AlertDescription>
+            </Alert>
           )}
-          <div className="space-y-3">
+          <div className="space-y-5">
             <div className="space-y-2">
               <Label htmlFor="token-name">New token name</Label>
               <Input
@@ -250,7 +251,7 @@ export function McpSettingsPanel() {
                       id={`token-access-${option.value}`}
                       type="radio"
                       name="token-access"
-                      className="mt-1"
+                      className="mt-0.5 size-4 shrink-0 accent-primary"
                       checked={access === option.value}
                       onChange={() => {
                         // Leaving shell access drops its implied authorize_keys grant
@@ -275,7 +276,7 @@ export function McpSettingsPanel() {
             <label className="flex max-w-xl cursor-pointer items-start gap-2 text-sm">
               <input
                 type="checkbox"
-                className="mt-1"
+                className="mt-0.5 size-4 shrink-0 accent-primary"
                 checked={access === "shell" ? true : allowAuthorizeKeys}
                 disabled={access === "shell"}
                 onChange={(e) => setAllowAuthorizeKeys(e.target.checked)}
@@ -284,7 +285,7 @@ export function McpSettingsPanel() {
                 <span className="font-medium">
                   Allow this token to add SSH keys to servers
                 </span>
-                <span className="block text-muted-foreground">
+                <span className="mt-0.5 block text-xs text-muted-foreground">
                   Grants <code className="text-xs">authorize_keys</code>: the client may
                   add its own public key to a server&apos;s{" "}
                   <code className="text-xs">authorized_keys</code> (for example{" "}
@@ -298,19 +299,20 @@ export function McpSettingsPanel() {
             </label>
 
             {access === "read_only" && allowAuthorizeKeys ? (
-              <div className="flex max-w-xl gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm text-amber-950 dark:text-amber-100">
-                <span className="font-medium">Warning:</span>
-                <span>
+              <Alert variant="warning" className="max-w-xl">
+                <AlertTriangleIcon />
+                <AlertTitle>Warning:</AlertTitle>
+                <AlertDescription>
                   This “Read only” token can still add its own SSH key to every
                   server, which is effectively shell access. Leave this off or use
                   shell access explicitly.
-                </span>
-              </div>
+                </AlertDescription>
+              </Alert>
             ) : null}
 
             {locked && (
-              <div className="max-w-xl space-y-2 rounded-md border p-3">
-                <p className="text-sm font-medium">
+              <div className="max-w-xl space-y-3 border-t pt-5">
+                <p className="text-sm text-muted-foreground">
                   Confirm it&apos;s you before minting a token
                 </p>
                 {hasPassword && (
@@ -338,7 +340,7 @@ export function McpSettingsPanel() {
                       disabled={verifyingPasskey}
                       onClick={() => void handleVerifyPasskey()}
                     >
-                      <FingerprintIcon className="mr-2 h-4 w-4" />
+                      <FingerprintIcon className="h-4 w-4" />
                       {verifyingPasskey ? "Waiting for passkey…" : "Verify with passkey"}
                     </Button>
                     {stepUpToken && (
@@ -372,7 +374,7 @@ export function McpSettingsPanel() {
           </div>
 
           {created && install && (
-            <div className="space-y-4 rounded-md border border-amber-500/40 bg-amber-500/5 p-4">
+            <div className="space-y-4 border-t pt-5">
               <div>
                 <p className="text-sm font-medium">Token created — copy it now</p>
                 <p className="text-sm text-muted-foreground">
@@ -398,7 +400,7 @@ export function McpSettingsPanel() {
                 </div>
               ) : null}
 
-              <div className="flex flex-wrap gap-2">
+              <div className="grid gap-2 sm:flex sm:flex-wrap">
                 <Button asChild>
                   <a href={install.cursor}>Add to Cursor</a>
                 </Button>
@@ -440,27 +442,37 @@ export function McpSettingsPanel() {
             </p>
           ) : null}
 
+        </CardContent>
+      </Card>
+
+      <Card id="active-tokens" className="scroll-mt-24">
+        <CardHeader>
+          <CardTitle>Active tokens</CardTitle>
+        </CardHeader>
+        <CardContent>
           <QueryState
+            className="py-6"
             query={tokensQuery}
             dataLabel="API tokens"
             isDataEmpty={(data) => !data?.length}
             emptyMessage="No active API tokens yet"
             emptyDescription="Create one above to connect an MCP client."
-            errorIcon={<KeyIcon className="h-12 w-12 text-red-500" />}
+            errorIcon={<KeyIcon className="size-8 text-destructive" />}
           >
-            <ul className="divide-y rounded-md border">
+            <ul className="divide-y">
               {tokensQuery.tokens.map((token) => (
                 <li
                   key={token.id}
-                  className="flex flex-col gap-2 p-3 sm:flex-row sm:items-center sm:justify-between"
+                  className="flex items-start justify-between gap-3 py-3 first:pt-0 last:pb-0"
                 >
                   <div className="min-w-0">
-                    <p className="font-medium">{token.name}</p>
-                    <p className="text-xs text-muted-foreground">
-                      {token.tokenPrefix} · created {formatDate(token.createdAt)} · last used{' '}
-                      {formatDate(token.lastUsedAt)}
+                    <p className="break-words text-sm font-medium">{token.name}</p>
+                    <p className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+                      <code>{token.tokenPrefix}</code>
+                      <span>Created {formatDate(token.createdAt)}</span>
+                      <span>Last used {formatDate(token.lastUsedAt)}</span>
                     </p>
-                    <div className="mt-1 flex flex-wrap gap-1">
+                    <div className="mt-2 flex flex-wrap gap-1.5">
                       {(token.permissions ?? []).length === 0 ? (
                         <Badge
                           variant="warning"
@@ -506,11 +518,12 @@ export function McpSettingsPanel() {
                   >
                     <Button
                       type="button"
-                      variant="destructive"
+                      variant="outline"
                       size="sm"
+                      className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                       disabled={tokensQuery.revokeToken.isPending}
                     >
-                      <TrashIcon className="mr-2 h-4 w-4" />
+                      <TrashIcon className="h-4 w-4" />
                       Revoke
                     </Button>
                   </ConfirmActionDialog>

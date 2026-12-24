@@ -6,11 +6,11 @@ import Link from "next/link"
 import type { ComponentProps, ReactNode } from "react"
 
 /**
- * Detail-page action tiles: 2-column grid of equal cells so the panel
- * reads as a filled toolbar, not a skinny label with empty space beside it.
+ * Detail-page actions: 2-column grid of compact icon + label rows, so the panel
+ * stays short enough on phones to leave the details in view.
  */
 export const detailActionClassName =
-  "flex h-auto min-h-20 w-full cursor-pointer flex-col items-center justify-center gap-1.5 whitespace-normal rounded-lg border border-transparent px-2 py-3 text-center text-sm font-medium leading-tight shadow-none transition-colors [&_svg]:size-5"
+  "flex h-auto min-h-11 w-full cursor-pointer items-center justify-start gap-2 whitespace-normal rounded-md border border-transparent px-2.5 py-2 text-left text-sm font-medium leading-tight shadow-none transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&_svg]:size-4 [&_svg]:shrink-0"
 
 export const detailActionPrimaryClassName = cn(
   detailActionClassName,
@@ -19,17 +19,17 @@ export const detailActionPrimaryClassName = cn(
 
 export const detailActionSecondaryClassName = cn(
   detailActionClassName,
-  "bg-secondary text-secondary-foreground hover:bg-secondary/80"
+  "border-border bg-background hover:bg-accent hover:text-accent-foreground"
 )
 
 export const detailActionGhostClassName = cn(
   detailActionClassName,
-  "bg-muted/60 hover:bg-accent hover:text-accent-foreground"
+  "border-border bg-background hover:bg-accent hover:text-accent-foreground"
 )
 
 export const detailActionDestructiveClassName = cn(
   detailActionClassName,
-  "col-span-2 bg-destructive/10 text-destructive hover:bg-destructive/20"
+  "col-span-2 justify-center bg-destructive/10 text-destructive hover:bg-destructive/20 dark:bg-destructive/15 dark:hover:bg-destructive/25"
 )
 
 export function DetailActions({

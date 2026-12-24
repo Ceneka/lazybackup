@@ -7,6 +7,7 @@ import {
   HardDriveIcon,
   KeyRoundIcon,
   PencilIcon,
+  RefreshCwIcon,
   Trash2Icon,
   UploadIcon,
 } from "lucide-react"
@@ -24,7 +25,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
-import { Badge } from "@/components/ui/badge"
+import { Badge, type BadgeProps } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -48,25 +49,14 @@ import {
   type PeerStatusTone,
 } from "@/lib/bro/peer-status"
 import type { PeerSummary } from "@/lib/hooks/usePeers"
-import { cn } from "@/lib/utils"
 import { toast } from "sonner"
 
-const TONE_BADGE: Record<PeerStatusTone, string> = {
-  online:
-    "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300",
-  idle: "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300",
-  never: "border-border bg-muted text-muted-foreground dark:bg-muted/50",
-  attention:
-    "border-destructive/30 bg-destructive/10 text-destructive dark:border-destructive/40",
-  revoked: "border-border bg-muted text-muted-foreground dark:bg-muted/50",
-}
-
-const TONE_DOT: Record<PeerStatusTone, string> = {
-  online: "bg-emerald-500",
-  idle: "bg-amber-500",
-  never: "bg-muted-foreground/50",
-  attention: "bg-destructive",
-  revoked: "bg-muted-foreground/50",
+const TONE_BADGE: Record<PeerStatusTone, BadgeProps["variant"]> = {
+  online: "success",
+  idle: "warning",
+  never: "muted",
+  attention: "destructive",
+  revoked: "muted",
 }
 
 function formatStoredAt(value: string | null | undefined): string | null {
@@ -220,12 +210,12 @@ export function PeerHealthCard({
   }
 
   return (
-    <div className="space-y-4 rounded-lg border p-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
+    <div className="space-y-4 py-5 last:pb-0">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="truncate font-medium">{friend}</h3>
-            <Badge variant="secondary" className="font-normal">
+            <h3 className="min-w-0 break-words font-semibold">{friend}</h3>
+            <Badge variant="muted">
               {kind}
             </Badge>
           </div>
@@ -238,30 +228,23 @@ export function PeerHealthCard({
           )}
         </div>
 
-        <span
+        <Badge
+          variant={TONE_BADGE[status.tone]}
           title={lastSeenAbsolute}
-          className={cn(
-            "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium",
-            TONE_BADGE[status.tone],
-          )}
+          className="shrink-0 gap-1.5"
         >
-          <span
-            aria-hidden
-            className={cn("h-1.5 w-1.5 rounded-full", TONE_DOT[status.tone])}
-          />
+          <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-current" />
           {status.label}
-        </span>
+        </Badge>
       </div>
 
       <div className="space-y-4">
         {showTheirBackups ? null : (
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm">
-              <span className="flex items-center gap-1.5">
-                <HardDriveIcon className="h-3.5 w-3.5 text-muted-foreground" />
-                <span className="font-medium">
-                  Space {friend} uses on this disk
-                </span>
+              <span className="flex min-w-0 items-start gap-1.5 font-medium">
+                <HardDriveIcon className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
+                Space {friend} uses on this disk
               </span>
               <span className="text-xs text-muted-foreground tabular-nums">
                 {formatBytesShort(peer.usedBytes)} of{" "}
@@ -277,8 +260,8 @@ export function PeerHealthCard({
 
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm">
-            <span className="flex items-center gap-1.5 font-medium">
-              <UploadIcon className="h-3.5 w-3.5 text-muted-foreground" />
+            <span className="flex min-w-0 items-start gap-1.5 font-medium">
+              <UploadIcon className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
               Your backups on {friend}’s disk
             </span>
             {remoteUsed !== null ? (
@@ -307,10 +290,10 @@ export function PeerHealthCard({
       </div>
 
       {errorTitle ? (
-        <Alert className="border-destructive/30 bg-destructive/5 text-destructive">
+        <Alert variant="destructive">
           <AlertTriangleIcon className="h-4 w-4" />
           <AlertTitle>{errorTitle}</AlertTitle>
-          <AlertDescription className="text-destructive/90">
+          <AlertDescription>
             <p>
               {friend}’s LazyBro reported a problem. Backups stay on this server
               until it is fixed.
@@ -326,13 +309,13 @@ export function PeerHealthCard({
       ) : null}
 
       {pendingCount > 0 ? (
-        <Alert className="border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+        <Alert variant="warning">
           <ClockIcon className="h-4 w-4" />
           <AlertTitle>
             {pendingCount} backup{pendingCount === 1 ? "" : "s"} waiting to
             upload
           </AlertTitle>
-          <AlertDescription className="text-amber-900/80 dark:text-amber-200/80">
+          <AlertDescription>
             <p>
               {pendingBytes
                 ? `${formatBytesShort(pendingBytes)} waiting. `
@@ -362,22 +345,20 @@ export function PeerHealthCard({
         />
       ) : null}
 
-      <div className="flex flex-col gap-2 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-2 pt-1 md:flex-row md:items-center md:justify-between">
         {active ? (
-          <Button asChild size="sm" className="w-full sm:w-auto">
+          <Button asChild size="sm" className="w-full md:w-auto">
             <Link href={`/backups/new?peerId=${encodeURIComponent(peer.id)}`}>
               Back up to {friend}
             </Link>
           </Button>
-        ) : (
-          <span />
-        )}
+        ) : null}
 
-        <div className="flex flex-wrap items-center justify-end gap-1">
+        <div className="grid grid-cols-2 gap-2 md:ml-auto md:flex md:flex-wrap md:justify-end [&>:last-child:nth-child(odd)]:col-span-2">
           {pullsFromPeer && onSyncNow ? (
             <LoadingButton
               type="button"
-              variant="ghost"
+              variant="outline"
               size="sm"
               isLoading={syncing}
               loadingText="Syncing…"
@@ -390,13 +371,14 @@ export function PeerHealthCard({
                 }
               }}
             >
+              <RefreshCwIcon className="h-4 w-4" />
               Sync now
             </LoadingButton>
           ) : null}
           {active && onRecoveryKit ? (
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               size="sm"
               onClick={() => onRecoveryKit(peer.id)}
             >
@@ -407,7 +389,7 @@ export function PeerHealthCard({
           {active ? (
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               size="sm"
               onClick={openRename}
             >
@@ -417,7 +399,7 @@ export function PeerHealthCard({
           ) : null}
           <Button
             type="button"
-            variant="ghost"
+            variant="outline"
             size="sm"
             className="text-destructive hover:bg-destructive/10 hover:text-destructive"
             onClick={() => setRemoveOpen(true)}
@@ -498,14 +480,14 @@ export function PeerHealthCard({
           <label className="flex items-start gap-2 text-sm">
             <input
               type="checkbox"
-              className="mt-0.5 h-4 w-4 accent-destructive"
+              className="mt-0.5 h-4 w-4 shrink-0 accent-destructive"
               checked={deleteNow}
               onChange={(event) => setDeleteNow(event.target.checked)}
               disabled={removing}
             />
             <span>
               Delete their copies now instead of keeping them 7 days
-              <span className="block text-xs text-muted-foreground">
+              <span className="mt-0.5 block text-xs text-muted-foreground">
                 The backups {friend} stores on this machine are kept for 7 days,
                 in case they rebuild and reconnect.
               </span>

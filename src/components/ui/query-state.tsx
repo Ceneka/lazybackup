@@ -1,6 +1,7 @@
 import { AlertCircleIcon, Loader2Icon } from "lucide-react"
 import * as React from "react"
 
+import { Alert } from "./alert"
 import { Button } from "./button"
 import { DataState, DataStateProps } from "./data-state"
 
@@ -131,8 +132,8 @@ function RefreshErrorBanner({
   onRetry?: () => unknown
 }) {
   return (
-    <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-200">
-      <AlertCircleIcon className="h-4 w-4 shrink-0" aria-hidden />
+    <Alert variant="warning" role="status" className="mb-3 flex items-center gap-2 px-3 py-2">
+      <AlertCircleIcon className="shrink-0" aria-hidden />
       <span
         className="min-w-0 flex-1 truncate"
         title={message ? `Couldn't refresh: ${message}` : undefined}
@@ -145,7 +146,7 @@ function RefreshErrorBanner({
           type="button"
           size="sm"
           variant="outline"
-          className="h-7 shrink-0 border-amber-500/40 px-2 text-xs"
+          className="shrink-0"
           disabled={isRetrying}
           onClick={() => void onRetry()}
         >
@@ -155,6 +156,6 @@ function RefreshErrorBanner({
           Retry
         </Button>
       ) : null}
-    </div>
+    </Alert>
   )
 }

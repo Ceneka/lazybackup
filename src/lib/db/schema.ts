@@ -124,7 +124,7 @@ export const backupConfigs = sqliteTable('backup_configs', {
   sourcePath: text('source_path').notNull(),
   destinationPath: text('destination_path').notNull(),
   schedule: text('schedule').notNull(), // Cron expression
-  excludePatterns: text('exclude_patterns'), // JSON string of patterns to exclude
+  excludePatterns: text('exclude_patterns'), // one pattern per line
   preBackupCommands: text('pre_backup_commands'), // Commands to run before backup starts
   /** Commands to run after a successful run (never fail the backup) */
   postBackupCommands: text('post_backup_commands'),

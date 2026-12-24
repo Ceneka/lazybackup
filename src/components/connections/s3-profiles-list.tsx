@@ -18,8 +18,8 @@ export function ConnectionsS3ProfilesList() {
     <QueryState
       query={query}
       dataLabel="S3 profiles"
-      errorIcon={<CloudIcon className="h-12 w-12 text-red-500" />}
-      emptyIcon={<CloudIcon className="h-12 w-12 text-muted-foreground" />}
+      errorIcon={<CloudIcon className="h-12 w-12 text-destructive" />}
+      emptyIcon={<CloudIcon className="size-8 text-muted-foreground" />}
       emptyMessage="No S3 profiles found"
       emptyDescription="Add a MinIO, R2, B2, or AWS-compatible profile to use as a backup source or destination."
       emptyAction={
@@ -32,7 +32,7 @@ export function ConnectionsS3ProfilesList() {
       }
     >
       {query.data && query.data.length > 0 && (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:gap-4 md:grid-cols-2 lg:grid-cols-3">
           {query.data.map((profile) => (
             <ResourceListCard
               key={profile.id}
@@ -49,9 +49,12 @@ export function ConnectionsS3ProfilesList() {
               })}
               flash={actions.flashFor(`s3:${profile.id}`)}
             >
-              <p className="truncate">{profile.endpoint}</p>
-              <p>Bucket: {profile.bucket}</p>
-              <p>Region: {profile.region}</p>
+              <p className="truncate" title={profile.endpoint}>
+                {profile.endpoint}
+              </p>
+              <p className="truncate text-xs" title={`${profile.bucket} · ${profile.region}`}>
+                Bucket: {profile.bucket} · Region: {profile.region}
+              </p>
             </ResourceListCard>
           ))}
         </div>

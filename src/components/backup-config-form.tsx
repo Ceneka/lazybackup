@@ -2,7 +2,11 @@
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
+import { inputClassName } from "@/components/ui/input"
 import { LoadingButton } from "@/components/ui/loading-button"
+import { NativeSelect } from "@/components/ui/select"
+import { textareaClassName } from "@/components/ui/textarea"
+import { cn } from "@/lib/utils"
 import {
   findExactConflictInList,
   findNestedOverlapsInList,
@@ -46,7 +50,7 @@ import {
   UsersIcon,
 } from "lucide-react"
 import Link from "next/link"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { toast } from "sonner"
 import { usePeers, type PeerSummary } from "@/lib/hooks/usePeers"
 import { cronPresets } from "@/lib/cron/presets"
@@ -77,8 +81,9 @@ import { useQuery } from "@tanstack/react-query"
 
 export type { SourceKind }
 
-const inputClass =
-  "w-full p-2 border rounded-md bg-background focus:outline-none focus:ring-2 focus:ring-primary"
+const inputClass = inputClassName
+const labelClass = "block text-sm font-medium"
+const checkClass = "mt-0.5 size-4 shrink-0 accent-primary"
 
 type NumberField =
   | "versionsToKeep"
@@ -195,6 +200,34 @@ function EndpointListHint({
   )
 }
 
+/** One titled block of the form; the rule above keeps long forms skimmable. */
+function FormSection({
+  title,
+  description,
+  action,
+  children,
+}: {
+  title: string
+  description?: ReactNode
+  action?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <div className="space-y-4 border-t pt-6">
+      <div>
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-base font-semibold">{title}</h3>
+          {action}
+        </div>
+        {description ? (
+          <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
+        ) : null}
+      </div>
+      {children}
+    </div>
+  )
+}
+
 function KindToggle({
   value,
   onChange,
@@ -225,7 +258,7 @@ function KindToggle({
     <div
       role="radiogroup"
       aria-label={`${label} endpoint type`}
-      className="grid grid-cols-2 gap-2 sm:grid-cols-[repeat(auto-fit,minmax(7.5rem,1fr))]"
+      className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-2"
     >
       {options.map(({ kind, label: optionLabel, icon: Icon }) => (
         <button
@@ -235,9 +268,9 @@ function KindToggle({
           role="radio"
           aria-checked={value === kind}
           onClick={() => onChange(kind)}
-          className={`flex items-center justify-center gap-2 whitespace-nowrap rounded-md border px-2 py-2 text-sm transition-colors ${
+          className={`flex h-9 items-center justify-center gap-2 whitespace-nowrap rounded-md border px-2 text-sm outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50 ${
             value === kind
-              ? "border-primary bg-primary/10 text-foreground"
+              ? "border-primary bg-primary/10 font-medium text-foreground"
               : "border-border text-muted-foreground hover:bg-muted/50"
           }`}
         >
@@ -288,9 +321,9 @@ function EndpointPanel({
     ?.code
   const [showPeerAdvanced, setShowPeerAdvanced] = useState(false)
   return (
-    <fieldset className="min-w-0 flex-1 space-y-3 rounded-lg border bg-card p-4">
+    <fieldset className="min-w-0 flex-1 space-y-4 rounded-md border p-3 sm:p-4">
       <legend className="sr-only">{title} endpoint</legend>
-      <div className="flex items-center gap-2 text-sm font-medium">
+      <div className="flex items-center gap-2 text-sm font-semibold">
         {kind === "local" ? (
           <HardDriveIcon className="h-4 w-4 text-muted-foreground" />
         ) : kind === "s3" ? (
@@ -315,13 +348,12 @@ function EndpointPanel({
       />
 
       {kind === "server" && (
-        <div className="space-y-1">
-          <label className="text-xs text-muted-foreground" htmlFor={`${idPrefix}-server-select`}>
+        <div className="space-y-1.5">
+          <label className={labelClass} htmlFor={`${idPrefix}-server-select`}>
             Server
           </label>
-          <select
+          <NativeSelect
             id={`${idPrefix}-server-select`}
-            className={inputClass}
             value={serverId}
             onChange={(e) => onServerChange(e.target.value)}
             required
@@ -333,7 +365,7 @@ function EndpointPanel({
                 {server.name} ({server.host})
               </option>
             ))}
-          </select>
+          </NativeSelect>
           <FieldError
             message={fieldErrors[isSource ? "serverId" : "destinationServerId"]}
           />
@@ -341,13 +373,12 @@ function EndpointPanel({
       )}
 
       {kind === "s3" && (
-        <div className="space-y-1">
-          <label className="text-xs text-muted-foreground" htmlFor={`${idPrefix}-s3-select`}>
+        <div className="space-y-1.5">
+          <label className={labelClass} htmlFor={`${idPrefix}-s3-select`}>
             S3 profile
           </label>
-          <select
+          <NativeSelect
             id={`${idPrefix}-s3-select`}
-            className={inputClass}
             value={s3ProfileId}
             onChange={(e) => onS3ProfileChange(e.target.value)}
             required
@@ -363,7 +394,7 @@ function EndpointPanel({
                 {profile.name} ({profile.bucket})
               </option>
             ))}
-          </select>
+          </NativeSelect>
           <FieldError
             message={fieldErrors[isSource ? "sourceS3ProfileId" : "destinationS3ProfileId"]}
           />
@@ -379,13 +410,12 @@ function EndpointPanel({
       )}
 
       {kind === "git" && (
-        <div className="space-y-1">
-          <label className="text-xs text-muted-foreground" htmlFor={`${idPrefix}-git-select`}>
+        <div className="space-y-1.5">
+          <label className={labelClass} htmlFor={`${idPrefix}-git-select`}>
             Git repository
           </label>
-          <select
+          <NativeSelect
             id={`${idPrefix}-git-select`}
-            className={inputClass}
             value={gitRepoId}
             onChange={(e) => onGitRepoChange(e.target.value)}
             required
@@ -399,7 +429,7 @@ function EndpointPanel({
                 {repo.name}
               </option>
             ))}
-          </select>
+          </NativeSelect>
           <FieldError message={fieldErrors.sourceGitRepoId} />
           {(gitRepos.length === 0 || gitReposQuery.isError) && (
             <EndpointListHint
@@ -416,14 +446,13 @@ function EndpointPanel({
         <div className="space-y-3">
           <div className="space-y-1">
             <label
-              className="text-xs text-muted-foreground"
+              className={labelClass}
               htmlFor={`${idPrefix}-peer-select`}
             >
               Friend
             </label>
-            <select
+            <NativeSelect
               id={`${idPrefix}-peer-select`}
-              className={inputClass}
               value={peerId || ""}
               onChange={(e) => onPeerChange(e.target.value)}
               required
@@ -438,7 +467,7 @@ function EndpointPanel({
                   {peer.quotaGb ? ` (${peer.quotaGb} GB)` : ""}
                 </option>
               ))}
-            </select>
+            </NativeSelect>
             <FieldError message={fieldErrors.destinationPeerId} />
             {selectedPeer ? (
               <PeerPresence peer={selectedPeer} className="pt-0.5" />
@@ -477,7 +506,7 @@ function EndpointPanel({
               {showPeerAdvanced ? (
                 <div className="space-y-1">
                   <label
-                    className="text-xs text-muted-foreground"
+                    className={labelClass}
                     htmlFor={`${idPrefix}-peer-folder`}
                   >
                     Folder name on {friendPossessive(friendLabel)} disk
@@ -506,13 +535,12 @@ function EndpointPanel({
       )}
 
       {isSource && kind !== "git" && (
-        <div className="space-y-1">
-          <label className="text-xs text-muted-foreground" htmlFor={`${idPrefix}-source-type`}>
+        <div className="space-y-1.5">
+          <label className={labelClass} htmlFor={`${idPrefix}-source-type`}>
             Source type
           </label>
-          <select
+          <NativeSelect
             id={`${idPrefix}-source-type`}
-            className={inputClass}
             value={sourceType}
             onChange={(e) =>
               onSourceTypeChange(e.target.value as BackupFormData["sourceType"])
@@ -528,7 +556,7 @@ function EndpointPanel({
             {kind === "local" && (
               <option value="lazybackup_instance">LazyBackup instance data</option>
             )}
-          </select>
+          </NativeSelect>
           <FieldError message={fieldErrors.sourceType} />
         </div>
       )}
@@ -536,7 +564,7 @@ function EndpointPanel({
       {isSource && sourceType === "docker_volume" && kind !== "s3" ? (
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <label className="text-xs text-muted-foreground" htmlFor={`${idPrefix}-volume`}>
+            <label className={labelClass} htmlFor={`${idPrefix}-volume`}>
               Docker volume
             </label>
             <Button
@@ -555,9 +583,8 @@ function EndpointPanel({
               <span className="ml-1">Refresh</span>
             </Button>
           </div>
-          <select
+          <NativeSelect
             id={`${idPrefix}-volume`}
-            className={inputClass}
             value={path}
             onChange={(e) => onPathChange(e.target.value)}
             required
@@ -579,7 +606,7 @@ function EndpointPanel({
                 {volume}
               </option>
             ))}
-          </select>
+          </NativeSelect>
           <FieldError message={fieldErrors[pathField]} />
           {volumesQuery.isError && (
             <Alert variant="destructive">
@@ -612,8 +639,8 @@ function EndpointPanel({
         </p>
       ) : !(isSource && sourceType === "database") &&
         (kind as SourceKind) !== "peer" ? (
-        <div className="space-y-1">
-          <label className="text-xs text-muted-foreground" htmlFor={`${idPrefix}-path`}>
+        <div className="space-y-1.5">
+          <label className={labelClass} htmlFor={`${idPrefix}-path`}>
             {kind === "local"
               ? "Path on this host"
               : kind === "s3"
@@ -1172,6 +1199,17 @@ export function BackupConfigForm({
     !encryption.isLoading &&
     Boolean(encryption.status) &&
     !encryption.status?.configured
+
+  const showExcludePatterns =
+    !isCopyMode &&
+    formData.sourceType !== "database" &&
+    formData.sourceType !== "lazybackup_instance" &&
+    formData.sourceType !== "git_repo"
+  const showCommands =
+    !isCopyMode &&
+    formData.sourceKind !== "s3" &&
+    formData.sourceKind !== "git" &&
+    formData.sourceType !== "lazybackup_instance"
 
   const fieldError = (key: string) => apiFieldErrors[key]
 
@@ -1790,13 +1828,16 @@ export function BackupConfigForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-6">
+    <form
+      onSubmit={handleSubmit}
+      className="space-y-6 [&_:is(input,select,textarea,button)]:scroll-mb-20"
+    >
       {apiError && (
         <Alert variant="destructive">
           <AlertTriangleIcon className="h-4 w-4" />
           <AlertTitle>Could not save backup</AlertTitle>
           <AlertDescription>
-            <p>{apiError}</p>
+            <p className="[overflow-wrap:anywhere]">{apiError}</p>
             {Object.keys(apiFieldErrors).length > 0 && (
               <ul className="mt-1 list-disc pl-4 text-xs">
                 {Object.entries(apiFieldErrors).map(([field, message]) => (
@@ -1821,7 +1862,7 @@ export function BackupConfigForm({
       )}
 
       <div className="space-y-2">
-        <label htmlFor="name" className="block text-sm font-medium">
+        <label htmlFor="name" className={labelClass}>
           Backup name
         </label>
         <input
@@ -1836,10 +1877,15 @@ export function BackupConfigForm({
         <FieldError message={fieldError("name")} />
       </div>
 
-      <div className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-sm font-medium">{isCopyMode ? "Copy destination" : "Transfer"}</h3>
-          {!isCopyMode && (
+      <FormSection
+        title={isCopyMode ? "Copy destination" : "Transfer"}
+        description={
+          !isCopyMode && swapUnavailableReason
+            ? `Swap unavailable: ${swapUnavailableReason}`
+            : undefined
+        }
+        action={
+          isCopyMode ? undefined : (
             <Button
               type="button"
               variant="outline"
@@ -1848,17 +1894,12 @@ export function BackupConfigForm({
               disabled={!canSwap}
               title={swapUnavailableReason || "Swap source and destination"}
             >
-              <ArrowLeftRightIcon className="h-4 w-4 mr-1" />
+              <ArrowLeftRightIcon />
               Swap
             </Button>
-          )}
-        </div>
-        {!isCopyMode && swapUnavailableReason && (
-          <p className="text-xs text-muted-foreground">
-            Swap unavailable: {swapUnavailableReason}
-          </p>
-        )}
-
+          )
+        }
+      >
         <div className="flex flex-col lg:flex-row items-stretch gap-3">
           {isCopyMode ? (
             <div className="flex min-w-0 flex-1 flex-col justify-center rounded-md border border-dashed bg-muted/30 p-4">
@@ -1906,7 +1947,7 @@ export function BackupConfigForm({
             />
           )}
 
-          <div className="flex lg:flex-col items-center justify-center shrink-0 py-1">
+          <div className="flex lg:flex-col items-center justify-center shrink-0">
             <ArrowRightIcon className="h-5 w-5 text-muted-foreground rotate-90 lg:rotate-0" />
           </div>
 
@@ -1949,348 +1990,11 @@ export function BackupConfigForm({
           />
         </div>
 
-        <p className="text-xs text-muted-foreground font-mono break-all">
+        <p className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
           {isCopyMode
             ? `Copy of "${copyOf?.name}" → ${formData.destinationPath || "choose a destination"}`
             : summary}
         </p>
-
-        {formData.sourceType === "database" && (
-          <div className="space-y-3 rounded-md border p-4">
-            <div className="flex items-center justify-between gap-2">
-              <h4 className="text-sm font-medium">Database connection</h4>
-              <LoadingButton
-                type="button"
-                variant="outline"
-                size="sm"
-                isLoading={testingDb}
-                loadingText="Testing…"
-                onClick={handleTestDatabase}
-              >
-                Test connection
-              </LoadingButton>
-            </div>
-            {formData.hasDbPassword && !formData.dbPassword.trim() && (
-              <p className="text-xs text-muted-foreground">
-                Testing uses the password stored with this backup; nothing is sent from
-                the browser.
-              </p>
-            )}
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label className="text-xs text-muted-foreground" htmlFor="db-engine">
-                  Engine
-                </label>
-                <select
-                  id="db-engine"
-                  className={inputClass}
-                  value={formData.dbEngine}
-                  onChange={(e) =>
-                    updateField(
-                      "dbEngine",
-                      e.target.value as "postgres" | "mysql" | "mariadb" | "sqlite"
-                    )
-                  }
-                  aria-invalid={Boolean(fieldError("dbEngine"))}
-                >
-                  <option value="postgres">PostgreSQL</option>
-                  <option value="mysql">MySQL</option>
-                  <option value="mariadb">MariaDB</option>
-                  <option value="sqlite">SQLite</option>
-                </select>
-                <FieldError message={fieldError("dbEngine")} />
-              </div>
-              {formData.dbEngine !== "sqlite" && (
-              <>
-              <div className="space-y-1">
-                <label className="text-xs text-muted-foreground" htmlFor="db-client">
-                  Client
-                </label>
-                <select
-                  id="db-client"
-                  className={inputClass}
-                  value={formData.dbClient}
-                  onChange={(e) =>
-                    updateField("dbClient", e.target.value as "native" | "docker")
-                  }
-                  aria-invalid={Boolean(fieldError("dbClient"))}
-                >
-                  <option value="native">Native (pg_dump / mysqldump on host)</option>
-                  <option value="docker">Docker exec (into container)</option>
-                </select>
-                <FieldError message={fieldError("dbClient")} />
-              </div>
-              {formData.dbClient === "docker" && (
-                <div className="space-y-2 sm:col-span-2">
-                  {showDbContainerPicker ? (
-                    <>
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          className="text-xs text-muted-foreground"
-                          htmlFor="db-container"
-                        >
-                          Container
-                        </label>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 px-2"
-                          disabled={
-                            (formData.sourceKind === "server" && !formData.serverId) ||
-                            activeContainersQuery.isFetching ||
-                            fillingContainerHints
-                          }
-                          onClick={() => activeContainersQuery.refetch()}
-                        >
-                          {activeContainersQuery.isFetching ? (
-                            <Loader2Icon className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <RefreshCwIcon className="h-3.5 w-3.5" />
-                          )}
-                          <span className="ml-1">Refresh</span>
-                        </Button>
-                      </div>
-                      <select
-                        id="db-container"
-                        className={inputClass}
-                        value={formData.dbContainer}
-                        onChange={(e) => {
-                          const name = e.target.value
-                          if (!name) {
-                            updateField("dbContainer", "")
-                            return
-                          }
-                          void applyContainerDbHints(name)
-                        }}
-                        required
-                        disabled={
-                          (formData.sourceKind === "server" && !formData.serverId) ||
-                          activeContainersQuery.isLoading ||
-                          fillingContainerHints
-                        }
-                        aria-invalid={Boolean(fieldError("dbContainer"))}
-                      >
-                        <option value="">
-                          {formData.sourceKind === "server" && !formData.serverId
-                            ? "Select a server first"
-                            : activeContainersQuery.isLoading
-                              ? "Loading containers…"
-                              : fillingContainerHints
-                                ? "Reading container…"
-                                : "Select a container"}
-                        </option>
-                        {formData.dbContainer &&
-                          activeContainersQuery.data &&
-                          !activeContainersQuery.data.includes(formData.dbContainer) && (
-                            <option value={formData.dbContainer}>
-                              {formData.dbContainer} (current)
-                            </option>
-                          )}
-                        {(activeContainersQuery.data || []).map((name) => (
-                          <option key={name} value={name}>
-                            {name}
-                          </option>
-                        ))}
-                      </select>
-                      {activeContainersQuery.isError && (
-                        <Alert variant="destructive">
-                          <AlertTriangleIcon className="h-4 w-4" />
-                          <AlertTitle>
-                            {containersErrorCode === "docker_cli_missing"
-                              ? "Docker is not available in this instance"
-                              : "Could not list containers"}
-                          </AlertTitle>
-                          <AlertDescription>
-                            {containersErrorCode === "docker_cli_missing"
-                              ? "LazyBackup needs the Docker CLI to list local containers, and the official image ships without it. Use the native client instead, add this host as a Server over SSH, or run the image with the Docker CLI and /var/run/docker.sock."
-                              : activeContainersQuery.error instanceof Error
-                                ? activeContainersQuery.error.message
-                                : "Failed to load Docker containers"}
-                          </AlertDescription>
-                        </Alert>
-                      )}
-                      <p className="text-xs text-muted-foreground">
-                        Selecting a container fills empty connection fields from its env
-                        when possible. Existing values are kept; Undo is offered.
-                      </p>
-                    </>
-                  ) : (
-                    <>
-                      <label
-                        className="text-xs text-muted-foreground"
-                        htmlFor="db-container"
-                      >
-                        Container name
-                      </label>
-                      <input
-                        id="db-container"
-                        type="text"
-                        className={inputClass}
-                        value={formData.dbContainer}
-                        onChange={(e) => updateField("dbContainer", e.target.value)}
-                        placeholder="postgres"
-                        required
-                        aria-invalid={Boolean(fieldError("dbContainer"))}
-                      />
-                    </>
-                  )}
-                  <FieldError message={fieldError("dbContainer")} />
-                </div>
-              )}
-              </>
-              )}
-              {formData.dbEngine !== "sqlite" && (
-                <>
-                  <div className="space-y-1">
-                    <label className="text-xs text-muted-foreground" htmlFor="db-host">
-                      Host
-                    </label>
-                    <input
-                      id="db-host"
-                      type="text"
-                      className={inputClass}
-                      value={formData.dbHost}
-                      onChange={(e) => updateField("dbHost", e.target.value)}
-                      placeholder="127.0.0.1"
-                      aria-invalid={Boolean(fieldError("dbHost"))}
-                    />
-                    <FieldError message={fieldError("dbHost")} />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-xs text-muted-foreground" htmlFor="db-port">
-                      Port (optional)
-                    </label>
-                    <input
-                      id="db-port"
-                      type="number"
-                      min={1}
-                      max={65535}
-                      className={`${inputClass} sm:w-32`}
-                      value={formData.dbPort}
-                      onChange={(e) => updateField("dbPort", e.target.value)}
-                      placeholder={formData.dbEngine === "postgres" ? "5432" : "3306"}
-                      aria-invalid={Boolean(fieldError("dbPort"))}
-                    />
-                    <FieldError message={fieldError("dbPort")} />
-                  </div>
-                  {formData.dbClient === "docker" && (
-                    <p className="text-xs text-muted-foreground sm:col-span-2">
-                      Host is the address as seen from inside the container. Leave
-                      127.0.0.1 when dumping from the database container itself; use a
-                      docker-network hostname or VPS private IP when the tools talk to a
-                      DB elsewhere.
-                    </p>
-                  )}
-                </>
-              )}
-              <div className="space-y-1 sm:col-span-2">
-                <label className="text-xs text-muted-foreground" htmlFor="db-name">
-                  {formData.dbEngine === "sqlite" ? "SQLite file path" : "Database name"}
-                </label>
-                <input
-                  id="db-name"
-                  type="text"
-                  className={inputClass}
-                  value={formData.sourcePath}
-                  onChange={(e) => updateField("sourcePath", e.target.value)}
-                  placeholder={formData.dbEngine === "sqlite" ? "/var/lib/app/data.db" : "app"}
-                  required
-                  spellCheck={false}
-                  aria-invalid={Boolean(fieldError("sourcePath"))}
-                />
-                <FieldError message={fieldError("sourcePath")} />
-              </div>
-              {formData.dbEngine !== "sqlite" && (
-              <>
-              <div className="space-y-1">
-                <label className="text-xs text-muted-foreground" htmlFor="db-user">
-                  User
-                </label>
-                <input
-                  id="db-user"
-                  type="text"
-                  className={inputClass}
-                  value={formData.dbUser}
-                  onChange={(e) => updateField("dbUser", e.target.value)}
-                  required
-                  autoComplete="off"
-                  aria-invalid={Boolean(fieldError("dbUser"))}
-                />
-                <FieldError message={fieldError("dbUser")} />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs text-muted-foreground" htmlFor="db-password">
-                  Password
-                </label>
-                <div className="relative">
-                  <input
-                    id="db-password"
-                    type={showDbPassword ? "text" : "password"}
-                    className={`${inputClass} pr-16`}
-                    value={formData.dbPassword}
-                    onChange={(e) => updateField("dbPassword", e.target.value)}
-                    placeholder={
-                      formData.hasDbPassword ? "Leave blank to keep existing" : undefined
-                    }
-                    autoComplete="new-password"
-                  />
-                  <button
-                    type="button"
-                    className="absolute inset-y-0 right-2 text-xs text-muted-foreground underline underline-offset-2"
-                    onClick={() => setShowDbPassword((value) => !value)}
-                    aria-pressed={showDbPassword}
-                  >
-                    {showDbPassword ? "Hide" : "Show"}
-                  </button>
-                </div>
-                {formData.hasDbPassword && (
-                  <p className="text-xs text-muted-foreground">
-                    A password is stored. Leave blank to keep it.
-                  </p>
-                )}
-                <FieldError message={fieldError("dbPassword")} />
-              </div>
-              </>
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {formData.dbEngine === "sqlite"
-                ? "Copies the SQLite file (sqlite3 .backup when available) and gzips it to .sqlite.gz. Native only."
-                : `Dumps a logical .sql.gz via ${
-                    formData.dbEngine === "postgres" ? "pg_dump" : "mysqldump"
-                  }${
-                    formData.dbClient === "docker"
-                      ? " inside the container"
-                      : " on the source host"
-                  }. Prefer this over Docker volume backups for live databases.`}
-            </p>
-            {formData.sourceKind === "local" &&
-              formData.dbEngine !== "sqlite" &&
-              formData.dbClient === "native" && (
-                <Alert className="border-amber-500/40 bg-amber-500/10">
-                  <AlertTriangleIcon className="h-4 w-4" />
-                  <AlertTitle>The official image has no pg_dump or mysqldump</AlertTitle>
-                  <AlertDescription>
-                    A native dump on this host only works if LazyBackup runs
-                    from source or a custom image with the client installed. If
-                    the database runs on the same machine, add that machine as
-                    a{" "}
-                    <Link
-                      href="/servers/new"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="underline underline-offset-2"
-                    >
-                      Server over SSH
-                    </Link>{" "}
-                    (its LAN IP or 172.17.0.1, not localhost, which is the
-                    container) and pick it as the source.
-                  </AlertDescription>
-                </Alert>
-              )}
-          </div>
-        )}
 
         {formData.destinationKind === "local" && (
           <p className="text-xs text-muted-foreground">
@@ -2298,20 +2002,22 @@ export function BackupConfigForm({
             {storageRootLoaded ? (
               <>
                 {" "}
-                under <code>{storageRoot}</code>
+                under <code className="[overflow-wrap:anywhere]">{storageRoot}</code>
               </>
             ) : null}
             {autoSuggestDestination ? " (suggested automatically until you edit it)" : ""}.
           </p>
         )}
         {localDestinationOutsideRoot && (
-          <Alert>
+          <Alert variant="warning">
             <AlertTriangleIcon className="h-4 w-4" />
             <AlertTitle>Local destination is outside the storage root</AlertTitle>
             <AlertDescription>
-              This path is not under <code>{storageRoot}</code>. The backup will fail at
-              run time unless <code>ALLOW_ARBITRARY_LOCAL_PATHS=true</code> is set on the
-              server.
+              <p>
+                This path is not under <code className="[overflow-wrap:anywhere]">{storageRoot}</code>. The backup will fail at
+                run time unless <code className="[overflow-wrap:anywhere]">ALLOW_ARBITRARY_LOCAL_PATHS=true</code> is set on the
+                server.
+              </p>
             </AlertDescription>
           </Alert>
         )}
@@ -2356,17 +2062,19 @@ export function BackupConfigForm({
         )}
 
         {formData.destinationKind === "peer" && peerNeedsEncryptionKey && (
-          <Alert>
+          <Alert variant="warning">
             <AlertTriangleIcon className="h-4 w-4" />
             <AlertTitle>Encryption key required</AlertTitle>
             <AlertDescription>
-              Encryption is required for friend backups. Set up a key first.{" "}
-              <Link
-                href="/settings?tab=encryption"
-                className="underline underline-offset-2"
-              >
-                Settings → Encryption
-              </Link>
+              <p>
+                Encryption is required for friend backups. Set up a key first.{" "}
+                <Link
+                  href="/settings?tab=encryption"
+                  className="underline underline-offset-2"
+                >
+                  Settings → Encryption
+                </Link>
+              </p>
             </AlertDescription>
           </Alert>
         )}
@@ -2374,18 +2082,20 @@ export function BackupConfigForm({
         {formData.destinationKind === "peer" &&
           !peerNeedsEncryptionKey &&
           encryptionQuery.status?.needsExportAck && (
-            <Alert className="border-amber-500/40 bg-amber-500/10">
+            <Alert variant="warning">
               <AlertTriangleIcon className="h-4 w-4" />
               <AlertTitle>Back up your encryption key</AlertTitle>
               <AlertDescription>
-                Without an offline copy of the key, you can&apos;t restore these
-                backups.{" "}
-                <Link
-                  href="/settings?tab=encryption"
-                  className="underline underline-offset-2"
-                >
-                  Export it in Settings → Encryption
-                </Link>
+                <p>
+                  Without an offline copy of the key, you can&apos;t restore these
+                  backups.{" "}
+                  <Link
+                    href="/settings?tab=encryption"
+                    className="underline underline-offset-2"
+                  >
+                    Export it in Settings → Encryption
+                  </Link>
+                </p>
               </AlertDescription>
             </Alert>
           )}
@@ -2395,48 +2105,391 @@ export function BackupConfigForm({
             <AlertTriangleIcon className="h-4 w-4" />
             <AlertTitle>Destination already in use</AlertTitle>
             <AlertDescription>
-              Backup &quot;{destinationConflict.name}&quot; already uses{" "}
-              <code>{destinationConflictPath || "this destination"}</code>.
+              <p>
+                Backup &quot;{destinationConflict.name}&quot; already uses{" "}
+                <code className="[overflow-wrap:anywhere]">{destinationConflictPath || "this destination"}</code>.
+              </p>
             </AlertDescription>
           </Alert>
         )}
         {!destinationConflict && destinationOverlaps.length > 0 && (
-          <Alert>
+          <Alert variant="warning">
             <AlertTriangleIcon className="h-4 w-4" />
             <AlertTitle>Overlapping destination</AlertTitle>
             <AlertDescription>
-              Nested under or contains:{" "}
-              {destinationOverlaps.map((o) => o.name).join(", ")}. Exact duplicates are blocked;
-              nested paths are allowed but can fight over the same files.
+              <p>
+                Nested under or contains:{" "}
+                {destinationOverlaps.map((o) => o.name).join(", ")}. Exact duplicates are blocked;
+                nested paths are allowed but can fight over the same files.
+              </p>
             </AlertDescription>
           </Alert>
         )}
-      </div>
 
-      <div className="space-y-4 border-t pt-4">
         {passwordOnlyTransferServers.length > 0 && (
-          <Alert>
+          <Alert variant="warning">
             <AlertTriangleIcon className="h-4 w-4" />
             <AlertTitle>SSH key required for this backup</AlertTitle>
             <AlertDescription>
-              Backups that move data through a server need SSH key authentication on{" "}
-              {passwordOnlyTransferServers.map((server, index) => (
-                <span key={server.id}>
-                  {index > 0 ? " and " : ""}
-                  <Link
-                    href={`/servers/${server.id}`}
-                    className="underline underline-offset-2"
-                  >
-                    {server.name}
-                  </Link>
-                </span>
-              ))}. Password-only servers can still be tested and browsed. Open
-              the server and use &quot;Switch to SSH key&quot; to install a key
-              with the saved password.
+              <p>
+                Backups that move data through a server need SSH key authentication on{" "}
+                {passwordOnlyTransferServers.map((server, index) => (
+                  <span key={server.id}>
+                    {index > 0 ? " and " : ""}
+                    <Link
+                      href={`/servers/${server.id}`}
+                      className="underline underline-offset-2"
+                    >
+                      {server.name}
+                    </Link>
+                  </span>
+                ))}. Password-only servers can still be tested and browsed. Open
+                the server and use &quot;Switch to SSH key&quot; to install a key
+                with the saved password.
+              </p>
             </AlertDescription>
           </Alert>
         )}
+      </FormSection>
 
+      {formData.sourceType === "database" && (
+        <FormSection
+          title="Database connection"
+          action={
+            <LoadingButton
+              type="button"
+              variant="outline"
+              size="sm"
+              isLoading={testingDb}
+              loadingText="Testing…"
+              onClick={handleTestDatabase}
+            >
+              Test connection
+            </LoadingButton>
+          }
+        >
+          {formData.hasDbPassword && !formData.dbPassword.trim() && (
+            <p className="text-xs text-muted-foreground">
+              Testing uses the password stored with this backup; nothing is sent from
+              the browser.
+            </p>
+          )}
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label className={labelClass} htmlFor="db-engine">
+                Engine
+              </label>
+              <NativeSelect
+                id="db-engine"
+                value={formData.dbEngine}
+                onChange={(e) =>
+                  updateField(
+                    "dbEngine",
+                    e.target.value as "postgres" | "mysql" | "mariadb" | "sqlite"
+                  )
+                }
+                aria-invalid={Boolean(fieldError("dbEngine"))}
+              >
+                <option value="postgres">PostgreSQL</option>
+                <option value="mysql">MySQL</option>
+                <option value="mariadb">MariaDB</option>
+                <option value="sqlite">SQLite</option>
+              </NativeSelect>
+              <FieldError message={fieldError("dbEngine")} />
+            </div>
+            {formData.dbEngine !== "sqlite" && (
+            <>
+            <div className="space-y-1">
+              <label className={labelClass} htmlFor="db-client">
+                Client
+              </label>
+              <NativeSelect
+                id="db-client"
+                value={formData.dbClient}
+                onChange={(e) =>
+                  updateField("dbClient", e.target.value as "native" | "docker")
+                }
+                aria-invalid={Boolean(fieldError("dbClient"))}
+              >
+                <option value="native">Native (pg_dump / mysqldump on host)</option>
+                <option value="docker">Docker exec (into container)</option>
+              </NativeSelect>
+              <FieldError message={fieldError("dbClient")} />
+            </div>
+            {formData.dbClient === "docker" && (
+              <div className="space-y-2 sm:col-span-2">
+                {showDbContainerPicker ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        className={labelClass}
+                        htmlFor="db-container"
+                      >
+                        Container
+                      </label>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2"
+                        disabled={
+                          (formData.sourceKind === "server" && !formData.serverId) ||
+                          activeContainersQuery.isFetching ||
+                          fillingContainerHints
+                        }
+                        onClick={() => activeContainersQuery.refetch()}
+                      >
+                        {activeContainersQuery.isFetching ? (
+                          <Loader2Icon className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCwIcon className="h-3.5 w-3.5" />
+                        )}
+                        <span className="ml-1">Refresh</span>
+                      </Button>
+                    </div>
+                    <NativeSelect
+                      id="db-container"
+                      value={formData.dbContainer}
+                      onChange={(e) => {
+                        const name = e.target.value
+                        if (!name) {
+                          updateField("dbContainer", "")
+                          return
+                        }
+                        void applyContainerDbHints(name)
+                      }}
+                      required
+                      disabled={
+                        (formData.sourceKind === "server" && !formData.serverId) ||
+                        activeContainersQuery.isLoading ||
+                        fillingContainerHints
+                      }
+                      aria-invalid={Boolean(fieldError("dbContainer"))}
+                    >
+                      <option value="">
+                        {formData.sourceKind === "server" && !formData.serverId
+                          ? "Select a server first"
+                          : activeContainersQuery.isLoading
+                            ? "Loading containers…"
+                            : fillingContainerHints
+                              ? "Reading container…"
+                              : "Select a container"}
+                      </option>
+                      {formData.dbContainer &&
+                        activeContainersQuery.data &&
+                        !activeContainersQuery.data.includes(formData.dbContainer) && (
+                          <option value={formData.dbContainer}>
+                            {formData.dbContainer} (current)
+                          </option>
+                        )}
+                      {(activeContainersQuery.data || []).map((name) => (
+                        <option key={name} value={name}>
+                          {name}
+                        </option>
+                      ))}
+                    </NativeSelect>
+                    {activeContainersQuery.isError && (
+                      <Alert variant="destructive">
+                        <AlertTriangleIcon className="h-4 w-4" />
+                        <AlertTitle>
+                          {containersErrorCode === "docker_cli_missing"
+                            ? "Docker is not available in this instance"
+                            : "Could not list containers"}
+                        </AlertTitle>
+                        <AlertDescription>
+                          {containersErrorCode === "docker_cli_missing"
+                            ? "LazyBackup needs the Docker CLI to list local containers, and the official image ships without it. Use the native client instead, add this host as a Server over SSH, or run the image with the Docker CLI and /var/run/docker.sock."
+                            : activeContainersQuery.error instanceof Error
+                              ? activeContainersQuery.error.message
+                              : "Failed to load Docker containers"}
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                    <p className="text-xs text-muted-foreground">
+                      Selecting a container fills empty connection fields from its env
+                      when possible. Existing values are kept; Undo is offered.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <label
+                      className={labelClass}
+                      htmlFor="db-container"
+                    >
+                      Container name
+                    </label>
+                    <input
+                      id="db-container"
+                      type="text"
+                      className={inputClass}
+                      value={formData.dbContainer}
+                      onChange={(e) => updateField("dbContainer", e.target.value)}
+                      placeholder="postgres"
+                      required
+                      aria-invalid={Boolean(fieldError("dbContainer"))}
+                    />
+                  </>
+                )}
+                <FieldError message={fieldError("dbContainer")} />
+              </div>
+            )}
+            </>
+            )}
+            {formData.dbEngine !== "sqlite" && (
+              <>
+                <div className="space-y-1">
+                  <label className={labelClass} htmlFor="db-host">
+                    Host
+                  </label>
+                  <input
+                    id="db-host"
+                    type="text"
+                    className={inputClass}
+                    value={formData.dbHost}
+                    onChange={(e) => updateField("dbHost", e.target.value)}
+                    placeholder="127.0.0.1"
+                    aria-invalid={Boolean(fieldError("dbHost"))}
+                  />
+                  <FieldError message={fieldError("dbHost")} />
+                </div>
+                <div className="space-y-1">
+                  <label className={labelClass} htmlFor="db-port">
+                    Port (optional)
+                  </label>
+                  <input
+                    id="db-port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    className={cn(inputClass, "w-32")}
+                    value={formData.dbPort}
+                    onChange={(e) => updateField("dbPort", e.target.value)}
+                    placeholder={formData.dbEngine === "postgres" ? "5432" : "3306"}
+                    aria-invalid={Boolean(fieldError("dbPort"))}
+                  />
+                  <FieldError message={fieldError("dbPort")} />
+                </div>
+                {formData.dbClient === "docker" && (
+                  <p className="text-xs text-muted-foreground sm:col-span-2">
+                    Host is the address as seen from inside the container. Leave
+                    127.0.0.1 when dumping from the database container itself; use a
+                    docker-network hostname or VPS private IP when the tools talk to a
+                    DB elsewhere.
+                  </p>
+                )}
+              </>
+            )}
+            <div className="space-y-1 sm:col-span-2">
+              <label className={labelClass} htmlFor="db-name">
+                {formData.dbEngine === "sqlite" ? "SQLite file path" : "Database name"}
+              </label>
+              <input
+                id="db-name"
+                type="text"
+                className={inputClass}
+                value={formData.sourcePath}
+                onChange={(e) => updateField("sourcePath", e.target.value)}
+                placeholder={formData.dbEngine === "sqlite" ? "/var/lib/app/data.db" : "app"}
+                required
+                spellCheck={false}
+                aria-invalid={Boolean(fieldError("sourcePath"))}
+              />
+              <FieldError message={fieldError("sourcePath")} />
+            </div>
+            {formData.dbEngine !== "sqlite" && (
+            <>
+            <div className="space-y-1">
+              <label className={labelClass} htmlFor="db-user">
+                User
+              </label>
+              <input
+                id="db-user"
+                type="text"
+                className={inputClass}
+                value={formData.dbUser}
+                onChange={(e) => updateField("dbUser", e.target.value)}
+                required
+                autoComplete="off"
+                aria-invalid={Boolean(fieldError("dbUser"))}
+              />
+              <FieldError message={fieldError("dbUser")} />
+            </div>
+            <div className="space-y-1">
+              <label className={labelClass} htmlFor="db-password">
+                Password
+              </label>
+              <div className="relative">
+                <input
+                  id="db-password"
+                  type={showDbPassword ? "text" : "password"}
+                  className={cn(inputClass, "pr-16")}
+                  value={formData.dbPassword}
+                  onChange={(e) => updateField("dbPassword", e.target.value)}
+                  placeholder={
+                    formData.hasDbPassword ? "Leave blank to keep existing" : undefined
+                  }
+                  autoComplete="new-password"
+                />
+                <button
+                  type="button"
+                  className="absolute inset-y-0 right-1 px-2 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
+                  onClick={() => setShowDbPassword((value) => !value)}
+                  aria-pressed={showDbPassword}
+                >
+                  {showDbPassword ? "Hide" : "Show"}
+                </button>
+              </div>
+              {formData.hasDbPassword && (
+                <p className="text-xs text-muted-foreground">
+                  A password is stored. Leave blank to keep it.
+                </p>
+              )}
+              <FieldError message={fieldError("dbPassword")} />
+            </div>
+            </>
+            )}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {formData.dbEngine === "sqlite"
+              ? "Copies the SQLite file (sqlite3 .backup when available) and gzips it to .sqlite.gz. Native only."
+              : `Dumps a logical .sql.gz via ${
+                  formData.dbEngine === "postgres" ? "pg_dump" : "mysqldump"
+                }${
+                  formData.dbClient === "docker"
+                    ? " inside the container"
+                    : " on the source host"
+                }. Prefer this over Docker volume backups for live databases.`}
+          </p>
+          {formData.sourceKind === "local" &&
+            formData.dbEngine !== "sqlite" &&
+            formData.dbClient === "native" && (
+              <Alert variant="warning">
+                <AlertTriangleIcon className="h-4 w-4" />
+                <AlertTitle>The official image has no pg_dump or mysqldump</AlertTitle>
+                <AlertDescription>
+                  <p>
+                    A native dump on this host only works if LazyBackup runs
+                    from source or a custom image with the client installed. If
+                    the database runs on the same machine, add that machine as
+                    a{" "}
+                    <Link
+                      href="/servers/new"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline underline-offset-2"
+                    >
+                      Server over SSH
+                    </Link>{" "}
+                    (its LAN IP or 172.17.0.1, not localhost, which is the
+                    container) and pick it as the source.
+                  </p>
+                </AlertDescription>
+              </Alert>
+            )}
+        </FormSection>
+      )}
+
+      <FormSection title="Schedule">
         {isCopyMode ? (
           <div className="rounded-md border border-dashed bg-muted/30 p-3 text-sm">
             <p className="font-medium">Runs after every successful run of {copyOf?.name}</p>
@@ -2447,10 +2500,10 @@ export function BackupConfigForm({
           </div>
         ) : (
         <div className="space-y-2">
-          <label htmlFor="schedule" className="block text-sm font-medium">
+          <label htmlFor="schedule" className={labelClass}>
             Schedule (cron)
           </label>
-          <div className="flex flex-wrap gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
             {cronPresets().map((preset) => {
               const active = formData.schedule.trim() === preset.expression
               return (
@@ -2459,8 +2512,8 @@ export function BackupConfigForm({
                   type="button"
                   className={
                     active
-                      ? "rounded-md border border-primary bg-primary/10 px-2.5 py-1 text-xs font-medium"
-                      : "rounded-md border px-2.5 py-1 text-xs text-muted-foreground hover:bg-accent"
+                      ? "min-h-9 rounded-md border border-primary bg-primary/10 px-1 py-1 text-xs font-medium max-sm:tracking-tight sm:min-h-8 sm:px-2.5"
+                      : "min-h-9 rounded-md border px-1 py-1 text-xs text-muted-foreground hover:bg-accent max-sm:tracking-tight sm:min-h-8 sm:px-2.5"
                   }
                   onClick={() => updateField("schedule", preset.expression)}
                 >
@@ -2489,7 +2542,7 @@ export function BackupConfigForm({
             </p>
           ) : (
             scheduleLabel !== formData.schedule.trim() && (
-              <p className="text-xs text-muted-foreground">{scheduleLabel}</p>
+              <p className="text-xs font-medium">{scheduleLabel}</p>
             )
           )}
           <p className="text-xs text-muted-foreground">
@@ -2518,20 +2571,42 @@ export function BackupConfigForm({
         </div>
         )}
 
-        {!isCopyMode &&
-          formData.sourceType !== "database" &&
-          formData.sourceType !== "lazybackup_instance" &&
-          formData.sourceType !== "git_repo" && (
+        <div className="flex items-start">
+          <input
+            id="enabled"
+            type="checkbox"
+            className={checkClass}
+            checked={formData.enabled}
+            onChange={(e) => updateField("enabled", e.target.checked)}
+          />
+          <label htmlFor="enabled" className="ml-2.5 block min-w-0 text-sm font-medium">
+            Enable this backup
+          </label>
+        </div>
+      </FormSection>
+
+      {(showExcludePatterns || showCommands) && (
+      <FormSection
+        title={
+          !showCommands
+            ? "Exclusions"
+            : showExcludePatterns
+              ? "Exclusions and commands"
+              : "Commands"
+        }
+        description="Optional. One per line."
+      >
+        {showExcludePatterns && (
           <div className="space-y-2">
-            <label htmlFor="excludePatterns" className="block text-sm font-medium">
+            <label htmlFor="excludePatterns" className={labelClass}>
               Exclude patterns
             </label>
             <textarea
               id="excludePatterns"
-              className={inputClass}
+              className={textareaClassName}
               value={formData.excludePatterns}
               onChange={(e) => updateField("excludePatterns", e.target.value)}
-              rows={3}
+              rows={2}
               placeholder={"*.log\nnode_modules/\n.tmp"}
               spellCheck={false}
               aria-invalid={Boolean(fieldError("excludePatterns"))}
@@ -2540,20 +2615,17 @@ export function BackupConfigForm({
           </div>
         )}
 
-        {!isCopyMode &&
-          formData.sourceKind !== "s3" &&
-          formData.sourceKind !== "git" &&
-          formData.sourceType !== "lazybackup_instance" && (
+        {showCommands && (
           <div className="space-y-2">
-            <label htmlFor="preBackupCommands" className="block text-sm font-medium">
+            <label htmlFor="preBackupCommands" className={labelClass}>
               Pre-backup commands
             </label>
             <textarea
               id="preBackupCommands"
-              className={inputClass}
+              className={textareaClassName}
               value={formData.preBackupCommands}
               onChange={(e) => updateField("preBackupCommands", e.target.value)}
-              rows={3}
+              rows={2}
               placeholder={
                 formData.sourceKind === "local"
                   ? "Commands run on this host before transfer"
@@ -2571,20 +2643,17 @@ export function BackupConfigForm({
           </div>
         )}
 
-        {!isCopyMode &&
-          formData.sourceKind !== "s3" &&
-          formData.sourceKind !== "git" &&
-          formData.sourceType !== "lazybackup_instance" && (
+        {showCommands && (
           <div className="space-y-2">
-            <label htmlFor="postBackupCommands" className="block text-sm font-medium">
+            <label htmlFor="postBackupCommands" className={labelClass}>
               Post-backup commands
             </label>
             <textarea
               id="postBackupCommands"
-              className={inputClass}
+              className={textareaClassName}
               value={formData.postBackupCommands}
               onChange={(e) => updateField("postBackupCommands", e.target.value)}
-              rows={3}
+              rows={2}
               placeholder={
                 formData.sourceKind === "local"
                   ? "Commands run on this host after a successful run"
@@ -2594,34 +2663,25 @@ export function BackupConfigForm({
               aria-invalid={Boolean(fieldError("postBackupCommands"))}
             />
             <p className="text-xs text-muted-foreground">
-              Runs only after the artifact landed and retention finished, on the
-              same host as the pre-backup commands. A non-zero exit is logged
-              (<code>Post-backup command failed …</code>) but never fails the
-              backup. Environment:{" "}
-              <code className="break-all">
-                LB_BACKUP_ID LB_BACKUP_NAME LB_HISTORY_ID LB_STATUS LB_ARTIFACT
-                LB_ERROR
-              </code>{" "}
-              (LB_STATUS=success, LB_ERROR empty).
+              Runs on the same host once the artifact landed and retention finished. A
+              non-zero exit is logged (<code>Post-backup command failed …</code>) but
+              never fails the backup.
             </p>
             <FieldError message={fieldError("postBackupCommands")} />
           </div>
         )}
 
-        {!isCopyMode &&
-          formData.sourceKind !== "s3" &&
-          formData.sourceKind !== "git" &&
-          formData.sourceType !== "lazybackup_instance" && (
+        {showCommands && (
           <div className="space-y-2">
-            <label htmlFor="onFailureCommands" className="block text-sm font-medium">
+            <label htmlFor="onFailureCommands" className={labelClass}>
               On-failure commands
             </label>
             <textarea
               id="onFailureCommands"
-              className={inputClass}
+              className={textareaClassName}
               value={formData.onFailureCommands}
               onChange={(e) => updateField("onFailureCommands", e.target.value)}
-              rows={3}
+              rows={2}
               placeholder={
                 formData.sourceKind === "local"
                   ? "Commands run on this host when a run fails"
@@ -2631,23 +2691,28 @@ export function BackupConfigForm({
               aria-invalid={Boolean(fieldError("onFailureCommands"))}
             />
             <p className="text-xs text-muted-foreground">
-              Runs when a run fails, on the same host as the pre-backup
-              commands. A run you cancel from History is deliberate and skips
-              these; a run stopped by its time limit still runs them. Output
-              goes to the failed run&apos;s log. Same{" "}
-              <code className="break-all">
-                LB_BACKUP_ID LB_BACKUP_NAME LB_HISTORY_ID LB_STATUS LB_ARTIFACT
-                LB_ERROR
-              </code>{" "}
-              environment (LB_STATUS=failed, LB_ERROR=one-line failure).
+              Runs on the same host when a run fails or hits its time limit, but not
+              when you cancel it from History. Output goes to the failed run&apos;s log.
             </p>
             <FieldError message={fieldError("onFailureCommands")} />
           </div>
         )}
 
-        {formData.sourceType === "lazybackup_instance" && (
+        {showCommands && (
+          <p className="text-xs text-muted-foreground">
+            Post-backup and on-failure commands get{" "}
+            <code>LB_BACKUP_ID LB_BACKUP_NAME LB_HISTORY_ID LB_ARTIFACT</code>,{" "}
+            <code>LB_STATUS</code> (success or failed) and <code>LB_ERROR</code> (empty,
+            or a one-line failure).
+          </p>
+        )}
+      </FormSection>
+      )}
+
+      {formData.sourceType === "lazybackup_instance" && (
+      <FormSection title="Archive protection">
           <div className="space-y-2">
-            <label htmlFor="instanceBackupPassphrase" className="block text-sm font-medium">
+            <label htmlFor="instanceBackupPassphrase" className={labelClass}>
               Archive passphrase{" "}
               {instanceDestinationNeedsPassphrase ? "(required for this destination)" : "(optional)"}
             </label>
@@ -2655,7 +2720,7 @@ export function BackupConfigForm({
               <input
                 id="instanceBackupPassphrase"
                 type={showPassphrase ? "text" : "password"}
-                className={`${inputClass} pr-16`}
+                className={cn(inputClass, "pr-16")}
                 value={formData.instanceBackupPassphrase}
                 onChange={(e) => updateField("instanceBackupPassphrase", e.target.value)}
                 placeholder={
@@ -2677,7 +2742,7 @@ export function BackupConfigForm({
               />
               <button
                 type="button"
-                className="absolute inset-y-0 right-2 text-xs text-muted-foreground underline underline-offset-2"
+                className="absolute inset-y-0 right-1 px-2 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
                 onClick={() => setShowPassphrase((value) => !value)}
                 aria-pressed={showPassphrase}
               >
@@ -2697,7 +2762,7 @@ export function BackupConfigForm({
               <div className="space-y-1">
                 <label
                   htmlFor="instanceBackupPassphraseConfirm"
-                  className="block text-sm font-medium"
+                  className={labelClass}
                 >
                   Confirm passphrase
                 </label>
@@ -2726,42 +2791,31 @@ export function BackupConfigForm({
               password manager.
             </p>
           </div>
-        )}
+      </FormSection>
+      )}
 
-        <div className="flex items-center">
-          <input
-            id="enabled"
-            type="checkbox"
-            className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
-            checked={formData.enabled}
-            onChange={(e) => updateField("enabled", e.target.checked)}
-          />
-          <label htmlFor="enabled" className="ml-2 block text-sm">
-            Enable this backup
-          </label>
-        </div>
-
+      <FormSection title="Storage">
         {formData.sourceType !== "lazybackup_instance" && (
         <div className="space-y-1">
           <div className="flex items-start">
             <input
               id="enableEncryption"
               type="checkbox"
-              className="mt-1 h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
+              className={checkClass}
               checked={formData.enableEncryption || encryptionForcedOn}
               disabled={encryptionForcedOn}
               onChange={(e) => updateField("enableEncryption", e.target.checked)}
             />
-            <label htmlFor="enableEncryption" className="ml-2 block text-sm">
+            <label htmlFor="enableEncryption" className="ml-2.5 block min-w-0 text-sm font-medium">
               Encrypt before storing (age)
-              <span className="block text-xs text-muted-foreground">
+              <span className="block mt-0.5 text-xs font-normal text-muted-foreground">
                 Destination only sees ciphertext. Always on for Bro destinations. Path
                 backups become a single <code>.tar.gz.age</code> archive.
               </span>
             </label>
           </div>
           {encryptionNeedsKey && (
-            <p className="pl-6 text-xs text-destructive" role="alert">
+            <p className="pl-6.5 text-xs text-destructive" role="alert">
               No active age key is configured, so this backup will fail at run time.{" "}
               <Link href="/settings?tab=encryption" className="underline underline-offset-2">
                 Create or import a key in Settings → Encryption
@@ -2777,14 +2831,14 @@ export function BackupConfigForm({
             <input
               id="enableDedup"
               type="checkbox"
-              className="mt-1 h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
+              className={checkClass}
               checked={formData.enableDedup && !dedupUnsupportedReason}
               disabled={Boolean(dedupUnsupportedReason)}
               onChange={(e) => updateField("enableDedup", e.target.checked)}
             />
-            <label htmlFor="enableDedup" className="ml-2 block text-sm">
+            <label htmlFor="enableDedup" className="ml-2.5 block min-w-0 text-sm font-medium">
               Deduplicate storage
-              <span className="block text-xs text-muted-foreground">
+              <span className="block mt-0.5 text-xs font-normal text-muted-foreground">
                 {dedupUnsupportedReason ? (
                   dedupUnsupportedReason
                 ) : (
@@ -2801,7 +2855,7 @@ export function BackupConfigForm({
           {formData.sourceType === "path" &&
             (formData.destinationKind === "local" ||
               formData.destinationKind === "server") && (
-              <p className="pl-6 text-xs text-muted-foreground">
+              <p className="pl-6.5 text-xs text-muted-foreground">
                 For folders on local or SSH destinations the standard mirror
                 (hard-linked versions) is usually better: browsable and
                 deduplicated per file.
@@ -2818,13 +2872,13 @@ export function BackupConfigForm({
           <input
             id="deleteExtraneous"
             type="checkbox"
-            className="mt-1 h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
+            className={checkClass}
             checked={formData.deleteExtraneous}
             onChange={(e) => updateField("deleteExtraneous", e.target.checked)}
           />
-          <label htmlFor="deleteExtraneous" className="ml-2 block text-sm">
+          <label htmlFor="deleteExtraneous" className="ml-2.5 block min-w-0 text-sm font-medium">
             Remove files at destination that were deleted at source
-            <span className="block text-xs text-muted-foreground">
+            <span className="block mt-0.5 text-xs font-normal text-muted-foreground">
               Passes rsync <code>--delete</code> so the destination mirrors the source.
               Excluded paths are not deleted. No effect when versioning is on (each run is a new
               folder).
@@ -2834,7 +2888,7 @@ export function BackupConfigForm({
         )}
 
         {formData.deleteExtraneous && !formData.enableVersioning && (
-          <p className="pl-6 text-xs text-muted-foreground">
+          <p className="pl-6.5 text-xs text-muted-foreground">
             With <code>--delete</code> and versioning off, earlier timestamped version
             folders at the destination are removed as extraneous.
           </p>
@@ -2845,13 +2899,13 @@ export function BackupConfigForm({
             <input
               id="preserveMetadata"
               type="checkbox"
-              className="mt-1 h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
+              className={checkClass}
               checked={formData.preserveMetadata}
               onChange={(e) => updateField("preserveMetadata", e.target.checked)}
             />
-            <label htmlFor="preserveMetadata" className="ml-2 block text-sm">
+            <label htmlFor="preserveMetadata" className="ml-2.5 block min-w-0 text-sm font-medium">
               Keep ACLs, extended attributes, hard links and sparse files
-              <span className="block text-xs text-muted-foreground">
+              <span className="block mt-0.5 text-xs font-normal text-muted-foreground">
                 Adds rsync <code>-H -A -X -S --numeric-ids</code>. Preserving owners and
                 ACLs may require root on the destination. Runs fail instead of degrading
                 if rsync on either end lacks ACL or xattr support.
@@ -2859,12 +2913,14 @@ export function BackupConfigForm({
             </label>
           </div>
         )}
+      </FormSection>
 
+      <FormSection title="Versions and cleanup">
         <div className="flex items-start">
           <input
             id="enableVersioning"
             type="checkbox"
-            className="mt-1 h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
+            className={checkClass}
             checked={formData.enableVersioning || formData.destinationKind === "peer"}
             disabled={formData.destinationKind === "peer"}
             onChange={(e) => {
@@ -2876,10 +2932,10 @@ export function BackupConfigForm({
               }))
             }}
           />
-          <label htmlFor="enableVersioning" className="ml-2 block text-sm">
+          <label htmlFor="enableVersioning" className="ml-2.5 block min-w-0 text-sm font-medium">
             Enable versioning (timestamped subfolders)
             {formData.destinationKind === "peer" ? (
-              <span className="block text-xs text-muted-foreground">
+              <span className="block mt-0.5 text-xs font-normal text-muted-foreground">
                 On for friend backups — each run gets its own folder, so older
                 history stays restorable.
               </span>
@@ -2888,18 +2944,18 @@ export function BackupConfigForm({
         </div>
 
         {versioningOn && (
-          <div className="space-y-3 pl-6">
+          <div className="space-y-3 pl-6.5">
             <div className="space-y-2">
               <p className="text-sm font-medium">Version retention</p>
               <label
                 htmlFor="versionRetentionMode-count"
-                className="flex items-start gap-2 text-sm"
+                className="flex items-start gap-2.5 text-sm"
               >
                 <input
                   id="versionRetentionMode-count"
                   type="radio"
                   name="versionRetentionMode"
-                  className="mt-0.5 h-4 w-4"
+                  className={checkClass}
                   checked={formData.versionRetentionMode === "count"}
                   onChange={() => updateField("versionRetentionMode", "count")}
                 />
@@ -2907,13 +2963,13 @@ export function BackupConfigForm({
               </label>
               <label
                 htmlFor="versionRetentionMode-gfs"
-                className="flex items-start gap-2 text-sm"
+                className="flex items-start gap-2.5 text-sm"
               >
                 <input
                   id="versionRetentionMode-gfs"
                   type="radio"
                   name="versionRetentionMode"
-                  className="mt-0.5 h-4 w-4"
+                  className={checkClass}
                   checked={formData.versionRetentionMode === "gfs"}
                   onChange={() => updateField("versionRetentionMode", "gfs")}
                 />
@@ -2923,7 +2979,7 @@ export function BackupConfigForm({
 
             {formData.versionRetentionMode === "count" ? (
               <div className="space-y-2">
-                <label htmlFor="versionsToKeep" className="block text-sm font-medium">
+                <label htmlFor="versionsToKeep" className={labelClass}>
                   Versions to keep
                 </label>
                 <input
@@ -2931,7 +2987,7 @@ export function BackupConfigForm({
                   type="number"
                   min={1}
                   max={100}
-                  className={`${inputClass} sm:w-32`}
+                  className={cn(inputClass, "w-32")}
                   value={numberInputs.versionsToKeep}
                   onChange={(e) => handleNumberInput("versionsToKeep", e.target.value)}
                   onBlur={() => commitNumberInput("versionsToKeep", 1, 100)}
@@ -2981,9 +3037,9 @@ export function BackupConfigForm({
               </div>
             ) : (
               <div className="space-y-2">
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <div>
-                    <label htmlFor="gfsKeepDaily" className="block text-sm font-medium">
+                <div className="grid grid-cols-3 gap-3 sm:max-w-sm">
+                  <div className="space-y-1.5">
+                    <label htmlFor="gfsKeepDaily" className={labelClass}>
                       Daily
                     </label>
                     <input
@@ -2991,7 +3047,7 @@ export function BackupConfigForm({
                       type="number"
                       min={0}
                       max={1000}
-                      className={`${inputClass} sm:w-24`}
+                      className={inputClass}
                       value={numberInputs.gfsKeepDaily}
                       onChange={(e) => handleNumberInput("gfsKeepDaily", e.target.value)}
                       onBlur={() => commitNumberInput("gfsKeepDaily", 0, 1000)}
@@ -2999,8 +3055,8 @@ export function BackupConfigForm({
                     />
                     <FieldError message={fieldError("gfsKeepDaily")} />
                   </div>
-                  <div>
-                    <label htmlFor="gfsKeepWeekly" className="block text-sm font-medium">
+                  <div className="space-y-1.5">
+                    <label htmlFor="gfsKeepWeekly" className={labelClass}>
                       Weekly
                     </label>
                     <input
@@ -3008,7 +3064,7 @@ export function BackupConfigForm({
                       type="number"
                       min={0}
                       max={1000}
-                      className={`${inputClass} sm:w-24`}
+                      className={inputClass}
                       value={numberInputs.gfsKeepWeekly}
                       onChange={(e) => handleNumberInput("gfsKeepWeekly", e.target.value)}
                       onBlur={() => commitNumberInput("gfsKeepWeekly", 0, 1000)}
@@ -3016,8 +3072,8 @@ export function BackupConfigForm({
                     />
                     <FieldError message={fieldError("gfsKeepWeekly")} />
                   </div>
-                  <div>
-                    <label htmlFor="gfsKeepMonthly" className="block text-sm font-medium">
+                  <div className="space-y-1.5">
+                    <label htmlFor="gfsKeepMonthly" className={labelClass}>
                       Monthly
                     </label>
                     <input
@@ -3025,7 +3081,7 @@ export function BackupConfigForm({
                       type="number"
                       min={0}
                       max={1000}
-                      className={`${inputClass} sm:w-24`}
+                      className={inputClass}
                       value={numberInputs.gfsKeepMonthly}
                       onChange={(e) => handleNumberInput("gfsKeepMonthly", e.target.value)}
                       onBlur={() => commitNumberInput("gfsKeepMonthly", 0, 1000)}
@@ -3045,22 +3101,22 @@ export function BackupConfigForm({
         )}
 
         <div className="space-y-1">
-          <div className="flex items-center">
+          <div className="flex items-start">
             <input
               id="enableFileRetention"
               type="checkbox"
-              className="h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
+              className={checkClass}
               checked={formData.enableFileRetention}
               disabled={formData.enableVersioning}
               onChange={(e) => updateField("enableFileRetention", e.target.checked)}
               aria-invalid={Boolean(fieldError("enableFileRetention"))}
             />
-            <label htmlFor="enableFileRetention" className="ml-2 block text-sm">
+            <label htmlFor="enableFileRetention" className="ml-2.5 block min-w-0 text-sm font-medium">
               Enable file retention (age-based cleanup)
             </label>
           </div>
           {formData.enableVersioning && (
-            <p className="pl-6 text-xs text-muted-foreground">
+            <p className="pl-6.5 text-xs text-muted-foreground">
               Not available while versioning is on — versioning already prunes old
               timestamped folders.
             </p>
@@ -3069,7 +3125,7 @@ export function BackupConfigForm({
         </div>
 
         {formData.enableFileRetention && !formData.enableVersioning && (
-          <div className="space-y-3 pl-6 rounded-md border border-border p-3">
+          <div className="space-y-4 sm:pl-6.5">
             <Alert variant="destructive">
               <AlertTriangleIcon className="h-4 w-4" />
               <AlertTitle>Destructive cleanup</AlertTitle>
@@ -3077,9 +3133,9 @@ export function BackupConfigForm({
                 Old top-level files in the destination may be deleted after each successful run.
               </AlertDescription>
             </Alert>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 gap-x-3 gap-y-4 sm:grid-cols-3">
               <div className="space-y-1">
-                <label htmlFor="retentionMaxAge" className="text-xs text-muted-foreground">
+                <label htmlFor="retentionMaxAge" className={labelClass}>
                   Max age
                 </label>
                 <input
@@ -3087,24 +3143,20 @@ export function BackupConfigForm({
                   type="number"
                   min={1}
                   max={3650}
-                  className={`${inputClass} sm:w-32`}
+                  className={inputClass}
                   value={numberInputs.retentionMaxAge}
                   onChange={(e) => handleNumberInput("retentionMaxAge", e.target.value)}
                   onBlur={() => commitNumberInput("retentionMaxAge", 1, 3650)}
                   aria-invalid={Boolean(fieldError("retentionMaxAge"))}
                 />
                 <FieldError message={fieldError("retentionMaxAge")} />
-                <p className="text-xs text-muted-foreground">
-                  Delete backup archives older than this after a successful run (max 3650).
-                </p>
               </div>
               <div className="space-y-1">
-                <label htmlFor="retentionMaxAgeUnit" className="text-xs text-muted-foreground">
+                <label htmlFor="retentionMaxAgeUnit" className={labelClass}>
                   Unit
                 </label>
-                <select
+                <NativeSelect
                   id="retentionMaxAgeUnit"
-                  className={inputClass}
                   value={formData.retentionMaxAgeUnit}
                   onChange={(e) =>
                     updateField("retentionMaxAgeUnit", e.target.value as "days" | "months")
@@ -3112,10 +3164,10 @@ export function BackupConfigForm({
                 >
                   <option value="days">Days</option>
                   <option value="months">Months</option>
-                </select>
+                </NativeSelect>
               </div>
               <div className="space-y-1">
-                <label htmlFor="retentionMinKeep" className="text-xs text-muted-foreground">
+                <label htmlFor="retentionMinKeep" className={labelClass}>
                   Min keep
                 </label>
                 <input
@@ -3123,24 +3175,24 @@ export function BackupConfigForm({
                   type="number"
                   min={1}
                   max={10000}
-                  className={`${inputClass} sm:w-32`}
+                  className={inputClass}
                   value={numberInputs.retentionMinKeep}
                   onChange={(e) => handleNumberInput("retentionMinKeep", e.target.value)}
                   onBlur={() => commitNumberInput("retentionMinKeep", 1, 10000)}
                   aria-invalid={Boolean(fieldError("retentionMinKeep"))}
                 />
                 <FieldError message={fieldError("retentionMinKeep")} />
-                <p className="text-xs text-muted-foreground">
-                  Never delete the newest N backup archives, even if they are older than
-                  max age.
-                </p>
               </div>
             </div>
+            <p className="text-xs text-muted-foreground">
+              After a successful run, deletes backup archives older than max age (up to
+              3650), but never the newest N set in min keep, even if they are older.
+            </p>
           </div>
         )}
 
         {mode === "edit" && excludeBackupId && (
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="space-y-1.5">
             <RetentionPreviewButton
               backupId={excludeBackupId}
               label="Preview what retention would delete"
@@ -3163,9 +3215,12 @@ export function BackupConfigForm({
             </p>
           </div>
         )}
+      </FormSection>
 
-        <div className="space-y-1">
-          <label htmlFor="bandwidthLimit" className="block text-sm font-medium">
+      <FormSection title="Limits">
+        <div className="grid gap-4 sm:grid-cols-2 sm:gap-6">
+        <div className="space-y-1.5">
+          <label htmlFor="bandwidthLimit" className={labelClass}>
             Bandwidth limit
           </label>
           <div className="flex items-center gap-2">
@@ -3175,7 +3230,7 @@ export function BackupConfigForm({
               min={0}
               max={9765}
               step="0.1"
-              className={`${inputClass} sm:w-32`}
+              className={cn(inputClass, "w-32")}
               placeholder="Unlimited"
               value={formData.bandwidthLimitMbps}
               onChange={(e) => updateField("bandwidthLimitMbps", e.target.value)}
@@ -3197,8 +3252,8 @@ export function BackupConfigForm({
           </p>
         </div>
 
-        <div className="space-y-1">
-          <label htmlFor="runTimeoutMinutes" className="block text-sm font-medium">
+        <div className="space-y-1.5">
+          <label htmlFor="runTimeoutMinutes" className={labelClass}>
             Run time limit
           </label>
           <div className="flex items-center gap-2">
@@ -3208,7 +3263,7 @@ export function BackupConfigForm({
               min={1}
               max={10080}
               step="1"
-              className={`${inputClass} sm:w-32`}
+              className={cn(inputClass, "w-32")}
               placeholder="No limit"
               value={formData.runTimeoutMinutes}
               onChange={(e) => updateField("runTimeoutMinutes", e.target.value)}
@@ -3223,19 +3278,18 @@ export function BackupConfigForm({
             retrying until SSH keepalives give up (about 3 minutes of silence).
           </p>
         </div>
+        </div>
+      </FormSection>
 
         {formData.sourceType !== "lazybackup_instance" &&
           formData.destinationKind !== "peer" && (
-        <div className="space-y-1 rounded-md border p-3">
-          <div className="text-sm font-medium">Restore test</div>
-          <p className="text-xs text-muted-foreground">
-            Optionally restore the latest successful run into a disposable target on a
-            schedule and check that it actually loads. Never writes to the source,
-            destination, database or volume.
-          </p>
-          <div className="grid gap-3 sm:grid-cols-[minmax(0,12rem)_minmax(0,1fr)]">
+        <FormSection
+          title="Restore test"
+          description="Optionally restore the latest successful run into a disposable target on a schedule and check that it actually loads. Never writes to the source, destination, database or volume."
+        >
+          <div className="grid gap-4 sm:grid-cols-[minmax(0,12rem)_minmax(0,1fr)]">
             <div className="space-y-1">
-              <label htmlFor="restoreTestIntervalDays" className="block text-sm font-medium">
+              <label htmlFor="restoreTestIntervalDays" className={labelClass}>
                 Every
               </label>
               <div className="flex items-center gap-2">
@@ -3245,7 +3299,7 @@ export function BackupConfigForm({
                   min={0}
                   max={365}
                   step="1"
-                  className={`${inputClass} sm:w-24`}
+                  className={cn(inputClass, "w-24")}
                   placeholder="Off"
                   value={formData.restoreTestIntervalDays}
                   onChange={(e) => updateField("restoreTestIntervalDays", e.target.value)}
@@ -3257,7 +3311,7 @@ export function BackupConfigForm({
               <p className="text-xs text-muted-foreground">Empty or 0 = off.</p>
             </div>
             <div className="space-y-1">
-              <label htmlFor="restoreTestImage" className="block text-sm font-medium">
+              <label htmlFor="restoreTestImage" className={labelClass}>
                 Restore test image <span className="font-normal text-muted-foreground">(optional)</span>
               </label>
               <input
@@ -3279,11 +3333,10 @@ export function BackupConfigForm({
               </p>
             </div>
           </div>
-        </div>
+        </FormSection>
         )}
-      </div>
 
-      <div className="flex justify-end gap-2 pt-2">
+      <div className="sticky bottom-0 z-10 -mx-4 -mb-4 flex gap-2 rounded-b-lg border-t bg-card px-4 py-3 max-sm:*:flex-1 sm:-mx-6 sm:-mb-6 sm:justify-end sm:px-6">
         <Button type="button" variant="outline" asChild>
           <Link href={mode === "edit" && excludeBackupId ? `/backups/${excludeBackupId}` : "/backups"}>
             Cancel

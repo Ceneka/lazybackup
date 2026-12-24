@@ -143,7 +143,6 @@ export function DeleteConfirmationDialog({
             onClick={handleConfirmDelete}
             isLoading={busy}
             loadingText="Deleting..."
-            className="bg-red-500 hover:bg-red-600"
           >
             Delete
           </LoadingButton>

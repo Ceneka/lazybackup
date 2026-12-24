@@ -100,7 +100,7 @@ export function DataState({
     
     return (
       <div
-        className={cn("flex justify-center items-center py-12", className)}
+        className={cn("flex justify-center items-center py-8", className)}
         role="status"
         aria-live="polite"
       >
@@ -116,12 +116,12 @@ export function DataState({
   // Error state
   if (error) {
     return (
-      <div className={cn("flex flex-col items-center justify-center py-12 text-center", className)}>
+      <div className={cn("flex flex-col items-center justify-center py-8 text-center", className)}>
         {errorIcon ?? (
-          <AlertCircleIcon className="mb-4 h-12 w-12 text-destructive" aria-hidden />
+          <AlertCircleIcon className="mb-3 size-8 text-destructive" aria-hidden />
         )}
-        <h3 className="text-lg font-medium">Error loading data</h3>
-        <p className="text-muted-foreground mt-2 mb-4">{error}</p>
+        <h3 className="text-base font-medium">Error loading data</h3>
+        <p className="text-muted-foreground mt-1 mb-3 text-sm [overflow-wrap:anywhere]">{error}</p>
         {showRetry && onRetry && (
           <Button onClick={onRetry} className="mt-2" disabled={isRetrying}>
             {isRetrying ? (
@@ -139,9 +139,9 @@ export function DataState({
   // Empty state
   if (isEmpty) {
     const emptyState = (
-      <div className={cn("flex flex-col items-center justify-center py-12 text-center", className)}>
+      <div className={cn("flex flex-col items-center justify-center py-8 text-center", className)}>
         {emptyIcon ? <div className="mb-4">{emptyIcon}</div> : null}
-        <h3 className="text-lg font-medium">{emptyMessage}</h3>
+        <h3 className="text-base font-medium">{emptyMessage}</h3>
         {emptyDescription ? (
           <div className="mt-2 max-w-md text-sm text-muted-foreground">{emptyDescription}</div>
         ) : null}

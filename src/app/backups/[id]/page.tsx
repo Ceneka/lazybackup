@@ -6,6 +6,7 @@ import {
   ResourceDetailLayout,
   ResourcePageHeader,
 } from "@/components/resource-detail-layout"
+import { Alert } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DeleteConfirmationDialog } from "@/components/ui/delete-confirmation-dialog"
@@ -88,7 +89,6 @@ import { useMutation, useQueryClient } from "@tanstack/react-query"
 import {
   AlertTriangleIcon,
   ArrowLeftIcon,
-  CalendarIcon,
   CheckCircle2Icon,
   ClockIcon,
   CloudIcon,
@@ -112,16 +112,110 @@ import {
 } from "lucide-react"
 import Link from "next/link"
 import { useParams, useRouter } from "next/navigation"
-import { useEffect, useRef, useState } from "react"
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react"
 import { toast } from "sonner"
 
 function EndpointGlyph({ kind }: { kind: string }) {
-  const className = "h-4 w-4 shrink-0"
+  const className = "mt-0.5 size-4 shrink-0 text-muted-foreground"
   if (kind === "local") return <HardDriveIcon className={className} />
   if (kind === "s3") return <CloudIcon className={className} />
   if (kind === "peer") return <UsersIcon className={className} />
   if (kind === "git") return <GitBranchIcon className={className} />
   return <ServerIcon className={className} />
+}
+
+/** Long paths wrap after a "/" before they break inside a segment. */
+function PathText({ path }: { path: string }) {
+  return (
+    <span className="[overflow-wrap:anywhere]">
+      {(path.match(/[^/]*\/|[^/]+/g) ?? []).map((part, index) => (
+        <Fragment key={index}>
+          {part}
+          <wbr />
+        </Fragment>
+      ))}
+    </span>
+  )
+}
+
+/** Endpoint name with its path (or volume, database…) on the line below. */
+function EndpointValue({
+  icon,
+  name,
+  detail,
+}: {
+  icon: ReactNode
+  name: ReactNode
+  detail: ReactNode
+}) {
+  return (
+    <div className="flex items-start gap-2">
+      {icon}
+      <div className="min-w-0">
+        <div className="font-medium">{name}</div>
+        <div className="text-muted-foreground">{detail}</div>
+      </div>
+    </div>
+  )
+}
+
+/** Patterns are stored one per line; older rows hold a JSON array. */
+function excludePatternList(value: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(value)
+    if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean)
+  } catch {
+    // Not JSON: one pattern per line.
+  }
+  return value
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+}
+
+function CommandsField({ label, value }: { label: string; value: string }) {
+  return (
+    <DetailField label={label} wide>
+      <pre className="mt-1 whitespace-pre-wrap rounded-md bg-muted px-3 py-2 font-mono text-xs leading-relaxed [overflow-wrap:anywhere]">
+        {value}
+      </pre>
+    </DetailField>
+  )
+}
+
+/** Card below the details: title + action on one row, description under them. */
+function SectionCard({
+  title,
+  description,
+  action,
+  children,
+}: {
+  title: string
+  description: ReactNode
+  action: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <section className="rounded-lg border bg-card p-4 text-card-foreground shadow-xs sm:p-5">
+      <div className="mb-4 space-y-1">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="min-w-0 text-base font-semibold">{title}</h2>
+          {action}
+        </div>
+        <p className="max-w-prose text-sm text-muted-foreground">{description}</p>
+      </div>
+      {children}
+    </section>
+  )
+}
+
+function StorageStat({ label, value }: { label: string; value: ReactNode }) {
+  return (
+    <div className="min-w-0 rounded-md bg-muted/50 px-3 py-2">
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="mt-0.5 text-balance text-sm font-semibold tabular-nums">{value}</dd>
+    </div>
+  )
 }
 
 function formatMtime(value: string | null | undefined, timeZone: string) {
@@ -148,7 +242,8 @@ function copyDestinationLabel(copy: BackupCopySummary): string {
   return `this host:${copy.destinationPath}`
 }
 
-function validationSummary(checks: { status: string }[]) {  const pass = checks.filter((c) => c.status === "pass").length
+function validationSummary(checks: { status: string }[]) {
+  const pass = checks.filter((c) => c.status === "pass").length
   const warn = checks.filter((c) => c.status === "warn").length
   const fail = checks.filter((c) => c.status === "fail").length
   const parts: string[] = []
@@ -193,10 +288,13 @@ function EntryRows({
   entries,
   emptyLabel,
   timeZone,
+  showVersionTag,
 }: {
   entries: BackupDestinationEntry[]
   emptyLabel: string
   timeZone: string
+  /** Mark version folders; pointless when the whole list is versions. */
+  showVersionTag: boolean
 }) {
   if (entries.length === 0) {
     return <p className="text-sm text-muted-foreground">{emptyLabel}</p>
@@ -207,33 +305,27 @@ function EntryRows({
       {entries.map((entry) => (
         <li
           key={`${entry.type}-${entry.name}`}
-          className="flex items-start justify-between gap-3 px-3 py-2 text-sm"
+          className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-3 gap-y-0.5 px-3 py-2 text-sm"
         >
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 font-medium">
-              {entry.type === "directory" ? (
-                <FolderIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
-              ) : (
-                <FileIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
-              )}
-              <span className="truncate" title={entry.name}>
-                {entry.name}
-              </span>
-              {entry.isVersionDir ? (
-                <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal uppercase tracking-wide text-muted-foreground">
-                  version
-                </span>
-              ) : null}
-            </div>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              {entry.type === "directory"
-                ? `${entry.fileCount} file${entry.fileCount === 1 ? "" : "s"}`
-                : "File"}
-              {" · "}
-              {formatMtime(entry.mtime, timeZone)}
-            </p>
+          <div className="col-span-2 flex min-w-0 items-start gap-2 font-medium sm:col-span-1">
+            {entry.type === "directory" ? (
+              <FolderIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+            ) : (
+              <FileIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+            )}
+            <span className="min-w-0 [overflow-wrap:anywhere]">{entry.name}</span>
+            {showVersionTag && entry.isVersionDir ? (
+              <Badge variant="muted">Version</Badge>
+            ) : null}
           </div>
-          <div className="shrink-0 text-right font-medium tabular-nums">{entry.size}</div>
+          <p className="row-start-2 pl-6 text-xs text-muted-foreground">
+            {entry.type === "directory"
+              ? `${entry.fileCount} file${entry.fileCount === 1 ? "" : "s"}`
+              : "File"}
+            {" · "}
+            {formatMtime(entry.mtime, timeZone)}
+          </p>
+          <div className="col-start-2 row-start-2 text-right font-medium tabular-nums sm:row-start-1">{entry.size}</div>
         </li>
       ))}
     </ul>
@@ -260,11 +352,12 @@ function RunningRunBanner({
   const elapsed = now ? formatDuration(now - started.getTime()) : null
 
   return (
-    <div
+    <Alert
+      variant="info"
       role="status"
-      className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-md border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-sm text-sky-900 dark:text-sky-200"
+      className="flex flex-wrap items-center gap-x-3 gap-y-2 py-2 [&>svg]:translate-y-0"
     >
-      <Loader2Icon className="h-4 w-4 shrink-0 animate-spin" aria-hidden />
+      <Loader2Icon className="shrink-0 animate-spin" aria-hidden />
       <span className="min-w-0 flex-1">
         Running since {formatInTimezone(started, timeZone, { timeStyle: "short" })}
         {elapsed ? ` (${elapsed})` : null}
@@ -275,8 +368,8 @@ function RunningRunBanner({
       >
         View log
       </Link>
-      <CancelRunButton historyId={run.id} />
-    </div>
+      <CancelRunButton historyId={run.id} className="text-foreground" />
+    </Alert>
   )
 }
 
@@ -500,6 +593,7 @@ export default function BackupDetailPage() {
       ? storage.versioning.versions
       : storage?.topLevel ?? []
 
+  const excludePatterns = excludePatternList(backup?.excludePatterns ?? "")
   const notFound = query.error instanceof BackupNotFoundError
 
   return (
@@ -512,8 +606,8 @@ export default function BackupDetailPage() {
 
       {notFound ? (
         <div className="rounded-lg border border-dashed py-16 text-center">
-          <FolderIcon className="mx-auto mb-3 h-12 w-12 text-muted-foreground" />
-          <h2 className="text-lg font-semibold">Backup not found</h2>
+          <FolderIcon className="mx-auto mb-3 size-10 text-muted-foreground" />
+          <h2 className="text-base font-semibold">Backup not found</h2>
           <p className="mt-1 text-sm text-muted-foreground">
             It may have been deleted, or this link is out of date.
           </p>
@@ -528,8 +622,8 @@ export default function BackupDetailPage() {
         <QueryState
           query={query}
           dataLabel="backup configuration"
-          errorIcon={<FolderIcon className="h-12 w-12 text-red-500" />}
-          emptyIcon={<FolderIcon className="h-12 w-12 text-muted-foreground" />}
+          errorIcon={<FolderIcon className="size-8 text-destructive" />}
+          emptyIcon={<FolderIcon className="size-8 text-muted-foreground" />}
           emptyMessage="Backup configuration not found"
           isDataEmpty={(data) => !data}
         >
@@ -545,324 +639,302 @@ export default function BackupDetailPage() {
                 hideHeader
                 detailsTitle="Backup Details"
                 details={
-                  <DetailFields>
-                    <DetailField label="From" className="text-base">
-                      <div className="flex items-start gap-2">
+                  <div className="space-y-4">
+                    <DetailFields>
+                      <DetailField label="From" wide>
                         {isLinkedCopy ? (
-                          <CopyIcon className="mt-0.5 h-4 w-4 shrink-0" />
+                          <EndpointValue
+                            icon={
+                              <CopyIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+                            }
+                            name={
+                              <>
+                                Copy of{" "}
+                                <Link
+                                  href={`/backups/${backup.copyOfConfigId}`}
+                                  className="underline underline-offset-2 hover:no-underline"
+                                >
+                                  {linkedCopyParentName}
+                                </Link>
+                              </>
+                            }
+                            detail="The parent&apos;s output"
+                          />
                         ) : (
-                          <EndpointGlyph kind={sourceKindOf(backup)} />
+                          <EndpointValue
+                            icon={<EndpointGlyph kind={sourceKindOf(backup)} />}
+                            name={sourceEndpointName(backup)}
+                            detail={<PathText path={sourcePathLabel(backup)} />}
+                          />
                         )}
-                        <span className="min-w-0 break-all">
-                          {isLinkedCopy ? (
-                            <>
-                              Copy of{" "}
-                              <Link
-                                href={`/backups/${backup.copyOfConfigId}`}
-                                className="underline underline-offset-2 hover:no-underline"
-                              >
-                                {linkedCopyParentName}
-                              </Link>
-                              <span className="text-muted-foreground">
-                                {" "}
-                                · the parent&apos;s output
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              {sourceEndpointName(backup)}
-                              <span className="text-muted-foreground"> · </span>
-                              {sourcePathLabel(backup)}
-                            </>
-                          )}
-                        </span>
-                      </div>
-                    </DetailField>
-                    <DetailField label="To" className="text-base">
-                      <div className="flex items-start gap-2">
-                        <EndpointGlyph kind={destinationKindOf(backup)} />
-                        <span className="min-w-0 break-all">
-                          {destinationEndpointName(backup)}
-                          <span className="text-muted-foreground"> · </span>
-                          {backup.destinationPath}
-                        </span>
-                      </div>
-                    </DetailField>
-                    <DetailField label="Source Type">
-                      {isLinkedCopy ? "Linked copy" : sourceTypeLabel(backup)}
-                    </DetailField>
-                    <DetailField label="Schedule">
-                      {isLinkedCopy ? (
-                        <span className="flex items-center gap-2">
-                          <CalendarIcon className="h-4 w-4 shrink-0" />
-                          <span className="min-w-0 break-words">
-                            Runs after {linkedCopyParentName}
+                      </DetailField>
+                      <DetailField label="To" wide>
+                        <EndpointValue
+                          icon={<EndpointGlyph kind={destinationKindOf(backup)} />}
+                          name={destinationEndpointName(backup)}
+                          detail={<PathText path={backup.destinationPath} />}
+                        />
+                      </DetailField>
+                      <DetailField label="Source type">
+                        {isLinkedCopy ? "Linked copy" : sourceTypeLabel(backup)}
+                      </DetailField>
+                      <DetailField label="Status">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge variant={backup.enabled ? "success" : "muted"}>
+                            {backup.enabled ? "Active" : "Paused"}
+                          </Badge>
+                          {queuedRun ? (
+                            <Badge
+                              variant="info"
+                              className="gap-1"
+                              title={`Waiting for a free run slot — ${queuedRun.reason} queued at ${queuedRun.queuedAt}`}
+                            >
+                              <ClockIcon className="h-3 w-3" aria-hidden />
+                              Queued
+                            </Badge>
+                          ) : null}
+                          <LoadingButton
+                            onClick={() => toggleBackup.mutate(backup.id)}
+                            isLoading={toggleBackup.isPending}
+                            loadingText={backup.enabled ? "Pausing…" : "Resuming…"}
+                            variant="outline"
+                            size="sm"
+                            className="md:h-7 md:text-xs"
+                          >
+                            {backup.enabled ? (
+                              <PauseIcon className="mr-1 h-3.5 w-3.5" />
+                            ) : (
+                              <PlayIcon className="mr-1 h-3.5 w-3.5" />
+                            )}
+                            {backup.enabled ? "Pause" : "Resume"}
+                          </LoadingButton>
+                        </div>
+                      </DetailField>
+                      <DetailField label="Schedule">
+                        {isLinkedCopy
+                          ? `Runs after ${linkedCopyParentName}`
+                          : `${scheduleLabel} (${backup.schedule})`}
+                      </DetailField>
+                      <DetailField label="Next run">
+                        {isLinkedCopy ? (
+                          <span className={backup.enabled ? undefined : "text-muted-foreground"}>
+                            {backup.enabled
+                              ? `After each successful run of ${linkedCopyParentName}`
+                              : "Paused"}
                           </span>
-                        </span>
-                      ) : (
-                        <span className="flex items-center gap-2">
-                          <CalendarIcon className="h-4 w-4 shrink-0" />
-                          <span className="min-w-0 break-words">
-                            {scheduleLabel} ({backup.schedule})
-                          </span>
-                        </span>
-                      )}
-                    </DetailField>
-                    <DetailField label="Next run">
-                      {isLinkedCopy ? (
-                        <span className="text-muted-foreground">
-                          {backup.enabled
-                            ? `After each successful run of ${linkedCopyParentName}`
-                            : "Paused"}
-                        </span>
-                      ) : backup.enabled ? (
-                        <span className="flex flex-wrap items-center gap-2">
-                          <ClockIcon className="h-4 w-4 shrink-0" />
-                          <span>
+                        ) : backup.enabled ? (
+                          <>
                             {backup.nextRunFormatted || "—"}
                             {backup.timezone ? (
-                              <span className="ml-2 text-sm text-muted-foreground">
-                                ({backup.timezone})
-                              </span>
+                              <span className="text-muted-foreground"> ({backup.timezone})</span>
                             ) : null}
-                          </span>
-                        </span>
-                      ) : (
-                        <span className="text-muted-foreground">Paused</span>
-                      )}
-                    </DetailField>
-                    <DetailField label="Last run">
-                      {latestRun ? (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <RunStatusBadge
-                            status={(latestRun.status ||
-                              "failed") as BackupRunStatus}
-                          />
-                          {latestRun.artifactDamage ? (
-                            <ArtifactDamageBadge
-                              damage={latestRun.artifactDamage}
-                            />
-                          ) : null}
-                          <span
-                            className="text-sm text-muted-foreground"
-                            title={latestRun.startTime}
-                          >
-                            {formatRelativeTime(latestRun.startTime)}
-                          </span>
-                          <Link
-                            href={`/history/${latestRun.id}`}
-                            className="text-sm underline underline-offset-2 hover:no-underline"
-                          >
-                            View log
-                          </Link>
-                          {latestRun.status === "failed" &&
-                          latestRun.errorSnippet ? (
-                            <p className="w-full break-words text-xs text-destructive">
-                              {latestRun.errorSnippet}
-                            </p>
-                          ) : null}
-                        </div>
-                      ) : backup.latestRun ? (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <RunStatusBadge status={backup.latestRun.status} />
-                          <span
-                            className="text-sm text-muted-foreground"
-                            title={backup.latestRun.startTime}
-                          >
-                            {formatRelativeTime(backup.latestRun.startTime)}
-                          </span>
-                          <Link
-                            href={`/history/${backup.latestRun.id}`}
-                            className="text-sm underline underline-offset-2 hover:no-underline"
-                          >
-                            View log
-                          </Link>
-                          {backup.latestRun.status === "failed" &&
-                          backup.latestRun.errorSnippet ? (
-                            <p className="w-full break-words text-xs text-destructive">
-                              {backup.latestRun.errorSnippet}
-                            </p>
-                          ) : null}
-                        </div>
-                      ) : (
-                        <span className="text-muted-foreground">Never run</span>
-                      )}
-                    </DetailField>
-                    <DetailField label="Last restore">
-                      {lastRestore ? (
-                        <span className="flex flex-wrap items-center gap-2">
-                          <RestoreStatusBadge status={lastRestore.status} />
-                          <span
-                            className="text-sm text-muted-foreground"
-                            title={lastRestore.startTime}
-                          >
-                            {formatRelativeTime(lastRestore.startTime)}
-                          </span>
-                          <span className="text-sm" aria-hidden>
-                            →
-                          </span>
-                          <span className="text-sm">
-                            <RestoreTargetText target={lastRestore.target} />
-                          </span>
-                        </span>
-                      ) : (
-                        <span className="text-muted-foreground">Never restored</span>
-                      )}
-                    </DetailField>
-                    <DetailField label="Status">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Badge variant={backup.enabled ? "success" : "muted"}>
-                          {backup.enabled ? "Active" : "Paused"}
-                        </Badge>
-                        {queuedRun ? (
-                          <Badge
-                            variant="info"
-                            className="gap-1"
-                            title={`Waiting for a free run slot — ${queuedRun.reason} queued at ${queuedRun.queuedAt}`}
-                          >
-                            <ClockIcon className="h-3 w-3" aria-hidden />
-                            Queued
-                          </Badge>
-                        ) : null}
-                        <LoadingButton
-                          onClick={() => toggleBackup.mutate(backup.id)}
-                          isLoading={toggleBackup.isPending}
-                          loadingText={backup.enabled ? "Pausing…" : "Resuming…"}
-                          variant="outline"
-                          size="sm"
-                          className="h-7 text-xs"
-                        >
-                          {backup.enabled ? (
-                            <PauseIcon className="mr-1 h-3.5 w-3.5" />
-                          ) : (
-                            <PlayIcon className="mr-1 h-3.5 w-3.5" />
-                          )}
-                          {backup.enabled ? "Pause" : "Resume"}
-                        </LoadingButton>
-                      </div>
-                    </DetailField>
-                    <DetailField label="Encryption">
-                      {destinationKindOf(backup) === "peer"
-                        ? "Encrypted (forced for Bro Space)"
-                        : backup.enableEncryption
-                          ? "Encrypted (age)"
-                          : "Not encrypted"}
-                    </DetailField>
-                    <DetailField label="Storage">
-                      {backup.enableDedup ? "Deduplicated (chunks)" : "Standard"}
-                    </DetailField>
-                    <DetailField label="File retention">
-                      {backup.enableFileRetention
-                        ? `${backup.retentionMaxAge ?? 30} ${
-                            backup.retentionMaxAgeUnit === "months"
-                              ? "months"
-                              : "days"
-                          }, keep at least ${backup.retentionMinKeep ?? 5}`
-                        : "Off"}
-                    </DetailField>
-                    <DetailField label="Versioning">
-                      {backup.enableVersioning
-                        ? `Enabled (${describeVersionRetention(
-                            versionRetentionPolicyFromConfig(backup)
-                          )})`
-                        : "Disabled"}
-                    </DetailField>
-                    <DetailField label="Retention preview">
-                      <div className="space-y-1">
-                        <RetentionPreviewButton backupId={backup.id} />
-                        <p className="text-xs text-muted-foreground">
-                          Shows which versions or archives the next successful run would
-                          delete. Reads only.
-                        </p>
-                      </div>
-                    </DetailField>
-                    <DetailField label="Bandwidth limit">
-                      {formatBandwidthLimit(backup.bandwidthLimitKbps)}
-                    </DetailField>
-                    <DetailField label="Restore test">
-                      <span className="text-sm">
-                        {backup.restoreTestIntervalDays &&
-                        backup.restoreTestIntervalDays > 0
-                          ? `Every ${backup.restoreTestIntervalDays} day${backup.restoreTestIntervalDays === 1 ? "" : "s"}`
-                          : "Off"}
-                        {backup.restoreTestImage ? ` · image ${backup.restoreTestImage}` : ""}
-                      </span>
-                    </DetailField>
-                    {backup && destinationKindOf(backup) === "peer" ? (
-                      <DetailField label="Last delivery">
-                        {latestRun ? (
-                          latestDeliveryState ? (
-                            <div className="space-y-1">
-                              <DeliveryBadge
-                                state={latestDeliveryState}
-                                friendName={friendName}
-                                error={latestDeliveryError}
-                              />
-                              <p className="text-xs text-muted-foreground">
-                                {latestDeliveryState === "waiting"
-                                  ? `Saved here — waiting for ${friendName}'s app to store it.`
-                                  : latestDeliveryState === "failed"
-                                    ? latestDeliveryError ||
-                                      `The last run did not reach ${friendName}'s disk.`
-                                    : `Stored off-site on ${friendName}'s computer.`}
-                              </p>
-                            </div>
-                          ) : (
-                            <span className="text-sm text-muted-foreground">
-                              Last run {latestRun.status} — no off-site copy recorded.
-                            </span>
-                          )
+                          </>
                         ) : (
-                          <span className="text-sm text-muted-foreground">No runs yet</span>
+                          <span className="text-muted-foreground">Paused</span>
                         )}
                       </DetailField>
-                    ) : null}
-                    {backup.deleteExtraneous ? (
-                      <DetailField label="Mirror deletes">
-                        On — destination files missing at source are removed (rsync --delete)
+                      <DetailField label="Last run">
+                        {latestRun ? (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <RunStatusBadge
+                              status={(latestRun.status ||
+                                "failed") as BackupRunStatus}
+                            />
+                            {latestRun.artifactDamage ? (
+                              <ArtifactDamageBadge
+                                damage={latestRun.artifactDamage}
+                              />
+                            ) : null}
+                            <span
+                              className="text-sm text-muted-foreground"
+                              title={latestRun.startTime}
+                            >
+                              {formatRelativeTime(latestRun.startTime)}
+                            </span>
+                            <Link
+                              href={`/history/${latestRun.id}`}
+                              className="text-sm underline underline-offset-2 hover:no-underline"
+                            >
+                              View log
+                            </Link>
+                            {latestRun.status === "failed" &&
+                            latestRun.errorSnippet ? (
+                              <p className="w-full break-words text-xs text-destructive">
+                                {latestRun.errorSnippet}
+                              </p>
+                            ) : null}
+                          </div>
+                        ) : backup.latestRun ? (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <RunStatusBadge status={backup.latestRun.status} />
+                            <span
+                              className="text-sm text-muted-foreground"
+                              title={backup.latestRun.startTime}
+                            >
+                              {formatRelativeTime(backup.latestRun.startTime)}
+                            </span>
+                            <Link
+                              href={`/history/${backup.latestRun.id}`}
+                              className="text-sm underline underline-offset-2 hover:no-underline"
+                            >
+                              View log
+                            </Link>
+                            {backup.latestRun.status === "failed" &&
+                            backup.latestRun.errorSnippet ? (
+                              <p className="w-full break-words text-xs text-destructive">
+                                {backup.latestRun.errorSnippet}
+                              </p>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <span className="text-muted-foreground">Never run</span>
+                        )}
                       </DetailField>
+                      <DetailField label="Last restore">
+                        {lastRestore ? (
+                          <span className="flex flex-wrap items-center gap-2">
+                            <RestoreStatusBadge status={lastRestore.status} />
+                            <span
+                              className="text-sm text-muted-foreground"
+                              title={lastRestore.startTime}
+                            >
+                              {formatRelativeTime(lastRestore.startTime)}
+                            </span>
+                            <span className="text-sm" aria-hidden>
+                              →
+                            </span>
+                            <span className="text-sm">
+                              <RestoreTargetText target={lastRestore.target} />
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-muted-foreground">Never restored</span>
+                        )}
+                      </DetailField>
+                      {destinationKindOf(backup) === "peer" ? (
+                        <DetailField label="Last delivery">
+                          {latestRun ? (
+                            latestDeliveryState ? (
+                              <div className="space-y-1">
+                                <DeliveryBadge
+                                  state={latestDeliveryState}
+                                  friendName={friendName}
+                                  error={latestDeliveryError}
+                                />
+                                <p className="text-xs text-muted-foreground">
+                                  {latestDeliveryState === "waiting"
+                                    ? `Saved here — waiting for ${friendName}'s app to store it.`
+                                    : latestDeliveryState === "failed"
+                                      ? latestDeliveryError ||
+                                        `The last run did not reach ${friendName}'s disk.`
+                                      : `Stored off-site on ${friendName}'s computer.`}
+                                </p>
+                              </div>
+                            ) : (
+                              <span className="text-sm text-muted-foreground">
+                                Last run {latestRun.status} — no off-site copy recorded.
+                              </span>
+                            )
+                          ) : (
+                            <span className="text-sm text-muted-foreground">No runs yet</span>
+                          )}
+                        </DetailField>
+                      ) : null}
+                    </DetailFields>
+                    <DetailFields className="grid-cols-2 border-t pt-4 text-balance lg:grid-cols-3">
+                      <DetailField label="Encryption">
+                        {destinationKindOf(backup) === "peer"
+                          ? "Encrypted (forced for Bro Space)"
+                          : backup.enableEncryption
+                            ? "Encrypted (age)"
+                            : "Not encrypted"}
+                      </DetailField>
+                      <DetailField label="Storage">
+                        {backup.enableDedup ? "Deduplicated (chunks)" : "Standard"}
+                      </DetailField>
+                      <DetailField label="Versioning">
+                        {backup.enableVersioning
+                          ? `Enabled (${describeVersionRetention(
+                              versionRetentionPolicyFromConfig(backup)
+                            )})`
+                          : "Disabled"}
+                      </DetailField>
+                      <DetailField label="File retention">
+                        {backup.enableFileRetention
+                          ? `${backup.retentionMaxAge ?? 30} ${
+                              backup.retentionMaxAgeUnit === "months"
+                                ? "months"
+                                : "days"
+                            }, keep at least ${backup.retentionMinKeep ?? 5}`
+                          : "Off"}
+                      </DetailField>
+                      <DetailField label="Bandwidth limit">
+                        {formatBandwidthLimit(backup.bandwidthLimitKbps)}
+                      </DetailField>
+                      <DetailField label="Restore test">
+                        <span className="text-sm">
+                          {backup.restoreTestIntervalDays &&
+                          backup.restoreTestIntervalDays > 0
+                            ? `Every ${backup.restoreTestIntervalDays} day${backup.restoreTestIntervalDays === 1 ? "" : "s"}`
+                            : "Off"}
+                          {backup.restoreTestImage ? ` · image ${backup.restoreTestImage}` : ""}
+                        </span>
+                      </DetailField>
+                      {backup.deleteExtraneous ? (
+                        <DetailField label="Mirror deletes" wide>
+                          On — destination files missing at source are removed (rsync --delete)
+                        </DetailField>
+                      ) : null}
+                      <DetailField label="Retention preview" wide>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                          <RetentionPreviewButton backupId={backup.id} />
+                          <p className="min-w-48 flex-1 text-xs text-muted-foreground">
+                            Shows which versions or archives the next successful run would
+                            delete. Reads only.
+                          </p>
+                        </div>
+                      </DetailField>
+                    </DetailFields>
+                    {excludePatterns.length > 0 ||
+                    backup.preBackupCommands ||
+                    backup.postBackupCommands ||
+                    backup.onFailureCommands ? (
+                      <DetailFields className="border-t pt-4">
+                        {excludePatterns.length > 0 ? (
+                          <DetailField label="Exclude patterns" wide>
+                            <ul className="mt-1 flex flex-wrap gap-1.5">
+                              {excludePatterns.map((pattern, index) => (
+                                <li
+                                  key={`${pattern}-${index}`}
+                                  className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs [overflow-wrap:anywhere]"
+                                >
+                                  {pattern}
+                                </li>
+                              ))}
+                            </ul>
+                          </DetailField>
+                        ) : null}
+                        {backup.preBackupCommands ? (
+                          <CommandsField
+                            label="Pre-backup commands"
+                            value={backup.preBackupCommands}
+                          />
+                        ) : null}
+                        {backup.postBackupCommands ? (
+                          <CommandsField
+                            label="Post-backup commands"
+                            value={backup.postBackupCommands}
+                          />
+                        ) : null}
+                        {backup.onFailureCommands ? (
+                          <CommandsField
+                            label="On-failure commands"
+                            value={backup.onFailureCommands}
+                          />
+                        ) : null}
+                      </DetailFields>
                     ) : null}
-                    {backup.excludePatterns && (
-                      <div className="min-w-0">
-                        <dt className="text-sm font-medium text-muted-foreground">
-                          Exclude Patterns
-                        </dt>
-                        <dd className="mt-1 whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono text-sm">
-                          {backup.excludePatterns}
-                        </dd>
-                      </div>
-                    )}
-                    {backup.preBackupCommands && (
-                      <div className="min-w-0">
-                        <dt className="text-sm font-medium text-muted-foreground">
-                          Pre-Backup Commands
-                        </dt>
-                        <dd className="mt-1 whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono text-sm">
-                          {backup.preBackupCommands}
-                        </dd>
-                      </div>
-                    )}
-                    {backup.postBackupCommands && (
-                      <div className="min-w-0">
-                        <dt className="text-sm font-medium text-muted-foreground">
-                          Post-Backup Commands
-                        </dt>
-                        <dd className="mt-1 whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono text-sm">
-                          {backup.postBackupCommands}
-                        </dd>
-                      </div>
-                    )}
-                    {backup.onFailureCommands && (
-                      <div className="min-w-0">
-                        <dt className="text-sm font-medium text-muted-foreground">
-                          On-Failure Commands
-                        </dt>
-                        <dd className="mt-1 whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono text-sm">
-                          {backup.onFailureCommands}
-                        </dd>
-                      </div>
-                    )}
-                  </DetailFields>
+                  </div>
                 }
               actions={
                 <DetailActions>
@@ -1016,54 +1088,51 @@ export default function BackupDetailPage() {
               }
               actionsExtra={
                 displayedValidation ? (
-                  <div className="mt-3 space-y-2 border-t pt-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium">
-                          Validation{" "}
-                          {displayedValidation.ok ? (
-                            <span className="text-green-600 dark:text-green-400">
-                              passed
-                            </span>
-                          ) : (
-                            <span className="text-destructive">failed</span>
-                          )}
-                        </p>
-                        <p className="text-xs text-muted-foreground">
-                          {displayedValidation.at
-                            ? formatInTimezone(
-                                new Date(displayedValidation.at),
-                                timezone
-                              )
-                            : "Just now"}
-                          {" · "}
-                          {validationSummary(displayedValidation.checks)}
-                        </p>
-                      </div>
-                      <button
+                  <div className="mt-3 border-t pt-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-medium">
+                        Validation{" "}
+                        {displayedValidation.ok ? (
+                          <span className="text-emerald-700 dark:text-emerald-400">
+                            passed
+                          </span>
+                        ) : (
+                          <span className="text-destructive">failed</span>
+                        )}
+                      </p>
+                      <Button
                         type="button"
+                        variant="ghost"
+                        size="sm"
                         onClick={() => setChecksToggle(!checksExpanded)}
                         aria-expanded={checksExpanded}
                         aria-controls="validation-checks"
-                        className="shrink-0 cursor-pointer text-xs text-muted-foreground underline-offset-2 hover:underline"
+                        className="-my-1.5 -mr-3 text-muted-foreground"
                       >
                         {checksExpanded ? "Hide" : "Details"}
-                      </button>
+                      </Button>
                     </div>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {displayedValidation.at
+                        ? formatInTimezone(new Date(displayedValidation.at), timezone)
+                        : "Just now"}
+                      {" · "}
+                      {validationSummary(displayedValidation.checks)}
+                    </p>
                     <ul
                       id="validation-checks"
                       hidden={!checksExpanded}
-                      className="space-y-1.5 text-sm"
+                      className="mt-2 divide-y border-t text-sm"
                     >
                       {displayedValidation.checks.map((check) => (
                         <li
                           key={check.id}
-                          className="flex gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5"
+                          className="flex gap-2 py-2"
                         >
                           {check.status === "pass" ? (
-                            <CheckCircle2Icon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-green-600 dark:text-green-400" />
+                            <CheckCircle2Icon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                           ) : check.status === "warn" ? (
-                            <AlertTriangleIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                            <AlertTriangleIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
                           ) : (
                             <XCircleIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" />
                           )}
@@ -1071,7 +1140,7 @@ export default function BackupDetailPage() {
                             <div className="text-sm font-medium leading-tight">
                               {check.label}
                             </div>
-                            <p className="break-words text-xs text-muted-foreground">
+                            <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                               {check.message}
                             </p>
                           </div>
@@ -1088,39 +1157,31 @@ export default function BackupDetailPage() {
               }
             >
               {!isLinkedCopy && !isInstanceBackup && (
-                <div className="rounded-lg border bg-card p-6 text-card-foreground shadow">
-                  <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <h2 className="flex items-center gap-2 text-xl font-semibold">
-                        <CopyIcon className="h-5 w-5" />
-                        Linked copies
-                      </h2>
-                      <p className="mt-1 text-sm text-muted-foreground">
-                        A copy re-lands this backup&apos;s latest successful output to a
-                        second destination after every run (3-2-1). A failing copy never
-                        affects this backup.
-                      </p>
-                    </div>
-                    {addCopyIssue ? (
-                      <button
+                <SectionCard
+                  title="Linked copies"
+                  description="A copy re-lands this backup's latest successful output to a second destination after every run (3-2-1). A failing copy never affects this backup."
+                  action={
+                    addCopyIssue ? (
+                      <Button
                         type="button"
+                        variant="outline"
+                        size="sm"
                         disabled
                         title={`${linkedCopyParentIssueTitle(addCopyIssue)}: ${addCopyIssue.message}`}
-                        className="inline-flex h-9 cursor-not-allowed items-center justify-center rounded-md border px-3 text-sm font-medium text-muted-foreground opacity-60"
                       >
-                        <PlusIcon className="mr-1.5 h-4 w-4" />
+                        <PlusIcon />
                         Add copy
-                      </button>
+                      </Button>
                     ) : (
-                      <Link
-                        href={`/backups/new?copyOf=${backup.id}`}
-                        className="inline-flex h-9 items-center justify-center rounded-md border px-3 text-sm font-medium transition-colors hover:bg-accent"
-                      >
-                        <PlusIcon className="mr-1.5 h-4 w-4" />
-                        Add copy
-                      </Link>
-                    )}
-                  </div>
+                      <Button asChild variant="outline" size="sm">
+                        <Link href={`/backups/new?copyOf=${backup.id}`}>
+                          <PlusIcon />
+                          Add copy
+                        </Link>
+                      </Button>
+                    )
+                  }
+                >
                   {addCopyIssue && (
                     <p className="mb-3 text-xs text-muted-foreground">
                       {linkedCopyParentIssueTitle(addCopyIssue)}. {addCopyIssue.message}
@@ -1151,8 +1212,8 @@ export default function BackupDetailPage() {
                                 {copy.enabled ? "Active" : "Paused"}
                               </Badge>
                             </div>
-                            <p className="mt-0.5 break-all text-xs text-muted-foreground">
-                              {copyDestinationLabel(copy)}
+                            <p className="mt-0.5 text-xs text-muted-foreground">
+                              <PathText path={copyDestinationLabel(copy)} />
                             </p>
                           </div>
                           <div className="flex shrink-0 items-center gap-2">
@@ -1171,54 +1232,52 @@ export default function BackupDetailPage() {
                       ))}
                     </ul>
                   )}
-                </div>
+                </SectionCard>
               )}
-              <div className="rounded-lg border bg-card p-6 text-card-foreground shadow">
-                <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <h2 className="flex items-center gap-2 text-xl font-semibold">
-                      <HardDriveIcon className="h-5 w-5" />
-                      {destinationKindOf(backup) === "local"
-                        ? "On-disk backups"
-                        : "Destination storage"}
-                    </h2>
-                    <p className="mt-1 text-sm text-muted-foreground">
-                      {destinationKindOf(backup) === "server"
-                        ? "Destination is on a remote server — totals come from the run history, not a disk walk."
-                        : destinationKindOf(backup) === "s3"
-                          ? "Destination is an S3 prefix — totals come from the run history, not an object listing."
-                          : destinationKindOf(backup) === "peer"
-                            ? `Destination is on ${friendName}'s computer — totals come from the run history.`
-                            : "Summary of files stored at this destination on the LazyBackup host."}
-                    </p>
-                  </div>
-                  <button
+              <SectionCard
+                title={
+                  destinationKindOf(backup) === "local"
+                    ? "On-disk backups"
+                    : "Destination storage"
+                }
+                description={
+                  destinationKindOf(backup) === "server"
+                    ? "Destination is on a remote server — totals come from the run history, not a disk walk."
+                    : destinationKindOf(backup) === "s3"
+                      ? "Destination is an S3 prefix — totals come from the run history, not an object listing."
+                      : destinationKindOf(backup) === "peer"
+                        ? `Destination is on ${friendName}'s computer — totals come from the run history.`
+                        : "Summary of files stored at this destination on the LazyBackup host."
+                }
+                action={
+                  <Button
                     type="button"
+                    variant="outline"
+                    size="sm"
                     onClick={() => void refreshStorage()}
                     disabled={storageQuery.isFetching || storageRefreshing}
-                    className="inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm transition-colors hover:bg-accent disabled:opacity-50"
                   >
                     <RefreshCwIcon
-                      className={`h-4 w-4 ${
-                        storageQuery.isFetching || storageRefreshing ? "animate-spin" : ""
-                      }`}
+                      className={cn(
+                        (storageQuery.isFetching || storageRefreshing) && "animate-spin"
+                      )}
                     />
                     Refresh
-                  </button>
-                </div>
-
+                  </Button>
+                }
+              >
                 <QueryState
                   query={storageQuery}
                   dataLabel="on-disk backups"
-                  errorIcon={<HardDriveIcon className="h-12 w-12 text-red-500" />}
+                  errorIcon={<HardDriveIcon className="size-8 text-destructive" />}
                   emptyIcon={
-                    <HardDriveIcon className="h-12 w-12 text-muted-foreground" />
+                    <HardDriveIcon className="size-8 text-muted-foreground" />
                   }
                   emptyMessage="No storage summary available"
                   isDataEmpty={(data) => !data}
                 >
                   {storage && (
-                    <div className="space-y-5">
+                    <div className="space-y-4">
                       {!storage.exists ? (
                         <p className="text-sm text-muted-foreground">
                           Destination path not found yet. It is created when the
@@ -1228,7 +1287,7 @@ export default function BackupDetailPage() {
                         <>
                           <div>
                             <div className="flex flex-wrap items-center gap-2">
-                              <div className="text-3xl font-bold">
+                              <div className="text-2xl font-bold tabular-nums">
                                 {storage.totalSize}
                               </div>
                               {storage.source === "history" ? (
@@ -1243,11 +1302,8 @@ export default function BackupDetailPage() {
                                 ? " · some sizes fall back to logical run totals"
                                 : ""}
                             </div>
-                            <p
-                              className="mt-1 break-all font-mono text-xs text-muted-foreground"
-                              title={storage.path}
-                            >
-                              {storage.path}
+                            <p className="mt-1 font-mono text-xs text-muted-foreground">
+                              <PathText path={storage.path} />
                             </p>
                             {storage.remote && storage.remoteServerName ? (
                               <p className="mt-1 text-xs text-muted-foreground">
@@ -1255,14 +1311,14 @@ export default function BackupDetailPage() {
                               </p>
                             ) : null}
                             {storage.warning ? (
-                              <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">
+                              <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
                                 {storage.warning}
                               </p>
                             ) : null}
                           </div>
 
                           {storage.dedup ? (
-                            <div className="rounded-md bg-muted/40 p-3 text-sm">
+                            <div className="rounded-md bg-muted/50 px-3 py-2 text-sm">
                               <span className="text-muted-foreground">
                                 Deduplicated:{" "}
                               </span>
@@ -1286,42 +1342,26 @@ export default function BackupDetailPage() {
                             </div>
                           ) : null}
 
-                          <dl className="grid grid-cols-2 gap-3 text-sm md:grid-cols-4">
-                              <div className="rounded-md bg-muted/40 p-3">
-                                <dt className="text-muted-foreground">Files</dt>
-                                <dd className="text-lg font-semibold">
-                                  {storage.fileCount}
-                                </dd>
-                              </div>
-                              <div className="rounded-md bg-muted/40 p-3">
-                                <dt className="text-muted-foreground">Folders</dt>
-                                <dd className="text-lg font-semibold">
-                                  {storage.directoryCount}
-                                </dd>
-                              </div>
-                              <div className="rounded-md bg-muted/40 p-3">
-                                <dt className="text-muted-foreground">
-                                  Versioning
-                                </dt>
-                                <dd className="text-lg font-semibold">
-                                  {storage.versioning.enabled
-                                    ? backup.versionRetentionMode === "gfs"
-                                      ? `${storage.versioning.versionCount} (smart)`
-                                      : `${storage.versioning.versionCount}/${
-                                          storage.versioning.versionsToKeep ?? "—"
-                                        }`
-                                    : "Off"}
-                                </dd>
-                              </div>
-                              <div className="rounded-md bg-muted/40 p-3">
-                                <dt className="text-muted-foreground">
-                                  Last modified
-                                </dt>
-                                <dd className="text-sm font-semibold leading-6">
-                                  {formatMtime(storage.lastModified, timezone)}
-                                </dd>
-                              </div>
-                            </dl>
+                          <dl className="grid grid-cols-2 gap-2 sm:gap-3 md:grid-cols-4">
+                            <StorageStat label="Files" value={storage.fileCount} />
+                            <StorageStat label="Folders" value={storage.directoryCount} />
+                            <StorageStat
+                              label="Versioning"
+                              value={
+                                storage.versioning.enabled
+                                  ? backup.versionRetentionMode === "gfs"
+                                    ? `${storage.versioning.versionCount} (smart)`
+                                    : `${storage.versioning.versionCount}/${
+                                        storage.versioning.versionsToKeep ?? "—"
+                                      }`
+                                  : "Off"
+                              }
+                            />
+                            <StorageStat
+                              label="Last modified"
+                              value={formatMtime(storage.lastModified, timezone)}
+                            />
+                          </dl>
 
                             <div>
                               <h3 className="mb-2 text-sm font-medium">
@@ -1334,6 +1374,7 @@ export default function BackupDetailPage() {
                                 entries={listingEntries}
                                 emptyLabel="Destination exists but has no readable files yet."
                                 timeZone={timezone}
+                                showVersionTag={listingEntries !== storage.versioning.versions}
                               />
                               {storage.truncated ? (
                                 <p className="mt-2 text-xs text-muted-foreground">
@@ -1346,7 +1387,7 @@ export default function BackupDetailPage() {
                     </div>
                   )}
                 </QueryState>
-              </div>
+              </SectionCard>
             </ResourceDetailLayout>
             </>
           ) : null}

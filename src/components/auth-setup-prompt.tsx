@@ -91,7 +91,7 @@ export function AuthSetupPrompt() {
 
         <form
           onSubmit={(event) => void handleSetPassword(event)}
-          className="space-y-3"
+          className="space-y-4"
           noValidate
         >
           <div className="space-y-2">
@@ -141,7 +141,7 @@ export function AuthSetupPrompt() {
             </p>
           ) : null}
 
-          <AlertDialogFooter className="flex-col gap-2 sm:flex-row">
+          <AlertDialogFooter>
             <LoadingButton
               type="button"
               variant="outline"

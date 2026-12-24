@@ -160,8 +160,8 @@ type RestoreRequestPayload = {
 
 type HistoryRestoreButtonProps = {
   entry: HistoryRestoreEntry
-  /** Compact list trigger vs larger detail trigger */
-  size?: "sm" | "default"
+  /** Compact list trigger, larger detail trigger, or icon only (named by aria-label). */
+  size?: "sm" | "default" | "icon"
   variant?: "ghost" | "outline" | "secondary"
   className?: string
   /** Custom trigger (e.g. DetailActionButton). Defaults to a compact Button. */
@@ -670,9 +670,16 @@ export function HistoryRestoreButton({
       {hideTrigger ? null : (
         <AlertDialogTrigger asChild>
           {children || (
-            <Button type="button" variant={variant} size={size} className={className}>
+            <Button
+              type="button"
+              variant={variant}
+              size={size}
+              className={className}
+              aria-label={size === "icon" ? label : undefined}
+              title={size === "icon" ? label : undefined}
+            >
               <RotateCcwIcon className={size === "sm" ? "h-3.5 w-3.5" : "h-4 w-4"} />
-              {label}
+              {size === "icon" ? null : label}
             </Button>
           )}
         </AlertDialogTrigger>
@@ -721,7 +728,7 @@ export function HistoryRestoreButton({
         ) : null}
 
         {entry.restoreDefaults?.configChangedSinceRun ? (
-          <Alert className="border-amber-500/40 bg-amber-500/10">
+          <Alert variant="warning">
             <AlertTriangleIcon className="h-4 w-4" />
             <AlertTitle>This backup was changed after this run</AlertTitle>
             <AlertDescription>
@@ -732,7 +739,7 @@ export function HistoryRestoreButton({
         ) : null}
 
         {restoredTarget ? (
-          <Alert className="border-emerald-500/40 bg-emerald-500/10">
+          <Alert variant="success">
             <CheckCircle2Icon className="h-4 w-4" />
             <AlertTitle>Restore complete</AlertTitle>
             <AlertDescription>
@@ -1090,13 +1097,7 @@ export function RestorePreflightAlert({
 }) {
   if (!preflight || restoredTarget) return null
   return (
-    <Alert
-      className={
-        preflight.tone === "warning"
-          ? "border-amber-500/40 bg-amber-500/10"
-          : "border-blue-500/30 bg-blue-500/5"
-      }
-    >
+    <Alert variant={preflight.tone === "warning" ? "warning" : "info"}>
       <AlertTriangleIcon className="h-4 w-4" />
       <AlertTitle>{preflight.title}</AlertTitle>
       <AlertDescription>{preflight.detail}</AlertDescription>

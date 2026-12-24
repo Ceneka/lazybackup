@@ -10,6 +10,11 @@ import {
   HistoryRestoreButton,
   type HistoryRestoreResult,
 } from "@/components/history-restore-button"
+import {
+  DetailField,
+  DetailFields,
+  ResourcePageHeader,
+} from "@/components/resource-detail-layout"
 import { RestoreLogDialog } from "@/components/restore-log-dialog"
 import {
   RestoreStatusBadge,
@@ -73,29 +78,23 @@ import {
   resolveFriendName,
   resolvePeer,
 } from "@/lib/peer/friend-copy"
-import { cn, formatBytes } from "@/lib/utils"
-import { format } from "date-fns"
+import { formatBytes } from "@/lib/utils"
+import { format, isSameDay } from "date-fns"
 import {
   AlertCircleIcon,
-  ArrowLeftIcon,
   ArrowRightIcon,
   CheckCircle2Icon,
   ClockIcon,
   CopyIcon,
-  FileIcon,
   FolderIcon,
   FolderOpenIcon,
-  HardDriveIcon,
   HistoryIcon,
   RotateCcwIcon,
-  ServerIcon,
-  UsersIcon,
   XCircleIcon,
   XIcon,
 } from "lucide-react"
-import Link from "next/link"
 import { useParams, useRouter } from "next/navigation"
-import { useEffect, useRef, useState } from "react"
+import { Fragment, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
 function runStatusBadge(status: string) {
@@ -103,7 +102,7 @@ function runStatusBadge(status: string) {
     return (
       <Badge variant="info" className="gap-1">
         <ClockIcon className="h-3 w-3" aria-hidden />
-        running
+        Running
       </Badge>
     )
   }
@@ -111,22 +110,19 @@ function runStatusBadge(status: string) {
     return (
       <Badge variant="success" className="gap-1">
         <CheckCircle2Icon className="h-3 w-3" aria-hidden />
-        success
+        Success
       </Badge>
     )
   }
   if (status === "failed") {
     return (
-      <Badge
-        variant="destructive"
-        className="gap-1 border-transparent bg-red-500/15 text-red-700 ring-1 ring-inset ring-red-500/30 dark:bg-red-400/10 dark:text-red-300 dark:ring-red-400/25"
-      >
+      <Badge variant="destructive" className="gap-1">
         <XCircleIcon className="h-3 w-3" aria-hidden />
-        failed
+        Failed
       </Badge>
     )
   }
-  return <Badge variant="muted">{status}</Badge>
+  return <Badge variant="muted" className="capitalize">{status}</Badge>
 }
 
 function statusBadge(
@@ -139,12 +135,12 @@ function statusBadge(
   }
 ) {
   return (
-    <div className="flex flex-wrap items-center justify-end gap-1">
+    <div className="flex flex-wrap items-center gap-1">
       {runStatusBadge(status)}
       {mailboxPending ? (
         <Badge variant="warning" className="gap-1">
           <ClockIcon className="h-3 w-3" aria-hidden />
-          waiting for bro
+          Waiting for bro
         </Badge>
       ) : null}
       <HistoryRetryBadge
@@ -153,6 +149,58 @@ function statusBadge(
         recoveredByHistoryId={retry?.recoveredByHistoryId}
       />
     </div>
+  )
+}
+
+/** The no-break space keeps "AM"/"PM" with its time when the value wraps. */
+const DATE_TIME_FORMAT = "MMM d, yyyy, h:mm\u00a0a"
+
+const logBlockClassName =
+  "max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/50 p-3 font-mono text-xs leading-relaxed"
+
+/** A path that wraps after its slashes before it splits a folder name. */
+function PathText({ path }: { path: string }) {
+  return (
+    <span className="[overflow-wrap:anywhere]">
+      {path.split("/").map((part, index) => (
+        <Fragment key={index}>
+          {index > 0 ? (
+            <>
+              /<wbr />
+            </>
+          ) : null}
+          {part}
+        </Fragment>
+      ))}
+    </span>
+  )
+}
+
+function EndpointLine({
+  name,
+  path,
+  arrow = false,
+}: {
+  name: string
+  path?: string | null
+  arrow?: boolean
+}) {
+  return (
+    <p>
+      {arrow ? (
+        <ArrowRightIcon
+          className="mr-1.5 inline size-3.5 align-[-2px] text-muted-foreground"
+          aria-hidden
+        />
+      ) : null}
+      {name}
+      {path ? (
+        <span className="text-muted-foreground">
+          {" · "}
+          <PathText path={path} />
+        </span>
+      ) : null}
+    </p>
   )
 }
 
@@ -342,50 +390,39 @@ export default function HistoryDetailPage() {
     ? peerObjectKey.slice(0, peerObjectKey.lastIndexOf("/"))
     : null
   const isPeerRun = Boolean(peerId)
+  const filesText =
+    entry?.fileCount != null &&
+    (!stats?.filesLabel || stats.filesLabel === String(entry.fileCount))
+      ? formatCount(entry.fileCount)
+      : (stats?.filesLabel ?? "—")
+  const hasRunSections =
+    isRunning ||
+    Boolean(entry?.logOutput) ||
+    Boolean(restoresQuery.data?.restores?.length)
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center gap-2">
-        <Button variant="outline" size="icon" asChild>
-          <Link href={backHref} aria-label="Back to history">
-            <ArrowLeftIcon className="h-4 w-4" />
-            <span className="sr-only">Back to history</span>
-          </Link>
-        </Button>
-        <h1 className="text-3xl font-bold">Backup Details</h1>
-        {isRunning ? (
-          <div className="ml-auto">
-            <CancelRunButton historyId={id} />
-          </div>
-        ) : null}
+      <div className="flex items-start justify-between gap-2">
+        <ResourcePageHeader
+          backHref={backHref}
+          backLabel="Back to history"
+          title="Backup Details"
+        />
+        {isRunning ? <CancelRunButton historyId={id} /> : null}
       </div>
 
       <QueryState
         query={query}
         dataLabel="backup history details"
-        errorIcon={<HistoryIcon className="h-12 w-12 text-red-500" />}
+        errorIcon={<HistoryIcon className="h-12 w-12 text-destructive" />}
       >
         {query.data && (
-          <div className="space-y-6">
+          <div className="space-y-4 sm:space-y-6">
             {query.data.status === "failed" && query.data.errorMessage ? (
-              <Alert
-                variant={isRetrying ? "default" : "destructive"}
-                className={
-                  isRetrying
-                    ? "border-amber-500/40 bg-amber-500/10"
-                    : "border-destructive/40 bg-destructive/5"
-                }
-              >
-                <AlertCircleIcon
-                  className={
-                    isRetrying
-                      ? "text-amber-600 dark:text-amber-400"
-                      : undefined
-                  }
-                  aria-hidden
-                />
-                <div className="col-start-2 flex flex-wrap items-center justify-between gap-2">
-                  <AlertTitle>
+              <Alert variant={isRetrying ? "warning" : "destructive"}>
+                <AlertCircleIcon aria-hidden />
+                <div className="col-start-2 flex min-w-0 items-start justify-between gap-2">
+                  <AlertTitle className="min-w-0">
                     {query.data.retryState === "recovered"
                       ? "Backup failed — recovered by retry"
                       : isRetrying
@@ -395,20 +432,15 @@ export default function HistoryDetailPage() {
                   <Button
                     type="button"
                     size="sm"
-                    variant="outline"
-                    className={cn(
-                      "h-7 px-2 text-xs",
-                      isRetrying
-                        ? "border-amber-500/40"
-                        : "border-destructive/40"
-                    )}
+                    variant="ghost"
+                    className="-mt-1.5 -mr-2 hover:bg-current/10 hover:text-current"
                     onClick={() => void handleCopyError()}
                   >
                     <CopyIcon className="h-3.5 w-3.5" />
                     Copy
                   </Button>
                 </div>
-                <AlertDescription className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded border border-current/20 bg-background/60 p-3 font-mono text-xs text-foreground">
+                <AlertDescription className="block max-h-64 min-w-0 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">
                   {query.data.errorMessage}
                 </AlertDescription>
               </Alert>
@@ -425,21 +457,12 @@ export default function HistoryDetailPage() {
               <div ref={restoreResultRef}>
                 <Alert
                   variant={
-                    restoreResult.status === "success" ? "default" : "destructive"
+                    restoreResult.status === "success" ? "success" : "destructive"
                   }
                   aria-live="polite"
-                  className={cn(
-                    "border",
-                    restoreResult.status === "success"
-                      ? "border-emerald-500/40 bg-emerald-500/10"
-                      : "border-destructive/40 bg-destructive/5"
-                  )}
                 >
                   {restoreResult.status === "success" ? (
-                    <CheckCircle2Icon
-                      className="text-emerald-600 dark:text-emerald-400"
-                      aria-hidden
-                    />
+                    <CheckCircle2Icon aria-hidden />
                   ) : (
                     <AlertCircleIcon aria-hidden />
                   )}
@@ -453,26 +476,26 @@ export default function HistoryDetailPage() {
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="-mr-2 -mt-1 h-7 px-2"
+                      className="-mt-1.5 -mr-2"
                       onClick={() => setRestoreResult(null)}
                       aria-label="Dismiss restore result"
                     >
                       <XIcon className="h-3.5 w-3.5" />
                     </Button>
                   </div>
-                  <AlertDescription className="space-y-2">
-                    <p className="break-words text-foreground">
+                  <AlertDescription className="min-w-0 space-y-2">
+                    <p className="break-words">
                       {restoreResult.message}
                     </p>
-                    <p className="text-xs text-muted-foreground">
+                    <p className="text-xs">
                       {format(new Date(restoreResult.at), "PPp")}
                     </p>
                     {restoreResult.log ? (
-                      <details open className="text-foreground">
+                      <details open className="w-full min-w-0">
                         <summary className="cursor-pointer text-xs font-medium">
                           Restore output
                         </summary>
-                        <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded border bg-muted p-3 font-mono text-xs">
+                        <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md bg-current/5 p-3 font-mono text-xs">
                           {restoreResult.log}
                         </pre>
                       </details>
@@ -482,368 +505,172 @@ export default function HistoryDetailPage() {
               </div>
             ) : null}
 
-            <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-3">
-              <div className="space-y-6 lg:col-span-2">
-                <Card>
-                  <CardHeader>
-                    <CardTitle className="flex items-center justify-between">
-                      <span>{config?.name || "Unknown Backup"}</span>
-                      {deliveryState ? (
-                        <DeliveryBadge
-                          state={deliveryState}
-                          friendName={friendName}
-                          error={deliveryError}
-                        />
+            <div className="grid grid-cols-1 items-start gap-4 sm:gap-6 md:grid-cols-[minmax(0,1fr)_18rem] md:grid-rows-[auto_1fr] lg:grid-cols-[minmax(0,1fr)_22rem]">
+              <Card>
+                <CardHeader>
+                  <CardTitle className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+                    <span className="min-w-0 break-words">
+                      {config?.name || "Unknown Backup"}
+                    </span>
+                    {deliveryState ? (
+                      <DeliveryBadge
+                        state={deliveryState}
+                        friendName={friendName}
+                        error={deliveryError}
+                      />
+                    ) : (
+                      statusBadge(
+                        query.data.status,
+                        Boolean(query.data.mailboxPending),
+                        {
+                          retryState: query.data.retryState,
+                          retryAt: query.data.retryAt,
+                          recoveredByHistoryId: query.data.recoveredByHistoryId,
+                        }
+                      )
+                    )}
+                  </CardTitle>
+                </CardHeader>
+                <CardContent>
+                  <DetailFields className="grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] gap-x-4 lg:grid-cols-3">
+                    <DetailField label="Started">
+                      {startMs != null && Number.isFinite(startMs) ? (
+                        <time
+                          dateTime={new Date(startMs).toISOString()}
+                          title={format(new Date(startMs), "PPPPpp")}
+                        >
+                          {format(new Date(startMs), DATE_TIME_FORMAT)}
+                        </time>
                       ) : (
-                        statusBadge(
-                          query.data.status,
-                          Boolean(query.data.mailboxPending),
-                          {
-                            retryState: query.data.retryState,
-                            retryAt: query.data.retryAt,
-                            recoveredByHistoryId:
-                              query.data.recoveredByHistoryId,
+                        "—"
+                      )}
+                    </DetailField>
+                    <DetailField label="Completed">
+                      {endMs != null && Number.isFinite(endMs) ? (
+                        <time
+                          dateTime={new Date(endMs).toISOString()}
+                          title={format(new Date(endMs), "PPPPpp")}
+                        >
+                          {format(
+                            new Date(endMs),
+                            startMs != null && isSameDay(startMs, endMs)
+                              ? "h:mm a"
+                              : DATE_TIME_FORMAT
+                          )}
+                        </time>
+                      ) : isRunning ? (
+                        "In progress"
+                      ) : (
+                        "—"
+                      )}
+                    </DetailField>
+                    <DetailField label="Duration" className="tabular-nums">
+                      {durationText}
+                    </DetailField>
+                    <DetailField label="Total Size">
+                      {stats?.sizeBytes != null
+                        ? formatBytes(stats.sizeBytes)
+                        : query.data.totalSize != null
+                          ? formatBytes(query.data.totalSize)
+                          : "—"}
+                    </DetailField>
+                    <DetailField label="Files">{filesText}</DetailField>
+                    {query.data.transferMode ? (
+                      <DetailField label="Transfer">
+                        <Badge
+                          variant={
+                            query.data.transferMode === "direct"
+                              ? "success"
+                              : "muted"
                           }
-                        )
-                      )}
-                    </CardTitle>
-                    <CardDescription>
-                      {query.data.startTime && (
-                        <>Backup from {format(new Date(query.data.startTime), "PPP 'at' p")}</>
-                      )}
-                    </CardDescription>
-                  </CardHeader>
-                  <CardContent className="space-y-4">
-                    <div className="grid grid-cols-2 gap-4">
-                      <div className="space-y-1">
-                        <div className="flex items-center text-sm text-muted-foreground">
-                          <ClockIcon className="w-4 h-4 mr-2" />
-                          Started
-                        </div>
-                        <div>
-                          {query.data.startTime ? (
-                            <>{format(new Date(query.data.startTime), "PPP 'at' p")}</>
-                          ) : (
-                            "—"
-                          )}
-                        </div>
-                      </div>
+                          title={query.data.transferModeReason || undefined}
+                        >
+                          {query.data.transferMode === "direct"
+                            ? "Direct"
+                            : "Relay"}
+                        </Badge>
+                      </DetailField>
+                    ) : null}
 
-                      <div className="space-y-1">
-                        <div className="flex items-center text-sm text-muted-foreground">
-                          <ClockIcon className="w-4 h-4 mr-2" />
-                          Completed
-                        </div>
-                        <div>
-                          {endMs != null ? (
-                            format(new Date(endMs), "PPP 'at' p")
-                          ) : isRunning ? (
-                            "In progress"
-                          ) : (
-                            "—"
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="space-y-1">
-                        <div className="flex items-center text-sm text-muted-foreground">
-                          <ClockIcon className="w-4 h-4 mr-2" />
-                          Duration
-                        </div>
-                        <div>{durationText}</div>
-                      </div>
-
-                      <div className="space-y-1">
-                        <div className="flex items-center text-sm text-muted-foreground">
-                          <FileIcon className="w-4 h-4 mr-2" />
-                          Files
-                        </div>
-                        <div>
-                          {stats?.filesLabel ??
-                            (query.data.fileCount != null
-                              ? formatCount(query.data.fileCount)
-                              : "—")}
-                        </div>
-                      </div>
-
-                      <div className="space-y-1 col-span-2">
-                        <div className="flex items-center text-sm text-muted-foreground">
-                          <ServerIcon className="w-4 h-4 mr-2" />
-                          Source → Destination
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5 break-words">
-                          <span>{config ? sourceEndpointName(config) : "—"}</span>
-                          {sourcePathText ? (
-                            <span className="text-muted-foreground">
-                              · {sourcePathText}
-                            </span>
-                          ) : null}
-                          <ArrowRightIcon
-                            className="h-3.5 w-3.5 text-muted-foreground"
-                            aria-hidden
+                    <DetailField label="Source → Destination" wide>
+                      {config ? (
+                        <div className="space-y-1">
+                          <EndpointLine
+                            name={sourceEndpointName(config)}
+                            path={sourcePathText}
                           />
-                          <span>
-                            {config ? destinationEndpointName(config) : "—"}
-                          </span>
-                          {config?.destinationPath ? (
-                            <span className="break-all text-muted-foreground">
-                              · {config.destinationPath}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
-
-                      <div className="space-y-1">
-                        <div className="flex items-center text-sm text-muted-foreground">
-                          <HardDriveIcon className="w-4 h-4 mr-2" />
-                          Total Size
-                        </div>
-                        <div>
-                          {stats?.sizeBytes != null
-                            ? formatBytes(stats.sizeBytes)
-                            : query.data.totalSize != null
-                              ? formatBytes(query.data.totalSize)
-                              : "—"}
-                        </div>
-                      </div>
-
-                      {isPeerRun ? (
-                        <div className="space-y-2 col-span-2">
-                          <div className="flex items-center text-sm text-muted-foreground">
-                            <UsersIcon className="w-4 h-4 mr-2" />
-                            Destination
-                          </div>
-                          <DeliveryBadge
-                            state={deliveryState}
-                            friendName={friendName}
-                            error={deliveryError}
+                          <EndpointLine
+                            arrow
+                            name={destinationEndpointName(config)}
+                            path={config.destinationPath}
                           />
-                          {!deliveryState
-                            ? statusBadge(query.data.status, undefined, {
-                                retryState: query.data.retryState,
-                                retryAt: query.data.retryAt,
-                                recoveredByHistoryId:
-                                  query.data.recoveredByHistoryId,
-                              })
-                            : null}
-                          <p className="text-sm text-muted-foreground">
-                            {deliveryState === "waiting"
-                              ? `Waiting for ${friendName}'s ${friendApp} — saved on this server, not yet on their disk.`
-                              : deliveryState === "failed"
-                                ? deliveryError ||
-                                  `This run could not be delivered to ${friendName}'s ${friendApp}.`
-                                : deliveryState === "stored"
-                                  ? `Stored on ${friendName}'s ${friendApp}.`
-                                  : "This run did not finish — no off-site copy was recorded."}
+                        </div>
+                      ) : (
+                        "—"
+                      )}
+                    </DetailField>
+
+                    {isPeerRun ? (
+                      <DetailField label="Destination" wide>
+                        <p>
+                          {deliveryState === "waiting"
+                            ? `Waiting for ${friendName}'s ${friendApp} — saved on this server, not yet on their disk.`
+                            : deliveryState === "failed"
+                              ? deliveryError ||
+                                `This run could not be delivered to ${friendName}'s ${friendApp}.`
+                              : deliveryState === "stored"
+                                ? `Stored on ${friendName}'s ${friendApp}.`
+                                : "This run did not finish — no off-site copy was recorded."}
+                        </p>
+                        {deliveryState === "waiting" &&
+                        query.data.deliveryProgress &&
+                        query.data.deliveryProgress.total > 0 ? (
+                          <p className="text-muted-foreground">
+                            {query.data.deliveryProgress.delivered} of{" "}
+                            {query.data.deliveryProgress.total} files delivered
                           </p>
-                          {deliveryState === "waiting" &&
-                          query.data.deliveryProgress &&
-                          query.data.deliveryProgress.total > 0 ? (
-                            <p className="text-sm text-muted-foreground">
-                              {query.data.deliveryProgress.delivered} of{" "}
-                              {query.data.deliveryProgress.total} files delivered
-                            </p>
-                          ) : null}
-                          <details className="text-xs text-muted-foreground">
-                            <summary className="cursor-pointer select-none">
+                        ) : null}
+                        {peerFolder || query.data.artifactPath ? (
+                          <details className="mt-1 text-xs text-muted-foreground">
+                            <summary className="cursor-pointer select-none py-1">
                               Technical details
                             </summary>
                             <div className="mt-1 space-y-1">
                               {peerFolder ? (
                                 <p>
                                   Folder:{" "}
-                                  <span className="font-mono">{peerFolder}</span>
+                                  <span className="font-mono">
+                                    <PathText path={peerFolder} />
+                                  </span>
                                 </p>
                               ) : null}
                               {query.data.artifactPath ? (
-                                <p className="break-all font-mono">
-                                  {query.data.artifactPath}
+                                <p className="font-mono">
+                                  <PathText path={query.data.artifactPath} />
                                 </p>
                               ) : null}
                             </div>
                           </details>
-                        </div>
-                      ) : query.data.artifactPath ? (
-                        <div className="space-y-1 col-span-2">
-                          <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-                            <HardDriveIcon className="w-4 h-4" />
-                            Artifact
-                            {isEncrypted ? (
-                              <>
-                                <Badge variant="warning">encrypted (.age)</Badge>
-                                <span className="text-xs">
-                                  Restore decrypts on this host
-                                </span>
-                              </>
-                            ) : null}
-                            {query.data.transferMode ? (
-                              <Badge
-                                variant={
-                                  query.data.transferMode === "direct"
-                                    ? "success"
-                                    : "muted"
-                                }
-                                title={query.data.transferModeReason || undefined}
-                              >
-                                {query.data.transferMode === "direct"
-                                  ? "Direct"
-                                  : "Relay"}
-                              </Badge>
-                            ) : null}
-                          </div>
-                          <div className="font-mono text-sm break-all">
-                            {query.data.artifactPath}
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
-                  </CardContent>
-                </Card>
+                        ) : null}
+                      </DetailField>
+                    ) : query.data.artifactPath ? (
+                      <DetailField label="Artifact" wide>
+                        <span className="font-mono text-[13px]">
+                          <PathText path={query.data.artifactPath} />
+                        </span>
+                        {isEncrypted ? (
+                          <span className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                            <Badge variant="muted">Encrypted (.age)</Badge>
+                            Restore decrypts on this host
+                          </span>
+                        ) : null}
+                      </DetailField>
+                    ) : null}
+                  </DetailFields>
+                </CardContent>
+              </Card>
 
-                {isRunning ? (
-                  <Card>
-                    <CardHeader>
-                      <CardTitle>Live log</CardTitle>
-                      <CardDescription>
-                        {livePhase
-                          ? `Current phase: ${livePhase}`
-                          : "The run is in progress; output streams here as it happens."}
-                      </CardDescription>
-                    </CardHeader>
-                    <CardContent>
-                      <LiveLogPanel log={liveLogText} phase={livePhase} />
-                    </CardContent>
-                  </Card>
-                ) : null}
-
-                {query.data.logOutput && (
-                  <Card>
-                    <CardHeader>
-                      <CardTitle>Log Output</CardTitle>
-                    </CardHeader>
-                    <CardContent>
-                      <Accordion type="single" collapsible>
-                        {(() => {
-                          const { preBackup, transfer, fileRetention, postBackup, onFailure } =
-                            splitBackupLog(query.data.logOutput ?? "")
-
-                          return (
-                            <>
-                              {preBackup && (
-                                <AccordionItem value="pre-backup">
-                                  <AccordionTrigger>Pre-Backup Commands</AccordionTrigger>
-                                  <AccordionContent>
-                                    <div className="bg-blue-50 dark:bg-blue-950/40 p-4 rounded border border-blue-200 dark:border-blue-900 whitespace-pre-wrap font-mono text-sm max-h-96 overflow-y-auto">
-                                      {preBackup}
-                                    </div>
-                                  </AccordionContent>
-                                </AccordionItem>
-                              )}
-
-                              <AccordionItem value="transfer">
-                                <AccordionTrigger>
-                                  {preBackup ? "Backup Transfer" : "Command Output"}
-                                </AccordionTrigger>
-                                <AccordionContent>
-                                  <div className="bg-muted p-4 rounded border whitespace-pre-wrap font-mono text-sm max-h-96 overflow-y-auto">
-                                    {transfer}
-                                  </div>
-                                </AccordionContent>
-                              </AccordionItem>
-
-                              {fileRetention && (
-                                <AccordionItem value="file-retention">
-                                  <AccordionTrigger>File Retention</AccordionTrigger>
-                                  <AccordionContent>
-                                    <div className="bg-amber-50 dark:bg-amber-950/40 p-4 rounded border border-amber-200 dark:border-amber-900 whitespace-pre-wrap font-mono text-sm max-h-96 overflow-y-auto">
-                                      {fileRetention}
-                                    </div>
-                                  </AccordionContent>
-                                </AccordionItem>
-                              )}
-
-                              {postBackup && (
-                                <AccordionItem value="post-backup">
-                                  <AccordionTrigger>Post-Backup Commands</AccordionTrigger>
-                                  <AccordionContent>
-                                    <div className="bg-emerald-50 dark:bg-emerald-950/40 p-4 rounded border border-emerald-200 dark:border-emerald-900 whitespace-pre-wrap font-mono text-sm max-h-96 overflow-y-auto">
-                                      {postBackup}
-                                    </div>
-                                  </AccordionContent>
-                                </AccordionItem>
-                              )}
-
-                              {onFailure && (
-                                <AccordionItem value="on-failure">
-                                  <AccordionTrigger>On-Failure Commands</AccordionTrigger>
-                                  <AccordionContent>
-                                    <div className="bg-rose-50 dark:bg-rose-950/40 p-4 rounded border border-rose-200 dark:border-rose-900 whitespace-pre-wrap font-mono text-sm max-h-96 overflow-y-auto">
-                                      {onFailure}
-                                    </div>
-                                  </AccordionContent>
-                                </AccordionItem>
-                              )}
-                            </>
-                          )
-                        })()}
-                      </Accordion>
-                    </CardContent>
-                  </Card>
-                )}
-
-                {restoresQuery.data?.restores?.length ? (
-                  <Card>
-                    <CardHeader>
-                      <CardTitle>Restores from this run</CardTitle>
-                      <CardDescription>
-                        Every attempt is recorded so you can verify what was
-                        written and where.
-                      </CardDescription>
-                    </CardHeader>
-                    <CardContent className="space-y-3">
-                      {restoresQuery.data.restores.map((run) => (
-                        <div
-                          key={run.id}
-                          className="flex flex-wrap items-start justify-between gap-2 border-b pb-3 last:border-0 last:pb-0"
-                        >
-                          <div className="min-w-0 space-y-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <RestoreStatusBadge status={run.status} />
-                              <span className="text-sm text-muted-foreground">
-                                {format(new Date(run.startTime), "PPp")}
-                              </span>
-                              <span className="text-xs text-muted-foreground">
-                                by {run.triggeredBy || "unknown"}
-                              </span>
-                            </div>
-                            <p className="text-sm">
-                              <RestoreTargetText target={run.target} />
-                            </p>
-                            {run.errorMessage ? (
-                              <p className="break-words text-xs text-destructive">
-                                {run.errorMessage}
-                              </p>
-                            ) : null}
-                            {run.status === "running" ? (
-                              <RestoreRunLiveProgress restoreId={run.id} />
-                            ) : null}
-                          </div>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => setRestoreLogId(run.id)}
-                          >
-                            View log
-                          </Button>
-                        </div>
-                      ))}
-                    </CardContent>
-                  </Card>
-                ) : null}
-              </div>
-
-              <div className="w-full self-start">
+              <div className="w-full min-w-0 self-start md:col-start-2 md:row-span-2 md:row-start-1">
                 <Card>
                   <CardHeader>
                     <CardTitle>Actions</CardTitle>
@@ -919,6 +746,152 @@ export default function HistoryDetailPage() {
                   </CardContent>
                 </Card>
               </div>
+
+              {hasRunSections ? (
+                <div className="min-w-0 space-y-4 sm:space-y-6">
+                  {isRunning ? (
+                    <Card>
+                      <CardHeader>
+                        <CardTitle>Live log</CardTitle>
+                        <CardDescription>
+                          {livePhase
+                            ? `Current phase: ${livePhase}`
+                            : "The run is in progress; output streams here as it happens."}
+                        </CardDescription>
+                      </CardHeader>
+                      <CardContent>
+                        <LiveLogPanel log={liveLogText} phase={livePhase} />
+                      </CardContent>
+                    </Card>
+                  ) : null}
+
+                  {query.data.logOutput && (
+                    <Card>
+                      <CardHeader>
+                        <CardTitle>Log Output</CardTitle>
+                      </CardHeader>
+                      <CardContent>
+                        <Accordion type="single" collapsible className="-my-2">
+                          {(() => {
+                            const { preBackup, transfer, fileRetention, postBackup, onFailure } =
+                              splitBackupLog(query.data.logOutput ?? "")
+
+                            return (
+                              <>
+                                {preBackup && (
+                                  <AccordionItem value="pre-backup">
+                                    <AccordionTrigger className="py-2.5">Pre-Backup Commands</AccordionTrigger>
+                                    <AccordionContent>
+                                      <div className={logBlockClassName}>
+                                        {preBackup}
+                                      </div>
+                                    </AccordionContent>
+                                  </AccordionItem>
+                                )}
+
+                                <AccordionItem value="transfer">
+                                  <AccordionTrigger className="py-2.5">
+                                    {preBackup ? "Backup Transfer" : "Command Output"}
+                                  </AccordionTrigger>
+                                  <AccordionContent>
+                                    <div className={logBlockClassName}>
+                                      {transfer}
+                                    </div>
+                                  </AccordionContent>
+                                </AccordionItem>
+
+                                {fileRetention && (
+                                  <AccordionItem value="file-retention">
+                                    <AccordionTrigger className="py-2.5">File Retention</AccordionTrigger>
+                                    <AccordionContent>
+                                      <div className={logBlockClassName}>
+                                        {fileRetention}
+                                      </div>
+                                    </AccordionContent>
+                                  </AccordionItem>
+                                )}
+
+                                {postBackup && (
+                                  <AccordionItem value="post-backup">
+                                    <AccordionTrigger className="py-2.5">Post-Backup Commands</AccordionTrigger>
+                                    <AccordionContent>
+                                      <div className={logBlockClassName}>
+                                        {postBackup}
+                                      </div>
+                                    </AccordionContent>
+                                  </AccordionItem>
+                                )}
+
+                                {onFailure && (
+                                  <AccordionItem value="on-failure">
+                                    <AccordionTrigger className="py-2.5">On-Failure Commands</AccordionTrigger>
+                                    <AccordionContent>
+                                      <div className={logBlockClassName}>
+                                        {onFailure}
+                                      </div>
+                                    </AccordionContent>
+                                  </AccordionItem>
+                                )}
+                              </>
+                            )
+                          })()}
+                        </Accordion>
+                      </CardContent>
+                    </Card>
+                  )}
+
+                  {restoresQuery.data?.restores?.length ? (
+                    <Card>
+                      <CardHeader>
+                        <CardTitle>Restores from this run</CardTitle>
+                        <CardDescription>
+                          Every attempt is recorded so you can verify what was
+                          written and where.
+                        </CardDescription>
+                      </CardHeader>
+                      <CardContent className="space-y-3">
+                        {restoresQuery.data.restores.map((run) => (
+                          <div
+                            key={run.id}
+                            className="flex flex-wrap items-start justify-between gap-2 border-b pb-3 last:border-0 last:pb-0"
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <RestoreStatusBadge status={run.status} />
+                                <span className="text-sm text-muted-foreground">
+                                  {format(new Date(run.startTime), "PPp")}
+                                </span>
+                                <span className="text-xs text-muted-foreground">
+                                  by {run.triggeredBy || "unknown"}
+                                </span>
+                              </div>
+                              <p className="text-sm">
+                                <RestoreTargetText target={run.target} />
+                              </p>
+                              {run.errorMessage ? (
+                                <p className="break-words text-xs text-destructive">
+                                  {run.errorMessage}
+                                </p>
+                              ) : null}
+                              {run.status === "running" ? (
+                                <RestoreRunLiveProgress restoreId={run.id} />
+                              ) : null}
+                            </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setRestoreLogId(run.id)}
+                            >
+                              View log
+                            </Button>
+                          </div>
+                        ))}
+                      </CardContent>
+                    </Card>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           </div>
         )}

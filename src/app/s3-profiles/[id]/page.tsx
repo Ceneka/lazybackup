@@ -114,8 +114,8 @@ export default function S3ProfilePage() {
     <QueryState
       query={query}
       dataLabel="S3 profile"
-      errorIcon={<CloudIcon className="h-12 w-12 text-red-500" />}
-      emptyIcon={<CloudIcon className="h-12 w-12 text-muted-foreground" />}
+      errorIcon={<CloudIcon className="h-12 w-12 text-destructive" />}
+      emptyIcon={<CloudIcon className="size-8 text-muted-foreground" />}
       emptyMessage="S3 profile not found"
       isDataEmpty={(data) => !data}
     >
@@ -127,7 +127,7 @@ export default function S3ProfilePage() {
           detailsTitle="S3 details"
           details={
             <DetailFields>
-              <DetailField label="Endpoint" mono>{query.data.endpoint}</DetailField>
+              <DetailField label="Endpoint" mono wide>{query.data.endpoint}</DetailField>
               <DetailField label="Bucket">{query.data.bucket}</DetailField>
               <DetailField label="Region">{query.data.region}</DetailField>
               <DetailField label="Access Key ID" mono>{query.data.accessKeyId}</DetailField>

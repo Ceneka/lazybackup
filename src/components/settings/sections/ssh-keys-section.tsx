@@ -189,13 +189,13 @@ export function SshKeysSection() {
           <QueryState
             query={storedKeysQuery}
             dataLabel="SSH keys"
-            errorIcon={<KeyIcon className="h-12 w-12 text-red-500" />}
-            emptyIcon={<KeyIcon className="h-12 w-12 text-muted-foreground" />}
+            errorIcon={<KeyIcon className="size-8 text-destructive" />}
+            emptyIcon={<KeyIcon className="size-8 text-muted-foreground" />}
             emptyMessage="No SSH keys stored in the database"
             emptyDescription="Add a private key below, or generate one with LazyBackup."
             isDataEmpty={(data) => !data?.length}
           >
-            <div className="space-y-3">
+            <div className="divide-y">
               {keysQuery.keys.map((key: SSHKey) => {
                 const servers = key.usedByServers ?? []
                 const gitReposUsed = key.usedByGitRepos ?? []
@@ -216,11 +216,11 @@ export function SshKeysSection() {
                 return (
                   <div
                     key={key.id}
-                    className="flex items-start justify-between gap-3 rounded-md border p-3"
+                    className="flex items-start justify-between gap-2 py-3 first:pt-0 last:pb-0"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <p className="break-words font-medium">{key.name}</p>
+                        <p className="break-words text-sm font-medium">{key.name}</p>
                         {!inUse ? (
                           key.provisional ? (
                             <Badge
@@ -242,26 +242,26 @@ export function SshKeysSection() {
                         ) : null}
                       </div>
                       {!hasMaterial ? (
-                        <p className="text-sm text-amber-600 dark:text-amber-400">
+                        <p className="mt-0.5 text-xs text-amber-700 dark:text-amber-400">
                           No key material — delete this entry and add the key
                           again
                         </p>
                       ) : (
-                        <p className="break-all text-sm text-muted-foreground">
+                        <p className="mt-0.5 break-all text-xs text-muted-foreground">
                           {key.privateKeyPath
                             ? `Path: ${key.privateKeyPath}`
                             : "Stored in database"}
                         </p>
                       )}
                       {servers.length > 0 && (
-                        <p className="mt-1 break-words text-xs text-amber-600 dark:text-amber-400">
+                        <p className="mt-1 break-words text-xs text-muted-foreground">
                           Used by servers:{" "}
                           {servers.map((server, i) => (
                             <span key={server.id}>
                               {i > 0 ? ", " : ""}
                               <Link
                                 href={`/servers/${server.id}`}
-                                className="underline hover:no-underline"
+                                className="underline underline-offset-2 hover:text-foreground"
                               >
                                 {server.name}
                               </Link>
@@ -270,14 +270,14 @@ export function SshKeysSection() {
                         </p>
                       )}
                       {gitReposUsed.length > 0 && (
-                        <p className="mt-1 break-words text-xs text-amber-600 dark:text-amber-400">
+                        <p className="mt-1 break-words text-xs text-muted-foreground">
                           Used by Git repositories:{" "}
                           {gitReposUsed.map((repo, i) => (
                             <span key={repo.id}>
                               {i > 0 ? ", " : ""}
                               <Link
                                 href={`/git-repos/${repo.id}`}
-                                className="underline hover:no-underline"
+                                className="underline underline-offset-2 hover:text-foreground"
                               >
                                 {repo.name}
                               </Link>
@@ -286,7 +286,7 @@ export function SshKeysSection() {
                         </p>
                       )}
                     </div>
-                    <div className="flex shrink-0 items-center">
+                    <div className="-my-1 -mr-1 flex shrink-0 items-center text-muted-foreground">
                       {hasMaterial && (
                         <Button
                           variant="ghost"
@@ -359,7 +359,7 @@ export function SshKeysSection() {
               </Button>
               {addFormOpen ? (
                 <div id="add-ssh-key-form" className="mt-4 space-y-4">
-                  <div className="grid w-full gap-1.5">
+                  <div className="grid w-full gap-2">
                     <Label htmlFor="new-key-name">Key name</Label>
                     <Input
                       id="new-key-name"
@@ -368,7 +368,7 @@ export function SshKeysSection() {
                       placeholder="My SSH Key"
                     />
                   </div>
-                  <div className="grid w-full gap-1.5">
+                  <div className="grid w-full gap-2">
                     <Label htmlFor="new-key-content">
                       Private key content
                     </Label>
@@ -380,7 +380,7 @@ export function SshKeysSection() {
                         setKeyContentError(null)
                       }}
                       placeholder="Paste your private key content here (required)"
-                      className="min-h-[100px]"
+                      className="min-h-[100px] font-mono text-xs md:text-xs"
                       aria-invalid={Boolean(keyContentError) || undefined}
                       aria-describedby="new-key-content-help"
                     />
@@ -404,7 +404,7 @@ export function SshKeysSection() {
                     loadingText="Adding..."
                     disabled={!newKeyName.trim() || !newKeyContent.trim()}
                   >
-                    <PlusIcon className="mr-2 h-4 w-4" />
+                    <PlusIcon className="h-4 w-4" />
                     Add SSH Key
                   </LoadingButton>
                 </div>
@@ -425,19 +425,19 @@ export function SshKeysSection() {
           <QueryState
             query={systemKeysQuery}
             dataLabel="system SSH keys"
-            errorIcon={<KeyIcon className="h-12 w-12 text-red-500" />}
-            emptyIcon={<KeyIcon className="h-12 w-12 text-muted-foreground" />}
+            errorIcon={<KeyIcon className="size-8 text-destructive" />}
+            emptyIcon={<KeyIcon className="size-8 text-muted-foreground" />}
             emptyMessage="No SSH keys found on your system"
             isDataEmpty={(data) => !data?.length}
           >
-            <div className="space-y-3">
+            <div className="divide-y">
               {keysQuery.systemKeys.map((key: SystemSSHKey) => (
                 <div
                   key={key.privateKeyPath}
-                  className="flex items-center justify-between gap-3 rounded-md border p-3"
+                  className="flex items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
                 >
                   <div className="min-w-0 flex-1">
-                    <p className="break-words font-medium">{key.name}</p>
+                    <p className="break-words text-sm font-medium">{key.name}</p>
                     <p className="break-all text-xs text-muted-foreground">
                       {key.privateKeyPath}
                     </p>
@@ -486,9 +486,9 @@ export function SshKeysSection() {
                   value={localDefaultSshKeyPath}
                   onChange={(e) => setLocalDefaultSshKeyPath(e.target.value)}
                   placeholder="~/.ssh/id_rsa"
-                  className="mt-1"
+                  className="mt-2"
                 />
-                <p className="mt-1 text-sm text-muted-foreground">
+                <p className="mt-1.5 text-xs text-muted-foreground">
                   Fallback path to look for SSH keys on this host.
                 </p>
               </div>
@@ -506,9 +506,9 @@ export function SshKeysSection() {
                     setLocalSshKeepAliveInterval(e.target.value)
                   }
                   placeholder="60"
-                  className="mt-1 sm:w-32"
+                  className="mt-2 sm:w-32"
                 />
-                <p className="mt-1 text-sm text-muted-foreground">
+                <p className="mt-1.5 text-xs text-muted-foreground">
                   Send a keep-alive packet at this interval to prevent
                   connection timeouts.
                 </p>

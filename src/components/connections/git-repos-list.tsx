@@ -18,8 +18,8 @@ export function ConnectionsGitReposList() {
     <QueryState
       query={query}
       dataLabel="Git repositories"
-      errorIcon={<GitBranchIcon className="h-12 w-12 text-red-500" />}
-      emptyIcon={<GitBranchIcon className="h-12 w-12 text-muted-foreground" />}
+      errorIcon={<GitBranchIcon className="h-12 w-12 text-destructive" />}
+      emptyIcon={<GitBranchIcon className="size-8 text-muted-foreground" />}
       emptyMessage="No Git repositories found"
       emptyDescription="Add a remote to clone as a bare mirror on each backup run."
       emptyAction={
@@ -32,7 +32,7 @@ export function ConnectionsGitReposList() {
       }
     >
       {query.data && query.data.length > 0 && (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:gap-4 md:grid-cols-2 lg:grid-cols-3">
           {query.data.map((repo) => (
             <ResourceListCard
               key={repo.id}
@@ -49,8 +49,12 @@ export function ConnectionsGitReposList() {
               })}
               flash={actions.flashFor(`git:${repo.id}`)}
             >
-              <p className="truncate font-mono text-xs">{repo.url}</p>
-              <p>{repo.sshKey?.name ? `SSH key: ${repo.sshKey.name}` : "HTTPS (no SSH key)"}</p>
+              <p className="truncate" title={repo.url}>
+                {repo.url}
+              </p>
+              <p className="truncate text-xs">
+                {repo.sshKey?.name ? `SSH key: ${repo.sshKey.name}` : "HTTPS (no SSH key)"}
+              </p>
             </ResourceListCard>
           ))}
         </div>

@@ -207,20 +207,22 @@ function NewBackupForm() {
           dataLabel="servers"
           isDataEmpty={() => false}
         >
-          <div className="space-y-4">
+          <div className="space-y-6">
             {peerMissing && (
-              <Alert>
+              <Alert variant="warning">
                 <AlertTriangleIcon className="h-4 w-4" />
                 <AlertTitle>That friend is no longer paired</AlertTitle>
                 <AlertDescription>
-                  Pick another friend below, or{" "}
-                  <Link
-                    href="/settings?tab=bro"
-                    className="underline underline-offset-2"
-                  >
-                    manage Bro Space
-                  </Link>
-                  .
+                  <p>
+                    Pick another friend below, or{" "}
+                    <Link
+                      href="/settings?tab=bro"
+                      className="underline underline-offset-2"
+                    >
+                      manage Bro Space
+                    </Link>
+                    .
+                  </p>
                 </AlertDescription>
               </Alert>
             )}
@@ -243,7 +245,7 @@ function NewBackupForm() {
               cloneQuery.data &&
               (cloneQuery.data.hasDbPassword ||
                 cloneQuery.data.hasInstanceBackupPassphrase) && (
-                <Alert>
+                <Alert variant="warning">
                   <AlertTriangleIcon className="h-4 w-4" />
                   <AlertTitle>Credentials are not copied</AlertTitle>
                   <AlertDescription>

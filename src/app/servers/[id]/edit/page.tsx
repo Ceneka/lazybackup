@@ -4,13 +4,20 @@ import {
   ConnectionTestResultPanel,
   ServerTransportDetails,
 } from "@/components/connections/connection-test-result"
-import { FieldError, PasswordInput } from "@/components/connections/form-controls"
+import {
+  connectionInputClass,
+  FieldError,
+  PasswordInput,
+} from "@/components/connections/form-controls"
 import { PasswordAuthWarning } from "@/components/connections/server-auth"
 import { ResourceEditLayout } from "@/components/resource-detail-layout"
 import { SSHKeyBootstrap } from "@/components/ssh-key-bootstrap"
-import { Button } from '@/components/ui/button'
+import { Button } from "@/components/ui/button"
+import { NativeSelect } from "@/components/ui/select"
+import { textareaClassName } from "@/components/ui/textarea"
 import { DataState } from "@/components/ui/data-state"
 import { ApiError, readApiError } from "@/lib/api/client-error"
+import { cn } from "@/lib/utils"
 import {
   testServerFromForm,
   useServer,
@@ -301,12 +308,9 @@ export default function EditServerPage() {
         emptyMessage="Server not found"
         emptyDescription="The server you're trying to edit doesn't exist or has been deleted."
         emptyAction={
-          <Link
-            href="/connections?tab=servers"
-            className="inline-flex h-10 items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
-          >
-            Back to servers
-          </Link>
+          <Button asChild>
+            <Link href="/connections?tab=servers">Back to servers</Link>
+          </Button>
         }
         onRetry={() => void refetch()}
         isRetrying={isFetching}
@@ -315,7 +319,7 @@ export default function EditServerPage() {
           <form onSubmit={handleSubmit} className="space-y-6">
             <div className="space-y-4">
               <div>
-                <label htmlFor="name" className="block text-sm font-medium mb-2">
+                <label htmlFor="name" className="mb-1.5 block text-sm font-medium">
                   Server Name
                 </label>
                 <input
@@ -325,7 +329,7 @@ export default function EditServerPage() {
                   required
                   value={formData.name}
                   onChange={handleChange}
-                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                  className={connectionInputClass}
                   placeholder="My Server"
                   aria-invalid={fieldErrors.name ? true : undefined}
                   aria-describedby={fieldErrors.name ? "server-name-error" : undefined}
@@ -333,10 +337,10 @@ export default function EditServerPage() {
                 <FieldError id="server-name-error" message={fieldErrors.name} />
               </div>
 
-              {/* Host + Port share a row on desktop; Port gets a compact column. */}
-              <div className="grid gap-4 sm:grid-cols-[1fr_8rem]">
+              {/* Host + Port share a row; Port gets a compact column. */}
+              <div className="grid grid-cols-[minmax(0,1fr)_5.5rem] gap-3 sm:grid-cols-[minmax(0,1fr)_8rem] sm:gap-4">
               <div>
-                <label htmlFor="host" className="block text-sm font-medium mb-2">
+                <label htmlFor="host" className="mb-1.5 block text-sm font-medium">
                   Host
                 </label>
                 <input
@@ -346,7 +350,7 @@ export default function EditServerPage() {
                   required
                   value={formData.host}
                   onChange={handleChange}
-                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                  className={connectionInputClass}
                   placeholder="example.com or 192.168.1.1"
                   aria-invalid={errorFor("host") ? true : undefined}
                   aria-describedby={errorFor("host") ? "server-host-error" : undefined}
@@ -355,7 +359,7 @@ export default function EditServerPage() {
               </div>
 
               <div>
-                <label htmlFor="port" className="block text-sm font-medium mb-2">
+                <label htmlFor="port" className="mb-1.5 block text-sm font-medium">
                   Port
                 </label>
                 <input
@@ -365,7 +369,7 @@ export default function EditServerPage() {
                   required
                   value={formData.port}
                   onChange={handleChange}
-                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                  className={connectionInputClass}
                   placeholder="22"
                   min="1"
                   max="65535"
@@ -377,7 +381,7 @@ export default function EditServerPage() {
               </div>
 
               <div>
-                <label htmlFor="username" className="block text-sm font-medium mb-2">
+                <label htmlFor="username" className="mb-1.5 block text-sm font-medium">
                   Username
                 </label>
                 <input
@@ -387,7 +391,7 @@ export default function EditServerPage() {
                   required
                   value={formData.username}
                   onChange={handleChange}
-                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                  className={connectionInputClass}
                   placeholder="root"
                   aria-invalid={errorFor("username") ? true : undefined}
                   aria-describedby={errorFor("username") ? "server-username-error" : undefined}
@@ -419,24 +423,23 @@ export default function EditServerPage() {
               />
 
               <div>
-                <label htmlFor="authType" className="block text-sm font-medium mb-2">
+                <label htmlFor="authType" className="mb-1.5 block text-sm font-medium">
                   Authentication Type
                 </label>
-                <select
+                <NativeSelect
                   id="authType"
                   name="authType"
                   value={authType}
                   onChange={handleAuthTypeChange}
-                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <option value="password">Password</option>
                   <option value="key">SSH Key</option>
-                </select>
+                </NativeSelect>
               </div>
 
               {authType === 'password' ? (
                 <div>
-                  <label htmlFor="password" className="block text-sm font-medium mb-2">
+                  <label htmlFor="password" className="mb-1.5 block text-sm font-medium">
                     Password
                   </label>
                   <PasswordInput
@@ -451,7 +454,7 @@ export default function EditServerPage() {
                     aria-describedby={errorFor("password") ? "server-password-error" : undefined}
                   />
                   <FieldError id="server-password-error" message={errorFor("password")} />
-                  <p className="text-sm text-muted-foreground mt-1">
+                  <p className="mt-1.5 text-xs text-muted-foreground">
                     {server.hasPassword
                       ? "A password is stored. Leave blank to keep it, or enter a new one to replace."
                       : "Password can test a connection, but backups need an SSH key — use Create key above."}
@@ -460,11 +463,11 @@ export default function EditServerPage() {
               ) : (
                 <div className="space-y-4">
                   <div>
-                    <label htmlFor="sshKeyId" className="block text-sm font-medium mb-2">
+                    <label htmlFor="sshKeyId" className="mb-1.5 block text-sm font-medium">
                       Select SSH Key
                     </label>
-                    <div className="flex items-center space-x-2">
-                      <select
+                    <div className="flex items-center gap-2">
+                      <NativeSelect
                         id="sshKeyId"
                         name="sshKeyId"
                         value={
@@ -472,7 +475,6 @@ export default function EditServerPage() {
                           (formData.systemKeyPath ? `system:${formData.systemKeyPath}` : "")
                         }
                         onChange={handleSshKeySelectChange}
-                        className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <option value="">-- Enter key manually or select below --</option>
                         {keysLoading ? (
@@ -502,20 +504,19 @@ export default function EditServerPage() {
                             )}
                           </>
                         )}
-                      </select>
-                      <Link
-                        href="/settings?tab=ssh-keys"
-                        className="inline-flex items-center justify-center rounded-md text-sm font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 bg-secondary text-secondary-foreground hover:bg-secondary/80 h-10 px-4 py-2"
-                      >
-                        <KeyIcon className="h-4 w-4 mr-2" />
-                        Manage
-                      </Link>
+                      </NativeSelect>
+                      <Button asChild variant="outline" className="shrink-0">
+                        <Link href="/settings?tab=ssh-keys">
+                          <KeyIcon />
+                          Manage
+                        </Link>
+                      </Button>
                     </div>
                   </div>
 
                   {!formData.sshKeyId && !formData.systemKeyPath && (
                     <div>
-                      <label htmlFor="privateKey" className="block text-sm font-medium mb-2">
+                      <label htmlFor="privateKey" className="mb-1.5 block text-sm font-medium">
                         Private Key
                       </label>
                       <textarea
@@ -524,7 +525,7 @@ export default function EditServerPage() {
                         value={formData.privateKey}
                         onChange={handleChange}
                         rows={8}
-                        className="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                        className={cn(textareaClassName, "min-h-[120px] font-mono text-xs md:text-xs")}
                         placeholder={
                           server.hasPrivateKey
                             ? "Leave blank to keep existing key"
@@ -535,7 +536,7 @@ export default function EditServerPage() {
                       />
                       <FieldError id="server-private-key-error" message={errorFor("privateKey")} />
                       {server.hasPrivateKey && (
-                        <p className="text-sm text-muted-foreground mt-1">
+                        <p className="mt-1.5 text-xs text-muted-foreground">
                           A private key is stored. Leave blank to keep it, or paste a new key to replace.
                         </p>
                       )}
@@ -552,7 +553,7 @@ export default function EditServerPage() {
             ) : null}
 
             <div className="space-y-2">
-              <div className="flex space-x-4">
+              <div className="flex gap-2">
                 <Button
                   type="button"
                   variant="outline"
@@ -561,7 +562,7 @@ export default function EditServerPage() {
                 >
                   {testingBackup ? (
                     <>
-                      <Loader2Icon className="mr-2 h-4 w-4 animate-spin" />
+                      <Loader2Icon className="animate-spin" />
                       Testing connection...
                     </>
                   ) : (
@@ -594,27 +595,20 @@ export default function EditServerPage() {
               ) : null}
             </div>
 
-            <div className="flex justify-end space-x-2">
-              <Link
-                href={`/servers/${serverId}`}
-                className="inline-flex items-center justify-center rounded-md text-sm font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 border border-input bg-background hover:bg-accent hover:text-accent-foreground h-10 px-4 py-2"
-              >
-                Cancel
-              </Link>
-              <button
-                type="submit"
-                disabled={loading}
-                className="inline-flex items-center justify-center rounded-md text-sm font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 bg-primary text-primary-foreground hover:bg-primary/90 h-10 px-4 py-2"
-              >
+            <div className="flex justify-end gap-2 border-t pt-4 max-sm:*:flex-1">
+              <Button asChild variant="outline">
+                <Link href={`/servers/${serverId}`}>Cancel</Link>
+              </Button>
+              <Button type="submit" disabled={loading}>
                 {loading ? (
                   <>
-                    <Loader2Icon className="mr-2 h-4 w-4 animate-spin" />
+                    <Loader2Icon className="animate-spin" />
                     Saving...
                   </>
                 ) : (
                   'Save changes'
                 )}
-              </button>
+              </Button>
             </div>
           </form>
         ) : null}

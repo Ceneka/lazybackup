@@ -28,7 +28,6 @@ import { friendNamesForPeerDestinations } from "@/lib/peer/friend-copy"
 import { useResourceQuickActions } from "@/lib/resource-actions"
 import { cn } from "@/lib/utils"
 import {
-  ArrowRightIcon,
   CalendarIcon,
   CheckCircle2Icon,
   ClockIcon,
@@ -246,44 +245,36 @@ function BackupsPageContent() {
       <PageHeader
         title="Backup Configurations"
         actions={
-          <Link
-            href="/backups/new"
-            className="inline-flex h-10 items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground ring-offset-background transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50"
-          >
-            <PlusIcon className="mr-2 h-4 w-4" />
-            Add Backup
-          </Link>
+          <Button asChild>
+            <Link href="/backups/new">
+              <PlusIcon />
+              Add Backup
+            </Link>
+          </Button>
         }
       />
 
       {query.data && query.data.length > 0 && (
         <div className="space-y-2">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-4">
-            <div className="relative min-w-0 flex-1">
-              <SearchIcon className="absolute left-2 top-2.5 h-4 w-4 text-muted-foreground" />
-              <Input
-                type="search"
-                placeholder="Search by name, server, or path..."
-                className="pl-8 pr-8"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                aria-label="Search backups"
-              />
-              {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch("")}
-                  className="absolute right-2 top-2.5 rounded-sm text-muted-foreground hover:text-foreground"
-                  aria-label="Clear search"
-                >
-                  <XIcon className="h-4 w-4" />
-                </button>
-              )}
-            </div>
-            {filtersActive && (
-              <p className="shrink-0 text-sm text-muted-foreground">
-                {visibleBackups.length} of {query.data.length} backups
-              </p>
+          <div className="relative">
+            <SearchIcon className="absolute left-2 top-2.5 h-4 w-4 text-muted-foreground" />
+            <Input
+              type="search"
+              placeholder="Search by name, server, or path..."
+              className="pl-8 pr-9 [&::-webkit-search-cancel-button]:hidden"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label="Search backups"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                className="absolute right-0 top-0 inline-flex size-9 items-center justify-center rounded-md text-muted-foreground hover:text-foreground"
+                aria-label="Clear search"
+              >
+                <XIcon className="h-4 w-4" />
+              </button>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -293,13 +284,18 @@ function BackupsPageContent() {
                 type="button"
                 size="sm"
                 variant={statusFilter === filter.value ? "default" : "outline"}
-                className="h-7 px-2.5 text-xs"
+                className="min-w-11 px-3 text-xs md:h-7"
                 aria-pressed={statusFilter === filter.value}
                 onClick={() => setStatusFilter(filter.value)}
               >
                 {filter.label}
               </Button>
             ))}
+            {filtersActive && (
+              <p className="ml-auto text-xs tabular-nums text-muted-foreground">
+                {visibleBackups.length} of {query.data.length} backups
+              </p>
+            )}
           </div>
         </div>
       )}
@@ -307,13 +303,13 @@ function BackupsPageContent() {
       <QueryState
         query={query}
         dataLabel="backup configurations"
-        errorIcon={<FolderIcon className="h-12 w-12 text-red-500" />}
+        errorIcon={<FolderIcon className="size-8 text-destructive" />}
         isDataEmpty={() => false}
       >
         {query.data && query.data.length === 0 && <BackupRecipesEmpty />}
         {query.data && query.data.length > 0 && visibleBackups.length === 0 && (
           <div className="rounded-lg border border-dashed py-12 text-center">
-            <p className="text-muted-foreground">No backups match the current filters.</p>
+            <p className="text-sm text-muted-foreground">No backups match the current filters.</p>
             <Button type="button" variant="link" onClick={clearFilters}>
               Clear filters
             </Button>
@@ -330,6 +326,7 @@ function BackupsPageContent() {
                   key={backup.id}
                   href={`/backups/${backup.id}`}
                   editHref={`/backups/${backup.id}/edit`}
+                  hint={`${endpointShort(backup, "from")} → ${endpointShort(backup, "to")}`}
                   icon={FolderIcon}
                   title={backup.name}
                   badges={
@@ -412,24 +409,21 @@ function BackupsPageContent() {
                   })}
                   flash={actions.flashFor(`backup:${backup.id}`)}
                 >
-                  <p className="flex min-w-0 flex-wrap items-start gap-x-1 gap-y-0.5">
-                    <span
-                      className="min-w-0 break-all"
-                      title={endpointShort(backup, "from")}
-                    >
-                      {endpointShort(backup, "from")}
-                    </span>
-                    <ArrowRightIcon className="mt-1 h-3.5 w-3.5 shrink-0" />
-                    <span
-                      className="min-w-0 break-all"
-                      title={endpointShort(backup, "to")}
-                    >
-                      {endpointShort(backup, "to")}
-                    </span>
-                  </p>
-                  <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                    <span className="inline-flex items-center gap-1">
-                      <CalendarIcon className="h-3.5 w-3.5" />
+                  <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5">
+                    <dt>From</dt>
+                    <dd className="truncate">
+                      <span className="text-foreground">{sourceEndpointName(backup)}</span>{" "}
+                      {sourcePathLabel(backup)}
+                    </dd>
+                    <dt>To</dt>
+                    <dd className="truncate">
+                      <span className="text-foreground">{destinationEndpointName(backup)}</span>{" "}
+                      {backup.destinationPath}
+                    </dd>
+                  </dl>
+                  <p className="mt-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5">
+                      <CalendarIcon className="size-3.5 shrink-0" />
                       {backup.copyOfConfigId ? (
                         backup.enabled ? (
                           `Runs after ${

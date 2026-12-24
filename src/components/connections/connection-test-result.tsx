@@ -80,89 +80,90 @@ export function ConnectionTestResultPanel({
   }
 
   return (
-    <div
-      role={result.success ? "status" : "alert"}
-      aria-live="polite"
-      className={cn(
-        "rounded-md border p-3 text-sm",
-        result.success
-          ? "border-emerald-500/40 bg-emerald-500/10"
-          : "border-destructive/40 bg-destructive/10",
-        className
-      )}
-    >
-      <div className="flex flex-wrap items-start gap-2">
-        {result.success ? (
-          <CheckCircle2Icon
-            className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400"
-            aria-hidden
-          />
-        ) : (
-          <XCircleIcon
-            className="mt-0.5 h-4 w-4 shrink-0 text-destructive"
-            aria-hidden
-          />
+    <div className={cn("space-y-3", className)}>
+      <div
+        role={result.success ? "status" : "alert"}
+        aria-live="polite"
+        className={cn(
+          "rounded-lg border p-3 text-sm",
+          result.success
+            ? "border-emerald-500/40 bg-emerald-500/10"
+            : "border-destructive/40 bg-destructive/10"
         )}
-        <div className="min-w-0 flex-1 space-y-1">
-          <p
-            className={cn(
-              "font-medium",
-              result.success
-                ? "text-emerald-800 dark:text-emerald-200"
-                : "text-destructive"
-            )}
-          >
-            {heading}
-          </p>
-          {result.testedLabel || result.testedAt ? (
-            <p className="text-xs text-muted-foreground">
-              {result.testedLabel}
-              {result.testedLabel && result.testedAt ? " · " : null}
-              {result.testedAt
-                ? `tested ${new Date(result.testedAt).toLocaleTimeString([], {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  })}`
-                : null}
+      >
+        <div className="flex items-start gap-2.5">
+          {result.success ? (
+            <CheckCircle2Icon
+              className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+              aria-hidden
+            />
+          ) : (
+            <XCircleIcon
+              className="mt-0.5 h-4 w-4 shrink-0 text-destructive"
+              aria-hidden
+            />
+          )}
+          <div className="min-w-0 flex-1 space-y-1">
+            <p
+              className={cn(
+                "font-medium",
+                result.success
+                  ? "text-emerald-800 dark:text-emerald-200"
+                  : "text-destructive"
+              )}
+            >
+              {heading}
             </p>
-          ) : null}
-          {message ? (
-            <p className="break-words text-muted-foreground">{message}</p>
-          ) : null}
-          {details}
-          {warning ? <div className="pt-1">{warning}</div> : null}
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          {!result.success && copyText ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 px-2 text-xs"
-              onClick={() => void handleCopy()}
-            >
-              <ClipboardIcon className="h-3.5 w-3.5" aria-hidden />
-              {copied ? "Copied" : "Copy error"}
-            </Button>
-          ) : null}
-          {onRetry ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 px-2 text-xs"
-              disabled={retrying}
-              onClick={onRetry}
-            >
-              <RefreshCwIcon
-                className={cn("h-3.5 w-3.5", retrying && "animate-spin")}
-                aria-hidden
-              />
-              {retrying ? "Testing…" : "Test again"}
-            </Button>
-          ) : null}
+            {result.testedLabel || result.testedAt ? (
+              <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                {result.testedLabel}
+                {result.testedLabel && result.testedAt ? " · " : null}
+                {result.testedAt
+                  ? `tested ${new Date(result.testedAt).toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}`
+                  : null}
+              </p>
+            ) : null}
+            {message ? (
+              <p className="text-muted-foreground [overflow-wrap:anywhere]">{message}</p>
+            ) : null}
+            {details}
+            {copyText || onRetry ? (
+              <div className="flex flex-wrap items-center gap-2 pt-2">
+                {copyText ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void handleCopy()}
+                  >
+                    <ClipboardIcon aria-hidden />
+                    {copied ? "Copied" : "Copy error"}
+                  </Button>
+                ) : null}
+                {onRetry ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={retrying}
+                    onClick={onRetry}
+                  >
+                    <RefreshCwIcon
+                      className={cn(retrying && "animate-spin")}
+                      aria-hidden
+                    />
+                    {retrying ? "Testing…" : "Test again"}
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
         </div>
       </div>
+      {warning}
     </div>
   )
 }

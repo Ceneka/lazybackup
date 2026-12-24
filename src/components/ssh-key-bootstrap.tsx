@@ -184,13 +184,13 @@ export function SSHKeyBootstrap({
   }
 
   return (
-    <div className="space-y-2 rounded-md border border-dashed border-border bg-muted/30 p-3">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+    <div className="space-y-3 rounded-md border border-dashed bg-muted/30 p-3 sm:p-4">
+      <div className="flex flex-col items-start gap-3 sm:flex-row sm:justify-between sm:gap-4">
         <div className="min-w-0">
           <p className="text-sm font-medium">
             {deployKey ? "Add a deploy key" : "Authorize without sharing your key"}
           </p>
-          <p className="text-xs text-muted-foreground">
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
             {deployKey ? (
               <>
                 Create a dedicated key, then add its public key to the repository as a
@@ -211,9 +211,8 @@ export function SSHKeyBootstrap({
         </div>
         <Button
           type="button"
-          variant="secondary"
+          variant="outline"
           size="sm"
-          className="shrink-0 sm:self-start"
           disabled={generating}
           onClick={handleGenerate}
         >
@@ -232,8 +231,8 @@ export function SSHKeyBootstrap({
       </div>
 
       {loadingInstall && !install && (
-        <p className="flex items-center text-xs text-muted-foreground">
-          <Loader2Icon className="mr-2 h-3.5 w-3.5 animate-spin" />
+        <p className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Loader2Icon className="size-3.5 animate-spin" />
           {deployKey ? "Loading public key…" : "Loading install command…"}
         </p>
       )}
@@ -243,7 +242,7 @@ export function SSHKeyBootstrap({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
-              className="text-left text-xs font-medium hover:underline"
+              className="min-h-9 text-left text-xs font-medium underline-offset-2 hover:underline"
               onClick={() => setShowCommand((open) => !open)}
               aria-expanded={showCommand}
             >

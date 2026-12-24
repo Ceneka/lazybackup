@@ -17,7 +17,6 @@ import {
   AlertTriangleIcon,
   CheckCircle2Icon,
   InfoIcon,
-  KeyRoundIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
@@ -62,7 +61,7 @@ function SeverityIcon({ severity }: { severity: StatusSeverity }) {
     return (
       <XCircleIcon
         aria-hidden="true"
-        className="h-5 w-5 shrink-0 text-red-600 dark:text-red-400"
+        className="mt-0.5 size-4 shrink-0 text-red-600 dark:text-red-400"
       />
     )
   }
@@ -70,7 +69,7 @@ function SeverityIcon({ severity }: { severity: StatusSeverity }) {
     return (
       <AlertTriangleIcon
         aria-hidden="true"
-        className="h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400"
+        className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
       />
     )
   }
@@ -78,23 +77,16 @@ function SeverityIcon({ severity }: { severity: StatusSeverity }) {
     return (
       <InfoIcon
         aria-hidden="true"
-        className="h-5 w-5 shrink-0 text-sky-600 dark:text-sky-400"
+        className="mt-0.5 size-4 shrink-0 text-sky-600 dark:text-sky-400"
       />
     )
   }
   return (
     <CheckCircle2Icon
       aria-hidden="true"
-      className="h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400"
+      className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
     />
   )
-}
-
-function checkRowClass(severity: StatusSeverity): string {
-  if (severity === "critical") return "border-red-500/30 bg-red-500/5"
-  if (severity === "warn") return "border-amber-500/30 bg-amber-500/5"
-  if (severity === "info") return "border-sky-500/20 bg-sky-500/5"
-  return "border-border bg-background"
 }
 
 function SummaryBanner({
@@ -109,28 +101,27 @@ function SummaryBanner({
   return (
     <Card
       className={cn(
-        "border",
         overall === "critical" && "border-red-500/40 bg-red-500/5",
         overall === "warn" && "border-amber-500/40 bg-amber-500/5",
         overall === "ok" && "border-emerald-500/30 bg-emerald-500/5"
       )}
     >
       <CardHeader className="pb-2">
-        <CardTitle className="flex items-center gap-2 text-xl">
+        <CardTitle className="flex items-center gap-2 text-lg">
           {overall === "critical" ? (
             <ShieldAlertIcon
               aria-hidden="true"
-              className="h-6 w-6 text-red-600 dark:text-red-400"
+              className="size-5 shrink-0 text-red-600 dark:text-red-400"
             />
           ) : overall === "warn" ? (
             <ShieldIcon
               aria-hidden="true"
-              className="h-6 w-6 text-amber-600 dark:text-amber-400"
+              className="size-5 shrink-0 text-amber-600 dark:text-amber-400"
             />
           ) : (
             <ShieldCheckIcon
               aria-hidden="true"
-              className="h-6 w-6 text-emerald-600 dark:text-emerald-400"
+              className="size-5 shrink-0 text-emerald-600 dark:text-emerald-400"
             />
           )}
           {headline}
@@ -142,66 +133,67 @@ function SummaryBanner({
         </CardDescription>
       </CardHeader>
       <CardContent>
-        <div className="flex flex-wrap gap-3 text-sm">
-          <span className="text-red-700 dark:text-red-400">
+        <div className="flex flex-wrap gap-2">
+          <Badge variant={counts.critical > 0 ? "destructive" : "muted"}>
             {counts.critical} critical
-          </span>
-          <span className="text-amber-700 dark:text-amber-400">
+          </Badge>
+          <Badge variant={counts.warn > 0 ? "warning" : "muted"}>
             {counts.warn} warning{counts.warn === 1 ? "" : "s"}
-          </span>
-          <span className="text-sky-700 dark:text-sky-400">
+          </Badge>
+          <Badge variant={counts.info > 0 ? "info" : "muted"}>
             {counts.info} tip{counts.info === 1 ? "" : "s"}
-          </span>
-          <span className="text-emerald-700 dark:text-emerald-400">
-            {counts.ok} ok
-          </span>
+          </Badge>
+          <Badge variant={counts.ok > 0 ? "success" : "muted"}>{counts.ok} ok</Badge>
         </div>
       </CardContent>
     </Card>
   )
 }
 
+// The ::after layer makes the whole row the link's tap target.
+const checkLinkClassName =
+  "whitespace-nowrap font-medium text-foreground underline underline-offset-2 after:absolute after:inset-0 hover:no-underline focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+
 function CheckList({ checks }: { checks: StatusCheck[] }) {
   const sorted = [...checks].sort(
     (a, b) => severityOrder(a.severity) - severityOrder(b.severity)
   )
   return (
-    <ul className="space-y-2">
+    <ul className="divide-y border-t">
       {sorted.map((check) => (
         <li
           key={check.id}
           className={cn(
-            "rounded-md border p-3 flex gap-3 items-start",
-            checkRowClass(check.severity)
+            "relative flex items-start gap-3 px-4 py-3 text-sm sm:px-5",
+            check.href && "transition-colors hover:bg-accent/50"
           )}
         >
           <SeverityIcon severity={check.severity} />
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
-              <div className="font-medium leading-snug">{check.title}</div>
-              <Badge variant={SEVERITY_BADGE[check.severity]}>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-start justify-between gap-3">
+              <span className="font-medium">{check.title}</span>
+              <Badge variant={SEVERITY_BADGE[check.severity]} className="shrink-0">
                 {SEVERITY_LABEL[check.severity]}
               </Badge>
             </div>
-            <p className="text-sm text-muted-foreground">{check.detail}</p>
-            {check.href &&
-              (check.href.startsWith("http://") || check.href.startsWith("https://") ? (
-                <a
-                  href={check.href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-block text-sm underline underline-offset-2 hover:text-foreground text-muted-foreground"
-                >
-                  {check.linkLabel ?? "View release"}
-                </a>
-              ) : (
-                <Link
-                  href={check.href}
-                  className="inline-block text-sm underline underline-offset-2 hover:text-foreground text-muted-foreground"
-                >
-                  {check.linkLabel ?? LINK_LABEL[check.severity]}
-                </Link>
-              ))}
+            <p className="break-words text-muted-foreground">
+              {check.detail}{" "}
+              {check.href &&
+                (check.href.startsWith("http://") || check.href.startsWith("https://") ? (
+                  <a
+                    href={check.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={checkLinkClassName}
+                  >
+                    {check.linkLabel ?? "View release"}
+                  </a>
+                ) : (
+                  <Link href={check.href} className={checkLinkClassName}>
+                    {check.linkLabel ?? LINK_LABEL[check.severity]}
+                  </Link>
+                ))}
+            </p>
           </div>
         </li>
       ))}
@@ -220,13 +212,11 @@ function UpdateAvailablePill({ checks }: { checks: StatusCheck[] }) {
       href={updateCheck.href}
       target="_blank"
       rel="noopener noreferrer"
-      className={
-        security
-          ? "inline-flex items-center rounded-full border border-red-500/40 bg-red-500/10 px-2.5 py-0.5 text-xs font-medium text-red-800 hover:bg-red-500/20 dark:text-red-300"
-          : "inline-flex items-center rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 text-xs font-medium text-sky-800 hover:bg-sky-500/20 dark:text-sky-300"
-      }
+      className="inline-flex min-h-9 items-center rounded-full transition-opacity hover:opacity-80"
     >
-      {security ? "Security update" : "Update available"}
+      <Badge variant={security ? "destructive" : "info"}>
+        {security ? "Security update" : "Update available"}
+      </Badge>
     </a>
   )
 }
@@ -241,14 +231,14 @@ function StatChip({
   href?: string
 }) {
   const inner = (
-    <div className="rounded-md border px-3 py-2 text-sm">
+    <div className="h-full rounded-lg border bg-card px-3 py-2 text-sm shadow-xs">
       <div className="text-xs text-muted-foreground">{label}</div>
       <div className="font-medium">{value}</div>
     </div>
   )
   if (href) {
     return (
-      <Link href={href} className="hover:bg-muted/40 rounded-md transition-colors">
+      <Link href={href} className="rounded-lg transition-opacity hover:opacity-80">
         {inner}
       </Link>
     )
@@ -279,24 +269,26 @@ export default function StatusPage() {
         title="Status"
         description="How safe is this LazyBackup instance?"
         actions={
-          <LoadingButton
-            isLoading={query.isFetching}
-            onClick={() => void query.refetch()}
-            variant="outline"
-            size="icon"
-            hideTextWhenLoading={true}
-            aria-label="Refresh status"
-          >
-            <RefreshCwIcon aria-hidden="true" className="h-4 w-4" />
-            <span className="sr-only">Refresh status</span>
-          </LoadingButton>
+          <>
+            {query.data ? <UpdateAvailablePill checks={query.data.checks} /> : null}
+            <LoadingButton
+              isLoading={query.isFetching}
+              onClick={() => void query.refetch()}
+              variant="outline"
+              size="icon"
+              hideTextWhenLoading={true}
+              aria-label="Refresh status"
+            >
+              <RefreshCwIcon aria-hidden="true" className="h-4 w-4" />
+              <span className="sr-only">Refresh status</span>
+            </LoadingButton>
+          </>
         }
       />
 
       <QueryState query={query} dataLabel="status">
         {query.data && (
-          <div className="space-y-6">
-            <UpdateAvailablePill checks={query.data.checks} />
+          <div className="space-y-4 sm:space-y-6">
             <SummaryBanner
               overall={query.data.summary.overall}
               headline={query.data.summary.headline}
@@ -308,7 +300,7 @@ export default function StatusPage() {
               }}
             />
 
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid grid-cols-2 gap-2 sm:gap-3 lg:grid-cols-4">
               <StatChip
                 label="Login"
                 value={
@@ -355,17 +347,14 @@ export default function StatusPage() {
               />
             </div>
 
-            <Card>
+            <Card className="overflow-hidden">
               <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <KeyRoundIcon aria-hidden="true" className="h-4 w-4" />
-                  Checklist
-                </CardTitle>
+                <CardTitle className="text-base">Checklist</CardTitle>
                 <CardDescription>
                   Critical and warnings first. Tips are optional hardening.
                 </CardDescription>
               </CardHeader>
-              <CardContent>
+              <CardContent className="-mb-4 px-0 sm:-mb-5 sm:px-0">
                 <CheckList checks={query.data.checks} />
               </CardContent>
             </Card>

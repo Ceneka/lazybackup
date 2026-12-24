@@ -43,30 +43,32 @@ export function UnprotectedBanner() {
   return (
     <div
       role="status"
-      className="flex items-start gap-3 border-b border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm"
+      className="border-b border-amber-500/40 bg-amber-500/10 text-sm text-amber-950 dark:text-amber-100"
     >
-      <AlertTriangleIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-      <p className="min-w-0 flex-1">
-        <span className="font-medium">This LazyBackup is unprotected.</span>{" "}
-        Anyone who can reach this address can see your servers and keys. Set a
-        password or passkey in{" "}
-        <Link
-          href="/settings?tab=security#app-password"
-          className="underline hover:no-underline"
+      <div className="container mx-auto flex items-start gap-3 px-4 py-2.5">
+        <AlertTriangleIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <p className="min-w-0 flex-1">
+          <span className="font-medium">This LazyBackup is unprotected.</span>{" "}
+          Anyone who can reach this address can see your servers and keys. Set a
+          password or passkey in{" "}
+          <Link
+            href="/settings?tab=security#app-password"
+            className="underline hover:no-underline"
+          >
+            Settings → Sign-in & access → App password
+          </Link>
+          .
+        </p>
+        <button
+          type="button"
+          onClick={dismiss}
+          className="-my-1.5 -mr-2 inline-flex size-9 shrink-0 items-center justify-center rounded-md opacity-70 hover:bg-amber-500/20 hover:opacity-100"
+          aria-label="Dismiss for this session"
+          title="Dismiss for this session"
         >
-          Settings → Sign-in & access → App password
-        </Link>
-        .
-      </p>
-      <button
-        type="button"
-        onClick={dismiss}
-        className="rounded p-1 text-muted-foreground hover:bg-amber-500/20 hover:text-foreground"
-        aria-label="Dismiss for this session"
-        title="Dismiss for this session"
-      >
-        <XIcon className="h-4 w-4" />
-      </button>
+          <XIcon className="h-4 w-4" />
+        </button>
+      </div>
     </div>
   )
 }

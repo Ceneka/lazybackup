@@ -328,12 +328,16 @@ export function HistoryDownloadButton({
         title={buttonTitle}
       >
         <DownloadIcon />
-        <span>{waiting ? `Waiting for ${friendName}` : label}</span>
-        {!waiting && sizeLabel ? (
-          <span className="text-[11px] font-normal text-muted-foreground">
-            {sizeLabel}
+        <span className="min-w-0">
+          <span className="block">
+            {waiting ? `Waiting for ${friendName}` : label}
           </span>
-        ) : null}
+          {!waiting && sizeLabel ? (
+            <span className="mt-0.5 block text-xs font-normal text-muted-foreground">
+              {sizeLabel}
+            </span>
+          ) : null}
+        </span>
       </a>
       {waiting ? (
         <Button

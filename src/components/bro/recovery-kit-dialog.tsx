@@ -1,6 +1,6 @@
 "use client"
 
-import { CopyIcon, DownloadIcon, FingerprintIcon, KeyRoundIcon } from "lucide-react"
+import { CopyIcon, DownloadIcon, FingerprintIcon } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
 
@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -154,12 +155,9 @@ export function RecoveryKitDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-w-xl">
+      <DialogContent className="sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <KeyRoundIcon className="h-5 w-5" />
-            Recovery kit for {friend}
-          </DialogTitle>
+          <DialogTitle>Recovery kit for {friend}</DialogTitle>
           <DialogDescription>
             Use this kit to rebuild LazyBackup from {friend}&apos;s copy if this
             instance is lost. It also restores {friend}&apos;s access to the
@@ -169,17 +167,21 @@ export function RecoveryKitDialog({
         </DialogHeader>
 
         {!locked && (
-          <div className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm text-amber-950 dark:text-amber-100">
-            Set an app password first (Settings → Sign-in & access). A recovery kit can only
-            be made on a password-protected instance.
-          </div>
+          <Alert variant="warning">
+            <AlertDescription>
+              Set an app password first (Settings → Sign-in & access). A recovery
+              kit can only be made on a password-protected instance.
+            </AlertDescription>
+          </Alert>
         )}
 
         {rotating && (
-          <div className="rounded-md border p-3 text-sm">
-            Waiting for {friend}&apos;s app to update the connection — keep LazyBro
-            running and try again in a minute.
-          </div>
+          <Alert variant="info">
+            <AlertDescription>
+              Waiting for {friend}&apos;s app to update the connection — keep
+              LazyBro running and try again in a minute.
+            </AlertDescription>
+          </Alert>
         )}
 
         {kit ? (
@@ -197,7 +199,7 @@ export function RecoveryKitDialog({
               Keep this text private. Your archive passphrase is not included, and you
               need both to recover.
             </p>
-            <div className="flex flex-wrap gap-2">
+            <div className="grid grid-cols-2 gap-2 sm:flex">
               <Button type="button" variant="outline" onClick={() => void handleCopy()}>
                 <CopyIcon className="h-4 w-4" />
                 Copy
@@ -210,7 +212,7 @@ export function RecoveryKitDialog({
           </div>
         ) : (
           locked && (
-            <div className="space-y-3 rounded-md border p-3">
+            <div className="space-y-3 border-t pt-4">
               <p className="text-sm font-medium">Confirm it&apos;s you</p>
               {hasPassword && (
                 <div className="space-y-2">
@@ -237,7 +239,7 @@ export function RecoveryKitDialog({
                     disabled={verifyingPasskey}
                     onClick={() => void handleVerifyPasskey()}
                   >
-                    <FingerprintIcon className="mr-2 h-4 w-4" />
+                    <FingerprintIcon className="h-4 w-4" />
                     {verifyingPasskey ? "Waiting for passkey…" : "Verify with passkey"}
                   </Button>
                   {stepUpToken && (

@@ -4,7 +4,11 @@ import {
   ConnectionTestResultPanel,
   type ConnectionTestOutcome,
 } from "@/components/connections/connection-test-result"
-import { FieldError, PasswordInput } from "@/components/connections/form-controls"
+import {
+  connectionInputClass,
+  FieldError,
+  PasswordInput,
+} from "@/components/connections/form-controls"
 import { Button } from "@/components/ui/button"
 import { LoadingButton } from "@/components/ui/loading-button"
 import { ApiError } from "@/lib/api/client-error"
@@ -14,9 +18,6 @@ import {
 } from "@/lib/hooks/useS3Profiles"
 import Link from "next/link"
 import { useState } from "react"
-
-const inputClass =
-  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
 
 type S3ProfileFormProps = {
   initial: S3ProfileInput
@@ -182,12 +183,12 @@ export function S3ProfileForm({
     >
       <div className="space-y-4">
         <div>
-          <label className="mb-2 block text-sm font-medium" htmlFor="s3-name">
+          <label className="mb-1.5 block text-sm font-medium" htmlFor="s3-name">
             Profile Name
           </label>
           <input
             id="s3-name"
-            className={inputClass}
+            className={connectionInputClass}
             value={formData.name}
             onChange={(e) => updateField("name", e.target.value)}
             placeholder="My MinIO"
@@ -198,12 +199,12 @@ export function S3ProfileForm({
           <FieldError id="s3-name-error" message={errors.name} />
         </div>
         <div>
-          <label className="mb-2 block text-sm font-medium" htmlFor="s3-endpoint">
+          <label className="mb-1.5 block text-sm font-medium" htmlFor="s3-endpoint">
             Endpoint URL
           </label>
           <input
             id="s3-endpoint"
-            className={inputClass}
+            className={connectionInputClass}
             value={formData.endpoint}
             onChange={(e) => updateField("endpoint", e.target.value)}
             placeholder="https://s3.amazonaws.com"
@@ -212,7 +213,7 @@ export function S3ProfileForm({
             aria-describedby={errors.endpoint ? "s3-endpoint-error" : undefined}
           />
           <FieldError id="s3-endpoint-error" message={errors.endpoint} />
-          <p className="mt-1 text-sm text-muted-foreground">
+          <p className="mt-1.5 text-xs text-muted-foreground">
             MinIO, Cloudflare R2, Backblaze B2, AWS, or any S3-compatible endpoint.
             {looksLikeR2
               ? " For R2, use the account URL and put the bucket name in Bucket — not in the path."
@@ -221,12 +222,12 @@ export function S3ProfileForm({
         </div>
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
-            <label className="mb-2 block text-sm font-medium" htmlFor="s3-region">
+            <label className="mb-1.5 block text-sm font-medium" htmlFor="s3-region">
               Region
             </label>
             <input
               id="s3-region"
-              className={inputClass}
+              className={connectionInputClass}
               value={formData.region}
               onChange={(e) => updateField("region", e.target.value)}
               required
@@ -236,12 +237,12 @@ export function S3ProfileForm({
             <FieldError id="s3-region-error" message={errors.region} />
           </div>
           <div>
-            <label className="mb-2 block text-sm font-medium" htmlFor="s3-bucket">
+            <label className="mb-1.5 block text-sm font-medium" htmlFor="s3-bucket">
               Bucket
             </label>
             <input
               id="s3-bucket"
-              className={inputClass}
+              className={connectionInputClass}
               value={formData.bucket}
               onChange={(e) => updateField("bucket", e.target.value)}
               onBlur={() => updateField("bucket", formData.bucket.trim())}
@@ -253,12 +254,12 @@ export function S3ProfileForm({
           </div>
         </div>
         <div>
-          <label className="mb-2 block text-sm font-medium" htmlFor="s3-access">
+          <label className="mb-1.5 block text-sm font-medium" htmlFor="s3-access">
             Access Key ID
           </label>
           <input
             id="s3-access"
-            className={inputClass}
+            className={connectionInputClass}
             value={formData.accessKeyId}
             onChange={(e) => updateField("accessKeyId", e.target.value)}
             required
@@ -269,7 +270,7 @@ export function S3ProfileForm({
           <FieldError id="s3-access-error" message={errors.accessKeyId} />
         </div>
         <div>
-          <label className="mb-2 block text-sm font-medium" htmlFor="s3-secret">
+          <label className="mb-1.5 block text-sm font-medium" htmlFor="s3-secret">
             Secret Access Key
           </label>
           <PasswordInput
@@ -287,16 +288,16 @@ export function S3ProfileForm({
           />
           <FieldError id="s3-secret-error" message={errors.secretAccessKey} />
           {hasSecretAccessKey && (
-            <p className="mt-1 text-sm text-muted-foreground">
+            <p className="mt-1.5 text-xs text-muted-foreground">
               A secret key is stored. Leave blank to keep it, or enter a new one to replace.
               Leave the endpoint, bucket, region, and access key unchanged to test the saved secret.
             </p>
           )}
         </div>
-        <label className="flex items-center gap-2 text-sm">
+        <label className="flex items-start gap-2.5 text-sm">
           <input
             type="checkbox"
-            className="h-4 w-4 rounded border border-input"
+            className="mt-0.5 size-4 shrink-0 accent-primary"
             checked={formData.forcePathStyle}
             onChange={(e) => updateField("forcePathStyle", e.target.checked)}
           />
@@ -311,7 +312,7 @@ export function S3ProfileForm({
       ) : null}
 
       <div className="space-y-2">
-        <div className="flex space-x-4">
+        <div className="flex gap-2">
           <Button
             type="button"
             variant="outline"
@@ -329,7 +330,7 @@ export function S3ProfileForm({
         {testResult ? <ConnectionTestResultPanel result={testResult} /> : null}
       </div>
 
-      <div className="flex justify-end space-x-4">
+      <div className="flex justify-end gap-2 border-t pt-4 max-sm:*:flex-1">
         <Button type="button" variant="outline" asChild>
           <Link href={cancelHref}>Cancel</Link>
         </Button>

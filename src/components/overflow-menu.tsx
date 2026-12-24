@@ -3,7 +3,7 @@
 import { DeleteConfirmationDialog } from "@/components/ui/delete-confirmation-dialog"
 import { flashClassName } from "@/lib/resource-actions"
 import { cn } from "@/lib/utils"
-import { MoreHorizontalIcon, type LucideIcon } from "lucide-react"
+import { MoreHorizontalIcon, TrashIcon, type LucideIcon } from "lucide-react"
 import Link from "next/link"
 import {
   useEffect,
@@ -39,7 +39,7 @@ export type OverflowItem =
   | { type: "separator" }
 
 const itemClassName =
-  "flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50"
+  "flex w-full items-center gap-2 rounded-sm px-2 py-1.5 max-md:py-2 text-left text-sm outline-none hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50"
 
 const VIEWPORT_MARGIN = 8
 const TRIGGER_GAP = 4
@@ -284,7 +284,7 @@ export function OverflowMenu({
                 className={itemClassName}
                 onClick={() => setOpen(false)}
               >
-                {Icon ? <Icon className="h-4 w-4" /> : null}
+                {Icon ? <Icon className="h-4 w-4 shrink-0 text-muted-foreground" /> : null}
                 {item.label}
               </Link>
             )
@@ -304,6 +304,7 @@ export function OverflowMenu({
                   setDeleteItem(item)
                 }}
               >
+                <TrashIcon className="h-4 w-4 shrink-0" />
                 {item.label ?? "Delete"}
               </button>
             )
@@ -324,7 +325,7 @@ export function OverflowMenu({
                 item.onSelect()
               }}
             >
-              {Icon ? <Icon className="h-4 w-4" /> : null}
+              {Icon ? <Icon className="h-4 w-4 shrink-0 text-muted-foreground" /> : null}
               {item.label}
             </button>
           )
@@ -338,7 +339,7 @@ export function OverflowMenu({
         ref={triggerRef}
         type="button"
         className={cn(
-          "inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground",
+          "inline-flex size-8 max-md:size-9 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground",
           flashClassName(flash)
         )}
         aria-haspopup="menu"

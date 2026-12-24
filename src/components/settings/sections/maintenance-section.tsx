@@ -158,9 +158,9 @@ export function MaintenanceSection() {
                       setLocalHistoryRetentionDays(e.target.value)
                     }
                     placeholder="0"
-                    className="mt-1"
+                    className="mt-2"
                   />
-                  <p className="mt-1 text-sm text-muted-foreground">
+                  <p className="mt-1.5 text-xs text-muted-foreground">
                     0 keeps every run. Only runs whose artifact is already gone
                     are removed — restorable runs are never touched. Old finished
                     restore attempts are pruned too, keeping the latest
@@ -181,9 +181,9 @@ export function MaintenanceSection() {
                       setLocalHistoryKeepPerBackup(e.target.value)
                     }
                     placeholder="50"
-                    className="mt-1"
+                    className="mt-2"
                   />
-                  <p className="mt-1 text-sm text-muted-foreground">
+                  <p className="mt-1.5 text-xs text-muted-foreground">
                     Minimum history per backup, whatever its age. Default 50.
                   </p>
                 </div>
@@ -252,9 +252,9 @@ export function MaintenanceSection() {
                     value={localVerifyQuickDays}
                     onChange={(e) => setLocalVerifyQuickDays(e.target.value)}
                     placeholder="7"
-                    className="mt-1"
+                    className="mt-2"
                   />
-                  <p className="mt-1 text-sm text-muted-foreground">
+                  <p className="mt-1.5 text-xs text-muted-foreground">
                     Checks manifests, indexes and chunk locations. Reads
                     metadata only. Default 7.
                   </p>
@@ -271,9 +271,9 @@ export function MaintenanceSection() {
                     value={localVerifyDeepDays}
                     onChange={(e) => setLocalVerifyDeepDays(e.target.value)}
                     placeholder="0"
-                    className="mt-1"
+                    className="mt-2"
                   />
-                  <p className="mt-1 text-sm text-muted-foreground">
+                  <p className="mt-1.5 text-xs text-muted-foreground">
                     Reads every pack and checks every chunk. On S3 this can
                     cost traffic. Default 0 (off).
                   </p>

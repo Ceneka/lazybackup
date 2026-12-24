@@ -6,12 +6,19 @@ import {
   type DeliveryState,
 } from "@/lib/backup/delivery-state"
 import { cn } from "@/lib/utils"
+import { CheckCircle2Icon, ClockIcon, XCircleIcon } from "lucide-react"
 
-const TONE_CLASS: Record<string, string> = {
-  success: "bg-green-500 hover:bg-green-500",
-  warning: "bg-amber-500 hover:bg-amber-500",
-  error: "bg-red-500 hover:bg-red-500",
-}
+const TONE_VARIANT = {
+  success: "success",
+  warning: "warning",
+  error: "destructive",
+} as const
+
+const TONE_ICON = {
+  success: CheckCircle2Icon,
+  warning: ClockIcon,
+  error: XCircleIcon,
+} as const
 
 /**
  * Composite delivery badge for Bro Space runs. Waiting is amber (saved here,
@@ -30,13 +37,16 @@ export function DeliveryBadge({
 }) {
   const copy = deliveryBadgeCopy({ state, friendName, error })
   if (!copy) return null
+  const Icon = TONE_ICON[copy.tone]
 
   return (
     <Badge
-      className={cn(TONE_CLASS[copy.tone], "cursor-help", className)}
+      variant={TONE_VARIANT[copy.tone]}
+      className={cn("max-w-full cursor-help gap-1", className)}
       title={copy.title}
     >
-      {copy.label}
+      <Icon className="h-3 w-3" aria-hidden />
+      <span className="min-w-0 truncate">{copy.label}</span>
     </Badge>
   )
 }

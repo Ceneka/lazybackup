@@ -1,6 +1,6 @@
 "use client"
 
-import { CopyIcon, MailIcon } from "lucide-react"
+import { CopyIcon } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
 
@@ -66,31 +66,28 @@ export function WaitingInvitesCard({
     <>
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <MailIcon className="h-5 w-5" />
-            Waiting for a friend to accept
-          </CardTitle>
+          <CardTitle>Waiting for a friend to accept</CardTitle>
           <CardDescription>
             These invites are still valid. Copy the message again if your friend
             lost it.
           </CardDescription>
         </CardHeader>
-        <CardContent className="space-y-3">
+        <CardContent className="divide-y">
           {pending.map((invite) => {
             const expiry = getInviteExpiry(invite.expiresAt)
             const friendName = recallInviteFriendName(invite.code)
             return (
-              <div key={invite.id} className="space-y-2 rounded-lg border p-3">
-                <div className="flex flex-wrap items-start justify-between gap-2">
+              <div key={invite.id} className="space-y-3 py-4 first:pt-0 last:pb-0">
+                <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="truncate font-medium">
+                    <p className="break-words text-sm font-medium">
                       {friendName ? `Invite for ${friendName}` : "Invite"}
                     </p>
                     <p className="text-xs text-muted-foreground">
                       {invite.quotaGb} GB each way · {expiry.label}
                     </p>
                   </div>
-                  <Badge variant={expiry.expired ? "secondary" : "outline"}>
+                  <Badge variant={expiry.expired ? "muted" : "info"} className="shrink-0">
                     {expiry.expired ? "Expired" : "Waiting"}
                   </Badge>
                 </div>
