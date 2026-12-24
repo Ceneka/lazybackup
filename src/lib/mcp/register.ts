@@ -5,6 +5,7 @@ import * as discovery from './discovery'
 import * as ops from './operations'
 
 const BACKUP_GUIDE = `LazyBackup From→To: sourceKind/destinationKind are local|server|s3.
+Call get_backup_schema for the full JSON Schema of the backup body (create_backup / update_backup fields).
 sourceType: path | docker_volume (server or this host’s Docker) | database (postgres/mysql/mariadb/sqlite; local or server) | lazybackup_instance (local only; packs SQLite + keys).
 S3 sources only support sourceType=path. Destinations are paths or S3 prefixes.
 lazybackup_instance may use Bro destinations; instanceBackupPassphrase wraps the archive (required for Bro and other non-local destinations, never age-vault encrypted).
@@ -63,9 +64,12 @@ export function registerLazyBackupTools(
     {
       title: 'List Docker volumes',
       description:
-        'List named Docker volumes on a server over SSH. Use exact names for sourceType=docker_volume. Never invent volume names.',
+        'List named Docker volumes on a server over SSH, or on this LazyBackup host when serverId is omitted. Use exact names for sourceType=docker_volume. Never invent volume names.',
       inputSchema: z.object({
-        serverId: z.string().describe('Server id from find_server or list_servers'),
+        serverId: z
+          .string()
+          .optional()
+          .describe('Server id from find_server or list_servers; omit for this LazyBackup host'),
       }),
     },
     async ({ serverId }) => discovery.listDockerVolumesOp(c, serverId)
@@ -76,9 +80,12 @@ export function registerLazyBackupTools(
     {
       title: 'List Docker containers',
       description:
-        'List running Docker containers on a server. Use exact names for dbClient=docker. Never invent container names.',
+        'List running Docker containers on a server, or on this LazyBackup host when serverId is omitted. Use exact names for dbClient=docker. Never invent container names.',
       inputSchema: z.object({
-        serverId: z.string(),
+        serverId: z
+          .string()
+          .optional()
+          .describe('Server id; omit for this LazyBackup host'),
       }),
     },
     async ({ serverId }) => discovery.listDockerContainersOp(c, serverId)
@@ -89,9 +96,12 @@ export function registerLazyBackupTools(
     {
       title: 'Container DB hints',
       description:
-        'Inspect a container and infer Postgres/MySQL/MariaDB engine, user, password, database from env. Call after list_docker_containers.',
+        'Inspect a container and infer Postgres/MySQL/MariaDB engine, user, password, database from env. Call after list_docker_containers. Omit serverId for a container on this LazyBackup host.',
       inputSchema: z.object({
-        serverId: z.string(),
+        serverId: z
+          .string()
+          .optional()
+          .describe('Server id; omit for this LazyBackup host'),
         container: z.string().describe('Exact container name'),
       }),
     },
@@ -110,33 +120,6 @@ export function registerLazyBackupTools(
       }),
     },
     async ({ serverId }) => discovery.testServerOp(c, serverId)
-  )
-
-  server.registerTool(
-    'test_database',
-    {
-      title: 'Test database connection',
-      description:
-        'Run SELECT 1 via native client or docker exec without saving a backup. Call after get_container_db_hints and before create_backup for database sources. Ad-hoc credentials are not available to read_only tokens — use validate_backup on a stored config instead.',
-      inputSchema: z.object({
-        sourceKind: z.enum(['local', 'server']).default('server'),
-        serverId: z.string().optional(),
-        dbEngine: z.enum(['postgres', 'mysql', 'mariadb', 'sqlite']),
-        dbClient: z.enum(['native', 'docker']),
-        dbContainer: z.string().optional(),
-        dbHost: z
-          .string()
-          .optional()
-          .describe(
-            'DB hostname as seen by the dump client. For dbClient=docker this is from inside the container (127.0.0.1, docker-network name, or VPS private IP).'
-          ),
-        dbPort: z.number().int().optional(),
-        dbUser: z.string().optional(),
-        dbPassword: z.string().optional(),
-        sourcePath: z.string().describe('Database name, or filesystem path when dbEngine=sqlite'),
-      }),
-    },
-    async (args) => discovery.testDatabaseOp(c, args)
   )
 
   // --- Backups (read / probe; always registered) ---
@@ -252,12 +235,133 @@ export function registerLazyBackupTools(
     'get_history',
     {
       title: 'Get history',
-      description: 'Get one history entry (log truncated).',
+      description:
+        'Get one history entry with its log. Without logOffset returns the tail (last logLimit chars, default 4000, max 100000); pass logOffset to page from the start. Response includes logStart and logTotalChars. While running returns the live log (liveLog, livePhase).',
       inputSchema: z.object({
         id: z.string(),
+        logOffset: z.number().int().min(0).optional(),
+        logLimit: z.number().int().min(1).max(100000).optional(),
       }),
     },
-    async ({ id }) => ops.getHistoryOp(c, id)
+    async ({ id, logOffset, logLimit }) =>
+      ops.getHistoryOp(c, id, { logOffset, logLimit })
+  )
+
+  server.registerTool(
+    'list_restores',
+    {
+      title: 'List restores',
+      description:
+        'List restore attempts newest first (same payload as GET /api/restores). Optional configId, historyId and limit (1-200, default 50); log output is omitted.',
+      inputSchema: z.object({
+        configId: z.string().optional(),
+        historyId: z.string().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      }),
+    },
+    async (args) => ops.listRestoresOp(c, args)
+  )
+
+  server.registerTool(
+    'get_restore',
+    {
+      title: 'Get restore',
+      description:
+        'Get one restore attempt including its log. Without logOffset returns the tail (last logLimit chars, default 4000, max 100000); pass logOffset to page from the start. Response includes logStart and logTotalChars. While running returns the live log (liveLog, livePhase).',
+      inputSchema: z.object({
+        id: z.string(),
+        logOffset: z.number().int().min(0).optional(),
+        logLimit: z.number().int().min(1).max(100000).optional(),
+      }),
+    },
+    async ({ id, logOffset, logLimit }) =>
+      ops.getRestoreOp(c, id, { logOffset, logLimit })
+  )
+
+  server.registerTool(
+    'list_verifications',
+    {
+      title: 'List verifications',
+      description:
+        'List recent deduplicated-storage checks and repairs of a backup, with the last clean check. Use list_restore_tests for restore tests.',
+      inputSchema: z.object({
+        id: z.string().describe('Backup config id'),
+      }),
+    },
+    async ({ id }) => ops.listVerificationsOp(c, id)
+  )
+
+  server.registerTool(
+    'list_restore_tests',
+    {
+      title: 'List restore tests',
+      description:
+        'List recent restore tests of a backup, with the last successful one. Read the full log of one with get_verification.',
+      inputSchema: z.object({
+        id: z.string().describe('Backup config id'),
+      }),
+    },
+    async ({ id }) => ops.listRestoreTestsOp(c, id)
+  )
+
+  server.registerTool(
+    'get_history_stats',
+    {
+      title: 'History statistics',
+      description:
+        'Backup history counts, success rate, average size, latest successful run and optional 10-run chart data (same payload as GET /api/history/stats).',
+      inputSchema: z.object({
+        chartData: z.boolean().optional(),
+      }),
+    },
+    async ({ chartData }) => ops.getHistoryStatsOp(c, { chartData })
+  )
+
+  server.registerTool(
+    'get_storage',
+    {
+      title: 'Storage summary',
+      description:
+        'Local backup storage totals and free space (cached), plus allowedLocalRoots: the folders a local destinationPath must be under.',
+      inputSchema: z.object({}),
+    },
+    async () => ops.getStorageOp(c)
+  )
+
+  server.registerTool(
+    'get_backup_storage',
+    {
+      title: 'Backup destination storage',
+      description:
+        'Summarize files stored at one backup destination (same payload as GET /api/backups/:id/storage; cached, refresh=true re-measures once the cache is 60 s old).',
+      inputSchema: z.object({
+        id: z.string().describe('Backup config id'),
+        refresh: z.boolean().optional(),
+      }),
+    },
+    async ({ id, refresh }) => ops.getBackupStorageOp(c, id, { refresh })
+  )
+
+  server.registerTool(
+    'get_settings',
+    {
+      title: 'Get settings',
+      description:
+        'Get instance settings as key/value pairs. Secrets and webhook/ping URLs are redacted for every MCP caller (Bearer-equivalent view).',
+      inputSchema: z.object({}),
+    },
+    async () => ops.getSettingsOp(c)
+  )
+
+  server.registerTool(
+    'get_backup_schema',
+    {
+      title: 'Get backup JSON Schema',
+      description:
+        'Return the JSON Schema for the create_backup / update_backup body (every field, enum, default and range). Call before create_backup/update_backup when unsure of field names or values.',
+      inputSchema: z.object({}),
+    },
+    async () => ops.getBackupSchemaOp(c)
   )
 
   server.registerTool(
@@ -278,6 +382,98 @@ export function registerLazyBackupTools(
       inputSchema: z.object({}),
     },
     async () => ops.listS3ProfilesOp(c)
+  )
+
+  server.registerTool(
+    'get_s3_profile',
+    {
+      title: 'Get S3 profile',
+      description: 'Get one S3 storage profile by id (secrets redacted, access key masked) with backups using it.',
+      inputSchema: z.object({
+        id: z.string().describe('S3 profile id'),
+      }),
+    },
+    async ({ id }) => ops.getS3ProfileOp(c, id)
+  )
+
+  server.registerTool(
+    'test_s3_profile',
+    {
+      title: 'Test S3 profile',
+      description: 'Test connectivity/credentials of an already-stored S3 profile by id (no persisting). Allowed for read_only tokens.',
+      inputSchema: z.object({
+        id: z.string().describe('S3 profile id'),
+      }),
+    },
+    async ({ id }) => ops.testS3ProfileOp(c, id)
+  )
+
+  server.registerTool(
+    'list_git_repos',
+    {
+      title: 'List Git repositories',
+      description: 'List configured Git repositories (source backups use sourceKind=git, sourceType=git_repo, sourceGitRepoId). Never invent repo ids.',
+      inputSchema: z.object({}),
+    },
+    async () => ops.listGitReposOp(c)
+  )
+
+  server.registerTool(
+    'get_git_repo',
+    {
+      title: 'Get Git repository',
+      description: 'Get one Git repository by id with backups using it.',
+      inputSchema: z.object({
+        id: z.string().describe('Git repository id'),
+      }),
+    },
+    async ({ id }) => ops.getGitRepoOp(c, id)
+  )
+
+  server.registerTool(
+    'test_git_repo',
+    {
+      title: 'Test Git repository',
+      description: 'Probe git ls-remote of an already-stored Git repository by id. Allowed for read_only tokens.',
+      inputSchema: z.object({
+        id: z.string().describe('Git repository id'),
+      }),
+    },
+    async ({ id }) => ops.testGitRepoOp(c, id)
+  )
+
+  server.registerTool(
+    'list_ssh_keys',
+    {
+      title: 'List SSH keys',
+      description: 'List stored SSH keys with usage by servers/Git repositories (private key material is never returned).',
+      inputSchema: z.object({}),
+    },
+    async () => ops.listSshKeysOp(c)
+  )
+
+  server.registerTool(
+    'get_ssh_key',
+    {
+      title: 'Get SSH key',
+      description: 'Get one stored SSH key by id with usage (private key material is never returned).',
+      inputSchema: z.object({
+        id: z.string().describe('SSH key id'),
+      }),
+    },
+    async ({ id }) => ops.getSshKeyOp(c, id)
+  )
+
+  server.registerTool(
+    'get_ssh_key_install_command',
+    {
+      title: 'Get SSH key install command',
+      description: 'Derive the public key for a stored SSH key and return a paste-on-host authorized_keys install command (private key is never returned).',
+      inputSchema: z.object({
+        id: z.string().describe('SSH key id'),
+      }),
+    },
+    async ({ id }) => ops.getSshKeyInstallCommandOp(c, id)
   )
 
   server.registerTool(
@@ -304,6 +500,33 @@ export function registerLazyBackupTools(
   // Mutating tools omitted from tools/list when the token is read_only (still denied at call time).
   if (canWrite) {
     server.registerTool(
+      'test_database',
+      {
+        title: 'Test database connection',
+        description:
+          'Run SELECT 1 via native client or docker exec without saving a backup. Call after get_container_db_hints and before create_backup for database sources. Ad-hoc credentials are not available to read_only tokens — use validate_backup on a stored config instead.',
+        inputSchema: z.object({
+          sourceKind: z.enum(['local', 'server']).default('server'),
+          serverId: z.string().optional(),
+          dbEngine: z.enum(['postgres', 'mysql', 'mariadb', 'sqlite']),
+          dbClient: z.enum(['native', 'docker']),
+          dbContainer: z.string().optional(),
+          dbHost: z
+            .string()
+            .optional()
+            .describe(
+              'DB hostname as seen by the dump client. For dbClient=docker this is from inside the container (127.0.0.1, docker-network name, or VPS private IP).'
+            ),
+          dbPort: z.number().int().optional(),
+          dbUser: z.string().optional(),
+          dbPassword: z.string().optional(),
+          sourcePath: z.string().describe('Database name, or filesystem path when dbEngine=sqlite'),
+        }),
+      },
+      async (args) => discovery.testDatabaseOp(c, args)
+    )
+
+    server.registerTool(
       'list_backup_files',
       {
         title: 'List backup files',
@@ -326,6 +549,7 @@ export function registerLazyBackupTools(
       {
         title: 'Create backup',
         description: `Create a backup configuration. ${BACKUP_GUIDE}
+Call get_backup_schema for the full JSON Schema of the config body before creating.
 ${DISCOVER_FIRST}
 Required: name, sourceKind, destinationKind, sourceType, sourcePath, destinationPath, schedule (5-field cron).
 When sourceKind=server set serverId from find_server; for docker_volume use list_docker_volumes; for database use get_container_db_hints + test_database.
@@ -344,7 +568,8 @@ Setting or changing preBackupCommands, postBackupCommands or onFailureCommands r
       'update_backup',
       {
         title: 'Update backup',
-        description: `Replace a backup configuration by id with a full config object. ${BACKUP_GUIDE} ${DISCOVER_FIRST}
+        description: `Partially update a backup configuration by id: omitted fields keep their stored values, explicit null clears/resets (blank secrets keep the stored secret). ${BACKUP_GUIDE}
+Call get_backup_schema for the full JSON Schema of the config body.
 copyOfConfigId cannot be changed after creation (a copy's source comes from its parent). Setting or changing preBackupCommands, postBackupCommands or onFailureCommands requires remote_exec.`,
         inputSchema: z.object({
           id: z.string(),
@@ -527,18 +752,19 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
       'update_server',
       {
         title: 'Update server',
-        description: 'Update an SSH server by id.',
+        description:
+          'Partially update an SSH server by id: omitted fields keep their stored values, blank password/privateKey keep the stored secret, null clears key references. Changing to password or key auth validates the effective credentials.',
         inputSchema: z.object({
           id: z.string(),
-          name: z.string(),
-          host: z.string(),
-          port: z.number().int().optional(),
-          username: z.string(),
-          authType: z.enum(['password', 'key']),
-          password: z.string().optional(),
-          privateKey: z.string().optional(),
-          sshKeyId: z.string().optional(),
-          systemKeyPath: z.string().optional(),
+          name: z.string().optional(),
+          host: z.string().optional(),
+          port: z.number().int().min(1).max(65535).optional(),
+          username: z.string().optional(),
+          authType: z.enum(['password', 'key']).optional(),
+          password: z.string().nullable().optional(),
+          privateKey: z.string().nullable().optional(),
+          sshKeyId: z.string().nullable().optional(),
+          systemKeyPath: z.string().nullable().optional(),
         }),
       },
       async ({ id, ...rest }) => ops.updateServerOp(c, id, rest)
@@ -568,6 +794,167 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
         }),
       },
       async ({ id, confirm }) => ops.deleteServerOp(c, id, confirm)
+    )
+
+    server.registerTool(
+      'create_s3_profile',
+      {
+        title: 'Create S3 profile',
+        description:
+          'Create an S3-compatible storage profile. Private/loopback endpoints are refused unless ALLOW_PRIVATE_S3_ENDPOINTS=true. Never call test_s3_profile with caller-invented credentials; use this then test_s3_profile by id. The secret is never returned.',
+        inputSchema: z.object({
+          name: z.string(),
+          endpoint: z.string(),
+          region: z.string().optional(),
+          bucket: z.string(),
+          accessKeyId: z.string(),
+          secretAccessKey: z.string(),
+          forcePathStyle: z.boolean().optional(),
+        }),
+      },
+      async (args) => ops.createS3ProfileOp(c, args)
+    )
+
+    server.registerTool(
+      'update_s3_profile',
+      {
+        title: 'Update S3 profile',
+        description:
+          'Partially update an S3 profile by id: omitted fields keep stored values, blank/omitted secretAccessKey keeps the stored secret. Incoming endpoint/bucket are validated (private endpoints refused unless allowed); old stored values do not block unrelated edits.',
+        inputSchema: z.object({
+          id: z.string(),
+          name: z.string().optional(),
+          endpoint: z.string().optional(),
+          region: z.string().optional(),
+          bucket: z.string().optional(),
+          accessKeyId: z.string().optional(),
+          secretAccessKey: z.string().optional(),
+          forcePathStyle: z.boolean().optional(),
+        }),
+      },
+      async ({ id, ...rest }) => ops.updateS3ProfileOp(c, id, rest)
+    )
+
+    server.registerTool(
+      'delete_s3_profile',
+      {
+        title: 'Delete S3 profile',
+        description: 'Delete an S3 profile. Requires confirm=true. Fails if backups still use it.',
+        inputSchema: z.object({
+          id: z.string(),
+          confirm: z.boolean(),
+        }),
+      },
+      async ({ id, confirm }) => ops.deleteS3ProfileOp(c, id, confirm)
+    )
+
+    server.registerTool(
+      'create_git_repo',
+      {
+        title: 'Create Git repository',
+        description:
+          'Create a Git repository connection for git_repo source backups. SSH Git URLs require sshKeyId from list_ssh_keys.',
+        inputSchema: z.object({
+          name: z.string(),
+          url: z.string(),
+          sshKeyId: z.string().nullable().optional(),
+        }),
+      },
+      async (args) => ops.createGitRepoOp(c, args)
+    )
+
+    server.registerTool(
+      'update_git_repo',
+      {
+        title: 'Update Git repository',
+        description:
+          'Partially update a Git repository by id: omitted fields keep stored values; explicit sshKeyId=null clears the key (SSH URLs still require a key).',
+        inputSchema: z.object({
+          id: z.string(),
+          name: z.string().optional(),
+          url: z.string().optional(),
+          sshKeyId: z.string().nullable().optional(),
+        }),
+      },
+      async ({ id, ...rest }) => ops.updateGitRepoOp(c, id, rest)
+    )
+
+    server.registerTool(
+      'delete_git_repo',
+      {
+        title: 'Delete Git repository',
+        description: 'Delete a Git repository connection. Requires confirm=true. Fails if backups still use it.',
+        inputSchema: z.object({
+          id: z.string(),
+          confirm: z.boolean(),
+        }),
+      },
+      async ({ id, confirm }) => ops.deleteGitRepoOp(c, id, confirm)
+    )
+
+    server.registerTool(
+      'generate_ssh_key',
+      {
+        title: 'Generate SSH key',
+        description:
+          'Generate an Ed25519 SSH key pair in the vault and return its id, publicKey and a paste-on-host authorized_keys install command (private key material is never returned).',
+        inputSchema: z.object({
+          name: z.string().optional(),
+          provisional: z.boolean().optional(),
+        }),
+      },
+      async (args) => ops.generateSshKeyOp(c, args)
+    )
+
+    server.registerTool(
+      'delete_ssh_key',
+      {
+        title: 'Delete SSH key',
+        description: 'Delete a stored SSH key. Requires confirm=true. Fails if servers or Git repositories use it.',
+        inputSchema: z.object({
+          id: z.string(),
+          confirm: z.boolean(),
+        }),
+      },
+      async ({ id, confirm }) => ops.deleteSshKeyOp(c, id, confirm)
+    )
+
+    server.registerTool(
+      'delete_history',
+      {
+        title: 'Delete history entry',
+        description:
+          'Delete one backup history entry (queues peer deletes and drops archive caches). Requires confirm=true.',
+        inputSchema: z.object({
+          id: z.string().describe('History entry id'),
+          confirm: z.boolean(),
+        }),
+      },
+      async ({ id, confirm }) => ops.deleteHistoryOp(c, id, confirm)
+    )
+
+    server.registerTool(
+      'run_maintenance',
+      {
+        title: 'Run maintenance',
+        description:
+          'Run one history-maintenance pass now (retention pruning, log trim, orphan cache cleanup; same as POST /api/settings/maintenance).',
+        inputSchema: z.object({}),
+      },
+      async () => ops.runMaintenanceOp(c)
+    )
+
+    server.registerTool(
+      'cancel_verification',
+      {
+        title: 'Cancel verification',
+        description:
+          'Cancel a running or waiting verification/repair/restore-test job by id (same as POST /api/verifications/:id/cancel).',
+        inputSchema: z.object({
+          id: z.string().describe('Verification run id (verifyId)'),
+        }),
+      },
+      async ({ id }) => ops.cancelVerificationOp(c, id)
     )
   }
 

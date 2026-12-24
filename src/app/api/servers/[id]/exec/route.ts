@@ -5,16 +5,11 @@ import {
   writeAuditLog,
 } from '@/lib/auth'
 import { execRemoteCommand } from '@/lib/ssh/exec-remote'
+import { serverExecSchema } from '@/lib/ssh/request-schemas'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 
 export const runtime = 'nodejs'
-
-const bodySchema = z.object({
-  command: z.string().min(1, 'Command is required').max(8000),
-  confirm: z.boolean(),
-  timeoutMs: z.number().int().min(1_000).max(300_000).optional(),
-})
 
 // POST /api/servers/:id/exec — run a shell command on the server (requires remote_exec for Bearer)
 export async function POST(
@@ -35,7 +30,7 @@ export async function POST(
       return NextResponse.json({ error: new RemoteExecPermissionError().message }, { status: 403 })
     }
 
-    const body = bodySchema.parse(await request.json())
+    const body = serverExecSchema.parse(await request.json())
     if (!body.confirm) {
       return NextResponse.json(
         { error: 'Refusing to execute: pass confirm=true to proceed' },

@@ -42,7 +42,7 @@ src/lib/peer/      # Bro Space pairing, mailbox staging/recall, sync worker, rep
 bro/               # LazyBro outbound agent (Bun; AOT+trim binaries via bro/scripts/compile.ts); see bro/README.md
 src/lib/backup/    # executeBackup, config-update (PUT merge), validate, restore*, encrypt-artifact, land-file, retention, storage-stats (cached)
 src/lib/dedup/     # content-defined chunker (fastcdc v1), pack store (local/SSH/S3), pack-index/pack-builder v1, manifest v2, chunk-id, land, materialize, gc+repack, manual-recovery test
-src/lib/api/       # resource-in-use, redact (strip secrets), method-allow (405 map)
+src/lib/api/       # resource-in-use, redact (strip secrets), method-allow (405 map), openapi/ (operation registry → spec, docs, coverage test)
 src/lib/database/  # dump/restore/test command builders for Postgres/MySQL/MariaDB **and SQLite** (snapshot, cp fallback)
 src/lib/docker/    # volume/container list (local socket + remote), pack/restore, DB inspect hints, volume-exists guard
 src/lib/notify/    # failure webhook + success ping + overdue alerts (templates, presets)
@@ -105,7 +105,7 @@ Pattern: Zod → Drizzle → `NextResponse.json`; errors `{ error, details? }`. 
 | Encryption | `/api/encryption` (locked session + step-up; age vault CRUD, export, recovery recipients) |
 | Passkeys | `/api/auth/webauthn/{register,login,credentials,step-up}` |
 | Bro Space | `/api/peers` (session manage; POST actions also `setStoreLimit`, `setAcceptBackups`, `purgeStoredBackups`), `POST /api/peers/pair`, `/api/peers/store` (peer Bearer `lbpeer_`; GET list takes `prefix`/`limit`/`cursor`), `POST /api/peers/store/delete` (batch `{keys}`), `POST /api/peers/store/check` (`{keys[1..100],hash?}` → `{results}`), `/api/peers/agent/{ping,work,pending,ack,recall,check}` + `PUT /api/peers/agent/recall/[id]`, `POST /api/peers/recall` (session wait), `/api/peers/addresses`, `/api/peers/tailscale` |
-| MCP tools | Read: `list_backups`, `get_backup`, `list_history`, `get_history`, `list_servers`, `list_s3_profiles`, `get_dashboard`, `get_status`, `find_server`, `list_docker_volumes`, `list_docker_containers`, `get_container_db_hints`, `test_server`, `test_database`, `validate_backup`, `preview_retention`, `verify_backup` (starts a job, waits default; `wait:false` → `{verifyId,status}`; `read_only` quick only, deep 403), `get_verification`; plus write tools (`create/update/delete/run/cancel/toggle/restore`, `cancel_restore`, `repair_backup` with `confirm:true`, `test_restore` (waits default; `wait:false`), server/profile/repo CRUD, `convert_server_to_key`) gated by permission; `restore_history` and `repair_backup` wait by default and accept `wait:false` to return `{restoreId|verifyId,status:'running'}`; `exec_command` only with `remote_exec` |
+| MCP tools | Full list with access: the generated table in `docs/mcp.md`; the REST↔tool mapping is `mcp` in `src/lib/api/openapi/operations/`. Read tools are always registered; write tools only when the token can write, `exec_command` only with `remote_exec`. `verify_backup`, `repair_backup`, `test_restore` and `restore_history` wait by default (`wait:false` returns `{verifyId\|restoreId,status:'running'}`); deletes, restores, repair and exec need `confirm:true`. `get_history`/`get_restore` return the end of the log and page with `logOffset`/`logLimit`. Docker tools without `serverId` use this host. No tools for encryption, Bro Space, tokens, sign-in, settings writes or ad-hoc probes |
 | Servers | `/api/servers`, `/api/servers/[id]`, `…/test`, `…/exec` (Bearer needs `remote_exec`), `…/authorize-key` (POST/DELETE; `authorize_keys` or `remote_exec`), `…/convert-to-key` (POST), `…/docker/volumes`, `…/docker/containers`, `…/docker/containers/[name]/db-hints`, `POST /api/servers/test` (ad-hoc probe) |
 | S3 | `/api/s3-profiles`, `/api/s3-profiles/[id]`, `…/test`, `POST /api/s3-profiles/test` |
 | Git | `/api/git-repos`, `/api/git-repos/[id]`, `…/test`, `POST /api/git-repos/test` (`ls-remote`, 20 s) |
@@ -116,6 +116,7 @@ Pattern: Zod → Drizzle → `NextResponse.json`; errors `{ error, details? }`. 
 | SSH keys | `/api/ssh-keys`, `/api/ssh-keys/[id]`, `POST /api/ssh-keys/generate`, `GET /api/ssh-keys/[id]/install-command` (400 for an unparseable saved key) |
 | Settings | `POST /api/settings` (writes; `GET` lists, `DELETE` removes a key), `GET /api/settings/export`, `POST /api/settings/maintenance` (run one history-maintenance pass now; session or write token), `POST /api/settings/webhook-test`, `POST /api/settings/success-ping-test` |
 | Local Docker | `GET /api/docker/volumes`, `GET /api/docker/containers`, `GET /api/docker/containers/[name]/db-hints` |
+| Spec | `GET /api/openapi.json` (OpenAPI 3.1, gated like the rest, readable by `read_only`; built from the registry by `lib/api/openapi/build.ts`); human reference generated into `docs/api-reference.md` |
 | Other | `GET /api/version` (session-only; GitHub latest + `security/advisories.json` advisories affecting the running version, one ~24 h global cache shared by UI/Status/metrics; `?refresh=1` forces a re-check only when the cache is ≥60 s old; `DISABLE_UPDATE_CHECK=true` opts out), `/api/scheduler/restart`, `/api/dashboard`, `GET /api/dashboard/storage` (cached walk + storage-root free/total; warmed at startup, dirtied on `backup.finished`), `/api/status` (auth/encryption/instance/failures + dedup verification checks + storage-root and tmpdir free space + `update` with affecting advisories), `GET /api/metrics` (Prometheus text; DB-only scrape, storage total and update/security gauges from warm caches, `lazybackup_storage_free_bytes`/`_total_bytes` via statfs, `lazybackup_update_available`, `lazybackup_security_advisories_affecting`, `lazybackup_dedup_verify_problems`, `lazybackup_last_verify_success_timestamp_seconds`), `/api/seed` (dev only) |
 
 ## Backup workflow (`lib/backup/index.ts`)
@@ -159,6 +160,7 @@ bun install && bun run dev
 bun test --isolate       # matches CI; pre-push runs --randomize --isolate + build
 bunx tsc --noEmit
 bun run db:migrate       # migrate.ts is authoritative (never db:generate)
+bun run docs:api         # regenerate docs/api-reference.md + the MCP tools table (--check in tests)
 bun run build && bun run start
 docker compose up -d
 ```
@@ -169,6 +171,12 @@ CI publishes GHCR on `v*` tags only (`:latest` + `:vX.Y.Z`; amd64 and arm64 nati
 
 ## Conventions
 
+- **API and MCP stay in step.** Any change to a route, request field, backup
+  config column, setting or permission follows
+  [`.claude/skills/api-sync/SKILL.md`](./.claude/skills/api-sync/SKILL.md)
+  (every agent, not only Claude): one shared service for REST and MCP, an entry
+  in `src/lib/api/openapi/operations/` with its MCP tool or the reason it has
+  none, then `bun run docs:api`. `coverage.test.ts` fails otherwise.
 - Match surrounding style; small diffs; one solid approach.
 - Prefer extending existing hooks over ad-hoc `fetch`.
 - ESLint ignored during builds (`next.config.ts`).
@@ -251,5 +259,6 @@ CI publishes GHCR on `v*` tags only (`:latest` + `:vX.Y.Z`; amd64 and arm64 nati
 | DB | `lib/db/schema.ts`, `lib/db/migrate.ts` (indexes), `lib/db/pragmas.ts`, `lib/db/pre-migration-snapshot.ts` |
 | Encryption / vault / passkeys | `lib/crypto/` (age streaming), `lib/auth/webauthn.ts`, `/api/encryption`, `/api/auth/webauthn/*`, `components/encryption-settings-panel.tsx` |
 | Auth / tokens / permissions | `lib/auth/{public-paths,permissions,csrf,request-content}.ts`, `lib/auth/audit.ts`, `middleware.ts`, `app/api/auth/`, `app/api/api-tokens/`, `app/api/audit/`, `components/audit-log-panel.tsx` |
+| API spec / MCP parity | `.claude/skills/api-sync/SKILL.md`, `lib/api/openapi/`, `lib/mcp/{register,operations,discovery}.ts`, `scripts/generate-api-docs.ts` |
 | Safety status | `lib/status/build-status.ts`, `/api/status`, `app/status` |
 | UI patterns | `lib/hooks/useBackups.ts`, `components/ui/query-state.tsx` |

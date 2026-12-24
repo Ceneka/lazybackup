@@ -48,6 +48,7 @@ describe('isPublicPath', () => {
       '/api/peers/agent.png',
       '/api/health/../backups',
       '/api/health/',
+      '/api/openapi.json',
     ]) {
       expect(isPublicPath(path)).toBe(false)
     }

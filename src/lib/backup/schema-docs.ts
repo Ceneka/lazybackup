@@ -1,0 +1,80 @@
+import type { z } from 'zod';
+
+/**
+ * One line per backup config field, shown in the OpenAPI spec, the API
+ * reference and MCP `get_backup_schema`. Typed against the field map in
+ * `schema.ts`, so a new field does not compile until it is described.
+ */
+export const BACKUP_FIELD_DOCS = {
+  name: 'Display name',
+  sourceKind: 'Where the data is read from',
+  serverId: 'Source server id, when `sourceKind` is `server`',
+  sourceS3ProfileId: 'Source S3 profile id, when `sourceKind` is `s3`',
+  sourceGitRepoId: 'Git repository id, when `sourceKind` is `git`',
+  destinationKind: 'Where the backup is stored; `peer` is Bro Space',
+  destinationServerId: 'Destination server id, when `destinationKind` is `server`',
+  destinationS3ProfileId: 'Destination S3 profile id, when `destinationKind` is `s3`',
+  destinationPeerId: 'Bro Space peer id, when `destinationKind` is `peer`',
+  sourceType:
+    'What is backed up; `s3` sources only support `path`, `lazybackup_instance` is local only',
+  sourcePath:
+    'Folder or file, S3 prefix, Docker volume name, database name, or SQLite file, depending on `sourceType`',
+  destinationPath:
+    'Folder or prefix; must not be used by another backup. Local paths must be under `BACKUP_STORAGE_PATH`',
+  schedule:
+    '5-field cron in the app timezone; required unless `copyOfConfigId` is set',
+  excludePatterns: 'rsync-style patterns, one per line; `path` sources only',
+  preBackupCommands:
+    'Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec`',
+  postBackupCommands:
+    'Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec`',
+  onFailureCommands: 'Shell commands run when a run fails. Tokens need `remote_exec`',
+  dbEngine: 'Database engine, when `sourceType` is `database`',
+  dbClient: 'Use the dump tool on the host (`native`) or inside a container (`docker`)',
+  dbContainer: 'Container name, when `dbClient` is `docker`',
+  dbHost: 'Database host as seen by the dump tool',
+  dbPort: 'Database port; empty uses the engine default',
+  dbUser: 'Database user',
+  dbPassword: 'Database password; never returned. Blank on update keeps the stored one',
+  instanceBackupPassphrase:
+    'Passphrase for `lazybackup_instance` archives; required unless the destination is local. Never returned',
+  enabled: 'Run on schedule',
+  enableEncryption: 'Encrypt with the active age key before storing; always on for `peer`',
+  enableDedup:
+    'Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination',
+  deleteExtraneous:
+    'Delete files at the destination that are gone from the source; plain folder backups only',
+  preserveMetadata:
+    'Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only',
+  bandwidthLimitKbps: 'Transfer cap in KiB/s; null is unlimited',
+  runTimeoutMinutes: 'Stop a run after this many minutes; null is no limit',
+  restoreTestIntervalDays: 'Days between automatic restore tests; null or 0 is off',
+  restoreTestImage:
+    'Docker image for database restore tests; null picks one. Tokens need `remote_exec`',
+  enableVersioning:
+    'Keep each run in its own dated folder; cannot be combined with `enableFileRetention`',
+  versionsToKeep: 'Versions to keep in `count` mode',
+  versionRetentionMode:
+    '`count` keeps the newest N; `gfs` keeps the newest per day, week and month',
+  gfsKeepDaily: 'Daily versions to keep in `gfs` mode',
+  gfsKeepWeekly: 'Weekly versions to keep in `gfs` mode',
+  gfsKeepMonthly: 'Monthly versions to keep in `gfs` mode',
+  enableFileRetention: 'Delete files older than `retentionMaxAge`',
+  retentionMaxAge: 'Maximum file age, in `retentionMaxAgeUnit`',
+  retentionMaxAgeUnit: 'Unit of `retentionMaxAge`',
+  retentionMinKeep: 'Newest files always kept, whatever their age',
+  copyOfConfigId:
+    'Create a linked copy of this backup: it stores the parent’s output in a second place after each run. Source and schedule are ignored; cannot be changed later',
+} as const;
+
+/** Attach descriptions without changing what the schemas accept. */
+export function describeFields<
+  T extends Record<string, z.ZodType> & Record<keyof T, z.ZodType>,
+>(fields: T & Record<Exclude<keyof T, keyof typeof BACKUP_FIELD_DOCS>, never>): T {
+  return Object.fromEntries(
+    Object.entries(fields as Record<string, z.ZodType>).map(([key, schema]) => [
+      key,
+      schema.describe(BACKUP_FIELD_DOCS[key as keyof typeof BACKUP_FIELD_DOCS]),
+    ])
+  ) as T;
+}

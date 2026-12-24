@@ -23,26 +23,9 @@ import {
   recordAuthSuccess,
 } from '@/lib/auth/rate-limit'
 import { hasJsonContentType } from '@/lib/auth/request-content'
+import { passwordSchema } from '@/lib/auth/schemas'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
-
-const passwordSchema = z.discriminatedUnion('action', [
-  z.object({
-    action: z.literal('set'),
-    password: z.string().min(1),
-  }),
-  z.object({
-    action: z.literal('change'),
-    currentPassword: z.string().min(1),
-    password: z.string().min(1),
-    /** Optional: revoke every active API token after the change (default off). */
-    revokeApiTokens: z.boolean().optional(),
-  }),
-  z.object({
-    action: z.literal('remove'),
-    currentPassword: z.string().min(1),
-  }),
-])
 
 // POST /api/auth/password — set / change / remove app password
 export async function POST(request: NextRequest) {

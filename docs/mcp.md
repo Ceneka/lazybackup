@@ -21,7 +21,7 @@ Example `mcp.json` (replace host and token):
 }
 ```
 
-Tokens can manage backups and servers. **Remote shell** (`exec_command` / `POST /api/servers/:id/exec`), **setting or changing backup commands** (`preBackupCommands`, `postBackupCommands`, `onFailureCommands`), **backing up a local path outside `BACKUP_STORAGE_PATH`**, and **retargeted restores** require the opt-in **Allow remote command execution** permission (browser sessions always have it). A Bearer token without it may only restore a run onto its original target (same path, database, volume, and host). Prefer HTTPS or a trusted LAN. Revoke tokens anytime from the same Settings tab. Destructive MCP tools (`delete_*`, `restore_history`, `exec_command`) require `confirm: true`. `cancel_run` and `cancel_restore` (write permission) stop a backup or restore that is active in this process; a backup ends failed with `Cancelled by user` and does not fire the failure webhook, while a cancelled restore ends failed with `Cancelled by user` and notes that the target may be partially modified. `restore_history` waits for the restore by default; pass `wait: false` to start it asynchronously and get `{ restoreId, status: "running" }` (follow with `GET /api/restores/:id`). `verify_backup` starts a verification job and waits by default; pass `wait: false` to get `{ verifyId, status: "running" }` and follow `get_verification` / `GET /api/verifications/:id`. `repair_backup` is a write tool (requires `confirm: true`; waits by default, `wait: false` returns `{ verifyId, status: "running" }`). `test_restore` runs a restore test of the latest successful run (or `historyId`) into a disposable target and waits by default; pass `wait: false` to get `{ verifyId, status: "running" }` and follow `get_verification`. It is a write tool (not available to read-only tokens) because it runs containers/shells, and setting `restoreTestImage` on create/update also requires `remote_exec`. Read-only tokens do not see the mutating tools including `cancel_restore`, `repair_backup` and `test_restore`.
+Tokens can manage backups, servers, S3 profiles, Git repositories and SSH keys. **Remote shell** (`exec_command` / `POST /api/servers/:id/exec`), **setting or changing backup commands** (`preBackupCommands`, `postBackupCommands`, `onFailureCommands`), **backing up a local path outside `BACKUP_STORAGE_PATH`**, and **retargeted restores** require the opt-in **Allow remote command execution** permission (browser sessions always have it). A Bearer token without it may only restore a run onto its original target (same path, database, volume, and host). Prefer HTTPS or a trusted LAN. Revoke tokens anytime from the same Settings tab. Destructive MCP tools (`delete_*`, `restore_history`, `exec_command`) require `confirm: true`. `cancel_run` and `cancel_restore` (write permission) stop a backup or restore that is active in this process; a backup ends failed with `Cancelled by user` and does not fire the failure webhook, while a cancelled restore ends failed with `Cancelled by user` and notes that the target may be partially modified. `restore_history` waits for the restore by default; pass `wait: false` to start it asynchronously and get `{ restoreId, status: "running" }` (follow with `GET /api/restores/:id`). `verify_backup` starts a verification job and waits by default; pass `wait: false` to get `{ verifyId, status: "running" }` and follow `get_verification` / `GET /api/verifications/:id`. `repair_backup` is a write tool (requires `confirm: true`; waits by default, `wait: false` returns `{ verifyId, status: "running" }`). `test_restore` runs a restore test of the latest successful run (or `historyId`) into a disposable target and waits by default; pass `wait: false` to get `{ verifyId, status: "running" }` and follow `get_verification`. It is a write tool (not available to read-only tokens) because it runs containers/shells, and setting `restoreTestImage` on create/update also requires `remote_exec`. Read-only tokens do not see the mutating tools including `cancel_restore`, `repair_backup` and `test_restore`.
 
 Why local paths: `sourceKind=local` outside the backup storage root reads this host's own filesystem (the instance SQLite database, `~/.ssh`, application secrets), and the resulting artifact can be downloaded. The same applies to a local SQLite database file. Local destinations are likewise validated at save time: they must be under `BACKUP_STORAGE_PATH` unless `ALLOW_ARBITRARY_LOCAL_PATHS=true`.
 
@@ -37,6 +37,87 @@ Write tokens can browse a path/volume run's files with `list_backup_files`
 ready/indexing/waiting states as the REST route) and pass `includePaths` to
 `restore_history` for a selective restore. See
 [Browse files and selective restore](./selective-restore.md).
+
+`get_history` and `get_restore` return the **end** of the log, where errors are.
+Pass `logOffset` / `logLimit` to read the rest (`logStart` and `logTotalChars`
+tell you where you are). `update_backup`, `update_server`, `update_s3_profile`
+and `update_git_repo` only change the fields you send. `get_backup_schema`
+returns every field `create_backup` accepts.
+
+## Tools
+
+This table is generated from the code. The REST equivalent of each tool is in the
+[API reference](./api-reference.md).
+
+<!-- mcp-tools:start -->
+| Tool | Access | What it does |
+|------|--------|--------------|
+| `cancel_restore` | write | Stop a running restore. |
+| `cancel_run` | write | Stop a running backup or linked copy. |
+| `cancel_verification` | write | Cancel a running or waiting verification/repair/restore-test job by id (same as POST /api/verifications/:id/cancel). |
+| `convert_server_to_key` | write | Generate an SSH key in the vault, install it on a password-only server with the saved password, verify key login, and switch the server to key authentication. |
+| `create_backup` | write | Create a backup configuration. |
+| `create_git_repo` | write | Create a Git repository connection for git_repo source backups. |
+| `create_s3_profile` | write | Create an S3-compatible storage profile. |
+| `create_server` | write | Create an SSH server. |
+| `delete_backup` | write | Delete a backup configuration. |
+| `delete_git_repo` | write | Delete a Git repository connection. |
+| `delete_history` | write | Delete one backup history entry (queues peer deletes and drops archive caches). |
+| `delete_s3_profile` | write | Delete an S3 profile. |
+| `delete_server` | write | Delete a server. Requires confirm=true. |
+| `delete_ssh_key` | write | Delete a stored SSH key. |
+| `exec_command` | remote_exec | Run a shell command over SSH on a configured server. |
+| `find_server` | read | Fuzzy-match configured SSH servers by name, host, or id. |
+| `generate_ssh_key` | write | Generate an Ed25519 SSH key pair in the vault and return its id, publicKey and a paste-on-host authorized_keys install command (private key material is never returned). |
+| `get_backup` | read | Get one backup configuration by id. |
+| `get_backup_schema` | read | Return the JSON Schema for the create_backup / update_backup body (every field, enum, default and range). |
+| `get_backup_storage` | read | Summarize files stored at one backup destination (same payload as GET /api/backups/:id/storage; cached, refresh=true re-measures once the cache is 60 s old). |
+| `get_container_db_hints` | read | Inspect a container and infer Postgres/MySQL/MariaDB engine, user, password, database from env. |
+| `get_dashboard` | read | Counts of servers/backups and recent history. |
+| `get_git_repo` | read | Get one Git repository by id with backups using it. |
+| `get_history` | read | Get one history entry with its log. |
+| `get_history_stats` | read | Backup history counts, success rate, average size, latest successful run and optional 10-run chart data (same payload as GET /api/history/stats). |
+| `get_restore` | read | Get one restore attempt including its log. |
+| `get_s3_profile` | read | Get one S3 storage profile by id (secrets redacted, access key masked) with backups using it. |
+| `get_settings` | read | Get instance settings as key/value pairs. |
+| `get_ssh_key` | read | Get one stored SSH key by id with usage (private key material is never returned). |
+| `get_ssh_key_install_command` | read | Derive the public key for a stored SSH key and return a paste-on-host authorized_keys install command (private key is never returned). |
+| `get_status` | read | Safety posture checks (auth, encryption, overdue schedules, failed runs). |
+| `get_storage` | read | Local backup storage totals and free space (cached), plus allowedLocalRoots: the folders a local destinationPath must be under. |
+| `get_verification` | read | Read-only: get one verification or repair run by verifyId, including its log, parsed result and live progress while running. |
+| `list_backup_files` | write | List or search the files inside a successful path or docker_volume backup run (artifact contents are data, so tokens with read_only do not see or call this tool). |
+| `list_backups` | read | List all backup configurations with endpoints. |
+| `list_docker_containers` | read | List running Docker containers on a server, or on this LazyBackup host when serverId is omitted. |
+| `list_docker_volumes` | read | List named Docker volumes on a server over SSH, or on this LazyBackup host when serverId is omitted. |
+| `list_git_repos` | read | List configured Git repositories (source backups use sourceKind=git, sourceType=git_repo, sourceGitRepoId). |
+| `list_history` | read | List recent backup history entries (log output truncated). |
+| `list_restore_tests` | read | List recent restore tests of a backup, with the last successful one. |
+| `list_restores` | read | List restore attempts newest first (same payload as GET /api/restores). |
+| `list_s3_profiles` | read | List S3-compatible storage profiles (secrets redacted). |
+| `list_servers` | read | List SSH servers (secrets redacted). |
+| `list_ssh_keys` | read | List stored SSH keys with usage by servers/Git repositories (private key material is never returned). |
+| `list_verifications` | read | List recent deduplicated-storage checks and repairs of a backup, with the last clean check. |
+| `preview_retention` | read | Read-only: list the destination with the same listing code retention uses and report which versions/files a policy would keep or delete, with the rule that keeps each one. |
+| `repair_backup` | write | Write tool: repair the damage found by the latest finished verification of a backup (re-verify candidates, salvage healthy chunks into fresh packs, retire damaged indexes so the next backup uploads missing chunks again). |
+| `restore_history` | write | Restore a successful path, database, docker_volume, or git_repo backup. |
+| `run_backup` | write | Start a backup run immediately. |
+| `run_maintenance` | write | Run one history-maintenance pass now (retention pruning, log trim, orphan cache cleanup; same as POST /api/settings/maintenance). |
+| `test_database` | write | Run SELECT 1 via native client or docker exec without saving a backup. |
+| `test_git_repo` | read | Probe git ls-remote of an already-stored Git repository by id. |
+| `test_restore` | write | Restore a backup run into a disposable target and check that it actually loads (database dumps load into a temporary container, archives extract to a temp dir, Git mirrors run git fsck, path trees are sampled and coun… |
+| `test_s3_profile` | read | Test connectivity/credentials of an already-stored S3 profile by id (no persisting). |
+| `test_server` | read | SSH connectivity + rsync/scp (and related) capability check for a server. |
+| `toggle_backup` | write | Enable or disable a backup schedule. |
+| `update_backup` | write | Partially update a backup configuration by id: omitted fields keep their stored values, explicit null clears/resets (blank secrets keep the stored secret). |
+| `update_git_repo` | write | Partially update a Git repository by id: omitted fields keep stored values; explicit sshKeyId=null clears the key (SSH URLs still require a key). |
+| `update_s3_profile` | write | Partially update an S3 profile by id: omitted fields keep stored values, blank/omitted secretAccessKey keeps the stored secret. |
+| `update_server` | write | Partially update an SSH server by id: omitted fields keep their stored values, blank password/privateKey keep the stored secret, null clears key references. |
+| `validate_backup` | read | Probe source/destination endpoints without transferring data. |
+| `verify_backup` | read | Read-only: start an asynchronous verification job for the deduplicated chunk store of a backup (manifests, indexes, pack sizes, every chunk resolves; readData=true reads every pack once and verifies its sha256 and eve… |
+<!-- mcp-tools:end -->
+
+Left out on purpose: encryption keys, Bro Space, API tokens, sign-in and settings
+changes. Most of those need a browser session anyway.
 
 ## Prometheus metrics
 

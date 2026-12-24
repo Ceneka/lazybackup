@@ -1,7 +1,4 @@
-import { cancelVerifyRun } from '@/lib/backup/verify-runs';
-import { db } from '@/lib/db';
-import { verifyRuns } from '@/lib/db/schema';
-import { eq } from 'drizzle-orm';
+import { cancelVerificationById } from '@/lib/backup/verify-cancel';
 import { NextRequest, NextResponse } from 'next/server';
 
 /**
@@ -16,44 +13,11 @@ export async function POST(
 ) {
   try {
     const { id } = await params;
-    const entry = await db.query.verifyRuns.findFirst({
-      where: eq(verifyRuns.id, id),
-      columns: { id: true, status: true, result: true, logOutput: true },
-    });
-    if (!entry) {
-      return NextResponse.json({ error: 'Verification run not found' }, { status: 404 });
-    }
-    if (entry.status !== 'running' && entry.status !== 'waiting') {
-      return NextResponse.json(
-        { error: 'Verification already finished; nothing to cancel' },
-        { status: 409 }
-      );
-    }
-    if (cancelVerifyRun(id)) {
-      // The job may have just handed over to the friend: end that wait as well.
-      const { cancelWaitingPeerVerify } = await import('@/lib/peer/checks');
-      await cancelWaitingPeerVerify(id);
+    const outcome = await cancelVerificationById(id);
+    if (outcome.ok) {
       return NextResponse.json({ cancelled: true });
     }
-    if (entry.status === 'waiting') {
-      // Bro Space checks hold a `waiting` row between sync passes (Part D);
-      // cancelling one finishes it and drops pending checks atomically.
-      const { cancelWaitingPeerVerify } = await import('@/lib/peer/checks');
-      if (await cancelWaitingPeerVerify(id)) {
-        return NextResponse.json({ cancelled: true });
-      }
-      return NextResponse.json(
-        { error: 'Verification already finished; nothing to cancel' },
-        { status: 409 }
-      );
-    }
-    return NextResponse.json(
-      {
-        error:
-          'This verification is not active in this process (started before a restart or by another instance); it cannot be cancelled from here',
-      },
-      { status: 404 }
-    );
+    return NextResponse.json({ error: outcome.error }, { status: outcome.status });
   } catch (error) {
     console.error('Error cancelling verification run:', error);
     return NextResponse.json(

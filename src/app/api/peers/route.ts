@@ -24,6 +24,7 @@ import {
 import { requestPeerInventory } from '@/lib/peer/inventory';
 import { peerStoredBySummary, purgePeerStoredBackups } from '@/lib/peer/storage';
 import { syncPeerNow } from '@/lib/peer/sync-worker';
+import { peerAdminPostSchema } from '@/lib/peer/schemas';
 import { bytesToGb, type PeerPublic } from '@/lib/peer/types';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
@@ -103,81 +104,13 @@ function withQuotaGb(peer: PeerPublic) {
   return { ...peer, quotaGb: Math.round(bytesToGb(peer.quotaBytes) * 100) / 100 };
 }
 
-const postSchema = z.discriminatedUnion('action', [
-  z.object({
-    action: z.literal('setBaseUrl'),
-    baseUrl: z.string().min(1),
-  }),
-  z.object({
-    action: z.literal('createInvite'),
-    label: z.string().min(1).max(80).default('LazyBackup'),
-    quotaGb: z.coerce.number().min(1).max(100000),
-  }),
-  z.object({
-    action: z.literal('acceptInvite'),
-    inviteCode: z.string().min(10),
-    label: z.string().min(1).max(80).default('LazyBackup'),
-  }),
-  z.object({
-    action: z.literal('cancelInvite'),
-    inviteId: z.string().min(1),
-  }),
-  z.object({
-    action: z.literal('revokePeer'),
-    peerId: z.string().min(1),
-  }),
-  z.object({
-    action: z.literal('renamePeer'),
-    peerId: z.string().min(1),
-    name: z.string().min(1).max(80),
-  }),
-  z.object({
-    action: z.literal('removePeer'),
-    peerId: z.string().min(1),
-    deleteNow: z.boolean().optional(),
-  }),
-  z.object({
-    action: z.literal('purgePeer'),
-    peerId: z.string().min(1),
-  }),
-  z.object({
-    action: z.literal('recoveryKit'),
-    peerId: z.string().min(1),
-    /** Fresh step-up proof: current password, or a stepUpToken from the passkey flow. */
-    currentPassword: z.string().optional(),
-    stepUpToken: z.string().min(20).optional(),
-  }),
-  z.object({
-    action: z.literal('syncNow'),
-    peerId: z.string().min(1),
-  }),
-  z.object({
-    action: z.literal('requestInventory'),
-    peerId: z.string().min(1),
-  }),
-  z.object({
-    action: z.literal('setStoreLimit'),
-    peerId: z.string().min(1),
-    /** Owner cap in GB; null restores the agreed quota. */
-    storeLimitGb: z.number().positive().max(100000).nullable(),
-  }),
-  z.object({
-    action: z.literal('setAcceptBackups'),
-    peerId: z.string().min(1),
-    enabled: z.boolean(),
-  }),
-  z.object({
-    action: z.literal('purgeStoredBackups'),
-    peerId: z.string().min(1),
-  }),
-]);
 
 export async function POST(request: NextRequest) {
   const denied = await requireSession(request);
   if (denied) return denied;
 
   try {
-    const body = postSchema.parse(await request.json());
+    const body = peerAdminPostSchema.parse(await request.json());
 
     if (body.action === 'setBaseUrl') {
       await setInstanceBaseUrl(body.baseUrl);

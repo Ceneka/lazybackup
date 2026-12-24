@@ -37,7 +37,8 @@
     "bro:build": "bun run --cwd bro build",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "bun run src/lib/db/migrate.ts",
-    "db:studio": "drizzle-kit studio"
+    "db:studio": "drizzle-kit studio",
+    "docs:api": "bun run scripts/generate-api-docs.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1190.0",

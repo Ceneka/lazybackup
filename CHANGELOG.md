@@ -11,6 +11,37 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **API reference and OpenAPI spec** — every endpoint is now documented, with
+  who may call it, its fields and curl examples: see
+  [API reference](docs/api-reference.md) and the quick start in
+  [HTTP API](docs/api.md). Your instance serves the spec at
+  `GET /api/openapi.json` for client generators and API tools.
+- **MCP covers much more** — agents can now manage S3 profiles, Git
+  repositories and SSH keys, follow restores and restore tests, read storage
+  totals, statistics and settings, delete history runs, and list the Docker
+  volumes and containers of the LazyBackup host itself. `get_backup_schema`
+  tells an agent every field a backup accepts. Full list in
+  [MCP and API tokens](docs/mcp.md).
+
+### Changed
+
+- Updating a server, S3 profile or Git repository through the API only changes
+  the fields you send. Leaving out the SSH port used to reset it to 22, and
+  leaving out the S3 region or path style reset those too.
+- `DELETE /api/backups/:id` and `POST /api/backups/:id/run` return 404 for a
+  backup that does not exist.
+
+### Fixed
+
+- **MCP `update_backup` could turn settings off** — fields the agent left out,
+  such as encryption, versioning or retention, went back to their defaults. They
+  now keep their value. If an agent has edited your backups over MCP, check that
+  encryption and versioning are still set as you want.
+- MCP `get_history` returned the beginning of a long log instead of the end,
+  where the error is. It now returns the end and can page through the rest.
+
 ## [0.10.0] - 2026-12-22
 
 ### Added

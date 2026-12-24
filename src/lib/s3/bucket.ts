@@ -56,26 +56,30 @@ export type S3ProfileWriteIssue = {
  * resolution stays at use time in `assertS3EndpointAllowed`.
  */
 export function validateS3ProfileForWrite(profile: {
-  bucket: string;
-  endpoint: string;
+  bucket?: string;
+  endpoint?: string;
 }): S3ProfileWriteIssue[] {
   const issues: S3ProfileWriteIssue[] = [];
 
-  const bucket = bucketNameSchema.safeParse(profile.bucket);
-  if (!bucket.success) {
-    issues.push({
-      path: ['bucket'],
-      message: bucket.error.issues[0]?.message ?? 'Invalid bucket name',
-    });
+  if (profile.bucket !== undefined) {
+    const bucket = bucketNameSchema.safeParse(profile.bucket);
+    if (!bucket.success) {
+      issues.push({
+        path: ['bucket'],
+        message: bucket.error.issues[0]?.message ?? 'Invalid bucket name',
+      });
+    }
   }
 
-  try {
-    assertS3EndpointHostSync(profile.endpoint);
-  } catch (error) {
-    issues.push({
-      path: ['endpoint'],
-      message: error instanceof Error ? error.message : 'Invalid S3 endpoint',
-    });
+  if (profile.endpoint !== undefined) {
+    try {
+      assertS3EndpointHostSync(profile.endpoint);
+    } catch (error) {
+      issues.push({
+        path: ['endpoint'],
+        message: error instanceof Error ? error.message : 'Invalid S3 endpoint',
+      });
+    }
   }
 
   return issues;

@@ -9,15 +9,9 @@ import {
   requireCredentialStepUp,
   VaultStepUpError,
 } from '@/lib/crypto/vault-step-up'
+import { createApiTokenSchema } from '@/lib/auth/schemas'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
-
-const createSchema = z.object({
-  name: z.string().min(1, 'Name is required').max(100),
-  permissions: z.array(z.string()).optional(),
-  currentPassword: z.string().optional(),
-  stepUpToken: z.string().min(20).optional(),
-})
 
 async function requireSession(request: NextRequest) {
   const ok = await isSessionAuthorized(request.headers.get('cookie'))
@@ -58,7 +52,7 @@ export async function POST(request: NextRequest) {
   try {
     const body = await request.json()
     const { name, permissions: rawPermissions, currentPassword, stepUpToken } =
-      createSchema.parse(body)
+      createApiTokenSchema.parse(body)
 
     // Minting a durable credential needs fresh proof beyond the session cookie.
     await requireCredentialStepUp(

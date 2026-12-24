@@ -15,6 +15,7 @@ import {
   verifyAuthentication,
   webauthnRpFromRequest,
 } from '@/lib/auth/webauthn'
+import { webauthnLoginVerifySchema } from '@/lib/auth/schemas'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 
@@ -40,10 +41,6 @@ export async function GET(request: NextRequest) {
   }
 }
 
-const verifySchema = z.object({
-  response: z.unknown(),
-})
-
 /** POST /api/auth/webauthn/login — verify assertion + set session */
 export async function POST(request: NextRequest) {
   const limitKey = rateLimitKey('webauthn-login', clientKeyFromRequest(request))
@@ -51,7 +48,7 @@ export async function POST(request: NextRequest) {
   if (!limited.ok) return tooManyAttempts(limited.retryAfterSec)
 
   try {
-    const body = verifySchema.parse(await request.json())
+    const body = webauthnLoginVerifySchema.parse(await request.json())
     const { rpID, origin } = webauthnRpFromRequest(request)
     await verifyAuthentication({
       response: body.response as never,

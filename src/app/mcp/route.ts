@@ -51,7 +51,8 @@ Use list_backups / get_dashboard / get_status to inspect state; validate_backup 
         version: APP_VERSION,
       },
       instructions: `You are connected to LazyBackup, a self-hosted From→To backup manager.
-Never invent server, volume, container, or S3 profile names/ids — call find_server, list_docker_volumes, list_docker_containers, get_container_db_hints, list_s3_profiles first.
+Never invent server, volume, container, S3 profile, Git repository, SSH key or peer names/ids — call find_server, list_docker_volumes, list_docker_containers, get_container_db_hints, list_s3_profiles, list_git_repos, list_ssh_keys first.
+Call get_backup_schema for every field create_backup accepts, and get_history_stats / get_storage / get_backup_storage for monitoring.
 ${writeHint}`,
     }
   )

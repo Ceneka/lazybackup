@@ -1,4 +1,107 @@
-# HTTP API notes
+# HTTP API
+
+## Quick start
+
+1. Lock the instance (app password or a passkey). Tokens cannot be minted on an unprotected instance.
+2. Open **Settings → API & MCP**, create a token with the permissions you need and copy it once (creating a token needs fresh step-up). For a read-only agent use `read_only`; for shell commands or retargeted restores use `remote_exec`.
+3. Export the base URL and token:
+
+```bash
+export LB_URL=http://localhost:3000
+export LB_TOKEN=lb_…
+# only for the server→local example below:
+export LB_SERVER_ID=srv_…
+```
+
+4. List backups:
+
+```bash
+curl -sS "$LB_URL/api/backups" -H "Authorization: Bearer $LB_TOKEN"
+```
+
+5. Create a backup. This server→local example needs an SSH server with key auth (`LB_SERVER_ID`, see the [API reference](./api-reference.md) or Connections in the UI) and a destination under `BACKUP_STORAGE_PATH` (default `/backups`). Swap in `sourceKind: "local"` with `destinationKind: "s3"` + `destinationS3ProfileId` for a local→S3 backup.
+
+```bash
+curl -sS -X POST "$LB_URL/api/backups" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "NAS app data",
+    "sourceKind": "server",
+    "serverId": "'"$LB_SERVER_ID"'",
+    "sourceType": "path",
+    "sourcePath": "/srv/app/data",
+    "destinationKind": "local",
+    "destinationPath": "/backups/nas/app-data",
+    "schedule": "0 2 * * *"
+  }'
+```
+
+The response is the created config; copy its `id` into `CFG_ID`.
+
+6. Run it now and keep the returned `historyId`:
+
+```bash
+curl -sS -X POST "$LB_URL/api/backups/$CFG_ID/run" \
+  -H "Authorization: Bearer $LB_TOKEN"
+# {"success":true,"message":"Backup started successfully","historyId":"…"}
+```
+
+7. Poll history until `status` is `success` or `failed`:
+
+```bash
+curl -sS "$LB_URL/api/history/$HISTORY_ID" -H "Authorization: Bearer $LB_TOKEN"
+# or list recent runs of the config:
+curl -sS "$LB_URL/api/history?configId=$CFG_ID&limit=5" -H "Authorization: Bearer $LB_TOKEN"
+```
+
+8. Restore it. The restore endpoint requires an explicit `confirm: true`; by default it starts an async job and returns `202 { "restoreId": "…", "status": "running" }`. Poll `GET /api/restores/$RESTORE_ID` until it finishes. Omitting target fields restores in place; changing the target path/database/volume/host needs `allowRetarget: true` plus a `remote_exec` token.
+
+```bash
+curl -sS -X POST "$LB_URL/api/history/$HISTORY_ID/restore" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"confirm":true}'
+```
+
+## Authentication and access levels
+
+A token is sent as `Authorization: Bearer lb_…`; browser sessions use the `lb_session` cookie. Every operation in [api-reference.md](./api-reference.md) lists its access level:
+
+| Access | Who may call it | Notes |
+|--------|-----------------|-------|
+| `public` | Anyone | Health, auth status/login/setup/passkey login, peer pairing invite completion. |
+| `read` | Session, write token, `read_only` token | GETs plus the `read_only` exceptions: `POST /api/backups/{id}/validate`, quick `POST /api/backups/{id}/verify`, stored-endpoint tests (`/api/servers/{id}/test`, `/api/s3-profiles/{id}/test`, `GET /api/git-repos/{id}/test`), `GET /api/backups/{id}/retention-preview`, `GET /api/openapi.json`. Deep verification (`readData: true`) and `POST /api/backups/{id}/repair` are 403 for `read_only`. |
+| `write` | Session or token without `read_only` | Mutations. `read_only` tokens get 403. |
+| `remote_exec` | Session or token with `remote_exec` | `POST /api/servers/{id}/exec`. Lifecycle commands, local sources outside `BACKUP_STORAGE_PATH`, retargeted restores and `restoreTestImage` changes on backups also require `remote_exec`. |
+| `authorize_keys` | Session or token with `authorize_keys` or `remote_exec` | `POST`/`DELETE /api/servers/{id}/authorize-key`; can be combined with `read_only`. |
+| `session` | Browser session cookie only | Auth/passkeys, API tokens, encryption vault, audit log, Bro Space admin, recovery, config export, webhook/success-ping tests, version check. Bearer tokens are refused (401/403). |
+| `peer` | Bro Space peer token `lbpeer_…` | `/api/peers/store*` and `/api/peers/agent/*`; authenticated inside the route. |
+
+Token permissions (Settings → API & MCP): no permission is a plain write token; `read_only` omits mutating MCP tools and blocks non-GET requests except the read exceptions above, and also blocks `GET /api/history/{id}/download` and `/files*` (403 — contents are data); `remote_exec` allows shell and the conditional backup/restore settings above and implies `authorize_keys`; `authorize_keys` allows adding/removing the caller's own OpenSSH public key on a server. `read_only` cannot be combined with `remote_exec`. All Bearer/MCP audit-relevant actions are logged (no secrets).
+
+The Streamable HTTP MCP endpoint is `/mcp` (same Bearer token; `GET`/`POST`/`DELETE`), not an operation in the REST registry. Its tools, permissions and setup live in [mcp.md](./mcp.md).
+
+## Errors
+
+Errors are JSON `{ "error": "message" }`; validation errors include `details` (a list of field issues with `path` and `message`):
+
+```json
+{ "error": "Validation error", "details": [{ "path": ["schedule"], "message": "Invalid cron expression — use 5 fields (minute hour day month weekday)" }] }
+```
+
+Status codes: `400` validation/bad request, `401` unauthenticated, `403` token permission/read-only/CSRF refused, `404` not found, `409` conflict (already running, destination in use, etc.), `413` body too large (peer routes), `415` non-JSON body on a JSON mutation, `429` rate limited (`Retry-After`), `500` server error, `502` upstream/SSH/webhook failure, `503` feature unavailable in this runtime. Unknown `/api/*` paths return JSON `404`; unsupported methods on static API paths return `405` with `Allow` (`OPTIONS` returns `204` + `Allow`).
+
+## Partial updates
+
+`PUT` on `/api/backups/{id}`, `/api/servers/{id}`, `/api/s3-profiles/{id}` and `/api/git-repos/{id}` is a **merge**: an omitted key keeps the stored value, `null` clears (where the field is nullable), and a value sets it. Blank secrets keep the stored secret (`password`/`privateKey` on servers, `secretAccessKey` on S3 profiles, `dbPassword`/`instanceBackupPassphrase` on backups, key material on SSH keys); explicit `null` clears key references. `copyOfConfigId` on a backup is immutable. `POST` still validates the full create shape.
+
+## Reference
+
+- [HTTP API reference](./api-reference.md) — every REST operation with parameters, request fields, curl examples and responses (generated from the operation registry).
+- `GET /api/openapi.json` — the same contract as an OpenAPI 3.1 document (allowed for `read_only` tokens).
+- [MCP and API tokens](./mcp.md) — MCP clients, tools and token management.
+- [Selective restore](./selective-restore.md), [Bro Space](./bro-space.md), [Deduplicated storage](./dedup.md).
 
 ## Secrets in the API
 

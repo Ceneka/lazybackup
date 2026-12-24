@@ -21,6 +21,7 @@ import {
   requireCredentialStepUp,
   VaultStepUpError,
 } from '@/lib/crypto/vault-step-up'
+import { webauthnRegisterVerifySchema } from '@/lib/auth/schemas'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 
@@ -59,13 +60,6 @@ export async function GET(request: NextRequest) {
   }
 }
 
-const verifySchema = z.object({
-  response: z.unknown(),
-  name: z.string().optional(),
-  currentPassword: z.string().optional(),
-  stepUpToken: z.string().min(20).optional(),
-})
-
 /** POST /api/auth/webauthn/register — verify + store credential */
 export async function POST(request: NextRequest) {
   const denied = await requireSession(request)
@@ -76,7 +70,7 @@ export async function POST(request: NextRequest) {
   if (!limited.ok) return tooManyAttempts(limited.retryAfterSec)
 
   try {
-    const body = verifySchema.parse(await request.json())
+    const body = webauthnRegisterVerifySchema.parse(await request.json())
     // Registering a durable authenticator needs fresh proof beyond the session.
     await requireCredentialStepUp(
       { currentPassword: body.currentPassword, stepUpToken: body.stepUpToken },

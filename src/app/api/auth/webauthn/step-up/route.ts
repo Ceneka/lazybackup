@@ -12,6 +12,7 @@ import {
   webauthnRpFromRequest,
 } from '@/lib/auth/webauthn'
 import { issueVaultStepUpToken } from '@/lib/crypto/vault-step-up'
+import { webauthnStepUpVerifySchema } from '@/lib/auth/schemas'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 
@@ -34,8 +35,6 @@ export async function GET(request: NextRequest) {
   }
 }
 
-const verifySchema = z.object({ response: z.unknown() })
-
 export async function POST(request: NextRequest) {
   const denied = await requireSession(request)
   if (denied) return denied
@@ -50,7 +49,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const body = verifySchema.parse(await request.json())
+    const body = webauthnStepUpVerifySchema.parse(await request.json())
     const { rpID, origin } = webauthnRpFromRequest(request)
     await verifyAuthentication({
       response: body.response as never,

@@ -1,11 +1,12 @@
 import { redactGitRepo } from '@/lib/api/redact';
-import { db } from '@/lib/db';
-import { backupConfigs, gitRepos, sshKeys } from '@/lib/db/schema';
-import { removeGitMirrorCache } from '@/lib/git/mirror';
-import { gitRepoSchema } from '@/lib/git/schema';
-import { validateSshKeyMaterial } from '@/lib/ssh/key-validate';
-import { claimSshKey } from '@/lib/ssh/provisional-keys';
-import { eq } from 'drizzle-orm';
+import {
+  deleteGitRepo,
+  getGitRepoDetail,
+  GitRepoFieldError,
+  GitRepoInUseError,
+  GitRepoNotFoundError,
+  updateGitRepo,
+} from '@/lib/git/repo-service';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
@@ -17,27 +18,6 @@ function fieldError(field: string, message: string) {
   );
 }
 
-/** A selected stored key must exist and hold material OpenSSH can actually load. */
-async function validateSelectedSshKey(sshKeyId: string | null) {
-  if (!sshKeyId) return null;
-
-  const storedKey = await db.query.sshKeys.findFirst({
-    where: eq(sshKeys.id, sshKeyId),
-  });
-  if (!storedKey) {
-    return fieldError('sshKeyId', 'Selected SSH key not found');
-  }
-
-  const storedKeyCheck = await validateSshKeyMaterial(storedKey);
-  if (!storedKeyCheck.ok) {
-    return fieldError(
-      'sshKeyId',
-      `Selected SSH key is unusable: ${storedKeyCheck.message}`
-    );
-  }
-  return null;
-}
-
 // GET /api/git-repos/:id
 export async function GET(
   _request: NextRequest,
@@ -45,30 +25,16 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
-    const repo = await db.query.gitRepos.findFirst({
-      where: eq(gitRepos.id, id),
-      with: { sshKey: { columns: { id: true, name: true } } },
-    });
-
-    if (!repo) {
-      return NextResponse.json({ error: 'Git repository not found' }, { status: 404 });
-    }
-
-    const referencingBackups = await db.query.backupConfigs.findMany({
-      where: eq(backupConfigs.sourceGitRepoId, id),
-      columns: { id: true, name: true },
-    });
-
+    const { repo, usedByBackups } = await getGitRepoDetail(id);
     return NextResponse.json({
       ...redactGitRepo(repo as unknown as Record<string, unknown>),
-      usedByBackups: referencingBackups.map((backup) => ({
-        id: backup.id,
-        name: backup.name,
-        roles: ['source'] as const,
-      })),
+      usedByBackups,
     });
   } catch (error) {
     console.error('Failed to fetch Git repo:', error);
+    if (error instanceof GitRepoNotFoundError) {
+      return NextResponse.json({ error: 'Git repository not found' }, { status: 404 });
+    }
     return NextResponse.json({ error: 'Failed to fetch Git repository' }, { status: 500 });
   }
 }
@@ -81,46 +47,18 @@ export async function PUT(
   try {
     const { id } = await params;
     const body = await request.json();
-    const validatedData = gitRepoSchema.parse(body);
-
-    const existing = await db.query.gitRepos.findFirst({
-      where: eq(gitRepos.id, id),
-    });
-    if (!existing) {
-      return NextResponse.json({ error: 'Git repository not found' }, { status: 404 });
-    }
-
-    const keyError = await validateSelectedSshKey(validatedData.sshKeyId);
-    if (keyError) return keyError;
-
-    await db
-      .update(gitRepos)
-      .set({
-        name: validatedData.name,
-        url: validatedData.url,
-        sshKeyId: validatedData.sshKeyId,
-        updatedAt: new Date(),
-      })
-      .where(eq(gitRepos.id, id));
-
-    if (existing.url.trim() !== validatedData.url) {
-      await removeGitMirrorCache(existing.url).catch((error) => {
-        console.error('Failed to remove cached Git mirror:', error);
-      });
-    }
-
-    // A key picked in the form is now really used; stop the provisional sweep.
-    await claimSshKey(validatedData.sshKeyId);
-
-    const updated = await db.query.gitRepos.findFirst({
-      where: eq(gitRepos.id, id),
-      with: { sshKey: { columns: { id: true, name: true } } },
-    });
+    const updated = await updateGitRepo(id, body);
     return NextResponse.json(
       updated ? redactGitRepo(updated as unknown as Record<string, unknown>) : updated
     );
   } catch (error) {
     console.error('Failed to update Git repo:', error);
+    if (error instanceof GitRepoNotFoundError) {
+      return NextResponse.json({ error: 'Git repository not found' }, { status: 404 });
+    }
+    if (error instanceof GitRepoFieldError) {
+      return fieldError(error.field, error.message);
+    }
     if (error instanceof z.ZodError) {
       return NextResponse.json(
         { error: 'Validation error', details: error.issues },
@@ -138,23 +76,18 @@ export async function DELETE(
 ) {
   try {
     const { id } = await params;
-    const existing = await db.query.gitRepos.findFirst({
-      where: eq(gitRepos.id, id),
-    });
-    if (!existing) {
+    await deleteGitRepo(id);
+    return NextResponse.json({ success: true });
+  } catch (error) {
+    console.error('Failed to delete Git repo:', error);
+    if (error instanceof GitRepoNotFoundError) {
       return NextResponse.json({ error: 'Git repository not found' }, { status: 404 });
     }
-
-    const referencingBackups = await db.query.backupConfigs.findMany({
-      where: eq(backupConfigs.sourceGitRepoId, id),
-      columns: { id: true, name: true },
-    });
-
-    if (referencingBackups.length > 0) {
+    if (error instanceof GitRepoInUseError) {
       return NextResponse.json(
         {
           error: 'Git repository is used by backups',
-          backups: referencingBackups.map((backup) => ({
+          backups: error.backups.map((backup) => ({
             id: backup.id,
             name: backup.name,
             roles: ['source'],
@@ -163,14 +96,6 @@ export async function DELETE(
         { status: 409 }
       );
     }
-
-    await db.delete(gitRepos).where(eq(gitRepos.id, id));
-    await removeGitMirrorCache(existing.url).catch((error) => {
-      console.error('Failed to remove cached Git mirror:', error);
-    });
-    return NextResponse.json({ success: true });
-  } catch (error) {
-    console.error('Failed to delete Git repo:', error);
     return NextResponse.json({ error: 'Failed to delete Git repository' }, { status: 500 });
   }
 }
