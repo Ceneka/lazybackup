@@ -7,11 +7,11 @@ import {
 } from "@/lib/backup/delivery-state"
 import { cn } from "@/lib/utils"
 
-const TONE_CLASS: Record<string, string> = {
-  success: "bg-green-500 hover:bg-green-500",
-  warning: "bg-amber-500 hover:bg-amber-500",
-  error: "bg-red-500 hover:bg-red-500",
-}
+const TONE_VARIANT = {
+  success: "success",
+  warning: "warning",
+  error: "destructive",
+} as const
 
 /**
  * Composite delivery badge for Bro Space runs. Waiting is amber (saved here,
@@ -33,7 +33,8 @@ export function DeliveryBadge({
 
   return (
     <Badge
-      className={cn(TONE_CLASS[copy.tone], "cursor-help", className)}
+      variant={TONE_VARIANT[copy.tone]}
+      className={cn("max-w-full cursor-help", className)}
       title={copy.title}
     >
       {copy.label}

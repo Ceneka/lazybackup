@@ -26,7 +26,7 @@ export function ResourceListCard({
   children: ReactNode
 }) {
   return (
-    <div className="group relative z-0 rounded-lg border bg-card p-6 text-card-foreground shadow-sm transition-shadow hover:z-10 hover:shadow-md focus-within:z-10">
+    <div className="group relative z-0 rounded-lg border bg-card p-4 text-card-foreground shadow-xs sm:p-5 transition-shadow hover:z-10 hover:shadow-md focus-within:z-10">
       <Link href={href} className="absolute inset-0 z-0 rounded-lg" aria-label={title} />
       <div className="relative z-10">
         <div className="flex items-start justify-between gap-2">

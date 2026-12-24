@@ -43,13 +43,11 @@ export function ArtifactDamageAlert({
 }) {
   return (
     <Alert
-      className={cn("border-amber-500/40 bg-amber-500/10", className)}
+      variant="warning"
+      className={className}
       data-testid="artifact-damage-alert"
     >
-      <AlertTriangleIcon
-        className="text-amber-600 dark:text-amber-400"
-        aria-hidden
-      />
+      <AlertTriangleIcon aria-hidden />
       <AlertTitle>Damaged backup data</AlertTitle>
       <AlertDescription className="space-y-1">
         <p className="break-words text-foreground">

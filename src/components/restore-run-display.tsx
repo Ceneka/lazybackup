@@ -21,7 +21,7 @@ export function RestoreStatusBadge({
     return (
       <Badge variant="info" className={cn("gap-1", className)}>
         <ClockIcon className="h-3 w-3" aria-hidden />
-        {status === "waiting" ? "waiting" : "running"}
+        {status === "waiting" ? "Waiting" : "Running"}
       </Badge>
     )
   }
@@ -29,20 +29,17 @@ export function RestoreStatusBadge({
     return (
       <Badge variant="success" className={cn("gap-1", className)}>
         <CheckCircle2Icon className="h-3 w-3" aria-hidden />
-        ok
+        OK
       </Badge>
     )
   }
   return (
     <Badge
       variant="destructive"
-      className={cn(
-        "gap-1 border-transparent bg-red-500/15 text-red-700 ring-1 ring-inset ring-red-500/30 dark:bg-red-400/10 dark:text-red-300 dark:ring-red-400/25",
-        className
-      )}
+      className={cn("gap-1", className)}
     >
       <XCircleIcon className="h-3 w-3" aria-hidden />
-      failed
+      Failed
     </Badge>
   )
 }
