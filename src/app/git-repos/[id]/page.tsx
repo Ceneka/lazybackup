@@ -114,8 +114,8 @@ export default function GitRepoPage() {
     <QueryState
       query={query}
       dataLabel="Git repository"
-      errorIcon={<GitBranchIcon className="h-12 w-12 text-red-500" />}
-      emptyIcon={<GitBranchIcon className="h-12 w-12 text-muted-foreground" />}
+      errorIcon={<GitBranchIcon className="h-12 w-12 text-destructive" />}
+      emptyIcon={<GitBranchIcon className="size-8 text-muted-foreground" />}
       emptyMessage="Git repository not found"
       isDataEmpty={(data) => !data}
     >
@@ -127,7 +127,7 @@ export default function GitRepoPage() {
           detailsTitle="Git details"
           details={
             <DetailFields>
-              <DetailField label="URL" mono>{query.data.url}</DetailField>
+              <DetailField label="URL" mono wide>{query.data.url}</DetailField>
               <DetailField label="SSH key">
                 {query.data.sshKey?.name ||
                   (query.data.sshKeyId ? "Unknown key" : "None")}

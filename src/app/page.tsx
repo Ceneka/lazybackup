@@ -7,6 +7,7 @@ import { DashboardQuickActions } from "@/components/dashboard-quick-actions"
 import { DashboardUpdateNotice } from "@/components/dashboard-update-notice"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
 import { PageHeader, PageLayout } from "@/components/page-layout"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -38,8 +39,22 @@ import {
   ShieldAlertIcon,
   ShieldCheckIcon,
   ShieldIcon,
+  XCircleIcon,
 } from "lucide-react"
 import Link from "next/link"
+
+const SHORT_TIME: Intl.DateTimeFormatOptions = {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+}
+
+const activityRowClassName =
+  "-mx-2 block min-w-0 px-2 py-2.5 text-sm transition-colors hover:bg-accent"
+
+const inventoryLinkClassName =
+  "inline-flex min-h-9 items-center gap-1 whitespace-nowrap hover:text-foreground sm:min-h-0 sm:py-1"
 
 function DashboardStatusChip() {
   const status = useStatus()
@@ -54,19 +69,16 @@ function DashboardStatusChip() {
   return (
     <Link
       href="/status"
-      className={cn(
-        "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-semibold transition-opacity hover:opacity-80",
-        overall === "ok" &&
-          "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300",
-        overall === "warn" &&
-          "border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-300",
-        overall === "critical" &&
-          "border-red-500/40 bg-red-500/10 text-red-800 dark:text-red-300"
-      )}
+      className="inline-flex min-h-9 items-center rounded-full transition-opacity hover:opacity-80"
       title={status.data?.summary.headline}
     >
-      <Icon aria-hidden="true" className="h-3.5 w-3.5" />
-      {label}
+      <Badge
+        variant={overall === "ok" ? "success" : overall === "warn" ? "warning" : "destructive"}
+        className="gap-1"
+      >
+        <Icon aria-hidden="true" className="size-3.5" />
+        {label}
+      </Badge>
     </Link>
   )
 }
@@ -81,29 +93,36 @@ function LastFailureCard({
   return (
     <Link
       href={`/history/${failure.id}`}
-      className="block overflow-hidden rounded-lg border border-red-500/30 bg-red-500/5 p-4 transition-colors hover:bg-red-500/10"
+      className="flex items-start gap-3 rounded-lg border border-red-500/30 bg-red-500/5 p-4 transition-colors hover:bg-red-500/10 sm:px-5"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <p className="text-sm font-medium text-red-700 dark:text-red-400">
+      <XCircleIcon
+        aria-hidden="true"
+        className="mt-0.5 size-4 shrink-0 text-red-600 dark:text-red-400"
+      />
+      <div className="min-w-0 flex-1 text-sm">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+          <p className="font-medium text-destructive">
             Last failure ·{" "}
             {formatDistanceToNow(new Date(failure.startTime), { addSuffix: true })}
           </p>
-          <p className="truncate font-medium">{failure.configName}</p>
-          {failure.errorSnippet ? (
-            <p className="mt-1 line-clamp-2 break-all text-sm text-muted-foreground">
-              {failure.errorSnippet}
-            </p>
-          ) : null}
+          <span
+            className={cn(
+              "text-xs text-muted-foreground",
+              failure.successesSince === 0 && "max-sm:hidden"
+            )}
+            title={formatInTimezone(new Date(failure.startTime), timeZone)}
+          >
+            {failure.successesSince > 0
+              ? `${failure.successesSince} success${failure.successesSince === 1 ? "" : "es"} since`
+              : formatInTimezone(new Date(failure.startTime), timeZone)}
+          </span>
         </div>
-        <span
-          className="shrink-0 text-xs text-muted-foreground"
-          title={formatInTimezone(new Date(failure.startTime), timeZone)}
-        >
-          {failure.successesSince > 0
-            ? `${failure.successesSince} success${failure.successesSince === 1 ? "" : "es"} since`
-            : formatInTimezone(new Date(failure.startTime), timeZone)}
-        </span>
+        <p className="truncate font-medium">{failure.configName}</p>
+        {failure.errorSnippet ? (
+          <p className="mt-0.5 line-clamp-2 break-words text-muted-foreground">
+            {failure.errorSnippet}
+          </p>
+        ) : null}
       </div>
     </Link>
   )
@@ -123,7 +142,7 @@ function DashboardStorageCard({
     <Card className="lg:col-span-2">
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2">
-          <HardDriveIcon aria-hidden="true" className="h-5 w-5" />
+          <HardDriveIcon aria-hidden="true" className="size-4 text-muted-foreground" />
           <h2 className="text-base font-semibold">Storage</h2>
         </CardTitle>
         <CardDescription className="truncate" title={storage?.path}>
@@ -159,9 +178,9 @@ function DashboardStorageCard({
           </p>
         ) : (
           <>
-            <div>
-              <div className="text-3xl font-bold">{storage.totalSize}</div>
-              <div className="text-sm text-muted-foreground">Total on disk</div>
+            <div className="flex items-baseline gap-2">
+              <span className="text-3xl font-bold tracking-tight">{storage.totalSize}</span>
+              <span className="text-sm text-muted-foreground">Total on disk</span>
             </div>
             {storage.disk && storage.disk.totalBytes > 0 ? (
               <div className="space-y-1">
@@ -183,23 +202,18 @@ function DashboardStorageCard({
                 </div>
               </div>
             ) : null}
-            <dl className="grid grid-cols-2 gap-3 text-sm">
-              <div className="rounded-md bg-muted/40 p-3">
-                <dt className="text-muted-foreground">Files</dt>
-                <dd className="text-lg font-semibold">{storage.fileCount}</dd>
-              </div>
-              <div className="rounded-md bg-muted/40 p-3">
-                <dt className="text-muted-foreground">Folders</dt>
-                <dd className="text-lg font-semibold">{storage.directoryCount}</dd>
-              </div>
-              <div className="rounded-md bg-muted/40 p-3">
-                <dt className="text-muted-foreground">Top-level entries</dt>
-                <dd className="text-lg font-semibold">{storage.topLevelEntries}</dd>
-              </div>
-              <div className="rounded-md bg-muted/40 p-3">
-                <dt className="text-muted-foreground">Avg success size</dt>
-                <dd className="text-lg font-semibold">{formatBytes(avgBackupBytes)}</dd>
-              </div>
+            <dl className="divide-y text-sm">
+              {[
+                ["Files", storage.fileCount],
+                ["Folders", storage.directoryCount],
+                ["Top-level entries", storage.topLevelEntries],
+                ["Avg success size", formatBytes(avgBackupBytes)],
+              ].map(([label, value]) => (
+                <div key={label} className="flex items-baseline justify-between gap-3 py-2">
+                  <dt className="text-muted-foreground">{label}</dt>
+                  <dd className="font-medium tabular-nums">{value}</dd>
+                </div>
+              ))}
             </dl>
             {storage.latest && (
               <p className="text-xs text-muted-foreground">
@@ -224,33 +238,42 @@ export default function Dashboard() {
   const runHref = data?.backupList[0] ? `/backups/${data.backupList[0].id}` : "/backups"
 
   return (
-    <PageLayout>
+    <PageLayout className="space-y-4 sm:space-y-6">
       <PageHeader
         title="Dashboard"
-        description="Last 30 days overview"
+        description={
+          <div className="flex flex-col gap-x-4 lg:flex-row lg:items-center">
+            <span>Last 30 days overview</span>
+            <div className="flex flex-wrap items-center gap-x-3 text-xs max-sm:justify-between sm:gap-x-4 sm:text-sm">
+              <Link href="/connections?tab=servers" className={inventoryLinkClassName}>
+                <ServerIcon aria-hidden="true" className="size-3.5" />
+                {data?.servers ?? "—"} {data?.servers === 1 ? "server" : "servers"}
+              </Link>
+              <Link href="/connections?tab=s3" className={inventoryLinkClassName}>
+                <CloudIcon aria-hidden="true" className="size-3.5" />
+                {data?.s3Profiles ?? "—"} S3{" "}
+                <span className="hidden sm:inline">
+                  {data?.s3Profiles === 1 ? "profile" : "profiles"}
+                </span>
+              </Link>
+              <Link href="/connections?tab=git" className={inventoryLinkClassName}>
+                <GitBranchIcon aria-hidden="true" className="size-3.5" />
+                {data?.gitRepos ?? "—"} Git
+              </Link>
+              <Link href="/backups" className={inventoryLinkClassName}>
+                <FolderIcon aria-hidden="true" className="size-3.5" />
+                {data?.enabledBackups ?? "—"}/{data?.backups ?? "—"}{" "}
+                <span className="sm:hidden">backups</span>
+                <span className="hidden sm:inline">backups enabled</span>
+              </Link>
+            </div>
+          </div>
+        }
         actions={
-          <div className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground sm:w-auto sm:gap-x-3 sm:text-sm">
+          <>
             <DashboardStatusChip />
-            <Link href="/connections?tab=servers" className="inline-flex items-center gap-1 hover:text-foreground">
-              <ServerIcon aria-hidden="true" className="h-3.5 w-3.5" />
-              {data?.servers ?? "—"} {data?.servers === 1 ? "server" : "servers"}
-            </Link>
-            <Link href="/connections?tab=s3" className="inline-flex items-center gap-1 hover:text-foreground">
-              <CloudIcon aria-hidden="true" className="h-3.5 w-3.5" />
-              {data?.s3Profiles ?? "—"} S3 profiles
-            </Link>
-            <Link href="/connections?tab=git" className="inline-flex items-center gap-1 hover:text-foreground">
-              <GitBranchIcon aria-hidden="true" className="h-3.5 w-3.5" />
-              {data?.gitRepos ?? "—"} Git
-            </Link>
-            <Link href="/backups" className="inline-flex items-center gap-1 hover:text-foreground">
-              <FolderIcon aria-hidden="true" className="h-3.5 w-3.5" />
-              {data?.enabledBackups ?? "—"}/{data?.backups ?? "—"}{" "}
-              <span className="sm:hidden">backups</span>
-              <span className="hidden sm:inline">backups enabled</span>
-            </Link>
             {query.dataUpdatedAt ? (
-              <span className="hidden text-xs text-muted-foreground md:inline">
+              <span className="hidden text-xs text-muted-foreground lg:inline">
                 Updated{" "}
                 {formatDistanceToNow(new Date(query.dataUpdatedAt), {
                   addSuffix: true,
@@ -268,7 +291,7 @@ export default function Dashboard() {
               <RefreshCwIcon aria-hidden="true" className="h-4 w-4" />
               <span className="sr-only">Refresh dashboard</span>
             </LoadingButton>
-          </div>
+          </>
         }
       />
 
@@ -284,11 +307,11 @@ export default function Dashboard() {
         }}
         dataLabel="dashboard"
         loadingComponent={
-          <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 sm:gap-6 md:grid-cols-2">
             {[...Array(2)].map((_, i) => (
               <div
                 key={i}
-                className="animate-pulse rounded-lg border bg-card p-6 shadow"
+                className="animate-pulse rounded-lg border bg-card p-4 shadow-xs sm:p-5"
               >
                 <div className="mb-4 h-5 w-1/3 rounded bg-muted" />
                 <div className="h-24 rounded bg-muted" />
@@ -304,28 +327,24 @@ export default function Dashboard() {
             ) : (
               <>
                 {data.enabledBackups === 0 ? (
-                  <div
-                    role="status"
-                    className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm"
-                  >
-                    <AlertTriangleIcon
-                      aria-hidden="true"
-                      className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
-                    />
-                    <span className="min-w-0 flex-1 text-amber-900 dark:text-amber-200">
-                      All {data.backups} backup{data.backups === 1 ? "" : "s"} are
-                      disabled — nothing will run on schedule.
-                    </span>
-                    <Link
-                      href="/backups"
-                      className="font-medium text-amber-900 underline underline-offset-2 hover:no-underline dark:text-amber-200"
-                    >
-                      Manage backups
-                    </Link>
-                  </div>
+                  <Alert variant="warning" role="status">
+                    <AlertTriangleIcon aria-hidden="true" />
+                    <AlertDescription className="flex flex-wrap items-center justify-between gap-x-4">
+                      <span>
+                        All {data.backups} backup{data.backups === 1 ? "" : "s"} are
+                        disabled — nothing will run on schedule.
+                      </span>
+                      <Link
+                        href="/backups"
+                        className="font-medium underline underline-offset-2 hover:no-underline"
+                      >
+                        Manage backups
+                      </Link>
+                    </AlertDescription>
+                  </Alert>
                 ) : null}
 
-                <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
+                <div className="grid grid-cols-1 gap-4 sm:gap-6 lg:grid-cols-5">
                   <DashboardBackupStatus
                     days={data.days}
                     totalRuns={data.totalRuns}
@@ -352,7 +371,7 @@ export default function Dashboard() {
             <DashboardFriendStorage />
 
             {data.backups > 0 ? (
-              <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 sm:gap-6 md:grid-cols-2">
                 <Card>
                   <CardHeader className="pb-2">
                     <CardTitle>
@@ -364,7 +383,7 @@ export default function Dashboard() {
                   </CardHeader>
                   <CardContent>
                     {data.recentHistory.length > 0 ? (
-                      <div className="space-y-3">
+                      <div className="divide-y">
                         {data.recentHistory.map((item) => {
                           const deliveryState = deriveDeliveryState({
                             status: item.status,
@@ -381,69 +400,69 @@ export default function Dashboard() {
                           <Link
                             href={`/history/${item.id}`}
                             key={item.id}
-                            className="block min-w-0 overflow-hidden rounded-md p-3 transition-colors hover:bg-accent"
+                            className={activityRowClassName}
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex min-w-0 items-center gap-2">
-                                {deliveryState ? (
-                                  <DeliveryBadge
-                                    state={deliveryState}
-                                    friendName={friendName}
-                                  />
-                                ) : (
-                                  <Badge
-                                    variant={
-                                      item.status === "success"
-                                        ? "success"
-                                        : item.status === "running"
-                                          ? "info"
-                                          : item.status === "failed"
-                                            ? "destructive"
-                                            : "muted"
-                                    }
-                                  >
-                                    {item.status}
-                                  </Badge>
-                                )}
-                                <span className="truncate">
-                                  {item.backupConfig?.name || "Unnamed Backup"}
-                                </span>
-                              </div>
+                            <div className="flex items-baseline justify-between gap-3">
+                              <span className="truncate font-medium">
+                                {item.backupConfig?.name || "Unnamed Backup"}
+                              </span>
                               <span
-                                className="shrink-0 text-xs text-muted-foreground"
+                                className="shrink-0 text-xs tabular-nums text-muted-foreground"
                                 title={formatInTimezone(
                                   new Date(item.startTime),
                                   data.timezone
                                 )}
                               >
-                                {formatInTimezone(new Date(item.startTime), data.timezone, {
-                                  month: "short",
-                                  day: "numeric",
-                                  hour: "2-digit",
-                                  minute: "2-digit",
-                                })}
+                                {formatInTimezone(
+                                  new Date(item.startTime),
+                                  data.timezone,
+                                  SHORT_TIME
+                                )}
                               </span>
+                            </div>
+                            <div className="mt-1 flex">
+                              {deliveryState ? (
+                                <DeliveryBadge
+                                  state={deliveryState}
+                                  friendName={friendName}
+                                />
+                              ) : (
+                                <Badge
+                                  variant={
+                                    item.status === "success"
+                                      ? "success"
+                                      : item.status === "running"
+                                        ? "info"
+                                        : item.status === "failed"
+                                          ? "destructive"
+                                          : "muted"
+                                  }
+                                  className="capitalize"
+                                >
+                                  {item.status}
+                                </Badge>
+                              )}
                             </div>
                             {item.status === "failed" && item.errorSnippet ? (
                               <p
-                                className="mt-1 line-clamp-2 break-all pl-1 text-sm text-destructive"
+                                className="mt-1 line-clamp-2 break-words text-xs text-destructive"
                                 title={item.errorSnippet}
                               >
                                 {item.errorSnippet}
                               </p>
                             ) : null}
                             {deliveryState === "waiting" ? (
-                              <p className="mt-1 pl-1 text-xs text-amber-700 dark:text-amber-400">
+                              <p className="mt-1 text-xs text-muted-foreground">
                                 Saved on this server — not yet on {friendName}&apos;s disk.
                               </p>
                             ) : null}
                           </Link>
                           )
                         })}
-                        <div className="mt-4 text-center">
+                        <div className="pt-3 text-center">
                           <Link
                             href="/history"
-                            className="text-sm text-blue-700 hover:underline dark:text-blue-400"
+                            className="inline-block py-1 text-sm text-blue-700 hover:underline dark:text-blue-400"
                           >
                             View all activity
                           </Link>
@@ -453,7 +472,7 @@ export default function Dashboard() {
                       <div className="py-6 text-center text-muted-foreground">
                         <HistoryIcon
                           aria-hidden="true"
-                          className="mx-auto mb-2 h-8 w-8 opacity-50"
+                          className="mx-auto mb-2 size-8 opacity-50"
                         />
                         <p>No recent backup activity found</p>
                         <p className="mt-1 text-sm">
@@ -481,30 +500,37 @@ export default function Dashboard() {
                   </CardHeader>
                   <CardContent>
                     {(data.upcomingBackups?.length ?? 0) > 0 ? (
-                      <div className="space-y-3">
-                        {data.upcomingBackups.map((item) => (
+                      <div className="divide-y">
+                        {data.upcomingBackups.map((item, index) => (
                           <Link
                             href={`/backups/${item.id}`}
                             key={item.id}
-                            className="block rounded-md p-3 transition-colors hover:bg-accent"
+                            className={cn(activityRowClassName, index >= 5 && "max-md:hidden")}
                           >
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="min-w-0">
-                                <div className="truncate font-medium">{item.name}</div>
-                                <div className="truncate text-xs text-muted-foreground">
-                                  {item.scheduleLabel} ({item.schedule})
-                                </div>
-                              </div>
-                              <div className="shrink-0 text-right text-sm text-muted-foreground">
-                                {item.nextRunFormatted || "—"}
-                              </div>
+                            <div className="flex items-baseline justify-between gap-3">
+                              <span className="truncate font-medium">{item.name}</span>
+                              <span
+                                className="shrink-0 text-xs tabular-nums text-muted-foreground"
+                                title={item.nextRunFormatted ?? undefined}
+                              >
+                                {item.nextRun
+                                  ? formatInTimezone(
+                                      new Date(item.nextRun),
+                                      item.timezone,
+                                      SHORT_TIME
+                                    )
+                                  : item.nextRunFormatted || "—"}
+                              </span>
                             </div>
+                            <p className="truncate text-xs text-muted-foreground">
+                              {item.scheduleLabel} ({item.schedule})
+                            </p>
                           </Link>
                         ))}
-                        <div className="mt-4 text-center">
+                        <div className="pt-3 text-center">
                           <Link
                             href="/backups"
-                            className="text-sm text-blue-700 hover:underline dark:text-blue-400"
+                            className="inline-block py-1 text-sm text-blue-700 hover:underline dark:text-blue-400"
                           >
                             View all backups
                           </Link>
@@ -514,7 +540,7 @@ export default function Dashboard() {
                       <div className="py-6 text-center text-muted-foreground">
                         <CalendarClockIcon
                           aria-hidden="true"
-                          className="mx-auto mb-2 h-8 w-8 opacity-50"
+                          className="mx-auto mb-2 size-8 opacity-50"
                         />
                         <p>No scheduled backups</p>
                         <p className="mt-1 text-sm">

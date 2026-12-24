@@ -111,25 +111,25 @@ export function BackupRecipesEmpty() {
     : RECIPES
 
   return (
-    <div className="space-y-8 py-4">
+    <div className="space-y-6 py-4">
       <div className="text-center space-y-2">
-        <h3 className="text-lg font-medium">No backups yet</h3>
+        <h3 className="text-base font-semibold">No backups yet</h3>
         <p className="text-sm text-muted-foreground max-w-md mx-auto">
           Start with a common From → To job. Each recipe opens the new-backup form with sensible
           defaults — edit paths and credentials before saving.
         </p>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
         {recipes.map((recipe) => (
           <Link
             key={recipe.id}
             href={recipe.href}
-            className="group flex flex-col gap-3 rounded-lg border p-5 text-left transition-colors hover:bg-accent/40 hover:border-foreground/20"
+            className="group flex flex-col gap-3 rounded-lg border bg-card p-4 text-left shadow-xs sm:p-5 transition-colors hover:bg-accent/40 hover:border-foreground/20"
           >
             <div className="flex items-center gap-2">
               {recipe.icon}
-              <span className="font-medium text-sm">{recipe.title}</span>
+              <span className="text-sm font-semibold">{recipe.title}</span>
             </div>
             <p className="text-sm text-muted-foreground flex-1">{recipe.description}</p>
             <p className="flex items-center gap-1.5 text-xs text-muted-foreground">

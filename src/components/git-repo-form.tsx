@@ -4,9 +4,10 @@ import {
   ConnectionTestResultPanel,
   type ConnectionTestOutcome,
 } from "@/components/connections/connection-test-result"
-import { FieldError } from "@/components/connections/form-controls"
+import { connectionInputClass, FieldError } from "@/components/connections/form-controls"
 import { SSHKeyBootstrap } from "@/components/ssh-key-bootstrap"
 import { Button } from "@/components/ui/button"
+import { NativeSelect } from "@/components/ui/select"
 import { LoadingButton } from "@/components/ui/loading-button"
 import { ApiError } from "@/lib/api/client-error"
 import {
@@ -16,9 +17,6 @@ import {
 import { useSSHKeys } from "@/lib/hooks/useSSHKeys"
 import Link from "next/link"
 import { useState } from "react"
-
-const inputClass =
-  "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
 
 type GitRepoFormProps = {
   initial: GitRepoInput
@@ -153,12 +151,12 @@ export function GitRepoForm({
     >
       <div className="space-y-4">
         <div>
-          <label className="mb-2 block text-sm font-medium" htmlFor="git-name">
+          <label className="mb-1.5 block text-sm font-medium" htmlFor="git-name">
             Name
           </label>
           <input
             id="git-name"
-            className={inputClass}
+            className={connectionInputClass}
             value={formData.name}
             onChange={(e) => updateField("name", e.target.value)}
             placeholder="my-app"
@@ -169,12 +167,12 @@ export function GitRepoForm({
           <FieldError id="git-name-error" message={errors.name} />
         </div>
         <div>
-          <label className="mb-2 block text-sm font-medium" htmlFor="git-url">
+          <label className="mb-1.5 block text-sm font-medium" htmlFor="git-url">
             Git URL
           </label>
           <input
             id="git-url"
-            className={inputClass}
+            className={connectionInputClass}
             value={formData.url}
             onChange={(e) => updateField("url", e.target.value)}
             placeholder="git@github.com:org/repo.git"
@@ -184,7 +182,7 @@ export function GitRepoForm({
             aria-describedby={errors.url ? "git-url-error" : undefined}
           />
           <FieldError id="git-url-error" message={errors.url} />
-          <p className="mt-1 text-sm text-muted-foreground">
+          <p className="mt-1.5 text-xs text-muted-foreground">
             SSH (<code>git@host:org/repo.git</code> or <code>ssh://…</code>) or a public HTTPS
             remote. Embedded HTTPS credentials are not supported.
           </p>
@@ -204,12 +202,11 @@ export function GitRepoForm({
         ) : null}
 
         <div>
-          <label className="mb-2 block text-sm font-medium" htmlFor="git-ssh-key">
+          <label className="mb-1.5 block text-sm font-medium" htmlFor="git-ssh-key">
             SSH key
           </label>
-          <select
+          <NativeSelect
             id="git-ssh-key"
-            className={inputClass}
             value={formData.sshKeyId || ""}
             onChange={(e) => updateField("sshKeyId", e.target.value || null)}
             required={needsKey}
@@ -222,9 +219,9 @@ export function GitRepoForm({
                 {key.name}
               </option>
             ))}
-          </select>
+          </NativeSelect>
           <FieldError id="git-ssh-key-error" message={errors.sshKeyId} />
-          <p className="mt-1 text-sm text-muted-foreground">
+          <p className="mt-1.5 text-xs text-muted-foreground">
             Git backups use vault keys only — system SSH keys from Settings are not
             available here.{" "}
             <Link href="/settings?tab=ssh-keys" className="underline">
@@ -242,7 +239,7 @@ export function GitRepoForm({
       ) : null}
 
       <div className="space-y-2">
-        <div className="flex space-x-4">
+        <div className="flex gap-2">
           <Button
             type="button"
             variant="outline"
@@ -260,7 +257,7 @@ export function GitRepoForm({
         {testResult ? <ConnectionTestResultPanel result={testResult} /> : null}
       </div>
 
-      <div className="flex justify-end space-x-4">
+      <div className="flex justify-end gap-2 border-t pt-4 max-sm:*:flex-1">
         <Button type="button" variant="outline" asChild>
           <Link href={cancelHref}>Cancel</Link>
         </Button>

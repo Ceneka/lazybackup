@@ -133,14 +133,14 @@ export function TheirBackupsSection({
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
         <h4
           id={`their-backups-${peer.id}`}
-          className="flex items-center gap-1.5 text-sm font-medium"
+          className="flex min-w-0 items-start gap-1.5 text-sm font-medium"
         >
-          <DownloadIcon className="h-3.5 w-3.5 text-muted-foreground" />
+          <DownloadIcon className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
           {friend}’s backups on this disk
         </h4>
         <label
           htmlFor={`accept-backups-${peer.id}`}
-          className="flex items-center gap-2 text-sm text-muted-foreground"
+          className="flex items-center gap-2 text-sm text-muted-foreground max-sm:w-full max-sm:justify-between"
         >
           Accept new backups
           <Switch
@@ -170,7 +170,7 @@ export function TheirBackupsSection({
               type="button"
               variant="link"
               size="sm"
-              className="h-auto p-0 text-xs"
+              className="h-auto px-0 py-1 text-xs max-md:h-auto"
               onClick={() => setManageOpen(true)}
             >
               Manage
@@ -202,7 +202,7 @@ export function TheirBackupsSection({
           </DialogHeader>
 
           <form
-            className="space-y-1.5"
+            className="space-y-2"
             onSubmit={(event) => {
               event.preventDefault()
               if (parsed === undefined) return
@@ -265,9 +265,9 @@ export function TheirBackupsSection({
             </p>
             <Button
               type="button"
-              variant="destructive"
+              variant="outline"
               size="sm"
-              className="shrink-0"
+              className="shrink-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
               onClick={() => {
                 setManageOpen(false)
                 setPurgeOpen(true)

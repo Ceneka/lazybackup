@@ -42,6 +42,7 @@ import {
   CircleIcon,
   ClockIcon,
   ExternalLinkIcon,
+  TrashIcon,
   XCircleIcon,
 } from "lucide-react"
 import Link from "next/link"
@@ -138,7 +139,7 @@ function runStatusBadge(status: string) {
     return (
       <Badge variant="info" className="gap-1">
         <ClockIcon className="h-3 w-3" aria-hidden />
-        running
+        Running
       </Badge>
     )
   }
@@ -146,23 +147,20 @@ function runStatusBadge(status: string) {
     return (
       <Badge variant="success" className="gap-1">
         <CheckCircle2Icon className="h-3 w-3" aria-hidden />
-        success
+        Success
       </Badge>
     )
   }
   if (status === "failed") {
     return (
-      <Badge
-        variant="destructive"
-        className="gap-1 border-transparent bg-red-500/15 text-red-700 ring-1 ring-inset ring-red-500/30 dark:bg-red-400/10 dark:text-red-300 dark:ring-red-400/25"
-      >
+      <Badge variant="destructive" className="gap-1">
         <XCircleIcon className="h-3 w-3" aria-hidden />
-        failed
+        Failed
       </Badge>
     )
   }
   return (
-    <Badge variant="muted" className="gap-1">
+    <Badge variant="muted" className="gap-1 capitalize">
       <CircleIcon className="h-3 w-3" aria-hidden />
       {status}
     </Badge>
@@ -186,10 +184,11 @@ function statusBadge(item: HistoryListItem, peers: readonly PeerSummary[]) {
   const state = historyDeliveryState(item)
   if (state) {
     return (
-      <div className="flex flex-wrap items-center justify-end gap-1">
+      <div className="flex max-w-full flex-wrap items-center gap-1">
         <DeliveryBadge
           state={state}
           friendName={historyFriendName(item, peers)}
+          className="lg:max-w-44 2xl:max-w-56"
           error={deliveryErrorFor({
             deliveryError: item.deliveryError,
             mailboxError: item.mailboxError,
@@ -202,7 +201,7 @@ function statusBadge(item: HistoryListItem, peers: readonly PeerSummary[]) {
     )
   }
   return (
-    <div className="flex flex-wrap items-center justify-end gap-1">
+    <div className="flex max-w-full flex-wrap items-center gap-1">
       {runStatusBadge(item.status)}
       <HistoryRetryBadge
         retryState={item.retryState}
@@ -257,6 +256,20 @@ function historyStats(item: HistoryListItem) {
   })
 }
 
+function filesText(item: HistoryListItem, filesLabel: string | null): string {
+  if (item.fileCount != null && (!filesLabel || filesLabel === String(item.fileCount))) {
+    return formatCount(item.fileCount)
+  }
+  return filesLabel ?? "—"
+}
+
+function startedLabel(startTime: string): string {
+  const date = new Date(startTime)
+  const sameYear = date.getFullYear() === new Date().getFullYear()
+  return format(date, sameYear ? "MMM d, h:mm a" : "MMM d, yyyy, h:mm a")
+}
+
+/** One line of icon buttons; the names live in aria-label and title. */
 function HistoryEntryActions({
   item,
   peers,
@@ -265,6 +278,8 @@ function HistoryEntryActions({
   onDelete,
   returnQuery,
   className,
+  buttonClassName,
+  showOpen = true,
 }: {
   item: HistoryListItem
   peers: readonly PeerSummary[]
@@ -273,6 +288,9 @@ function HistoryEntryActions({
   onDelete: (id: string) => void
   returnQuery?: string
   className?: string
+  buttonClassName?: string
+  /** Off where the whole card already opens the run. */
+  showOpen?: boolean
 }) {
   const showRestore = canRestoreBackup(restoreEligibilityFromHistory(item))
   const isRunning = item.status === "running"
@@ -282,15 +300,29 @@ function HistoryEntryActions({
     friendName: historyFriendName(item, peers),
   })
   return (
-    <div className={cn("flex flex-wrap items-center gap-1", className)}>
-      {isRunning ? <CancelRunButton historyId={item.id} /> : null}
-      {showRestore && <HistoryRestoreButton entry={item} />}
-      <Button variant="ghost" size="sm" asChild>
-        <Link href={historyDetailHref(item.id, returnQuery)}>
-          <ExternalLinkIcon className="h-3.5 w-3.5" />
-          Open
-        </Link>
-      </Button>
+    <div className={cn("flex items-center gap-0.5", className)}>
+      {isRunning ? (
+        <CancelRunButton
+          historyId={item.id}
+          size={showOpen ? "icon" : "sm"}
+          variant={showOpen ? "ghost" : "outline"}
+          className={showOpen ? buttonClassName : undefined}
+        />
+      ) : null}
+      {showRestore && (
+        <HistoryRestoreButton entry={item} size="icon" className={buttonClassName} />
+      )}
+      {showOpen ? (
+        <Button variant="ghost" size="icon" className={buttonClassName} asChild>
+          <Link
+            href={historyDetailHref(item.id, returnQuery)}
+            aria-label="Open"
+            title="Open"
+          >
+            <ExternalLinkIcon />
+          </Link>
+        </Button>
+      ) : null}
       <DeleteConfirmationDialog
         title={deleteCopy.title}
         description={deleteCopy.description}
@@ -300,13 +332,13 @@ function HistoryEntryActions({
       >
         <Button
           type="button"
-          variant={deleteCopy.peerCopy ? "destructive" : "ghost"}
-          size="sm"
-          className={
-            deleteCopy.peerCopy ? undefined : "text-destructive hover:text-destructive"
-          }
+          variant="ghost"
+          size="icon"
+          className={cn("text-destructive hover:text-destructive", buttonClassName)}
+          aria-label="Delete"
+          title="Delete"
         >
-          Delete
+          <TrashIcon />
         </Button>
       </DeleteConfirmationDialog>
     </div>
@@ -329,53 +361,54 @@ function HistoryCards({
   returnQuery?: string
 }) {
   return (
-    <div className="space-y-3 md:hidden">
+    <div className="space-y-2 lg:hidden">
       {items.map((item) => {
         const stats = historyStats(item)
         const size = stats.sizeBytes != null ? formatBytes(stats.sizeBytes) : null
         return (
           <div
             key={item.id}
-            className="relative rounded-lg border bg-card p-3 shadow-sm"
+            className="relative rounded-lg border bg-card p-3 shadow-xs"
           >
             <Link
               href={historyDetailHref(item.id, returnQuery)}
               className="absolute inset-0 z-0 rounded-lg focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
               aria-label={`Open ${item.backupConfig?.name || "backup"} history`}
             />
-            <div className="pointer-events-none relative z-10 flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <p className="truncate font-medium">
+            <div className="pointer-events-none relative z-10 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                <p className="max-w-full truncate text-sm font-medium">
                   {item.backupConfig?.name || "Unknown"}
                 </p>
-                <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                  {endpointsLabel(item)}
-                  {size ? ` · ${size}` : ""}
-                  {stats.filesLabel && stats.isArchive ? ` · ${stats.filesLabel}` : ""}
-                </p>
+                {statusBadge(item, peers)}
               </div>
-              {statusBadge(item, peers)}
-            </div>
-            <div className="pointer-events-none relative z-10 mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
-              <time
-                dateTime={item.startTime}
-                title={format(new Date(item.startTime), "PPpp")}
-                suppressHydrationWarning
-              >
-                {format(new Date(item.startTime), "MMM d, h:mm a")}
-              </time>
-              <span>{durationLabel(item)}</span>
-            </div>
-            <div className="relative z-10 mt-2 border-t pt-2">
-              <HistoryEntryActions
-                item={item}
-                peers={peers}
-                isDeleting={isDeleting}
-                deletingId={deletingId}
-                onDelete={onDelete}
-                returnQuery={returnQuery}
-                className="justify-end"
-              />
+              <p className="mt-1 truncate text-xs text-muted-foreground">
+                {endpointsLabel(item)}
+              </p>
+              <div className="-mr-1.5 -mb-1.5 flex min-h-9 items-center justify-between gap-2">
+                <p className="min-w-0 text-xs text-muted-foreground">
+                  <time
+                    dateTime={item.startTime}
+                    title={format(new Date(item.startTime), "PPpp")}
+                    suppressHydrationWarning
+                  >
+                    {startedLabel(item.startTime)}
+                  </time>
+                  {" · "}
+                  {durationLabel(item)}
+                  {size ? ` · ${size}` : ""}
+                </p>
+                <HistoryEntryActions
+                  item={item}
+                  peers={peers}
+                  isDeleting={isDeleting}
+                  deletingId={deletingId}
+                  onDelete={onDelete}
+                  returnQuery={returnQuery}
+                  className="pointer-events-auto shrink-0"
+                  showOpen={false}
+                />
+              </div>
             </div>
           </div>
         )
@@ -400,17 +433,17 @@ function HistoryTable({
   returnQuery?: string
 }) {
   return (
-    <div className="hidden rounded-md border md:block">
+    <div className="hidden overflow-hidden rounded-lg border bg-card shadow-xs lg:block">
       <Table>
         <TableHeader>
           <TableRow>
             <TableHead>Backup Config</TableHead>
             <TableHead>From → To</TableHead>
             <TableHead>Started</TableHead>
-            <TableHead>Duration</TableHead>
-            <TableHead>Status</TableHead>
-            <TableHead>Size</TableHead>
-            <TableHead className="text-right">Files</TableHead>
+            <TableHead className="hidden text-right xl:table-cell">Duration</TableHead>
+            <TableHead className="pl-4">Status</TableHead>
+            <TableHead className="text-right">Size</TableHead>
+            <TableHead className="hidden text-right xl:table-cell">Files</TableHead>
             <TableHead className="text-right">Actions</TableHead>
           </TableRow>
         </TableHeader>
@@ -422,14 +455,18 @@ function HistoryTable({
                 <TableCell>
                   <Link
                     href={historyDetailHref(item.id, returnQuery)}
-                    className="font-medium text-primary hover:underline"
+                    className="block max-w-40 truncate font-medium text-primary hover:underline xl:max-w-44 2xl:max-w-56"
+                    title={item.backupConfig?.name || undefined}
                   >
                     {item.backupConfig?.name || "Unknown"}
                   </Link>
                 </TableCell>
                 <TableCell>
                   {item.backupConfig ? (
-                    <div className="flex items-center gap-1.5">
+                    <div
+                      className="flex max-w-56 items-center gap-1.5 xl:max-w-72"
+                      title={endpointsLabel(item)}
+                    >
                       <span className="truncate">
                         {sourceEndpointName(item.backupConfig)}
                       </span>
@@ -446,23 +483,26 @@ function HistoryTable({
                   )}
                 </TableCell>
                 <TableCell>
-                  <div className="font-medium">
-                    {format(new Date(item.startTime), "MMM d, yyyy")}
-                  </div>
-                  <div className="text-sm text-muted-foreground">
-                    {format(new Date(item.startTime), "h:mm a")}
-                  </div>
+                  <time
+                    dateTime={item.startTime}
+                    title={format(new Date(item.startTime), "PPpp")}
+                    className="tabular-nums"
+                    suppressHydrationWarning
+                  >
+                    {startedLabel(item.startTime)}
+                  </time>
                 </TableCell>
-                <TableCell>{durationLabel(item)}</TableCell>
-                <TableCell>{statusBadge(item, peers)}</TableCell>
-                <TableCell>
+                <TableCell className="hidden text-right tabular-nums xl:table-cell">
+                  {durationLabel(item)}
+                </TableCell>
+                <TableCell className="pl-4">{statusBadge(item, peers)}</TableCell>
+                <TableCell className="text-right tabular-nums">
                   {stats.sizeBytes != null ? formatBytes(stats.sizeBytes) : "—"}
                 </TableCell>
-                <TableCell className="text-right">
-                  {stats.filesLabel ??
-                    (item.fileCount != null ? formatCount(item.fileCount) : "—")}
+                <TableCell className="hidden text-right tabular-nums xl:table-cell">
+                  {filesText(item, stats.filesLabel)}
                 </TableCell>
-                <TableCell className="text-right">
+                <TableCell className="py-1.5">
                   <HistoryEntryActions
                     item={item}
                     peers={peers}
@@ -470,6 +510,8 @@ function HistoryTable({
                     deletingId={deletingId}
                     onDelete={onDelete}
                     returnQuery={returnQuery}
+                    className="justify-end"
+                    buttonClassName="size-8"
                   />
                 </TableCell>
               </TableRow>

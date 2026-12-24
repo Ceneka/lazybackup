@@ -1,5 +1,6 @@
 "use client"
 
+import { Alert } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ConfirmActionDialog } from "@/components/settings/confirm-action-dialog"
@@ -98,30 +99,33 @@ function SecretBanner({
   const [confirmHide, setConfirmHide] = useState(false)
 
   return (
-    <div
+    <Alert
+      variant="warning"
       role="status"
       aria-live="polite"
-      className="space-y-3 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-amber-950 dark:text-amber-100"
+      className="block space-y-3"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
+      <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <p className="font-medium">{secret.title}</p>
           {secret.description ? (
-            <p className="mt-0.5 text-sm text-amber-900/80 dark:text-amber-100/80">
+            <p className="mt-0.5 text-sm text-current/85">
               {secret.description}
             </p>
           ) : null}
         </div>
-        <Badge variant="warning">Shown once</Badge>
+        <Badge variant="warning" className="shrink-0">Shown once</Badge>
       </div>
 
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-        <code className="block min-w-0 flex-1 break-all rounded bg-background/80 px-3 py-2 font-mono text-xs">
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <code className="flex min-h-9 min-w-0 flex-1 items-center break-all rounded-md border border-amber-500/30 bg-background/80 px-3 py-2 font-mono text-xs">
           {secret.value}
         </code>
         <CopyButton
           value={secret.value}
           label={secret.copyLabel ?? secret.title}
+          size="default"
+          className="text-foreground"
           onCopied={() => setCopied(true)}
         />
       </div>
@@ -133,6 +137,7 @@ function SecretBanner({
           type="button"
           variant="outline"
           size="sm"
+          className="text-foreground"
           onClick={() => {
             if (copied) onDismiss()
             else setConfirmHide(true)
@@ -140,7 +145,7 @@ function SecretBanner({
         >
           Done — hide this
         </Button>
-        <p className="text-xs text-amber-900/80 dark:text-amber-100/80">
+        <p className="min-w-0 flex-1 text-xs text-current/85">
           This banner won’t reappear after you hide it. Copy the value first.
         </p>
       </div>
@@ -155,6 +160,6 @@ function SecretBanner({
         variant="destructive"
         onConfirm={onDismiss}
       />
-    </div>
+    </Alert>
   )
 }

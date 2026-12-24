@@ -2,9 +2,7 @@
 
 import {
   NetworkIcon,
-  Settings2Icon,
   UserPlusIcon,
-  UsersIcon,
 } from "lucide-react"
 import { format } from "date-fns"
 import Link from "next/link"
@@ -69,8 +67,8 @@ function Onboarding({ onInvite }: { onInvite: () => void }) {
       </div>
       <ol className="grid gap-3 sm:grid-cols-3">
         {ONBOARDING_STEPS.map((item, index) => (
-          <li key={item.title} className="space-y-1 rounded-lg border p-3">
-            <span className="flex h-6 w-6 items-center justify-center rounded-full bg-primary text-xs font-medium text-primary-foreground">
+          <li key={item.title} className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-x-3 gap-y-1 sm:block sm:space-y-1 sm:rounded-lg sm:border sm:p-3">
+            <span className="row-span-2 flex h-6 w-6 items-center justify-center rounded-full bg-primary text-xs font-medium text-primary-foreground">
               {index + 1}
             </span>
             <p className="text-sm font-medium">{item.title}</p>
@@ -148,12 +146,9 @@ export function BroSpaceSettingsPanel() {
   return (
     <div className="space-y-6">
       <Card>
-        <CardHeader className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <CardHeader className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between sm:gap-8">
           <div className="space-y-1.5">
-            <CardTitle className="flex items-center gap-2">
-              <UsersIcon className="h-5 w-5" />
-              Bro Space
-            </CardTitle>
+            <CardTitle>Friends</CardTitle>
             <CardDescription>
               Share disk with a friend. They install LazyBro; everything is
               encrypted before it leaves this machine — your friend can’t open
@@ -195,7 +190,7 @@ export function BroSpaceSettingsPanel() {
                     : " · No backups waiting"}
                 </p>
 
-                <div className="space-y-3">
+                <div className="divide-y border-t">
                   {activePeers.map((peer) => (
                     <PeerHealthCard
                       key={peer.id}
@@ -219,7 +214,7 @@ export function BroSpaceSettingsPanel() {
                 <h3 className="text-sm font-medium text-muted-foreground">
                   Disconnected friends
                 </h3>
-                <div className="space-y-3">
+                <div className="divide-y border-t">
                   {revokedPeers.map((peer) => (
                     <PeerHealthCard
                       key={peer.id}
@@ -238,14 +233,14 @@ export function BroSpaceSettingsPanel() {
                 <h3 className="text-sm font-medium text-muted-foreground">
                   Removed — friend’s copies kept until their deadline
                 </h3>
-                <div className="space-y-3">
+                <div className="divide-y border-t">
                   {removedPeers.map((peer) => (
                     <div
                       key={peer.id}
-                      className="flex flex-col gap-3 rounded-lg border border-dashed p-4 sm:flex-row sm:items-center sm:justify-between"
+                      className="flex flex-col gap-3 py-4 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
                     >
                       <div className="min-w-0 space-y-1">
-                        <p className="truncate font-medium">{peer.name}</p>
+                        <p className="break-words text-sm font-medium">{peer.name}</p>
                         <p className="text-xs text-muted-foreground">
                           {peer.purgeAfter
                             ? `Backups ${peer.name} stored here are kept until ${format(new Date(peer.purgeAfter), "MMM d, yyyy")}, then deleted.`
@@ -255,7 +250,8 @@ export function BroSpaceSettingsPanel() {
                       <Button
                         type="button"
                         variant="outline"
-                        className="w-full sm:w-auto"
+                        size="sm"
+                        className="w-full text-destructive hover:bg-destructive/10 hover:text-destructive sm:w-auto"
                         disabled={peers.purgePeer.isPending}
                         onClick={() => peers.purgePeer.mutate(peer.id)}
                       >
@@ -283,16 +279,13 @@ export function BroSpaceSettingsPanel() {
 
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <Settings2Icon className="h-5 w-5" />
-            Advanced
-          </CardTitle>
+          <CardTitle>Advanced</CardTitle>
           <CardDescription>
             Only needed for troubleshooting, Tailscale, or when your friend also
             runs full LazyBackup.
           </CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent className="-my-2">
           <Accordion type="multiple" className="w-full">
             <AccordionItem value="address">
               <AccordionTrigger>Your LazyBackup address</AccordionTrigger>
@@ -341,7 +334,7 @@ export function BroSpaceSettingsPanel() {
                   <span className="font-medium text-foreground">Invite friend</span>{" "}
                   above — they paste your invite there.
                 </p>
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   <Label htmlFor="bro-accept-label">
                     Your name (shown to them)
                   </Label>
@@ -352,7 +345,7 @@ export function BroSpaceSettingsPanel() {
                     maxLength={80}
                   />
                 </div>
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   <Label htmlFor="bro-accept-code">Invite code</Label>
                   <Textarea
                     id="bro-accept-code"
@@ -399,7 +392,7 @@ export function BroSpaceSettingsPanel() {
                     Checking Tailscale…
                   </p>
                 ) : ts?.available ? (
-                  <div className="space-y-3 rounded-md border p-3 text-sm">
+                  <div className="space-y-2 text-sm">
                     <div>
                       <span className="text-muted-foreground">Status: </span>
                       {ts.backendState || "connected"}

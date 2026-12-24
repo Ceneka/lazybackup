@@ -1,5 +1,6 @@
 "use client"
 
+import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { deriveDeliveryState } from "@/lib/backup/delivery-state"
 import { useHistoryList } from "@/lib/hooks/useHistory"
@@ -49,8 +50,8 @@ export function DashboardFriendStorage() {
     return (
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="flex items-center gap-2">
-            <UsersIcon className="h-5 w-5" />
+          <CardTitle className="flex items-center gap-2 text-base">
+            <UsersIcon aria-hidden="true" className="size-4 text-muted-foreground" />
             Friend storage
           </CardTitle>
           <CardDescription>
@@ -64,7 +65,7 @@ export function DashboardFriendStorage() {
           </p>
           <Link
             href="/settings?tab=bro"
-            className="text-primary underline underline-offset-2"
+            className="py-1 text-blue-700 hover:underline dark:text-blue-400"
           >
             Set up Bro Space
           </Link>
@@ -96,10 +97,10 @@ export function DashboardFriendStorage() {
   return (
     <Card>
       <CardHeader className="pb-2">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <CardTitle className="flex items-center gap-2">
-              <UsersIcon className="h-5 w-5" />
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 space-y-1.5">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <UsersIcon aria-hidden="true" className="size-4 text-muted-foreground" />
               Friend storage
             </CardTitle>
             <CardDescription>
@@ -110,13 +111,14 @@ export function DashboardFriendStorage() {
           </div>
           <Link
             href="/settings?tab=bro"
-            className="text-sm text-primary underline underline-offset-2"
+            className="py-1 text-sm text-blue-700 hover:underline dark:text-blue-400"
           >
             Manage
           </Link>
         </div>
       </CardHeader>
-      <CardContent className="space-y-2 text-sm">
+      <CardContent className="flex flex-col gap-3 text-sm sm:flex-row sm:items-end sm:justify-between">
+        <div className="min-w-0 space-y-1.5">
         <p className="flex items-center gap-2">
           <span
             className={cn(
@@ -139,13 +141,13 @@ export function DashboardFriendStorage() {
             : `${waitingCount} backup${waitingCount === 1 ? "" : "s"} waiting to reach a friend`}
         </p>
         {failedCount > 0 ? (
-          <p className="text-red-600 dark:text-red-400">
+          <p className="text-destructive">
             {failedCount} recent backup{failedCount === 1 ? "" : "s"} could not be
             delivered
           </p>
         ) : null}
         {peerError ? (
-          <p className="text-red-600 dark:text-red-400" title={peerError}>
+          <p className="text-destructive" title={peerError}>
             A friend&apos;s app reported a delivery problem
           </p>
         ) : null}
@@ -160,14 +162,12 @@ export function DashboardFriendStorage() {
             ? ` · ${storedRows.length} stored in recent runs`
             : ""}
         </p>
-        <div className="pt-1">
-          <Link
-            href={`/backups/new?recipe=bro-peer&peerId=${encodeURIComponent(friend.id)}`}
-            className="inline-flex h-9 items-center justify-center rounded-md bg-primary px-3 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90"
-          >
-            Back up to {friendName}
-          </Link>
         </div>
+        <Button variant="outline" size="sm" className="max-w-full self-start sm:self-auto" asChild>
+          <Link href={`/backups/new?recipe=bro-peer&peerId=${encodeURIComponent(friend.id)}`}>
+            <span className="truncate">Back up to {friendName}</span>
+          </Link>
+        </Button>
       </CardContent>
     </Card>
   )

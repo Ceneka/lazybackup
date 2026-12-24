@@ -1,6 +1,7 @@
 "use client"
 
 import { LiveLogPanel } from "@/components/live-log-panel"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { QueryState } from "@/components/ui/query-state"
 import { Button } from "@/components/ui/button"
 import {
@@ -72,7 +73,7 @@ export function RestoreLogDialog({
                   </Button>
                 ) : null}
               </div>
-              <dl className="grid grid-cols-1 gap-2 text-sm sm:grid-cols-[7rem_1fr]">
+              <dl className="grid grid-cols-1 gap-x-2 gap-y-0.5 text-sm sm:grid-cols-[7rem_1fr] sm:gap-y-2">
                 <dt className="text-muted-foreground">Target</dt>
                 <dd>
                   <RestoreTargetText target={run.target} />
@@ -81,15 +82,17 @@ export function RestoreLogDialog({
                 <dd>{run.triggeredBy || "—"}</dd>
               </dl>
               {run.status === "waiting" && run.message ? (
-                <p className="rounded border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-300">
-                  {run.message}
-                </p>
+                <Alert variant="warning">
+                  <AlertDescription>{run.message}</AlertDescription>
+                </Alert>
               ) : null}
               {run.errorMessage ? (
-                <p className="flex items-start gap-2 rounded border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
-                  <AlertTriangleIcon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
-                  <span className="break-words">{run.errorMessage}</span>
-                </p>
+                <Alert variant="destructive">
+                  <AlertTriangleIcon aria-hidden />
+                  <AlertDescription className="min-w-0 break-words">
+                    {run.errorMessage}
+                  </AlertDescription>
+                </Alert>
               ) : null}
               {isRunning ? (
                 <LiveLogPanel
@@ -98,7 +101,7 @@ export function RestoreLogDialog({
                   maxHeightClassName="max-h-[50vh]"
                 />
               ) : run.logOutput ? (
-                <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words rounded border bg-muted p-3 font-mono text-xs">
+                <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/50 p-3 font-mono text-xs">
                   {run.logOutput}
                 </pre>
               ) : (

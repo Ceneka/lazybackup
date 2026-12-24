@@ -65,9 +65,9 @@ export function CopyButton({
       onClick={() => void handleCopy()}
     >
       {copied ? (
-        <CheckIcon className={cn("h-4 w-4", !iconOnly && "mr-2")} aria-hidden />
+        <CheckIcon className="h-4 w-4" aria-hidden />
       ) : (
-        <CopyIcon className={cn("h-4 w-4", !iconOnly && "mr-2")} aria-hidden />
+        <CopyIcon className="h-4 w-4" aria-hidden />
       )}
       {iconOnly ? null : copied ? "Copied" : label}
     </Button>

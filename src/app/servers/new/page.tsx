@@ -5,10 +5,17 @@ import {
   ConnectionTestResultPanel,
   ServerTransportDetails,
 } from "@/components/connections/connection-test-result"
-import { FieldError, PasswordInput } from "@/components/connections/form-controls"
+import {
+  connectionInputClass,
+  FieldError,
+  PasswordInput,
+} from "@/components/connections/form-controls"
 import { PasswordAuthWarning } from "@/components/connections/server-auth"
 import { Button } from "@/components/ui/button"
+import { NativeSelect } from "@/components/ui/select"
+import { textareaClassName } from "@/components/ui/textarea"
 import { ApiError, readApiError } from "@/lib/api/client-error"
+import { cn } from "@/lib/utils"
 import { getSystemKeyPathFromId, isSystemKeyId, useSSHKeys } from "@/lib/hooks/useSSHKeys"
 import { useTestNewServerBackupCapabilities } from "@/lib/hooks/useServers"
 import { ResourceEditLayout } from "@/components/resource-detail-layout"
@@ -208,7 +215,7 @@ export default function NewServerPage() {
             <form onSubmit={handleSubmit} className="space-y-6">
               <div className="space-y-4">
                 <div>
-                  <label htmlFor="name" className="block text-sm font-medium mb-2">
+                  <label htmlFor="name" className="mb-1.5 block text-sm font-medium">
                     Server Name
                   </label>
                   <input
@@ -218,7 +225,7 @@ export default function NewServerPage() {
                     required
                     value={formData.name}
                     onChange={handleChange}
-                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    className={connectionInputClass}
                     placeholder="My Server"
                     aria-invalid={fieldErrors.name ? true : undefined}
                     aria-describedby={fieldErrors.name ? "server-name-error" : undefined}
@@ -226,10 +233,10 @@ export default function NewServerPage() {
                   <FieldError id="server-name-error" message={fieldErrors.name} />
                 </div>
 
-                {/* Host + Port share a row on desktop; Port gets a compact column. */}
-                <div className="grid gap-4 sm:grid-cols-[1fr_8rem]">
+                {/* Host + Port share a row; Port gets a compact column. */}
+                <div className="grid grid-cols-[minmax(0,1fr)_5.5rem] gap-3 sm:grid-cols-[minmax(0,1fr)_8rem] sm:gap-4">
                 <div>
-                  <label htmlFor="host" className="block text-sm font-medium mb-2">
+                  <label htmlFor="host" className="mb-1.5 block text-sm font-medium">
                     Host
                   </label>
                   <input
@@ -239,7 +246,7 @@ export default function NewServerPage() {
                     required
                     value={formData.host}
                     onChange={handleChange}
-                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    className={connectionInputClass}
                     placeholder="example.com or 192.168.1.1"
                     aria-invalid={errorFor("host") ? true : undefined}
                     aria-describedby={errorFor("host") ? "server-host-error" : undefined}
@@ -248,7 +255,7 @@ export default function NewServerPage() {
                 </div>
 
                 <div>
-                  <label htmlFor="port" className="block text-sm font-medium mb-2">
+                  <label htmlFor="port" className="mb-1.5 block text-sm font-medium">
                     Port
                   </label>
                   <input
@@ -258,7 +265,7 @@ export default function NewServerPage() {
                     required
                     value={formData.port}
                     onChange={handleChange}
-                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    className={connectionInputClass}
                     placeholder="22"
                     min="1"
                     max="65535"
@@ -270,7 +277,7 @@ export default function NewServerPage() {
                 </div>
 
                 <div>
-                  <label htmlFor="username" className="block text-sm font-medium mb-2">
+                  <label htmlFor="username" className="mb-1.5 block text-sm font-medium">
                     Username
                   </label>
                   <input
@@ -280,7 +287,7 @@ export default function NewServerPage() {
                     required
                     value={formData.username}
                     onChange={handleChange}
-                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                    className={connectionInputClass}
                     placeholder="root"
                     aria-invalid={errorFor("username") ? true : undefined}
                     aria-describedby={errorFor("username") ? "server-username-error" : undefined}
@@ -312,24 +319,23 @@ export default function NewServerPage() {
                 />
 
                 <div>
-                  <label htmlFor="authType" className="block text-sm font-medium mb-2">
+                  <label htmlFor="authType" className="mb-1.5 block text-sm font-medium">
                     Authentication Type
                   </label>
-                  <select
+                  <NativeSelect
                     id="authType"
                     name="authType"
                     value={authType}
                     onChange={handleAuthTypeChange}
-                    className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <option value="key">SSH Key</option>
                     <option value="password">Password</option>
-                  </select>
+                  </NativeSelect>
                 </div>
 
                 {authType === 'password' ? (
                   <div>
-                    <label htmlFor="password" className="block text-sm font-medium mb-2">
+                    <label htmlFor="password" className="mb-1.5 block text-sm font-medium">
                       Password
                     </label>
                     <PasswordInput
@@ -344,18 +350,18 @@ export default function NewServerPage() {
                       aria-describedby={errorFor("password") ? "server-password-error" : undefined}
                     />
                     <FieldError id="server-password-error" message={errorFor("password")} />
-                    <p className="text-sm text-muted-foreground mt-1">
+                    <p className="mt-1.5 text-xs text-muted-foreground">
                       Password can test a connection, but backups need an SSH key — use Create key above.
                     </p>
                   </div>
                 ) : (
                   <div className="space-y-4">
                     <div>
-                      <label htmlFor="sshKeyId" className="block text-sm font-medium mb-2">
+                      <label htmlFor="sshKeyId" className="mb-1.5 block text-sm font-medium">
                         Select SSH Key
                       </label>
-                      <div className="flex items-center space-x-2">
-                        <select
+                      <div className="flex items-center gap-2">
+                        <NativeSelect
                           id="sshKeyId"
                           name="sshKeyId"
                           value={
@@ -363,7 +369,6 @@ export default function NewServerPage() {
                             (formData.systemKeyPath ? `system:${formData.systemKeyPath}` : "")
                           }
                           onChange={handleSshKeySelectChange}
-                          className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           <option value="">-- Enter key manually or select below --</option>
                           {keysLoading ? (
@@ -393,24 +398,23 @@ export default function NewServerPage() {
                               )}
                             </>
                           )}
-                        </select>
-                        <Link
-                          href="/settings?tab=ssh-keys"
-                          className="inline-flex h-10 items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground ring-offset-background transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50"
-                        >
-                          <KeyIcon className="mr-2 h-4 w-4" />
-                          Manage
-                        </Link>
+                        </NativeSelect>
+                        <Button asChild variant="outline" className="shrink-0">
+                          <Link href="/settings?tab=ssh-keys">
+                            <KeyIcon />
+                            Manage
+                          </Link>
+                        </Button>
                       </div>
 
                       {formData.systemKeyPath && (
-                        <p className="text-sm text-muted-foreground mt-1">
+                        <p className="mt-1.5 text-xs text-muted-foreground">
                           Using system key: {formData.systemKeyPath}
                         </p>
                       )}
 
                       {!keysLoading && allKeys.length === 0 && (
-                        <p className="text-sm text-muted-foreground mt-1">
+                        <p className="mt-1.5 text-xs text-muted-foreground">
                           No SSH keys found. Create one above, add keys in Settings, or paste a private key below.
                         </p>
                       )}
@@ -418,7 +422,7 @@ export default function NewServerPage() {
 
                     {!formData.sshKeyId && !formData.systemKeyPath && (
                       <div>
-                        <label htmlFor="privateKey" className="block text-sm font-medium mb-2">
+                        <label htmlFor="privateKey" className="mb-1.5 block text-sm font-medium">
                           Private Key
                         </label>
                         <textarea
@@ -427,7 +431,7 @@ export default function NewServerPage() {
                           required={authType === 'key' && !formData.sshKeyId && !formData.systemKeyPath}
                           value={formData.privateKey}
                           onChange={handleChange}
-                          className="flex min-h-[120px] w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                          className={cn(textareaClassName, "min-h-[120px] font-mono text-xs md:text-xs")}
                           placeholder="Paste your private key here"
                           aria-invalid={errorFor("privateKey") ? true : undefined}
                           aria-describedby={errorFor("privateKey") ? "server-private-key-error" : undefined}
@@ -447,7 +451,7 @@ export default function NewServerPage() {
 
               {/* Test connection after the form fields, before the submit button */}
               <div className="space-y-2">
-                <div className="flex space-x-4">
+                <div className="flex gap-2">
                   <Button
                     type="button"
                     variant="outline"
@@ -456,7 +460,7 @@ export default function NewServerPage() {
                   >
                     {testingBackup ? (
                       <>
-                        <Loader2Icon className="mr-2 h-4 w-4 animate-spin" />
+                        <Loader2Icon className="animate-spin" />
                         Testing…
                       </>
                     ) : (
@@ -489,14 +493,14 @@ export default function NewServerPage() {
                 ) : null}
               </div>
 
-              <div className="flex justify-end space-x-4">
+              <div className="flex justify-end gap-2 border-t pt-4 max-sm:*:flex-1">
                 <Button type="button" variant="outline" onClick={() => router.push('/connections?tab=servers')}>
                   Cancel
                 </Button>
                 <Button type="submit" disabled={loading}>
                   {loading ? (
                     <>
-                      <Loader2Icon className="mr-2 h-4 w-4 animate-spin" />
+                      <Loader2Icon className="animate-spin" />
                       Adding...
                     </>
                   ) : (

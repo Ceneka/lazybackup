@@ -42,7 +42,7 @@ export function PageHeader({
         </div>
       ) : null}
       {description ? (
-        <div className="col-span-full text-sm text-muted-foreground sm:col-span-1">
+        <div className="col-span-full text-sm text-muted-foreground sm:col-span-1 sm:col-start-1">
           {description}
         </div>
       ) : null}

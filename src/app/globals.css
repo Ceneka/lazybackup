@@ -127,6 +127,11 @@
   body {
     @apply bg-background text-foreground;
   }
+  input[type="checkbox"],
+  input[type="radio"],
+  progress {
+    accent-color: var(--primary);
+  }
 
   @keyframes nav-indeterminate {
     0% {

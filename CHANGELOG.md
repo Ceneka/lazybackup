@@ -11,6 +11,21 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- **Cleaner interface on phones and desktop** — every screen was reworked with
+  the same spacing, controls, badges and alerts in light and dark. Phone pages
+  are shorter, with bigger tap targets; the history table shows one line per
+  run; the backup form has titled sections and an always-visible Save bar; and
+  Settings is split into smaller cards.
+
+### Fixed
+
+- Clicking the text on a backup or connection card now opens it; before, only
+  the empty space around the text did.
+- The phone menu no longer opens with **Logout** focused, so pressing Enter
+  does not sign you out.
+
 ## [0.10.0] - 2026-12-22
 
 ### Added

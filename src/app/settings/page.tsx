@@ -92,7 +92,11 @@ function SettingsPageInner() {
 
   return (
     <PageLayout>
-      <PageHeader title="Settings" />
+      {/* Phones show one title: the section's own once a section is open. */}
+      <PageHeader
+        title="Settings"
+        className={showIndex ? undefined : "max-md:sr-only"}
+      />
 
       <SecretRevealProvider>
         <div className="md:grid md:grid-cols-[220px_minmax(0,1fr)] md:items-start md:gap-8">
@@ -110,7 +114,7 @@ function SettingsPageInner() {
               {!showIndex ? (
                 <Link
                   href="/settings"
-                  className="mb-4 inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground md:hidden"
+                  className="-mt-2 mb-2 inline-flex items-center gap-1.5 py-2 text-sm font-medium text-muted-foreground hover:text-foreground md:hidden"
                 >
                   <ArrowLeftIcon className="h-4 w-4" aria-hidden />
                   Settings
@@ -118,7 +122,7 @@ function SettingsPageInner() {
               ) : null}
 
               <div className="mb-6 space-y-1">
-                <h2 className="text-xl font-semibold tracking-tight">
+                <h2 className="text-2xl font-bold tracking-tight md:text-xl md:font-semibold">
                   {sectionMeta.label}
                 </h2>
                 <p className="text-sm text-muted-foreground">

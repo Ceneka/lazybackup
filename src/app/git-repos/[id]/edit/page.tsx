@@ -2,6 +2,7 @@
 
 import { ResourceEditLayout } from "@/components/resource-detail-layout"
 import { GitRepoForm } from "@/components/git-repo-form"
+import { Button } from "@/components/ui/button"
 import { DataState } from "@/components/ui/data-state"
 import { ApiError, readApiError } from "@/lib/api/client-error"
 import { gitRepoKeys, useGitRepo, type GitRepoInput } from "@/lib/hooks/useGitRepos"
@@ -72,12 +73,9 @@ export default function EditGitRepoPage() {
         emptyMessage="Git repository not found"
         emptyDescription="The repository you're trying to edit doesn't exist or has been deleted."
         emptyAction={
-          <Link
-            href="/connections?tab=git"
-            className="inline-flex h-10 items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
-          >
-            Back to Git repositories
-          </Link>
+          <Button asChild>
+            <Link href="/connections?tab=git">Back to Git repositories</Link>
+          </Button>
         }
         onRetry={() => void repoQuery.refetch()}
         isRetrying={repoQuery.isFetching}

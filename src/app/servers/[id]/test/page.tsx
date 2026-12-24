@@ -5,6 +5,8 @@ import {
   ServerTransportDetails,
 } from "@/components/connections/connection-test-result"
 import { PasswordAuthWarning } from "@/components/connections/server-auth"
+import { ResourcePageHeader } from "@/components/resource-detail-layout"
+import { Button } from "@/components/ui/button"
 import { DataState } from "@/components/ui/data-state"
 import { LoadingButton } from "@/components/ui/loading-button"
 import { QueryState } from "@/components/ui/query-state"
@@ -13,7 +15,7 @@ import {
   useTestServer,
   type ServerTestResult,
 } from "@/lib/hooks/useServers"
-import { ArrowLeftIcon, Loader2Icon, ServerIcon } from "lucide-react"
+import { Loader2Icon, ServerIcon } from "lucide-react"
 import Link from "next/link"
 import { useParams, useRouter } from "next/navigation"
 import { useEffect, useRef, useState } from "react"
@@ -84,87 +86,68 @@ export default function TestConnectionPage() {
     <QueryState
       query={query}
       dataLabel="server"
-      errorIcon={<ServerIcon className="h-12 w-12 text-red-500" />}
-      emptyIcon={<ServerIcon className="h-12 w-12 text-muted-foreground" />}
+      errorIcon={<ServerIcon className="h-12 w-12 text-destructive" />}
+      emptyIcon={<ServerIcon className="size-8 text-muted-foreground" />}
       emptyMessage="Server not found"
       isDataEmpty={(data) => !data}
     >
       {query.data && (
         <div className="space-y-6">
-          <div className="flex items-center space-x-2">
-            <Link
-              href={`/servers/${serverId}`}
-              className="inline-flex h-10 w-10 items-center justify-center rounded-md text-sm font-medium ring-offset-background transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50"
+          <ResourcePageHeader
+            backHref={`/servers/${serverId}`}
+            backLabel="Back to server"
+            title={`Test server: ${query.data.name}`}
+            description={
+              <span className="[overflow-wrap:anywhere]">
+                {query.data.username}@{query.data.host}:{query.data.port}
+              </span>
+            }
+          />
+
+          <div className="rounded-lg border bg-card p-4 text-card-foreground shadow-xs sm:p-5">
+            <h2 className="mb-3 text-base font-semibold">Connection and backup tools</h2>
+
+            <DataState
+              isLoading={testing && !testResult}
+              loadingComponent={
+                <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <Loader2Icon className="size-4 animate-spin" />
+                  <span>Testing connection and tools...</span>
+                </div>
+              }
             >
-              <ArrowLeftIcon className="h-4 w-4" />
-              <span className="sr-only">Back to server</span>
-            </Link>
-            <h1 className="text-3xl font-bold">Test server: {query.data.name}</h1>
-          </div>
-
-          <div className="rounded-lg border bg-card p-6 text-card-foreground shadow">
-            <div className="space-y-6">
-              <div className="flex items-center space-x-4">
-                <ServerIcon className="h-8 w-8 text-muted-foreground" />
-                <div>
-                  <h2 className="text-xl font-semibold">{query.data.name}</h2>
-                  <p className="text-muted-foreground">
-                    {query.data.username}@{query.data.host}:{query.data.port}
-                  </p>
-                </div>
-              </div>
-
-              <div className="border-t pt-4">
-                <h3 className="mb-4 text-lg font-medium">Connection and backup tools</h3>
-
-                <DataState
-                  isLoading={testing && !testResult}
-                  loadingComponent={
-                    <div className="flex items-center space-x-2 text-muted-foreground">
-                      <Loader2Icon className="h-5 w-5 animate-spin" />
-                      <span>Testing connection and tools...</span>
-                    </div>
+              {testResult ? (
+                <ConnectionTestResultPanel
+                  result={testResult}
+                  showMessage={!testResult.success}
+                  details={
+                    testResult.success ? (
+                      <ServerTransportDetails result={testResult} />
+                    ) : null
                   }
-                >
-                  {testResult ? (
-                    <ConnectionTestResultPanel
-                      result={testResult}
-                      showMessage={!testResult.success}
-                      details={
-                        testResult.success ? (
-                          <ServerTransportDetails result={testResult} />
-                        ) : null
-                      }
-                      warning={
-                        query.data.authType === "password" ? (
-                          <PasswordAuthWarning
-                            editHref={`/servers/${serverId}/edit`}
-                          />
-                        ) : null
-                      }
-                      onRetry={() => void runServerTest()}
-                      retrying={testing}
-                    />
-                  ) : null}
-                </DataState>
+                  warning={
+                    query.data.authType === "password" ? (
+                      <PasswordAuthWarning
+                        editHref={`/servers/${serverId}/edit`}
+                      />
+                    ) : null
+                  }
+                />
+              ) : null}
+            </DataState>
 
-                <div className="mt-6 flex space-x-4">
-                  <LoadingButton
-                    onClick={runServerTest}
-                    isLoading={testing}
-                    loadingText="Testing..."
-                  >
-                    Test again
-                  </LoadingButton>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <LoadingButton
+                onClick={runServerTest}
+                isLoading={testing}
+                loadingText="Testing..."
+              >
+                Test again
+              </LoadingButton>
 
-                  <Link
-                    href={`/servers/${serverId}`}
-                    className="inline-flex h-10 items-center justify-center rounded-md border border-input bg-background px-4 py-2 text-sm font-medium ring-offset-background transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50"
-                  >
-                    Back to server
-                  </Link>
-                </div>
-              </div>
+              <Button asChild variant="outline">
+                <Link href={`/servers/${serverId}`}>Back to server</Link>
+              </Button>
             </div>
           </div>
         </div>

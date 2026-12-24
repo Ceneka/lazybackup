@@ -263,7 +263,7 @@ export function HistoryFilesDialog({
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
             <nav
               aria-label="Breadcrumb"
-              className="flex min-w-0 flex-1 flex-wrap items-center gap-1 text-sm"
+              className="-ml-1 flex min-w-0 flex-1 flex-wrap items-center gap-1 text-sm"
             >
               {breadcrumbs.map((crumb, index) => (
                 <span key={crumb.path || "root"} className="flex items-center gap-1">
@@ -271,7 +271,7 @@ export function HistoryFilesDialog({
                   <button
                     type="button"
                     className={cn(
-                      "max-w-[16rem] truncate rounded px-1 py-0.5 hover:bg-muted",
+                      "max-w-[16rem] truncate rounded px-1 py-1 hover:bg-muted max-sm:py-2",
                       index === breadcrumbs.length - 1
                         ? "font-medium"
                         : "text-muted-foreground"
@@ -302,11 +302,11 @@ export function HistoryFilesDialog({
             </p>
           ) : null}
 
-          <div className="min-h-[16rem] rounded-md border">
+          <div className="min-h-[16rem] overflow-hidden rounded-lg border">
             {errorMessage ? (
               <div className="p-4">
                 <Alert variant="destructive">
-                  <AlertCircleIcon className="h-4 w-4" />
+                  <AlertCircleIcon aria-hidden />
                   <AlertTitle>Could not load files</AlertTitle>
                   <AlertDescription className="break-words">
                     {errorMessage}
@@ -382,7 +382,9 @@ export function HistoryFilesDialog({
                     />
                     Select visible
                   </label>
-                  <span>{entries.length} item(s)</span>
+                  <span>
+                    {entries.length} {entries.length === 1 ? "item" : "items"}
+                  </span>
                 </div>
                 <ul className="divide-y">
                   {entries.map((item) => {
@@ -409,7 +411,7 @@ export function HistoryFilesDialog({
                             <button
                               type="button"
                               onClick={() => navigate(item.path)}
-                              className="max-w-full truncate text-left font-medium hover:underline"
+                              className="block max-w-full truncate text-left font-medium hover:underline max-sm:-my-1.5 max-sm:py-1.5"
                               title={item.path}
                             >
                               {item.name}/
@@ -430,11 +432,11 @@ export function HistoryFilesDialog({
                             </span>
                           ) : null}
                         </div>
-                        <div className="hidden shrink-0 text-right text-xs text-muted-foreground sm:block">
+                        <div className="hidden shrink-0 text-right text-xs tabular-nums text-muted-foreground sm:block">
                           <div>{isDir ? "—" : formatBytes(item.size)}</div>
                           <div>{formatMtime(item.mtime)}</div>
                         </div>
-                        <div className="shrink-0 text-right text-[11px] text-muted-foreground sm:hidden">
+                        <div className="shrink-0 text-right text-xs tabular-nums text-muted-foreground sm:hidden">
                           {isDir ? "dir" : formatBytes(item.size)}
                         </div>
                       </li>
@@ -489,10 +491,11 @@ export function HistoryFilesDialog({
               </Button>
             ) : null}
           </div>
-          <div className="flex flex-col gap-2 sm:flex-row">
+          <div className="grid grid-cols-2 gap-2 sm:flex">
             <Button
               type="button"
               variant="outline"
+              className="max-sm:px-2"
               disabled={selectedPaths.length === 0 || downloadMutation.isPending}
               onClick={handleDownload}
             >
@@ -515,6 +518,7 @@ export function HistoryFilesDialog({
             ) : null}
             <Button
               type="button"
+              className="max-sm:px-2"
               disabled={selectedPaths.length === 0 || !canRestore}
               onClick={() => setRestoreOpen(true)}
             >

@@ -71,7 +71,7 @@ function formatCheckedAt(value: string | undefined): string | null {
 
 function AdvisoryRow({ advisory }: { advisory: SecurityAdvisory }) {
   return (
-    <li className="rounded-md border p-3 text-sm">
+    <li className="py-3 text-sm first:pt-1 last:pb-0">
       <div className="flex flex-wrap items-start gap-2">
         <Badge
           variant={severityVariant(advisory.severity)}
@@ -128,8 +128,8 @@ export function AboutSection() {
   let statusLine: ReactNode
   if (!info) {
     statusLine = (
-      <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground">
-        <Loader2Icon className="h-4 w-4 shrink-0 animate-spin" aria-hidden />
+      <span className="flex items-start gap-1.5 text-sm text-muted-foreground">
+        <Loader2Icon className="mt-0.5 h-4 w-4 shrink-0 animate-spin" aria-hidden />
         Checking for updates…
       </span>
     )
@@ -137,42 +137,42 @@ export function AboutSection() {
     statusLine = (
       <span
         className={cn(
-          "inline-flex items-center gap-1.5 text-sm font-medium",
+          "flex items-start gap-1.5 text-sm font-medium",
           severe
             ? "text-red-700 dark:text-red-300"
             : "text-amber-700 dark:text-amber-300"
         )}
       >
-        <ShieldAlertIcon className="h-4 w-4 shrink-0" aria-hidden />
+        <ShieldAlertIcon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
         Security update required
         {fixedVersion ? ` — update to v${fixedVersion}` : ""}
       </span>
     )
   } else if (info.status === "disabled") {
     statusLine = (
-      <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground">
-        <InfoIcon className="h-4 w-4 shrink-0" aria-hidden />
+      <span className="flex items-start gap-1.5 text-sm text-muted-foreground">
+        <InfoIcon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
         Update check is disabled (DISABLE_UPDATE_CHECK)
       </span>
     )
   } else if (info.status === "unknown") {
     statusLine = (
-      <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground">
-        <AlertCircleIcon className="h-4 w-4 shrink-0" aria-hidden />
+      <span className="flex items-start gap-1.5 text-sm text-muted-foreground">
+        <AlertCircleIcon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
         {"Couldn't reach GitHub"}
       </span>
     )
   } else if (hasUpdate && latest) {
     statusLine = (
-      <span className="inline-flex items-center gap-1.5 text-sm font-medium text-sky-700 dark:text-sky-300">
-        <ArrowUpCircleIcon className="h-4 w-4 shrink-0" aria-hidden />
+      <span className="flex items-start gap-1.5 text-sm font-medium text-sky-700 dark:text-sky-300">
+        <ArrowUpCircleIcon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
         v{latest} is available
       </span>
     )
   } else {
     statusLine = (
-      <span className="inline-flex items-center gap-1.5 text-sm font-medium text-emerald-700 dark:text-emerald-300">
-        <CheckCircleIcon className="h-4 w-4 shrink-0" aria-hidden />
+      <span className="flex items-start gap-1.5 text-sm font-medium text-emerald-700 dark:text-emerald-300">
+        <CheckCircleIcon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
         {"You're up to date"}
       </span>
     )
@@ -188,7 +188,7 @@ export function AboutSection() {
         <CardContent className="space-y-4">
           <div>
             <p className="text-sm text-muted-foreground">{APP_NAME}</p>
-            <p className="font-mono text-3xl font-semibold tracking-tight">
+            <p className="mt-0.5 font-mono text-2xl font-semibold tracking-tight">
               v{current}
             </p>
           </div>
@@ -229,10 +229,10 @@ export function AboutSection() {
           </div>
 
           {showHowToUpdate ? (
-            <div className="space-y-2 rounded-md border bg-muted/30 p-3">
+            <div className="space-y-2 border-t pt-4">
               <p className="text-sm font-medium">How to update</p>
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded bg-muted px-2 py-1.5 font-mono text-xs">
+                <code className="flex h-9 min-w-0 flex-1 items-center overflow-x-auto whitespace-nowrap rounded-md bg-muted px-3 font-mono text-xs md:h-8">
                   {UPGRADE_COMMAND}
                 </code>
                 <Button
@@ -252,9 +252,9 @@ export function AboutSection() {
           ) : null}
 
           {advisories.length > 0 ? (
-            <div className="space-y-2">
+            <div className="space-y-2 border-t pt-4">
               <p className="text-sm font-medium">Security advisories</p>
-              <ul className="space-y-3">
+              <ul className="divide-y">
                 {advisories.map((advisory) => (
                   <AdvisoryRow key={advisory.id} advisory={advisory} />
                 ))}
@@ -269,14 +269,14 @@ export function AboutSection() {
           <CardTitle>Links</CardTitle>
         </CardHeader>
         <CardContent>
-          <div className="divide-y">
+          <div className="-my-2.5 divide-y">
             {PROJECT_LINKS.map((link) => (
               <a
                 key={link.href}
                 href={link.href}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex items-center justify-between gap-3 py-2.5 text-sm font-medium transition-colors hover:text-primary"
+                className="flex min-h-11 items-center justify-between gap-3 text-sm font-medium transition-colors hover:text-primary"
               >
                 <span className="min-w-0 truncate">{link.label}</span>
                 <ExternalLinkIcon
@@ -286,7 +286,7 @@ export function AboutSection() {
               </a>
             ))}
           </div>
-          <p className="pt-4 text-xs text-muted-foreground">MIT licensed</p>
+          <p className="border-t pt-4 text-xs text-muted-foreground">MIT licensed</p>
         </CardContent>
       </Card>
     </div>

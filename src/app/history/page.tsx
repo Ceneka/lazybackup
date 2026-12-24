@@ -253,7 +253,7 @@ function HistoryPageContent() {
                   <button
                     type="button"
                     onClick={clearConfigFilter}
-                    className="ml-1 rounded-sm hover:bg-muted"
+                    className="relative -mr-1 rounded-full p-0.5 after:absolute after:-inset-2.5 hover:bg-muted-foreground/20"
                     aria-label="Clear backup filter"
                   >
                     <XIcon className="h-3 w-3" />
@@ -266,7 +266,7 @@ function HistoryPageContent() {
                   <button
                     type="button"
                     onClick={clearDayFilter}
-                    className="ml-1 rounded-sm hover:bg-muted"
+                    className="relative -mr-1 rounded-full p-0.5 after:absolute after:-inset-2.5 hover:bg-muted-foreground/20"
                     aria-label="Clear day filter"
                   >
                     <XIcon className="h-3 w-3" />
@@ -279,7 +279,7 @@ function HistoryPageContent() {
                   <button
                     type="button"
                     onClick={clearRangeFilter}
-                    className="ml-1 rounded-sm hover:bg-muted"
+                    className="relative -mr-1 rounded-full p-0.5 after:absolute after:-inset-2.5 hover:bg-muted-foreground/20"
                     aria-label="Clear date range filter"
                   >
                     <XIcon className="h-3 w-3" />
@@ -321,7 +321,7 @@ function HistoryPageContent() {
       />
 
       <div className="space-y-3">
-        <div className="flex flex-col gap-3 sm:flex-row sm:gap-4">
+        <div className="flex flex-col gap-3 md:flex-row">
           <div className="relative min-w-0 flex-1">
             <SearchIcon className="absolute left-2 top-2.5 h-4 w-4 text-muted-foreground" />
             <Input
@@ -332,34 +332,43 @@ function HistoryPageContent() {
               aria-label="Search backup history"
             />
           </div>
-          <Select
-            value={status === "" || !status ? "all" : status}
-            onValueChange={(value) => {
-              const nextStatus = value === "all" ? "" : value
-              applyParams((params) => {
-                params.delete("page")
-                if (nextStatus) {
-                  params.set("status", nextStatus)
-                } else {
-                  params.delete("status")
-                }
-              })
-            }}
-          >
-            <SelectTrigger
-              className="w-full sm:w-[180px]"
-              aria-label="Filter by status"
+          <div className="flex gap-3">
+            <Select
+              value={status === "" || !status ? "all" : status}
+              onValueChange={(value) => {
+                const nextStatus = value === "all" ? "" : value
+                applyParams((params) => {
+                  params.delete("page")
+                  if (nextStatus) {
+                    params.set("status", nextStatus)
+                  } else {
+                    params.delete("status")
+                  }
+                })
+              }}
             >
-              <SelectValue placeholder="Status" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All Statuses</SelectItem>
-              <SelectItem value="running">Running</SelectItem>
-              <SelectItem value="success">Success</SelectItem>
-              <SelectItem value="failed">Failed</SelectItem>
-              <SelectItem value="waiting">Waiting for a friend</SelectItem>
-            </SelectContent>
-          </Select>
+              <SelectTrigger
+                className="min-w-0 flex-1 sm:w-[180px] sm:flex-none"
+                aria-label="Filter by status"
+              >
+                <SelectValue placeholder="Status" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Statuses</SelectItem>
+                <SelectItem value="running">Running</SelectItem>
+                <SelectItem value="success">Success</SelectItem>
+                <SelectItem value="failed">Failed</SelectItem>
+                <SelectItem value="waiting">Waiting for a friend</SelectItem>
+              </SelectContent>
+            </Select>
+            <Input
+              type="date"
+              className="min-w-0 flex-1 sm:w-[160px] sm:flex-none"
+              value={day}
+              onChange={(e) => setDayFilter(e.target.value)}
+              aria-label="Filter by a specific day"
+            />
+          </div>
         </div>
 
         <div
@@ -400,14 +409,7 @@ function HistoryPageContent() {
           >
             30 days
           </Button>
-          <Input
-            type="date"
-            className="w-full sm:w-[160px]"
-            value={day}
-            onChange={(e) => setDayFilter(e.target.value)}
-            aria-label="Filter by a specific day"
-          />
-          {historyFiltered ? (
+          {historyFiltered && data?.history?.length !== 0 ? (
             <Button
               type="button"
               variant="ghost"
@@ -426,7 +428,7 @@ function HistoryPageContent() {
         transformError={(error) =>
           error instanceof Error ? error.message : "Failed to load backup history"
         }
-        emptyIcon={<HistoryIcon className="h-12 w-12 text-muted-foreground" />}
+        emptyIcon={<HistoryIcon className="size-8 text-muted-foreground" />}
         emptyMessage={
           historyFiltered
             ? "No backup history matches these filters"
@@ -496,7 +498,7 @@ function HistoryPageContent() {
                   pageItem === "gap" ? (
                     <PaginationItem
                       key={`gap-${index}`}
-                      className="hidden sm:block"
+                      className="hidden px-1 text-sm text-muted-foreground sm:block"
                       aria-hidden="true"
                     >
                       …
@@ -551,7 +553,7 @@ export default function HistoryPage() {
       fallback={
         <PageLayout>
           <PageHeader title="Backup History" />
-          <div className="h-40 animate-pulse rounded-md bg-muted/30" />
+          <div className="h-40 animate-pulse rounded-lg bg-muted/30" />
         </PageLayout>
       }
     >

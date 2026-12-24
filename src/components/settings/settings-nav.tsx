@@ -277,7 +277,7 @@ export function SettingsIndex({
           <p className="px-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
             {group.label}
           </p>
-          <div className="divide-y overflow-hidden rounded-xl border bg-card">
+          <div className="divide-y overflow-hidden rounded-lg border bg-card shadow-xs">
             {group.sections.map((id) => {
               const section = SETTINGS_SECTION_MAP[id]
               const Icon = section.icon
@@ -305,7 +305,7 @@ export function SettingsIndex({
                         </Badge>
                       ) : null}
                     </span>
-                    <span className="mt-0.5 block truncate text-xs text-muted-foreground">
+                    <span className="mt-0.5 block text-xs text-muted-foreground">
                       {section.description}
                     </span>
                   </span>

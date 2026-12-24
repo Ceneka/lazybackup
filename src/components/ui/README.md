@@ -17,7 +17,7 @@ import { DataState } from "@/components/ui/data-state"
 // Error state
 <DataState 
   error="Failed to load data" 
-  errorIcon={<AlertCircleIcon className="h-12 w-12 text-red-500" />}
+  errorIcon={<AlertCircleIcon className="size-8 text-destructive" />}
   showRetry={true}
   onRetry={() => refetchData()}
 >
@@ -28,7 +28,7 @@ import { DataState } from "@/components/ui/data-state"
 <DataState 
   isEmpty={true}
   emptyMessage="No items found"
-  emptyIcon={<InboxIcon className="h-12 w-12 text-muted-foreground" />}
+  emptyIcon={<InboxIcon className="size-8 text-muted-foreground" />}
 >
   <p>This content won't be shown while empty</p>
 </DataState>
@@ -68,8 +68,8 @@ const { data, isLoading, error, refetch } = useQuery(...)
 <QueryState 
   query={{ data, isLoading, error, isError: !!error, refetch }}
   dataLabel="users"
-  errorIcon={<UserIcon className="h-12 w-12 text-red-500" />}
-  emptyIcon={<UserIcon className="h-12 w-12 text-muted-foreground" />}
+  errorIcon={<UserIcon className="size-8 text-destructive" />}
+  emptyIcon={<UserIcon className="size-8 text-muted-foreground" />}
   emptyMessage="No users found"
 >
   {data && (

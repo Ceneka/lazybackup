@@ -52,12 +52,12 @@ export function NotificationsSection() {
             </CardHeader>
             <CardContent className="space-y-4">
               <FailureWebhookSettings settings={settingsQuery} />
-              <div className="flex items-start justify-between gap-4 rounded-md border p-3">
+              <div className="flex items-start justify-between gap-4 border-t pt-4">
                 <div>
                   <Label htmlFor="overdueAlertsEnabled">
                     Alert when a backup is overdue
                   </Label>
-                  <p className="mt-1 text-sm text-muted-foreground">
+                  <p className="mt-1.5 text-xs text-muted-foreground">
                     Uses the same failure webhook to send one{" "}
                     <code className="text-xs">backup.overdue</code> alert when
                     a scheduled backup has not completed within its expected

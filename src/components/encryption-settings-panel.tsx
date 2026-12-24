@@ -1,5 +1,6 @@
 "use client"
 
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { LoadingButton } from "@/components/ui/loading-button"
@@ -33,7 +34,7 @@ import {
 } from "@/lib/hooks/useEncryption"
 import { useAuthStatus } from "@/lib/hooks/useAuth"
 import { MIN_WRAP_PASSPHRASE_LENGTH } from "@/lib/crypto/constants"
-import { AlertTriangleIcon, DownloadIcon, KeyRoundIcon, ShieldIcon } from "lucide-react"
+import { AlertTriangleIcon, DownloadIcon, KeyRoundIcon } from "lucide-react"
 import Link from "next/link"
 import { useRef, useState } from "react"
 import { toast } from "sonner"
@@ -105,7 +106,7 @@ function ExportAckDialog({
               id="revealedIdentity"
               ref={identityRef}
               readOnly
-              className="min-h-[96px] w-full rounded-md border bg-background p-2 font-mono text-xs"
+              className="min-h-[96px] w-full break-all rounded-md border border-input bg-transparent px-3 py-2 font-mono text-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
               value={revealed.identity}
             />
             <CopyButton
@@ -117,12 +118,12 @@ function ExportAckDialog({
             />
           </div>
 
-          <div className="space-y-2 text-sm">
+          <div className="space-y-3 text-sm">
             <label className="flex items-start gap-2" htmlFor="export-copied">
               <input
                 id="export-copied"
                 type="checkbox"
-                className="mt-1"
+                className="mt-0.5 size-4 shrink-0 accent-primary"
                 checked={checks.copied}
                 onChange={(e) => setChecks((c) => ({ ...c, copied: e.target.checked }))}
               />
@@ -132,7 +133,7 @@ function ExportAckDialog({
               <input
                 id="export-offline"
                 type="checkbox"
-                className="mt-1"
+                className="mt-0.5 size-4 shrink-0 accent-primary"
                 checked={checks.offline}
                 onChange={(e) => setChecks((c) => ({ ...c, offline: e.target.checked }))}
               />
@@ -142,7 +143,7 @@ function ExportAckDialog({
               <input
                 id="export-understand"
                 type="checkbox"
-                className="mt-1"
+                className="mt-0.5 size-4 shrink-0 accent-primary"
                 checked={checks.understand}
                 onChange={(e) =>
                   setChecks((c) => ({ ...c, understand: e.target.checked }))
@@ -307,380 +308,415 @@ export function EncryptionSettingsPanel() {
   }
 
   return (
-    <Card id="encryption" className="w-full scroll-mt-24">
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <ShieldIcon className="h-5 w-5" />
-          Encryption
-        </CardTitle>
-        <CardDescription>
-          Client-side{" "}
-          <a
-            href="https://age-encryption.org"
-            target="_blank"
-            rel="noreferrer"
-            className="underline"
-          >
-            age
-          </a>{" "}
-          encryption. Private keys live on this instance; new backups encrypt to
-          the <strong>active</strong> key plus any recovery recipients. Keep an
-          offline copy of each private key for disaster recovery.
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <QueryState
-          query={{
-            data: enc.status,
-            isLoading: enc.isLoading,
-            isFetching: enc.isFetching,
-            isError: enc.isError,
-            error: enc.error,
-            refetch: enc.refetch,
-          }}
-          dataLabel="encryption status"
-          isDataEmpty={() => false}
-          errorMessage="Couldn’t load encryption status"
-        >
-          <div className="space-y-6">
-        {enc.status?.needsExportAck && (
-          <div className="flex gap-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-sm">
-            <AlertTriangleIcon className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-            <div>
-              Encrypted or Bro backups are enabled, but the active key has not
-              been marked as exported. Export it below and confirm you saved a
-              copy.
-            </div>
-          </div>
-        )}
+    <div id="encryption" className="scroll-mt-24 space-y-6">
+      <QueryState
+        query={{
+          data: enc.status,
+          isLoading: enc.isLoading,
+          isFetching: enc.isFetching,
+          isError: enc.isError,
+          error: enc.error,
+          refetch: enc.refetch,
+        }}
+        dataLabel="encryption status"
+        isDataEmpty={() => false}
+        errorMessage="Couldn’t load encryption status"
+      >
+        <div className="space-y-6">
+          {enc.status?.needsExportAck && (
+            <Alert variant="warning">
+              <AlertTriangleIcon />
+              <AlertDescription>
+                Encrypted or Bro backups are enabled, but the active key has not
+                been marked as exported. Export it below and confirm you saved a
+                copy.
+              </AlertDescription>
+            </Alert>
+          )}
 
-        {hasPassword && (
-          <div className="space-y-2 rounded-md border p-3">
-            <Label htmlFor="vaultCurrentPassword">Current app password</Label>
-            <Input
-              id="vaultCurrentPassword"
-              type="password"
-              autoComplete="current-password"
-              value={vaultPassword}
-              onChange={(e) => setVaultPassword(e.target.value)}
-              placeholder="Required for sensitive vault operations"
-            />
+          {hasPassword && (
+            <Card>
+              <CardContent className="space-y-2">
+                <Label htmlFor="vaultCurrentPassword">Current app password</Label>
+                <Input
+                  id="vaultCurrentPassword"
+                  type="password"
+                  autoComplete="current-password"
+                  value={vaultPassword}
+                  onChange={(e) => setVaultPassword(e.target.value)}
+                  placeholder="Required for sensitive vault operations"
+                />
+                <p className="text-xs text-muted-foreground">
+                  Revealing, exporting, deleting, and changing key or recovery state
+                  requires your app password, not just a signed-in session.
+                </p>
+              </CardContent>
+            </Card>
+          )}
+          {hasPasskeys && !hasPassword && (
             <p className="text-xs text-muted-foreground">
-              Revealing, exporting, deleting, and changing key or recovery state
-              requires your app password, not just a signed-in session.
+              Sensitive vault operations require a fresh passkey verification.
             </p>
-          </div>
-        )}
-        {hasPasskeys && !hasPassword && (
-          <p className="text-xs text-muted-foreground">
-            Sensitive vault operations require a fresh passkey verification.
-          </p>
-        )}
+          )}
 
-        <div className="space-y-2">
-          <div className="flex flex-wrap gap-2">
-            <LoadingButton
-              type="button"
-              isLoading={enc.generate.isPending}
-              disabled={!stepUpReady}
-              onClick={() => {
-                if (configured) {
-                  setConfirmGenerate(true)
-                  return
-                }
-                void generateKey().catch(() => {
-                  /* toast in hook */
-                })
-              }}
-            >
-              <KeyRoundIcon className="mr-2 h-4 w-4" />
-              {configured ? "Create new key" : "Generate key"}
-            </LoadingButton>
-            <Button type="button" variant="outline" asChild>
-              <Link href="/backups/new?source=lazybackup_instance">
-                Backup LazyBackup data
-              </Link>
-            </Button>
-          </div>
-          <p className="text-xs text-muted-foreground">
-            New backups encrypt to the active key. Older keys stay in the vault
-            so existing backups can still be restored.
-          </p>
-        </div>
-
-        {keys.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            No keys yet. Generate one to use encrypted backups or Bro Space.
-          </p>
-        ) : (
-          <div className="space-y-3">
-            {keys.map((key) => (
-              <div key={key.id} className="space-y-2 rounded-md border p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="truncate font-medium">{key.label}</span>
-                    <Badge variant={statusVariant(key.status)}>{key.status}</Badge>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1">
-                    <LoadingButton
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      isLoading={
-                        enc.reveal.isPending &&
-                        enc.reveal.variables?.keyId === key.id
+          <Card>
+            <CardHeader>
+              <CardTitle>Encryption keys</CardTitle>
+              <CardDescription>
+                Client-side{" "}
+                <a
+                  href="https://age-encryption.org"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline"
+                >
+                  age
+                </a>{" "}
+                encryption. Private keys live on this instance; new backups encrypt to
+                the <strong>active</strong> key plus any recovery recipients. Keep an
+                offline copy of each private key for disaster recovery.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-5">
+              <div className="space-y-2">
+                <div className="grid gap-2 sm:flex sm:flex-wrap">
+                  <LoadingButton
+                    type="button"
+                    isLoading={enc.generate.isPending}
+                    disabled={!stepUpReady}
+                    onClick={() => {
+                      if (configured) {
+                        setConfirmGenerate(true)
+                        return
                       }
-                      disabled={!stepUpReady}
-                      onClick={() => {
-                        void revealKey(key).catch(() => {
-                          /* toast in hook */
-                        })
-                      }}
-                    >
-                      Show private key
-                    </LoadingButton>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
-                        setPassphraseKeyId(key.id)
-                        setPassphrase("")
-                      }}
-                    >
-                      <DownloadIcon className="mr-1 h-3 w-3" />
-                      Download passphrase-protected copy
-                    </Button>
-                    <OverflowMenu items={keyMenuItems(key)} />
-                  </div>
+                      void generateKey().catch(() => {
+                        /* toast in hook */
+                      })
+                    }}
+                  >
+                    <KeyRoundIcon className="h-4 w-4" />
+                    {configured ? "Create new key" : "Generate key"}
+                  </LoadingButton>
+                  <Button type="button" variant="outline" asChild>
+                    <Link href="/backups/new?source=lazybackup_instance">
+                      Backup LazyBackup data
+                    </Link>
+                  </Button>
                 </div>
-
-                <div className="flex gap-2">
-                  <Input
-                    readOnly
-                    aria-label={`Public recipient for ${key.label}`}
-                    value={key.recipient}
-                    className="font-mono text-xs"
-                  />
-                  <CopyButton
-                    value={key.recipient}
-                    label={`Recipient for ${key.label}`}
-                    iconOnly
-                    variant="outline"
-                    size="icon"
-                  />
-                </div>
-
-                {key.status === "active" && (
-                  <p className="text-xs text-muted-foreground">
-                    Active key — it can’t be deleted. Create or activate another
-                    key first.
-                  </p>
-                )}
-                {key.status === "compromised" && (
-                  <p className="text-xs text-amber-700 dark:text-amber-400">
-                    Marked compromised — it can’t be activated for new backups.
-                  </p>
-                )}
-                {!key.exportAcknowledgedAt && (
-                  <p className="text-xs text-amber-700 dark:text-amber-400">
-                    Offline export not acknowledged yet
-                  </p>
-                )}
+                <p className="text-xs text-muted-foreground">
+                  New backups encrypt to the active key. Older keys stay in the vault
+                  so existing backups can still be restored.
+                </p>
               </div>
-            ))}
-          </div>
-        )}
 
-        {passphraseKeyId && (
-          <div className="space-y-2 rounded-md border p-3">
-            <Label htmlFor="wrapPassphrase">Passphrase for wrapped export</Label>
-            <Input
-              id="wrapPassphrase"
-              type="password"
-              autoComplete="new-password"
-              value={passphrase}
-              onChange={(e) => setPassphrase(e.target.value)}
-              placeholder={`At least ${MIN_WRAP_PASSPHRASE_LENGTH} characters`}
-            />
-            <div className="flex gap-2">
+              {keys.length === 0 ? (
+                <p className="border-t pt-4 text-sm text-muted-foreground">
+                  No keys yet. Generate one to use encrypted backups or Bro Space.
+                </p>
+              ) : (
+                <div className="divide-y border-t">
+                  {keys.map((key) => (
+                    <div key={key.id} className="space-y-3 py-4 last:pb-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate text-sm font-medium" title={key.label}>
+                            {key.label}
+                          </span>
+                          <Badge
+                            variant={statusVariant(key.status)}
+                            className="shrink-0 capitalize"
+                          >
+                            {key.status}
+                          </Badge>
+                        </div>
+                        <OverflowMenu items={keyMenuItems(key)} />
+                      </div>
+                      <div className="flex gap-2">
+                        <Input
+                          readOnly
+                          aria-label={`Public recipient for ${key.label}`}
+                          value={key.recipient}
+                          className="font-mono text-xs"
+                        />
+                        <CopyButton
+                          value={key.recipient}
+                          label={`Recipient for ${key.label}`}
+                          iconOnly
+                          variant="outline"
+                          size="icon"
+                        />
+                      </div>
+
+                      <div className="grid gap-2 sm:flex">
+                        <LoadingButton
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          isLoading={
+                            enc.reveal.isPending &&
+                            enc.reveal.variables?.keyId === key.id
+                          }
+                          disabled={!stepUpReady}
+                          onClick={() => {
+                            void revealKey(key).catch(() => {
+                              /* toast in hook */
+                            })
+                          }}
+                        >
+                          Show private key
+                        </LoadingButton>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setPassphraseKeyId(key.id)
+                            setPassphrase("")
+                          }}
+                        >
+                          <DownloadIcon className="h-4 w-4" />
+                          Download passphrase-protected copy
+                        </Button>
+                      </div>
+
+                      {key.status === "active" && (
+                        <p className="text-xs text-muted-foreground">
+                          Active key — it can’t be deleted. Create or activate another
+                          key first.
+                        </p>
+                      )}
+                      {key.status === "compromised" && (
+                        <p className="text-xs text-amber-700 dark:text-amber-400">
+                          Marked compromised — it can’t be activated for new backups.
+                        </p>
+                      )}
+                      {!key.exportAcknowledgedAt && (
+                        <p className="text-xs text-amber-700 dark:text-amber-400">
+                          Offline export not acknowledged yet
+                        </p>
+                      )}
+                      {passphraseKeyId === key.id && (
+                        <div className="space-y-2 rounded-md bg-muted/40 p-3">
+                          <Label htmlFor="wrapPassphrase">Passphrase for wrapped export</Label>
+                          <Input
+                            id="wrapPassphrase"
+                            type="password"
+                            autoComplete="new-password"
+                            value={passphrase}
+                            onChange={(e) => setPassphrase(e.target.value)}
+                            placeholder={`At least ${MIN_WRAP_PASSPHRASE_LENGTH} characters`}
+                          />
+                          <div className="flex gap-2">
+                            <LoadingButton
+                              type="button"
+                              isLoading={enc.exportPassphrase.isPending}
+                              disabled={passphrase.length < MIN_WRAP_PASSPHRASE_LENGTH || !stepUpReady}
+                              onClick={async () => {
+                                try {
+                                  const result = await enc.exportPassphrase.mutateAsync({
+                                    keyId: key.id,
+                                    passphrase,
+                                    ...(await vaultStepUp()),
+                                  })
+                                  const blob = new Blob([result.armored], {
+                                    type: "text/plain",
+                                  })
+                                  const url = URL.createObjectURL(blob)
+                                  const a = document.createElement("a")
+                                  a.href = url
+                                  a.download = result.filename
+                                  a.click()
+                                  URL.revokeObjectURL(url)
+                                  toast.success("Passphrase-wrapped key downloaded")
+                                  setPassphraseKeyId(null)
+                                  setPassphrase("")
+                                } catch {
+                                  /* toast */
+                                }
+                              }}
+                            >
+                              Download .age
+                            </LoadingButton>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              onClick={() => {
+                                setPassphraseKeyId(null)
+                                setPassphrase("")
+                              }}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>
+                <h3>Import existing identity</h3>
+              </CardTitle>
+              <CardDescription>
+                Add an existing age private key to the vault and make it active.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="importLabel">Label (optional)</Label>
+                <Input
+                  id="importLabel"
+                  placeholder="e.g. Imported 2026 key"
+                  value={importLabel}
+                  onChange={(e) => setImportLabel(e.target.value)}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="importIdentity">Private identity</Label>
+                <textarea
+                  id="importIdentity"
+                  aria-describedby="importIdentityHelp"
+                  className="block min-h-[72px] w-full rounded-md border border-input bg-transparent px-3 py-2 font-mono text-xs shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  placeholder="AGE-SECRET-KEY-1…"
+                  value={importValue}
+                  onChange={(e) => setImportValue(e.target.value)}
+                />
+                <p id="importIdentityHelp" className="text-xs text-muted-foreground">
+                  Must be an age identity starting with{" "}
+                  <code className="whitespace-nowrap">AGE-SECRET-KEY-1</code>.
+                </p>
+              </div>
               <LoadingButton
                 type="button"
-                isLoading={enc.exportPassphrase.isPending}
-                disabled={passphrase.length < MIN_WRAP_PASSPHRASE_LENGTH || !stepUpReady}
+                variant="secondary"
+                isLoading={enc.importKey.isPending}
+                disabled={!importValue.trim() || !stepUpReady}
                 onClick={async () => {
                   try {
-                    const result = await enc.exportPassphrase.mutateAsync({
-                      keyId: passphraseKeyId,
-                      passphrase,
+                    const result = await enc.importKey.mutateAsync({
+                      identity: importValue.trim(),
+                      label: importLabel.trim() || undefined,
                       ...(await vaultStepUp()),
                     })
-                    const blob = new Blob([result.armored], {
-                      type: "text/plain",
-                    })
-                    const url = URL.createObjectURL(blob)
-                    const a = document.createElement("a")
-                    a.href = url
-                    a.download = result.filename
-                    a.click()
-                    URL.revokeObjectURL(url)
-                    toast.success("Passphrase-wrapped key downloaded")
-                    setPassphraseKeyId(null)
-                    setPassphrase("")
+                    setImportValue("")
+                    setImportLabel("")
+                    setRevealed(result)
+                    toast.success("Encryption key imported as active")
                   } catch {
                     /* toast */
                   }
                 }}
               >
-                Download .age
+                Import key
               </LoadingButton>
-              <Button
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>
+                <h3>Recovery recipients</h3>
+              </CardTitle>
+              <CardDescription>
+                Extra public <code className="text-xs">age1…</code> keys included
+                on every encrypt. Keep those private keys offline (paper, YubiKey,
+                second machine).
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              {recovery.length > 0 && (
+                <ul className="divide-y border-b">
+                  {recovery.map((r) => (
+                    <li
+                      key={r.id}
+                      className="flex items-center justify-between gap-3 py-3 text-sm first:pt-0"
+                    >
+                      <div className="min-w-0">
+                        <p className="break-words font-medium">{r.label}</p>
+                        <code
+                          className="mt-0.5 block truncate font-mono text-xs text-muted-foreground"
+                          title={r.recipient}
+                        >
+                          {r.recipient}
+                        </code>
+                      </div>
+                      <ConfirmActionDialog
+                        title={`Remove the recovery recipient “${r.label}”?`}
+                        description="New backups will no longer be encrypted to this key. Existing backups that used it still need its private key to restore."
+                        confirmLabel="Remove recipient"
+                        pendingLabel="Removing…"
+                        variant="destructive"
+                        onConfirm={async () => {
+                          await enc.deleteRecovery.mutateAsync({
+                            id: r.id,
+                            ...(await vaultStepUp()),
+                          })
+                        }}
+                        disabled={!stepUpReady}
+                      >
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                          disabled={!stepUpReady}
+                        >
+                          Remove
+                        </Button>
+                      </ConfirmActionDialog>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="space-y-2">
+                <Label htmlFor="recoveryLabel">Recipient label</Label>
+                <Input
+                  id="recoveryLabel"
+                  placeholder="e.g. Paper copy"
+                  value={recoveryLabel}
+                  onChange={(e) => setRecoveryLabel(e.target.value)}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="recoveryRecipient">Public key (age1…)</Label>
+                <Input
+                  id="recoveryRecipient"
+                  placeholder="age1…"
+                  className="font-mono text-xs"
+                  value={recoveryRecipient}
+                  onChange={(e) => setRecoveryRecipient(e.target.value)}
+                />
+              </div>
+              <LoadingButton
                 type="button"
-                variant="ghost"
-                onClick={() => {
-                  setPassphraseKeyId(null)
-                  setPassphrase("")
+                variant="secondary"
+                isLoading={enc.addRecovery.isPending}
+                disabled={!recoveryRecipient.trim().startsWith("age1") || !stepUpReady}
+                onClick={async () => {
+                  try {
+                    await enc.addRecovery.mutateAsync({
+                      label: recoveryLabel.trim() || undefined,
+                      recipient: recoveryRecipient.trim(),
+                      ...(await vaultStepUp()),
+                    })
+                    setRecoveryLabel("")
+                    setRecoveryRecipient("")
+                  } catch {
+                    /* toast */
+                  }
                 }}
               >
-                Cancel
-              </Button>
-            </div>
-          </div>
-        )}
-
-        <div className="space-y-2 border-t pt-4">
-          <h4 className="font-medium">Import existing identity</h4>
-          <p className="text-sm text-muted-foreground">
-            Add an existing age private key to the vault and make it active.
-          </p>
-          <Label htmlFor="importLabel">Label (optional)</Label>
-          <Input
-            id="importLabel"
-            placeholder="e.g. Imported 2026 key"
-            value={importLabel}
-            onChange={(e) => setImportLabel(e.target.value)}
-          />
-          <Label htmlFor="importIdentity">Private identity</Label>
-          <textarea
-            id="importIdentity"
-            aria-describedby="importIdentityHelp"
-            className="min-h-[72px] w-full rounded-md border bg-background p-2 font-mono text-xs"
-            placeholder="AGE-SECRET-KEY-1…"
-            value={importValue}
-            onChange={(e) => setImportValue(e.target.value)}
-          />
-          <p id="importIdentityHelp" className="text-xs text-muted-foreground">
-            Must be an age identity starting with <code>AGE-SECRET-KEY-1</code>.
-          </p>
-          <LoadingButton
-            type="button"
-            variant="secondary"
-            isLoading={enc.importKey.isPending}
-            disabled={!importValue.trim() || !stepUpReady}
-            onClick={async () => {
-              try {
-                const result = await enc.importKey.mutateAsync({
-                  identity: importValue.trim(),
-                  label: importLabel.trim() || undefined,
-                  ...(await vaultStepUp()),
-                })
-                setImportValue("")
-                setImportLabel("")
-                setRevealed(result)
-                toast.success("Encryption key imported as active")
-              } catch {
-                /* toast */
-              }
-            }}
-          >
-            Import key
-          </LoadingButton>
+                Add recovery recipient
+              </LoadingButton>
+            </CardContent>
+          </Card>
         </div>
-
-        <div className="space-y-3 border-t pt-4">
-          <div>
-            <h4 className="font-medium">Recovery recipients</h4>
-            <p className="text-sm text-muted-foreground">
-              Extra public <code className="text-xs">age1…</code> keys included
-              on every encrypt. Keep those private keys offline (paper, YubiKey,
-              second machine).
-            </p>
-          </div>
-          {recovery.length > 0 && (
-            <ul className="space-y-2">
-              {recovery.map((r) => (
-                <li
-                  key={r.id}
-                  className="flex flex-wrap items-center gap-2 rounded-md border p-2 text-sm"
-                >
-                  <span className="font-medium">{r.label}</span>
-                  <code className="min-w-0 flex-1 truncate font-mono text-xs">
-                    {r.recipient}
-                  </code>
-                  <ConfirmActionDialog
-                    title={`Remove the recovery recipient “${r.label}”?`}
-                    description="New backups will no longer be encrypted to this key. Existing backups that used it still need its private key to restore."
-                    confirmLabel="Remove recipient"
-                    pendingLabel="Removing…"
-                    variant="destructive"
-                    onConfirm={async () => {
-                      await enc.deleteRecovery.mutateAsync({
-                        id: r.id,
-                        ...(await vaultStepUp()),
-                      })
-                    }}
-                    disabled={!stepUpReady}
-                  >
-                    <Button type="button" size="sm" variant="destructive" disabled={!stepUpReady}>
-                      Remove
-                    </Button>
-                  </ConfirmActionDialog>
-                </li>
-              ))}
-            </ul>
-          )}
-          <div className="space-y-2">
-            <Label htmlFor="recoveryLabel">Recipient label</Label>
-            <Input
-              id="recoveryLabel"
-              placeholder="e.g. Paper copy"
-              value={recoveryLabel}
-              onChange={(e) => setRecoveryLabel(e.target.value)}
-            />
-            <Label htmlFor="recoveryRecipient">Public key (age1…)</Label>
-            <Input
-              id="recoveryRecipient"
-              placeholder="age1…"
-              className="font-mono text-xs"
-              value={recoveryRecipient}
-              onChange={(e) => setRecoveryRecipient(e.target.value)}
-            />
-          </div>
-          <LoadingButton
-            type="button"
-            variant="secondary"
-            isLoading={enc.addRecovery.isPending}
-            disabled={!recoveryRecipient.trim().startsWith("age1") || !stepUpReady}
-            onClick={async () => {
-              try {
-                await enc.addRecovery.mutateAsync({
-                  label: recoveryLabel.trim() || undefined,
-                  recipient: recoveryRecipient.trim(),
-                  ...(await vaultStepUp()),
-                })
-                setRecoveryLabel("")
-                setRecoveryRecipient("")
-              } catch {
-                /* toast */
-              }
-            }}
-          >
-            Add recovery recipient
-          </LoadingButton>
-        </div>
-          </div>
-        </QueryState>
-      </CardContent>
+      </QueryState>
 
       <ConfirmActionDialog
         open={confirmGenerate}
@@ -715,6 +751,6 @@ export function EncryptionSettingsPanel() {
           }}
         />
       )}
-    </Card>
+    </div>
   )
 }

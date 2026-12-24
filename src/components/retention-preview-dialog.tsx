@@ -7,6 +7,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
@@ -16,6 +17,7 @@ import {
   type RetentionPreviewItem,
   type RetentionPreviewOverrides,
 } from "@/lib/hooks/useRetentionPreview"
+import { cn } from "@/lib/utils"
 import {
   AlertTriangleIcon,
   CheckCircle2Icon,
@@ -42,29 +44,23 @@ function modeSummary(preview: RetentionPreview): string {
 }
 
 function PreviewItemRow({ item }: { item: RetentionPreviewItem }) {
+  const meta = [item.date, ...item.reasons].filter(Boolean)
   return (
-    <li className="flex flex-wrap items-start gap-2 rounded-md border p-2 text-sm">
+    <li className="flex items-start gap-2 px-3 py-2 text-sm">
       {item.keep ? (
-        <CheckCircle2Icon className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+        <CheckCircle2Icon className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
       ) : (
-        <Trash2Icon className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+        <Trash2Icon className="mt-0.5 size-4 shrink-0 text-destructive" />
       )}
-      <span className="min-w-0 flex-1 break-all font-mono text-xs">{item.name}</span>
-      {item.date ? (
-        <span className="text-xs text-muted-foreground">{item.date}</span>
-      ) : null}
-      <Badge variant={item.keep ? "success" : "destructive"}>
+      <div className="min-w-0 flex-1">
+        <p className="font-mono text-xs leading-5 [overflow-wrap:anywhere]">{item.name}</p>
+        {meta.length > 0 ? (
+          <p className="text-xs text-muted-foreground">{meta.join(" · ")}</p>
+        ) : null}
+      </div>
+      <Badge variant={item.keep ? "success" : "destructive"} className="shrink-0">
         {item.keep ? "Keep" : "Delete"}
       </Badge>
-      {item.reasons.length > 0 ? (
-        <div className="flex w-full flex-wrap gap-1 pl-6">
-          {item.reasons.map((reason) => (
-            <Badge key={reason} variant="muted">
-              {reason}
-            </Badge>
-          ))}
-        </div>
-      ) : null}
     </li>
   )
 }
@@ -88,7 +84,7 @@ function PreviewBody({ preview }: { preview: RetentionPreview }) {
   return (
     <div className="space-y-3">
       {preview.warnings.length > 0 ? (
-        <Alert>
+        <Alert variant="warning">
           <AlertTriangleIcon className="h-4 w-4" />
           <AlertTitle>Incomplete listing</AlertTitle>
           <AlertDescription>
@@ -128,7 +124,7 @@ function PreviewBody({ preview }: { preview: RetentionPreview }) {
               Showing the newest {preview.items.length} of {total} entries.
             </p>
           ) : null}
-          <ul className="max-h-[45vh] space-y-1 overflow-y-auto pr-1">
+          <ul className="divide-y overflow-y-auto rounded-md border sm:max-h-[45vh]">
             {preview.items.map((item) => (
               <PreviewItemRow key={item.name} item={item} />
             ))}
@@ -185,23 +181,6 @@ export function RetentionPreviewButton({
             </DialogDescription>
           </DialogHeader>
 
-          <div className="flex justify-end">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => preview.refetch()}
-              disabled={preview.isFetching}
-            >
-              {preview.isFetching ? (
-                <Loader2Icon className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCwIcon className="h-3.5 w-3.5" />
-              )}
-              <span className="ml-1">Refresh</span>
-            </Button>
-          </div>
-
           {preview.isLoading ? (
             <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
               <Loader2Icon className="h-4 w-4 animate-spin" />
@@ -220,6 +199,21 @@ export function RetentionPreviewButton({
           ) : preview.data ? (
             <PreviewBody preview={preview.data} />
           ) : null}
+
+          {preview.isLoading ? null : (
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => preview.refetch()}
+                disabled={preview.isFetching}
+              >
+                <RefreshCwIcon className={cn(preview.isFetching && "animate-spin")} />
+                Refresh
+              </Button>
+            </DialogFooter>
+          )}
         </DialogContent>
       </Dialog>
     </>

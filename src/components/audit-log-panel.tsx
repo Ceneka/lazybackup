@@ -1,6 +1,6 @@
 "use client"
 
-import { HistoryIcon } from "lucide-react"
+import { NativeSelect } from "@/components/ui/select"
 import { useMemo, useState } from "react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -57,10 +57,7 @@ export function AuditLogPanel() {
   return (
     <Card id="audit-log" className="w-full scroll-mt-24">
       <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <HistoryIcon className="h-5 w-5" />
-          Audit log
-        </CardTitle>
+        <CardTitle>Audit log</CardTitle>
         <CardDescription>
           Actions performed by API tokens, MCP clients, and browser sessions.
           Entries are kept for 180 days.
@@ -68,15 +65,14 @@ export function AuditLogPanel() {
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="flex flex-wrap items-end gap-3">
-          <div className="w-full space-y-1 sm:w-56">
-            <Label htmlFor="audit-action-filter" className="text-xs">
+          <div className="w-full space-y-2 sm:w-56">
+            <Label htmlFor="audit-action-filter">
               Filter by action
             </Label>
-            <select
+            <NativeSelect
               id="audit-action-filter"
               value={actionFilter}
               onChange={(e) => setActionFilter(e.target.value)}
-              className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
             >
               <option value="">All actions</option>
               {auditQuery.actions.map((action) => (
@@ -84,7 +80,7 @@ export function AuditLogPanel() {
                   {action}
                 </option>
               ))}
-            </select>
+            </NativeSelect>
           </div>
           {actionFilter ? (
             <Button
@@ -101,6 +97,7 @@ export function AuditLogPanel() {
         <QueryState
           query={auditQuery}
           dataLabel="audit log entries"
+          className="py-8"
           isDataEmpty={(data) => {
             const pages = (
               data as { pages?: Array<{ entries?: unknown[] }> } | undefined
@@ -141,7 +138,7 @@ export function AuditLogPanel() {
                         </TableCell>
                         <TableCell>
                           <Badge variant={entry.ok ? "success" : "destructive"}>
-                            {entry.ok ? "ok" : "failed"}
+                            {entry.ok ? "OK" : "Failed"}
                           </Badge>
                         </TableCell>
                         <TableCell

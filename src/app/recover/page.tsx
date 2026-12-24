@@ -43,9 +43,9 @@ function currentStep(state: RecoveryState): StepId {
 }
 
 function StepBadge({ step, active, done }: { step: StepId; active: boolean; done: boolean }) {
-  if (done) return <CheckCircle2Icon className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
-  if (active) return <CircleIcon className="h-5 w-5 text-primary" />
-  return <CircleIcon className="h-5 w-5 text-muted-foreground/50" aria-label={`Step ${step}`} />
+  if (done) return <CheckCircle2Icon className="size-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+  if (active) return <CircleIcon className="size-5 shrink-0 text-primary" />
+  return <CircleIcon className="size-5 shrink-0 text-muted-foreground/50" aria-label={`Step ${step}`} />
 }
 
 function KitStep({ busy, onImport }: { busy: boolean; onImport: (kit: string) => void }) {
@@ -56,15 +56,17 @@ function KitStep({ busy, onImport }: { busy: boolean; onImport: (kit: string) =>
         Paste the recovery kit you saved from LazyBackup (Settings → Bro Space → Recovery kit).
         It starts with <code>lbrk1.</code>. This works only on a fresh LazyBackup install.
       </p>
-      <Label htmlFor="recovery-kit-input">Recovery kit</Label>
-      <Textarea
-        id="recovery-kit-input"
-        rows={5}
-        value={kit}
-        onChange={(event) => setKit(event.target.value)}
-        className="font-mono text-xs"
-        placeholder="lbrk1.…"
-      />
+      <div className="space-y-2">
+        <Label htmlFor="recovery-kit-input">Recovery kit</Label>
+        <Textarea
+          id="recovery-kit-input"
+          rows={5}
+          value={kit}
+          onChange={(event) => setKit(event.target.value)}
+          className="font-mono text-xs"
+          placeholder="lbrk1.…"
+        />
+      </div>
       <LoadingButton
         type="button"
         isLoading={busy}
@@ -104,7 +106,7 @@ function WaitStep({
       </p>
       {state.inventory?.requestedAt && !state.inventory.reportedAt ? (
         <p className="flex items-center gap-2 text-sm text-muted-foreground">
-          <LoaderIcon className="h-4 w-4 animate-spin" />
+          <LoaderIcon className="size-4 shrink-0 animate-spin" />
           Asked {friend}&apos;s app for its list…
         </p>
       ) : null}
@@ -138,11 +140,11 @@ function ChooseStep({
     return (
       <div className="space-y-2">
         <p className="flex items-center gap-2 text-sm">
-          <LoaderIcon className="h-4 w-4 animate-spin" />
+          <LoaderIcon className="size-4 shrink-0 animate-spin" />
           {message}
         </p>
         <p className="text-xs text-muted-foreground">
-          Archive: <code>{job?.objectKey.split("/").pop()}</code>
+          Archive: <code className="break-all">{job?.objectKey.split("/").pop()}</code>
         </p>
       </div>
     )
@@ -171,9 +173,9 @@ function ChooseStep({
       ) : null}
       <ul className="divide-y rounded-md border">
         {state.candidates.map((candidate: RecoveryCandidate) => (
-          <li key={candidate.objectKey} className="flex flex-wrap items-center justify-between gap-3 p-3">
+          <li key={candidate.objectKey} className="flex items-center justify-between gap-3 p-3">
             <div className="min-w-0">
-              <p className="truncate font-mono text-xs">{candidate.objectKey}</p>
+              <p className="truncate font-mono text-xs" title={candidate.objectKey}>{candidate.objectKey}</p>
               <p className="text-xs text-muted-foreground">
                 {candidate.modifiedAt ? format(new Date(candidate.modifiedAt), "PPp") : "Unknown date"}
                 {" · "}
@@ -204,14 +206,16 @@ function PassphraseStep({ busy, onStage }: { busy: boolean; onStage: (passphrase
         Enter the archive passphrase you set on the instance backup. It is needed to open the
         archive; it is not stored anywhere.
       </p>
-      <Label htmlFor="archive-passphrase">Archive passphrase</Label>
-      <Input
-        id="archive-passphrase"
-        type="password"
-        autoComplete="off"
-        value={passphrase}
-        onChange={(event) => setPassphrase(event.target.value)}
-      />
+      <div className="space-y-2">
+        <Label htmlFor="archive-passphrase">Archive passphrase</Label>
+        <Input
+          id="archive-passphrase"
+          type="password"
+          autoComplete="off"
+          value={passphrase}
+          onChange={(event) => setPassphrase(event.target.value)}
+        />
+      </div>
       <LoadingButton
         type="button"
         isLoading={busy}
@@ -254,16 +258,16 @@ function RecoverContent({ state }: { state: RecoveryState }) {
     return (
       <Card>
         <CardHeader>
-          <CardTitle>This instance already has data</CardTitle>
+          <CardTitle className="text-base">This instance already has data</CardTitle>
           <CardDescription>
             Recovery runs only on a fresh LazyBackup install, with no friends or backups
             configured. This instance is not empty, so nothing will be changed here.
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <Link href="/settings?tab=bro" className="text-sm underline underline-offset-4">
-            Go to Settings → Bro Space
-          </Link>
+          <Button variant="outline" size="sm" asChild>
+            <Link href="/settings?tab=bro">Go to Settings → Bro Space</Link>
+          </Button>
         </CardContent>
       </Card>
     )
@@ -296,7 +300,7 @@ function RecoverContent({ state }: { state: RecoveryState }) {
 
   const steps: StepId[] = [1, 2, 3, 4, 5]
   return (
-    <ol className="space-y-4">
+    <ol className="space-y-3">
       {steps.map((id) => {
         const active = id === step
         const done = id < step
@@ -305,7 +309,7 @@ function RecoverContent({ state }: { state: RecoveryState }) {
             <Card className={cn(!active && "opacity-80")}>
               <CardHeader className="flex flex-row items-center gap-3 space-y-0">
                 <StepBadge step={id} active={active} done={done} />
-                <CardTitle className="text-base">
+                <CardTitle className="min-w-0 flex-1 text-base leading-snug">
                   {id}. {STEP_TITLES[id]}
                 </CardTitle>
                 {done ? <Badge variant="success">Done</Badge> : null}

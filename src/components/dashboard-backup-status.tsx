@@ -1,15 +1,15 @@
 "use client"
 
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Progress } from "@/components/ui/progress"
 import { localDayRange } from "@/lib/backup/local-date"
 import { successRate as calcSuccessRate } from "@/lib/backup/success-rate"
 import { formatInTimezone } from "@/lib/cron/format"
 import type { DashboardDaily, DashboardLastSuccess } from "@/lib/hooks/useDashboard"
 import { cn } from "@/lib/utils"
 import { format, formatDistanceToNow } from "date-fns"
-import { CheckCircleIcon, PlayIcon, XCircleIcon } from "lucide-react"
+import { AlertTriangleIcon, CheckCircleIcon, PlayIcon, XCircleIcon } from "lucide-react"
 import Link from "next/link"
 import { useState } from "react"
 
@@ -41,13 +41,11 @@ function DayChart({
 }) {
   const max = Math.max(1, ...daily.map((d) => d.total))
   const hasAny = daily.some((d) => d.total > 0)
-  const tipDate = hoveredDate ?? selectedDate
-  const tipIndex = tipDate ? daily.findIndex((d) => d.date === tipDate) : -1
-  const tip = tipIndex >= 0 ? daily[tipIndex] : null
+  const tip = hoveredDate ? daily.find((d) => d.date === hoveredDate) : null
 
   if (!hasAny) {
     return (
-      <div className="flex h-36 items-center justify-center rounded-lg bg-muted/20">
+      <div className="flex h-28 items-center justify-center rounded-lg bg-muted/20">
         <p className="text-sm text-muted-foreground">No backup runs in the last 30 days</p>
       </div>
     )
@@ -55,90 +53,69 @@ function DayChart({
 
   return (
     <div className="space-y-2">
-      <div className="relative pt-16">
-        {tip ? (
-          <div
-            className="pointer-events-none absolute top-0 z-10 w-max max-w-[16rem] rounded-md border bg-popover px-2.5 py-1.5 text-xs shadow-md"
-            style={
-              tipIndex <= 1
-                ? { left: 0 }
-                : tipIndex >= daily.length - 2
-                  ? { right: 0 }
-                  : {
-                      left: `${((tipIndex + 0.5) / daily.length) * 100}%`,
-                      transform: "translateX(-50%)",
-                    }
-            }
-          >
-            <p className="font-medium">{formatDay(tip.date, "EEE, MMM d")}</p>
-            {tip.total === 0 ? (
-              <p className="text-muted-foreground">No runs</p>
-            ) : (
-              <p className="text-muted-foreground">
-                {tip.success} ok · {tip.failed} failed
-                {tip.running > 0 ? ` · ${tip.running} running` : ""}
-                {tip.success + tip.failed > 0
-                  ? ` · ${calcSuccessRate(tip.success, tip.success + tip.failed)}%`
-                  : ""}
-              </p>
-            )}
-          </div>
-        ) : null}
-        <div className="-mx-1 overflow-x-auto pb-1">
-          <div
-            role="group"
-            aria-label="Daily backup runs"
-            className="flex h-36 min-w-[600px] items-end gap-px sm:min-w-0"
-            onMouseLeave={() => onHover(null)}
-          >
-            {daily.map((day) => {
-              const px = day.total === 0 ? 3 : Math.max(10, Math.round((day.total / max) * 140))
-              const isSelected = selectedDate === day.date
-              const isHovered = hoveredDate === day.date
-              return (
-                <button
-                  key={day.date}
-                  type="button"
-                  aria-pressed={isSelected}
-                  aria-label={`${formatDay(day.date, "MMMM d, yyyy")}: ${day.success} ok, ${day.failed} failed, ${day.running} running`}
-                  onClick={() => onSelect(day.date)}
-                  onMouseEnter={() => onHover(day.date)}
-                  onFocus={() => onHover(day.date)}
-                  onBlur={() => onHover(null)}
-                  className={cn(
-                    "flex min-w-6 flex-1 cursor-pointer touch-manipulation flex-col items-center justify-end rounded-sm py-0.5 outline-none transition-colors",
-                    "hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring/60",
-                    isSelected && "bg-muted",
-                    isHovered && !isSelected && "bg-muted/50"
-                  )}
-                >
-                  <div
-                    aria-hidden="true"
-                    className={cn(
-                      "mx-auto flex w-full max-w-[10px] flex-col justify-end overflow-hidden rounded-t-sm",
-                      isSelected && "ring-2 ring-foreground/80 ring-offset-1 ring-offset-background"
-                    )}
-                    style={{ height: `${px}px` }}
-                  >
-                    {day.failed > 0 && (
-                      <div className="w-full bg-red-500" style={{ flex: day.failed }} />
-                    )}
-                    {day.running > 0 && (
-                      <div className="w-full bg-blue-500" style={{ flex: day.running }} />
-                    )}
-                    {day.success > 0 && (
-                      <div className="w-full bg-emerald-500" style={{ flex: day.success }} />
-                    )}
-                    {day.total === 0 && <div className="w-full flex-1 bg-muted-foreground/25" />}
-                  </div>
-                </button>
-              )
-            })}
-          </div>
-        </div>
+      <div
+        role="group"
+        aria-label="Daily backup runs"
+        className="flex h-28 gap-px sm:h-36"
+        onMouseLeave={() => onHover(null)}
+      >
+        {daily.map((day) => {
+          const isSelected = selectedDate === day.date
+          return (
+            <button
+              key={day.date}
+              type="button"
+              aria-pressed={isSelected}
+              aria-label={`${formatDay(day.date, "MMMM d, yyyy")}: ${day.success} ok, ${day.failed} failed, ${day.running} running`}
+              onClick={() => onSelect(day.date)}
+              onMouseEnter={() => onHover(day.date)}
+              onFocus={() => onHover(day.date)}
+              onBlur={() => onHover(null)}
+              className={cn(
+                "flex min-w-0 flex-1 cursor-pointer touch-manipulation flex-col items-center justify-end rounded-sm outline-none transition-colors",
+                "hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring/60",
+                isSelected && "bg-muted"
+              )}
+            >
+              <div
+                aria-hidden="true"
+                className={cn(
+                  "flex w-full max-w-2 flex-col overflow-hidden rounded-t-sm sm:max-w-2.5",
+                  selectedDate && !isSelected && "opacity-40"
+                )}
+                style={{
+                  height: day.total === 0 ? 3 : `max(10px, ${(day.total / max) * 100}%)`,
+                }}
+              >
+                {day.failed > 0 && (
+                  <div className="w-full bg-red-500" style={{ flex: day.failed }} />
+                )}
+                {day.running > 0 && (
+                  <div className="w-full bg-sky-500" style={{ flex: day.running }} />
+                )}
+                {day.success > 0 && (
+                  <div className="w-full bg-emerald-500" style={{ flex: day.success }} />
+                )}
+                {day.total === 0 && <div className="w-full flex-1 bg-muted-foreground/25" />}
+              </div>
+            </button>
+          )
+        })}
       </div>
-      <div className="flex justify-between text-xs text-muted-foreground">
+      <div className="flex justify-between gap-2 whitespace-nowrap text-xs text-muted-foreground">
         <span>{formatDay(daily[0]?.date ?? "", "MMM d")}</span>
+        {tip ? (
+          <span className="min-w-0 truncate font-medium text-foreground">
+            {formatDay(tip.date, "MMM d")} ·{" "}
+            {tip.total === 0
+              ? "No runs"
+              : `${tip.success} ok · ${tip.failed} failed${tip.running > 0 ? ` · ${tip.running} running` : ""}`}
+          </span>
+        ) : (
+          <span className="min-w-0 truncate">
+            {selectedDate ? "Select it again to show all days" : "Select a day to filter"}
+          </span>
+        )}
         <span>{formatDay(daily[daily.length - 1]?.date ?? "", "MMM d")}</span>
       </div>
     </div>
@@ -189,20 +166,12 @@ export function DashboardBackupStatus({
         rate: statusCounts.success + statusCounts.failed === 0 ? null : successRate,
       }
 
-  const hasChartData = daily.some((d) => d.total > 0)
   const rateTone =
     view.failed === 0
       ? "text-emerald-700 dark:text-emerald-400"
       : view.rate === 0
         ? "text-destructive"
         : "text-amber-700 dark:text-amber-400"
-  const barTone =
-    view.failed === 0
-      ? ""
-      : view.rate === 0
-        ? "[&>[data-slot=progress-indicator]]:bg-destructive"
-        : "[&>[data-slot=progress-indicator]]:bg-amber-500"
-
   const toggleDay = (date: string) => {
     setSelectedDate((prev) => (prev === date ? null : date))
   }
@@ -210,8 +179,19 @@ export function DashboardBackupStatus({
   return (
     <Card className="lg:col-span-3">
       <CardHeader className="pb-2">
-        <CardTitle>
+        <CardTitle className="flex items-center justify-between gap-2">
           <h2 className="text-base font-semibold">Backup status</h2>
+          <Badge
+            variant={
+              overdue ? (overdue.length > 0 ? "warning" : "success") : "muted"
+            }
+          >
+            {overdue
+              ? overdue.length > 0
+                ? `Overdue: ${overdue.length}`
+                : "On schedule"
+              : "Checking schedules…"}
+          </Badge>
         </CardTitle>
         <CardDescription>
           {selected ? (
@@ -236,66 +216,41 @@ export function DashboardBackupStatus({
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
-          <span className="text-muted-foreground">Last success:</span>
-          {lastSuccess ? (
-            <span
-              className="min-w-0 truncate font-medium"
-              title={formatInTimezone(new Date(lastSuccess.startTime), timeZone)}
-            >
-              {lastSuccess.configName} ·{" "}
-              {formatDistanceToNow(new Date(lastSuccess.startTime), { addSuffix: true })}
-            </span>
-          ) : (
-            <span className="font-medium text-muted-foreground">Never</span>
-          )}
-          <Badge
-            variant={
-              overdue ? (overdue.length > 0 ? "warning" : "success") : "muted"
-            }
-          >
-            {overdue
-              ? overdue.length > 0
-                ? `Overdue: ${overdue.length}`
-                : "On schedule"
-              : "Checking schedules…"}
-          </Badge>
-        </div>
-
         {overdue && overdue.length > 0 ? (
-          <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3">
-            <p className="text-sm font-medium text-amber-800 dark:text-amber-300">
-              Needs attention
-            </p>
-            <ul className="mt-1 space-y-1 text-sm">
-              {overdue.slice(0, 3).map((item) => (
-                <li key={item.id}>
-                  <Link
-                    href={`/backups/${item.id}`}
-                    className="text-amber-800 underline-offset-2 hover:underline dark:text-amber-300"
-                  >
-                    {item.name}
-                  </Link>
-                </li>
-              ))}
-            </ul>
-            {overdue.length > 3 ? (
-              <Link
-                href="/backups"
-                className="mt-1 inline-block text-sm text-amber-800 underline-offset-2 hover:underline dark:text-amber-300"
-              >
-                +{overdue.length - 3} more overdue
-              </Link>
-            ) : null}
-          </div>
+          <Alert variant="warning" role="status">
+            <AlertTriangleIcon aria-hidden="true" />
+            <AlertTitle>Needs attention</AlertTitle>
+            <AlertDescription>
+              <ul>
+                {overdue.slice(0, 3).map((item) => (
+                  <li key={item.id}>
+                    <Link
+                      href={`/backups/${item.id}`}
+                      className="inline-block py-0.5 underline underline-offset-2 hover:no-underline"
+                    >
+                      {item.name}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+              {overdue.length > 3 ? (
+                <Link
+                  href="/backups"
+                  className="inline-block py-0.5 underline underline-offset-2 hover:no-underline"
+                >
+                  +{overdue.length - 3} more overdue
+                </Link>
+              ) : null}
+            </AlertDescription>
+          </Alert>
         ) : null}
 
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div>
+        <div className="flex items-end justify-between gap-3">
+          <div className="min-w-0">
             {view.rate == null ? (
               <>
                 <div className="text-4xl font-bold tracking-tight text-muted-foreground">—</div>
-                <div className="text-sm text-muted-foreground">
+                <div className="text-xs text-muted-foreground sm:text-sm">
                   {selected ? "No finished runs this day" : "No finished runs yet"}
                 </div>
               </>
@@ -304,46 +259,43 @@ export function DashboardBackupStatus({
                 <div className={cn("text-4xl font-bold tracking-tight", rateTone)}>
                   {view.rate}%
                 </div>
-                <div className="text-sm text-muted-foreground">
+                <div className="text-xs text-muted-foreground sm:text-sm">
                   Success rate of finished runs
                 </div>
               </>
             )}
           </div>
-          <div className="flex items-center gap-4">
+          <div className="-mr-1.5 flex shrink-0 items-center text-sm tabular-nums sm:gap-2">
             <Link
               href={historyHref(selectedDate, "running")}
-              className="flex items-center gap-1.5 rounded-md transition-opacity hover:opacity-80"
+              className="flex h-9 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-accent"
               title={selected ? "Running this day" : "View running backups"}
             >
-              <PlayIcon aria-hidden="true" className="h-4 w-4 text-blue-500" />
-              <span className="font-medium text-blue-700 dark:text-blue-400">
+              <PlayIcon aria-hidden="true" className="size-4 text-sky-600 dark:text-sky-400" />
+              <span className="font-medium text-sky-700 dark:text-sky-400">
                 {view.running}
               </span>
             </Link>
             <Link
               href={historyHref(selectedDate, "success")}
-              className="flex items-center gap-1.5 rounded-md transition-opacity hover:opacity-80"
+              className="flex h-9 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-accent"
               title={selected ? "Successful this day" : "View successful backups"}
             >
-              <CheckCircleIcon aria-hidden="true" className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+              <CheckCircleIcon aria-hidden="true" className="size-4 text-emerald-600 dark:text-emerald-400" />
               <span className="font-medium text-emerald-700 dark:text-emerald-400">
                 {view.success}
               </span>
             </Link>
             <Link
               href={historyHref(selectedDate, "failed")}
-              className="flex items-center gap-1.5 rounded-md transition-opacity hover:opacity-80"
+              className="flex h-9 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-accent"
               title={selected ? "Failed this day" : "View failed backups"}
             >
-              <XCircleIcon aria-hidden="true" className="h-4 w-4 text-red-600 dark:text-red-400" />
+              <XCircleIcon aria-hidden="true" className="size-4 text-red-600 dark:text-red-400" />
               <span className="font-medium text-destructive">{view.failed}</span>
             </Link>
           </div>
         </div>
-        {view.rate != null ? (
-          <Progress value={view.rate} className={cn("h-2", barTone)} />
-        ) : null}
         <DayChart
           daily={daily}
           selectedDate={selectedDate}
@@ -351,21 +303,24 @@ export function DashboardBackupStatus({
           onSelect={toggleDay}
           onHover={setHoveredDate}
         />
-        <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-          {hasChartData ? (
-            <p className="text-muted-foreground">
-              {hoveredDate
-                ? "Tap or click the bar to filter this card"
-                : selected
-                  ? "Tap the selected bar again to show all days"
-                  : "Tap or hover a day for counts · tap to filter"}
-            </p>
-          ) : (
-            <span />
-          )}
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-sm">
+          <p className="min-w-0 break-words">
+            <span className="text-muted-foreground">Last success:</span>{" "}
+            {lastSuccess ? (
+              <span
+                className="font-medium"
+                title={formatInTimezone(new Date(lastSuccess.startTime), timeZone)}
+              >
+                {lastSuccess.configName} ·{" "}
+                {formatDistanceToNow(new Date(lastSuccess.startTime), { addSuffix: true })}
+              </span>
+            ) : (
+              <span className="font-medium text-muted-foreground">Never</span>
+            )}
+          </p>
           <Link
             href={historyHref(selectedDate)}
-            className="text-blue-700 hover:underline dark:text-blue-400"
+            className="py-1 text-blue-700 hover:underline dark:text-blue-400"
           >
             {selected
               ? `View ${formatDay(selected.date, "MMM d")} in history`

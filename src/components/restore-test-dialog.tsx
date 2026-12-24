@@ -87,8 +87,8 @@ function ResultBody({ result }: { result: RestoreTestResultPayload }) {
   if (result.status === "unavailable") {
     return (
       <div className="min-w-0 space-y-2">
-        <Alert className="border-amber-500/40 bg-amber-500/10">
-          <AlertTriangleIcon className="text-amber-600 dark:text-amber-400" aria-hidden />
+        <Alert variant="warning">
+          <AlertTriangleIcon aria-hidden />
           <AlertTitle>Could not run the restore test here</AlertTitle>
           <AlertDescription className="break-words">
             {result.unavailableReason || result.summary}
@@ -125,8 +125,8 @@ function ResultBody({ result }: { result: RestoreTestResultPayload }) {
   }
   return (
     <div className="min-w-0 space-y-2">
-      <Alert className="border-emerald-500/40 bg-emerald-500/10">
-        <CheckCircle2Icon className="text-emerald-600 dark:text-emerald-400" aria-hidden />
+      <Alert variant="success">
+        <CheckCircle2Icon aria-hidden />
         <AlertTitle>Restore test passed</AlertTitle>
         <AlertDescription className="break-words">{result.summary}</AlertDescription>
       </Alert>
@@ -359,17 +359,19 @@ export function RestoreTestButton({
                         </Badge>
                       ) : null}
                       {detail ? (
-                        <>
-                          <span>{describeVerifyKind(detail.kind, detail.readData)}</span>
-                          <span>· {formatRunTime(detail.endTime ?? detail.startTime)}</span>
-                          <span>· triggered by {formatVerifyTrigger(detail.triggeredBy)}</span>
-                        </>
+                        <span>
+                          {describeVerifyKind(detail.kind, detail.readData)}
+                          {" · "}
+                          {formatRunTime(detail.endTime ?? detail.startTime)}
+                          {" · triggered by "}
+                          {formatVerifyTrigger(detail.triggeredBy)}
+                        </span>
                       ) : null}
                     </div>
                     <ResultBody result={result} />
                     {detail?.logOutput?.trim() ? (
                       <details className="min-w-0 text-xs text-muted-foreground">
-                        <summary className="cursor-pointer select-none">Show log</summary>
+                        <summary className="cursor-pointer select-none py-1">Show log</summary>
                         <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded border bg-muted p-2 font-mono text-xs text-foreground">
                           {detail.logOutput}
                         </pre>

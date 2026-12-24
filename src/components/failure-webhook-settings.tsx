@@ -1,5 +1,6 @@
 "use client"
 
+import { NativeSelect } from "@/components/ui/select"
 import { LoadingButton } from "@/components/ui/loading-button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -125,7 +126,7 @@ export function FailureWebhookSettings({ settings }: Props) {
               aria-pressed={activePreset?.id === preset.id}
               onClick={() => applyPreset(preset)}
               className={cn(
-                "rounded-md border bg-background px-2.5 py-1 text-xs font-medium hover:bg-accent hover:text-accent-foreground",
+                "h-7 rounded-md border bg-background px-2.5 text-xs font-medium outline-none hover:bg-accent hover:text-accent-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 max-md:h-9 max-md:px-3",
                 activePreset?.id === preset.id && "border-primary bg-primary/10"
               )}
             >
@@ -152,16 +153,16 @@ export function FailureWebhookSettings({ settings }: Props) {
       <div className="grid gap-4 sm:grid-cols-[7rem_1fr]">
         <div>
           <Label htmlFor="failureWebhookMethod">Method</Label>
-          <select
+          <NativeSelect
             id="failureWebhookMethod"
             value={method}
             onChange={(e) => setMethod(e.target.value as WebhookHttpMethod)}
-            className="mt-1 flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+            className="mt-2"
           >
             <option value="POST">POST</option>
             <option value="GET">GET</option>
             <option value="PUT">PUT</option>
-          </select>
+          </NativeSelect>
         </div>
         <div>
           <Label htmlFor="failureWebhookUrlInput">URL</Label>
@@ -171,7 +172,7 @@ export function FailureWebhookSettings({ settings }: Props) {
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             placeholder="https://hooks.example.com/… or Kuma push URL"
-            className="mt-1"
+            className="mt-2"
           />
         </div>
       </div>
@@ -183,9 +184,9 @@ export function FailureWebhookSettings({ settings }: Props) {
           value={headers}
           onChange={(e) => setHeaders(e.target.value)}
           placeholder={"Content-Type: application/json\nAuthorization: Bearer …"}
-          className="mt-1 min-h-[88px] font-mono text-xs"
+          className="mt-2 min-h-[88px] font-mono text-xs"
         />
-        <p className="mt-1 text-xs text-muted-foreground">
+        <p className="mt-1.5 text-xs text-muted-foreground">
           One <code>Name: value</code> per line, or a JSON object. Tags work in values.
         </p>
       </div>
@@ -197,10 +198,10 @@ export function FailureWebhookSettings({ settings }: Props) {
           value={body}
           onChange={(e) => setBody(e.target.value)}
           placeholder='Leave empty for default JSON, or e.g. {"content":"{{backupName}}: {{errorMessage}}"}'
-          className="mt-1 min-h-[120px] font-mono text-xs"
+          className="mt-2 min-h-[120px] font-mono text-xs"
           disabled={method === "GET"}
         />
-        <p className="mt-1 text-xs text-muted-foreground">
+        <p className="mt-1.5 text-xs text-muted-foreground">
           {method === "GET"
             ? "GET requests have no body — put tags in the URL query string instead."
             : "Empty body sends the default backup.failed / backup.overdue / backup.verify_failed / backup.restore_test_failed JSON. HTTPS required (http allowed for localhost/LAN)."}
@@ -209,12 +210,14 @@ export function FailureWebhookSettings({ settings }: Props) {
 
       <div className="rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
         <p className="font-medium text-foreground">Available tags</p>
-        <p className="mt-1 break-all">
-          {WEBHOOK_TAG_KEYS.map((t) => `{{${t}}}`).join(" · ")}
+        <p className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
+          {WEBHOOK_TAG_KEYS.map((t) => (
+            <span key={t}>{`{{${t}}}`}</span>
+          ))}
         </p>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <LoadingButton
           type="button"
           onClick={requestSave}
@@ -225,8 +228,8 @@ export function FailureWebhookSettings({ settings }: Props) {
           Save webhook settings
         </LoadingButton>
         <LoadingButton
+          type="button"
           variant="outline"
-          size="sm"
           onClick={() => void handleTest()}
           isLoading={testLoading}
           loadingText="Sending…"

@@ -54,7 +54,7 @@ export function ResourceEditLayout({
   children: ReactNode
 }) {
   return (
-    <div className="mx-auto w-full max-w-4xl space-y-6">
+    <div className="mx-auto w-full max-w-4xl space-y-4 sm:space-y-6">
       <ResourcePageHeader
         backHref={backHref}
         backLabel={backLabel}
@@ -90,7 +90,7 @@ export function ResourceDetailLayout({
   children?: ReactNode
 }) {
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 sm:space-y-6">
       {hideHeader ? null : (
         <ResourcePageHeader backHref={backHref} backLabel={backLabel} title={title} />
       )}

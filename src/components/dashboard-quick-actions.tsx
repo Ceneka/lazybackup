@@ -46,11 +46,11 @@ function ResourceCard({
   children: ReactNode
 }) {
   return (
-    <Card className="gap-4 py-5">
+    <Card className="gap-2 sm:gap-3">
       <CardHeader className="pb-0">
         <div className="flex items-center justify-between gap-2">
           <CardTitle className="flex items-center gap-2">
-            <Icon aria-hidden="true" className="h-5 w-5 text-muted-foreground" />
+            <Icon aria-hidden="true" className="size-4 text-muted-foreground" />
             <h2 className="text-base font-semibold">{title}</h2>
           </CardTitle>
           <Button variant="outline" size="sm" asChild>
@@ -61,7 +61,7 @@ function ResourceCard({
           </Button>
         </div>
       </CardHeader>
-      <CardContent>
+      <CardContent className="flex flex-1 flex-col">
         {empty ? (
           <p className="py-4 text-center text-sm text-muted-foreground">
             Nothing here yet.{" "}
@@ -74,9 +74,9 @@ function ResourceCard({
             </Link>
           </p>
         ) : (
-          <div className="space-y-1">{children}</div>
+          <div className="divide-y">{children}</div>
         )}
-        <div className="mt-4 flex items-center justify-between gap-2 text-sm">
+        <div className="mt-auto flex items-center justify-between gap-2 pt-3 text-sm">
           <span className="text-xs text-muted-foreground">
             {itemCount > COMPACT_LIST_LIMIT
               ? `Showing ${COMPACT_LIST_LIMIT} of ${itemCount}`
@@ -84,7 +84,7 @@ function ResourceCard({
           </span>
           <Link
             href={href}
-            className="text-blue-700 hover:underline dark:text-blue-400"
+            className="py-1 text-blue-700 hover:underline dark:text-blue-400"
           >
             {empty ? "Open" : "Manage"}
           </Link>
@@ -109,7 +109,7 @@ export function DashboardQuickActions({
   const deleteBackup = useDeleteBackup()
 
   return (
-    <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
+    <div className="grid grid-cols-1 gap-4 sm:gap-6 md:grid-cols-2 lg:grid-cols-3">
       <ResourceCard
         title="Servers"
         href="/connections?tab=servers"
@@ -123,9 +123,9 @@ export function DashboardQuickActions({
         {servers.slice(0, COMPACT_LIST_LIMIT).map((server) => (
           <div
             key={server.id}
-            className="flex items-center justify-between gap-2 rounded-md p-2 hover:bg-accent/50"
+            className="-mx-2 flex items-center justify-between gap-2 px-2 py-2 hover:bg-accent/50"
           >
-            <Link href={`/servers/${server.id}`} className="min-w-0">
+            <Link href={`/servers/${server.id}`} className="min-w-0 flex-1 text-sm">
               <div className="truncate font-medium">{server.name}</div>
               <div className="truncate text-xs text-muted-foreground">
                 {server.host}:{server.port}
@@ -160,9 +160,9 @@ export function DashboardQuickActions({
         {s3Profiles.slice(0, COMPACT_LIST_LIMIT).map((profile) => (
           <div
             key={profile.id}
-            className="flex items-center justify-between gap-2 rounded-md p-2 hover:bg-accent/50"
+            className="-mx-2 flex items-center justify-between gap-2 px-2 py-2 hover:bg-accent/50"
           >
-            <Link href={`/s3-profiles/${profile.id}`} className="min-w-0">
+            <Link href={`/s3-profiles/${profile.id}`} className="min-w-0 flex-1 text-sm">
               <div className="truncate font-medium">{profile.name}</div>
               <div className="truncate text-xs text-muted-foreground">{profile.bucket}</div>
             </Link>
@@ -195,15 +195,17 @@ export function DashboardQuickActions({
         {backups.slice(0, COMPACT_LIST_LIMIT).map((backup) => (
           <div
             key={backup.id}
-            className="flex items-center justify-between gap-2 rounded-md p-2 hover:bg-accent/50"
+            className="-mx-2 flex items-center justify-between gap-2 px-2 py-2 hover:bg-accent/50"
           >
-            <Link href={`/backups/${backup.id}`} className="min-w-0">
+            <Link href={`/backups/${backup.id}`} className="min-w-0 flex-1 text-sm">
               <div className="truncate font-medium">{backup.name}</div>
-              <div className="mt-1 text-xs text-muted-foreground">
+              <div className="text-xs text-muted-foreground">
                 {backup.enabled ? (
                   "Active"
                 ) : (
-                  <Badge variant="muted">Disabled</Badge>
+                  <Badge variant="muted" className="px-2 py-0">
+                    Disabled
+                  </Badge>
                 )}
               </div>
             </Link>

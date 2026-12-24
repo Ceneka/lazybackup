@@ -7,6 +7,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card"
+import { NativeSelect } from "@/components/ui/select"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { LoadingButton } from "@/components/ui/loading-button"
@@ -168,11 +169,11 @@ export function GeneralSection() {
         <CardContent className="space-y-4">
           <div>
             <Label htmlFor="timezone">Timezone</Label>
-            <select
+            <NativeSelect
               id="timezone"
               value={localTimezone}
               onChange={(e) => setLocalTimezone(e.target.value)}
-              className="mt-1 flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+              className="mt-2"
             >
               <optgroup label="Common">
                 {timezoneOptions.preferred.map((tz) => (
@@ -188,14 +189,14 @@ export function GeneralSection() {
                   </option>
                 ))}
               </optgroup>
-            </select>
-            <p className="mt-1 text-sm text-muted-foreground">
+            </NativeSelect>
+            <p className="mt-1.5 text-xs text-muted-foreground">
               Cron schedules (e.g. <code>0 0 * * *</code> = midnight) use this
               timezone, independent of the host clock.
             </p>
             {timePreview ? (
               <p
-                className="mt-1 text-xs text-muted-foreground"
+                className="mt-1.5 text-xs text-muted-foreground"
                 aria-live="polite"
               >
                 Current time in this zone:{" "}
@@ -222,11 +223,11 @@ export function GeneralSection() {
                 <Label htmlFor="runMissedBackupsAfterStartup">
                   Run missed backups after startup
                 </Label>
-                <p className="mt-1 text-sm text-muted-foreground">
+                <p className="mt-1.5 text-xs text-muted-foreground">
                   After a restart, replay each backup that missed a scheduled
                   time while the app was down, one at a time.
                 </p>
-                <p className="mt-1 text-xs text-muted-foreground">
+                <p className="mt-1.5 text-xs text-muted-foreground">
                   Off: missed runs wait for the next scheduled time.
                 </p>
               </div>
@@ -251,14 +252,14 @@ export function GeneralSection() {
                 max={MAX_MAX_CONCURRENT_RUNS}
                 value={localMaxConcurrentRuns}
                 onChange={(e) => setLocalMaxConcurrentRuns(e.target.value)}
-                className="mt-1 sm:w-32"
+                className="mt-2 sm:w-32"
               />
-              <p className="mt-1 text-sm text-muted-foreground">
+              <p className="mt-1.5 text-xs text-muted-foreground">
                 Scheduled, catch-up and retry runs share a global queue (
                 {MIN_MAX_CONCURRENT_RUNS}–{MAX_MAX_CONCURRENT_RUNS}, default{" "}
                 {DEFAULT_MAX_CONCURRENT_RUNS}). Extra runs wait for a free slot.
               </p>
-              <p className="mt-1 text-xs text-muted-foreground">
+              <p className="mt-1.5 text-xs text-muted-foreground">
                 Run now is never queued, but it occupies a slot while it runs.
               </p>
             </div>
@@ -274,14 +275,14 @@ export function GeneralSection() {
                 max={MAX_SCHEDULED_RUN_RETRIES}
                 value={localScheduledRunRetries}
                 onChange={(e) => setLocalScheduledRunRetries(e.target.value)}
-                className="mt-1 sm:w-32"
+                className="mt-2 sm:w-32"
               />
-              <p className="mt-1 text-sm text-muted-foreground">
+              <p className="mt-1.5 text-xs text-muted-foreground">
                 Automatic retries ({MIN_SCHEDULED_RUN_RETRIES}–
                 {MAX_SCHEDULED_RUN_RETRIES}, default{" "}
                 {DEFAULT_SCHEDULED_RUN_RETRIES}) after 5, 15 and 45 minutes.
               </p>
-              <p className="mt-1 text-xs text-muted-foreground">
+              <p className="mt-1.5 text-xs text-muted-foreground">
                 Cancelled runs, disabled backups and configuration errors are
                 not retried. Pending retries resume after a restart.
               </p>

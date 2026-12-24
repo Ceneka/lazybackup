@@ -1,5 +1,6 @@
 "use client"
 
+import { NativeSelect } from "@/components/ui/select"
 import { LoadingButton } from "@/components/ui/loading-button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -108,8 +109,7 @@ export function SuccessPingSettings({ settings }: Props) {
   return (
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">
-        Ping Healthchecks.io, Uptime Kuma, or any URL when a backup succeeds. Use{" "}
-        <code className="text-xs">{"{{tags}}"}</code> in the URL, headers, or body. Empty URL
+        Use <code className="text-xs">{"{{tags}}"}</code> in the URL, headers, or body. Empty URL
         disables pings. Changes are not saved until you click{" "}
         <strong>Save success ping</strong>.
       </p>
@@ -124,7 +124,7 @@ export function SuccessPingSettings({ settings }: Props) {
               aria-pressed={activePreset?.id === preset.id}
               onClick={() => applyPreset(preset)}
               className={cn(
-                "rounded-md border bg-background px-2.5 py-1 text-xs font-medium hover:bg-accent hover:text-accent-foreground",
+                "h-7 rounded-md border bg-background px-2.5 text-xs font-medium outline-none hover:bg-accent hover:text-accent-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 max-md:h-9 max-md:px-3",
                 activePreset?.id === preset.id && "border-primary bg-primary/10"
               )}
             >
@@ -151,16 +151,16 @@ export function SuccessPingSettings({ settings }: Props) {
       <div className="grid gap-4 sm:grid-cols-[7rem_1fr]">
         <div>
           <Label htmlFor="successPingMethod">Method</Label>
-          <select
+          <NativeSelect
             id="successPingMethod"
             value={method}
             onChange={(e) => setMethod(e.target.value as WebhookHttpMethod)}
-            className="mt-1 flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+            className="mt-2"
           >
             <option value="GET">GET</option>
             <option value="POST">POST</option>
             <option value="PUT">PUT</option>
-          </select>
+          </NativeSelect>
         </div>
         <div>
           <Label htmlFor="successPingUrlInput">URL</Label>
@@ -170,7 +170,7 @@ export function SuccessPingSettings({ settings }: Props) {
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             placeholder="https://hc-ping.com/… or Kuma push URL"
-            className="mt-1"
+            className="mt-2"
           />
         </div>
       </div>
@@ -182,9 +182,9 @@ export function SuccessPingSettings({ settings }: Props) {
           value={headers}
           onChange={(e) => setHeaders(e.target.value)}
           placeholder={"Authorization: Bearer …"}
-          className="mt-1 min-h-[72px] font-mono text-xs"
+          className="mt-2 min-h-[72px] font-mono text-xs"
         />
-        <p className="mt-1 text-xs text-muted-foreground">
+        <p className="mt-1.5 text-xs text-muted-foreground">
           One <code>Name: value</code> per line, or a JSON object. Optional for most ping URLs.
         </p>
       </div>
@@ -196,10 +196,10 @@ export function SuccessPingSettings({ settings }: Props) {
           value={body}
           onChange={(e) => setBody(e.target.value)}
           placeholder='Leave empty for default JSON (POST/PUT), or custom {{tags}}'
-          className="mt-1 min-h-[100px] font-mono text-xs"
+          className="mt-2 min-h-[100px] font-mono text-xs"
           disabled={method === "GET"}
         />
-        <p className="mt-1 text-xs text-muted-foreground">
+        <p className="mt-1.5 text-xs text-muted-foreground">
           {method === "GET"
             ? "GET requests have no body — Healthchecks and Kuma usually need only the URL."
             : "Empty body sends the default backup.succeeded JSON. HTTPS required (http allowed for localhost/LAN)."}
@@ -208,12 +208,14 @@ export function SuccessPingSettings({ settings }: Props) {
 
       <div className="rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
         <p className="font-medium text-foreground">Available tags</p>
-        <p className="mt-1 break-all">
-          {SUCCESS_PING_TAG_KEYS.map((t) => `{{${t}}}`).join(" · ")}
+        <p className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
+          {SUCCESS_PING_TAG_KEYS.map((t) => (
+            <span key={t}>{`{{${t}}}`}</span>
+          ))}
         </p>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <LoadingButton
           type="button"
           onClick={requestSave}
@@ -224,8 +226,8 @@ export function SuccessPingSettings({ settings }: Props) {
           Save success ping
         </LoadingButton>
         <LoadingButton
+          type="button"
           variant="outline"
-          size="sm"
           onClick={() => void handleTest()}
           isLoading={testLoading}
           loadingText="Sending…"

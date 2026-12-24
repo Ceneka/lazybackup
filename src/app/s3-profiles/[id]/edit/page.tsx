@@ -2,6 +2,7 @@
 
 import { ResourceEditLayout } from "@/components/resource-detail-layout"
 import { S3ProfileForm } from "@/components/s3-profile-form"
+import { Button } from "@/components/ui/button"
 import { DataState } from "@/components/ui/data-state"
 import { ApiError, readApiError } from "@/lib/api/client-error"
 import { s3ProfileKeys, useS3Profile, type S3ProfileInput } from "@/lib/hooks/useS3Profiles"
@@ -72,12 +73,9 @@ export default function EditS3ProfilePage() {
         emptyMessage="S3 profile not found"
         emptyDescription="The profile you're trying to edit doesn't exist or has been deleted."
         emptyAction={
-          <Link
-            href="/connections?tab=s3"
-            className="inline-flex h-10 items-center justify-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
-          >
-            Back to S3 profiles
-          </Link>
+          <Button asChild>
+            <Link href="/connections?tab=s3">Back to S3 profiles</Link>
+          </Button>
         }
         onRetry={() => void profileQuery.refetch()}
         isRetrying={profileQuery.isFetching}

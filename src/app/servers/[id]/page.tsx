@@ -71,8 +71,8 @@ export default function ServerPage() {
     <QueryState
       query={query}
       dataLabel="server"
-      errorIcon={<ServerIcon className="h-12 w-12 text-red-500" />}
-      emptyIcon={<ServerIcon className="h-12 w-12 text-muted-foreground" />}
+      errorIcon={<ServerIcon className="h-12 w-12 text-destructive" />}
+      emptyIcon={<ServerIcon className="size-8 text-muted-foreground" />}
       emptyMessage="Server not found"
       isDataEmpty={(data) => !data}
     >
@@ -91,26 +91,26 @@ export default function ServerPage() {
                 <DetailField label="Authentication">
                   {query.data.authType === "key" ? "Key" : "Password"}
                 </DetailField>
-                <DetailField label="Credential">
+                <DetailField label="Credential" wide>
                   {query.data.authType === "password" ? (
-                    <span className="text-sm text-amber-700 dark:text-amber-300">
+                    <span className="text-amber-700 dark:text-amber-300">
                       Password stored — backups that move files need an SSH key
                     </span>
                   ) : query.data.sshKey?.name ? (
                     <Link
                       href="/settings?tab=ssh-keys"
-                      className="text-base underline underline-offset-2 hover:no-underline"
+                      className="underline underline-offset-2 hover:no-underline"
                     >
                       Key: {query.data.sshKey.name}
                     </Link>
                   ) : query.data.systemKeyPath ? (
-                    <span className="break-all font-mono text-sm">
+                    <span className="break-all font-mono text-[13px]">
                       System key: {query.data.systemKeyPath}
                     </span>
                   ) : query.data.hasPrivateKey ? (
-                    <span className="text-base">Inline private key stored</span>
+                    <span>Inline private key stored</span>
                   ) : (
-                    <span className="text-sm text-destructive">
+                    <span className="text-destructive">
                       Key missing — edit the server to select one
                     </span>
                   )}

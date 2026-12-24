@@ -43,7 +43,7 @@ export function LiveLogPanel({
             el.scrollHeight - el.scrollTop - el.clientHeight < 32
         }}
         className={cn(
-          "overflow-auto whitespace-pre-wrap break-words rounded border bg-muted p-3 font-mono text-xs",
+          "overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/50 p-3 font-mono text-xs",
           maxHeightClassName
         )}
       >

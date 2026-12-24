@@ -10,7 +10,7 @@ import type { ComponentProps, ReactNode } from "react"
  * stays short enough on phones to leave the details in view.
  */
 export const detailActionClassName =
-  "flex h-auto min-h-11 w-full cursor-pointer items-center justify-start gap-2.5 whitespace-normal rounded-md border border-transparent px-3 py-2 text-left text-sm font-medium leading-tight shadow-none transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&_svg]:size-4 [&_svg]:shrink-0"
+  "flex h-auto min-h-11 w-full cursor-pointer items-center justify-start gap-2 whitespace-normal rounded-md border border-transparent px-2.5 py-2 text-left text-sm font-medium leading-tight shadow-none transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&_svg]:size-4 [&_svg]:shrink-0"
 
 export const detailActionPrimaryClassName = cn(
   detailActionClassName,

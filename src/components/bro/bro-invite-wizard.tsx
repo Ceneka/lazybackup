@@ -512,7 +512,7 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
           {step === STEP_ADDRESS ? (
             <div className="space-y-4">
               <div>
-                <h3 className="font-medium">Where can your friend find you?</h3>
+                <h3 className="text-base font-semibold">Where can your friend find you?</h3>
                 <p className="text-sm text-muted-foreground">
                   Pick the address your friend’s LazyBro app will use. It must be
                   reachable from their computer.
@@ -526,10 +526,10 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
               ) : null}
 
               {addresses.isError ? (
-                <Alert className="border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                <Alert variant="warning">
                   <InfoIcon className="h-4 w-4" />
                   <AlertTitle>Couldn’t detect addresses automatically</AlertTitle>
-                  <AlertDescription className="text-amber-900/80 dark:text-amber-200/80">
+                  <AlertDescription>
                     Enter an address below — public, Tailscale, or an allowed
                     home-network address.
                   </AlertDescription>
@@ -612,8 +612,8 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
                   </span>
                   <span className="min-w-0 space-y-0.5">
                     <span className="flex items-center gap-2">
-                      <span className="font-medium">Enter an address</span>
-                      <MonitorIcon className="h-3.5 w-3.5 text-muted-foreground" />
+                      <MonitorIcon className="h-4 w-4 text-muted-foreground" />
+                      <span className="text-sm font-medium">Enter an address</span>
                     </span>
                     <span className="block text-xs text-muted-foreground">
                       Public HTTPS, a Tailscale name, or an allowed home-network
@@ -638,10 +638,10 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
               ) : null}
 
               {sameNetworkBlocked ? (
-                <Alert className="border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                <Alert variant="warning">
                   <AlertTriangleIcon className="h-4 w-4" />
                   <AlertTitle>Home-network addresses are blocked here</AlertTitle>
-                  <AlertDescription className="text-amber-900/80 dark:text-amber-200/80">
+                  <AlertDescription>
                     Set <code>ALLOW_PRIVATE_PEER_URLS=true</code> on this
                     LazyBackup host and restart, or pick Tailscale or a public
                     address.
@@ -650,10 +650,10 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
               ) : null}
 
               {addressIssue ? (
-                <Alert className="border-destructive/30 bg-destructive/5 text-destructive">
+                <Alert variant="destructive">
                   <AlertTriangleIcon className="h-4 w-4" />
                   <AlertTitle>That address won’t work</AlertTitle>
-                  <AlertDescription className="text-destructive/90">
+                  <AlertDescription>
                     {addressIssue}
                   </AlertDescription>
                 </Alert>
@@ -703,14 +703,14 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
           {step === STEP_FRIEND ? (
             <div className="space-y-5">
               <div>
-                <h3 className="font-medium">Who are you inviting?</h3>
+                <h3 className="text-base font-semibold">Who are you inviting?</h3>
                 <p className="text-sm text-muted-foreground">
                   Your friend installs LazyBro, pastes the invite, and picks a
                   folder.
                 </p>
               </div>
 
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 <Label htmlFor="bro-friend-name">Friend’s name</Label>
                 <Input
                   id="bro-friend-name"
@@ -753,7 +753,7 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
                           setFriendError(null)
                         }}
                         className={cn(
-                          "rounded-full border px-3 py-1.5 text-sm transition-colors",
+                          "min-h-9 rounded-full border px-3 text-sm outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50",
                           active
                             ? "border-primary bg-primary text-primary-foreground"
                             : "hover:bg-muted"
@@ -776,7 +776,7 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
                         setFriendError(null)
                       }}
                       className={cn(
-                        "rounded-full border px-3 py-1.5 text-sm transition-colors",
+                        "min-h-9 rounded-full border px-3 text-sm outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50",
                         quotaMode === "preset" && quotaGb === suggestedGb
                           ? "border-primary bg-primary text-primary-foreground"
                           : "border-dashed hover:bg-muted"
@@ -796,7 +796,7 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
                       setFriendError(null)
                     }}
                     className={cn(
-                      "rounded-full border px-3 py-1.5 text-sm transition-colors",
+                      "min-h-9 rounded-full border px-3 text-sm outline-none transition-colors focus-visible:ring-[3px] focus-visible:ring-ring/50",
                       quotaMode === "custom"
                         ? "border-primary bg-primary text-primary-foreground"
                         : "hover:bg-muted"
@@ -843,7 +843,7 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
                 </p>
               </div>
 
-              <div className="space-y-1.5 border-t pt-4">
+              <div className="space-y-2 border-t pt-4">
                 <Label htmlFor="bro-owner-name">
                   Your name (shown to {friendName.trim() || "your friend"})
                 </Label>
@@ -864,7 +864,7 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
           {step === STEP_SEND && created ? (
             <div className="space-y-4">
               <div>
-                <h3 className="font-medium">Send this to {friendDisplayName}</h3>
+                <h3 className="text-base font-semibold">Send this to {friendDisplayName}</h3>
                 <p className="text-sm text-muted-foreground">
                   Copy the whole message into a chat. It includes the invite and
                   the download link.
@@ -872,7 +872,7 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
               </div>
 
               <div className="rounded-lg border bg-muted/40 p-3">
-                <pre className="whitespace-pre-wrap break-all font-sans text-sm leading-relaxed">
+                <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] font-sans text-sm leading-relaxed">
                   {inviteMessage}
                 </pre>
               </div>
@@ -920,10 +920,10 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
               </div>
 
               {createdExpiry?.expired ? (
-                <Alert className="border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                <Alert variant="warning">
                   <AlertTriangleIcon className="h-4 w-4" />
                   <AlertTitle>This invite expired</AlertTitle>
-                  <AlertDescription className="text-amber-900/80 dark:text-amber-200/80">
+                  <AlertDescription>
                     Invites last 3 days. Create a new one and send it to{" "}
                     {friendDisplayName}.
                   </AlertDescription>
@@ -973,7 +973,7 @@ export function BroInviteWizard({ open, onOpenChange }: BroInviteWizardProps) {
 
           {step === STEP_DONE ? (
             <div className="flex flex-col items-center gap-3 py-4 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
                 <CheckCircle2Icon className="h-6 w-6" />
               </div>
               <h3 className="text-lg font-semibold">
@@ -1025,7 +1025,7 @@ function AddressOption({
         selected
           ? "border-primary ring-1 ring-primary"
           : "hover:bg-muted/40",
-        (loopback || publicHttp) && "border-destructive/40 bg-destructive/5"
+        (loopback || publicHttp) && !selected && "border-destructive/30"
       )}
     >
       <input
@@ -1045,22 +1045,13 @@ function AddressOption({
       </span>
       <span className="min-w-0 flex-1 space-y-1">
         <span className="flex flex-wrap items-center gap-2">
-          <Icon className="h-3.5 w-3.5 text-muted-foreground" />
-          <span className="font-medium">{reachLabel(candidate.reach)}</span>
-          <span
-            className={cn(
-              "inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-normal",
-              loopback || publicHttp
-                ? "border-transparent bg-destructive text-white"
-                : "border-transparent bg-secondary text-secondary-foreground"
-            )}
-          >
+          <Icon className="h-4 w-4 text-muted-foreground" />
+          <span className="text-sm font-medium">{reachLabel(candidate.reach)}</span>
+          <Badge variant={loopback || publicHttp ? "destructive" : "muted"}>
             {publicHttp ? "Needs HTTPS" : reachBadge(candidate.reach)}
-          </span>
+          </Badge>
           {candidate.kind === "saved" ? (
-            <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-normal">
-              Saved
-            </span>
+            <Badge variant="outline">Saved</Badge>
           ) : null}
         </span>
         <code className="block break-all text-xs text-muted-foreground">

@@ -2,7 +2,6 @@
 
 import { useState } from "react"
 import { toast } from "sonner"
-import { LockIcon } from "lucide-react"
 import { AuditLogPanel } from "@/components/audit-log-panel"
 import { ConfirmActionDialog } from "@/components/settings/confirm-action-dialog"
 import { PasskeySettingsPanel } from "@/components/passkey-settings-panel"
@@ -97,10 +96,7 @@ export function SecuritySection() {
     <div className="space-y-6">
       <Card id="app-password" className="w-full scroll-mt-24">
         <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <LockIcon className="h-5 w-5" />
-            App password
-          </CardTitle>
+          <CardTitle>App password</CardTitle>
           <CardDescription>
             Optional lock for the whole dashboard and APIs. Scheduled backups
             are unaffected.
@@ -192,13 +188,13 @@ export function SecuritySection() {
                 <label className="flex cursor-pointer items-start gap-2 text-sm">
                   <input
                     type="checkbox"
-                    className="mt-1"
+                    className="mt-0.5 size-4 shrink-0 accent-primary"
                     checked={revokeTokensOnChange}
                     onChange={(e) => setRevokeTokensOnChange(e.target.checked)}
                   />
                   <span>
                     <span className="font-medium">Revoke all API tokens</span>
-                    <span className="block text-muted-foreground">
+                    <span className="mt-0.5 block text-xs text-muted-foreground">
                       Use this if the old password may have leaked. Agents using
                       existing tokens lose access immediately.
                     </span>
@@ -219,8 +215,8 @@ export function SecuritySection() {
                 </LoadingButton>
               </div>
 
-              <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3">
-                <p className="text-sm font-medium text-destructive">
+              <div className="space-y-2 border-t pt-4">
+                <p className="text-sm font-medium">
                   Remove password protection
                 </p>
                 <p className="text-sm text-muted-foreground">
@@ -243,8 +239,9 @@ export function SecuritySection() {
                 >
                   <Button
                     type="button"
-                    variant="destructive"
+                    variant="outline"
                     size="sm"
+                    className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                     disabled={!currentPassword}
                   >
                     Remove password

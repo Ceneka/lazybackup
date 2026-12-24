@@ -80,10 +80,16 @@ function formatRunTime(value: string | null | undefined): string {
   return format(date, "PPp")
 }
 
-function LastCheckSummary({ summary }: { summary: BackupVerifySummary }) {
-  const lastFinished: VerifyRunSummary | undefined = summary.runs.find(
+function lastFinishedRun(
+  summary: BackupVerifySummary | undefined
+): VerifyRunSummary | undefined {
+  return summary?.runs.find(
     (run) => run.status !== "running" && run.status !== "waiting"
   )
+}
+
+function LastCheckSummary({ summary }: { summary: BackupVerifySummary }) {
+  const lastFinished = lastFinishedRun(summary)
   if (!lastFinished) {
     return (
       <p className="text-sm text-muted-foreground">
@@ -101,12 +107,11 @@ function LastCheckSummary({ summary }: { summary: BackupVerifySummary }) {
           {describeVerifyStatus(lastFinished.status)}
         </Badge>
         <span>{describeVerifyKind(lastFinished.kind, lastFinished.readData)}</span>
-        <span className="text-muted-foreground">
-          · {formatRunTime(lastFinished.endTime ?? lastFinished.startTime)}
-        </span>
       </div>
       <p className="mt-1 break-words text-xs text-muted-foreground">
-        Triggered by {formatVerifyTrigger(lastFinished.triggeredBy)}
+        {formatRunTime(lastFinished.endTime ?? lastFinished.startTime)}
+        {" · Triggered by "}
+        {formatVerifyTrigger(lastFinished.triggeredBy)}
       </p>
     </div>
   )
@@ -181,11 +186,8 @@ function VerifyResultBody({
     <div className="min-w-0 space-y-3">
       {showOutcomeAlert ? (
         result.ok ? (
-          <Alert className="border-emerald-500/40 bg-emerald-500/10">
-            <CheckCircle2Icon
-              className="text-emerald-600 dark:text-emerald-400"
-              aria-hidden
-            />
+          <Alert variant="success">
+            <CheckCircle2Icon aria-hidden />
             <AlertTitle>Storage looks healthy</AlertTitle>
             <AlertDescription>
               {isPeer
@@ -217,20 +219,16 @@ function VerifyResultBody({
             {result.readData ? "Deep check" : "Quick check"}
           </Badge>
         ) : null}
-        <span>{countLabel(result.manifests.count, "backup record")}</span>
-        <span>·</span>
-        <span>{countLabel(result.chunks.live, "live chunk")}</span>
-        <span>·</span>
         <span>
-          {countLabel(result.packs.count, "pack")} (
-          {formatBytes(result.packs.bytes)})
+          {[
+            countLabel(result.manifests.count, "backup record"),
+            countLabel(result.chunks.live, "live chunk"),
+            `${countLabel(result.packs.count, "pack")} (${formatBytes(result.packs.bytes)})`,
+            ...(result.warningCount > 0
+              ? [countLabel(result.warningCount, "warning")]
+              : []),
+          ].join(" · ")}
         </span>
-        {result.warningCount > 0 ? (
-          <>
-            <span>·</span>
-            <span>{countLabel(result.warningCount, "warning")}</span>
-          </>
-        ) : null}
       </div>
 
       {damagedRuns > 0 ? (
@@ -282,32 +280,19 @@ function RepairResultBody({
   const { repair, verify } = result
   return (
     <div className="min-w-0 space-y-3">
-      <Alert
-        className={cn(
-          verify.ok
-            ? "border-emerald-500/40 bg-emerald-500/10"
-            : "border-amber-500/40 bg-amber-500/10"
-        )}
-      >
-        <WrenchIcon
-          className={
-            verify.ok
-              ? "text-emerald-600 dark:text-emerald-400"
-              : "text-amber-600 dark:text-amber-400"
-          }
-          aria-hidden
-        />
+      <Alert variant={verify.ok ? "success" : "warning"}>
+        <WrenchIcon aria-hidden />
         <AlertTitle>
           {verify.ok ? "Repair finished" : "Repair finished — damage remains"}
         </AlertTitle>
         <AlertDescription className="space-y-1">
-          <p className="break-words text-foreground">
+          <p className="break-words">
             {countLabel(repair.retiredPacks.length, "pack")} retired,{" "}
             {countLabel(repair.retiredIndexes.length, "index", "indexes")}{" "}
             retired, {countLabel(repair.salvagedChunks, "healthy chunk")}{" "}
             rescued, {countLabel(repair.lostChunks, "chunk")} lost.
           </p>
-          <p className="break-words text-foreground">
+          <p className="break-words">
             Run a backup now to upload the missing chunks again.
           </p>
         </AlertDescription>
@@ -455,7 +440,7 @@ function FailedRunBody({ detail }: { detail: VerifyRunDetail }) {
       </Alert>
       {detail.logOutput?.trim() ? (
         <details className="min-w-0 text-xs text-muted-foreground">
-          <summary className="cursor-pointer select-none">Show output</summary>
+          <summary className="cursor-pointer select-none py-1">Show output</summary>
           <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border bg-muted p-2 font-mono text-xs text-foreground">
             {detail.logOutput}
           </pre>
@@ -528,6 +513,9 @@ export function DedupVerifyButton({
   const selectedReadData =
     detail?.readData ?? summary?.running?.readData ?? false
 
+  // "Last check" above already names this run's status, kind and time.
+  const showsLastCheck =
+    Boolean(detail) && lastFinishedRun(summary)?.id === detail?.id
   const resultPayload = verifyPayloadOf(detail?.result)
   const canRepair = Boolean(
     detail &&
@@ -734,15 +722,17 @@ export function DedupVerifyButton({
                     <FailedRunBody detail={detail} />
                   ) : detail.result && !isRestoreTestRunResult(detail.result) ? (
                     <div className="min-w-0 space-y-3">
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                        <Badge variant={RUN_STATUS_BADGE[detail.status]}>
-                          {describeVerifyStatus(detail.status)}
-                        </Badge>
-                        <span className="flex items-center gap-1">
-                          <ClockIcon className="h-3 w-3" aria-hidden />
-                          {formatRunTime(detail.endTime ?? detail.startTime)}
-                        </span>
-                      </div>
+                      {showsLastCheck ? null : (
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                          <Badge variant={RUN_STATUS_BADGE[detail.status]}>
+                            {describeVerifyStatus(detail.status)}
+                          </Badge>
+                          <span className="flex items-center gap-1">
+                            <ClockIcon className="h-3 w-3" aria-hidden />
+                            {formatRunTime(detail.endTime ?? detail.startTime)}
+                          </span>
+                        </div>
+                      )}
                       {isRepairRunResult(detail.result) ? (
                         <RepairResultBody
                           result={detail.result}
@@ -754,6 +744,7 @@ export function DedupVerifyButton({
                           result={detail.result}
                           backupId={backupId}
                           destinationKind={destinationKind}
+                          showKind={!showsLastCheck}
                         />
                       )}
                     </div>
@@ -772,14 +763,11 @@ export function DedupVerifyButton({
                 {canRepair && !isActive && detail ? (
                   confirmingRepair ? (
                     <div ref={confirmRepairRef}>
-                      <Alert className="border-amber-500/40 bg-amber-500/10">
-                        <AlertTriangleIcon
-                          className="text-amber-600 dark:text-amber-400"
-                          aria-hidden
-                        />
+                      <Alert variant="warning">
+                        <AlertTriangleIcon aria-hidden />
                         <AlertTitle>Repair this storage?</AlertTitle>
                         <AlertDescription className="space-y-3">
-                          <p className="break-words text-foreground">
+                          <p className="break-words">
                             {isPeer
                               ? "Damaged packs are deleted from your friend's device so the next backup uploads them again. Lost records are sent again from this instance."
                               : "Healthy chunks are kept. Damaged chunks are discarded so the next backup uploads them again."}{" "}
