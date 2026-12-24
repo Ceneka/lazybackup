@@ -24,6 +24,306 @@ export type BlogPost = {
 
 export const posts: BlogPost[] = [
   {
+    slug: "test-docker-backup-restore",
+    title: "How to test that your Docker backups actually restore",
+    description:
+      "Restore Docker volumes, Postgres and MySQL dumps into a throwaway container, check that the data is really there, and put the test on a schedule. Copy-paste commands included.",
+    date: "2026-12-24",
+    dateLabel: "Dec 24, 2026",
+    readingMinutes: 7,
+    tags: ["howto", "docker", "restore"],
+    cover: {
+      src: "/screenshots/restore-test.png",
+      alt: "Restore test dialog in LazyBackup showing a Postgres backup that loaded, with its tables and rows",
+    },
+    body: [
+      {
+        type: "p",
+        text: "Most backup setups are checked once, on the day they are built. After that, a green log line stands in for the real question: if the server died tonight, would this file bring the app back? The only way to know is to restore it somewhere harmless and look.",
+      },
+      {
+        type: "p",
+        text: "This guide does that by hand with plain Docker, for volumes, Postgres, MySQL and folders. It works with whatever tool made the backup. The last part shows how to put it on a schedule, with a script or with LazyBackup.",
+      },
+      {
+        type: "callout",
+        text: "The short version: restore into a throwaway volume or container with no network, check that your real data is in there and is recent, then delete it. Never test by restoring over production.",
+      },
+      {
+        type: "h2",
+        text: "Why checking the file is not enough",
+      },
+      {
+        type: "p",
+        text: "Testing the archive with gzip -t is a good first step, and it catches a file that was cut short. It says nothing about what is inside. These two failures both leave a perfectly valid archive:",
+      },
+      {
+        type: "ul",
+        items: [
+          "The dump failed but gzip did not. In pg_dump … | gzip > app.sql.gz, the shell reports gzip's exit code. If pg_dump cannot log in, you get a 20-byte file that passes gzip -t.",
+          "The volume name was wrong. docker run -v app_dta:/data creates an empty volume called app_dta instead of failing, and tar happily archives nothing.",
+        ],
+      },
+      {
+        type: "p",
+        text: "Both look fine in a log for months. A restore shows them in a minute.",
+      },
+      {
+        type: "h2",
+        text: "Test a Docker volume backup",
+      },
+      {
+        type: "p",
+        text: "Extract the archive into a new volume. The backup folder is mounted read-only, so the test cannot damage it:",
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `docker volume create restore-test
+
+docker run --rm \\
+  -v restore-test:/data \\
+  -v "$PWD":/backup:ro \\
+  alpine tar xzf /backup/app_data.tar.gz -C /data`,
+      },
+      {
+        type: "p",
+        text: "Now compare it with the live volume (app_data here). Both are mounted read-only:",
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `docker run --rm \\
+  -v app_data:/live:ro \\
+  -v restore-test:/restored:ro \\
+  alpine diff -rq /live /restored`,
+      },
+      {
+        type: "p",
+        text: "No output means the two are identical. On a running app some differences are normal, such as logs and files changed since the backup. What you are looking for is whole folders that exist only in /live. Check the live volume's name first with docker volume ls, because a typo here creates an empty volume too.",
+      },
+      {
+        type: "p",
+        text: "For a stronger test, start the app's own image on the restored volume with --network none and see whether it boots. Without a network it cannot send mail, call webhooks or touch your real database. Clean up when you are done:",
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `docker volume rm restore-test`,
+      },
+      {
+        type: "callout",
+        text: "If the volume holds a live database, copying its files while it runs can give you a backup that does not start. Use a database dump for those, and test the dump instead.",
+      },
+      {
+        type: "h2",
+        text: "Test a Postgres dump",
+      },
+      {
+        type: "p",
+        text: "Start an empty Postgres with the same major version as the original, create a database and load the dump:",
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `docker run -d --name restore-test --network none \\
+  -e POSTGRES_PASSWORD=test postgres:16
+
+# wait until it accepts connections
+until docker exec restore-test pg_isready -q -h 127.0.0.1 -U postgres; do sleep 1; done
+
+docker exec restore-test createdb -U postgres app
+gunzip -c app.sql.gz | docker exec -i restore-test \\
+  psql -q -U postgres -d app -v ON_ERROR_STOP=1`,
+      },
+      {
+        type: "p",
+        text: "ON_ERROR_STOP=1 matters. Without it, psql prints errors, keeps going and still exits 0.",
+      },
+      {
+        type: "p",
+        text: "Then ask it something only your real data can answer. Use one of your own tables:",
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `docker exec restore-test psql -U postgres -d app \\
+  -c "SELECT count(*), max(created_at) FROM orders"
+
+docker rm -fv restore-test`,
+      },
+      {
+        type: "p",
+        text: "The count tells you the data is there. The newest date tells you the backup is not three weeks old, which is the failure people usually find too late.",
+      },
+      {
+        type: "p",
+        text: "If the load stops with role \"appuser\" does not exist, the dump is probably fine: it assigns ownership to a user the empty server does not have. Create that role before loading, or make the dump with pg_dump --no-owner --no-privileges. Write down which one you did, because you will need it on the bad day as well.",
+      },
+      {
+        type: "h2",
+        text: "Test a MySQL or MariaDB dump",
+      },
+      {
+        type: "p",
+        text: "Same idea. A complete mysqldump file normally ends with a comment, so start there:",
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `gunzip -c app.sql.gz | tail -n 1
+# -- Dump completed on 2026-12-24  0:12:01`,
+      },
+      {
+        type: "p",
+        text: "Then load it into an empty server:",
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `docker run -d --name restore-test --network none \\
+  -e MYSQL_ROOT_PASSWORD=test -e MYSQL_DATABASE=app mysql:8.0
+
+until docker exec restore-test mysqladmin ping -h 127.0.0.1 --silent; do sleep 1; done
+
+gunzip -c app.sql.gz | docker exec -i -e MYSQL_PWD=test restore-test mysql -uroot app
+docker exec -e MYSQL_PWD=test restore-test mysql -uroot app -e "SELECT COUNT(*) FROM orders"
+
+docker rm -fv restore-test`,
+      },
+      {
+        type: "p",
+        text: "The first start takes a few seconds, and errors while it waits are expected. For MariaDB, use a mariadb image, set MARIADB_ROOT_PASSWORD and MARIADB_DATABASE, and call mariadb and mariadb-admin instead of mysql and mysqladmin.",
+      },
+      {
+        type: "h2",
+        text: "Test a folder or bind mount",
+      },
+      {
+        type: "p",
+        text: "Restore to a new folder next to the original, never on top of it, then compare:",
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `diff -rq /srv/app /srv/app-restore-test`,
+      },
+      {
+        type: "p",
+        text: "Open a few files as well: a config, a photo, whatever you would miss most. If the backup is encrypted, do this on a different machine at least once. That is how you find out whether you can still get at the key when the original server is gone.",
+      },
+      {
+        type: "h2",
+        text: "Put it on a schedule",
+      },
+      {
+        type: "p",
+        text: "A test you run by hand happens once. This script does the Postgres test from start to finish, and exits with an error if the dump does not load or the query returns nothing:",
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `#!/usr/bin/env bash
+# Usage: ./restore-test.sh app.sql.gz "SELECT count(*) FROM orders"
+set -euo pipefail
+
+dump=$1
+query=$2
+name=restore-test-$$
+
+trap 'docker rm -fv "$name" >/dev/null 2>&1' EXIT
+
+docker run -d --name "$name" --network none \\
+  -e POSTGRES_PASSWORD=test postgres:16 >/dev/null
+
+for _ in $(seq 60); do
+  docker exec "$name" pg_isready -q -h 127.0.0.1 -U postgres && break
+  sleep 1
+done
+
+docker exec "$name" createdb -U postgres app
+gunzip -c "$dump" | docker exec -i "$name" \\
+  psql -q -U postgres -d app -v ON_ERROR_STOP=1 >/dev/null
+
+rows=$(docker exec "$name" psql -At -U postgres -d app -c "$query")
+echo "restored, query returned: $rows"
+[ "$rows" != "0" ] && [ -n "$rows" ]`,
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `chmod +x restore-test.sh
+./restore-test.sh app.sql.gz "SELECT count(*) FROM orders"
+# restored, query returned: 50000`,
+      },
+      {
+        type: "p",
+        text: "Two details do most of the work. pipefail makes a broken gunzip count as a failure, and the trap removes the container however the script ends. Run it weekly from cron and send failures somewhere you will actually see them.",
+      },
+      {
+        type: "p",
+        text: "To check that the script can fail, cut a dump short with head -c 100000 app.sql.gz > broken.sql.gz and run it on that. A test that has never failed has not been tested.",
+      },
+      {
+        type: "h2",
+        text: "The same thing in LazyBackup",
+      },
+      {
+        type: "p",
+        text: "LazyBackup has this built in since 0.10.0. Open a backup and click Restore test, or set an interval in days on the backup and it repeats by itself.",
+      },
+      {
+        type: "img",
+        src: "/screenshots/restore-test.png",
+        alt: "Postgres backup in LazyBackup with the Restore test dialog open, showing Restore test passed with the tables and rows that were loaded",
+        caption: "A restore test on a Postgres backup: loaded into a throwaway container, checked and removed.",
+      },
+      {
+        type: "ul",
+        items: [
+          "Postgres, MySQL and MariaDB dumps load into a temporary container without network, and the result shows how many tables and rows arrived.",
+          "Docker volumes, Git mirrors and packed folders are extracted to a temporary folder and compared with the archive. SQLite files get an integrity check.",
+          "Plain folder backups are counted in full, and a sample of the files is read from start to finish.",
+          "If the backup does not restore, the failure webhook tells you. If the test could not run, for example because Docker is missing, it says unavailable instead of calling your backup damaged.",
+        ],
+      },
+      {
+        type: "p",
+        text: "Some limits to know about. Database tests need Docker on the source server, or on the LazyBackup host. The official image does not include the Docker CLI, so add the machine as an SSH server. Backups stored on a friend's disk with Bro Space, and backups of LazyBackup itself, cannot be tested this way yet; restore those by hand.",
+      },
+      {
+        type: "p",
+        text: "It also cannot know what your data should look like. It counts tables and rows, but it will not notice that the newest order is from last month. Keep one manual check for that.",
+      },
+      {
+        type: "h2",
+        text: "How often, and what to write down",
+      },
+      {
+        type: "ul",
+        items: [
+          "Databases: every week, automatically.",
+          "Volumes and folders: every month, and after changing the backup.",
+          "The full exercise, on another machine with only your notes: once or twice a year.",
+        ],
+      },
+      {
+        type: "p",
+        text: "During the full exercise, write down how long it took, which passwords and keys you needed, and where they were. That note is worth as much as the backup.",
+      },
+      {
+        type: "link",
+        href: "/blog/easily-backup-docker-database",
+        text: "Need the dump first? Easily back up a Docker database →",
+      },
+      {
+        type: "link",
+        href: "/#cta",
+        text: "Run LazyBackup with Docker →",
+      },
+    ],
+  },
+  {
     slug: "lazybackup-0-10-0-restore-tests",
     title: "LazyBackup 0.10.0: know it restores before you need it",
     description:

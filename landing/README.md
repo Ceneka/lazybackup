@@ -51,6 +51,7 @@ Root directory = `landing` still has the parent repo on disk.)
 - `/bro` — Bro Space: offsite backups at a friend's place, recovery kit, limits
 - `/changelog` — user-facing release notes (from repo `CHANGELOG.md`)
 - `/blog` — guides and product notes
+- `/blog/test-docker-backup-restore` — how to test that volume, Postgres, MySQL and folder backups restore (manual steps, script, LazyBackup)
 - `/blog/lazybackup-0-10-0-restore-tests` — v0.10.0 restore tests, Browse files, verify/repair and metadata preservation
 - `/blog/lazybackup-0-5-0-bro-recovery` — v0.5.0 Bro Space recovery kit, incremental storage, guest controls
 - `/blog/lazybackup-0-3-0-ui-ux` — v0.3.0 UI/UX release (health, restores, settings)
