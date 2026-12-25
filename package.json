@@ -89,7 +89,7 @@
     "eslint": "^9.21.0",
     "eslint-config-next": "15.5.29",
     "tailwindcss": "^4.3.5",
-    "typescript": "^5.8.2"
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "shell-quote": "^1.12.0"
