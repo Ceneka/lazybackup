@@ -24,6 +24,70 @@ export const changelogEntries: readonly ChangelogEntry[] = [
     "sections": []
   },
   {
+    "id": "0-11-0",
+    "title": "0.11.0",
+    "date": "2026-12-28",
+    "intro": "This release follows an audit of everything that could lose a backup or stop one from being restored, and fixes about 85 problems. The ones you may have met are under Fixed. Some backups that used to pass can now fail: read Check these after upgrading under Changed.",
+    "sections": [
+      {
+        "heading": "Added",
+        "items": [
+          "Protection against empty sources — when a folder, S3 prefix or Docker volume suddenly has no files but earlier runs had some (usually a disk that is not mounted), the run fails and alerts before it touches the destination, so good versions are not rotated away. Turn on Allow empty source for a source that can really be empty. LazyBro does the same for your friend's own folders.",
+          "Failure alerts are resent until they arrive — alerts that could not be sent are stored and retried for up to 3 days, also after a restart. Runs interrupted by a restart now alert or retry too, and a run that seems stuck is reported once.",
+          "A failed startup is reported — /api/health answers 503, the container turns unhealthy, Status shows the reason and the failure webhook receives instance.startup_failed. Before, it looked healthy while no backup ran.",
+          "A recovered instance starts paused — an instance restored from its own backup runs no schedules or retention until you press Resume schedules, so it cannot delete what the original still writes. It can also restore backups newer than its own records after you confirm. See Install and upgrade.",
+          "API reference and OpenAPI spec — every endpoint is now documented, with who may call it, its fields and curl examples: see API reference and the quick start in HTTP API. Your instance serves the spec at GET /api/openapi.json for client generators and API tools.",
+          "MCP covers much more — agents can now manage S3 profiles, Git repositories and SSH keys, follow restores and restore tests, read storage totals, statistics and settings, delete history runs, and list the Docker volumes and containers of the LazyBackup host itself. get_backup_schema tells an agent every field a backup accepts. Full list in MCP and API tokens."
+        ]
+      },
+      {
+        "heading": "Fixed",
+        "items": [
+          "Retention could remove good versions — leftovers of failed runs counted as versions and pushed out complete ones. Only completed versions count now, and leftovers are cleaned up. Age-based cleanup never deletes a file the source still has.",
+          "Delete files removed at the source could erase older versions, archives or deduplicated data of the same backup in that folder. They are now kept and named in the run log.",
+          "Some backups looked fine but were incomplete — an exclude with the name of the source folder emptied encrypted archives, a source folder that is a symlink was not followed by deduplicated backups, and a missing or empty SQLite file could end as a successful run.",
+          "Folder copies to servers without rsync landed one level too deep. They now travel as one tar stream; copies stored by older versions still restore correctly.",
+          "Interrupted database restores — PostgreSQL restores commit only after the whole dump was read, MySQL and MariaDB dumps are checked before anything is loaded, and an error says whether the target is unchanged or partly restored. Restoring to MySQL 8 from recent MariaDB clients works (error 2026).",
+          "Archives that would not restore — backslashes in names, unusual links, very long names and read-only folders restore correctly.",
+          "A failed upload could damage the previous archive — archives now land under a temporary name, are verified and only then renamed.",
+          "Deleted files came back from plain S3 folders — each run records which files belong to it, and restores use that list.",
+          "Damaged Git mirrors — the cached mirror is checked on every run and cloned again when it is damaged.",
+          "Long runs were treated as dead after 6 hours — a run now counts as active for as long as it is really running.",
+          "Bro Space — the last version your friend really holds is kept until a newer one arrives, nothing is reused after a new pairing until your friend's app confirms it, and large backlogs no longer stop the sync. LazyBro restores folders with file names the system cannot store.",
+          "Encryption keys still in use cannot be deleted by accident — the confirmation lists the backups that need the key.",
+          "Interrupted upgrades — a crash at any point of a database upgrade no longer loses data, and an upgrade stops before changing anything when the safety copy cannot be made.",
+          "MCP update_backup could turn settings off — fields the agent left out, such as encryption, versioning or retention, went back to their defaults. They now keep their value. If an agent has edited your backups over MCP, check that encryption and versioning are still set as you want.",
+          "MCP get_history returned the beginning of a long log instead of the end, where the error is. It now returns the end and can page through the rest.",
+          "Clicking the text on a backup or connection card now opens it; before, only the empty space around the text did.",
+          "The phone menu no longer opens with Logout focused, so pressing Enter does not sign you out."
+        ]
+      },
+      {
+        "heading": "Security",
+        "items": [
+          "Next.js 15.5.31 — includes upstream fixes, among them a denial of service through HEAD requests to streaming endpoints. ws and other indirect dependencies were updated for published denial-of-service advisories."
+        ]
+      },
+      {
+        "heading": "Changed",
+        "items": [
+          "Check these after upgrading — some backups that used to pass can now fail, or store something different, because the old result was wrong:",
+          "Exclude patterns mean the same as in rsync everywhere. Docker volume excludes such as /cache or cache/ now take effect.",
+          "A folder backup to S3 fails at the end, after uploading everything else, when a file cannot be stored, and lists the files.",
+          "Archive backups without versioning need room for the old and the new archive during a run.",
+          "Unchanged archives on S3 are uploaded once more on the first run.",
+          "If you use your own docker-compose.yml, raise the health check's start_period to 10m so a long upgrade is not reported as a failure.",
+          "Cleaner interface on phones and desktop — every screen was reworked with the same spacing, controls, badges and alerts in light and dark. Phone pages are shorter, with bigger tap targets; the history table shows one line per run; the backup form has titled sections and an always-visible Save bar; and Settings is split into smaller cards.",
+          "More warnings about what a dump leaves out — database dumps report events, triggers and routines the user cannot read, and restore tests fail when objects seen during the backup are missing.",
+          "Overdue counts from the last successful run — failed runs no longer hide an overdue backup, and schedules such as weekdays only are measured correctly.",
+          "Updating a server, S3 profile or Git repository through the API only changes the fields you send. Leaving out the SSH port used to reset it to 22, and leaving out the S3 region or path style reset those too.",
+          "DELETE /api/backups/:id and POST /api/backups/:id/run return 404 for a backup that does not exist.",
+          "Dependencies — minor updates to the AWS S3 SDK, the MCP server, Radix UI and others, and version 5 of the scheduler library (cron), checked to produce the same run times."
+        ]
+      }
+    ]
+  },
+  {
     "id": "0-10-0",
     "title": "0.10.0",
     "date": "2026-12-22",

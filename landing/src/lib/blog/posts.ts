@@ -28,8 +28,8 @@ export const posts: BlogPost[] = [
     title: "LazyBackup 0.11.0: fail loudly, never lose the good copy",
     description:
       "0.11.0 fixes about 85 problems found in an audit of backups, retention and restores. Empty sources stop the run, retention only counts complete versions, alerts are resent, and a recovered instance starts paused.",
-    date: "2026-12-26",
-    dateLabel: "Dec 26, 2026",
+    date: "2026-12-28",
+    dateLabel: "Dec 28, 2026",
     readingMinutes: 5,
     tags: ["release", "restore", "retention"],
     cover: {

@@ -26,22 +26,22 @@ export type ReleaseHighlights = {
 };
 
 export const lazybackupHighlights: ReleaseHighlights = {
-  version: "0.10.0",
-  label: "restore tests · selective restore",
+  version: "0.11.0",
+  label: "safer backups and restores",
   items: [
-    "Automatic restore tests",
-    "Browse files and restore only what you need",
-    "Verify and repair deduplicated storage",
-    "Backups and restores without big temp files",
-    "Hard links, ACLs and owners preserved",
+    "Empty sources never replace good copies",
+    "Retention counts only complete versions",
+    "Failure alerts resent until they arrive",
+    "Recovered instances start paused",
+    "OpenAPI spec and wider MCP access",
   ],
   summary:
-    "restore tests that prove a backup works, browsing a backup to restore only the files you need, verification and repair of deduplicated storage, and deduplicated backups and restores that barely use temp space",
-  post: "/blog/lazybackup-0-10-0-restore-tests",
+    "protection against empty sources, retention that counts only complete versions, failure alerts that are resent until they arrive, and recovered instances that start paused",
+  post: "/blog/lazybackup-0-11-0-data-safety",
 };
 
 export const lazybroHighlights: ReleaseHighlights = {
-  version: "0.10.0",
+  version: "0.11.0",
   label: "desktop app · back up your own folders",
   items: [
     "Desktop app with tray",
