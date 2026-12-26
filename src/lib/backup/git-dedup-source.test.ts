@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { execFileSync } from 'child_process';
 import fs from 'fs/promises';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { appendFileSync, createReadStream, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { readDedupCatalog } from '@/lib/dedup/catalog';
@@ -12,7 +12,7 @@ import { materializeChunkedArtifact } from '@/lib/dedup/materialize';
 import { createLocalChunkStore, type LocalChunkStore } from '@/lib/dedup/store';
 import { gitMirrorCacheKey, type ParsedGitUrl } from '@/lib/git/mirror';
 import { withoutRepoGitEnv } from '@/lib/git/ssh-env';
-import { assertSafeTarGzArchive } from './archive-safety';
+import { scanPathRestoreArchive } from './path-stream-restore';
 import type { DedupLandingMembersFactory } from './dedup-landing';
 import { landGitMirrorDedup, type GitDedupLandInput } from './git-dedup-source';
 import { createIncrementalPathProducer } from './incremental-dedup-path';
@@ -193,7 +193,7 @@ describe('deduplicated Git mirror backups (tar members, no staged archive)', () 
         manifestRelPath: chunkManifestName(manifest.archive),
         outputDir: path.join(env.root, `materialized-${label}`),
       });
-      await assertSafeTarGzArchive(out.localPath);
+      await scanPathRestoreArchive(createReadStream(out.localPath), { allowExternalSymlinks: false });
       const dest = path.join(env.root, `restored-${label}`);
       mkdirSync(dest, { recursive: true });
       execFileSync('tar', ['-xzf', out.localPath, '-C', dest]);

@@ -93,6 +93,13 @@ export function wrapTarCommand(cdWord: string, tarScript: string, gzip: boolean)
   ].join('; ');
 }
 
+/**
+ * GNU tar turns `a\tb` into a tab even in names given as arguments. Sets `$u`
+ * to the option that stops it, for tars that have it.
+ */
+export const TAR_LITERAL_NAMES =
+  'u=; if tar --no-unquote --version >/dev/null 2>&1; then u=--no-unquote; fi;';
+
 /** Main pass: `tar -cf -` of the source folder (`.`) or of the single file. */
 export function buildFullTarCommand(source: Pick<FullTarSource, 'kind' | 'sourcePath' | 'rootType' | 'gzip'>): string {
   if (source.rootType === 'directory') {
@@ -107,7 +114,9 @@ export function buildFullTarCommand(source: Pick<FullTarSource, 'kind' | 'source
   const base = path.posix.basename(trimmed);
   return wrapTarCommand(
     shellWordForPath(source.kind, dir || '.'),
-    `LC_ALL=C tar -cf - ${shellSingleQuote(`./${base}`)}`,
+    base.includes('\\')
+      ? `${TAR_LITERAL_NAMES} LC_ALL=C tar $u -cf - ${shellSingleQuote(`./${base}`)}`
+      : `LC_ALL=C tar -cf - ${shellSingleQuote(`./${base}`)}`,
     source.gzip
   );
 }
@@ -120,7 +129,7 @@ export function buildFullTarCommand(source: Pick<FullTarSource, 'kind' | 'source
 export function buildHardlinkTarCommand(source: Pick<FullTarSource, 'kind' | 'sourcePath' | 'gzip'>): string {
   return wrapTarCommand(
     shellWordForPath(source.kind, source.sourcePath),
-    'rc=0; while IFS= read -r f; do LC_ALL=C tar -cf - "$f" </dev/null || rc=$?; done; (exit $rc)',
+    `rc=0; ${TAR_LITERAL_NAMES} while IFS= read -r f; do LC_ALL=C tar $u -cf - "$f" </dev/null || rc=$?; done; (exit $rc)`,
     source.gzip
   );
 }
@@ -135,7 +144,7 @@ export type TarStderrPolicy = {
 
 const IGNORED_LINE_RE = [
   /^tar: Exiting with failure status due to previous errors\s*$/,
-  /^tar: Error exit delayed from previous errors\.?\s*$/,
+  /^tar: Error exit delayed from previous errors\.?\s*$/i,
   /^tar: Removing leading [`'"]?\/['"]? from member names\s*$/,
 ];
 const VANISHED_RE = [

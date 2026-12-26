@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { applicableVolumeExcludes, busyboxTarExcludes } from '@/lib/docker/volume-excludes';
+import { tarMembers } from '@/lib/dedup/tar-reader';
 import { createExcludeMatcher } from './exclude-patterns';
 
 describe('createExcludeMatcher (rsync --exclude semantics)', () => {
@@ -81,7 +83,120 @@ describe('createExcludeMatcher (rsync --exclude semantics)', () => {
 });
 
 
+/** Every name × pattern below was also compared with rsync 3.2 by a random differential run. */
+const HARD_NAMES = [
+  'cache/x', 'sub/cache/x', 'win\\cache\\f.txt', 'a\\b', 'café', 'cafe', 'n1', 'nl\nend',
+  '[a]', 'a/d1/f', 'keep.log', 'drop.log', 'sub/keep.log', '.hidden/f', 'x',
+];
+const HARD_PATTERNS: string[][] = [
+  ['./cache'], ['/cache'], ['cache/'], ['cache//'], ['cache'], ['a\\b'], ['a\\*'], ['*\\\\*'],
+  ['caf?'], ['caf??'], ['caf[é]'], ['n[[:digit:]]'], ['n[![:alpha:]]'], ['[a'], ['[[]a]'], ['nl*'],
+  ['nl**d'], ['.*'], ['*'], ['+ keep.log', '*.log'], ['- drop.log'], ['*.log', '!'], ['a/**'],
+  ['**/f'], ['a/***'], ['/sub/***'], ['[a/]*'], ['*\\'],
+];
+
+describe('patterns that used to differ from rsync', () => {
+  test('`./x` matches nothing instead of every x (TAR-14)', () => {
+    const matches = createExcludeMatcher(['./cache']);
+    expect(matches('cache', true)).toBe(false);
+    expect(matches('sub/cache', true)).toBe(false);
+  });
+
+  test('a backslash in a file name is a character, not a separator (TAR-15)', () => {
+    expect(createExcludeMatcher(['cache'])('win\\cache\\f.txt')).toBe(false);
+    expect(createExcludeMatcher(['a\\b'])('a\\b')).toBe(true);
+    expect(createExcludeMatcher(['a\\b'])('ab')).toBe(false);
+  });
+
+  test('`?` is one byte, POSIX classes work, `+` keeps a path', () => {
+    expect(createExcludeMatcher(['caf?'])('café')).toBe(false);
+    expect(createExcludeMatcher(['caf??'])('café')).toBe(true);
+    expect(createExcludeMatcher(['n[[:digit:]]'])('n1')).toBe(true);
+    const keep = createExcludeMatcher(['+ keep.log', '*.log']);
+    expect([keep('keep.log'), keep('drop.log')]).toEqual([false, true]);
+  });
+});
+
+async function writeHardTree(root: string): Promise<Array<[string, boolean]>> {
+  const all = new Map<string, boolean>();
+  for (const rel of HARD_NAMES) {
+    await fs.mkdir(path.dirname(path.join(root, rel)), { recursive: true });
+    await fs.writeFile(path.join(root, rel), 'x');
+    const parts = rel.split('/');
+    parts.forEach((_, i) => all.set(parts.slice(0, i + 1).join('/'), i < parts.length - 1));
+  }
+  return [...all];
+}
+
+describe('volume packs (BusyBox tar) use the same exclude semantics', () => {
+  test('no pattern is tried against the root member', () => {
+    expect(busyboxTarExcludes(['.*', '*', '/cache', 'cache/', 'a/b'])).toEqual([
+      '*/.*', '*/*', './cache', '*/cache/*', '*/a/b',
+    ]);
+    expect(busyboxTarExcludes(['a\\b', '**/x', 'y/***'])).toEqual(['*/a\\\\b', '*/x', '*/y/*']);
+    expect(busyboxTarExcludes(['a/**/b']).slice(0, 2)).toEqual(['*/a/*/b', '*/a/*/*/b']);
+    expect(busyboxTarExcludes(['a', '+ b', 'c'])).toEqual(['*/a']);
+  });
+
+  test('BusyBox tar keeps exactly what the matcher keeps', async () => {
+    const busybox = Bun.which('busybox');
+    // The Ubuntu build has no --exclude; Alpine's (the pack helper) does.
+    const help = busybox ? Bun.spawnSync([busybox, 'tar', '--help']) : null;
+    if (!busybox || !`${help?.stdout}${help?.stderr}`.includes('--exclude')) return;
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-exclude-busybox-'));
+    try {
+      const all = await writeHardTree(root);
+      for (const patterns of HARD_PATTERNS) {
+        const packed = Bun.spawnSync(
+          [busybox, 'tar', 'cf', '-', ...busyboxTarExcludes(patterns).map((p) => `--exclude=${p}`), '-C', root, '.'],
+          { env: { LC_ALL: 'C' } }
+        );
+        expect(packed.exitCode, packed.stderr.toString()).toBe(0);
+        const names = new Set<string>();
+        for await (const { header } of tarMembers(
+          (async function* () {
+            yield packed.stdout;
+          })()
+        )) {
+          names.add(header.name.replace(/^\.\//, '').replace(/\/$/, ''));
+        }
+        const applied = applicableVolumeExcludes(patterns);
+        const matcher = createExcludeMatcher(applied);
+        for (const [rel, isDir] of all) {
+          // A directory-only pattern leaves the (empty) directory itself.
+          if (isDir && names.has(rel) && /\/(\*\*\*)?$/.test(applied[0] ?? '')) continue;
+          expect(names.has(rel), `${JSON.stringify(patterns)} ${rel}`).toBe(!matcher(rel, isDir));
+        }
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('rsync differential (skipped when rsync is unavailable)', () => {
+  test('hard names and patterns match rsync', async () => {
+    const rsync = Bun.which('rsync');
+    if (!rsync) return;
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-exclude-hard-'));
+    try {
+      const all = await writeHardTree(path.join(dir, 'src'));
+      for (const [index, patterns] of HARD_PATTERNS.entries()) {
+        const dst = path.join(dir, `dst-${index}`);
+        const args = patterns.map((pattern) => `--exclude=${pattern}`);
+        const result = Bun.spawnSync([rsync, '-r', ...args, `${dir}/src/`, `${dst}/`]);
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+        const matcher = createExcludeMatcher(patterns);
+        for (const [rel, isDir] of all) {
+          const copied = await fs.lstat(path.join(dst, rel)).then(() => true, () => false);
+          expect(copied, `${JSON.stringify(patterns)} ${rel}`).toBe(!matcher(rel, isDir));
+        }
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('mid-pattern ** semantics match rsync', async () => {
     const rsync = Bun.which('rsync');
     if (!rsync) return;

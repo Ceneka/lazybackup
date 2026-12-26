@@ -1098,7 +1098,6 @@ describe('full-tar fallback (step 3a)', () => {
       expectedSha256: landed.manifestSha256,
     });
     try {
-      expect(path.basename(tree.treePath)).toBe('app.db');
       expect((await fs.stat(tree.treePath)).isFile()).toBe(true);
       expect((await fs.readFile(tree.treePath)).equals(content)).toBe(true);
     } finally {

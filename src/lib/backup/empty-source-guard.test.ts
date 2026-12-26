@@ -419,8 +419,11 @@ describe('source probes', () => {
     await fs.writeFile(path.join(source, 'x.log'), '');
     expect((await probeDockerVolume(exec, 'vol', [])).state).toBe('files');
     expect((await probeDockerVolume(exec, 'vol', ['*.log'])).state).toBe('empty');
-    // BusyBox tar ignores these two, so the file is still backed up.
-    expect((await probeDockerVolume(exec, 'vol', ['/x.log', 'x.log/'])).state).toBe('files');
+    // The same meaning as in the pack: anchored, and directories only.
+    expect((await probeDockerVolume(exec, 'vol', ['/x.log'])).state).toBe('empty');
+    expect((await probeDockerVolume(exec, 'vol', ['x.log/', './x.log'])).state).toBe('files');
+    // Nothing after a `+` rule is applied by the pack, so the file is stored.
+    expect((await probeDockerVolume(exec, 'vol', ['+ y', '*.log'])).state).toBe('files');
     expect(() => buildListDockerVolumeFilesCommand('../x', 'true')).toThrow();
   });
 

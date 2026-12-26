@@ -12,7 +12,9 @@ import fs from 'fs/promises';
 import type { BigIntStats } from 'fs';
 import path from 'path';
 import {
+  byteStringToUtf8,
   createExcludeMatcher,
+  parseExcludeRules,
   type ExcludeMatcher,
 } from '@/lib/backup/exclude-patterns';
 import { remotePathShellWord, shellSingleQuote } from '@/lib/ssh/rsync';
@@ -223,6 +225,12 @@ export type LocalPathSourceOptions = {
   strict?: boolean;
 };
 
+/** The entry is gone, or one of its parent folders was replaced by a file. */
+function isVanishedError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 /** Thrown by strict local fetches when a file vanished or changed mid-read. */
 export class StrictSourceChangedError extends Error {
   constructor(message: string) {
@@ -319,13 +327,25 @@ export function createLocalPathSourceAdapter(
       let skippedSpecial = 0;
       let vanishedDuringListing = 0;
 
-      const walk = async (relDir: string): Promise<void> => {
+      const vanishedWhileListing = (relPath: string): void => {
+        if (strict) {
+          throw new StrictSourceChangedError(`Source entry vanished while listing: ${relPath}`);
+        }
+        vanishedDuringListing += 1;
+      };
+
+      /** False when a folder below the root vanished before it could be read. */
+      const walk = async (relDir: string): Promise<boolean> => {
         signal?.throwIfAborted();
         const dirPath = localFullPath(rootPath, relDir);
         let rawNames: Buffer[];
         try {
           rawNames = (await fs.readdir(dirPath, { encoding: 'buffer' })) as Buffer[];
         } catch (error) {
+          if (relDir && isVanishedError(error)) {
+            vanishedWhileListing(relDir);
+            return false;
+          }
           throw new Error(
             `Cannot list source directory ${dirPath}: ${describeError(error)}`
           );
@@ -345,46 +365,40 @@ export function createLocalPathSourceAdapter(
           try {
             stat = await lstat(fullPath);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-              if (strict) {
-                throw new StrictSourceChangedError(
-                  `Source entry vanished while listing: ${relPath}`
-                );
-              }
-              vanishedDuringListing += 1;
+            if (isVanishedError(error)) {
+              vanishedWhileListing(relPath);
               continue;
             }
             throw new Error(`Cannot stat source entry ${relPath}: ${describeError(error)}`);
           }
           if (matcher(relPath, stat.isDirectory())) continue;
           if (stat.isDirectory()) {
-            entries.push(localEntryFromStat(stat, relPath, 'd', ''));
-            await walk(relPath);
+            const position = entries.push(localEntryFromStat(stat, relPath, 'd', '')) - 1;
+            if (!(await walk(relPath))) entries.splice(position, 1);
           } else if (stat.isFile()) {
             entries.push(localEntryFromStat(stat, relPath, 'f', ''));
           } else if (stat.isSymbolicLink()) {
-            let linkTarget: string;
+            let target: Buffer;
             try {
-              linkTarget = await fs.readlink(fullPath);
+              target = await fs.readlink(fullPath, { encoding: 'buffer' });
             } catch (error) {
-              if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-                if (strict) {
-                  throw new StrictSourceChangedError(
-                    `Source entry vanished while listing: ${relPath}`
-                  );
-                }
-                vanishedDuringListing += 1;
+              if (isVanishedError(error)) {
+                vanishedWhileListing(relPath);
                 continue;
               }
               throw new Error(
                 `Cannot read symlink ${relPath}: ${describeError(error)}`
               );
             }
-            entries.push(localEntryFromStat(stat, relPath, 'l', linkTarget));
+            const link = localEntryFromStat(stat, relPath, 'l', target.toString('utf8'));
+            // A target is only bytes: keep them exactly when they are not UTF-8.
+            if (!isValidUtf8NameBytes(target)) link.linkTargetBytes = target;
+            entries.push(link);
           } else {
             skippedSpecial += 1;
           }
         }
+        return true;
       };
       await walk('');
       return {
@@ -413,7 +427,7 @@ export function createLocalPathSourceAdapter(
           try {
             handle = await fs.open(fullPath, 'r');
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            if (isVanishedError(error)) {
               if (strict) {
                 throw new StrictSourceChangedError(
                   `Source file vanished before it could be read: ${relPath}`
@@ -647,38 +661,25 @@ function shellWordForFindTest(value: string): string {
 /**
  * Translate exclude patterns that have an exact GNU find pruning equivalent:
  * slash-free basename patterns (`-name`, including `*`/`?` globs) and anchored
- * literal paths (`-path './a/b'`). Everything else stays filtered locally.
+ * literal paths (`-path './a/b'`). Everything else stays filtered locally, and
+ * so do patterns that a `+ pattern` rule may override.
  */
 export function buildFindPruneExpression(excludePatterns: readonly string[]): string {
   const tests = new Set<string>();
-  for (const raw of excludePatterns) {
-    let pattern = raw;
-    if (!pattern) continue;
-    while (pattern.startsWith('./')) pattern = pattern.slice(2);
-    if (!pattern) continue;
-    if (pattern.endsWith('/***')) {
-      pattern = pattern.slice(0, -4);
-    } else if (pattern.endsWith('/')) {
-      pattern = pattern.replace(/\/+$/, '');
-    }
-    let anchored = false;
-    if (pattern.startsWith('/')) {
-      anchored = true;
-      pattern = pattern.replace(/^\/+/, '');
-    }
-    if (!pattern) continue;
-    if (!anchored) {
-      pattern = pattern.replace(/^(?:\*\*\/)+/, '');
-      if (!pattern) continue;
-    }
-    if (pattern.includes('**') || pattern.includes('\\')) continue;
-    if (anchored) {
-      if (/[*?\[\]]/.test(pattern)) continue;
-      tests.add(`-path ${shellWordForFindTest(`./${pattern}`)}`);
+  for (const rule of parseExcludeRules(excludePatterns)) {
+    if (rule.include) break;
+    let pattern = rule.pattern;
+    // Only directories are pruned, and `dir/***` matches the directory too.
+    if (pattern.endsWith('/***')) pattern = pattern.slice(0, -4);
+    if (!rule.anchored) pattern = pattern.replace(/^(?:\*\*\/)+/, '');
+    if (!pattern || pattern.includes('**') || /[\\[\]\r\n]/.test(pattern)) continue;
+    const word = shellWordForFindTest(byteStringToUtf8(pattern));
+    if (rule.anchored) {
+      if (/[*?]/.test(pattern)) continue;
+      tests.add(`-path ${shellWordForFindTest(`./${byteStringToUtf8(pattern)}`)}`);
     } else if (!pattern.includes('/')) {
       // -name uses fnmatch on the basename, same as slash-free rsync patterns.
-      if (/[\r\n]/.test(pattern)) continue;
-      tests.add(`-name ${shellWordForFindTest(pattern)}`);
+      tests.add(`-name ${word}`);
     }
   }
   if (tests.size === 0) return '';
@@ -693,6 +694,7 @@ function createRemoteFindParser(matcher: ExcludeMatcher): {
   let root: PathSourceEntry | null = null;
   const entries: PathSourceEntry[] = [];
   let skippedSpecial = 0;
+  let vanishedLinks = 0;
   let records = 0;
   let totalFields = 0;
   const recordFields: Buffer[] = [];
@@ -756,6 +758,11 @@ function createRemoteFindParser(matcher: ExcludeMatcher): {
     }
     const type: PathSourceEntry['type'] = typeChar;
     if (matcher(relPath, type === 'd')) return;
+    if (type === 'l' && linkBytes.length === 0) {
+      // Links always have a target: this one vanished before find read it.
+      vanishedLinks += 1;
+      return;
+    }
     const size = Number.parseInt(sizeText, 10);
     const mode = Number.parseInt(modeText, 8);
     const uid = Number.parseInt(uidText, 10);
@@ -828,50 +835,66 @@ function createRemoteFindParser(matcher: ExcludeMatcher): {
         root,
         entries: sortEntriesByRelPath(entries),
         skippedSpecial,
-        vanishedDuringListing: 0,
+        vanishedDuringListing: vanishedLinks,
       };
     },
   };
+}
+
+/**
+ * Number of folders/files that vanished while find walked the source, or null
+ * when anything else went wrong (including the source folder itself).
+ */
+export function countFindVanished(stderr: string): number | null {
+  let vanished = 0;
+  for (const line of stderr.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const match = /^find: (.+): No such file or directory$/.exec(line);
+    if (!match || !/^['"`\u2018]?\.\/./.test(match[1]!)) return null;
+    vanished += 1;
+  }
+  return vanished;
 }
 
 function normalizeTarMemberName(raw: string): string {
   return raw.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
 }
 
-function escapeTarDiagnosticPath(value: string): string {
-  let out = '';
-  for (const ch of value) {
-    switch (ch) {
-      case '\\':
-        out += '\\\\';
-        break;
-      case '\n':
-        out += '\\n';
-        break;
-      case '\r':
-        out += '\\r';
-        break;
-      case '\t':
-        out += '\\t';
-        break;
-      case '\b':
-        out += '\\b';
-        break;
-      case '\f':
-        out += '\\f';
-        break;
-      case '\v':
-        out += '\\v';
-        break;
-      case '\a':
-        out += '\\a';
-        break;
-      default:
-        out += ch;
+const TAR_ESCAPES: Record<string, number> = {
+  a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13,
+};
+
+/**
+ * Undo GNU tar's quoting of a name in a diagnostic: C-style escapes, `\\ooo`
+ * octal bytes (everything outside ASCII under LC_ALL=C) and `\\:`.
+ */
+export function decodeTarDiagnosticName(quoted: string): string {
+  if (!quoted.includes('\\')) return quoted;
+  const parts: Buffer[] = [];
+  for (let i = 0; i < quoted.length; i += 1) {
+    if (quoted[i] !== '\\' || i + 1 >= quoted.length) {
+      const next = quoted.indexOf('\\', i + 1);
+      const end = next < 0 ? quoted.length : next;
+      parts.push(Buffer.from(quoted.slice(i, end), 'utf8'));
+      i = end - 1;
+      continue;
     }
+    const octal = /^[0-3][0-7]{2}/.exec(quoted.slice(i + 1, i + 4));
+    if (octal) {
+      parts.push(Buffer.from([parseInt(octal[0], 8)]));
+      i += 3;
+      continue;
+    }
+    i += 1;
+    const code = TAR_ESCAPES[quoted[i]!];
+    parts.push(code === undefined ? Buffer.from(quoted[i]!, 'utf8') : Buffer.from([code]));
   }
-  return out;
+  return Buffer.concat(parts).toString('utf8');
 }
+
+const TAR_VANISHED_RE = /^(.*): Cannot (?:stat|open): No such file or directory$/;
+const TAR_CHANGED_RE =
+  /^(.*): (?:file changed as we read it|File shrank by \d+ bytes; padding with zeros)$/;
 
 type TarStderrAnalysis = {
   vanished: Set<string>;
@@ -886,51 +909,23 @@ function analyzeTarStderr(
   const vanished = new Set<string>();
   const changed = new Set<string>();
   const errors: string[] = [];
-  const lookup = new Map<string, string>();
-  for (const relPath of requested) {
-    lookup.set(relPath, relPath);
-    const escaped = escapeTarDiagnosticPath(relPath);
-    if (escaped !== relPath) lookup.set(escaped, relPath);
-  }
-  const entries = [...lookup.entries()].sort((a, b) => b[0].length - a[0].length);
-  for (const rawLine of stderr.split(/\r?\n/)) {
-    if (!rawLine.trim()) continue;
-    if (/^tar: Exiting with failure status due to previous errors\s*$/.test(rawLine)) {
-      continue;
-    }
-    if (!rawLine.startsWith('tar: ')) {
-      errors.push(rawLine);
-      continue;
-    }
-    const rest = rawLine.slice(5);
-    let matchedPath: string | null = null;
-    let message = '';
-    for (const [key, relPath] of entries) {
-      if (rest.startsWith(`${key}: `)) {
-        matchedPath = relPath;
-        message = rest.slice(key.length + 2);
-        break;
-      }
-    }
-    if (!matchedPath) {
-      errors.push(rawLine);
-      continue;
-    }
-    if (
-      message === 'Cannot stat: No such file or directory' ||
-      message === 'Cannot open: No such file or directory'
-    ) {
-      vanished.add(matchedPath);
-      continue;
-    }
-    if (
-      message === 'file changed as we read it' ||
-      /^File shrank by \d+ bytes; padding with zeros$/.test(message)
-    ) {
-      changed.add(matchedPath);
-      continue;
-    }
-    errors.push(rawLine);
+  const names = new Set(requested);
+  const requestedName = (reported: string): string | null => {
+    const quoted = reported.replace(/^\.\//, '');
+    if (names.has(quoted)) return quoted;
+    const decoded = decodeTarDiagnosticName(quoted);
+    return names.has(decoded) ? decoded : null;
+  };
+  for (const line of stderr.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if (/^tar: Exiting with failure status due to previous errors\s*$/.test(line)) continue;
+    const rest = line.startsWith('tar: ') ? line.slice(5) : '';
+    const gone = TAR_VANISHED_RE.exec(rest);
+    const touched = gone ? null : TAR_CHANGED_RE.exec(rest);
+    const name = requestedName((gone ?? touched)?.[1] ?? '');
+    if (name && gone) vanished.add(name);
+    else if (name && touched) changed.add(name);
+    else errors.push(line);
   }
   return { vanished, changed, errors };
 }
@@ -1006,10 +1001,11 @@ export function createServerPathSourceAdapter(
       const excludePatterns = listOptions.excludePatterns ?? [];
       const matcher = createExcludeMatcher(excludePatterns);
       const prune = buildFindPruneExpression(excludePatterns);
-      const command = `cd -- ${remotePathShellWord(remotePath)} && LC_ALL=C find . -mindepth 0${prune} -printf '${FIND_FORMAT}'`;
+      const command = `cd -- ${remotePathShellWord(remotePath)} && LC_ALL=C find . -ignore_readdir_race -mindepth 0${prune} -printf '${FIND_FORMAT}'`;
       const stream = await openStream(command, undefined, {
         signal,
         label: 'SSH source listing',
+        stderrLimit: MAX_TAR_STDERR_BYTES,
       });
       const parser = createRemoteFindParser(matcher);
       let totalBytes = 0;
@@ -1037,7 +1033,10 @@ export function createServerPathSourceAdapter(
             `Remote listing failed: terminated by signal ${completion.signal}`
           );
         }
-        if (completion.code !== 0) {
+        // find exits 1 when a folder vanished before it was read; the source is
+        // live, so that alone is a warning. Every other complaint is an error.
+        const vanished = countFindVanished(completion.stderr ?? '');
+        if (completion.code !== 0 && !(completion.code === 1 && vanished)) {
           throw new Error(
             `Remote listing failed (exit ${completion.code ?? 'unknown'}): ${
               (completion.stderr ?? '').trim() || 'no stderr'
@@ -1045,7 +1044,10 @@ export function createServerPathSourceAdapter(
           );
         }
         if (parseError) throw parseError;
-        return parser.finish();
+        const listing = parser.finish();
+        listing.vanishedDuringListing =
+          (listing.vanishedDuringListing ?? 0) + (completion.code === 0 ? 0 : (vanished ?? 0));
+        return listing;
       } finally {
         if (!finished) {
           try {
@@ -1065,14 +1067,17 @@ export function createServerPathSourceAdapter(
         return;
       }
       for (const relPath of relPaths) validateRelPathForFetch(relPath);
+      // `./` keeps a name like `-x` from being read as an option, and
+      // --no-unquote keeps `a\\tb` as it is. GNU tar before 1.29 (CentOS 7) has
+      // no --verbatim-files-from, which would do both.
       const stdin = Buffer.concat(
         relPaths.flatMap((relPath) => [
-          Buffer.from(relPath, 'utf8'),
+          Buffer.from(`./${relPath}`, 'utf8'),
           Buffer.from([0]),
         ])
       );
       const command =
-        `cd -- ${remotePathShellWord(remotePath)} && LC_ALL=C tar -cf - --format=gnu --no-recursion --hard-dereference --null --verbatim-files-from -T -`;
+        `cd -- ${remotePathShellWord(remotePath)} && LC_ALL=C tar -cf - --format=gnu --no-recursion --hard-dereference --null --no-unquote -T -`;
       const stream = await openStream(command, stdin, {
         signal,
         bandwidthLimitKbps: fetchOptions.bandwidthLimitKbps,

@@ -40,6 +40,11 @@ export type ParsedTarHeader = {
   linknameBytes: Buffer;
   /** True when the member is a sparse file (GNU 'S' or pax GNU.sparse.*). */
   sparse: boolean;
+  /**
+   * The name, link target or size comes from pax records, or from a prefix
+   * field without the POSIX magic: BusyBox tar reads such a member differently.
+   */
+  paxOverrides?: boolean;
   /** Raw pax `mtime` value (may carry sub-second digits) when a pax header set it. */
   paxMtime?: string;
   /** Raw pax `atime` value when a pax header set it. */
@@ -298,6 +303,7 @@ function parseHeader(block: Buffer): ParsedTarHeader {
     const prefix = rawStringField(block, 345, 155);
     if (prefix.length > 0) nameBytes = Buffer.concat([prefix, Buffer.from('/'), nameBytes]);
   }
+  const oddPrefix = magic !== 'ustar\0' && block[345] !== 0;
   const uname = decodeStringField(block, 265, 32);
   const gname = decodeStringField(block, 297, 32);
   return {
@@ -315,6 +321,7 @@ function parseHeader(block: Buffer): ParsedTarHeader {
     linkname: linknameBytes.toString('utf8'),
     linknameBytes,
     sparse: typeflag === 'S',
+    ...(oddPrefix ? { paxOverrides: true } : {}),
   };
 }
 
@@ -396,16 +403,19 @@ function applyPaxRecords(
     switch (key) {
       case 'path':
         if (options.global) break;
+        header.paxOverrides = true;
         header.nameBytes = stripTrailingNuls(value);
         header.name = header.nameBytes.toString('utf8');
         break;
       case 'linkpath':
         if (options.global) break;
+        header.paxOverrides = true;
         header.linknameBytes = stripTrailingNuls(value);
         header.linkname = header.linknameBytes.toString('utf8');
         break;
       case 'size':
         header.size = paxInteger(value, key);
+        header.paxOverrides = true;
         break;
       case 'mtime':
         header.mtime = paxSeconds(value);

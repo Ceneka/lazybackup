@@ -42,8 +42,8 @@ describe('assertValidDockerVolumeName', () => {
 describe('buildTarExcludeArgs', () => {
   test('quotes patterns for the shell', () => {
     const args = buildTarExcludeArgs(['*.log', "foo'bar"]);
-    expect(args).toContain("--exclude='*.log'");
-    expect(args).toContain(`--exclude='foo'\\''bar'`);
+    expect(args).toContain("--exclude='*/*.log'");
+    expect(args).toContain(`--exclude='*/foo'\\''bar'`);
   });
 });
 
@@ -61,7 +61,7 @@ describe('buildPackDockerVolumeCommand', () => {
     expect(cmd).toContain('tar czf -');
     expect(cmd).not.toContain('/to');
     expect(cmd).not.toContain('mktemp');
-    expect(cmd).toContain(`--exclude='lost+found'`);
+    expect(cmd).toContain(`--exclude='*/lost+found'`);
     expect(cmd).toContain('-C /data .');
   });
 

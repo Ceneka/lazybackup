@@ -718,7 +718,7 @@ export function HistoryRestoreButton({
                     : "This copies the backed-up files back onto the target path (this host, an SSH host, or an S3 prefix). Choose a new location to keep the original untouched, or restore in place to overwrite it. Files at the target that are not in the backup are not deleted."
                   : isGit
                     ? "This unpacks the bare Git mirror archive into the target directory (this host or an SSH dest). Existing files at that path may be overwritten."
-                    : "This uploads the backup archive to the target host and extracts it into the selected paths of the target volume. Existing files in that volume will be overwritten. Images, networks, and compose config are not restored."}
+                    : "This uploads the backup archive to the target host and extracts it into the selected paths of the target volume. Existing files in that volume will be overwritten, so stop the containers that use it first. Images, networks, and compose config are not restored."}
           </AlertDialogDescription>
         </AlertDialogHeader>
 

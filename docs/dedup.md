@@ -116,7 +116,7 @@ design compares with restic, Borg, Kopia and others see
   collapsed, `..` escapes refused; a key that is both an object and a folder
   fails the run; when two keys map to one path the last listed key wins, as
   before, with a note in the log). Exclude patterns use the same
-  rsync-compatible matcher as local/SSH sources (the old S3 path passed them
+  rsync-compatible matcher as every other mode (the old S3 path passed them
   to GNU tar `--exclude`, whose glob rules differ slightly: `*` crosses `/`
   there and patterns match any trailing path). Directories are synthesized
   from the key prefixes. Headers are deterministic: files `0644`, folders
@@ -585,12 +585,12 @@ manifest). Verify needs a friend app that supports object checks (see
   same as with staging. Path restores stage the archive *and* its extracted
   tree, so `auto` stages them only when the temp dir has room for both
   (stored archive + raw tar size). In stream mode the first pass is a full
-  safety check (the same member rules as the staged extraction: types,
-  absolute paths, `..`, paths through symlinks, link targets, plus a required
-  end-of-archive marker) that also detects the layout (one root folder, one
+  safety check (the staged extraction runs the same one: types, absolute
+  paths, `..`, paths through symlinks, link targets, plus a required
+  end-of-archive marker; no limit on the number of members) that also detects the layout (one root folder, one
   file, or a flat tree); the second pass re-emits a clean tar (root folder
-  stripped, raw name bytes kept, symlinks escaping the tree dropped as the
-  staged flow and its `rsync --safe-links` do) into `tar -xf -` on this host,
+  stripped, raw name bytes kept, symlinks escaping the tree dropped like
+  `rsync --safe-links` and listed in the restore log, first 20) into `tar -xf -` on this host,
   gzip over SSH into `tar -xzf -` on a server, or one S3 object per regular
   file (directories and symlinks are not objects, hard links are re-read from
   their target's object, large files go up as bounded multipart uploads). A
@@ -600,7 +600,9 @@ manifest). Verify needs a friend app that supports object checks (see
   the temp dir. An existing folder is merged in place (files not in the
   backup are kept); a failure there leaves it partially restored and the
   error says so. A single-file backup goes through a temp file next to the
-  target path. Hard links stay hard links (the staged rsync copy stores them
+  target path. Folders are written with owner access and get their archived
+  mode at the end, so a user other than root can restore read-only folders.
+  Hard links stay hard links (the staged rsync copy stores them
   as separate files). Git mirror restores in stream mode run the strict check
   over one pass, then `tar -xzf -` from a second pass; restores onto a server
   (both modes) stream the archive over SSH stdin into `tar -xzf -`, with no

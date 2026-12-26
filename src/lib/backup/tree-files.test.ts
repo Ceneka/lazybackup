@@ -37,13 +37,13 @@ afterEach(async () => {
 });
 
 describe('tree path normalization', () => {
-  test('normalizes and rejects traversal, absolute paths, NUL and backslash', () => {
+  test('normalizes and rejects traversal, absolute paths and NUL, keeps backslashes (TAR-3)', () => {
     expect(normalizeTreeRequestPath('./a//b/')).toBe('a/b');
     expect(normalizeTreeRequestPath('')).toBe('');
     expect(() => normalizeTreeRequestPath('../x')).toThrow(/\.\./);
     expect(() => normalizeTreeRequestPath('/etc/passwd')).toThrow(/relative/);
     expect(() => normalizeTreeRequestPath('a\0b')).toThrow(/NUL/);
-    expect(() => normalizeTreeRequestPath('a\\b')).toThrow(/backslash/);
+    expect(normalizeTreeRequestPath('a\\b/..\\c')).toBe('a\\b/..\\c');
   });
 });
 
@@ -190,7 +190,7 @@ describe('tree selection restore safety and remote tar download', () => {
     for (let i = 0; i < 120; i += 1) {
       await fs.writeFile(path.join(big, `f-${i}.txt`), `content-${i}\n`);
     }
-    const weirdNames = ['#hash; semi.txt', '-leading-dash.txt', 'line\nbreak.txt', 'sp ace.txt'];
+    const weirdNames = ['#hash; semi.txt', '-leading-dash.txt', 'line\nbreak.txt', 'sp ace.txt', 'win\\new\\t.txt'];
     for (const name of weirdNames) {
       await fs.writeFile(path.join(root, name), `${name}\n`);
     }
@@ -242,7 +242,7 @@ describe('tree selection restore safety and remote tar download', () => {
     const base = await tempDir();
     const source = path.join(base, 'source');
     const dest = path.join(base, 'dest');
-    const names = ['#hash; semi.txt', '-leading-dash.txt', 'line\nbreak.txt', 'sp ace.txt'];
+    const names = ['#hash; semi.txt', '-leading-dash.txt', 'line\nbreak.txt', 'sp ace.txt', 'win\\new\\t.txt'];
     await fs.mkdir(path.join(source, 'sub dir'), { recursive: true });
     await fs.mkdir(path.join(dest, 'sub dir'), { recursive: true });
     for (const name of names) {

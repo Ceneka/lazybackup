@@ -17,7 +17,11 @@ import { constants as fsConstants } from 'fs';
 import fs from 'fs/promises';
 import { Readable, pipeline } from 'stream';
 import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
-import { createExcludeMatcher } from '@/lib/backup/exclude-patterns';
+import {
+  byteStringToUtf8,
+  createExcludeMatcher,
+  parseExcludeRules,
+} from '@/lib/backup/exclude-patterns';
 import {
   buildHardlinkTarCommand,
   evaluateSourceTarExit,
@@ -440,12 +444,15 @@ export async function pushTreeOverSsh(options: {
  * every pattern is applied again here.
  */
 export function literalTarExcludes(patterns: readonly string[]): string[] {
+  const rules = parseExcludeRules(patterns);
+  // A `+ pattern` can keep what a later pattern excludes; tar has no such rule.
+  if (rules.some((rule) => rule.include)) return [];
   const result: string[] = [];
-  for (const raw of patterns) {
-    const pattern = raw.replace(/^(?:\.\/)+/, '');
-    if (!pattern || pattern.endsWith('/')) continue;
+  for (const rule of rules) {
+    if (rule.directoryOnly) continue;
+    const pattern = byteStringToUtf8(rule.pattern);
     if (/[*?[\]\\\r\n]/.test(pattern.replace(/^\*(?=[^/]+$)/, ''))) continue;
-    if (pattern.startsWith('/')) result.push(`.${pattern.replace(/^\/+/, '/')}`);
+    if (rule.anchored) result.push(`./${pattern}`);
     else if (!pattern.includes('/')) result.push(pattern);
   }
   return result;

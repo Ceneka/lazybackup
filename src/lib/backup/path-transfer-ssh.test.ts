@@ -436,6 +436,9 @@ describe('server without rsync', () => {
       'node_modules',
       '*.log',
     ]);
+    // `./x` matches nothing in rsync, and a keep rule can override what follows it.
+    expect(literalTarExcludes(['./cache', '- tmp'])).toEqual(['tmp']);
+    expect(literalTarExcludes(['+ keep.log', '*.log'])).toEqual([]);
   });
 });
 

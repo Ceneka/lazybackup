@@ -13,6 +13,7 @@ import { streamCommandOutput, type StreamingRemoteOutput } from '@/lib/ssh/strea
 import type { DedupLandingMembersFactory } from './dedup-landing';
 import {
   buildFullTarCommand,
+  buildHardlinkTarCommand,
   createFullTarPathProducer,
   evaluateSourceTarExit,
   normalizeSourceMemberName,
@@ -295,6 +296,10 @@ describe('source tar exit policy', () => {
     );
     expect(vanished.ok).toBe(true);
     expect(vanished.vanished).toBe(1);
+    // BusyBox words it differently (TAR-10).
+    const busybox = 'tar: ./s1: No such file or directory\ntar: error exit delayed from previous errors\n';
+    expect(evaluateSourceTarExit(1, null, busybox)).toMatchObject({ ok: true, vanished: 1 });
+    expect(evaluateSourceTarExit(1, null, `tar: short read\n${busybox}`).ok).toBe(false);
     expect(evaluateSourceTarExit(2, null, 'sh: cd: /x: No such file or directory\n').ok).toBe(false);
     expect(evaluateSourceTarExit(2, null, 'tar: boom\n').ok).toBe(false);
   });
@@ -465,6 +470,28 @@ describe('full-tar fallback landing', () => {
     setTimeout(() => controller.abort(new Error('Cancelled by user')), 50);
     await expect(landing).rejects.toThrow();
     expect(killed).toBe(true);
+  });
+
+  test('backslashes in a name are read literally by the per-file tars (TAR-3)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-tar-literal-'));
+    try {
+      const name = 'win\\new\\t.txt';
+      await fs.writeFile(path.join(dir, name), 'data');
+      const { execFileSync } = await import('child_process');
+      const single = buildFullTarCommand({
+        kind: 'local',
+        sourcePath: path.join(dir, name),
+        rootType: 'file',
+        gzip: false,
+      });
+      const links = buildHardlinkTarCommand({ kind: 'local', sourcePath: dir, gzip: false });
+      for (const [command, input] of [[single, ''], [links, `./${name}\n`]] as const) {
+        const tar = execFileSync('sh', ['-c', command], { input });
+        expect(tar.subarray(0, 100).toString().replace(/\0+$/, '')).toBe(`./${name}`);
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 
   test('server commands quote the path and keep tar status through gzip', () => {

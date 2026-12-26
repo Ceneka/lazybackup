@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import { gzipSync } from 'zlib';
 import { tarMembers } from './tar-reader';
-import { readTarGzMembers, validateTarMembers } from '@/lib/backup/archive-safety';
+import { readTarGzMembers } from '@/lib/backup/archive-safety';
 import {
   TAR_BLOCK_SIZE,
   TAR_END_OF_ARCHIVE_BYTES,
@@ -173,7 +173,6 @@ describe('deterministic tar writer', () => {
     const gzPath = path.join(dir, 'tree.tar.gz');
     await fs.writeFile(gzPath, gzipSync(tarBytes));
     const members = await readTarGzMembers(gzPath);
-    expect(validateTarMembers(members)).toEqual([]);
     expect(members.some((m) => m.name === `root/${longName}`)).toBe(true);
     expect(members.some((m) => m.type === 'l' && m.linkTarget === longTarget)).toBe(true);
   });

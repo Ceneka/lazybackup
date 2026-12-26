@@ -33,6 +33,7 @@ import {
   streamRemoteCommandOutput,
   type SshCommandTarget,
 } from '@/lib/ssh/stream-command';
+import { TAR_LITERAL_NAMES } from './full-tar-dedup-path';
 import { restoreRequestError } from './restore-errors';
 import {
   captureLocalExistingDirMetadata,
@@ -69,7 +70,7 @@ export type S3TreeLocation = {
 };
 export type TreeLocation = LocalTreeLocation | SshTreeLocation | S3TreeLocation;
 
-/** Normalize a request path ('' for root); rejects traversal/absolute/NUL/backslash. */
+/** Normalize a request path ('' for root); rejects traversal/absolute/NUL (a backslash is part of a name). */
 export function normalizeTreeRequestPath(raw: string | null | undefined): string {
   if (raw == null) return '';
   if (typeof raw !== 'string') {
@@ -77,9 +78,6 @@ export function normalizeTreeRequestPath(raw: string | null | undefined): string
   }
   if (raw.includes('\0')) {
     throw restoreRequestError('Path contains a NUL byte', 'invalid-request');
-  }
-  if (raw.includes('\\')) {
-    throw restoreRequestError(`Path contains a backslash: ${JSON.stringify(raw)}`, 'invalid-request');
   }
   if (raw.startsWith('/')) {
     throw restoreRequestError(`Path must be relative: ${JSON.stringify(raw)}`, 'invalid-request');
@@ -1121,7 +1119,8 @@ export function buildSshTreeDownloadCommand(
     throw restoreRequestError('Select at least one path to download', 'invalid-request');
   }
   const args = paths.map((item) => shellSingleQuote(item)).join(' ');
-  const command = `tar -czf - -C ${remotePathShellWord(root)} -- ${args}`;
+  const literal = args.includes('\\') ? [`${TAR_LITERAL_NAMES} `, ' $u'] : ['', ''];
+  const command = `${literal[0]}tar${literal[1]} -czf - -C ${remotePathShellWord(root)} -- ${args}`;
   if (Buffer.byteLength(command, 'utf8') > MAX_SSH_TREE_DOWNLOAD_COMMAND_BYTES) {
     throw restoreRequestError(
       'Selection is too large to download over SSH in one request; download a folder or select fewer paths',
