@@ -1979,7 +1979,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           'Source: LazyBackup instance (SQLite + age vault + SSH keys)',
           packed.passphraseWrapped ? 'Wrap: age passphrase' : 'Wrap: none (trusted destination)',
           packed.snapshotFallback
-            ? 'Snapshot: WAL copy (Bun unavailable — SQLite snapshot taken by copying db + WAL sidecars)'
+            ? 'Snapshot: VACUUM INTO by the app itself (no Bun binary)'
             : null,
           selfTestLine || null,
           landed.stdout,
