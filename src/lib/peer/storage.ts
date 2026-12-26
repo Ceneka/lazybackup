@@ -99,8 +99,16 @@ export async function peerStorageBytes(peerId: string): Promise<number> {
   return (await getPeerUsage(peerId)).bytes;
 }
 
-/** Per-peer generation: bumped on every write so cached summaries never outlive one. */
-const storedByGeneration = new Map<string, number>();
+/**
+ * Per-peer generation: bumped on every write so cached summaries never outlive
+ * one. Shared through globalThis: the sync worker writes from another copy of
+ * this module than the routes that read the summary.
+ */
+type GlobalWithStoredBy = typeof globalThis & {
+  __lazybackupStoredByGeneration?: Map<string, number>;
+};
+const storedByGeneration = ((globalThis as GlobalWithStoredBy).__lazybackupStoredByGeneration ??=
+  new Map<string, number>());
 
 function bumpStoredByGeneration(peerId: string): void {
   storedByGeneration.set(peerId, (storedByGeneration.get(peerId) ?? 0) + 1);
