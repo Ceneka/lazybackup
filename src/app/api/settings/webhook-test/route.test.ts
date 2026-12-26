@@ -19,7 +19,7 @@ mock.module('@/lib/db', () => ({
   },
 }))
 
-const realNotify = await import('@/lib/notify/failure-webhook')
+const realNotify = { ...(await import('@/lib/notify/failure-webhook')) } // copy: Bun patches the live namespace when mocked
 
 mock.module('@/lib/notify/failure-webhook', () => ({
   ...realNotify,
@@ -47,6 +47,7 @@ afterAll(async () => {
   mock.restore()
   const freshDb = await import(`../../../../lib/db/index.ts?real=${Date.now()}`)
   mock.module('@/lib/db', () => freshDb)
+  mock.module('@/lib/notify/failure-webhook', () => realNotify)
 })
 
 describe('POST /api/settings/webhook-test body validation', () => {
