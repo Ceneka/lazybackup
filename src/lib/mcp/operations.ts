@@ -89,6 +89,8 @@ import {
   redactServer,
   redactSettingsForBearer,
 } from '@/lib/api/redact'
+import { acceptingChangedArtifact } from '@/lib/backup/changed-artifact'
+import { CHANGED_ARTIFACT_NEEDS_WHOLE } from '@/lib/backup/history-schema'
 import { resumeAutomation } from '@/lib/recovery/pause'
 import { SENSITIVE_SETTING_KEYS } from '@/lib/auth/constants'
 import { db } from '@/lib/db'
@@ -504,6 +506,7 @@ export async function restoreHistoryOp(
     targetPath?: string
     targetServerId?: string
     includePaths?: string[]
+    acceptChangedArtifact?: boolean
     wait?: boolean
   }
 ) {
@@ -512,6 +515,9 @@ export async function restoreHistoryOp(
   }
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
+  if (opts.acceptChangedArtifact && opts.includePaths) {
+    return errorResult(CHANGED_ARTIFACT_NEEDS_WHOLE)
+  }
   const wait = opts.wait !== false
   return audited(ctx.actor, 'restore_history', id, async () => {
     const historyEntry = await db.query.backupHistory.findFirst({
@@ -596,7 +602,7 @@ export async function restoreHistoryOp(
           target,
           triggeredBy: RESTORE_TRIGGER_MCP,
         },
-        async ({ signal, onLog, onPhase }): Promise<{ body: Record<string, unknown>; log: string }> => {
+        ({ signal, onLog, onPhase }) => acceptingChangedArtifact(opts.acceptChangedArtifact, onLog, async (): Promise<{ body: Record<string, unknown>; log: string }> => {
           const restoreOptions = {
             confirm: true,
             allowRetarget,
@@ -634,7 +640,7 @@ export async function restoreHistoryOp(
             targetPath: opts.targetPath,
           })
           return { body: { targetPath: restored.targetPath }, log: restored.log }
-        },
+        }),
         { onFinally: releaseRestoreLock, rememberPending: !wait }
       )
     } catch (error) {

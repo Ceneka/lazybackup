@@ -11,7 +11,17 @@ export const restoreHistorySchema = z.object({
   targetServerId: z.string().min(1).nullable().optional(),
   /** Selective restore: relative paths (files or folders) to restore instead of the whole backup. */
   includePaths: z.array(z.string()).min(1).max(1000).optional(),
+  /**
+   * Use the stored file even though its hash differs from the run's record (a
+   * later run wrote it, e.g. before this instance was recovered). A file that
+   * fails its own checks is refused anyway.
+   */
+  acceptChangedArtifact: z.boolean().optional(),
 });
+
+/** Browse files and its index are bound to the recorded file. */
+export const CHANGED_ARTIFACT_NEEDS_WHOLE =
+  'acceptChangedArtifact restores the whole backup: leave includePaths out';
 
 export const RESTORE_CONFIRM_REQUIRED =
   'Refusing to restore: pass confirm=true to proceed';

@@ -1924,6 +1924,7 @@ Streams the artifact as an attachment (plaintext; dedup manifests are materializ
 |------|----|------|----------|-------------|
 | `id` | path | string | yes | History entry id |
 | `retry` | query | string | no | Set to `1` to retry a failed Bro Space recall before downloading |
+| `acceptChanged` | query | string | no | Set to `1` to download a complete file that differs from the run’s record (see the 409) |
 
 **Example**
 
@@ -1936,10 +1937,11 @@ curl -sS "$LB_URL/api/history/<id>/download" \
 
 - **200** — Artifact bytes with `Content-Type: application/octet-stream`, `Content-Disposition` and `Content-Length` when known (`application/octet-stream`)
 - **202** — Bro Space recall pending: `{ status: "waiting", recallId, message }`
-- **400** — Artifact removed or cannot be downloaded / recall blocked
+- **400** — Artifact removed, damaged or cannot be downloaded / recall blocked
 - **401** — Missing or invalid credentials
 - **403** — Token is `read_only`
 - **404** — History entry or backup configuration not found
+- **409** — The file is complete but is not the one this run recorded; repeat with `acceptChanged=1`
 
 ### `GET /api/history/{id}/files` — Browse or search files inside a backup run
 
@@ -2007,7 +2009,7 @@ curl -sS "$LB_URL/api/history/<id>/files/download?path=<path>1&path=<path>2" \
 
 ### `POST /api/history/{id}/restore` — Restore a backup run
 
-Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first.
+Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.
 
 **Access:** `write` · **MCP:** `restore_history`
 
@@ -2029,6 +2031,7 @@ Restores a path, Docker volume, database or Git run. Requires `confirm: true`. B
 | `targetPath` | string | no |  |
 | `targetServerId` | string \| null | no |  |
 | `includePaths` | string[] | no |  |
+| `acceptChangedArtifact` | boolean | no |  |
 | `wait` | boolean | no |  |
 | `retry` | boolean | no |  |
 
@@ -2049,7 +2052,7 @@ curl -sS -X POST "$LB_URL/api/history/<id>/restore" \
 - **401** — Missing or invalid credentials
 - **403** — Retarget needs `remote_exec` or token is `read_only`
 - **404** — Backup history entry not found
-- **409** — A restore for this run/config is already active or a backup is running
+- **409** — A restore for this run/config is already active, a backup is running, or (wait mode) the stored file is not the one this run recorded
 - **502** — Retarget server unreachable
 
 ### `GET /api/restores` — List restore attempts

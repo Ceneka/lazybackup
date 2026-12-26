@@ -709,6 +709,12 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
             .describe(
               'Selective restore (path and docker_volume only): relative paths to restore instead of the whole backup'
             ),
+          acceptChangedArtifact: z
+            .boolean()
+            .optional()
+            .describe(
+              'Only after a restore was refused because the stored file is not the one this run recorded, and the user confirms it: a later run wrote it, so its date and settings are unknown. Damaged files are still refused. Whole backups only.'
+            ),
           wait: z
             .boolean()
             .optional()
@@ -717,13 +723,14 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
             ),
         }),
       },
-      async ({ id, confirm, targetPath, volumeName, databaseName, targetServerId, includePaths, wait }) =>
+      async ({ id, confirm, targetPath, volumeName, databaseName, targetServerId, includePaths, acceptChangedArtifact, wait }) =>
         ops.restoreHistoryOp(c, id, confirm, {
           targetPath,
           volumeName,
           databaseName,
           targetServerId,
           includePaths,
+          acceptChangedArtifact,
           wait,
         })
     )

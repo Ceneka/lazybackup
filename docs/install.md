@@ -144,7 +144,9 @@ Without Docker, stop LazyBackup and do the same in the folder that holds `data.d
   extra copies; you do not need to import them.
 - SSH keys that LazyBackup only knew by file path are not in the archive. Put those files back yourself.
 - Backups stored in `/backups` on the lost machine are not in the archive either. Backups on servers,
-  S3 or a friend's disk can be restored as soon as the instance is back.
+  S3 or a friend's disk can be restored as soon as the instance is back. Runs that happened after the
+  instance archive was made are not in its History, see [Backups newer than the recovered
+  records](#backups-newer-than-the-recovered-records).
 - An archive made by an older LazyBackup does not mark itself as a copy. If the original instance may
   still be running, also create an empty `data.db.recovered` file next to `data.db` before starting, so
   the instance starts paused as described below.
@@ -160,5 +162,23 @@ Once the original is off for good, press **Resume schedules** in the banner (or 
 `POST /api/scheduler/resume` with `{"confirm":true}`, or MCP `resume_schedules`). **Run now** works
 while paused, but it writes to the destination, so use it only when the original is off. Overdue
 alerts keep working, so a forgotten pause is noticed. Upgrades and normal restarts never pause.
+
+### Backups newer than the recovered records
+
+Without versioning, a database, volume, Git, encrypted or deduplicated backup keeps one file name. If
+such a backup ran after the instance archive was made, the file at the destination is newer than the
+record in the recovered History, and its checksum no longer matches. Restore and download then stop,
+check the file by itself, and tell you which case it is:
+
+- **Complete, but not the recorded file:** tick **Restore this newer file anyway** (download:
+  **Download anyway**). Nobody can tell from here when it was made, with which settings, or whether
+  LazyBackup wrote it, so restore to a new location first if you can. API:
+  `"acceptChangedArtifact": true`, or `?acceptChanged=1` for a download.
+- **Damaged, or encrypted with a key this instance does not have:** it is refused, also with the
+  confirmation.
+
+Only whole backups can be accepted this way, not selected files. A check of a deduplicated backup
+reports the same difference as a problem until the backup runs again. To keep the gap small, schedule
+the instance backup after your other backups.
 
 If a Bro Space friend stores the archive, the [recovery kit](./bro-space.md) does this from the browser.

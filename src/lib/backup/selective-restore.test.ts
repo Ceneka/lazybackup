@@ -1155,7 +1155,7 @@ describe('file download checks and index binding', () => {
     // While the history row still expects the old hash, the overwritten file
     // must not be served under the old run.
     await expect(downloadHistoryFiles('h-rewrite', ['old.txt'])).rejects.toThrow(
-      /SHA-256 mismatch/i
+      /is not the file this run recorded/i
     );
     const newSha = createHash('sha256').update(await fs.readFile(artifactPath)).digest('hex');
     await testDb

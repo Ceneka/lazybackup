@@ -96,6 +96,6 @@ describe('resolveRestoreArtifactInput (deduplicated, local store)', () => {
       expectedSha256: '0'.repeat(64),
     }).catch((err: unknown) => err as Error);
     expect(error).toBeInstanceOf(Error);
-    expect(error!.message).toContain('integrity check failed');
+    expect((error as { code?: string }).code).toBe('artifact-changed');
   });
 });

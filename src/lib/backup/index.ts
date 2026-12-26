@@ -118,7 +118,7 @@ import {
 } from './dedup-archive-mode';
 import { landStreamedDedupArchive } from './dedup-archive-stream';
 import { downloadPeerObject } from '@/lib/peer/client';
-import { assertFileSha256 } from '@/lib/peer/digest';
+import { assertRestoreArtifact } from './changed-artifact';
 import {
   downloadFile,
   acquireS3Client,
@@ -4557,7 +4557,9 @@ export async function resolveLocalRestoreArtifact(options: {
     const localStat = await fs.stat(localPath).catch(() => null);
     if (localStat?.isFile()) {
       options.signal?.throwIfAborted();
-      await assertFileSha256(localPath, options.expectedSha256, 'restore artifact', {
+      await assertRestoreArtifact(localPath, options.expectedSha256, {
+        artifactPath: options.artifactPath,
+        strict: kind === 'peer',
         signal: options.signal,
       });
       options.signal?.throwIfAborted();
@@ -4878,7 +4880,9 @@ export async function resolveLocalPathRestoreTree(options: {
         const st = await fs.stat(localPath);
         if (st.isFile()) {
           options.signal?.throwIfAborted();
-          await assertFileSha256(localPath, options.expectedSha256, 'restore artifact', {
+          await assertRestoreArtifact(localPath, options.expectedSha256, {
+            artifactPath: options.artifactPath,
+            strict: kind === 'peer',
             signal: options.signal,
           });
           options.signal?.throwIfAborted();

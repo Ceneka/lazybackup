@@ -101,6 +101,16 @@ export async function encryptFileToPath(
   };
 }
 
+/** Plaintext stream of a local `.age` file. Rejects when no identity fits it. */
+export async function openDecryptedFile(
+  inputPath: string,
+  identities: string | string[]
+): Promise<Readable> {
+  const decrypter = makeDecrypter(normalizeIdentities(identities));
+  const inputWeb = Readable.toWeb(createReadStream(inputPath)) as ReadableStream<Uint8Array>;
+  return Readable.fromWeb((await decrypter.decrypt(inputWeb)) as never);
+}
+
 /**
  * Decrypt a local `.age` file to `outPath` using one or more identities.
  * Streams both ways: restore artifacts can be much larger than memory.
@@ -113,17 +123,13 @@ export async function decryptFileToPath(
   options?: { signal?: AbortSignal }
 ): Promise<{ bytesOut: number }> {
   options?.signal?.throwIfAborted();
-  const decrypter = makeDecrypter(normalizeIdentities(identities));
-  const inputWeb = Readable.toWeb(createReadStream(inputPath)) as ReadableStream<Uint8Array>;
-  const plainWeb = await decrypter.decrypt(inputWeb);
+  const plain = await openDecryptedFile(inputPath, identities);
   try {
     const out = createWriteStream(outPath, { mode: 0o600 });
     if (options?.signal) {
-      await pipeline(Readable.fromWeb(plainWeb as never), out, {
-        signal: options.signal,
-      });
+      await pipeline(plain, out, { signal: options.signal });
     } else {
-      await pipeline(Readable.fromWeb(plainWeb as never), out);
+      await pipeline(plain, out);
     }
     await fs.chmod(outPath, 0o600);
   } catch (error) {
