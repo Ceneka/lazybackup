@@ -637,8 +637,8 @@ export async function runMaintenancePass(
       console.warn('Maintenance: restore-test container cleanup failed:', error);
     }
     try {
-      const { sweepStaleAppTemps } = await import('@/lib/maintenance/temp-sweep');
-      const swept = await sweepStaleAppTemps();
+      const { processStartMs, sweepStaleAppTemps } = await import('@/lib/maintenance/temp-sweep');
+      const swept = await sweepStaleAppTemps({ liveSinceMs: processStartMs() });
       if (swept.tempDirsRemoved > 0) {
         console.log(`Maintenance: removed ${swept.tempDirsRemoved} stale temp dir(s)`);
       }

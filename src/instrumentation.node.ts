@@ -105,8 +105,8 @@ export async function registerNode(): Promise<void> {
   console.log('🚀 Initializing server components...');
   // A crash can leave plaintext archives in os.tmpdir() and aborted local
   // landings as `.partial` files. Sweep them before any run starts.
-  const { sweepStaleAppTemps } = await import('./lib/maintenance/temp-sweep');
-  const sweptTemps = await sweepStaleAppTemps().catch(() => null);
+  const { processStartMs, sweepStaleAppTemps } = await import('./lib/maintenance/temp-sweep');
+  const sweptTemps = await sweepStaleAppTemps({ liveSinceMs: processStartMs() }).catch(() => null);
   if (
     sweptTemps &&
     (sweptTemps.tempDirsRemoved > 0 || sweptTemps.partialFilesRemoved > 0)

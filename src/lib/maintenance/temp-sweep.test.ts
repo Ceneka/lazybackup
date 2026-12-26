@@ -172,3 +172,26 @@ describe('sweepStaleAppTemps', () => {
     expect(result.partialFilesRemoved).toBe(0);
   });
 });
+
+test('keeps files this process may still be using, however old their mtime', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-temp-sweep-live-'));
+  try {
+    const liveSinceMs = Date.now() - 1000;
+    const tmp = path.join(dir, 'tmp');
+    const store = path.join(dir, 'store');
+    const staged = path.join(tmp, 'lazybackup-db-live');
+    const partial = path.join(store, '.db.tar.gz.deadbeefdeadbeef.partial');
+    await entry(staged, oldTime);
+    await entry(partial, oldTime, 'file');
+
+    const options = { tmpDir: tmp, storageRoot: store };
+    await sweepStaleAppTemps({ ...options, liveSinceMs });
+    expect([await exists(staged), await exists(partial)]).toEqual([true, true]);
+
+    // The next process sweeps them.
+    await sweepStaleAppTemps({ ...options, liveSinceMs: Date.now() + 1000 });
+    expect([await exists(staged), await exists(partial)]).toEqual([false, false]);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
