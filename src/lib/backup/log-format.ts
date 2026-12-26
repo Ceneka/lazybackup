@@ -4,6 +4,7 @@ export const LOG_SECTION = {
   onFailure: '========== On-Failure Commands ==========',
   transferRsync: '========== Backup Transfer (rsync) ==========',
   transferScp: '========== Backup Transfer (scp) ==========',
+  transferSsh: '========== Backup Transfer (ssh) ==========',
   transferDocker: '========== Docker Volume Backup ==========',
   transferDatabase: '========== Database Dump Backup ==========',
   transferInstance: '========== LazyBackup Instance Backup ==========',
@@ -13,7 +14,7 @@ export const LOG_SECTION = {
 } as const;
 
 const TRANSFER_HEADER_RE =
-  /={10} (?:Backup Transfer \((?:rsync|scp)\)|Docker Volume Backup|Database Dump Backup|LazyBackup Instance Backup) ={10}/;
+  /={10} (?:Backup Transfer \((?:rsync|scp|ssh)\)|Docker Volume Backup|Database Dump Backup|LazyBackup Instance Backup) ={10}/;
 
 type CommandResult = {
   stdout: string;
@@ -70,6 +71,8 @@ export function combineBackupLog(
         ? LOG_SECTION.transferRsync
         : method === 'scp' || method.includes('scp')
           ? LOG_SECTION.transferScp
+          : method === 'ssh' || method === 'push-ssh'
+            ? LOG_SECTION.transferSsh
           : method.includes('docker')
             ? LOG_SECTION.transferDocker
             : method.includes('database')
@@ -84,13 +87,7 @@ export function combineBackupLog(
 
   sections.push([transferHeader, '', transferLog].join('\n'));
 
-  const unsafeSymlinks = parseRsyncUnsafeSymlinkWarnings(
-    `${transferLog}\n${transferStderr}`
-  );
-  const warningsLog = buildSymlinkWarningLog(
-    unsafeSymlinks,
-    `rsync skipped ${unsafeSymlinks.length} symlink(s) that point outside the backed-up tree (--safe-links):`
-  );
+  const warningsLog = buildUnsafeSymlinkLog(`${transferLog}\n${transferStderr}`);
   if (warningsLog) {
     sections.push(warningsLog);
   }
@@ -163,6 +160,13 @@ export function parseBackupSkippedSymlinks(
   return { source: null, count: 0, targetBytes: 0, detailLines: 0 };
 }
 
+/** Transfer output line with the true total when not every skipped symlink is listed. */
+export function skippedSymlinkTotalLine(count: number): string {
+  return `skipped unsafe symlinks in total: ${count}`;
+}
+
+export const SYMLINK_TOTAL_RE = /^skipped unsafe symlinks in total: (\d+)$/;
+
 export type UnsafeSymlinkWarning = { name: string; target: string };
 
 /**
@@ -181,6 +185,24 @@ export function parseRsyncUnsafeSymlinkWarnings(text: string): UnsafeSymlinkWarn
     }
   }
   return warnings;
+}
+
+/**
+ * Warning block for the links a path backup leaves out. Absolute links are
+ * always left out, even when they point inside the backed-up folder: at the
+ * destination they would point at the original folder (or outside the restore
+ * target), and a later run could be made to write through them.
+ */
+export function buildUnsafeSymlinkLog(transferOutput: string): string {
+  const listed = parseRsyncUnsafeSymlinkWarnings(transferOutput);
+  const total = transferOutput
+    .split(/\r?\n/)
+    .reduce((max, line) => Math.max(max, Number(SYMLINK_TOTAL_RE.exec(line)?.[1] ?? 0)), listed.length);
+  const block = buildSymlinkWarningLog(
+    listed,
+    `rsync skipped ${total} symlink(s) that are not in this backup: their target is an absolute path or outside the backed-up folder (--safe-links). Use relative links inside the folder to keep them:`
+  );
+  return total > listed.length && block ? `${block}\n- … and ${total - listed.length} more` : block;
 }
 
 /** Warning block for symlinks rsync refused / S3 could not store. Empty when none. */

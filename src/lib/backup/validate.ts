@@ -8,10 +8,13 @@ import type { BackupConfigWithEndpoints } from '@/lib/backup/index';
 import { assertLocalDestinationPath, expandLocalPath } from '@/lib/backup/local-paths';
 import {
   buildRemoteDestWritableCommand,
+  buildRemotePathKindCommand,
   buildRemoteSourceReadableCommand,
   lastRemoteOutputLines,
+  parseRemotePathKind,
   REMOTE_SOURCE_MISSING_EXIT,
 } from '@/lib/backup/remote-path-probe';
+import { findPathOverlap, overlapExcludeLog } from '@/lib/backup/path-overlap';
 import {
   connectionFromConfig,
   testDatabaseConnectionLocal,
@@ -612,12 +615,20 @@ export async function validateBackupConfig(
   // connection instead of two), then disposed.
   let sourceCapabilities: Awaited<ReturnType<typeof testServerBackupCapabilities>> | null = null;
   let sourceSshForS2s: Awaited<ReturnType<typeof connectToServer>> | null = null;
+  let sourceIsFile = false;
 
   if (sourceKind === 'local' && sourceType === 'path') {
     const sourcePath = expandLocalPath(config.sourcePath);
     try {
       await fs.access(sourcePath);
-      push(checks, 'source-path', 'Source path', 'pass', `Readable: ${sourcePath}`);
+      sourceIsFile = (await fs.stat(sourcePath)).isFile();
+      push(
+        checks,
+        'source-path',
+        'Source path',
+        'pass',
+        `Readable${sourceIsFile ? ' (single file)' : ''}: ${sourcePath}`
+      );
     } catch {
       push(checks, 'source-path', 'Source path', 'fail', `Not accessible: ${sourcePath}`);
     }
@@ -763,12 +774,14 @@ export async function validateBackupConfig(
           );
           const sshUser = config.server.username;
           if (probe.code === 0) {
+            const kind = await ssh.execCommand(buildRemotePathKindCommand(config.sourcePath));
+            sourceIsFile = parseRemotePathKind(kind.stdout) === 'file';
             push(
               checks,
               'source-remote-path',
               'Source path on server',
               'pass',
-              `Readable by ${sshUser}: ${config.sourcePath}`
+              `Readable by ${sshUser}${sourceIsFile ? ' (single file)' : ''}: ${config.sourcePath}`
             );
           } else if (probe.code === REMOTE_SOURCE_MISSING_EXIT) {
             push(
@@ -795,6 +808,28 @@ export async function validateBackupConfig(
           sourceSshForS2s = ssh;
         }
       }
+    }
+  }
+
+  // --- Source and destination on the same machine ---
+  if (sourceType === 'path') {
+    const ssh = sourceSshForS2s;
+    const overlap = await findPathOverlap(config, {
+      sourceIsFile,
+      deleteExtraneous:
+        Boolean(config.deleteExtraneous) && !config.enableDedup && !config.enableEncryption,
+      exec: ssh ? (command) => ssh.execCommand(command) : null,
+    });
+    if (overlap.problem) {
+      push(checks, 'path-overlap', 'Source and destination', 'fail', overlap.problem);
+    } else if (overlap.exclude) {
+      push(
+        checks,
+        'path-overlap',
+        'Source and destination',
+        'warn',
+        overlapExcludeLog(config.destinationPath, overlap.exclude)
+      );
     }
   }
 

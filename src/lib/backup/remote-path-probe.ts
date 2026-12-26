@@ -57,15 +57,15 @@ export function lastRemoteOutputLines(text: string | null | undefined, maxLines 
 }
 
 /**
- * Files listed by the SCP fallback's `cd <path> && find . -type f`. A failed
- * listing (missing path, a `cd`/`find` permission error, …) throws with the
- * remote error instead of passing for an empty folder, and an empty listing
- * says what the fallback cannot copy.
+ * Files listed by the SCP fallback (`<size> ./<path>` lines). A failed listing
+ * (missing path, a `cd`/`find` permission error, …) throws with the remote
+ * error instead of passing for an empty folder, and an empty listing says what
+ * the fallback cannot copy.
  */
 export function parseScpFallbackFileList(
   result: { code: number | null; stdout: string; stderr: string },
   context: { remotePath: string; serverName: string; username: string }
-): string[] {
+): Array<{ path: string; size: number }> {
   const where = `${context.remotePath} on ${context.serverName} (SSH user ${context.username})`;
   if (result.code !== 0) {
     const detail =
@@ -73,10 +73,22 @@ export function parseScpFallbackFileList(
       `exit ${result.code ?? 'unknown'}`;
     throw new Error(`Cannot list source path ${where}: ${detail}`);
   }
-  const files = result.stdout.split('\n').filter(Boolean);
+  const files = result.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const match = /^(\d+) \.\/(.+)$/.exec(line);
+      if (!match) {
+        // A newline in a name splits its line; copying part of it would lose data.
+        throw new Error(
+          `Unexpected line in the file list of ${where}: ${JSON.stringify(line.slice(0, 200))}. Install rsync or tar on the source server.`
+        );
+      }
+      return { path: match[2]!, size: Number(match[1]) };
+    });
   if (files.length === 0) {
     throw new Error(
-      `No regular files found in ${where}. rsync is not installed on the source, and the SCP fallback copies regular files only (no symlinks or empty folders); install rsync on the source server for a full mirror.`
+      `No regular files found in ${where}. The source has neither rsync nor tar, and the SCP fallback copies regular files only (no symlinks or empty folders); install rsync on the source server for a full mirror.`
     );
   }
   return files;

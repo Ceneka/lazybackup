@@ -182,10 +182,19 @@ describe('SCP fallback file listing', () => {
   test('returns the listed files', () => {
     expect(
       parseScpFallbackFileList(
-        { code: 0, stdout: './a.txt\n./sub/b.txt\n', stderr: '' },
+        { code: 0, stdout: '12 ./a.txt\n0 ./sub/b c.txt\n', stderr: '' },
         context
       )
-    ).toEqual(['./a.txt', './sub/b.txt']);
+    ).toEqual([
+      { path: 'a.txt', size: 12 },
+      { path: 'sub/b c.txt', size: 0 },
+    ]);
+  });
+
+  test('a name split by a newline fails instead of being copied in part', () => {
+    expect(() =>
+      parseScpFallbackFileList({ code: 0, stdout: '3 ./a\nb.txt\n', stderr: '' }, context)
+    ).toThrow('Unexpected line');
   });
 
   test('a failed cd/find surfaces the remote error, path and SSH user', () => {

@@ -12,6 +12,7 @@
  *   double-star slash matches zero or more directories, a mid-pattern one at
  *   least one directory;
  * - a trailing `/***` matches the directory and everything under it;
+ * - `\` escapes the next character only when the pattern has a wildcard;
  * - excluding a directory skips its whole subtree.
  */
 
@@ -142,7 +143,10 @@ function compileExclude(raw: string): CompiledExclude | null {
   const hasSlash = pattern.includes('/');
   const hasDoubleStar = pattern.includes('**');
   const matchBasename = !anchored && !hasSlash && !hasDoubleStar;
-  const source = translateWildcards(pattern);
+  // rsync compares a pattern without wildcards as plain text, backslashes included.
+  const source = /[*?[]/.test(raw)
+    ? translateWildcards(pattern)
+    : [...pattern].map(escapeRegexChar).join('');
   let regexSource: string;
   if (matchBasename || anchored) {
     regexSource = `^${source}$`;
@@ -172,7 +176,6 @@ export function createExcludeMatcher(patterns: readonly string[]): ExcludeMatche
 
   return (relativePath: string, isDirectory = false): boolean => {
     const normalized = relativePath
-      .replace(/\\/g, '/')
       .replace(/^\.\/+/, '')
       .replace(/^\/+/, '')
       .replace(/\/+$/, '');

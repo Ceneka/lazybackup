@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  parseBackupSkippedSymlinks,
   LOG_SECTION,
   buildFileRetentionLog,
   buildPeerRetentionLog,
@@ -261,12 +262,22 @@ describe('rsync unsafe symlink warnings', () => {
 
     expect(combined).toContain(LOG_SECTION.warnings);
     expect(combined).toContain(
-      'WARNING: rsync skipped 1 symlink(s) that point outside the backed-up tree'
+      'WARNING: rsync skipped 1 symlink(s) that are not in this backup'
     );
     expect(combined).toContain('- leak -> /etc/passwd');
     expect(combined.indexOf(LOG_SECTION.transferRsync)).toBeLessThan(
       combined.indexOf(LOG_SECTION.warnings)
     );
+  });
+
+  test('the true total is shown when only part of the links is listed', () => {
+    const combined = combineBackupLog(
+      '',
+      'ignoring unsafe symlink "a" -> "/x"\nskipped unsafe symlinks in total: 5000',
+      'rsync'
+    );
+    expect(combined).toContain('- … and 4999 more');
+    expect(parseBackupSkippedSymlinks(combined).count).toBe(5000);
   });
 
   test('warnings in transfer stderr are included, empty stderr adds nothing', () => {
