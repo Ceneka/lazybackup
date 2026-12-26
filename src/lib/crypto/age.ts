@@ -4,6 +4,7 @@ import { createReadStream, createWriteStream } from 'fs';
 import fs from 'fs/promises';
 import { Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
+import { normalizePassphrase, passphraseCandidates } from './passphrase';
 
 export type AgeKeyPair = {
   identity: string;
@@ -139,7 +140,7 @@ export async function encryptWithPassphrase(
   passphrase: string
 ): Promise<string> {
   const encrypter = new age.Encrypter();
-  encrypter.setPassphrase(passphrase);
+  encrypter.setPassphrase(normalizePassphrase(passphrase));
   const ciphertext = await encrypter.encrypt(plaintext);
   return age.armor.encode(ciphertext);
 }
@@ -151,7 +152,9 @@ export async function decryptWithPassphrase(
 ): Promise<string> {
   const decoded = age.armor.decode(armored);
   const decrypter = new age.Decrypter();
-  decrypter.addPassphrase(passphrase);
+  for (const candidate of passphraseCandidates(passphrase)) {
+    decrypter.addPassphrase(candidate);
+  }
   const plain = await decrypter.decrypt(decoded, 'text');
   return typeof plain === 'string' ? plain : new TextDecoder().decode(plain as Uint8Array);
 }
@@ -168,7 +171,7 @@ export async function encryptFileWithPassphrase(
 ): Promise<{ bytesIn: number; bytesOut: number; sha256: string }> {
   const bytesIn = (await fs.stat(inputPath)).size;
   const encrypter = new age.Encrypter();
-  encrypter.setPassphrase(passphrase);
+  encrypter.setPassphrase(normalizePassphrase(passphrase));
   const inputStream = createReadStream(inputPath);
   const hash = createHash('sha256');
   let bytesOut = 0;
@@ -208,7 +211,9 @@ export async function decryptFileWithPassphrase(
   passphrase: string
 ): Promise<{ bytesOut: number }> {
   const decrypter = new age.Decrypter();
-  decrypter.addPassphrase(passphrase);
+  for (const candidate of passphraseCandidates(passphrase)) {
+    decrypter.addPassphrase(candidate);
+  }
   const inputWeb = Readable.toWeb(createReadStream(inputPath)) as ReadableStream<Uint8Array>;
   try {
     const plainWeb = await decrypter.decrypt(inputWeb);
