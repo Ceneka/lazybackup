@@ -126,7 +126,10 @@ export function planVersionRetention(
     items,
     keep: items.filter((item) => item.keep).map((item) => item.name),
     delete: items.filter((item) => !item.keep).map((item) => item.name),
-    leftovers: incomplete.filter((item) => !item.keep).map((item) => item.name),
+    leftovers: incomplete
+      .filter((item) => !item.keep)
+      .map((item) => item.name)
+      .sort((a, b) => compareVersionDirNames(b, a)),
   };
 }
 

@@ -269,7 +269,10 @@ describe('incomplete version folders and retention', () => {
     const config = await makeConfig();
     const dir = await addVersion(config, DAYS[0]!, 'failed');
     await deleteHistoryEntry(DAYS[0]!);
-    for (let i = 0; i < 100 && (await fs.stat(dir).catch(() => null)); i += 1) await Bun.sleep(20);
+    // Removal runs in the background: a rename, then the delete.
+    for (let i = 0; i < 200 && (await fs.readdir(path.dirname(dir))).length > 0; i += 1) {
+      await Bun.sleep(20);
+    }
     expect(await fs.readdir(config.destinationPath)).toEqual([]);
   });
 });
