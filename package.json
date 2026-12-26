@@ -41,8 +41,8 @@
     "docs:api": "bun run scripts/generate-api-docs.ts"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1195.0",
-    "@aws-sdk/lib-storage": "^3.1195.0",
+    "@aws-sdk/client-s3": "^3.1196.0",
+    "@aws-sdk/lib-storage": "^3.1196.0",
     "@libsql/client": "^0.18.0",
     "@modelcontextprotocol/server": "^2.6.0",
     "@node-rs/argon2": "^2.2.2",
@@ -65,7 +65,7 @@
     "date-fns": "^4.4.0",
     "dayjs": "^1.11.23",
     "drizzle-orm": "^0.45.4",
-    "lucide-react": "^1.95.0",
+    "lucide-react": "^1.96.0",
     "mcp-handler": "^2.6.0",
     "nanoid": "^6.0.2",
     "next": "15.5.31",
@@ -89,7 +89,7 @@
     "eslint": "^9.21.0",
     "eslint-config-next": "15.5.31",
     "tailwindcss": "^4.3.5",
-    "typescript": "^5.8.2"
+    "typescript": "^5.9.3"
   },
   "overrides": {
     "shell-quote": "^1.12.0"
