@@ -948,7 +948,7 @@ curl -sS -X POST "$LB_URL/api/recovery" \
 
 ### `GET /api/backups` — List backup configurations
 
-All From→To configs with endpoints, latest run, next scheduled run, overdue flag, validation result and linked copy summaries. Secrets are redacted.
+All From→To configs with endpoints, latest run, next scheduled run, overdue flag, validation result and linked copy summaries. Secrets are redacted. `overdue` is true when no run succeeded since the schedule expected one (2 h grace), or when the current run has been going for longer than the schedule interval plus 2 h and at least 24 h. A `running` `latestRun` also has `live`: the run is executing in this process now.
 
 **Access:** `read` · **MCP:** `list_backups`
 
@@ -1710,7 +1710,7 @@ curl -sS -X POST "$LB_URL/api/verifications/<id>/cancel" \
 
 ### `GET /api/history` — List backup history
 
-Newest runs first without `logOutput`, with delivery state, retry lifecycle and artifact damage. Query parameters are parsed by hand; the schemas document their types and bounds.
+Newest runs first without `logOutput`, with delivery state, retry lifecycle and artifact damage. `running` rows have `live`: the run is executing in this process now. Query parameters are parsed by hand; the schemas document their types and bounds.
 
 **Access:** `read` · **MCP:** `list_history`
 

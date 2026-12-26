@@ -138,7 +138,7 @@ scrape_configs:
 ```
 
 Every per-backup series carries `backup_id` and `backup_name`: enabled,
-overdue, running, last run/success timestamps, last run outcome, duration,
+overdue (no successful run when the schedule expected one, or a stuck run), running, last run/success timestamps, last run outcome, duration,
 size, and `lazybackup_backup_runs_total{status="success|failed"}` counters.
 `lazybackup_backup_last_run_success` is omitted while a run is in progress,
 and `lazybackup_storage_bytes` only appears after LazyBackup has warmed its
