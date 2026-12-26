@@ -152,6 +152,8 @@ export const backupConfigs = sqliteTable('backup_configs', {
   deleteExtraneous: integer('delete_extraneous', { mode: 'boolean' }).notNull().default(false),
   /** rsync -H -A -X -S --numeric-ids on plain path trees (hard links, ACLs, xattrs, sparse, numeric ids) */
   preserveMetadata: integer('preserve_metadata', { mode: 'boolean' }).notNull().default(false),
+  /** Let a run with no source files proceed even though earlier runs had some. */
+  allowEmptySource: integer('allow_empty_source', { mode: 'boolean' }).notNull().default(false),
   /** Optional per-backup transfer cap in KiB/s (rsync --bwlimit unit); NULL = unlimited */
   bandwidthLimitKbps: integer('bandwidth_limit_kbps'),
   /** Optional wall-clock limit in minutes; NULL = no limit. Aborts a hung run. */
@@ -275,6 +277,11 @@ export const backupHistory = sqliteTable('backup_history', {
    * known damage. Synced by verify/repair jobs.
    */
   artifactDamage: text('artifact_damage'),
+  /**
+   * Path/volume runs: the source had at least one included file. Null on other
+   * types, legacy rows and when it could not be checked (empty-source guard).
+   */
+  sourceHasFiles: integer('source_has_files', { mode: 'boolean' }),
 });
 
 /**

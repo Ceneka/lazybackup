@@ -1037,6 +1037,7 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `enableDedup` | boolean | no | Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination |
 | `deleteExtraneous` | boolean | no | Delete files at the destination that are gone from the source; plain folder backups only · default: `false` |
 | `preserveMetadata` | boolean | no | Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only · default: `false` |
+| `allowEmptySource` | boolean | no | Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder and Docker volume backups, and linked copies · default: `false` |
 | `bandwidthLimitKbps` | integer \| null | no | Transfer cap in KiB/s; null is unlimited · 1–10000000 |
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
@@ -1261,6 +1262,7 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `enableDedup` | boolean \| null | no | Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination |
 | `deleteExtraneous` | boolean \| null | no | Delete files at the destination that are gone from the source; plain folder backups only |
 | `preserveMetadata` | boolean \| null | no | Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only |
+| `allowEmptySource` | boolean \| null | no | Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder and Docker volume backups, and linked copies |
 | `bandwidthLimitKbps` | integer \| null | no | Transfer cap in KiB/s; null is unlimited · 1–10000000 |
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
@@ -1822,7 +1824,7 @@ curl -sS "$LB_URL/api/history/<id>" \
 
 **Responses**
 
-- **200** — Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, retry fields and `backupConfig`
+- **200** — Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files to back up; null when unknown or not a path/volume run), retry fields and `backupConfig`
 - **401** — Missing or invalid credentials
 - **404** — Backup history entry not found
 
@@ -1838,6 +1840,7 @@ Example response (200):
   "artifactPath": "/backups/nas/app-data/2026-01-01_02-00-00",
   "logOutput": "Path backup completed successfully",
   "artifactDamage": null,
+  "sourceHasFiles": true,
   "deliveryState": "local",
   "deliveryError": null,
   "deliveryProgress": null,

@@ -561,7 +561,7 @@ export const backupOperations: ApiOperation[] = [
     responses: {
       200: {
         description:
-          'Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, retry fields and `backupConfig`',
+          'Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files to back up; null when unknown or not a path/volume run), retry fields and `backupConfig`',
         example: {
           id: 'hist_1',
           configId: 'cfg_1',
@@ -571,6 +571,7 @@ export const backupOperations: ApiOperation[] = [
           artifactPath: '/backups/nas/app-data/2026-01-01_02-00-00',
           logOutput: 'Path backup completed successfully',
           artifactDamage: null,
+          sourceHasFiles: true,
           deliveryState: 'local',
           deliveryError: null,
           deliveryProgress: null,

@@ -900,6 +900,18 @@ export async function runMigration() {
       await db.run(sql`ALTER TABLE backup_history ADD COLUMN artifact_damage TEXT`);
     }
 
+    // --- empty-source guard: opt-out flag + whether each run's source had files ---
+    const emptySourceInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    if (!emptySourceInfo.rows.some((row: any) => row.name === 'allow_empty_source')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN allow_empty_source INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+    const sourceFilesInfo = await db.run(sql`PRAGMA table_info(backup_history)`);
+    if (!sourceFilesInfo.rows.some((row: any) => row.name === 'source_has_files')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN source_has_files INTEGER`);
+    }
+
     // Bro Space verify checks: the friend confirms/reads each live object from
     // its own disk (Part D). Pending rows are served on work polls; completing
     // the last one finishes the waiting verify run.

@@ -154,7 +154,7 @@ export type S3SendClient = {
 };
 
 
-function nextS3ContinuationToken(
+export function nextS3ContinuationToken(
   result: { IsTruncated?: boolean; NextContinuationToken?: string },
   seenTokens: Set<string>,
   label: string
