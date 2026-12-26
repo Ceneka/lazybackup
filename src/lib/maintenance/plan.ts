@@ -35,6 +35,8 @@ export type RetentionRow = {
   mailboxPending: boolean;
   artifactRemoved: boolean;
   artifactPath: string | null;
+  /** Version folder a failed run may have left at the destination. */
+  versionPath?: string | null;
 };
 
 export type PruneRules = {
@@ -56,13 +58,16 @@ export type PruneRules = {
  * - it is beyond the newest `keepPerBackup` runs of its config,
  * - it is not protected (copy parent / latest live success),
  * - its artifact is already gone (`artifactRemoved`) or it never had one
- *   (`failed` rows). A live artifact is never orphaned by retention.
+ *   (`failed` rows). A live artifact is never orphaned by retention,
+ * - it is not the only record that a version folder is incomplete: without the
+ *   row, retention would count that folder as a good version.
  */
 export function isHistoryRowPrunable(row: RetentionRow, rules: PruneRules): boolean {
   if (row.status === 'running') return false;
   if (row.mailboxPending) return false;
   if (row.rank <= rules.keepPerBackup) return false;
   if (rules.protectedIds.has(row.id)) return false;
+  if (row.status === 'failed' && row.versionPath) return false;
   if (row.artifactRemoved) return true;
   return row.artifactPath == null && row.status === 'failed';
 }

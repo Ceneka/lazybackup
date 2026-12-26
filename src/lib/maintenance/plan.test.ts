@@ -68,6 +68,12 @@ describe('isHistoryRowPrunable', () => {
     ).toBe(false);
   });
 
+  test('never deletes the only record of an incomplete version folder', () => {
+    expect(isHistoryRowPrunable(row({ versionPath: '/backups/x/2026-01-01_00-00-00' }), RULES)).toBe(
+      false
+    );
+  });
+
   test('never deletes a protected copy-parent row', () => {
     expect(
       isHistoryRowPrunable(row(), {

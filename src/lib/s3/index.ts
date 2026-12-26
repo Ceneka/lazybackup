@@ -19,9 +19,11 @@ import { normalizeS3Prefix } from '@/lib/backup/destination';
 import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
 import { createThrottledReadStream } from '@/lib/net/throttle';
 import {
-  selectFilesToDelete,
+  planFileRetentionWithSource,
   isBackupArtifactFileName,
+  type FileCleanupResult,
   type RetentionAgeUnit,
+  type SourceNamesLister,
 } from '@/lib/backup/file-retention';
 import { confineRelativePath } from '@/lib/backup/local-paths';
 import { createExcludeMatcher } from '@/lib/backup/exclude-patterns';
@@ -315,56 +317,123 @@ export async function listVersionPrefixes(
   );
 }
 
-async function deleteKeysWithClient(
-  client: S3Client,
+export type S3DeleteResult = {
+  /** Keys the provider confirmed as deleted. */
+  deletedKeys: string[];
+  /** `key: code` per object that was refused, or the request error. */
+  errors: string[];
+};
+
+/**
+ * Delete keys in batches. A 200 response can still carry per-key errors (for
+ * example credentials without `s3:DeleteObject`), so they are returned.
+ */
+export async function deleteKeysWithClient(
+  client: S3SendClient,
   bucket: string,
   keys: string[]
-): Promise<number> {
-  let deleted = 0;
+): Promise<S3DeleteResult> {
+  const deletedKeys: string[] = [];
+  const errors: string[] = [];
   for (let i = 0; i < keys.length; i += 1000) {
     const chunk = keys.slice(i, i + 1000);
-    const result = await client.send(
-      new DeleteObjectsCommand({
-        Bucket: bucket,
-        Delete: {
-          Objects: chunk.map((Key) => ({ Key })),
-          Quiet: true,
-        },
-      })
-    );
-    deleted += chunk.length - (result.Errors?.length ?? 0);
+    let result: { Errors?: Array<{ Key?: string; Code?: string; Message?: string }> };
+    try {
+      result = await client.send(
+        new DeleteObjectsCommand({
+          Bucket: bucket,
+          Delete: {
+            Objects: chunk.map((Key) => ({ Key })),
+            Quiet: true,
+          },
+        })
+      );
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+      break;
+    }
+    const refused = result.Errors ?? [];
+    for (const entry of refused) {
+      errors.push(
+        `${entry.Key ?? 'unknown key'}: ${entry.Code ?? entry.Message ?? 'delete refused'}`
+      );
+    }
+    // An error without a key could be about any object of the batch.
+    if (refused.some((entry) => !entry.Key)) continue;
+    const refusedKeys = new Set(refused.map((entry) => entry.Key));
+    deletedKeys.push(...chunk.filter((key) => !refusedKeys.has(key)));
   }
-  return deleted;
+  return { deletedKeys, errors };
+}
+
+/** One line for a failed delete: how many objects, and the first reason. */
+export function describeS3DeleteErrors(errors: readonly string[]): string {
+  const more = errors.length > 1 ? ` (and ${errors.length - 1} more)` : '';
+  return `S3 refused to delete ${errors[0]}${more}`;
 }
 
 export async function deleteObjectsByKeys(
   profile: S3ProfileConfig,
   keys: string[]
-): Promise<number> {
-  if (keys.length === 0) return 0;
+): Promise<S3DeleteResult> {
+  if (keys.length === 0) return { deletedKeys: [], errors: [] };
   const normalizedProfile = normalizeS3ProfileFields(profile);
   return withS3Client(normalizedProfile, (client) =>
     deleteKeysWithClient(client, normalizedProfile.bucket, keys)
   );
 }
 
+export type S3PrefixDeleteResult = {
+  /** `none`: every object is still there; `partial`: some are gone. */
+  state: 'deleted' | 'partial' | 'none';
+  deleted: number;
+  errors: string[];
+};
+
+/** Delete everything under a prefix and report what is really left. */
+export async function deletePrefixWithClient(
+  client: S3SendClient,
+  bucket: string,
+  prefix: string
+): Promise<S3PrefixDeleteResult> {
+  const before = await listObjectsUnderPrefixWithClient(client, bucket, prefix);
+  const { deletedKeys, errors } = await deleteKeysWithClient(
+    client,
+    bucket,
+    before.map((object) => object.key)
+  );
+  if (errors.length === 0) {
+    return { state: 'deleted', deleted: deletedKeys.length, errors };
+  }
+  // The answer may have been lost after the provider acted: look again.
+  const left = await listObjectsUnderPrefixWithClient(client, bucket, prefix)
+    .then((objects) => objects.length)
+    .catch(() => before.length - deletedKeys.length);
+  return {
+    state: left === 0 ? 'deleted' : left < before.length ? 'partial' : 'none',
+    deleted: before.length - left,
+    errors,
+  };
+}
+
+export async function deletePrefixDetailed(
+  profile: S3ProfileConfig,
+  prefix: string
+): Promise<S3PrefixDeleteResult> {
+  const normalizedProfile = normalizeS3ProfileFields(profile);
+  return withS3Client(normalizedProfile, (client) =>
+    deletePrefixWithClient(client, normalizedProfile.bucket, prefix)
+  );
+}
+
+/** Delete everything under a prefix; throws when any object is still there. */
 export async function deletePrefix(
   profile: S3ProfileConfig,
   prefix: string
 ): Promise<number> {
-  const normalizedProfile = normalizeS3ProfileFields(profile);
-  return withS3Client(normalizedProfile, async (client) => {
-    const objects = await listObjectsUnderPrefixWithClient(
-      client,
-      normalizedProfile.bucket,
-      prefix
-    );
-    return deleteKeysWithClient(
-      client,
-      normalizedProfile.bucket,
-      objects.map((o) => o.key)
-    );
-  });
+  const result = await deletePrefixDetailed(profile, prefix);
+  if (result.state !== 'deleted') throw new Error(describeS3DeleteErrors(result.errors));
+  return result.deleted;
 }
 
 /** Base64 form of a SHA-256 hex digest, as S3's `ChecksumSHA256` expects. */
@@ -783,22 +852,30 @@ export async function cleanupS3FileRetention(
     maxAge: number;
     unit: RetentionAgeUnit;
     minKeep: number;
+    listSourceNames?: SourceNamesLister;
   }
-): Promise<{ deleted: number; names: string[] }> {
+): Promise<FileCleanupResult> {
   const artifacts = await listS3TopLevelArtifacts(profile, prefix);
-  const toDeleteNames = selectFilesToDelete(
+  const { listSourceNames, ...policy } = options;
+  const plan = await planFileRetentionWithSource(
     artifacts.map((artifact) => ({
       name: artifact.name,
       mtimeMs: artifact.lastModifiedMs,
     })),
-    options
+    policy,
+    listSourceNames
   );
-  const nameSet = new Set(toDeleteNames);
-  const keys = artifacts
-    .filter((artifact) => nameSet.has(artifact.name))
-    .map((artifact) => artifact.key);
-  const deleted = await deleteObjectsByKeys(profile, keys);
-  return { deleted, names: toDeleteNames };
+  const nameSet = new Set(plan.delete);
+  const doomed = artifacts.filter((artifact) => nameSet.has(artifact.name));
+  const result = await deleteObjectsByKeys(
+    profile,
+    doomed.map((artifact) => artifact.key)
+  );
+  const gone = new Set(result.deletedKeys);
+  return {
+    deleted: doomed.filter((artifact) => gone.has(artifact.key)).map((artifact) => artifact.name),
+    failures: result.errors.length > 0 ? [describeS3DeleteErrors(result.errors)] : [],
+  };
 }
 
 /**

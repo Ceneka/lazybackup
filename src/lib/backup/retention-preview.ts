@@ -3,7 +3,7 @@ import { listRemoteArtifactFiles } from '@/lib/ssh/ephemeral';
 import {
   groupPeerVersionCandidates,
   listPeerTopLevelArtifacts,
-  planFileRetention,
+  planFileRetentionWithSource,
   type FileCandidate,
   type RetentionAgeUnit,
 } from './file-retention';
@@ -16,6 +16,8 @@ import { normalizeS3Prefix } from './destination';
 import { expandLocalPath } from './local-paths';
 import { listLocalArtifactFiles } from './retention-list';
 import type { RetentionConfig } from './retention-apply';
+import { listSourceFileNames } from './source-file-names';
+import { loadVersionFolderStates } from './version-folders';
 import { listRemoteVersionDirNames } from './remote-version-dirs';
 import { listLocalVersionDirs, planVersionRetention, type VersionDirCandidate } from './version-dirs';
 import type { RetentionPolicyInput } from './schema';
@@ -167,10 +169,17 @@ export async function previewRetention(
     };
   }
 
-  const finishVersions = (
+  const finishVersions = async (
     candidates: ReadonlyArray<VersionDirCandidate>
-  ): RetentionPreview => {
-    const plan = planVersionRetention(candidates, versionRetention, { timeZone });
+  ): Promise<RetentionPreview> => {
+    // Same incomplete/running folders the cleanup pass sets apart.
+    const states =
+      destinationKind === 'peer' ? null : await loadVersionFolderStates(config);
+    const plan = planVersionRetention(candidates, versionRetention, {
+      timeZone,
+      leftoverNames: states?.leftovers.keys(),
+      runningNames: states?.running,
+    });
     return {
       ...base,
       items: plan.items.slice(0, MAX_RETENTION_PREVIEW_ITEMS),
@@ -180,13 +189,29 @@ export async function previewRetention(
     };
   };
 
-  const finishFiles = (files: FileCandidate[]): RetentionPreview => {
-    const plan = planFileRetention(files, fileRetention!);
+  const finishFiles = async (files: FileCandidate[]): Promise<RetentionPreview> => {
+    let sourceError = '';
+    const plan = await planFileRetentionWithSource(
+      files,
+      fileRetention!,
+      destinationKind === 'peer'
+        ? undefined
+        : () =>
+            listSourceFileNames(config).catch((error: unknown) => {
+              // A run deletes nothing when it cannot read the source either.
+              sourceError = error instanceof Error ? error.message : String(error);
+              return new Set(files.map((file) => file.name));
+            })
+    );
+    if (sourceError) warnings.push(`Nothing would be deleted: ${sourceError}`);
     const items = plan.items.map((item) => ({
       name: item.name,
       date: new Date(item.mtimeMs).toISOString(),
       keep: item.keep,
-      reasons: item.reasons,
+      reasons:
+        sourceError && item.reasons.includes('still at the source')
+          ? ['source could not be checked']
+          : item.reasons,
     }));
     return {
       ...base,
@@ -233,17 +258,17 @@ export async function previewRetention(
           warnings.push(
             `Could not list the destination directory${listing.error ? `: ${listing.error}` : ''}`
           );
-          return finishFiles([]);
+          return await finishFiles([]);
         }
         if (listing.invalidLines > 0) {
           warnings.push(
             `Ignored ${listing.invalidLines} unparseable line(s) from the remote listing.`
           );
         }
-        return finishFiles(listing.files);
+        return await finishFiles(listing.files);
       }
       const baseDir = config.destinationPath.replace(/\/+$/, '') || '/';
-      return finishVersions(await listRemoteVersionDirNames(ssh, baseDir));
+      return await finishVersions(await listRemoteVersionDirNames(ssh, baseDir));
     } finally {
       ssh.dispose();
     }

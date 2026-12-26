@@ -206,6 +206,13 @@ export const backupHistory = sqliteTable('backup_history', {
   /** Local/remote/S3 path to artifact (.tar.gz / .sql.gz for volume|database, directory for path) */
   artifactPath: text('artifact_path'),
   /**
+   * Version folder/prefix this run allocated (local/SSH path or `s3://…`), set
+   * before the transfer starts. Retention uses it to tell folders of failed or
+   * interrupted runs from complete versions; cleared once such a folder is
+   * gone. Null for non-versioned, Bro and older runs. Internal: not in the API.
+   */
+  versionPath: text('version_path'),
+  /**
    * SHA-256 hex of the landed ciphertext (age blob, archive, or dump).
    * Used to detect peer store substitution on restore/recall.
    */

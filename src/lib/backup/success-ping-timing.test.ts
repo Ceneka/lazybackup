@@ -51,6 +51,7 @@ describe('success ping timing for peer deliveries', () => {
         artifact_size INTEGER,
         error_message TEXT,
         log_output TEXT,
+        version_path TEXT,
         artifact_path TEXT,
         artifact_sha256 TEXT,
         source_sha256 TEXT,

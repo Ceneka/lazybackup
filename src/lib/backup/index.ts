@@ -1,7 +1,8 @@
 import { db } from '@/lib/db';
 import { backupConfigs, backupHistory, gitRepos, peers, s3Profiles, servers } from '@/lib/db/schema';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
-import { prepareBackupDestination } from '@/lib/backup/destination-prep';
+import { prepareBackupDestination, runFailedVersionCleanup } from '@/lib/backup/destination-prep';
+import { incompleteVersionNames } from '@/lib/backup/version-folders';
 import {
   landLocalFileArtifact,
   prepareDirectLocalArtifact,
@@ -1849,6 +1850,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
     const preparedDestination = await prepareBackupDestination(config, timestamp, {
       connectOptions: sshConnectOptions,
+      historyId,
     });
     const localDestination = preparedDestination.localDestination;
     const remoteDestination = preparedDestination.remoteDestination;
@@ -1870,9 +1872,16 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       sourceKind !== 'git'
     ) {
       if (destinationKind === 'local' && localDestination) {
-        linkDest = await findLocalLinkDest(localDestination);
+        linkDest = await findLocalLinkDest(
+          localDestination,
+          await incompleteVersionNames(config, historyId)
+        );
       } else if (destinationKind === 'server' && remoteDestination && destSsh) {
-        linkDest = await findRemoteLinkDest(destSsh, remoteDestination);
+        linkDest = await findRemoteLinkDest(
+          destSsh,
+          remoteDestination,
+          await incompleteVersionNames(config, historyId)
+        );
       }
     }
 
@@ -3644,11 +3653,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     }
   } catch (error) {
     console.error(`Backup failed: ${error}`);
-    if (!landed && failedVersionCleanup) {
-      await failedVersionCleanup().catch((cleanupError) =>
-        console.warn(`Failed to remove partial version directory: ${cleanupError}`)
-      );
-    }
+    const cleanupLog = landed ? '' : await runFailedVersionCleanup(failedVersionCleanup);
     if (localDbTmpDir) {
       await cleanupLocalDbTmpDir(localDbTmpDir).catch(() => {});
     }
@@ -3695,6 +3700,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       transferLog,
       cancellation?.message ?? '',
       interruptDetail,
+      cleanupLog,
       onFailureLog,
     ]
       .filter(Boolean)
@@ -4111,6 +4117,7 @@ async function executeLinkedCopyArchive(
     const timestamp = formatVersionTimestamp(new Date(), await getAppTimezone());
     const prepared = await prepareBackupDestination(copyConfig, timestamp, {
       connectOptions: sshConnectOptions,
+      historyId,
     });
     destSsh = prepared.destSsh;
     failedVersionCleanup = prepared.failedVersionCleanup;
@@ -4288,11 +4295,7 @@ async function executeLinkedCopyArchive(
       ...landProvenanceOf(landedArtifact),
     });
   } catch (error) {
-    if (!landed && failedVersionCleanup) {
-      await failedVersionCleanup().catch((cleanupError) =>
-        console.warn(`Failed to remove partial version directory: ${cleanupError}`)
-      );
-    }
+    const cleanupLog = landed ? '' : await runFailedVersionCleanup(failedVersionCleanup);
     const cancellation = cancellationErrorFromSignal(signal);
     const failureMessage =
       cancellation?.message ?? (error instanceof Error ? error.message : 'Unknown error');
@@ -4308,6 +4311,7 @@ async function executeLinkedCopyArchive(
         sshConnectLog.join('\n'),
         cancellation?.message ?? '',
         interruptDetail,
+        cleanupLog,
       ]
         .filter(Boolean)
         .join('\n\n'),

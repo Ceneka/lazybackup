@@ -34,6 +34,19 @@ export function formatVersionDirName(timestamp: string, ordinal = 1): string {
   return ordinal > 1 ? `${timestamp}-${ordinal}` : timestamp;
 }
 
+/**
+ * A version being deleted is renamed to this first, so a delete that stops
+ * half way never leaves something that still looks like a complete version.
+ */
+export const DELETING_VERSION_PREFIX = '.deleting-';
+
+/** Name of the version a `.deleting-<version>[.<hex>]` entry came from, or null. */
+export function parseDeletingVersionName(entry: string): string | null {
+  if (!entry.startsWith(DELETING_VERSION_PREFIX)) return null;
+  const name = entry.slice(DELETING_VERSION_PREFIX.length).replace(/\.[0-9a-f]+$/, '');
+  return parseVersionDirName(name) ? name : null;
+}
+
 function pad2(value: number): string {
   return String(value).padStart(2, '0');
 }

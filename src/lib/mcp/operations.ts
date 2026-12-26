@@ -439,7 +439,7 @@ export async function listHistoryOp(
   ).catch(() => new Map<string, string[]>())
 
   return jsonResult(
-    rows.map((row) => ({
+    rows.map(({ versionPath: _versionPath, ...row }) => ({
       ...row,
       artifactDamage: artifactDamageForRow(row),
       deliveryState: deliveryStateForHistoryRow({
@@ -908,6 +908,8 @@ export async function previewRetentionOp(
   const config = await db.query.backupConfigs.findFirst({
     where: eq(backupConfigs.id, id),
     with: {
+      server: true,
+      sourceS3Profile: true,
       destinationServer: true,
       destinationS3Profile: true,
       destinationPeer: true,

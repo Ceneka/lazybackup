@@ -45,6 +45,7 @@ await client.execute(`
 await client.execute(`
   CREATE TABLE backup_history (
     id TEXT PRIMARY KEY NOT NULL,
+    version_path TEXT,
     artifact_path TEXT,
     artifact_removed INTEGER NOT NULL DEFAULT 0
   )

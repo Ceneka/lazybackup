@@ -6,8 +6,10 @@ import { promisify } from 'util';
 import type { SshSession } from './session';
 import {
   isBackupArtifactFileName,
-  selectFilesToDelete,
+  planFileRetentionWithSource,
   type FileCandidate,
+  type FileCleanupResult,
+  type SourceNamesLister,
 } from '@/lib/backup/file-retention';
 import { assertSafePathString } from '@/lib/backup/local-paths';
 import { assertBandwidthLimitKbps } from '@/lib/backup/bandwidth';
@@ -492,15 +494,16 @@ export async function cleanupRemoteOldFiles(
   destinationPath: string,
   maxAge: number,
   unit: 'days' | 'months',
-  minKeep: number
-): Promise<string[]> {
+  minKeep: number,
+  listSourceNames?: SourceNamesLister
+): Promise<FileCleanupResult> {
   const listing = await listRemoteArtifactFiles(ssh, destinationPath);
   if (!listing.ok) {
     console.warn(
       `File retention: could not list remote files in ${destinationPath}` +
         `${listing.error ? `: ${listing.error}` : ''}. Skipping age-based cleanup.`
     );
-    return [];
+    return { deleted: [], failures: [] };
   }
 
   if (listing.invalidLines > 0) {
@@ -510,17 +513,29 @@ export async function cleanupRemoteOldFiles(
     );
   }
 
-  const toDelete = selectFilesToDelete(listing.files, {
-    maxAge,
-    unit,
-    minKeep,
-  });
+  const { delete: toDelete } = await planFileRetentionWithSource(
+    listing.files,
+    { maxAge, unit, minKeep },
+    listSourceNames
+  );
 
+  const deleted: string[] = [];
+  const failures: string[] = [];
   for (const name of toDelete) {
     const full = `${destinationPath.replace(/\/+$/, '')}/${name}`;
     console.log(`Deleting old remote backup file (retention): ${name}`);
-    await ssh.execCommand(`${REMOTE_STANDARD_PATH} rm -f -- ${remotePathShellWord(full)}`);
+    const removed = await ssh.execCommand(
+      `${REMOTE_STANDARD_PATH} rm -f -- ${remotePathShellWord(full)}`
+    );
+    if (removed.code === 0) {
+      deleted.push(name);
+    } else {
+      const detail = (removed.stderr || removed.stdout || '').trim();
+      failures.push(
+        `could not delete ${name}: ${detail || `exit ${removed.code ?? 'unknown'}`}`
+      );
+    }
   }
 
-  return toDelete;
+  return { deleted, failures };
 }
