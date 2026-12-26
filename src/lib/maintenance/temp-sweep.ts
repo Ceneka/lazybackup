@@ -2,6 +2,7 @@ import { PEER_UPLOAD_TEMP_PREFIX } from '@/lib/peer/capped-body';
 import type { Dirent } from 'fs';
 import fs from 'fs/promises';
 import os from 'os';
+import { removeTree } from '@/lib/backup/remove-tree';
 import path from 'path';
 
 /** Temp entries older than this are crash leftovers, not work in progress. */
@@ -95,7 +96,7 @@ async function sweepTempRoot(
       if (!stat.isDirectory() && !stat.isFile()) continue;
       const newest = await newestMtimeMs(fullPath, stat.isDirectory());
       if (nowMs - newest < maxAgeMs) continue;
-      await fs.rm(fullPath, { recursive: true, force: true });
+      await removeTree(fullPath);
       tempDirsRemoved += 1;
     } catch {
       // Already gone or not ours to remove.

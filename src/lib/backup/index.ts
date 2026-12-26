@@ -57,7 +57,7 @@ import {
 } from '@/lib/backup/path-stream-restore';
 import { streamFileToCommandInput, streamFileToRemoteCommand } from '@/lib/ssh/stream-command';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
-import { extractTarGzArchive } from './tar-extract';
+import { extractTarGzArchive, type ExtractedArchive } from './tar-extract';
 import { guardEmptySource } from '@/lib/backup/empty-source-guard';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
@@ -214,7 +214,7 @@ import {
   restoreRequestError,
   translateRestoreWriteError,
 } from './restore-errors';
-import { assertSafeTarGzArchive } from './archive-safety';
+import { removeTree } from './remove-tree';
 import { formatBandwidthLimit } from './bandwidth';
 import {
   buildRemotePathKindCommand,
@@ -4777,7 +4777,7 @@ export async function resolveLocalPathRestoreTree(options: {
   /** Owning backup config (S3/SSH dedup index cache scope). */
   configId?: string | null;
   signal?: AbortSignal;
-}): Promise<{ treePath: string; tempDir: string | null }> {
+}): Promise<{ treePath: string; tempDir: string | null } & Partial<Pick<ExtractedArchive, 'notes' | 'symlinks'>>> {
   options.signal?.throwIfAborted();
   const kind = options.destinationKind || 'local';
   let tempDir: string | null = null;
@@ -4910,7 +4910,7 @@ export async function resolveLocalPathRestoreTree(options: {
       if (tempDir && tempDir !== extracted.tempDir) {
         await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
       }
-      return { treePath: extracted.treePath, tempDir: extracted.tempDir };
+      return extracted;
     }
 
     const st = await fs.stat(localPath);
@@ -5510,7 +5510,9 @@ async function restorePathSelectionUnlocked(input: {
       liveLog,
     });
     try {
-      for (const warning of staged.warnings) liveLog(`Warning: ${warning}`);
+      const stagedWarnings = staged.warnings.map((warning) => `Warning: ${warning}`);
+      for (const line of stagedWarnings) liveLog(line);
+      transferLines.push(...stagedWarnings);
       liveLog(
         `Selective restore: ${selection.length} requested path(s), ${staged.files} file(s), ${staged.bytes} bytes prepared`
       );
@@ -5524,7 +5526,7 @@ async function restorePathSelectionUnlocked(input: {
         allowExternalSymlinks: true,
         signal,
       });
-      const scan = { ...rawScan, layout: { kind: 'flat' as const } };
+      const scan = { ...rawScan, layout: { kind: 'flat' as const }, rootMode: null };
       signal?.throwIfAborted();
       const newTargetMode = defaultCreatedTargetMode();
       if (host.kind === 'local') {
@@ -5854,6 +5856,7 @@ async function restoreDockerVolumeBackupUnlocked(
       liveLog(`Restoring volume ${targetVolume}…`);
       const restored = await restoreDockerVolumeLocal(targetVolume, restoreInput, {
         signal,
+        onNote: liveLog,
         preserveExistingMetadata: includeSelection !== null,
         preserveDirs: preserveVolumeDirs,
       });
@@ -5865,6 +5868,7 @@ async function restoreDockerVolumeBackupUnlocked(
         `Artifact: ${historyEntry.artifactPath}`,
         artifactLogLine,
         'Transfer: streamed into the volume (no temp copy on disk)',
+        ...(restored.notes ?? []),
         restored.stderr?.trim() ? `--- extract stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',
       ]
@@ -5908,6 +5912,7 @@ async function restoreDockerVolumeBackupUnlocked(
             identityKeyPath: keyPath,
           },
           signal,
+          onNote: liveLog,
           preserveExistingMetadata: includeSelection !== null,
           preserveDirs: preserveVolumeDirs,
         });
@@ -5927,6 +5932,7 @@ async function restoreDockerVolumeBackupUnlocked(
         `Artifact: ${historyEntry.artifactPath}`,
         artifactLogLine,
         'Transfer: streamed over SSH (no temp space used on the host)',
+        ...(restored.notes ?? []),
         restored.stderr?.trim() ? `--- extract stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',
       ]
@@ -6368,6 +6374,7 @@ async function restorePathBackupUnlocked(
     livePhase('resolving artifact');
     liveLog(`Resolving restore artifact for path ${targetPath}…`);
     let treePath = '';
+    let treeSymlinks = 0;
     let streamInput: RestoreArtifactStreamInput | null = null;
     if (isChunkManifestArtifactPath(historyEntry.artifactPath, effective.enableDedup)) {
       // Deduplicated: stream the archive from the chunk store (verify pass,
@@ -6396,6 +6403,8 @@ async function restorePathBackupUnlocked(
         const extracted = await extractTarGzArchive(resolvedInput.input.path, signal);
         tempDir = extracted.tempDir;
         treePath = extracted.treePath;
+        treeSymlinks = extracted.symlinks;
+        transferLines.push(...extracted.notes);
         await resolvedInput.dispose();
         resolvedInput = null;
       }
@@ -6415,6 +6424,8 @@ async function restorePathBackupUnlocked(
       });
       treePath = resolvedTree.treePath;
       tempDir = resolvedTree.tempDir;
+      treeSymlinks = resolvedTree.symlinks ?? 0;
+      transferLines.push(...(resolvedTree.notes ?? []));
     }
     signal?.throwIfAborted();
 
@@ -6640,7 +6651,8 @@ async function restorePathBackupUnlocked(
           transferLines.push(
             `S3 restore: ${treePath} → ${formatS3ArtifactPath(profile.bucket, prefix)}`,
             `Files: ${uploaded.fileCount}`,
-            `Total size: ${uploaded.totalSize} bytes`
+            `Total size: ${uploaded.totalSize} bytes`,
+            treeSymlinks > 0 ? `Symlinks not restored: ${treeSymlinks} (S3 cannot store symlinks)` : ''
           );
         }
       } else {
@@ -6669,9 +6681,7 @@ async function restorePathBackupUnlocked(
   } catch (error) {
     throw translateRestoreWriteError(error, targetPath);
   } finally {
-    if (tempDir) {
-      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
-    }
+    if (tempDir) await removeTree(tempDir);
     await resolvedInput?.dispose();
   }
 }
@@ -6819,7 +6829,11 @@ async function restoreGitRepoBackupUnlocked(
     // Apply the same member checks as path restores before any extraction; a
     // stream input is checked over one complete pass, then read again.
     if (input.kind === 'file') {
-      await assertSafeTarGzArchive(input.path, { signal });
+      await scanPathRestoreArchive(createReadStream(input.path), {
+        allowExternalSymlinks: false,
+        ignoreZeros: true,
+        signal,
+      });
     } else {
       livePhase('checking archive');
       await scanPathRestoreArchive(input.open(signal), {

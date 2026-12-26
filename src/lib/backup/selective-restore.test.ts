@@ -335,6 +335,8 @@ describe('file browser + selective restore for a non-deduplicated archive', () =
     await fs.writeFile(path.join(appDir, 'sub', 'a.txt'), 'a\n');
     await fs.writeFile(path.join(appDir, 'big.bin'), Buffer.alloc(1024 * 1024, 7));
     await fs.symlink('/etc/passwd', path.join(appDir, 'sub', 'escape'));
+    const odd = 'win\\cache\\f';
+    await fs.writeFile(path.join(appDir, 'sub', odd), odd);
     const tarPath = path.join(caseDir, 'app.tar.gz');
     await execFileAsync('tar', ['-czf', tarPath, '-C', sourceDir, 'app']);
     await fs.mkdir(path.join(caseDir, 'dest'), { recursive: true });
@@ -357,7 +359,7 @@ describe('file browser + selective restore for a non-deduplicated archive', () =
     );
     const sub = await waitForListingReady('h-plain-archive', { path: 'sub' });
     if (sub.status !== 'ready') return;
-    expect(sub.entries.map((e) => e.name).sort()).toEqual(['a.txt', 'escape'].sort());
+    expect(sub.entries.map((e) => e.name).sort()).toEqual(['a.txt', 'escape', odd].sort());
 
     const download = await downloadHistoryFiles('h-plain-archive', ['config.php']);
     expect(download.status).toBe('ready');
@@ -366,6 +368,7 @@ describe('file browser + selective restore for a non-deduplicated archive', () =
 
     const targetDir = path.join(caseDir, 'restore-plain');
     await fs.mkdir(targetDir, { recursive: true });
+    await fs.chmod(targetDir, 0o751);
     const restored = await restorePathBackup('h-plain-archive', {
       confirm: true,
       allowRetarget: true,
@@ -374,7 +377,11 @@ describe('file browser + selective restore for a non-deduplicated archive', () =
     });
     expect(restored.log).toContain('Selective restore: 1 path(s)');
     expect((await fs.readFile(path.join(targetDir, 'sub', 'a.txt'))).toString()).toBe('a\n');
+    expect((await fs.readFile(path.join(targetDir, 'sub', odd))).toString()).toBe(odd);
     await expect(fs.lstat(path.join(targetDir, 'sub', 'escape'))).rejects.toThrow();
+    expect(restored.log).toContain('Warning: Skipping symlink sub/escape -> /etc/passwd');
+    // The only selected folder must not lend its mode to the target folder.
+    expect((await fs.stat(targetDir)).mode & 0o777).toBe(0o751);
     await expect(fs.stat(path.join(targetDir, 'config.php'))).rejects.toThrow();
     await expect(fs.stat(path.join(targetDir, 'big.bin'))).rejects.toThrow();
   });
@@ -661,7 +668,7 @@ describe('file browser + selective restore for a deduplicated archive', () => {
 });
 
 describe('volume selection staging', () => {
-  test('stages selected entries, rejects escaping symlinks, and packs a valid tar.gz', async () => {
+  test('stages selected entries, keeps symlinks with any target (TAR-4), and packs a valid tar.gz', async () => {
     const caseDir = await tempDir();
     const sourceDir = path.join(caseDir, 'source');
     const appDir = path.join(sourceDir, 'app');
@@ -725,23 +732,24 @@ describe('volume selection staging', () => {
       await handle.cleanup();
     }
 
-    // Escaping symlink is rejected in volume mode.
+    // The container that uses the volume resolves the link.
     const handle2 = await openContextArchiveHandle(ctx);
     try {
       const raw = await openArchiveRawRangeSource(handle2);
       try {
-        await expect(
-          stageArchiveSelectionFromRawRanges({
-            historyId: 'h-vol',
-            artifactPath: ctx.artifactPath,
-            artifactSha256: ctx.artifactSha256,
-            sourceType: 'docker_volume',
-            candidateRootName: 'app',
-            includePaths: ['escape'],
-            mode: 'volume',
-            rawSource: raw,
-          })
-        ).rejects.toThrow(/symlink/i);
+        const staged = await stageArchiveSelectionFromRawRanges({
+          historyId: 'h-vol',
+          artifactPath: ctx.artifactPath,
+          artifactSha256: ctx.artifactSha256,
+          sourceType: 'docker_volume',
+          candidateRootName: 'app',
+          includePaths: ['escape'],
+          mode: 'volume',
+          rawSource: raw,
+        });
+        const list = await execFileAsync('tar', ['-tvzf', staged.tarGzPath]);
+        expect(list.stdout).toContain('escape -> /etc/passwd');
+        await fs.rm(staged.tempDir, { recursive: true, force: true });
       } finally {
         await raw.close();
       }

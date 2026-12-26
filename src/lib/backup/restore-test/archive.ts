@@ -19,6 +19,7 @@ import {
   scanPathRestoreArchive,
   type PathRestoreScan,
 } from '../path-stream-restore';
+import { removeTree } from '../remove-tree';
 import { extractTarGzArchive } from '../tar-extract';
 import { diskSpaceInfo } from '@/lib/maintenance/disk-space';
 
@@ -197,10 +198,8 @@ export async function checkRestoreArchive(options: {
       note: null,
     };
   } finally {
-    if (extractedTempDir) {
-      await fs.rm(extractedTempDir, { recursive: true, force: true }).catch(() => {});
-    }
-    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    if (extractedTempDir) await removeTree(extractedTempDir);
+    await removeTree(tempDir);
   }
 }
 

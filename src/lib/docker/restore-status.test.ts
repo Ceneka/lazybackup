@@ -9,7 +9,7 @@ import { pipeline } from 'stream/promises';
 import { createGzip } from 'zlib';
 import { pack } from 'tar-stream';
 import type { StreamChildProcess, StreamSpawn } from '@/lib/ssh/stream-command';
-import { DockerVolumeArchiveError, restoreDockerVolume } from './volumes';
+import { DockerVolumeArchiveError, restoreDockerVolume, restoreDockerVolumeLocal } from './volumes';
 
 class FakeChild extends EventEmitter {
   readonly stdout = new PassThrough();
@@ -116,14 +116,15 @@ describe('restoreDockerVolume archive safety', () => {
     }
   });
 
-  test('rejects an absolute symlink target before streaming or touching the host', async () => {
+  test('rejects an unsafe member before streaming or touching the host', async () => {
     const commands: string[] = [];
     const ssh = fakeSsh(commands);
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-docker-test-'));
     const inputPath = path.join(tmpDir, 'unsafe.tar.gz');
     await writeTarGz(inputPath, [
       { header: { name: 'data/file.txt' }, body: 'ok' },
-      { header: { type: 'symlink', name: 'data/link', linkname: '/etc/passwd' } },
+      { header: { type: 'symlink', name: 'data/link', linkname: '/etc' } },
+      { header: { name: 'data/link/passwd' }, body: 'x' },
     ]);
     let spawned = false;
     const spawnImpl: StreamSpawn = () => {
@@ -141,12 +142,88 @@ describe('restoreDockerVolume archive safety', () => {
       }).catch((err: unknown) => err);
 
       expect(error).toBeInstanceOf(DockerVolumeArchiveError);
-      expect((error as Error).message).toMatch(/absolute/i);
+      expect((error as Error).message).toMatch(/through a symlink/i);
       // Validation runs before `docker info` and before any stream starts.
       expect(commands).toEqual([]);
       expect(spawned).toBe(false);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('restoreDockerVolumeLocal: existing volume (TAR-13)', () => {
+  async function restore(options: { listing?: string; listCode?: number; usedBy?: string[] }) {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-docker-test-'));
+    const inputPath = path.join(tmpDir, 'vol.tar.gz');
+    await writeTarGz(inputPath, [
+      { header: { type: 'directory', name: './conf/' } },
+      { header: { name: './conf/app.ini' }, body: 'ok' },
+      { header: { name: './implied/x' }, body: 'ok' },
+      { header: { name: './cache' }, body: 'ok' },
+      { header: { type: 'symlink', name: './abs', linkname: '/usr/share' } },
+    ]);
+    const spawned: string[] = [];
+    const spawnImpl: StreamSpawn = (_command, args) => {
+      const script = args.join(' ');
+      const child = new FakeChild();
+      const listing = script.includes('-print0');
+      spawned.push(listing ? 'list' : 'extract');
+      child.stdin.resume();
+      queueMicrotask(() => {
+        if (listing) child.stdout.write(options.listing ?? '\0');
+        child.stdout.end();
+        child.stderr.end();
+        setTimeout(() => child.emit('close', listing ? (options.listCode ?? 0) : 0, null), 5);
+      });
+      return child as unknown as StreamChildProcess;
+    };
+    const result = await restoreDockerVolumeLocal(
+      'vol',
+      { kind: 'file', path: inputPath },
+      {
+        spawnImpl,
+        runShell: async (command) => ({
+          code: 0,
+          stderr: '',
+          stdout: command.includes('docker ps')
+            ? ['LB_VOLUME_FOUND', ...(options.usedBy ?? []).map((n) => `LB_VOLUME_USER ${n}`)].join('\n')
+            : '',
+        }),
+      }
+    ).catch((error: unknown) => error as Error);
+    await fs.rm(tmpDir, { recursive: true, force: true });
+    return { result, spawned };
+  }
+
+  test('a folder on one side only is refused before anything is extracted', async () => {
+    const { result, spawned } = await restore({
+      listing: './cache\0./conf\0./other\0' + '\0' + './implied\0./abs\0./other/f\0',
+    });
+    expect(result).toBeInstanceOf(DockerVolumeArchiveError);
+    const message = (result as Error).message;
+    expect(message).toContain('2 path(s)');
+    expect(message).toContain('"cache" (a folder in the volume, not in the backup)');
+    expect(message).toContain('"implied" (a folder in the backup, not in the volume)');
+    expect(message).toContain('Nothing was changed');
+    expect(spawned).toEqual(['list']);
+  });
+
+  test('matching paths restore, naming the containers that use the volume', async () => {
+    const { result, spawned } = await restore({
+      listing: './conf\0./implied\0' + '\0' + './cache\0./abs\0./conf/app.ini\0',
+      usedBy: ['web', 'worker'],
+    });
+    expect(result).not.toBeInstanceOf(Error);
+    expect((result as { notes: string[] }).notes.join('\n')).toContain(
+      'in use by running container(s): web, worker'
+    );
+    expect(spawned).toEqual(['list', 'extract']);
+  });
+
+  test('a listing that fails is noted and the restore continues', async () => {
+    const { result, spawned } = await restore({ listCode: 125 });
+    expect((result as { notes: string[] }).notes.join('\n')).toContain('could not list volume vol');
+    expect(spawned).toEqual(['list', 'extract']);
   });
 });

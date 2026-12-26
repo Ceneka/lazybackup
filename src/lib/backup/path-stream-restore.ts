@@ -3,10 +3,9 @@
  * the fly from the chunk store), without a temporary archive or extracted
  * tree on this host.
  *
- * Pass 1 ({@link scanPathRestoreArchive}) reads one complete pass: the same
- * member rules as `assertSafeTarGzArchive(…, {allowExternalSymlinks:true})`
- * (member types, absolute paths, traversal, paths through symlinks, link
- * targets) plus the layout the staged flow derives after extraction (one root
+ * Pass 1 ({@link scanPathRestoreArchive}) reads one complete pass: member
+ * types, absolute paths, traversal, paths through symlinks and link targets
+ * (`archive-names.ts`, any number of members) plus the layout the staged flow derives after extraction (one root
  * folder, one regular file, or a flat tree). Nothing touches the target before
  * it ended cleanly (which also runs the chunk store's final size/content
  * check).
@@ -40,7 +39,10 @@ import {
   TAR_BLOCK_SIZE,
   TAR_END_OF_ARCHIVE_BYTES,
 } from '@/lib/dedup/tar-writer';
+import { ArchiveNameGuard } from './archive-names';
 import { safeArchivePath } from './archive-safety';
+import { buildFolderModesCommand, ClosedFolders, isClosedFolderMode } from './closed-folders';
+import { removeTree } from './remove-tree';
 import type { RestoreArtifactStreamInput } from './restore-input';
 import { normalizeS3Prefix } from './destination';
 import { singleFileS3Key, targetIsDirectoryError } from './single-file-restore';
@@ -65,11 +67,6 @@ const REMOTE_STANDARD_PATH =
 
 /** Per member name/link target cap (same as the streaming safety check). */
 const MAX_MEMBER_PATH_BYTES = 64 * 1024;
-/**
- * Pass 1 keeps every member name (hard-link targets and paths through
- * symlinks are archive-wide rules); cap the memory a hostile archive can use.
- */
-const MAX_SCAN_NAME_BYTES = 512 * 1024 * 1024;
 /** Member name used for a single-file layout inside the temp dir. */
 export const SINGLE_FILE_MEMBER_NAME = 'file';
 /** Marker in sibling temp dir names (`.<base>.lazybackup-restore-XXXXXX`). */
@@ -106,18 +103,24 @@ export type PathRestoreScan = {
   layout: PathRestoreLayout;
   members: number;
   regularFiles: number;
-  /** Hard-link members (each becomes another file path when extracted). */
+  /** Hard links to files (each becomes another file path when extracted). */
   hardlinkMembers: number;
   /** Data bytes of regular file members. */
   fileBytes: number;
   /** Regular-file bytes plus each hard-link path's target size (extracted tree total). */
   extractedFileBytes: number;
   externalSymlinks: number;
+  /** Mode of the restored tree's own folder, when the archive has it. */
+  rootMode: number | null;
+  /** Archive names of folders their owner cannot write into. */
+  closedFolders: ClosedFolders;
+  /** All symlink members (external ones included). */
+  symlinks: number;
   /** Keys of hard-link targets (small; S3 restores re-read those objects). */
   hardlinkTargets: Set<string>;
 };
 
-function normalizeNameBytes(bytes: Buffer): Buffer {
+export function normalizeNameBytes(bytes: Buffer): Buffer {
   const parts: Buffer[] = [];
   let start = 0;
   for (let i = 0; i <= bytes.length; i += 1) {
@@ -161,7 +164,7 @@ function memberKind(header: ParsedTarHeader): MemberKind | null {
 }
 
 /**
- * Per-member rules of `validateTarMembers` / the streaming check. Throws for
+ * Per-member rules. Throws for
  * an unsafe member; reports (with `allowExternalSymlinks`) symlinks whose
  * target leaves the archive tree.
  */
@@ -265,7 +268,7 @@ export function isRsyncUnsafeSymlink(target: string, src: string): boolean {
  * returns at the end-of-archive marker, and the rest of the pass (padding,
  * plus the chunk store's final check) must still be read to its end.
  */
-function nonClosingIterable(stream: Readable): {
+export function nonClosingIterable(stream: Readable): {
   iterable: AsyncIterable<Buffer>;
   drain: () => Promise<void>;
 } {
@@ -288,7 +291,7 @@ function nonClosingIterable(stream: Readable): {
 }
 
 /** gunzip one pass, forwarding source errors and the abort signal. */
-function gunzipPass(source: Readable, signal?: AbortSignal): {
+export function gunzipPass(source: Readable, signal?: AbortSignal): {
   gunzipped: Readable;
   destroy: (error?: Error) => void;
 } {
@@ -345,17 +348,19 @@ export async function scanPathRestoreArchive(
   }
   const { gunzipped, destroy } = gunzipPass(source, signal);
   const reader = nonClosingIterable(gunzipped);
-  const names = new Set<string>();
-  const symlinkNames = new Set<string>();
-  const hardlinks: Array<{ display: string; target: string; linkKey: string }> = [];
-  const top = new Map<string, { children: boolean; kind: MemberKind | null; external: boolean }>();
-  let nameBytes = 0;
+  const names = new ArchiveNameGuard();
+  const hardlinkTargets = new Set<string>();
+  const top = new Map<string, { children: boolean; kind: MemberKind | null; mode: number | null }>();
+  let hardlinkMembers = 0;
+  let linkedBytes = 0;
   let members = 0;
   let regularFiles = 0;
   let fileBytes = 0;
   let externalSymlinks = 0;
+  let symlinks = 0;
+  let flatRootMode: number | null = null;
+  const closedFolders = new ClosedFolders();
   let fileSize = 0;
-  const fileSizesByKey = new Map<string, number>();
   let completed = false;
   let endReason: 'marker' | 'eof' | null = null;
   try {
@@ -374,23 +379,27 @@ export async function scanPathRestoreArchive(
       if (member.kind === 'file') {
         regularFiles += 1;
         fileBytes += size;
-        if (member.key) fileSizesByKey.set(member.key, size);
       }
-      if (member.key === '') continue;
-      if (!names.has(member.key)) {
-        nameBytes += member.nameBytes.length + 16;
-        if (nameBytes > MAX_SCAN_NAME_BYTES) {
-          throw new Error('Unsafe tar archive: member metadata limit exceeded');
-        }
-        names.add(member.key);
+      if (member.key === '') {
+        if (member.kind === 'dir') flatRootMode = header.mode;
+        continue;
       }
-      if (member.kind === 'symlink') symlinkNames.add(member.key);
+      const linked = names.add({
+        kind: member.kind,
+        name: member.nameBytes,
+        display: member.display,
+        size: member.kind === 'file' ? size : 0,
+        link: member.kind === 'hardlink' ? member.linkBytes : undefined,
+        linkDisplay: header.linkname,
+      });
+      if (member.kind === 'symlink') symlinks += 1;
+      if (member.kind === 'dir' && isClosedFolderMode(header.mode)) {
+        closedFolders.push(member.nameBytes, header.mode);
+      }
       if (member.kind === 'hardlink') {
-        hardlinks.push({
-          display: member.display,
-          target: header.linkname,
-          linkKey: member.linkKey!,
-        });
+        hardlinkTargets.add(member.linkKey!);
+        if (!linked.linksToSymlink) hardlinkMembers += 1;
+        linkedBytes += linked.linkedSize;
       }
       if (member.external) {
         // The staged flow removes these right after extraction, before it
@@ -403,12 +412,13 @@ export async function scanPathRestoreArchive(
       let entry = top.get(component);
       if (!entry) {
         if (top.size > 1) continue; // already flat; stop tracking
-        entry = { children: false, kind: null, external: false };
+        entry = { children: false, kind: null, mode: null };
         top.set(component, entry);
       }
       if (slash >= 0) entry.children = true;
       else {
         entry.kind = member.kind;
+        if (member.kind === 'dir') entry.mode = header.mode;
         if (member.kind === 'file') fileSize = size;
       }
     }
@@ -429,51 +439,29 @@ export async function scanPathRestoreArchive(
     if (!completed) destroy();
   }
 
-  // Archive-wide rules of validateTarMembers.
-  if (symlinkNames.size > 0) {
-    for (const name of names) {
-      let index = name.indexOf('/');
-      while (index >= 0) {
-        if (symlinkNames.has(name.slice(0, index))) {
-          throw new Error(
-            `Unsafe tar member "${bytesOfKey(name).toString('utf8')}": path goes through a symlink`
-          );
-        }
-        index = name.indexOf('/', index + 1);
-      }
-    }
-  }
-  const hardlinkTargets = new Set<string>();
-  for (const link of hardlinks) {
-    if (!names.has(link.linkKey)) {
-      throw new Error(
-        `Unsafe tar hardlink "${link.display}": target "${link.target}" is not in archive`
-      );
-    }
-    hardlinkTargets.add(link.linkKey);
-  }
-
   let layout: PathRestoreLayout = { kind: 'flat' };
+  let rootMode = flatRootMode;
   if (top.size === 1) {
     const [component, entry] = [...top.entries()][0]!;
     const display = bytesOfKey(component).toString('utf8');
     if (entry.children || entry.kind === 'dir') {
       layout = { kind: 'root', rootKey: component, rootName: display };
+      rootMode = entry.mode;
     } else if (entry.kind === 'file' || entry.kind === 'hardlink') {
       layout = { kind: 'file', fileKey: component, fileName: display, size: fileSize };
     }
   }
-  const extractedFileBytes =
-    fileBytes +
-    hardlinks.reduce((sum, link) => sum + (fileSizesByKey.get(link.linkKey) ?? 0), 0);
   return {
     layout,
     members,
     regularFiles,
-    hardlinkMembers: hardlinks.length,
+    hardlinkMembers,
     fileBytes,
-    extractedFileBytes,
+    extractedFileBytes: fileBytes + linkedBytes,
     externalSymlinks,
+    rootMode,
+    closedFolders,
+    symlinks,
     hardlinkTargets,
   };
 }
@@ -603,6 +591,7 @@ export async function* pathRestoreMembers(
         const linkKey = member.linkKey!;
         const mapped = droppedKeys.has(linkKey) ? null : mapKey(layout, linkKey);
         if (mapped === null || mapped === '') {
+          droppedKeys.add(member.key);
           warn(state, `Skipping hard link ${relName} -> ${header.linkname} (target not restored)`);
           continue;
         }
@@ -686,6 +675,9 @@ export function buildPathRestoreMemberBlocks(member: PathRestoreMemberBlocksInpu
  * Pass 2 as a clean tar byte stream for system tar. The end-of-archive
  * marker is emitted only after the input pass ended cleanly; an input error
  * destroys the returned stream with that error.
+ *
+ * Folders are sent writable; `closed-folders.ts` sets the real modes after
+ * the extraction.
  */
 export function createPathRestoreTarStream(
   source: Readable,
@@ -703,7 +695,11 @@ export function createPathRestoreTarStream(
       state,
       signal: options.signal,
     })) {
-      for (const block of buildPathRestoreMemberBlocks(member)) yield block;
+      const header =
+        member.kind === 'dir'
+          ? { ...member.header, mode: member.header.mode | 0o700 }
+          : member.header;
+      for (const block of buildPathRestoreMemberBlocks({ ...member, header })) yield block;
       if (member.kind !== 'file') continue;
       let written = 0;
       for await (const chunk of member.data) {
@@ -750,7 +746,7 @@ export async function removeLocalRestoreTemps(target: string): Promise<number> {
     // mkdtemp appends exactly six characters to the prefix.
     const suffix = entry.name.startsWith(prefix) ? entry.name.slice(prefix.length) : '';
     if (!entry.isDirectory() || !/^[A-Za-z0-9]{6}$/.test(suffix)) continue;
-    await fs.rm(path.join(parent, entry.name), { recursive: true, force: true });
+    await removeTree(path.join(parent, entry.name));
     removed += 1;
   }
   return removed;
@@ -769,11 +765,16 @@ export type PathStreamRestoreResult = {
   fileBytes: number;
 };
 
+/** Restore log lines naming the links a pass left out (capped). */
+export function droppedLinkLines(state: PathRestorePassState): string[] {
+  return [
+    ...(state.droppedSymlinks > 0 ? [`Symlinks not restored: ${state.droppedSymlinks}`] : []),
+    ...state.warnings.map((line) => `Warning: ${line}`),
+  ];
+}
+
 function resultLines(state: PathRestorePassState, lines: string[]): PathStreamRestoreResult {
-  const all = [...lines];
-  if (state.droppedSymlinks > 0) all.push(`Symlinks not restored: ${state.droppedSymlinks}`);
-  if (state.warnings.length > 0) all.push(...state.warnings.map((line) => `Warning: ${line}`));
-  return { lines: all, files: state.files, fileBytes: state.fileBytes };
+  return { lines: [...lines, ...droppedLinkLines(state)], files: state.files, fileBytes: state.fileBytes };
 }
 
 export type LocalTarRunner = (options: {
@@ -785,6 +786,71 @@ export type LocalTarRunner = (options: {
 
 const defaultLocalTarRunner: LocalTarRunner = (options) =>
   streamFileToCommandInput({ ...options, label: 'tar extract' });
+
+/** Bytes to cut from archive names to get names inside the restored tree. */
+function rootPrefixLength(layout: PathRestoreLayout): number {
+  return layout.kind === 'root' ? layout.rootKey.length + 1 : 0;
+}
+
+function hasClosedFolders(scan: PathRestoreScan): boolean {
+  return scan.layout.kind !== 'file' && scan.closedFolders.count > 0;
+}
+
+/** Extract pass 2 into the existing folder `dir` of this host, modes included. */
+export async function extractPathRestoreTree(options: {
+  open: () => Readable;
+  label: string;
+  scan: PathRestoreScan;
+  dir: string;
+  /** `dir` is the user's folder: read-only folders in it are opened first. */
+  merge?: boolean;
+  runTar?: LocalTarRunner;
+  signal?: AbortSignal;
+}): Promise<{ state: PathRestorePassState; stderr: string }> {
+  const { scan, dir, signal } = options;
+  const { rootMode, layout } = scan;
+  // Like tar for the rest of the tree: only root ignores the umask.
+  const mask = process.getuid?.() === 0 ? 0 : process.umask();
+  const setModes = (action: 'open' | 'close') =>
+    hasClosedFolders(scan)
+      ? streamFileToCommandInput({
+          argv: ['sh', '-c', buildFolderModesCommand(shellSingleQuote(dir))],
+          inputStream: scan.closedFolders.modeList(action, { strip: rootPrefixLength(layout), mask }),
+          inputLabel: 'folder modes',
+          label: 'chmod',
+        })
+      : null;
+  // Tar does not reopen (or, BusyBox, set the mode of) the folder it extracts
+  // into, so its mode is handled here.
+  const setRootMode = async (mode: number) => {
+    if (layout.kind !== 'file' && rootMode !== null) await fs.chmod(dir, mode).catch(() => {});
+  };
+
+  await setRootMode((rootMode ?? 0) | 0o700);
+  if (options.merge) await setModes('open');
+  let closed = false;
+  try {
+    const { stream, state } = createPathRestoreTarStream(options.open(), { layout, signal });
+    const result = await (options.runTar ?? defaultLocalTarRunner)({
+      argv: ['tar', '-xf', '-', '-C', dir],
+      inputStream: stream,
+      inputLabel: options.label,
+      signal,
+    });
+    if (!state.completed) {
+      throw new Error('Archive stream ended before it was complete; nothing was committed');
+    }
+    closed = true;
+    const modes = await setModes('close');
+    await setRootMode((rootMode ?? 0) & ~mask);
+    return { state, stderr: [result.stderr, modes?.stderr].filter(Boolean).join('\n') };
+  } finally {
+    if (!closed && options.merge) {
+      await setModes('close')?.catch(() => {});
+      await setRootMode((rootMode ?? 0) & ~mask);
+    }
+  }
+}
 
 /** Pass 2 onto this host: `tar -xf - -C <dir>` with the commit rule above. */
 export async function restorePathStreamLocal(options: {
@@ -799,24 +865,21 @@ export async function restorePathStreamLocal(options: {
   preserveExistingDirPaths?: readonly string[];
 }): Promise<PathStreamRestoreResult> {
   const { input, scan, target, signal } = options;
-  const runTar = options.runTar ?? defaultLocalTarRunner;
+  const { runTar } = options;
   const layout = scan.layout;
   const existing = await fs.stat(target).catch(() => null);
   const existingLink = existing ? null : await fs.lstat(target).catch(() => null);
 
-  const extract = async (dir: string): Promise<{ state: PathRestorePassState; stderr: string }> => {
-    const { stream, state } = createPathRestoreTarStream(input.open(signal), { layout, signal });
-    const result = await runTar({
-      argv: ['tar', '-xf', '-', '-C', dir],
-      inputStream: stream,
-      inputLabel: input.label,
+  const extract = (dir: string) =>
+    extractPathRestoreTree({
+      open: () => input.open(signal),
+      label: input.label,
+      scan,
+      dir,
+      merge: dir === target,
+      runTar,
       signal,
     });
-    if (!state.completed) {
-      throw new Error('Archive stream ended before it was complete; nothing was committed');
-    }
-    return { state, stderr: result.stderr };
-  };
 
   if (layout.kind === 'file') {
     // lstat, like restoreSingleFileLocal: a symlink at the target is replaced.
@@ -840,7 +903,7 @@ export async function restorePathStreamLocal(options: {
         stderr.trim() ? `--- tar stderr ---\n${stderr.trim()}` : '',
       ].filter(Boolean));
     } finally {
-      await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+      await removeTree(tmp);
     }
   }
 
@@ -894,7 +957,7 @@ export async function restorePathStreamLocal(options: {
       stderr.trim() ? `--- tar stderr ---\n${stderr.trim()}` : '',
     ].filter(Boolean));
   } finally {
-    if (!committed) await fs.rm(tmp, { recursive: true, force: true }).catch(() => {});
+    if (!committed) await removeTree(tmp);
   }
 }
 
@@ -919,8 +982,20 @@ export function buildRemotePathRestoreCommands(
       `if [ -e "$t" ] || [ -L "$t" ]; then echo LB_TARGET_OTHER;${mode === 'tree' ? ' exit 0;' : ''} fi; ` +
       `mkdir -p -- ${parent} && d=$(mktemp -d ${template}) && printf 'LB_TMP %s\\n' "$d"`,
     /** `umask 000` so a non-root SSH user keeps archived modes (rsync -a does). */
-    extract: (dirWord: string) =>
-      `${REMOTE_STANDARD_PATH}; umask 000 && tar -xzf - -C ${dirWord}`,
+    extract: (dirWord: string, rootMode: number | null = null) => {
+      const tar = `${REMOTE_STANDARD_PATH}; umask 000 && tar -xzf - -C ${dirWord}`;
+      if (rootMode === null) return tar;
+      // Tar does not reopen (or, BusyBox, set the mode of) the folder it
+      // extracts into. A user who does not own it keeps it as it is.
+      const chmod = (mode: number) => `chmod ${mode.toString(8)} ${dirWord} 2>/dev/null`;
+      return (
+        `${REMOTE_STANDARD_PATH}; umask 000; ${chmod(rootMode | 0o700)}; ` +
+        `tar -xzf - -C ${dirWord}; rc=$?; ${chmod(rootMode)}; exit $rc`
+      );
+    },
+    /** Applies a `ClosedFolders` list read from stdin. */
+    folderModes: (dirWord: string) =>
+      `${REMOTE_STANDARD_PATH}; ${buildFolderModesCommand(dirWord)}`,
     commitTree: (tmp: string) =>
       `${REMOTE_STANDARD_PATH}; t=${target}; ` +
       `if [ -e "$t" ] || [ -L "$t" ]; then echo LB_TARGET_APPEARED; exit 3; fi; ` +
@@ -932,7 +1007,9 @@ export function buildRemotePathRestoreCommands(
       `${REMOTE_STANDARD_PATH}; t=${target}; ` +
       `if [ -d "$t" ]; then echo LB_TARGET_IS_DIR; exit 3; fi; ` +
       `mv -f -- ${shellSingleQuote(`${tmp}/${SINGLE_FILE_MEMBER_NAME}`)} "$t" && rm -rf -- ${shellSingleQuote(tmp)}`,
-    cleanup: (tmp: string) => `rm -rf -- ${shellSingleQuote(tmp)}`,
+    /** Read-only folders block `rm` unless the SSH user is root. */
+    cleanup: (tmp: string) =>
+      `chmod -R u+rwX -- ${shellSingleQuote(tmp)} 2>/dev/null; rm -rf -- ${shellSingleQuote(tmp)}`,
   };
 }
 
@@ -994,18 +1071,35 @@ export async function restorePathStreamRemote(options: {
   }
 
   const extract = async (dirWord: string): Promise<{ state: PathRestorePassState; stderr: string }> => {
+    const setModes = (action: 'open' | 'close') =>
+      hasClosedFolders(scan)
+        ? streamToRemote({
+            ...options.target,
+            remoteCommand: commands.folderModes(dirWord),
+            inputStream: scan.closedFolders.modeList(action, { strip: rootPrefixLength(layout) }),
+            inputLabel: 'folder modes',
+          })
+        : null;
+    if (targetIsDir) await setModes('open');
     const { stream, state } = createPathRestoreTarStream(input.open(signal), { layout, signal });
-    const result = await streamToRemote({
-      ...options.target,
-      remoteCommand: commands.extract(dirWord),
-      inputStream: gzipStream(stream),
-      inputLabel: input.label,
-      signal,
-    });
+    let result: Awaited<ReturnType<typeof streamToRemote>>;
+    try {
+      result = await streamToRemote({
+        ...options.target,
+        remoteCommand: commands.extract(dirWord, layout.kind === 'file' ? null : scan.rootMode),
+        inputStream: gzipStream(stream),
+        inputLabel: input.label,
+        signal,
+      });
+    } catch (error) {
+      if (targetIsDir) await setModes('close')?.catch(() => {});
+      throw error;
+    }
+    const modes = await setModes('close');
     if (!state.completed) {
       throw new Error('Archive stream ended before it was complete; nothing was committed');
     }
-    return { state, stderr: result.stderr };
+    return { state, stderr: [result.stderr, modes?.stderr].filter(Boolean).join('\n') };
   };
   const stderrLine = (stderr: string) =>
     stderr.trim() ? `--- tar stderr ---\n${stderr.trim()}` : '';
