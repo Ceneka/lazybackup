@@ -5,8 +5,9 @@
  * source's own image (dbClient=docker) or the matching major-version image
  * detected from the dump header (override with `restoreTestImage`). The load
  * uses the same `restoreDatabaseLocal` / `restoreDatabaseRemote` pipeline as a
- * real restore (gzip verification, PostgreSQL transaction_timeout filter and
- * ON_ERROR_STOP, MySQL DEFINER stripping), with a random root password. The
+ * real restore (verification pass, statement filter, single PostgreSQL
+ * transaction), with a random root password. The restored object counts are
+ * compared with the ones the run recorded. The
  * container never publishes ports, has no bind mounts, and is removed with
  * `docker rm -fv` in every exit path (including cancel).
  */
@@ -39,6 +40,12 @@ import {
 } from './errors';
 import { RestoreTestUnavailableError } from './types';
 import { formatCount } from './types';
+import {
+  objectCountsQuery,
+  parseObjectCountsRow,
+  type DatabaseObjectCounts,
+} from '@/lib/database/object-counts';
+import { assertObjectCounts } from './object-counts';
 
 const MIB = 1024 * 1024;
 const READY_TIMEOUT_MS = 180_000;
@@ -599,6 +606,8 @@ export async function runDatabaseRestoreTest(options: {
   dbClient: string | null;
   dbContainer: string | null;
   restoreTestImage: string | null;
+  /** Objects the run recorded in its log (null for older runs). */
+  recordedObjects?: DatabaseObjectCounts | null;
   signal: AbortSignal;
   log: (line: string) => void;
   /** Test seam for unit tests (already-created fake host). */
@@ -719,6 +728,8 @@ export async function runDatabaseRestoreTest(options: {
   if (engine !== 'postgres') {
     // Events must not fire inside the disposable test database.
     runArgs.push('--event-scheduler=OFF');
+    // The source may allow bigger rows than the image's default.
+    runArgs.push('--max-allowed-packet=1073741824');
   }
 
   let created = false;
@@ -848,6 +859,12 @@ export async function runDatabaseRestoreTest(options: {
         'The dump declared tables but none exist in the restored database'
       );
     }
+    const objects = await query(objectCountsQuery(engine, database));
+    assertObjectCounts(
+      options.recordedObjects,
+      objects.ok ? parseObjectCountsRow(objects.stdout) : null,
+      log
+    );
     const durationMs = Date.now() - started;
     const rowsLabel = `${stats.rowsExact ? '' : '~'}${formatCount(stats.rows)}`;
     const note = `Loaded into a temporary ${image} container: ${stats.tables} table${stats.tables === 1 ? '' : 's'}, ${rowsLabel} row${stats.rows === 1 ? '' : 's'}${stats.rowsExact ? '' : ' (estimated)'}`;

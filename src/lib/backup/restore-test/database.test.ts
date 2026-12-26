@@ -343,6 +343,31 @@ describe('runDatabaseRestoreTest infrastructure handling', () => {
     }
   });
 
+  test('fails when views, routines or tables recorded at backup time are missing', async () => {
+    const { dir, dumpPath } = await makeDump(PG_DUMP);
+    try {
+      const host = fakeHost({ commands: [] });
+      const exec = host.exec;
+      host.exec = async (command, ...rest) =>
+        command.includes('counts')
+          ? { code: 0, stdout: 'counts|1|1|0|0|0\n', stderr: '' }
+          : exec(command, ...rest);
+      const recorded = { tables: 1, views: 1, routines: 0, triggers: 0, events: 0 };
+      const options = baseOptions(dumpPath, host);
+      expect((await runDatabaseRestoreTest({ ...options, recordedObjects: recorded })).engine).toBe(
+        'postgres'
+      );
+      const error = await runDatabaseRestoreTest({
+        ...options,
+        recordedObjects: { ...recorded, tables: 4, routines: 2 },
+      }).catch((caught: unknown) => caught);
+      expect(error).not.toBeInstanceOf(RestoreTestUnavailableError);
+      expect((error as Error).message).toContain('3 of 4 tables, 2 of 2 routines');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('falls back to / when the data directory does not exist', async () => {
     const { dir, dumpPath } = await makeDump(PG_DUMP);
     try {
