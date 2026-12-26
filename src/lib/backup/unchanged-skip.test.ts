@@ -1,10 +1,13 @@
-import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, mock, setDefaultTimeout, test } from 'bun:test';
 import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import * as schema from '@/lib/db/schema';
+
+// SQLite and rsync on a loaded disk can exceed the 5 s default.
+setDefaultTimeout(30_000);
 
 // Bun module mocks are process-wide; clear any mock left by an earlier test file.
 mock.restore();

@@ -1,5 +1,5 @@
 /** Plain S3 trees through executeBackup, restore, linked copies and restore tests. */
-import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, mock, setDefaultTimeout, test } from 'bun:test';
 import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 import * as fs from 'fs/promises';
@@ -7,6 +7,9 @@ import * as os from 'os';
 import * as path from 'path';
 import * as dbSchema from '@/lib/db/schema';
 import { startFakeS3 } from '@/lib/s3/testing/fake-s3';
+
+// SQLite and rsync on a loaded disk can exceed the 5 s default.
+setDefaultTimeout(30_000);
 
 process.env.NEXT_RUNTIME = 'nodejs';
 

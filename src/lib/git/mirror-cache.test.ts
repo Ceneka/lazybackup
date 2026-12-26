@@ -487,8 +487,8 @@ describe('what a mirror contains', () => {
     const cacheDir = path.join(root, 'cache');
     await packGitMirror(packOptions(upstream.url, cacheDir));
     runGit(upstream.url, ['branch', '-m', 'renamed']);
-    const packed = await packGitMirror(packOptions(upstream.url, cacheDir));
-    expect(packed.mirrorLog).toContain('Default branch is now renamed');
+    // Recent Git versions already do this during the fetch; older ones never do.
+    await packGitMirror(packOptions(upstream.url, cacheDir));
     const mirror = mirrorDirFor(cacheDir, upstream.url);
     expect(runGit(null, ['--git-dir', mirror, 'symbolic-ref', 'HEAD'])).toBe('refs/heads/renamed');
   });
