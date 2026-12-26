@@ -482,3 +482,26 @@ describe('buildStatusChecks - restore tests', () => {
     expect(unavailable?.detail).toContain('No Docker engine');
   });
 });
+
+describe('buildStatusChecks - chunk garbage collection', () => {
+  test('warns with the backup, how long and why when cleanup keeps being skipped', () => {
+    const skip = {
+      id: 'cfg-1',
+      name: 'Nightly',
+      count: 4,
+      since: '2026-08-01T00:00:00.000Z',
+      reason: 'cannot read folder private',
+    };
+    const check = buildStatusChecks(baseSnapshot({ chunkGcSkips: [skip] })).find(
+      (c) => c.id === 'dedup-gc-skipped'
+    );
+    expect(check?.severity).toBe('warn');
+    expect(check?.href).toBe('/backups/cfg-1');
+    for (const part of ['Nightly', 'last 4 runs', '2026-08-01', 'cannot read folder private']) {
+      expect(check?.detail).toContain(part);
+    }
+    expect(
+      buildStatusChecks(baseSnapshot({ chunkGcSkips: [] })).some((c) => c.id === 'dedup-gc-skipped')
+    ).toBe(false);
+  });
+});

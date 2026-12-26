@@ -68,6 +68,8 @@ export type StatusSnapshot = {
     /** Days since the last successful restore test; null when never. */
     lastSuccessAgeDays: number | null
   }
+  /** Backups whose chunk garbage collection keeps being skipped. */
+  chunkGcSkips?: Array<{ id: string; name: string; count: number; since: string; reason: string }>
   dedupVerify?: {
     dedupConfigCount: number
     /** Configs whose latest finished verification ended `problems`. */
@@ -344,8 +346,8 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
           : 'Scheduled backups are overdue',
       detail:
         extra > 0
-          ? `${names}, and ${extra} more — last run is older than one schedule interval.`
-          : `${names} — last run is older than one schedule interval.`,
+          ? `${names}, and ${extra} more — no successful run since the schedule expected one, or a run that seems stuck.`
+          : `${names} — no successful run since the schedule expected one, or a run that seems stuck.`,
       href:
         s.backups.overdueSchedules.length === 1
           ? `/backups/${s.backups.overdueSchedules[0].id}`
@@ -533,6 +535,22 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
         })
       }
     }
+  }
+
+  // --- Deduplicated storage: space never reclaimed ---
+  if (s.chunkGcSkips && s.chunkGcSkips.length > 0) {
+    const [first] = s.chunkGcSkips
+    const extra = s.chunkGcSkips.length - 1
+    checks.push({
+      id: 'dedup-gc-skipped',
+      severity: 'warn',
+      title: 'Deduplicated storage is not freeing space',
+      detail:
+        `${first.name}${extra > 0 ? ` (and ${extra} more)` : ''} — cleanup was skipped on the last ${first.count} runs, since ${first.since.slice(0, 10)}. ` +
+        `Backups still work, but the destination keeps growing. Reason: ${first.reason}`,
+      href: extra === 0 ? `/backups/${first.id}` : '/backups',
+      linkLabel: extra === 0 ? 'Review backup' : 'Review backups',
+    })
   }
 
   // --- Disk space ---

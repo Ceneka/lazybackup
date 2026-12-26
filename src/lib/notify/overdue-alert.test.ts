@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { formatInTimezone } from '@/lib/cron/format'
 import {
-  formatOverdueInterval,
   isOverdueAlertsEnabledValue,
   parseOverdueAlertState,
   planOverdueAlerts,
@@ -64,12 +63,12 @@ describe('planOverdueAlerts', () => {
     expect(alert.payload.backupName).toBe('Hourly backup')
     expect(alert.payload.historyId).toBe('hist-old')
     expect(alert.payload.errorMessage).toContain(
-      'Backup is overdue: no completed run since'
+      'Backup is overdue: no successful run since'
     )
     expect(alert.payload.errorMessage).toContain(
       formatInTimezone(new Date(OLD_END), 'UTC')
     )
-    expect(alert.payload.errorMessage).toContain('expected about every 1 hour')
+    expect(alert.payload.errorMessage).toContain('the next one was due')
     expect(alert.payload.endedAt).toBe(NOW.toISOString())
     expect(plan.nextState).toEqual({ 'cfg-1': OLD_END })
   })
@@ -88,7 +87,9 @@ describe('planOverdueAlerts', () => {
     expect(plan.alerts).toHaveLength(1)
     expect(plan.alerts[0].reference).toBe(created)
     expect(plan.alerts[0].payload.historyId).toBe('')
-    expect(plan.alerts[0].payload.errorMessage).toContain('expected about every 1 day')
+    expect(plan.alerts[0].payload.errorMessage).toContain(
+      'no successful run since it was created on'
+    )
     expect(plan.nextState).toEqual({ 'cfg-1': created })
   })
 
@@ -175,7 +176,82 @@ describe('planOverdueAlerts', () => {
     })
 
     expect(plan.alerts).toEqual([])
-    expect(plan.nextState).toEqual({})
+    // A new attempt does not end the stretch: no second alert if it fails too.
+    expect(plan.nextState).toEqual({ running: OLD_END })
+  })
+
+  function planOne(
+    run: OverdueAlertLatestRun,
+    previousState: Record<string, string> = {},
+    over: Partial<OverdueAlertConfig> = {},
+    now = NOW
+  ) {
+    return planOverdueAlerts({
+      configs: [config(over)],
+      latestRuns: runs([['cfg-1', run]]),
+      previousState,
+      now,
+      timeZone: 'UTC',
+      webhookConfigured: true,
+    })
+  }
+
+  test('an interrupted run does not hide that backups stopped', () => {
+    const run = {
+      id: 'hist-cut',
+      status: 'failed',
+      startTime: RECENT_END,
+      endTime: RECENT_END,
+      interrupted: true,
+      lastSuccessEndedAt: OLD_END,
+    }
+    const plan = planOne(run)
+    expect(plan.alerts.map((alert) => alert.reference)).toEqual([OLD_END])
+    expect(planOne(run, plan.nextState).alerts).toEqual([])
+  })
+
+  test('a failure that already alerted does not add an overdue alert', () => {
+    // Also the upgrade case: long-failing backups must not all alert at once.
+    const run = {
+      id: 'hist-bad',
+      status: 'failed',
+      startTime: RECENT_END,
+      endTime: RECENT_END,
+      lastSuccessEndedAt: OLD_END,
+    }
+    expect(planOne(run)).toEqual({ alerts: [], nextState: {} })
+    // Once the failing runs stop too, nobody is reporting it any more.
+    const later = planOne(run, {}, {}, new Date('2026-08-13T18:00:00.000Z'))
+    expect(later.alerts.map((alert) => alert.reference)).toEqual([OLD_END])
+  })
+
+  test('a stretch alerted before the upgrade is not alerted again', () => {
+    const run = {
+      id: 'hist-bad',
+      status: 'failed',
+      startTime: NEW_END,
+      endTime: NEW_END,
+      lastSuccessEndedAt: OLD_END,
+    }
+    const plan = planOne(run, { 'cfg-1': NEW_END })
+    expect(plan.alerts).toEqual([])
+    expect(plan.nextState).toEqual({ 'cfg-1': OLD_END })
+  })
+
+  test('a stuck run alerts once, says it was not stopped, and names the run', () => {
+    const run = {
+      id: 'hist-hung',
+      status: 'running',
+      startTime: '2026-08-12T02:00:00.000Z',
+      endTime: null,
+      lastSuccessEndedAt: '2026-08-11T02:00:00.000Z',
+    }
+    const plan = planOne(run)
+    expect(plan.alerts).toHaveLength(1)
+    expect(plan.alerts[0]!.payload.historyId).toBe('hist-hung')
+    expect(plan.alerts[0]!.payload.errorMessage).toContain('still running since')
+    expect(plan.nextState).toEqual({ 'cfg-1': 'running:hist-hung' })
+    expect(planOne(run, plan.nextState).alerts).toEqual([])
   })
 
   test('prunes entries of deleted configurations', () => {
@@ -239,14 +315,6 @@ describe('overdue alert helpers', () => {
     expect(isOverdueAlertsEnabledValue('true')).toBe(true)
     expect(isOverdueAlertsEnabledValue('false')).toBe(false)
     expect(isOverdueAlertsEnabledValue(' FALSE ')).toBe(false)
-  })
-
-  test('formatOverdueInterval formats common cron gaps', () => {
-    expect(formatOverdueInterval(15 * 60 * 1000)).toBe('15 minutes')
-    expect(formatOverdueInterval(60 * 60 * 1000)).toBe('1 hour')
-    expect(formatOverdueInterval(6 * 60 * 60 * 1000)).toBe('6 hours')
-    expect(formatOverdueInterval(24 * 60 * 60 * 1000)).toBe('1 day')
-    expect(formatOverdueInterval(7 * 24 * 60 * 60 * 1000)).toBe('7 days')
   })
 })
 
