@@ -881,6 +881,17 @@ export async function runMigration() {
       CREATE INDEX IF NOT EXISTS idx_verify_runs_status_start
         ON verify_runs(status, start_time)
     `);
+    // --- failure alerts not delivered yet (resent by the alert checker) ---
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS alert_outbox (
+        id text PRIMARY KEY NOT NULL,
+        payload text NOT NULL,
+        attempts integer NOT NULL DEFAULT 0,
+        last_error text,
+        created_at integer NOT NULL,
+        next_attempt_at integer NOT NULL
+      )
+    `);
     // --- restore tests: scheduled verification + disposable restore targets ---
     const restoreTestInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
     const restoreTestColumns = restoreTestInfo.rows.map((row: any) => row.name);

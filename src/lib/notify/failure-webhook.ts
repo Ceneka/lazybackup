@@ -464,9 +464,10 @@ export async function notifyBackupFailure(input: {
       retryAttempts: input.retryAttempts,
     });
 
-    const result = await postFailureWebhook(config, payload);
+    const { sendAlertReliably } = await import('./alert-outbox');
+    const result = await sendAlertReliably(config, payload);
     if (!result.ok) {
-      console.error(`Failure webhook failed: ${result.error}`);
+      console.error(`Failure webhook failed, will be sent again later: ${result.error}`);
     }
   } catch (error) {
     console.error('Failure webhook notify error:', error);
@@ -536,7 +537,11 @@ export async function notifyRestoreFailure(
 ): Promise<boolean> {
   const loadWebhook = overrides.loadWebhook ?? loadFailureWebhookConfig;
   const send =
-    overrides.send ?? ((config, payload) => postFailureWebhook(config, payload));
+    overrides.send ??
+    (async (config: FailureWebhookConfig, payload: BackupFailedPayload) => {
+      const { sendAlertReliably } = await import('./alert-outbox');
+      return sendAlertReliably(config, payload);
+    });
   const loadBackupName = overrides.loadBackupName ?? defaultLoadBackupName;
   const loadServerName = overrides.loadServerName ?? defaultLoadServerName;
   const logError =
