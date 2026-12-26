@@ -50,6 +50,12 @@ describe('pickActiveRunningRun', () => {
     expect(pickActiveRunningRun(rows, now)).toBeNull()
   })
 
+  test('an old row the server reports as live still blocks Run', () => {
+    const row = { id: 'long', status: 'running', startTime: '2026-11-20T00:00:00.000Z' }
+    expect(pickActiveRunningRun([{ ...row, live: true }], now)?.id).toBe('long')
+    expect(pickActiveRunningRun([{ ...row, live: false }], now)).toBeNull()
+  })
+
   test('returns null when nothing is running', () => {
     expect(
       pickActiveRunningRun(
