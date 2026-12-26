@@ -331,7 +331,8 @@ Rules for path backups that are not deduplicated or encrypted:
 
 **Backups made by v0.10.0 or earlier to a server without rsync** were stored one
 folder too deep. Restoring the whole backup detects this and restores the inner
-folder. **Browse files** shows them as they are stored. If the folder holds
-several `lazybackup-relay-…` folders of the same age, the restore asks you to pick one there.
+folder. **Browse files** shows them as they are stored. If there are several
+`lazybackup-relay-…` folders with the same date, the restore stops and asks you
+to pick one in Browse files.
 After the next run, the old inner folder stays at an unversioned destination:
 check it and delete it by hand.
