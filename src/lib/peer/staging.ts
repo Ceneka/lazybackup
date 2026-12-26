@@ -6,6 +6,7 @@ import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { sha256File } from './digest';
 import { assertDiskHasRoom, type StatfsFn } from './disk';
+import { commitDurably } from './durable';
 
 /**
  * Outbound mailbox staging: objects waiting for the peer to pull.
@@ -142,8 +143,9 @@ export async function writeStagedObject(
     });
     await pipeline(createReadStream(localFilePath), tee, createWriteStream(temp));
     const sha256 = hash.digest('hex');
-    await fs.mkdir(path.dirname(dest), { recursive: true });
-    await fs.rename(temp, dest);
+    // Flushed before the run counts as finished: a staged file torn by a power
+    // cut would be pulled, hashed and acknowledged as if it were the backup.
+    await commitDurably(temp, dest);
     return { size, sha256 };
   } catch (error) {
     await fs.unlink(temp).catch(() => {});
