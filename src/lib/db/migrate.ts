@@ -1,30 +1,43 @@
-import { db } from '@/lib/db';
+import { db as appDb } from '@/lib/db';
 import { applySqliteRuntimePragmas, type SqlRunner } from '@/lib/db/pragmas';
 import {
   maybeSnapshotBeforeMigration,
   recordSchemaAppVersion,
 } from '@/lib/db/pre-migration-snapshot';
+import {
+  rebuildBackupConfigs,
+  recoverInterruptedConfigRebuild,
+  type SqlTransaction,
+} from '@/lib/db/rebuild-backup-configs';
 import { scrubDumpDataFromLogs } from '@/lib/db/scrub-dump-logs';
 import { restrictSqliteFilePermissions } from '@/lib/db/sqlite-path';
 import { APP_VERSION } from '@/lib/app-version';
 import { sql } from 'drizzle-orm';
 import { createHash } from 'crypto';
 
-// Run migration
-export async function runMigration() {
+/**
+ * Run every migration. Each step checks what is already there, so a start that
+ * was killed at any point is finished by the next one. `target` is a test seam.
+ */
+export async function runMigration(
+  target: { database?: typeof appDb; databaseUrl?: string } = {}
+) {
   console.log('Running database migrations...');
 
+  const db = target.database ?? appDb;
   const run: SqlRunner = (query) => db.run(query);
+  const transaction: SqlTransaction = (fn) =>
+    db.transaction((tx) => fn((query) => tx.run(query)));
 
   try {
     // WAL lets reads continue while a writer (e.g. the instance-export
     // subprocess) holds the database; the busy timeout turns a concurrent
     // writer into a short wait instead of an immediate SQLITE_BUSY throw.
-    await applySqliteRuntimePragmas(run);
+    await applySqliteRuntimePragmas(run, target.databaseUrl);
 
-    // Migrations are sequential DDL with a table rebuild, so a crash halfway
-    // can lose configs. Keep a copy of the last version's database first.
-    await maybeSnapshotBeforeMigration({ run });
+    // Keep a copy of the last version's database before changing anything.
+    await maybeSnapshotBeforeMigration({ run, databaseUrl: target.databaseUrl });
+    await recoverInterruptedConfigRebuild(run, transaction);
 
     await db.run(sql`
       CREATE TABLE IF NOT EXISTS backup_configs (
@@ -170,8 +183,7 @@ export async function runMigration() {
 
     if (needsEndpointRebuild) {
       console.log('Migrating backup_configs for From→To endpoints...');
-      await db.run(sql`PRAGMA foreign_keys = OFF`);
-      await db.run(sql`
+      const create = sql`
         CREATE TABLE backup_configs_new (
           id text PRIMARY KEY NOT NULL,
           source_kind text NOT NULL DEFAULT 'server',
@@ -197,7 +209,7 @@ export async function runMigration() {
           FOREIGN KEY (server_id) REFERENCES servers(id) ON UPDATE no action ON DELETE cascade,
           FOREIGN KEY (destination_server_id) REFERENCES servers(id) ON UPDATE no action ON DELETE cascade
         );
-      `);
+      `;
 
       // Read fresh columns in case earlier ALTERs just ran in this same migration pass
       const freshInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
@@ -215,7 +227,7 @@ export async function runMigration() {
       const selectDestKind = cols.has('destination_kind') ? 'destination_kind' : `'local'`;
       const selectDestServer = cols.has('destination_server_id') ? 'destination_server_id' : 'NULL';
 
-      await db.run(sql.raw(`
+      const copy = sql.raw(`
         INSERT INTO backup_configs_new (
           id, source_kind, server_id, destination_kind, destination_server_id,
           name, source_type, source_path, destination_path, schedule,
@@ -247,11 +259,9 @@ export async function runMigration() {
           created_at,
           updated_at
         FROM backup_configs;
-      `));
+      `);
 
-      await db.run(sql`DROP TABLE backup_configs`);
-      await db.run(sql`ALTER TABLE backup_configs_new RENAME TO backup_configs`);
-      await db.run(sql`PRAGMA foreign_keys = ON`);
+      await rebuildBackupConfigs(run, transaction, { create, copy });
     }
 
     // Database dump source columns (after any rebuild so they are not dropped)
@@ -961,7 +971,7 @@ export async function runMigration() {
     await recordSchemaAppVersion(run, APP_VERSION);
 
     // DB holds SSH/S3/DB credentials and tokens; keep it owner-only.
-    await restrictSqliteFilePermissions();
+    await restrictSqliteFilePermissions(target.databaseUrl);
 
     console.log('Migration completed successfully');
   } catch (error) {
