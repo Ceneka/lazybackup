@@ -15,6 +15,14 @@ import {
 import { decryptLocalFile, encryptLocalFile } from './files';
 
 describe('age crypto', () => {
+  // Stored vault and recovery keys are classic X25519. age-encryption 0.4 makes
+  // post-quantum keys by default and refuses to encrypt to a mix of both.
+  test('new keys are classic, so they work next to existing recovery keys', async () => {
+    const { identity, recipient } = await generateAgeKeyPair();
+    expect(identity).toMatch(/^AGE-SECRET-KEY-1[A-Z0-9]+$/);
+    expect(recipient).toMatch(/^age1[a-z0-9]{58}$/);
+  });
+
   test('generate, encrypt, decrypt round-trip', async () => {
     const { identity, recipient } = await generateAgeKeyPair();
     expect(identity.startsWith('AGE-SECRET-KEY-')).toBe(true);
