@@ -629,6 +629,11 @@ export const backupOperations: ApiOperation[] = [
     params: { id: 'History entry id' },
     query: {
       retry: { description: 'Set to `1` to retry a failed Bro Space recall before downloading', schema: z.enum(['1']) },
+      acceptChanged: {
+        description:
+          'Set to `1` to download a complete file that differs from the run’s record (see the 409)',
+        schema: z.enum(['1']),
+      },
     },
     responses: {
       200: {
@@ -636,9 +641,10 @@ export const backupOperations: ApiOperation[] = [
         contentType: 'application/octet-stream',
       },
       202: { description: 'Bro Space recall pending: `{ status: "waiting", recallId, message }`' },
-      400: { description: 'Artifact removed or cannot be downloaded / recall blocked' },
+      400: { description: 'Artifact removed, damaged or cannot be downloaded / recall blocked' },
       403: { description: 'Token is `read_only`' },
       404: { description: 'History entry or backup configuration not found' },
+      409: { description: 'The file is complete but is not the one this run recorded; repeat with `acceptChanged=1`' },
     },
     mcp: { none: 'MCP tools return JSON and do not stream backup artifacts; use GET with a non-read_only token.' },
   },
@@ -704,7 +710,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'Restore',
     summary: 'Restore a backup run',
     description:
-      'Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first.',
+      'Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.',
     access: 'write',
     params: { id: 'History entry id' },
     query: {
@@ -722,7 +728,7 @@ export const backupOperations: ApiOperation[] = [
       400: { description: 'Confirm missing, validation error, unsupported source type or peer recall blocked/failed' },
       403: { description: 'Retarget needs `remote_exec` or token is `read_only`' },
       404: { description: 'Backup history entry not found' },
-      409: { description: 'A restore for this run/config is already active or a backup is running' },
+      409: { description: 'A restore for this run/config is already active, a backup is running, or (wait mode) the stored file is not the one this run recorded' },
       502: { description: 'Retarget server unreachable' },
     },
     mcp: { tool: 'restore_history' },

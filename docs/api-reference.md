@@ -178,7 +178,9 @@ Curl examples assume `export LB_URL=http://localhost:3000` plus `LB_TOKEN` (API 
 | `GET` | `/api/health` | public | — |
 | `GET` | `/api/metrics` | read | — |
 | `GET` | `/api/openapi.json` | read | — |
+| `GET` | `/api/scheduler` | read | — |
 | `POST` | `/api/scheduler/restart` | write | — |
+| `POST` | `/api/scheduler/resume` | write | `resume_schedules` |
 | `POST` | `/api/seed` | write | — |
 | `GET` | `/api/version` | session | — |
 
@@ -724,7 +726,7 @@ curl -sS "$LB_URL/api/encryption" \
 
 ### `POST /api/encryption` — Manage the age encryption vault
 
-Browser session only. Discriminated by `action`; sensitive actions require fresh step-up proof.
+Browser session only. Discriminated by `action`; sensitive actions require fresh step-up proof. `deleteKey` and `clear` are refused with 409 while stored encrypted runs may need the key; `deleteKey` accepts `force: true` to delete it anyway.
 
 **Access:** `session` · **MCP:** none — Age vault management needs a locked browser session with step-up.
 
@@ -767,7 +769,7 @@ Browser session only. Discriminated by `action`; sensitive actions require fresh
 |-------|------|----------|-------|
 | `action` | string | yes |  |
 | `keyId` | string | yes |  |
-| `passphrase` | string | yes | min 12 chars |
+| `passphrase` | string | yes |  |
 | `currentPassword` | string | no |  |
 | `stepUpToken` | string | no | min 20 chars |
 
@@ -816,6 +818,7 @@ Browser session only. Discriminated by `action`; sensitive actions require fresh
 |-------|------|----------|-------|
 | `action` | string | yes |  |
 | `keyId` | string | yes |  |
+| `force` | boolean | no |  |
 | `currentPassword` | string | no |  |
 | `stepUpToken` | string | no | min 20 chars |
 
@@ -867,6 +870,7 @@ curl -sS -X POST "$LB_URL/api/encryption" \
 - **401** — Session required or step-up failed
 - **403** — Step-up refusal
 - **404** — Key not found
+- **409** — Stored encrypted runs may need the key: `{ error, backups: [{ configId, name, runs, latestRun }] }`
 - **429** — Rate limited step-up
 
 ## Recovery
@@ -1920,6 +1924,7 @@ Streams the artifact as an attachment (plaintext; dedup manifests are materializ
 |------|----|------|----------|-------------|
 | `id` | path | string | yes | History entry id |
 | `retry` | query | string | no | Set to `1` to retry a failed Bro Space recall before downloading |
+| `acceptChanged` | query | string | no | Set to `1` to download a complete file that differs from the run’s record (see the 409) |
 
 **Example**
 
@@ -1932,10 +1937,11 @@ curl -sS "$LB_URL/api/history/<id>/download" \
 
 - **200** — Artifact bytes with `Content-Type: application/octet-stream`, `Content-Disposition` and `Content-Length` when known (`application/octet-stream`)
 - **202** — Bro Space recall pending: `{ status: "waiting", recallId, message }`
-- **400** — Artifact removed or cannot be downloaded / recall blocked
+- **400** — Artifact removed, damaged or cannot be downloaded / recall blocked
 - **401** — Missing or invalid credentials
 - **403** — Token is `read_only`
 - **404** — History entry or backup configuration not found
+- **409** — The file is complete but is not the one this run recorded; repeat with `acceptChanged=1`
 
 ### `GET /api/history/{id}/files` — Browse or search files inside a backup run
 
@@ -2003,7 +2009,7 @@ curl -sS "$LB_URL/api/history/<id>/files/download?path=<path>1&path=<path>2" \
 
 ### `POST /api/history/{id}/restore` — Restore a backup run
 
-Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first.
+Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.
 
 **Access:** `write` · **MCP:** `restore_history`
 
@@ -2025,6 +2031,7 @@ Restores a path, Docker volume, database or Git run. Requires `confirm: true`. B
 | `targetPath` | string | no |  |
 | `targetServerId` | string \| null | no |  |
 | `includePaths` | string[] | no |  |
+| `acceptChangedArtifact` | boolean | no |  |
 | `wait` | boolean | no |  |
 | `retry` | boolean | no |  |
 
@@ -2045,7 +2052,7 @@ curl -sS -X POST "$LB_URL/api/history/<id>/restore" \
 - **401** — Missing or invalid credentials
 - **403** — Retarget needs `remote_exec` or token is `read_only`
 - **404** — Backup history entry not found
-- **409** — A restore for this run/config is already active or a backup is running
+- **409** — A restore for this run/config is already active, a backup is running, or (wait mode) the stored file is not the one this run recorded
 - **502** — Retarget server unreachable
 
 ### `GET /api/restores` — List restore attempts
@@ -3377,7 +3384,7 @@ curl -sS "$LB_URL/api/events" \
 
 ### `GET /api/health` — Liveness check
 
-Public Docker/compose healthcheck; verifies SQLite with `SELECT 1`. No inventory data.
+Public Docker/compose healthcheck; verifies that startup finished and SQLite answers `SELECT 1`. No inventory data and no error details (see the server log).
 
 **Access:** `public` · **MCP:** none — Public liveness probe; use get_status for operator health.
 
@@ -3390,7 +3397,7 @@ curl -sS "$LB_URL/api/health"
 **Responses**
 
 - **200** — `{ status: "healthy", timestamp }`
-- **500** — `{ status: "unhealthy", error, timestamp }`
+- **503** — Startup failed or the database is not readable: `{ status: "unhealthy", error, timestamp }` with a generic `error`
 
 ### `GET /api/metrics` — Prometheus metrics
 
@@ -3429,6 +3436,24 @@ curl -sS "$LB_URL/api/openapi.json" \
 - **200** — OpenAPI 3.1.0 JSON document
 - **401** — Missing or invalid credentials
 
+### `GET /api/scheduler` — Whether this instance runs backups by itself
+
+`paused` is true on an instance recovered from a backup until someone resumes it; `startup.status` is `failed` when LazyBackup did not finish starting. Allowed for `read_only` tokens.
+
+**Access:** `read` · **MCP:** none — get_status reports the same state in its checks (schedules-paused, startup-failed).
+
+**Example**
+
+```bash
+curl -sS "$LB_URL/api/scheduler" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — `{ paused, pause: { since, snapshotAt } | null, startup: { status, error, failedAt } }`
+- **401** — Missing or invalid credentials
+
 ### `POST /api/scheduler/restart` — Restart the backup scheduler
 
 Stops and re-initializes all cron jobs from the stored configs. Bodyless.
@@ -3447,7 +3472,38 @@ curl -sS -X POST "$LB_URL/api/scheduler/restart" \
 - **200** — `{ success: true, message: "Scheduler restarted successfully" }`
 - **401** — Missing or invalid credentials
 - **403** — Token permissions or step-up refused the request
+- **409** — Schedules are paused after a recovery, or startup failed
 - **500** — Failed to restart scheduler
+
+### `POST /api/scheduler/resume` — Resume schedules on a recovered instance
+
+Starts schedules, retries, catch-up, linked copies, verification and retention after a recovery. Only call it once the original instance is off: two instances with the same backups delete each other’s files. Harmless when nothing is paused (`resumed: false`).
+
+**Access:** `write` · **MCP:** `resume_schedules`
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `confirm` | boolean | yes |  |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/scheduler/resume" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"confirm":true}'
+```
+
+**Responses**
+
+- **200** — `{ resumed, paused: false }`
+- **400** — Missing `confirm: true`
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **409** — Startup failed; there is nothing to resume
+- **500** — Failed to resume schedules
 
 ### `POST /api/seed` — Seed demo data (dev only)
 

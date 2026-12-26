@@ -430,7 +430,7 @@ export async function verifyChunkStore(
         failedManifestPaths.add(relPath);
         addError(
           'manifest-hash-mismatch',
-          `Chunk manifest ${relPath} in ${store.label} does not match the run history: expected sha256 ${expectedSha}, got ${actualSha}`,
+          `Chunk manifest ${relPath} in ${store.label} does not match the run history: expected sha256 ${expectedSha}, got ${actualSha}. If this LazyBackup was recovered from an older copy of its data, a later run may have written it: restoring asks you to confirm, and the next run of this backup clears this`,
           { object: relPath }
         );
       }

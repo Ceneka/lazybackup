@@ -1,6 +1,7 @@
 import { and, asc, eq, ne } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { db } from '@/lib/db';
+import { automationHold } from '@/lib/recovery/pause';
 import { backupHistory, peerDeletes, peers } from '@/lib/db/schema';
 import {
   relativeKeyUnderPrefix,
@@ -130,6 +131,9 @@ export async function listPendingDeleteKeys(peerId: string): Promise<string[]> {
 export async function listPendingDeletesForWork(
   peerId: string
 ): Promise<Array<{ key: string }>> {
+  // A recovered instance holds old delete requests; the original may have
+  // stored the same key again since.
+  if (automationHold()) return [];
   const [pendingKeys, openRecallKeys] = await Promise.all([
     listPendingDeleteKeys(peerId),
     listObjectKeysWithOpenRecalls(peerId),

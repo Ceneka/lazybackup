@@ -57,13 +57,19 @@ async function fetchStatus(): Promise<EncryptionStatus> {
   return res.json()
 }
 
+/** Deleting a key that stored runs may need: ask again, naming the backups. */
+export class KeyNeededError extends Error {}
+
 async function postAction<T>(body: Record<string, unknown>): Promise<T> {
   const res = await fetch("/api/encryption", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   })
-  if (!res.ok) throw new Error(await parseError(res, "Encryption action failed"))
+  if (!res.ok) {
+    const message = await parseError(res, "Encryption action failed")
+    throw res.status === 409 ? new KeyNeededError(message) : new Error(message)
+  }
   return res.json()
 }
 
@@ -189,13 +195,15 @@ export function useEncryption() {
   })
 
   const deleteKey = useMutation({
-    mutationFn: (args: { keyId: string } & VaultStepUpFields) =>
+    mutationFn: (args: { keyId: string; force?: boolean } & VaultStepUpFields) =>
       postAction<{ ok: boolean }>({ action: "deleteKey", ...args }),
     onSuccess: () => {
       invalidate()
       toast.success("Key deleted permanently")
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      if (!(e instanceof KeyNeededError)) toast.error(e.message)
+    },
   })
 
   const addRecovery = useMutation({

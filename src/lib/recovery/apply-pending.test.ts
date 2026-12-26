@@ -90,4 +90,85 @@ describe('applyPendingInstanceRestore', () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  /** Run with the process dying at the n-th rename/unlink; returns whether it got there. */
+  async function crashAt(dbPath: string, step: number): Promise<boolean> {
+    let left = step;
+    const real = { rename: fs.rename, unlink: fs.unlink };
+    const guard = <A extends unknown[]>(fn: (...args: A) => Promise<void>) =>
+      (async (...args: A) => {
+        if (left-- <= 0) throw new Error('killed');
+        return fn(...args);
+      }) as never;
+    fs.rename = guard(real.rename);
+    fs.unlink = guard(real.unlink);
+    try {
+      await applyPendingInstanceRestore(dbPath);
+      return false;
+    } catch {
+      return true;
+    } finally {
+      fs.rename = real.rename;
+      fs.unlink = real.unlink;
+    }
+  }
+
+  test('a crash at any step loses neither the staged WAL nor the previous database', async () => {
+    for (let step = 0; ; step += 1) {
+      const { dir, dbPath } = await tempDb();
+      try {
+        const { marker, pending } = pendingRestorePaths(dbPath);
+        for (const suffix of ['', '-wal', '-shm']) {
+          await fs.writeFile(`${dbPath}${suffix}`, `live${suffix}`);
+          await fs.writeFile(`${pending}${suffix}`, `restored${suffix}`);
+        }
+        await fs.writeFile(
+          marker,
+          JSON.stringify({ stagedAt: '2026-01-01T00:00:00.000Z', fromPeerId: 'peer-1', objectKey: 'k' })
+        );
+        const crashed = await crashAt(dbPath, step);
+        if (crashed) {
+          // A second crash right after, then a clean start.
+          await crashAt(dbPath, 1);
+          await applyPendingInstanceRestore(dbPath);
+        }
+        const names = await fs.readdir(dir);
+        for (const suffix of ['', '-wal', '-shm']) {
+          expect(await fs.readFile(`${dbPath}${suffix}`, 'utf8')).toBe(`restored${suffix}`);
+          const kept = names.filter((name) => /\.pre-restore-[^-]+-\d\d-\d\dT[\d-]+Z(?:-wal|-shm)?$/.test(name));
+          expect(kept).toHaveLength(3);
+        }
+        const base = names.find((name) => /\.pre-restore-.*Z$/.test(name))!;
+        for (const suffix of ['', '-wal', '-shm']) {
+          expect(await fs.readFile(path.join(dir, `${base}${suffix}`), 'utf8')).toBe(`live${suffix}`);
+        }
+        expect(names.filter((name) => name.includes('restore-pending') && !name.endsWith('.tmp'))).toEqual([]);
+        expect(names).toContain('data.db.recovered');
+        if (!crashed) {
+          expect(step).toBeGreaterThan(8);
+          return;
+        }
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test('finishes a swap an older version left after installing the main file', async () => {
+    const { dir, dbPath } = await tempDb();
+    try {
+      const { marker, pending } = pendingRestorePaths(dbPath);
+      await fs.writeFile(dbPath, 'restored');
+      await fs.writeFile(`${pending}-wal`, 'restored-wal');
+      await fs.writeFile(
+        marker,
+        JSON.stringify({ stagedAt: '2026-01-01T00:00:00.000Z', fromPeerId: 'peer-1', objectKey: 'k' })
+      );
+      expect((await applyPendingInstanceRestore(dbPath)).applied).toBe(true);
+      expect(await fs.readFile(dbPath, 'utf8')).toBe('restored');
+      expect(await fs.readFile(`${dbPath}-wal`, 'utf8')).toBe('restored-wal');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

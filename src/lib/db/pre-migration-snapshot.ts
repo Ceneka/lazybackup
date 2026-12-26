@@ -64,7 +64,18 @@ function safeVersion(appVersion: string): string {
   return appVersion.trim().replace(/[^A-Za-z0-9._-]+/g, '-') || 'unknown';
 }
 
-/** Oldest-to-newest snapshot names for this database, sorted by file name. */
+/** Creation order from the `-<YYYYMMDD-HHmmss>[-<n>].db` tail of the name. */
+function snapshotOrder(name: string): { stamp: string; index: number } | null {
+  const match = /-(\d{8}-\d{6})(?:-(\d+))?\.db$/.exec(name);
+  return match ? { stamp: match[1]!, index: Number(match[2] ?? 1) } : null;
+}
+
+/**
+ * Oldest-to-newest snapshot names for this database, by creation time. The
+ * name starts with the app version, so sorting names would put `0.10.0` before
+ * `0.8.1` and prune the snapshot that was just written. Names without a stamp
+ * use the file's mtime.
+ */
 export async function listPreMigrationSnapshots(dbPath: string): Promise<string[]> {
   const dir = path.dirname(dbPath);
   const prefix = `${path.basename(dbPath)}.pre-`;
@@ -74,28 +85,93 @@ export async function listPreMigrationSnapshots(dbPath: string): Promise<string[
   } catch {
     return [];
   }
-  return names
-    .filter((name) => name.startsWith(prefix) && name.endsWith('.db'))
-    .sort();
+  const entries: Array<{ name: string; stamp: string; index: number }> = [];
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !name.endsWith('.db')) continue;
+    let order = snapshotOrder(name);
+    if (!order) {
+      const st = await fs.stat(path.join(dir, name)).catch(() => null);
+      order = { stamp: formatSnapshotTimestamp(st?.mtime ?? new Date(0)), index: 1 };
+    }
+    entries.push({ name, ...order });
+  }
+  return entries
+    .sort(
+      (a, b) =>
+        a.stamp.localeCompare(b.stamp) || a.index - b.index || a.name.localeCompare(b.name)
+    )
+    .map((entry) => entry.name);
 }
 
-/** Delete every snapshot but the newest `keep` (and their sidecars). */
+async function removeSnapshotFiles(filePath: string): Promise<void> {
+  for (const suffix of ['', ...SNAPSHOT_SIDECARS]) {
+    await fs.rm(`${filePath}${suffix}`, { force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Delete every snapshot but the newest `keep` (and their sidecars). Names in
+ * `protect` are never deleted, whatever their age.
+ */
 export async function prunePreMigrationSnapshots(
   dbPath: string,
-  keep = PRE_MIGRATION_SNAPSHOT_KEEP
+  keep = PRE_MIGRATION_SNAPSHOT_KEEP,
+  protect: readonly string[] = []
 ): Promise<string[]> {
   const snapshots = await listPreMigrationSnapshots(dbPath);
-  const stale =
-    keep <= 0 ? snapshots : snapshots.slice(0, Math.max(0, snapshots.length - keep));
+  const stale = (
+    keep <= 0 ? snapshots : snapshots.slice(0, Math.max(0, snapshots.length - keep))
+  ).filter((name) => !protect.includes(name));
 
   for (const name of stale) {
-    for (const suffix of ['', ...SNAPSHOT_SIDECARS]) {
-      await fs
-        .rm(path.join(path.dirname(dbPath), `${name}${suffix}`), { force: true })
-        .catch(() => undefined);
-    }
+    await removeSnapshotFiles(path.join(path.dirname(dbPath), name));
   }
   return stale;
+}
+
+/**
+ * The first snapshot of an upgrade that has not completed yet. A migration that
+ * keeps failing writes one snapshot per start; the first one is the only copy
+ * from before anything was touched, so it must not rotate out.
+ */
+export const MIGRATION_ATTEMPT_KEY = 'schemaMigrationAttempt';
+
+type MigrationAttempt = { to: string; first: string; at: number };
+
+async function readMigrationAttempt(
+  run: SqlRunner,
+  appVersion: string
+): Promise<MigrationAttempt | null> {
+  try {
+    const result = await run(sql`
+      SELECT key, value, updated_at FROM settings
+      WHERE key IN (${MIGRATION_ATTEMPT_KEY}, ${SCHEMA_APP_VERSION_KEY})
+    `);
+    const row = result.rows.find((r) => r.key === MIGRATION_ATTEMPT_KEY);
+    const marker = result.rows.find((r) => r.key === SCHEMA_APP_VERSION_KEY);
+    if (typeof row?.value !== 'string') return null;
+    const parsed = JSON.parse(row.value) as Partial<MigrationAttempt>;
+    if (
+      parsed.to !== appVersion ||
+      typeof parsed.first !== 'string' ||
+      typeof parsed.at !== 'number'
+    ) {
+      return null;
+    }
+    // A version that migrated fine after the attempt (a downgrade) ends it.
+    if (marker && Number(marker.updated_at) >= parsed.at) return null;
+    return parsed as MigrationAttempt;
+  } catch {
+    return null;
+  }
+}
+
+async function writeMigrationAttempt(run: SqlRunner, attempt: MigrationAttempt): Promise<void> {
+  await run(sql`
+    INSERT INTO settings (id, key, value)
+    VALUES (${randomUUID()}, ${MIGRATION_ATTEMPT_KEY}, ${JSON.stringify(attempt)})
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()
+  `).catch(() => undefined); // no settings table yet: nothing to remember it in
 }
 
 /**
@@ -152,8 +228,19 @@ async function copyDatabaseWithSidecars(
       throw error;
     }
   }
-  for (const file of [targetPath, `${targetPath}-wal`, `${targetPath}-shm`]) {
-    await chmodOwnerOnly(file);
+}
+
+const PARTIAL_SUFFIX = '.partial';
+
+/** Partial snapshots left by a start that was killed while writing one. */
+async function removeStalePartials(dbPath: string): Promise<void> {
+  const dir = path.dirname(dbPath);
+  const prefix = `${path.basename(dbPath)}.pre-`;
+  const names = await fs.readdir(dir).catch(() => [] as string[]);
+  for (const name of names) {
+    if (name.startsWith(prefix) && /\.db\.partial(?:-wal|-shm|-journal)?$/.test(name)) {
+      await fs.rm(path.join(dir, name), { force: true }).catch(() => undefined);
+    }
   }
 }
 
@@ -170,6 +257,10 @@ export async function createPreMigrationSnapshot(options: {
   now?: Date;
   keep?: number;
   vacuumInto?: (targetPath: string) => Promise<void>;
+  /** Test seam for the copy fallback. */
+  copyDatabase?: (dbPath: string, targetPath: string) => Promise<void>;
+  /** Snapshot names pruning must keep. */
+  protect?: readonly string[];
   log?: (line: string) => void;
 }): Promise<{ path: string; fallback: boolean }> {
   const appVersion = options.appVersion ?? APP_VERSION;
@@ -189,25 +280,70 @@ export async function createPreMigrationSnapshot(options: {
       await options.run(sql`VACUUM INTO ${target}`);
     });
 
+  // Written under another name and renamed when complete: a full disk or a kill
+  // must not leave a truncated file that looks like a snapshot.
+  const partialPath = `${targetPath}${PARTIAL_SUFFIX}`;
   let fallback = false;
   try {
-    await vacuumInto(targetPath);
+    await removeStalePartials(dbPath);
+    try {
+      await vacuumInto(partialPath);
+    } catch (error) {
+      fallback = true;
+      await removeSnapshotFiles(partialPath);
+      await (options.copyDatabase ?? copyDatabaseWithSidecars)(dbPath, partialPath);
+      const reason = error instanceof Error ? error.message : String(error);
+      log(
+        `⚠️ VACUUM INTO snapshot failed (${reason}); copied database files with their WAL sidecars instead`
+      );
+    }
+    // Sidecars first: the main file's name is what makes it a snapshot.
+    for (const suffix of ['-wal', '-shm', '']) {
+      await chmodOwnerOnly(`${partialPath}${suffix}`);
+      await fs.rename(`${partialPath}${suffix}`, `${targetPath}${suffix}`).catch((error) => {
+        if (suffix && (error as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+        throw error;
+      });
+    }
   } catch (error) {
-    fallback = true;
-    await fs.rm(targetPath, { force: true }).catch(() => undefined);
-    await copyDatabaseWithSidecars(dbPath, targetPath);
+    await removeSnapshotFiles(partialPath);
+    await removeSnapshotFiles(targetPath);
     const reason = error instanceof Error ? error.message : String(error);
-    log(
-      `⚠️ VACUUM INTO snapshot failed (${reason}); copied database files with their WAL sidecars instead`
+    throw new Error(
+      `Could not copy the database before upgrading it (${reason}). Nothing was changed. ` +
+        `Free some space in ${path.dirname(dbPath)} (it needs about the size of the database) and restart.`,
+      { cause: error }
     );
   }
 
-  await chmodOwnerOnly(targetPath);
-  await prunePreMigrationSnapshots(dbPath, options.keep);
+  const written = path.basename(targetPath);
+  await prunePreMigrationSnapshots(dbPath, options.keep, [
+    written,
+    ...(options.protect ?? []),
+  ]);
   log(
     `💾 Pre-migration database snapshot: ${targetPath}${fallback ? ' (copy fallback)' : ''}`
   );
   return { path: targetPath, fallback };
+}
+
+/**
+ * Snapshots of earlier retries of the same failing upgrade: each start adds
+ * one, and they must not push out the first one or those of older versions.
+ */
+async function removeRetrySnapshots(
+  dbPath: string,
+  attempt: MigrationAttempt
+): Promise<void> {
+  const names = await listPreMigrationSnapshots(dbPath);
+  const firstIndex = names.indexOf(attempt.first);
+  if (firstIndex < 0) return;
+  const prefix = `${path.basename(dbPath)}.pre-${safeVersion(attempt.to)}-`;
+  for (const name of names.slice(firstIndex + 1)) {
+    if (name.startsWith(prefix)) {
+      await removeSnapshotFiles(path.join(path.dirname(dbPath), name));
+    }
+  }
 }
 
 /**
@@ -250,15 +386,26 @@ export async function maybeSnapshotBeforeMigration(
     };
   }
 
+  const dbPath = resolveSqliteFilePath(databaseUrl);
+  const attempt = await readMigrationAttempt(options.run, appVersion);
+  if (attempt) await removeRetrySnapshots(dbPath, attempt);
   const snapshot = await createPreMigrationSnapshot({
     run: options.run,
-    dbPath: resolveSqliteFilePath(databaseUrl),
+    dbPath,
+    protect: attempt ? [attempt.first] : [],
     appVersion,
     now: options.now,
     keep: options.keep,
     vacuumInto: options.vacuumInto,
     log: options.log,
   });
+  if (!attempt) {
+    await writeMigrationAttempt(options.run, {
+      to: appVersion,
+      first: path.basename(snapshot.path),
+      at: Math.floor(Date.now() / 1000) + 1,
+    });
+  }
 
   return {
     snapshotPath: snapshot.path,
@@ -284,6 +431,7 @@ export async function recordSchemaAppVersion(
         value = excluded.value,
         updated_at = unixepoch()
     `);
+    await run(sql`DELETE FROM settings WHERE key = ${MIGRATION_ATTEMPT_KEY}`);
     return true;
   } catch (error) {
     console.warn('Could not record the schema app version marker:', error);

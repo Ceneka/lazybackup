@@ -2,6 +2,7 @@ import { CronJob } from 'cron';
 import { and, eq, isNull } from 'drizzle-orm';
 import { db } from '../db';
 import { backupConfigs } from '../db/schema';
+import { automationHold } from '../recovery/pause';
 import { getAppTimezone, loadAppTimezone } from '../settings/timezone';
 import { enqueueScheduledRun } from './run-queue-service';
 
@@ -27,6 +28,11 @@ const backupWithEndpoints = {
 
 // Initialize the scheduler
 export async function initializeScheduler() {
+  const hold = automationHold();
+  if (hold) {
+    console.log(`No backup was scheduled: ${hold}`);
+    return;
+  }
   console.log('Initializing backup scheduler...');
   
   // Get all enabled backup configurations (linked copies run from their parent,
@@ -100,6 +106,13 @@ export async function scheduleBackup(config: any, timeZone?: string) {
   // Linked copies are triggered by their parent run; never register a cron job
   // (even a valid placeholder schedule would otherwise fire once a year).
   if (config.copyOfConfigId) {
+    return;
+  }
+
+  // Resuming schedules every enabled backup from the database.
+  const hold = automationHold();
+  if (hold) {
+    console.log(`Did not schedule ${config.name} (${config.id}): ${hold}`);
     return;
   }
 

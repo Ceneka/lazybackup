@@ -1,8 +1,13 @@
+import { automationHold } from '@/lib/recovery/pause';
 import { restartScheduler } from '@/lib/scheduler';
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse } from 'next/server';
 
 // POST /api/scheduler/restart - Restart the backup scheduler
-export async function POST(request: NextRequest) {
+export async function POST() {
+  const hold = automationHold();
+  if (hold) {
+    return NextResponse.json({ error: `The scheduler was not started: ${hold}` }, { status: 409 });
+  }
   try {
     await restartScheduler();
     return NextResponse.json({ success: true, message: 'Scheduler restarted successfully' });
@@ -13,4 +18,4 @@ export async function POST(request: NextRequest) {
       { status: 500 }
     );
   }
-} 
+}

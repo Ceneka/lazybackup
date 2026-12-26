@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { MIN_WRAP_PASSPHRASE_LENGTH } from '@/lib/crypto/constants'
+import { normalizePassphrase } from '@/lib/crypto/passphrase'
 
 export const vaultStepUpFields = {
   currentPassword: z.string().optional(),
@@ -29,8 +30,8 @@ export const encryptionPostSchema = z.discriminatedUnion('action', [
     keyId: z.string().min(1),
     passphrase: z
       .string()
-      .min(
-        MIN_WRAP_PASSPHRASE_LENGTH,
+      .refine(
+        (value) => normalizePassphrase(value).length >= MIN_WRAP_PASSPHRASE_LENGTH,
         `Passphrase must be at least ${MIN_WRAP_PASSPHRASE_LENGTH} characters`
       ),
     ...vaultStepUpFields,
@@ -58,6 +59,8 @@ export const encryptionPostSchema = z.discriminatedUnion('action', [
   z.object({
     action: z.literal('deleteKey'),
     keyId: z.string().min(1),
+    /** Delete it even though stored encrypted runs may need it. */
+    force: z.boolean().optional(),
     ...vaultStepUpFields,
   }),
   z.object({

@@ -120,7 +120,7 @@ import {
 } from './dedup-archive-mode';
 import { landStreamedDedupArchive } from './dedup-archive-stream';
 import { downloadPeerObject } from '@/lib/peer/client';
-import { assertFileSha256 } from '@/lib/peer/digest';
+import { assertRestoreArtifact } from './changed-artifact';
 import {
   downloadFile,
   acquireS3Client,
@@ -2052,7 +2052,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           'Source: LazyBackup instance (SQLite + age vault + SSH keys)',
           packed.passphraseWrapped ? 'Wrap: age passphrase' : 'Wrap: none (trusted destination)',
           packed.snapshotFallback
-            ? 'Snapshot: WAL copy (Bun unavailable — SQLite snapshot taken by copying db + WAL sidecars)'
+            ? 'Snapshot: VACUUM INTO by the app itself (no Bun binary)'
             : null,
           selfTestLine || null,
           landed.stdout,
@@ -4669,7 +4669,9 @@ export async function resolveLocalRestoreArtifact(options: {
     const localStat = await fs.stat(localPath).catch(() => null);
     if (localStat?.isFile()) {
       options.signal?.throwIfAborted();
-      await assertFileSha256(localPath, options.expectedSha256, 'restore artifact', {
+      await assertRestoreArtifact(localPath, options.expectedSha256, {
+        artifactPath: options.artifactPath,
+        strict: kind === 'peer',
         signal: options.signal,
       });
       options.signal?.throwIfAborted();
@@ -4990,7 +4992,9 @@ export async function resolveLocalPathRestoreTree(options: {
         const st = await fs.stat(localPath);
         if (st.isFile()) {
           options.signal?.throwIfAborted();
-          await assertFileSha256(localPath, options.expectedSha256, 'restore artifact', {
+          await assertRestoreArtifact(localPath, options.expectedSha256, {
+            artifactPath: options.artifactPath,
+            strict: kind === 'peer',
             signal: options.signal,
           });
           options.signal?.throwIfAborted();

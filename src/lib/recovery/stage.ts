@@ -8,9 +8,26 @@ import {
   extractInstanceArchive,
   readInstanceManifest,
 } from './archive';
-import { pendingRestorePaths, type PendingRestoreMarker } from './apply-pending';
+import {
+  pendingRestorePaths,
+  syncDirectory,
+  writeFileDurably,
+  type PendingRestoreMarker,
+} from './apply-pending';
 
 const SIDECAR_SUFFIXES = ['-wal', '-shm'] as const;
+
+/** Owner-only copy, on disk before the marker that commits the stage. */
+async function copyDurably(from: string, to: string): Promise<void> {
+  await fs.copyFile(from, to);
+  await fs.chmod(to, 0o600);
+  const handle = await fs.open(to, 'r+');
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
 
 /**
  * Decrypt and validate an instance archive, then stage its database next to
@@ -53,13 +70,11 @@ export async function stageInstanceRestoreFromArchive(options: {
       await fs.rm(`${pending}${suffix}`, { force: true });
     }
 
-    await fs.copyFile(dataDb, pending);
-    await fs.chmod(pending, 0o600);
+    await copyDurably(dataDb, pending);
     for (const suffix of SIDECAR_SUFFIXES) {
       const sidecar = path.join(extractDir, `data.db${suffix}`);
       if (await fs.access(sidecar).then(() => true, () => false)) {
-        await fs.copyFile(sidecar, `${pending}${suffix}`);
-        await fs.chmod(`${pending}${suffix}`, 0o600);
+        await copyDurably(sidecar, `${pending}${suffix}`);
       }
     }
 
@@ -69,9 +84,8 @@ export async function stageInstanceRestoreFromArchive(options: {
       fromPeerId: options.fromPeerId,
       objectKey: options.objectKey,
     };
-    const tmpMarker = `${markerPath}.tmp`;
-    await fs.writeFile(tmpMarker, JSON.stringify(marker, null, 2), { mode: 0o600 });
-    await fs.rename(tmpMarker, markerPath);
+    await syncDirectory(path.dirname(options.dbPath));
+    await writeFileDurably(markerPath, JSON.stringify(marker, null, 2));
     return marker;
   } finally {
     await fs.rm(work, { recursive: true, force: true }).catch(() => undefined);

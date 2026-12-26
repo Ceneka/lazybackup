@@ -14,6 +14,7 @@ import {
   setAgeKeyStatus,
   updateAgeKeyLabel,
 } from '@/lib/crypto/keys';
+import { AgeKeyNeededError } from '@/lib/crypto/keys-in-use';
 import { encryptWithPassphrase } from '@/lib/crypto/age';
 import { encryptionPostSchema } from '@/lib/crypto/schemas';
 import {
@@ -151,7 +152,7 @@ export async function POST(request: NextRequest) {
     }
 
     if (body.action === 'deleteKey') {
-      await deleteAgeKey(body.keyId);
+      await deleteAgeKey(body.keyId, { force: body.force });
       return NextResponse.json({ ok: true });
     }
 
@@ -186,6 +187,12 @@ export async function POST(request: NextRequest) {
             ? { 'Retry-After': String(error.retryAfterSec) }
             : undefined,
         }
+      );
+    }
+    if (error instanceof AgeKeyNeededError) {
+      return NextResponse.json(
+        { error: error.message, backups: error.backups },
+        { status: 409 }
       );
     }
     console.error('Encryption key action failed:', error);

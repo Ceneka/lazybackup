@@ -4,6 +4,7 @@ import { createReadStream, createWriteStream } from 'fs';
 import fs from 'fs/promises';
 import { Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
+import { normalizePassphrase, passphraseCandidates } from './passphrase';
 
 export type AgeKeyPair = {
   identity: string;
@@ -100,6 +101,16 @@ export async function encryptFileToPath(
   };
 }
 
+/** Plaintext stream of a local `.age` file. Rejects when no identity fits it. */
+export async function openDecryptedFile(
+  inputPath: string,
+  identities: string | string[]
+): Promise<Readable> {
+  const decrypter = makeDecrypter(normalizeIdentities(identities));
+  const inputWeb = Readable.toWeb(createReadStream(inputPath)) as ReadableStream<Uint8Array>;
+  return Readable.fromWeb((await decrypter.decrypt(inputWeb)) as never);
+}
+
 /**
  * Decrypt a local `.age` file to `outPath` using one or more identities.
  * Streams both ways: restore artifacts can be much larger than memory.
@@ -112,17 +123,13 @@ export async function decryptFileToPath(
   options?: { signal?: AbortSignal }
 ): Promise<{ bytesOut: number }> {
   options?.signal?.throwIfAborted();
-  const decrypter = makeDecrypter(normalizeIdentities(identities));
-  const inputWeb = Readable.toWeb(createReadStream(inputPath)) as ReadableStream<Uint8Array>;
-  const plainWeb = await decrypter.decrypt(inputWeb);
+  const plain = await openDecryptedFile(inputPath, identities);
   try {
     const out = createWriteStream(outPath, { mode: 0o600 });
     if (options?.signal) {
-      await pipeline(Readable.fromWeb(plainWeb as never), out, {
-        signal: options.signal,
-      });
+      await pipeline(plain, out, { signal: options.signal });
     } else {
-      await pipeline(Readable.fromWeb(plainWeb as never), out);
+      await pipeline(plain, out);
     }
     await fs.chmod(outPath, 0o600);
   } catch (error) {
@@ -139,7 +146,7 @@ export async function encryptWithPassphrase(
   passphrase: string
 ): Promise<string> {
   const encrypter = new age.Encrypter();
-  encrypter.setPassphrase(passphrase);
+  encrypter.setPassphrase(normalizePassphrase(passphrase));
   const ciphertext = await encrypter.encrypt(plaintext);
   return age.armor.encode(ciphertext);
 }
@@ -151,7 +158,9 @@ export async function decryptWithPassphrase(
 ): Promise<string> {
   const decoded = age.armor.decode(armored);
   const decrypter = new age.Decrypter();
-  decrypter.addPassphrase(passphrase);
+  for (const candidate of passphraseCandidates(passphrase)) {
+    decrypter.addPassphrase(candidate);
+  }
   const plain = await decrypter.decrypt(decoded, 'text');
   return typeof plain === 'string' ? plain : new TextDecoder().decode(plain as Uint8Array);
 }
@@ -168,7 +177,7 @@ export async function encryptFileWithPassphrase(
 ): Promise<{ bytesIn: number; bytesOut: number; sha256: string }> {
   const bytesIn = (await fs.stat(inputPath)).size;
   const encrypter = new age.Encrypter();
-  encrypter.setPassphrase(passphrase);
+  encrypter.setPassphrase(normalizePassphrase(passphrase));
   const inputStream = createReadStream(inputPath);
   const hash = createHash('sha256');
   let bytesOut = 0;
@@ -208,7 +217,9 @@ export async function decryptFileWithPassphrase(
   passphrase: string
 ): Promise<{ bytesOut: number }> {
   const decrypter = new age.Decrypter();
-  decrypter.addPassphrase(passphrase);
+  for (const candidate of passphraseCandidates(passphrase)) {
+    decrypter.addPassphrase(candidate);
+  }
   const inputWeb = Readable.toWeb(createReadStream(inputPath)) as ReadableStream<Uint8Array>;
   try {
     const plainWeb = await decrypter.decrypt(inputWeb);

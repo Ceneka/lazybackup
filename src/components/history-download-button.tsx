@@ -1,5 +1,6 @@
 "use client"
 
+import { ConfirmActionDialog } from "@/components/settings/confirm-action-dialog"
 import { Button } from "@/components/ui/button"
 import { detailActionGhostClassName } from "@/components/ui/detail-actions"
 import { readApiError } from "@/lib/api/client-error"
@@ -7,6 +8,7 @@ import {
   canDownloadBackup,
   restoreEligibilityFromHistory,
 } from "@/lib/backup/restore-eligibility"
+import { isChangedArtifactMessage } from "@/lib/backup/changed-artifact-text"
 import { deriveDeliveryState, peerIdForHistoryRow } from "@/lib/backup/delivery-state"
 import { historyArtifactIsEncrypted } from "@/lib/backup/restore-snapshot"
 import { usePeers } from "@/lib/hooks/usePeers"
@@ -62,6 +64,7 @@ export function HistoryDownloadButton({
   const peersQuery = usePeers()
   const peers = peersQuery.data?.peers || []
   const [waiting, setWaiting] = useState(false)
+  const [changedMessage, setChangedMessage] = useState<string | null>(null)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const inFlightRef = useRef(false)
   const checkingRef = useRef(false)
@@ -141,14 +144,17 @@ export function HistoryDownloadButton({
     toast.message("Download cancelled — the backup was not retrieved")
   }
 
-  const tryOnce = async (): Promise<"ok" | "waiting" | "error"> => {
+  const tryOnce = async (acceptChanged = false): Promise<"ok" | "waiting" | "error"> => {
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
     // After a failed attempt the server refuses until the client asks again.
     let retryFailedRecall = lastFailedRef.current
     lastFailedRef.current = false
-    const url = retryFailedRecall ? `${href}?retry=1` : href
+    const downloadHref = acceptChanged ? `${href}?acceptChanged=1` : href
+    const url = retryFailedRecall
+      ? `${downloadHref}${acceptChanged ? "&" : "?"}retry=1`
+      : downloadHref
     retryFailedRecall = false
     try {
       const res = await fetch(url, {
@@ -165,6 +171,10 @@ export function HistoryDownloadButton({
       }
       if (!res.ok) {
         const { message } = await readApiError(res)
+        if (isChangedArtifactMessage(message)) {
+          setChangedMessage(message)
+          return "error"
+        }
         toast.error(message)
         lastFailedRef.current = true
         return "error"
@@ -183,7 +193,7 @@ export function HistoryDownloadButton({
         // The body may already be closed; the native download is what matters.
       }
       if (controller.signal.aborted) return "error"
-      triggerNativeDownload(href)
+      triggerNativeDownload(downloadHref)
       return "ok"
     } catch (error) {
       if (!controller.signal.aborted) {
@@ -286,6 +296,22 @@ export function HistoryDownloadButton({
     }
   }
 
+  const changedDialog = (
+    <ConfirmActionDialog
+      hideTrigger
+      open={changedMessage !== null}
+      onOpenChange={(open) => {
+        if (!open) setChangedMessage(null)
+      }}
+      title="Download a file that is not from this run?"
+      description={<p className="break-words">{changedMessage}</p>}
+      confirmLabel="Download anyway"
+      onConfirm={async () => {
+        await tryOnce(true)
+      }}
+    />
+  )
+
   const buttonTitle = waiting ? waitingCopy.detail : title
 
   if (variant === "inline") {
@@ -308,6 +334,7 @@ export function HistoryDownloadButton({
             Cancel
           </Button>
         ) : null}
+        {changedDialog}
       </div>
     )
   }
@@ -350,6 +377,7 @@ export function HistoryDownloadButton({
           Cancel
         </Button>
       ) : null}
+      {changedDialog}
     </>
   )
 }

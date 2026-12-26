@@ -12,11 +12,11 @@ export const systemOperations: ApiOperation[] = [
     path: '/api/health',
     tag: 'System',
     summary: 'Liveness check',
-    description: 'Public Docker/compose healthcheck; verifies SQLite with `SELECT 1`. No inventory data.',
+    description: 'Public Docker/compose healthcheck; verifies that startup finished and SQLite answers `SELECT 1`. No inventory data and no error details (see the server log).',
     access: 'public',
     responses: {
       200: { description: '`{ status: "healthy", timestamp }`' },
-      500: { description: '`{ status: "unhealthy", error, timestamp }`' },
+      503: { description: 'Startup failed or the database is not readable: `{ status: "unhealthy", error, timestamp }` with a generic `error`' },
     },
     mcp: { none: 'Public liveness probe; use get_status for operator health.' },
   },
@@ -269,6 +269,39 @@ export const systemOperations: ApiOperation[] = [
     mcp: { none: 'Dev-only demo fixtures; disabled in production and not exposed over MCP.' },
   },
   {
+    method: 'GET',
+    path: '/api/scheduler',
+    tag: 'System',
+    summary: 'Whether this instance runs backups by itself',
+    description:
+      '`paused` is true on an instance recovered from a backup until someone resumes it; `startup.status` is `failed` when LazyBackup did not finish starting. Allowed for `read_only` tokens.',
+    access: 'read',
+    responses: {
+      200: {
+        description:
+          '`{ paused, pause: { since, snapshotAt } | null, startup: { status, error, failedAt } }`',
+      },
+    },
+    mcp: { none: 'get_status reports the same state in its checks (schedules-paused, startup-failed).' },
+  },
+  {
+    method: 'POST',
+    path: '/api/scheduler/resume',
+    tag: 'System',
+    summary: 'Resume schedules on a recovered instance',
+    description:
+      'Starts schedules, retries, catch-up, linked copies, verification and retention after a recovery. Only call it once the original instance is off: two instances with the same backups delete each other’s files. Harmless when nothing is paused (`resumed: false`).',
+    access: 'write',
+    body: z.object({ confirm: z.literal(true) }),
+    responses: {
+      200: { description: '`{ resumed, paused: false }`' },
+      400: { description: 'Missing `confirm: true`' },
+      409: { description: 'Startup failed; there is nothing to resume' },
+      500: { description: 'Failed to resume schedules' },
+    },
+    mcp: { tool: 'resume_schedules' },
+  },
+  {
     method: 'POST',
     path: '/api/scheduler/restart',
     tag: 'System',
@@ -277,6 +310,7 @@ export const systemOperations: ApiOperation[] = [
     access: 'write',
     responses: {
       200: { description: '`{ success: true, message: "Scheduler restarted successfully" }`' },
+      409: { description: 'Schedules are paused after a recovery, or startup failed' },
       500: { description: 'Failed to restart scheduler' },
     },
     mcp: { none: 'Internal scheduler maintenance endpoint; no MCP tool.' },

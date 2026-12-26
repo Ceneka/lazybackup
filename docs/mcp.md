@@ -100,6 +100,7 @@ This table is generated from the code. The REST equivalent of each tool is in th
 | `preview_retention` | read | Read-only: list the destination with the same listing code retention uses and report which versions/files a policy would keep or delete, with the rule that keeps each one. |
 | `repair_backup` | write | Write tool: repair the damage found by the latest finished verification of a backup (re-verify candidates, salvage healthy chunks into fresh packs, retire damaged indexes so the next backup uploads missing chunks again). |
 | `restore_history` | write | Restore a successful path, database, docker_volume, or git_repo backup. |
+| `resume_schedules` | write | Start schedules, retries, verification and retention on an instance recovered from a backup (get_status shows the schedules-paused check). |
 | `run_backup` | write | Start a backup run immediately. |
 | `run_maintenance` | write | Run one history-maintenance pass now (retention pruning, log trim, orphan cache cleanup; same as POST /api/settings/maintenance). |
 | `test_database` | write | Run SELECT 1 via native client or docker exec without saving a backup. |

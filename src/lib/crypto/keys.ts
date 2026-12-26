@@ -2,6 +2,7 @@ import { desc, eq, ne } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { db } from '@/lib/db';
 import { ageKeys, ageRecoveryRecipients } from '@/lib/db/schema';
+import { AgeKeyNeededError, backupsNeedingKeys } from '@/lib/crypto/keys-in-use';
 import { assertAgeRecipient, generateAgeKeyPair, type AgeKeyPair } from '@/lib/crypto/age';
 
 export type AgeKeyStatus = 'active' | 'retired' | 'compromised';
@@ -31,7 +32,7 @@ export type EncryptionKeyStatus = {
   recoveryRecipients: PublicRecoveryRecipient[];
   /** True when active key exists but operator has not acknowledged export */
   needsExportAck: boolean;
-  /** True when any backup uses encryption or peer dest */
+  /** True when a backup encrypts now, or stored runs were encrypted */
   encryptionInUse: boolean;
 };
 
@@ -80,7 +81,13 @@ export async function getActiveAgeKey(): Promise<(typeof ageKeys.$inferSelect) |
   );
 }
 
+/** Encryption is needed now, or stored runs can only be opened with the vault. */
 export async function encryptionInUse(): Promise<boolean> {
+  return (await configsEncrypt()) || (await backupsNeedingKeys()).length > 0;
+}
+
+/** A backup configuration encrypts its next run. */
+async function configsEncrypt(): Promise<boolean> {
   const rows = await db.query.backupConfigs.findMany({
     columns: { enableEncryption: true, destinationKind: true, sourceType: true },
   });
@@ -254,7 +261,14 @@ export async function acknowledgeAgeKeyExport(id: string): Promise<PublicAgeKey>
   return toPublicKey((await getAgeKeyById(id))!);
 }
 
-export async function deleteAgeKey(id: string): Promise<void> {
+/**
+ * Delete a key. Refused with the affected backups while stored runs may need
+ * it; `force` skips only that check.
+ */
+export async function deleteAgeKey(
+  id: string,
+  options: { force?: boolean } = {}
+): Promise<void> {
   const row = await getAgeKeyById(id);
   if (!row) throw new Error('Key not found');
   if (row.status === 'active') {
@@ -262,8 +276,7 @@ export async function deleteAgeKey(id: string): Promise<void> {
       where: ne(ageKeys.id, id),
     });
     if (others.length === 0) {
-      const inUse = await encryptionInUse();
-      if (inUse) {
+      if (await configsEncrypt()) {
         throw new Error(
           'Cannot delete the only age key while encrypted or Bro backups exist. Create or import another key first, or disable encryption.'
         );
@@ -272,13 +285,21 @@ export async function deleteAgeKey(id: string): Promise<void> {
       throw new Error('Set another key as active before deleting the active key');
     }
   }
+  if (!options.force) {
+    const needed = await backupsNeedingKeys({
+      status: row.status,
+      updatedAt: row.updatedAt,
+    });
+    if (needed.length > 0) throw new AgeKeyNeededError(needed);
+  }
   await db.delete(ageKeys).where(eq(ageKeys.id, id));
 }
 
 /** Delete all keys (legacy clear). Blocked when encryption in use. */
 export async function clearEncryptionKeys(): Promise<void> {
-  const inUse = await encryptionInUse();
-  if (inUse) {
+  const needed = await backupsNeedingKeys();
+  if (needed.length > 0) throw new AgeKeyNeededError(needed);
+  if (await configsEncrypt()) {
     throw new Error(
       'Cannot clear encryption keys while encrypted or Bro backups exist'
     );

@@ -1,5 +1,7 @@
 import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup';
+import { acceptingChangedArtifact } from '@/lib/backup/changed-artifact';
 import {
+  CHANGED_ARTIFACT_NEEDS_WHOLE,
   RESTORE_CONFIRM_REQUIRED,
   hasRestoreConfirm,
   restoreHistorySchema,
@@ -152,8 +154,11 @@ export async function POST(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const { volumeName, databaseName, targetPath, allowRetarget, targetServerId, includePaths } =
+    const { volumeName, databaseName, targetPath, allowRetarget, targetServerId, includePaths, acceptChangedArtifact } =
       restoreHistorySchema.parse(body);
+    if (acceptChangedArtifact && includePaths) {
+      return NextResponse.json({ error: CHANGED_ARTIFACT_NEEDS_WHOLE }, { status: 400 });
+    }
 
     if (targetPath !== undefined && !isNormalizedTargetPath(targetPath)) {
       return NextResponse.json(
@@ -318,7 +323,7 @@ export async function POST(
           target,
           triggeredBy: restoreTriggeredBy(auth),
         },
-        async ({ signal, onLog, onPhase }): Promise<{ body: Record<string, unknown>; log: string }> => {
+        ({ signal, onLog, onPhase }) => acceptingChangedArtifact(acceptChangedArtifact, onLog, async (): Promise<{ body: Record<string, unknown>; log: string }> => {
           const restoreOptions = {
             confirm: true,
             allowRetarget,
@@ -356,7 +361,7 @@ export async function POST(
             targetPath,
           });
           return { body: { targetPath: restored.targetPath }, log: restored.log };
-        },
+        }),
         { onFinally: releaseRestoreLock, rememberPending: !wait }
       );
     } catch (error) {
