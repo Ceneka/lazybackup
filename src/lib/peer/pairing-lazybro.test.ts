@@ -20,7 +20,7 @@ process.env.BACKUP_STORAGE_PATH = path.join(dir, 'storage');
 const client = createClient({ url: `file:${dbPath}` });
 const testDb = drizzle(client, { schema });
 
-const realUrlGuard = await import('@/lib/net/url-guard-resolve');
+const realUrlGuard = { ...(await import('@/lib/net/url-guard-resolve')) }; // copy: Bun patches the live namespace when mocked
 mock.module('@/lib/db', () => ({ db: testDb }));
 // Host-mode pairs resolve their URL; keep tests offline.
 mock.module('@/lib/net/url-guard-resolve', () => ({
@@ -97,6 +97,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   mock.module('@/lib/db', () => realDb);
+  mock.module('@/lib/net/url-guard-resolve', () => realUrlGuard);
   client.close();
   if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
   else process.env.DATABASE_URL = previousDatabaseUrl;

@@ -5,16 +5,18 @@ import { drizzle } from 'drizzle-orm/libsql';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import {
-  createPinnedLookup as realCreatePinnedLookup,
-  pinnedFetch as realPinnedFetch,
-} from '@/lib/net/pinned-fetch';
-import {
-  resolveHttpUrlAddresses as realResolveHttpUrlAddresses,
-  validateHttpUrlResolved as realValidateHttpUrlResolved,
-  validatePeerUrlResolved as realValidatePeerUrlResolved,
-} from '@/lib/net/url-guard-resolve';
 import { hashInviteSecret } from './tokens';
+
+// Captured by value: named imports are live and would point at the mock below.
+const {
+  createPinnedLookup: realCreatePinnedLookup,
+  pinnedFetch: realPinnedFetch,
+} = await import('@/lib/net/pinned-fetch');
+const {
+  resolveHttpUrlAddresses: realResolveHttpUrlAddresses,
+  validateHttpUrlResolved: realValidateHttpUrlResolved,
+  validatePeerUrlResolved: realValidatePeerUrlResolved,
+} = await import('@/lib/net/url-guard-resolve');
 
 // Bun module mocks are process-wide; clear any mock left by an earlier test file.
 mock.restore();
