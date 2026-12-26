@@ -13,7 +13,8 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Linked copies (3-2-1)** — **Add copy** re-lands a backup's latest successful output to a second destination after every run, with its own encryption, retention, history and restore. A failing copy never affects the parent
 - **Restore** — One-click restore of paths, volumes, databases and Git mirrors from History, back to the source or onto another host; paths default to a fresh copy and in-place restores need an explicit confirmation naming the target. Artifacts on S3, Bro or an SSH destination are pulled first, and SSH-destination pulls need key auth. Restores run as background jobs with a live log and **Cancel**, and archives are verified in full before the target is touched. Path restores honour the run snapshot's metadata preservation (`preserveMetadata`), keeping hard links, ACLs, xattrs and sparse files. Every attempt is recorded with its target and log, Status flags untested backups, and `/api/metrics` exports the last successful restore timestamp. A failed restore job (HTTP or MCP) sends the failure webhook with `event: 'restore.failed'` — never for user cancels, pending Bro recalls/waiting, or synchronous validation errors before the job; restores interrupted by a restart notify once when startup marks them failed. LazyBackup instance archives are not restored through History, but can be downloaded from History for manual recovery or rebuilt on a fresh install via the Bro Space recovery kit (`/recover`, see below).
 - **Browse files and selective restore** — History → **Browse files** on a path or Docker volume run to explore folders, search, download individual files or a tar.gz selection (always plaintext), and restore only the selected files/folders with their relative paths under the target (nothing else is deleted). Deduplicated backups read only the chunks needed for the selected files. See [Browse files and selective restore](./selective-restore.md).
-- **Path metadata preservation** — Optional per-backup **Keep ACLs, extended attributes, hard links and sparse files** (`preserveMetadata`, off by default) adds rsync `-H -A -X -S --numeric-ids` to plain path backups between local and SSH server endpoints, including server→server direct/relay, path linked copies and restores. Valid only for `sourceType=path` with local/server endpoints, without deduplication or encryption (both are `.tar.gz` archives that cannot carry these), and not configurable on copies (they inherit the parent's value through the run snapshot). Runs fail with an actionable error instead of silently degrading when rsync on either end lacks ACL/xattr support or would fall back to scp. Preserving owners and ACLs may require root on the destination.
+- **Folder copies, the exact rules** — See [Plain folder backups](#plain-folder-backups): servers without rsync, single-file sources, a destination inside the source, symlinks, and files that vanish during a run
+- **Path metadata preservation** — Optional per-backup **Keep ACLs, extended attributes, hard links and sparse files** (`preserveMetadata`, off by default) adds rsync `-H -A -X -S --numeric-ids` to plain path backups between local and SSH server endpoints, including server→server direct/relay, path linked copies and restores. Valid only for `sourceType=path` with local/server endpoints, without deduplication or encryption (both are `.tar.gz` archives that cannot carry these), and not configurable on copies (they inherit the parent's value through the run snapshot). Runs fail with an actionable error instead of silently degrading when rsync on either end lacks ACL/xattr support or would fall back to a copy without rsync. Preserving owners and ACLs may require root on the destination.
 - **Validate before run** — Probe SSH/S3/paths/DB without transferring (backup detail → Validate); when `preserveMetadata` is on it also checks that rsync on each endpoint reports ACL and xattr support (and fails if not); last result is stored with a timestamp
 - **Encryption** — Age vault (active / retired / compromised keys), recovery recipients, passphrase-wrapped export (Settings → Encryption); works with local, server, and S3 destinations. Bro Space destinations are always age-encrypted, except LazyBackup instance archives, which are only passphrase-wrapped
 - **Bro Space** — Share encrypted backup space with a friend (Settings → Bro Space). Invite them to install **LazyBro**, or pair with another LazyBackup. Deduplicated backups on Bro Space can be verified and repaired too: the friend's app checks its own disk (update it for object checks); the hash it reports detects disk failures and lost objects, not a lying friend.
@@ -300,3 +301,37 @@ A **recovery kit** rebuilds a lost LazyBackup instance from the encrypted instan
 - **Rebuild on a fresh install** — Open `/recover` (also linked from Bro Space/onboarding) on a new instance with no friends and no backup configs (a retry with the same only friend and no configs is allowed; otherwise recovery is refused with 409 and nothing changes). Paste the kit to recreate the friend row and ask their app for its stored-object inventory. The friend's LazyBro must be running and the new instance must be reachable at the same address as before; the friend's app reports its inventory and the page lists archived instance backups (`lazybackup-instance-<timestamp>.tar.gz.age`, newest first).
 - **Fetch and stage** — Pick an archive and **Fetch**: LazyBackup asks the friend's app to upload it (recall), waiting in the background (up to 24 h) while the friend is online; the file lands `0600` under `<instance data dir>/recovery-tmp/` and only one fetch runs at a time (the in-progress job is in memory, so a restart loses the wait/request state). Enter the **archive passphrase** (never stored). LazyBackup decrypts the archive, refuses links/special files/traversal/extra members (only flat `data.db`, `data.db-wal`, `data.db-shm`, `age-vault.json`, `ssh-keys.json`, `manifest.json` with format `lazybackup-instance-v1`), checks the SQLite header, and stages only `<db>.restore-pending` (plus optional `-wal`/`-shm`) and a marker next to the live database. Nothing live changes yet.
 - **Apply on restart** — Restart LazyBackup. Before opening the database, startup swaps the staged database in, keeping the previous `data.db`/WAL/SHM as `<db>.pre-restore-<timestamp>*`, and removes the marker. Log in with the old app password and check backups/friends. Limits: this path is only for a **fresh install**, requires a Bro Space friend whose inventory has an instance meta-backup, the friend's LazyBro online and reachable at the original address, and the archive passphrase; `/recover` restores the database snapshot (plus sidecars), not key files referenced only by path (the same instance-backup limit). Without a friend copy, manual recovery from a downloaded archive remains available.
+
+## Plain folder backups
+
+Rules for path backups that are not deduplicated or encrypted:
+
+- **Servers without rsync.** Folders are copied as one tar stream over SSH, in
+  both directions, with the same excludes, symlinks and modes and no temporary
+  archive. Every file is sent on every run, versions are not hard-linked, and
+  **Delete files removed at the source** cannot be applied (the run log says
+  so). Install rsync on the server for incremental copies. If tar is missing
+  too, a push fails and a pull copies regular files one by one with `scp`,
+  checking the size of each.
+- **Single-file source.** The file is copied into the destination folder under
+  its own name and restored to its exact path.
+- **Destination inside the source** (same machine). The destination is excluded
+  from the backup and the run log says so. A destination equal to the source is
+  refused, and so is deleting extra files at a destination that contains the
+  source.
+- **Symlinks.** Relative links that stay inside the folder are kept. Links to an
+  absolute path (even one inside the folder) or out of the folder are left out:
+  a stored link like that could make a later run or a restore write outside its
+  target. The run log lists them, and the run page shows how many there are.
+- **Files that vanish while they are read** (rsync exit code 24) only add a
+  warning, unless they are more than 10% of the entries (at least 100) or half
+  of them. Any other rsync error, and any vanished file in a restore, fails.
+- **Restores compare file contents**, not only size and date, so a damaged file
+  that kept both is repaired. Large restores over existing data read both sides.
+
+**Backups made by v0.10.0 or earlier to a server without rsync** were stored one
+folder too deep. Restoring the whole backup detects this and restores the inner
+folder. **Browse files** shows them as they are stored. If the folder holds
+several `lazybackup-relay-…` folders of the same age, the restore asks you to pick one there.
+After the next run, the old inner folder stays at an unversioned destination:
+check it and delete it by hand.
