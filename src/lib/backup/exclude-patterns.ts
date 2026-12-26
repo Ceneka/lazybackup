@@ -172,7 +172,6 @@ export function createExcludeMatcher(patterns: readonly string[]): ExcludeMatche
 
   return (relativePath: string, isDirectory = false): boolean => {
     const normalized = relativePath
-      .replace(/\\/g, '/')
       .replace(/^\.\/+/, '')
       .replace(/^\/+/, '')
       .replace(/\/+$/, '');

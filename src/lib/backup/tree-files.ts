@@ -1184,6 +1184,7 @@ export async function runRsyncSelected(options: {
             '--no-implied-dirs',
           ],
           preserveMetadata: options.preserveMetadata,
+          checksum: true,
           ...(options.rsh ? { rsh: options.rsh } : {}),
         }),
         { signal: options.signal }

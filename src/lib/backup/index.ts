@@ -152,16 +152,25 @@ import {
 import {
   assertLocalRsyncMetadataSupport,
   assertRemoteRsyncMetadataSupport,
-  buildFindCommand,
   buildRsyncArgv,
-  buildScpArgv,
   formatRshArgument,
   rsyncMetadataMissingRsyncError,
   runRsync,
-  runScp,
   sshCliArgv,
-  sshUserHost,
 } from '@/lib/ssh/rsync';
+import { localRsyncOperand } from '@/lib/ssh/remote-operand';
+import { transferWarnings } from '@/lib/ssh/rsync-output';
+import { SSH_TRANSFER_LOG_LINE, pushFileOverSsh } from '@/lib/ssh/push-file';
+import { checkRemoteHasTar, pullTreeOverSsh, pushTreeOverSsh } from './ssh-tar-transfer';
+import { pullTreeWithScp } from './scp-fallback';
+import { findPathOverlap, overlapExcludeLog } from './path-overlap';
+import {
+  detectSingleFileSource,
+  recordSingleFileSource,
+  singleFileInTree,
+  singleFileOrTree,
+  unwrapNestedServerTree,
+} from './path-source-kind';
 import { preserveMetadataCombinationIssue } from './preserve-metadata';
 import {
   captureLocalExistingDirMetadata,
@@ -170,7 +179,6 @@ import {
   restoreLocalExistingDirMetadata,
   restoreRemoteExistingDirMetadata,
 } from './restore-dir-metadata';
-import { ensureKnownHostsFile } from '@/lib/ssh/known-hosts';
 import { findLocalLinkDest, formatVersionTimestamp } from '@/lib/backup/version-dirs';
 import { findRemoteLinkDest } from '@/lib/backup/remote-version-dirs';
 import { getAppTimezone } from '@/lib/settings/timezone';
@@ -189,7 +197,6 @@ import {
   assertLocalSourcePath,
   assertRestorableLocalTarget,
   assertRestorableRemoteTarget,
-  confineRelativePath,
 } from '@/lib/backup/local-paths';
 import {
   INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
@@ -218,7 +225,6 @@ import { formatBandwidthLimit } from './bandwidth';
 import {
   buildRemotePathKindCommand,
   parseRemotePathKind,
-  parseScpFallbackFileList,
 } from './remote-path-probe';
 import { createBackupHistoryEntry, updateBackupHistoryFailure, updateBackupHistorySuccess } from './history';
 import {
@@ -261,7 +267,6 @@ import { Transform, pipeline as streamPipeline } from 'stream';
 import * as path from 'path';
 import { promisify } from 'util';
 import { parseRsyncOutput } from '../utils/rsync-parser';
-import { mapWithConcurrency } from '@/lib/dedup/concurrency';
 import {
   streamCommandOutput,
   streamRemoteCommandOutput,
@@ -621,8 +626,26 @@ export function assertHistoryArtifactRestorable(entry: {
   );
 }
 
-/** Concurrent scp processes in the rsync-less pull fallback (one SSH connection each). */
-export const SCP_FALLBACK_CONCURRENCY = 4;
+/** How a path copy differs between a backup run and a restore. */
+type PathCopyMode = {
+  /** Restore: compare contents, not size and date (rsync --checksum). */
+  restore?: boolean;
+  /** Backup: a few files that vanish while they are read only warn. */
+  allowVanished?: boolean;
+  /** The source is one file: copy it into the destination folder. */
+  sourceIsFile?: boolean;
+};
+
+/** rsync argv for the source side: folder contents, or one file (a link is followed). */
+function rsyncSourceArgs(source: string, mode: PathCopyMode, excludePatterns: string[]) {
+  return mode.sourceIsFile
+    ? { sourcePath: source, additionalOptions: ['--copy-links'], checksum: mode.restore }
+    : {
+        sourcePath: source.endsWith('/') ? source : `${source}/`,
+        excludePatterns,
+        checksum: mode.restore,
+      };
+}
 
 async function sshRshForIdentity(port: number, keyPath: string): Promise<string> {
   return formatRshArgument(await sshCliArgv({ port, keyPath }));
@@ -644,7 +667,7 @@ export async function pullPathFromServer(options: {
   preserveMetadata?: boolean;
   /** Abort the transfer (run cancelled). */
   signal?: AbortSignal;
-}): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
+} & PathCopyMode): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' | 'ssh' }> {
   const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
   const serverLabel = `source server ${
     options.server.name?.trim() || options.server.host
@@ -655,106 +678,75 @@ export async function pullPathFromServer(options: {
     await assertRemoteRsyncMetadataSupport(options.ssh, serverLabel);
   }
   const rsh = await sshRshForIdentity(options.server.port, options.keyPath);
-  const remoteSource = `${sshUserHost(options.server.username, options.server.host)}:${options.remotePath}/`;
 
   if (rsyncAvailable) {
     const result = await runRsync(
       buildRsyncArgv({
-        sourcePath: remoteSource,
+        ...rsyncSourceArgs(
+          await localRsyncOperand(options.server, options.remotePath),
+          options,
+          options.excludePatterns
+        ),
         destinationPath: options.localDestination,
-        excludePatterns: options.excludePatterns,
         rsh,
         deleteExtraneous: options.deleteExtraneous,
         preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
       }),
-      { signal: options.signal }
+      { signal: options.signal, allowVanished: options.allowVanished }
     );
     return { stdout: result.stdout, stderr: result.stderr, method: 'rsync' };
   }
 
+  if (options.sourceIsFile) {
+    const name = path.posix.basename(options.remotePath);
+    const localPath = path.join(options.localDestination, name);
+    const pulled = await pullFileFromRemote({
+      remotePath: options.remotePath,
+      localPath,
+      username: options.server.username,
+      host: options.server.host,
+      port: options.server.port,
+      identityKeyPath: options.keyPath,
+      rsyncAvailable,
+      scpAvailable,
+      bandwidthLimitKbps: options.bandwidthLimitKbps,
+      signal: options.signal,
+    });
+    const { size } = await fs.stat(localPath);
+    return {
+      stdout: `Number of files: 1 (reg: 1)\nTotal file size: ${size} bytes\nTotal transferred file size: ${size} bytes`,
+      stderr: pulled.stderr,
+      method: 'scp',
+    };
+  }
+
+  if (await checkRemoteHasTar(options.ssh)) {
+    const result = await pullTreeOverSsh({
+      target: {
+        username: options.server.username,
+        host: options.server.host,
+        port: options.server.port,
+        identityKeyPath: options.keyPath,
+      },
+      remotePath: options.remotePath,
+      localDestination: options.localDestination,
+      excludePatterns: options.excludePatterns,
+      deleteExtraneous: options.deleteExtraneous,
+      bandwidthLimitKbps: options.bandwidthLimitKbps,
+      allowVanished: options.allowVanished,
+      signal: options.signal,
+    });
+    return { ...result, method: 'ssh' };
+  }
+
   if (!scpAvailable) {
     throw new Error(
-      'Cannot pull: rsync was not found on the remote host and the SCP client was not found on this machine.'
+      `Cannot pull: ${serverLabel} has neither rsync nor tar, and the SCP client was not found on this machine. Install rsync on the server.`
     );
   }
-
-  const findCommand = buildFindCommand(options.remotePath, options.excludePatterns);
-  const fileListResult = await options.ssh.execCommand(findCommand, {
-    signal: options.signal,
-  });
-  const filesToCopy = parseScpFallbackFileList(fileListResult, {
-    remotePath: options.remotePath,
-    serverName: options.server.name?.trim() || options.server.host,
-    username: options.server.username,
-  });
-  const destRoot = path.resolve(options.localDestination);
-
-  const knownHostsPath = await ensureKnownHostsFile();
-  const scpBase = buildScpArgv({
-    port: options.server.port,
-    keyPath: options.keyPath,
-    knownHostsPath,
-    bandwidthLimitKbps: options.bandwidthLimitKbps,
-  });
-  const remoteUserHost = sshUserHost(options.server.username, options.server.host);
-
-  let transferredFiles = 0;
-  let totalSize = 0;
-  const scpJobs: Array<{ relative: string; remoteFilePath: string; localFilePath: string }> = [];
-
-  for (const filePath of filesToCopy) {
-    options.signal?.throwIfAborted();
-    const relative = filePath.replace(/^\.\//, '');
-    if (!relative || relative === '.') continue;
-
-    const localFilePath = confineRelativePath(destRoot, relative);
-    const st = await fs.lstat(localFilePath).catch(() => null);
-    if (st?.isSymbolicLink()) {
-      throw new Error(`Refusing to write through symlink: ${relative}`);
-    }
-
-    if (relative.endsWith('/')) {
-      await fs.mkdir(localFilePath, { recursive: true });
-      continue;
-    }
-
-    await fs.mkdir(path.dirname(localFilePath), { recursive: true });
-    const remoteFilePath = `${options.remotePath.replace(/\/+$/, '')}/${relative}`;
-
-    scpJobs.push({ relative, remoteFilePath, localFilePath });
-  }
-
-  // One scp (= one SSH connection) per file: keep only a few in flight. sshd's
-  // default MaxStartups (10:30:100) resets unauthenticated connections beyond
-  // 10, and OpenSSH >= 9.8 PerSourcePenalties then blocks this host entirely.
-  let failed = false;
-  await mapWithConcurrency(scpJobs, SCP_FALLBACK_CONCURRENCY, async (job) => {
-    if (failed) return;
-    options.signal?.throwIfAborted();
-    try {
-      await runScp(
-        [...scpBase, `${remoteUserHost}:${job.remoteFilePath}`, job.localFilePath],
-        { signal: options.signal }
-      );
-      const written = await fs.lstat(job.localFilePath);
-      if (written.isSymbolicLink()) {
-        throw new Error(`Refusing symlink created at destination: ${job.relative}`);
-      }
-      transferredFiles++;
-      totalSize += written.size;
-    } catch (err) {
-      failed = true;
-      throw err;
-    }
-  });
-
-  return {
-    method: 'scp',
-    stdout: `SCP Backup Summary:\nNumber of files: ${transferredFiles}\nTotal file size: ${totalSize}\nTotal transferred file size: ${totalSize}`,
-    stderr: '',
-  };
+  return { ...(await pullTreeWithScp(options)), method: 'scp' };
 }
 
 async function probeRemotePathKind(
@@ -899,8 +891,8 @@ export async function pushPathToServer(options: {
   preserveMetadata?: boolean;
   /** Abort the transfer (run cancelled). */
   signal?: AbortSignal;
-}): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
-  const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
+} & PathCopyMode): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'ssh' }> {
+  const { rsyncAvailable } = await getBackupTransportCapabilities(options.ssh);
   const serverLabel = `destination server ${
     options.server.name?.trim() || options.server.host
   }`;
@@ -911,54 +903,48 @@ export async function pushPathToServer(options: {
   }
   await ensureRemoteDirectory(options.ssh, options.remoteDestination);
 
-  const rsh = await sshRshForIdentity(options.server.port, options.keyPath);
-  const source = options.localSource.endsWith('/')
-    ? options.localSource
-    : `${options.localSource}/`;
-  const remoteTarget = `${sshUserHost(options.server.username, options.server.host)}:${options.remoteDestination}`;
-
   if (rsyncAvailable) {
     const result = await runRsync(
       buildRsyncArgv({
-        sourcePath: source,
-        destinationPath: remoteTarget,
-        excludePatterns: options.excludePatterns,
-        rsh,
+        ...rsyncSourceArgs(options.localSource, options, options.excludePatterns),
+        destinationPath: await localRsyncOperand(options.server, options.remoteDestination),
+        rsh: await sshRshForIdentity(options.server.port, options.keyPath),
         deleteExtraneous: options.deleteExtraneous,
         preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
       }),
-      { signal: options.signal }
+      { signal: options.signal, allowVanished: options.allowVanished }
     );
     return { stdout: result.stdout, stderr: result.stderr, method: 'rsync' };
   }
 
-  if (!scpAvailable) {
+  const target = {
+    username: options.server.username,
+    host: options.server.host,
+    port: options.server.port,
+    identityKeyPath: options.keyPath,
+  };
+  if (options.sourceIsFile) {
+    const result = await pushFileOverSsh({
+      target,
+      localPath: options.localSource,
+      remotePath: `${options.remoteDestination.replace(/\/+$/, '')}/${path.basename(options.localSource)}`,
+      bandwidthLimitKbps: options.bandwidthLimitKbps,
+      signal: options.signal,
+    });
+    return { ...result, method: 'ssh' };
+  }
+  if (!(await checkRemoteHasTar(options.ssh))) {
     throw new Error(
-      'Cannot push: rsync was not found on the remote host and the SCP client was not found on this machine.'
+      `Cannot push: ${serverLabel} has neither rsync nor tar. Install rsync on the server.`
     );
   }
-
-  const knownHostsPath = await ensureKnownHostsFile();
-  const result = await runScp(
-    [
-      ...buildScpArgv({
-        port: options.server.port,
-        keyPath: options.keyPath,
-        knownHostsPath,
-        recursive: true,
-        bandwidthLimitKbps: options.bandwidthLimitKbps,
-      }),
-      source,
-      remoteTarget,
-    ],
-    { signal: options.signal }
-  );
-  return { stdout: result.stdout, stderr: result.stderr, method: 'scp' };
+  const result = await pushTreeOverSsh({ ...options, target });
+  return { ...result, method: 'ssh' };
 }
 
-async function localPathCopy(
+export async function localPathCopy(
   sourcePath: string,
   destinationPath: string,
   excludePatterns: string[],
@@ -966,22 +952,21 @@ async function localPathCopy(
   linkDest?: string | null,
   bandwidthLimitKbps?: number | null,
   signal?: AbortSignal,
-  preserveMetadata?: boolean
+  preserveMetadata?: boolean,
+  mode: PathCopyMode = {}
 ): Promise<{ stdout: string; stderr: string }> {
   if (preserveMetadata) await assertLocalRsyncMetadataSupport();
   await fs.mkdir(destinationPath, { recursive: true });
-  const source = sourcePath.endsWith('/') ? sourcePath : `${sourcePath}/`;
   return runRsync(
     buildRsyncArgv({
-      sourcePath: source,
+      ...rsyncSourceArgs(sourcePath, mode, excludePatterns),
       destinationPath,
-      excludePatterns,
       deleteExtraneous,
       preserveMetadata,
       linkDest,
       bandwidthLimitKbps,
     }),
-    { signal }
+    { signal, allowVanished: mode.allowVanished }
   );
 }
 
@@ -1042,6 +1027,8 @@ async function relayServerToServer(
     preserveMetadata?: boolean;
     linkDest?: string | null;
     bandwidthLimitKbps?: number | null;
+    sourceIsFile?: boolean;
+    allowVanished?: boolean;
     sourceSsh: Awaited<ReturnType<typeof connectToServer>>;
     destSsh: Awaited<ReturnType<typeof connectToServer>>;
     signal?: AbortSignal;
@@ -1051,12 +1038,13 @@ async function relayServerToServer(
   const sourceConfig = normalizeServer(options.sourceServer);
   const destConfig = normalizeServer(options.destServer);
   const relayDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-relay-'));
+  let pullWarnings = '';
   try {
     const sourceKey = await deps.resolveKey(sourceConfig);
     const { path: sourceKeyPath, cleanup: cleanupSourceKey } =
       await deps.writeIdentity(sourceKey);
     try {
-      await deps.pullPath({
+      const pull = await deps.pullPath({
         ssh: options.sourceSsh,
         server: options.sourceServer,
         remotePath: options.sourcePath,
@@ -1065,8 +1053,11 @@ async function relayServerToServer(
         excludePatterns: options.excludePatterns,
         preserveMetadata: options.preserveMetadata,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
+        sourceIsFile: options.sourceIsFile,
+        allowVanished: options.allowVanished,
         signal: options.signal,
       });
+      pullWarnings = transferWarnings(pull.stdout);
     } finally {
       await cleanupSourceKey();
     }
@@ -1089,7 +1080,10 @@ async function relayServerToServer(
         bandwidthLimitKbps: options.bandwidthLimitKbps,
         signal: options.signal,
       });
-      return { stdout: push.stdout, stderr: push.stderr };
+      return {
+        stdout: [pullWarnings, push.stdout].filter(Boolean).join('\n'),
+        stderr: push.stderr,
+      };
     } finally {
       await cleanupDestKey();
     }
@@ -1122,7 +1116,11 @@ export async function transferServerToServer(
     preserveMetadata?: boolean;
     linkDest?: string | null;
     bandwidthLimitKbps?: number | null;
-    /** Abort the relay legs (run cancelled); the direct remote rsync cannot be killed. */
+    /** The source is one file: copy it into `destPath`. */
+    sourceIsFile?: boolean;
+    /** Accept a few files that vanished while reading (rsync exit 24). */
+    allowVanished?: boolean;
+    /** Abort the transfer (run cancelled). */
     signal?: AbortSignal;
     /** Connection options (retry logging + abort signal) for the control sessions. */
     connectOptions?: ConnectToServerOptions;
@@ -1240,6 +1238,9 @@ export async function transferServerToServer(
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
         remoteCredentials: credentials,
+        sourceIsFile: options.sourceIsFile,
+        allowVanished: options.allowVanished,
+        signal: options.signal,
       });
       return {
         mode: 'direct',
@@ -1857,6 +1858,31 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     const peerPrefix = preparedDestination.peerPrefix;
     destSsh = preparedDestination.destSsh;
     failedVersionCleanup = preparedDestination.failedVersionCleanup;
+
+    // Plain copies of one file land in the destination folder under its name.
+    // Archives handle a single file themselves, except when it is pulled first.
+    let sourceIsFile = false;
+    if (sourceType === 'path' && sourceKind !== 's3' && !useDedup) {
+      if (sourceKind === 'server' && config.server && !sourceSsh) {
+        sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
+      }
+      sourceIsFile = await detectSingleFileSource(sourceKind, config.sourcePath, sourceSsh);
+      if (sourceIsFile && !useEncryptedLand) await recordSingleFileSource(historyId);
+    }
+    const overlap = await findPathOverlap(config, {
+      sourceIsFile,
+      deleteExtraneous,
+      exec: destSsh ? (command) => destSsh!.execCommand(command, { signal }) : null,
+    });
+    if (overlap.problem) throw new Error(overlap.problem);
+    let overlapLog = '';
+    if (overlap.exclude) {
+      excludePatterns.push(overlap.exclude);
+      overlapLog = overlapExcludeLog(config.destinationPath, overlap.exclude);
+      liveLog(overlapLog);
+    }
+    // A linked copy reads a finished backup: nothing may vanish there.
+    const copyMode = { sourceIsFile, allowVanished: !config.linkedCopy };
 
     // Versioned plain path trees: hard-link files unchanged since the previous
     // version (rsync --link-dest) so each version only costs what changed.
@@ -3079,17 +3105,23 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             pathTmpDir,
             stableArchiveRootName(config.sourcePath, slugifyArchiveBase(config.name || 'backup'))
           );
-          await fs.mkdir(localSourceDir, { recursive: true });
-          await pullPathFromServer({
+          const pullDir = sourceIsFile ? path.join(pathTmpDir, '.pull') : localSourceDir;
+          await fs.mkdir(pullDir, { recursive: true });
+          const pull = await pullPathFromServer({
             ssh: sourceSsh,
             server: config.server,
             remotePath: config.sourcePath,
-            localDestination: localSourceDir,
+            localDestination: pullDir,
             keyPath,
             excludePatterns,
             bandwidthLimitKbps,
             signal,
+            ...copyMode,
           });
+          if (sourceIsFile) {
+            await fs.rename(singleFileInTree(pullDir, config.sourcePath), localSourceDir);
+          }
+          fallbackLog = [fallbackLog, transferWarnings(pull.stdout)].filter(Boolean).join('\n');
         } else if (sourceKind === 's3' && s3SourceProfile) {
           pathTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-s3src-'));
           encryptTmpPaths.push(pathTmpDir);
@@ -3113,6 +3145,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           // With dedup the chunks are encrypted individually; the packed archive stays plain.
           enableEncryption: useEncryptedLand && !useDedup,
           excludePatterns,
+          excludeFolder: sourceKind === 'local' ? overlap.inside : null,
           signal,
         });
         encryptTmpPaths.push(packed.tmpDir);
@@ -3208,7 +3241,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         linkDest,
         bandwidthLimitKbps,
         signal,
-        preserveMetadata
+        preserveMetadata,
+        copyMode
       );
       usedMethod = 'local-rsync';
       artifactPath = localDestination;
@@ -3237,6 +3271,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         linkDest,
         bandwidthLimitKbps,
         signal,
+        ...copyMode,
       });
       backupResult = push;
       usedMethod = `push-${push.method}`;
@@ -3261,6 +3296,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         linkDest,
         bandwidthLimitKbps,
         signal,
+        ...copyMode,
       });
       backupResult = pull;
       usedMethod = pull.method;
@@ -3293,6 +3329,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         linkDest,
         bandwidthLimitKbps,
         signal,
+        ...copyMode,
         connectOptions: sshConnectOptions,
       });
       backupResult = { stdout: transfer.stdout, stderr: transfer.stderr };
@@ -3302,11 +3339,24 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       artifactPath = remoteDestination;
     } else if (sourceKind === 'local' && destinationKind === 's3' && s3DestProfile && s3DestinationPrefix != null) {
       const localSource = expandLocalPath(config.sourcePath);
-      const uploaded = await uploadDirectory(s3DestProfile, localSource, s3DestinationPrefix, {
-        bandwidthLimitKbps,
-        signal,
-        excludePatterns,
-      });
+      const uploaded = sourceIsFile
+        ? {
+            fileCount: 1,
+            totalSize: (
+              await uploadFile(
+                s3DestProfile,
+                localSource,
+                [s3DestinationPrefix, path.basename(localSource)].filter(Boolean).join('/'),
+                { bandwidthLimitKbps, signal }
+              )
+            ).size,
+            skippedSymlinks: [],
+          }
+        : await uploadDirectory(s3DestProfile, localSource, s3DestinationPrefix, {
+            bandwidthLimitKbps,
+            signal,
+            excludePatterns,
+          });
       usedMethod = 'local-s3';
       artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
       backupResult = {
@@ -3345,6 +3395,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           excludePatterns,
           bandwidthLimitKbps,
           signal,
+          ...copyMode,
         });
         const uploaded = await uploadDirectory(s3DestProfile, relayDir, s3DestinationPrefix, {
           bandwidthLimitKbps,
@@ -3478,14 +3529,15 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     landed = true;
     liveLog('Transfer completed.');
 
-    if (deleteExtraneous) {
+    const withoutRsync = backupResult.stdout.includes(SSH_TRANSFER_LOG_LINE);
+    if (deleteExtraneous && !withoutRsync && !sourceIsFile) {
       backupResult = {
         ...backupResult,
         stdout: [`Mirror deletes: rsync --delete`, backupResult.stdout].filter(Boolean).join('\n'),
       };
     }
 
-    if (linkDest && !usedMethod.includes('scp')) {
+    if (linkDest && !withoutRsync && !usedMethod.includes('scp')) {
       backupResult = {
         ...backupResult,
         stdout: [
@@ -3605,7 +3657,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       ...parsedOutput,
       logOutput: combineBackupLog(
         [linkedCopyLogHeader, preBackupLog].filter(Boolean).join('\n\n'),
-        [bandwidthLog, diskSpaceLog, sshConnectLog.join('\n'), backupResult.stdout]
+        [bandwidthLog, diskSpaceLog, sshConnectLog.join('\n'), overlapLog, backupResult.stdout]
           .filter(Boolean)
           .join('\n'),
         transferLogMethod(usedMethod),
@@ -3948,7 +4000,12 @@ async function executeLinkedCopyWithSignal(
       sourceGitRepoId: null,
       sourceGitRepo: null,
       sourceType: 'path',
-      sourcePath: source.sourcePath,
+      // The parent stored one file in its folder: copy that file, so an archive
+      // copy describes it like the parent's source. (S3 keeps the prefix.)
+      sourcePath:
+        parent.parentSnapshot?.sourceIsFile && source.sourceKind !== 's3'
+          ? singleFileInTree(source.sourcePath, parent.parentSnapshot.sourcePath)
+          : source.sourcePath,
       preBackupCommands: null,
       postBackupCommands: null,
       onFailureCommands: null,
@@ -5287,7 +5344,7 @@ async function restorePathSelectionUnlocked(input: {
           await assertRemoteTreeRsyncMetadata(loc.ssh, sourceLabel, preserveMetadata);
           await fs.mkdir(dest, { recursive: true });
           const rsh = await sshRshForIdentity(loc.target.port, loc.target.identityKeyPath);
-          const remoteSource = `${sshUserHost(loc.target.username, loc.target.host)}:${loc.root.endsWith('/') ? loc.root : `${loc.root}/`}`;
+          const remoteSource = await localRsyncOperand(loc.target, loc.root);
           const dirSnap = await captureLocalExistingDirMetadata(dest, preserveDirPaths);
           let copied: { stdout: string; stderr: string };
           try {
@@ -5303,7 +5360,7 @@ async function restorePathSelectionUnlocked(input: {
             await restoreLocalExistingDirMetadata(dirSnap);
           }
           transferLines.push(
-            `Remote restore: ${remoteSource} → ${dest}`,
+            `Remote restore: ${loc.target.host}:${loc.root} → ${dest}`,
             copied.stdout?.trim() ? `--- rsync stdout ---\n${copied.stdout.trim()}` : '',
             copied.stderr?.trim() ? `--- rsync stderr ---\n${copied.stderr.trim()}` : ''
           );
@@ -5360,7 +5417,7 @@ async function restorePathSelectionUnlocked(input: {
             await assertRemoteTreeRsyncMetadata(ssh, targetLabel, preserveMetadata);
             await ensureRemoteDirectory(ssh, serverTargetPath);
             const rsh = await sshRshForIdentity(serverConfig.port, keyPath);
-            const remoteDest = `${sshUserHost(serverConfig.username, serverConfig.host)}:${serverTargetPath}`;
+            const remoteDest = await localRsyncOperand(serverConfig, serverTargetPath);
             const dirSnap = await captureRemoteExistingDirMetadata(
               ssh,
               serverTargetPath,
@@ -5397,7 +5454,7 @@ async function restorePathSelectionUnlocked(input: {
               }`;
               await assertRemoteTreeRsyncMetadata(loc.ssh, sourceLabel, preserveMetadata);
               const rsh = await sshRshForIdentity(loc.target.port, loc.target.identityKeyPath);
-              const remoteSource = `${sshUserHost(loc.target.username, loc.target.host)}:${loc.root.endsWith('/') ? loc.root : `${loc.root}/`}`;
+              const remoteSource = await localRsyncOperand(loc.target, loc.root);
               await runRsyncSelected({
                 sourcePath: remoteSource,
                 destinationPath: tempDir,
@@ -5418,7 +5475,7 @@ async function restorePathSelectionUnlocked(input: {
             // staging directory, never copying the staging root's metadata.
             await ensureRemoteDirectory(ssh, serverTargetPath);
             const rshTarget = await sshRshForIdentity(serverConfig.port, keyPath);
-            const remoteDest = `${sshUserHost(serverConfig.username, serverConfig.host)}:${serverTargetPath}`;
+            const remoteDest = await localRsyncOperand(serverConfig, serverTargetPath);
             const dirSnap = await captureRemoteExistingDirMetadata(
               ssh,
               serverTargetPath,
@@ -6307,7 +6364,10 @@ async function restorePathBackupUnlocked(
     host.kind === 'server' ? assertRestorableRemoteTarget(targetPath) : null;
   const endpoints = await loadRestoreEndpointRows(config, effective);
 
-  if (options?.includePaths !== undefined) {
+  // One file restored in place: its target is the file, not a folder to fill.
+  const singleFileInPlace =
+    effective.snapshot?.sourceIsFile === true && targetPath === effective.sourcePath;
+  if (options?.includePaths !== undefined && !singleFileInPlace) {
     try {
       return await restorePathSelectionUnlocked({
         historyId,
@@ -6364,7 +6424,7 @@ async function restorePathBackupUnlocked(
       } else {
         const extracted = await extractTarGzArchive(resolvedInput.input.path, signal);
         tempDir = extracted.tempDir;
-        treePath = extracted.treePath;
+        treePath = await singleFileOrTree(extracted.treePath, effective);
         await resolvedInput.dispose();
         resolvedInput = null;
       }
@@ -6382,8 +6442,13 @@ async function restorePathBackupUnlocked(
         configId: historyEntry.configId,
         signal,
       });
-      treePath = resolvedTree.treePath;
+      treePath = await singleFileOrTree(resolvedTree.treePath, effective);
       tempDir = resolvedTree.tempDir;
+      const nested = await unwrapNestedServerTree({ treePath, effective, history: historyEntry });
+      if (nested) {
+        treePath = nested.treePath;
+        transferLines.push(nested.log);
+      }
     }
     signal?.throwIfAborted();
 
@@ -6397,6 +6462,13 @@ async function restorePathBackupUnlocked(
         signal,
       });
       signal?.throwIfAborted();
+      if (effective.snapshot?.sourceIsFile && scan.layout.kind !== 'file') {
+        // A deduplicated copy of a single file kept on S3 holds its folder.
+        throw restoreRequestError(
+          'This copy stores a single file inside a folder; use Browse files, select the file and restore it into a folder',
+          'not-restorable'
+        );
+      }
       const what = scan.layout.kind === 'file' ? 'file' : 'path';
       if (host.kind === 'local') {
         const dest = assertRestorableLocalTarget(targetPath, {
@@ -6519,7 +6591,8 @@ async function restorePathBackupUnlocked(
           undefined,
           undefined,
           signal,
-          preserveMetadata
+          preserveMetadata,
+          { restore: true }
         );
         signal?.throwIfAborted();
         transferLines.push(
@@ -6553,8 +6626,7 @@ async function restorePathBackupUnlocked(
                 file: treePath,
                 target: serverTargetPath,
                 keyPath,
-                ...(await getBackupTransportCapabilities(ssh)),
-                knownHostsPath: ensureKnownHostsFile,
+                rsyncAvailable: (await getBackupTransportCapabilities(ssh)).rsyncAvailable,
                 signal,
                 preserveMetadata,
               })
@@ -6567,6 +6639,7 @@ async function restorePathBackupUnlocked(
                 excludePatterns: [],
                 preserveMetadata,
                 signal,
+                restore: true,
               });
           signal?.throwIfAborted();
           transferLines.push(

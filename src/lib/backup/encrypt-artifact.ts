@@ -1,6 +1,8 @@
+import { execFile } from 'child_process';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { promisify } from 'util';
 import {
   ageEncryptedFileName,
   encryptLocalFile,
@@ -12,6 +14,8 @@ import {
   type ArtifactInspection,
 } from '@/lib/backup/artifact-inspect';
 import { streamCommandOutputToFile } from '@/lib/ssh/stream-command';
+
+const execFileAsync = promisify(execFile);
 
 /**
  * If encryption is enabled, encrypt a local file and return the `.age` path + name.
@@ -63,12 +67,28 @@ export async function maybeEncryptLocalArtifact(options: {
   };
 }
 
+/**
+ * tar arguments that leave out exactly one folder. GNU tar would also match the
+ * same path deeper in the tree unless it is anchored; BusyBox tar always
+ * matches a pattern with a slash from the start and has no such option.
+ */
+async function excludeFolderArgs(memberPath: string): Promise<string[]> {
+  const exclude = `--exclude=${memberPath.replace(/[\\*?[\]]/g, '\\$&')}`;
+  const gnu = await execFileAsync('tar', ['--version']).then(
+    ({ stdout }) => stdout.includes('GNU tar'),
+    () => false
+  );
+  return gnu ? ['--anchored', exclude, '--no-anchored'] : [exclude];
+}
+
 /** Tar a local directory (or file) to a .tar.gz then optionally encrypt. */
 export async function packLocalPathArchive(options: {
   sourcePath: string;
   archiveBaseName: string;
   enableEncryption: boolean;
   excludePatterns?: string[];
+  /** One folder to leave out, relative to the source (the backup destination itself). */
+  excludeFolder?: string | null;
   /** Hash the tarball before encryption (unchanged-upload detection). */
   hashSource?: boolean;
   signal?: AbortSignal;
@@ -97,6 +117,9 @@ export async function packLocalPathArchive(options: {
   const resolved = path.resolve(options.sourcePath);
   const parent = path.dirname(resolved);
   const base = path.basename(resolved);
+  if (options.excludeFolder) {
+    excludeArgs.push(...(await excludeFolderArgs(`${base}/${options.excludeFolder}`)));
+  }
 
   try {
     options.signal?.throwIfAborted();
