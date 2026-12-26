@@ -724,7 +724,7 @@ curl -sS "$LB_URL/api/encryption" \
 
 ### `POST /api/encryption` — Manage the age encryption vault
 
-Browser session only. Discriminated by `action`; sensitive actions require fresh step-up proof.
+Browser session only. Discriminated by `action`; sensitive actions require fresh step-up proof. `deleteKey` and `clear` are refused with 409 while stored encrypted runs may need the key; `deleteKey` accepts `force: true` to delete it anyway.
 
 **Access:** `session` · **MCP:** none — Age vault management needs a locked browser session with step-up.
 
@@ -767,7 +767,7 @@ Browser session only. Discriminated by `action`; sensitive actions require fresh
 |-------|------|----------|-------|
 | `action` | string | yes |  |
 | `keyId` | string | yes |  |
-| `passphrase` | string | yes | min 12 chars |
+| `passphrase` | string | yes |  |
 | `currentPassword` | string | no |  |
 | `stepUpToken` | string | no | min 20 chars |
 
@@ -816,6 +816,7 @@ Browser session only. Discriminated by `action`; sensitive actions require fresh
 |-------|------|----------|-------|
 | `action` | string | yes |  |
 | `keyId` | string | yes |  |
+| `force` | boolean | no |  |
 | `currentPassword` | string | no |  |
 | `stepUpToken` | string | no | min 20 chars |
 
@@ -867,6 +868,7 @@ curl -sS -X POST "$LB_URL/api/encryption" \
 - **401** — Session required or step-up failed
 - **403** — Step-up refusal
 - **404** — Key not found
+- **409** — Stored encrypted runs may need the key: `{ error, backups: [{ configId, name, runs, latestRun }] }`
 - **429** — Rate limited step-up
 
 ## Recovery

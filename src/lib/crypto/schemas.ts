@@ -59,6 +59,8 @@ export const encryptionPostSchema = z.discriminatedUnion('action', [
   z.object({
     action: z.literal('deleteKey'),
     keyId: z.string().min(1),
+    /** Delete it even though stored encrypted runs may need it. */
+    force: z.boolean().optional(),
     ...vaultStepUpFields,
   }),
   z.object({

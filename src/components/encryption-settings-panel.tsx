@@ -28,6 +28,7 @@ import { CopyButton } from "@/components/settings/copy-button"
 import {
   useEncryption,
   performVaultPasskeyStepUp,
+  KeyNeededError,
   type EncryptionKeyReveal,
   type PublicAgeKey,
   type VaultStepUpFields,
@@ -197,6 +198,7 @@ export function EncryptionSettingsPanel() {
   const [recoveryLabel, setRecoveryLabel] = useState("")
   const [recoveryRecipient, setRecoveryRecipient] = useState("")
   const [confirmGenerate, setConfirmGenerate] = useState(false)
+  const [neededKey, setNeededKey] = useState<{ key: PublicAgeKey; message: string } | null>(null)
 
   const keys = enc.status?.keys ?? []
   const recovery = enc.status?.recoveryRecipients ?? []
@@ -239,11 +241,18 @@ export function EncryptionSettingsPanel() {
     })
   }
 
-  async function deleteKey(key: PublicAgeKey) {
-    await enc.deleteKey.mutateAsync({
-      keyId: key.id,
-      ...(await vaultStepUp()),
-    })
+  async function deleteKey(key: PublicAgeKey, force = false) {
+    try {
+      await enc.deleteKey.mutateAsync({
+        keyId: key.id,
+        ...(force ? { force } : {}),
+        ...(await vaultStepUp()),
+      })
+      setNeededKey(null)
+    } catch (error) {
+      if (!(error instanceof KeyNeededError)) throw error
+      setNeededKey({ key, message: error.message })
+    }
   }
 
   function keyMenuItems(key: PublicAgeKey): OverflowItem[] {
@@ -309,6 +318,24 @@ export function EncryptionSettingsPanel() {
 
   return (
     <div id="encryption" className="scroll-mt-24 space-y-6">
+      <ConfirmActionDialog
+        open={neededKey !== null}
+        onOpenChange={(open) => {
+          if (!open) setNeededKey(null)
+        }}
+        hideTrigger
+        title={`Stored backups may need “${neededKey?.key.label ?? ""}”`}
+        description={neededKey?.message ?? ""}
+        confirmLabel="Delete the key anyway"
+        variant="destructive"
+        onConfirm={() => {
+          if (neededKey) {
+            void deleteKey(neededKey.key, true).catch(() => {
+              /* toast in hook */
+            })
+          }
+        }}
+      />
       <QueryState
         query={{
           data: enc.status,
