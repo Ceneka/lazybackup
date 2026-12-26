@@ -193,7 +193,7 @@ describe('snapshotSqliteLocal without Bun', () => {
       });
       await fs.chmod(fakeBun, 0o755);
       const dbPath = path.join(dir, 'data.db');
-      await fs.writeFile(dbPath, '');
+      await fs.writeFile(dbPath, 'SQLite format 3');
 
       await simulateNodeRuntime(dir);
       process.env.BUN_BINARY = fakeBun;
