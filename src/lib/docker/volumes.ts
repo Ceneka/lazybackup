@@ -15,6 +15,7 @@ import {
   type ArtifactInspection,
 } from '@/lib/backup/artifact-inspect';
 import { shellSingleQuote } from '@/lib/ssh/rsync';
+import { evaluateSourceTarExit } from '@/lib/backup/full-tar-dedup-path';
 import { busyboxTarExcludes } from './volume-excludes';
 import {
   streamCommandOutputToFile,
@@ -65,6 +66,29 @@ export function buildTarExcludeArgs(excludePatterns: string[] = []): string {
     .map((pattern) => `--exclude=${shellSingleQuote(pattern)}`)
     .join(' ');
 }
+
+/** Progress lines of `docker run` pulling the helper image. */
+const DOCKER_PULL_LINE =
+  /^(?:Unable to find image '[^']+' locally|[\w./-]+: Pulling from \S+|[0-9a-f]{12}: (?:Pulling fs layer|Waiting|Verifying Checksum|Download complete|Pull complete|Already exists)|Digest: sha256:[0-9a-f]+|Status: Downloaded newer image for \S+)$/;
+
+/**
+ * BusyBox tar exits 1 when a file of a live volume disappears before it is
+ * read. That alone is a warning; a short read or any other complaint fails.
+ */
+export function acceptVolumeTarExit(result: { code: number; stderr: string }): string | null {
+  const stderr = result.stderr
+    .split(/\r?\n/)
+    .filter((line) => !DOCKER_PULL_LINE.test(line))
+    .join('\n');
+  const policy = evaluateSourceTarExit(result.code, null, stderr);
+  if (!policy.ok) return null;
+  const shown = policy.warnings.slice(0, MAX_PACK_WARNINGS);
+  const more = policy.warnings.length - shown.length;
+  return [...shown, ...(more > 0 ? [`… and ${more} more warnings`] : [])].join('\n');
+}
+
+const MAX_PACK_WARNINGS = 20;
+const volumePackPolicy = { acceptExit: acceptVolumeTarExit, stderrLimit: 1024 * 1024 };
 
 /**
  * Pack a named volume to stdout (`tar czf -`) so the archive can be streamed to
@@ -332,6 +356,7 @@ export async function packDockerVolume(options: {
       spawnImpl: options.spawnImpl,
       bandwidthLimitKbps: options.bandwidthLimitKbps,
       outputTransform: inspector,
+      ...volumePackPolicy,
     });
     const inspection = await inspector.result();
     return {
@@ -393,6 +418,7 @@ export async function streamDockerVolume(options: {
       spawnImpl: options.spawnImpl,
       bandwidthLimitKbps: options.bandwidthLimitKbps,
       outputTransform: inspector,
+      ...volumePackPolicy,
     });
     const inspection = await inspector.result();
     return { bytes: streamed.bytes, stderr: streamed.stderr, inspection };
@@ -675,6 +701,7 @@ export async function packDockerVolumeLocal(
       spawnImpl: options?.spawnImpl,
       label: 'Docker volume pack',
       outputTransform: inspector,
+      ...volumePackPolicy,
     });
     const inspection = await inspector.result();
     return {
@@ -724,6 +751,7 @@ export async function streamDockerVolumeLocal(
       spawnImpl: options.spawnImpl,
       label: 'Docker volume pack',
       outputTransform: inspector,
+      ...volumePackPolicy,
     });
     const inspection = await inspector.result();
     return { bytes: streamed.bytes, stderr: streamed.stderr, inspection };
