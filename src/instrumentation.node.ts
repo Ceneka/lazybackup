@@ -114,3 +114,13 @@ export async function registerNode(): Promise<void> {
   void getAppUpdateInfo().catch(() => {});
   console.log('✅ Server components initialized successfully');
 }
+
+export async function onStartupReady(): Promise<void> {
+  const { clearStartupFailureAlert } = await import('./lib/startup/failure-alert');
+  await clearStartupFailureAlert();
+}
+
+export async function onStartupFailed(error: unknown): Promise<void> {
+  const { alertStartupFailure } = await import('./lib/startup/failure-alert');
+  await alertStartupFailure(error);
+}

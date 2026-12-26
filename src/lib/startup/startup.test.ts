@@ -12,7 +12,8 @@ import { runStartup } from './run';
 import { getStartupState } from './state';
 
 const webhook = { url: 'https://hooks.example/x', method: 'POST' as const, headersRaw: '', bodyTemplate: '' };
-const noHooks = { onReady: async () => {}, onFailed: async () => {} };
+const node = (registerNode: () => Promise<void>, onStartupFailed = async (_error: unknown) => {}) =>
+  async () => ({ registerNode, onStartupReady: async () => {}, onStartupFailed });
 
 afterEach(() => {
   delete (globalThis as { __lazybackupStartup?: unknown }).__lazybackupStartup;
@@ -24,10 +25,12 @@ describe('runStartup', () => {
     try {
       const alerted: unknown[] = [];
       await runStartup(
-        async () => {
-          throw new Error('ENOSPC: /srv/secret/data.db');
-        },
-        { ...noHooks, onFailed: async (error) => void alerted.push(error) }
+        node(
+          async () => {
+            throw new Error('ENOSPC: /srv/secret/data.db');
+          },
+          async (error) => void alerted.push(error)
+        )
       );
       expect(alerted).toHaveLength(1);
       expect(getStartupState()).toMatchObject({
@@ -47,7 +50,8 @@ describe('runStartup', () => {
 
   test('a startup that is still running or finished is not reported as failed', async () => {
     let finish = () => {};
-    const running = runStartup(() => new Promise<void>((resolve) => (finish = resolve)), noHooks);
+    const running = runStartup(node(() => new Promise<void>((resolve) => (finish = resolve))));
+    await Promise.resolve();
     expect(getStartupState().status).toBe('starting');
     finish();
     await running;

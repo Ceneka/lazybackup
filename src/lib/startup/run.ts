@@ -1,13 +1,10 @@
 import { markStartupFailed, markStartupReady, markStartupStarting } from './state';
 
-type StartupHooks = {
-  onReady: () => Promise<void>;
-  onFailed: (error: unknown) => Promise<unknown>;
-};
-
-const defaultHooks: StartupHooks = {
-  onReady: async () => (await import('./failure-alert')).clearStartupFailureAlert(),
-  onFailed: async (error) => (await import('./failure-alert')).alertStartupFailure(error),
+/** What `instrumentation.node.ts` exports. */
+export type NodeStartup = {
+  registerNode: () => Promise<void>;
+  onStartupReady: () => Promise<unknown>;
+  onStartupFailed: (error: unknown) => Promise<unknown>;
 };
 
 /**
@@ -15,23 +12,25 @@ const defaultHooks: StartupHooks = {
  * up on purpose: exiting would only make the container restart in a loop, while
  * `/api/health` answering 503 marks it unhealthy with the reason still in the
  * log. Never throws.
+ *
+ * This file is also compiled for the Edge bundle: everything that needs Node
+ * comes from `load`, which next.config.ts stubs there.
  */
-export async function runStartup(
-  start: () => Promise<void>,
-  hooks: StartupHooks = defaultHooks
-): Promise<void> {
+export async function runStartup(load: () => Promise<NodeStartup>): Promise<void> {
   markStartupStarting();
+  let node: NodeStartup | undefined;
   try {
-    await start();
+    node = await load();
+    await node.registerNode();
     markStartupReady();
-    void hooks.onReady().catch(() => {});
+    void node.onStartupReady().catch(() => {});
   } catch (error) {
     console.error('❌ Error during server initialization:', error);
     console.error(
       '❌ LazyBackup did not finish starting: scheduled backups may not run. /api/health answers 503 until a restart succeeds.'
     );
     markStartupFailed(error);
-    void hooks.onFailed(error).catch((alertError) => {
+    void node?.onStartupFailed(error).catch((alertError) => {
       console.error('Could not send the startup failure alert:', alertError);
     });
   }

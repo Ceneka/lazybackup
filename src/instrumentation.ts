@@ -12,8 +12,5 @@ export async function register() {
   }
 
   const { runStartup } = await import('./lib/startup/run');
-  await runStartup(async () => {
-    const { registerNode } = await import('./instrumentation.node');
-    await registerNode();
-  });
+  await runStartup(() => import('./instrumentation.node'));
 }
