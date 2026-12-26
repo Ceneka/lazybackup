@@ -25,6 +25,8 @@ await client.execute(`
     status TEXT NOT NULL,
     artifact_path TEXT,
     artifact_sha256 TEXT,
+    artifact_size INTEGER,
+    config_snapshot TEXT,
     source_sha256 TEXT,
     upload_skipped INTEGER NOT NULL DEFAULT 0,
     artifact_uploaded_at INTEGER,
@@ -44,6 +46,7 @@ await client.execute(`
   )
 `);
 
+const { startFakeS3 } = await import('@/lib/s3/testing/fake-s3');
 const { landLocalFileArtifact } = await import('@/lib/backup/land-file');
 const {
   reusableFromPreviousRun,
@@ -299,5 +302,96 @@ describe('landing to a Bro mailbox', () => {
       uploadedAt: new Date(Date.now() - UNCHANGED_SKIP_MAX_AGE_MS - 60_000),
     });
     expect((await land(file, 'run-w')).uploadSkipped).toBeUndefined();
+  });
+});
+
+describe('landing to S3', () => {
+  const location = (endpoint: string, bucket = 'test-bucket', profileId = 'p1') =>
+    JSON.stringify({
+      version: 1,
+      sourceType: 'database',
+      sourceKind: 'local',
+      sourcePath: '/x',
+      excludePatterns: [],
+      destinationKind: 's3',
+      destinationPath: PREFIX,
+      destinationS3ProfileId: profileId,
+      destinationS3Location: `${endpoint}|${bucket}`,
+    });
+
+  /** First run uploads, then `between` changes something before the same archive lands again. */
+  async function secondRun(
+    between: (ctx: { s3: ReturnType<typeof startFakeS3>; key: string }) => void | Promise<void>,
+    snapshots?: (endpoint: string) => { previous: string | null; current: string | null }
+  ) {
+    await client.execute('DELETE FROM backup_history');
+    const s3 = startFakeS3();
+    try {
+      const file = await writeSource('same dump');
+      const endpoint = s3.profile.endpoint;
+      const { previous, current } = snapshots?.(endpoint) ?? {
+        previous: location(endpoint),
+        current: location(endpoint),
+      };
+      const landS3 = (historyId: string) =>
+        landLocalFileArtifact({
+          localFilePath: file,
+          archiveName: ARCHIVE,
+          destinationKind: 's3',
+          s3DestProfile: s3.profile,
+          s3DestinationPrefix: PREFIX,
+          unchangedSkip: { configId: 'cfg', historyId, encrypted: false },
+        });
+      const first = await landS3('s3-1');
+      await insertRun({
+        id: 's3-1',
+        startTime: new Date(Date.now() - 60_000),
+        sourceSha256: first.sourceSha256,
+        artifactPath: first.artifactPath,
+      });
+      await insertRun({ id: 's3-2', status: 'running' });
+      for (const [id, snapshot] of [['s3-1', previous], ['s3-2', current]] as const) {
+        await client.execute({
+          sql: 'UPDATE backup_history SET config_snapshot = ?, artifact_size = ? WHERE id = ?',
+          args: [snapshot, first.size, id],
+        });
+      }
+      const key = `${PREFIX}/${ARCHIVE}`;
+      await between({ s3, key });
+      const second = await landS3('s3-2');
+      return { skipped: second.uploadSkipped === true, stored: s3.objects.get(key)?.toString() };
+    } finally {
+      await s3.stop();
+    }
+  }
+
+  test('skips while the object is still there', async () => {
+    expect(await secondRun(() => {})).toEqual({ skipped: true, stored: 'same dump' });
+  });
+
+  test('uploads again when the object is gone or has another size', async () => {
+    expect(await secondRun(({ s3, key }) => void s3.objects.delete(key))).toEqual({
+      skipped: false,
+      stored: 'same dump',
+    });
+    expect(
+      await secondRun(({ s3, key }) => void s3.objects.set(key, Buffer.from('short')))
+    ).toEqual({ skipped: false, stored: 'same dump' });
+  });
+
+  test('uploads again when the profile, endpoint or bucket changed, or was not recorded', async () => {
+    const others = [
+      (e: string) => location(e, 'test-bucket', 'p2'),
+      () => location('https://old-provider.example'),
+      (e: string) => location(e, 'other-bucket'),
+      () => null,
+    ];
+    for (const previous of others) {
+      const result = await secondRun(
+        () => {},
+        (endpoint) => ({ previous: previous(endpoint), current: location(endpoint) })
+      );
+      expect(result.skipped).toBe(false);
+    }
   });
 });

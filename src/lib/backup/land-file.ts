@@ -12,7 +12,9 @@ import {
 } from '@/lib/backup/partial-artifact';
 import {
   formatS3ArtifactPath,
+  headObjectSize,
   joinS3Key,
+  parseS3ArtifactPath,
   uploadFile,
   type S3ProfileConfig,
 } from '@/lib/s3';
@@ -202,7 +204,7 @@ export async function landLocalFileArtifact(options: {
       ].join('\n'),
       destSsh: options.destSsh ?? null,
       artifactSha256: reused.artifactSha256,
-      size: localSize,
+      size: reused.artifactSize ?? localSize,
       sourceSha256,
       uploadSkipped: true,
       artifactUploadedAt: reused.artifactUploadedAt,
@@ -316,7 +318,17 @@ export async function landLocalFileArtifact(options: {
     const key = joinS3Key(options.s3DestinationPrefix, archiveName);
     const artifactPath = formatS3ArtifactPath(options.s3DestProfile.bucket, key);
     const reused = await reusable(artifactPath);
-    if (reused) return skippedResult(reused, 'file-s3-unchanged');
+    if (reused) {
+      // History alone cannot tell that the object was deleted by hand, by a
+      // lifecycle rule or with the bucket: upload again unless it is there.
+      const reusedKey = parseS3ArtifactPath(reused.artifactPath)?.key;
+      const storedSize = reusedKey
+        ? await headObjectSize(options.s3DestProfile, reusedKey, { signal: options.signal })
+        : null;
+      if (storedSize !== null && storedSize === reused.artifactSize) {
+        return skippedResult(reused, 'file-s3-unchanged');
+      }
+    }
     const uploaded = await uploadFile(options.s3DestProfile, localFilePath, key, {
       sha256Hex: artifactSha256,
       bandwidthLimitKbps: options.bandwidthLimitKbps,
