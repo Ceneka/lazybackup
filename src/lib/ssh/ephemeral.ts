@@ -23,6 +23,13 @@ import {
   remotePathShellWord,
   withTransferSshKeepalive,
 } from './rsync';
+import {
+  RSYNC_ARG_ENV_SHELL,
+  buildRsyncArgStyleProbeCommand,
+  parseRsyncArgStyle,
+  rsyncRemoteOperand,
+} from './remote-operand';
+import { RsyncOutputCollector, resolveRsyncExit } from './rsync-output';
 import { ensureSshTempDir } from './temp-dir';
 
 const execFileAsync = promisify(execFile);
@@ -300,11 +307,15 @@ export async function runEphemeralDirectRsync(options: {
    * step). When set, this function neither uploads nor removes them.
    */
   remoteCredentials?: EphemeralRemoteCredentials;
+  /** The source is one file: copy it into `destPath` (no excludes, no delete). */
+  sourceIsFile?: boolean;
+  /** Accept a few files that vanished while reading (rsync exit 24). Backups only. */
+  allowVanished?: boolean;
+  signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string }> {
   const destPort = assertSshPort(options.destPort);
   assertSafePositionalPath(options.sourcePath, 'Source path');
   assertSafePositionalPath(options.destPath, 'Destination path');
-  const destUserHost = sshUserHost(options.destUsername, options.destHost);
   const ownsCredentials = !options.remoteCredentials;
   let credentials: EphemeralRemoteCredentials | null = null;
 
@@ -313,17 +324,27 @@ export async function runEphemeralDirectRsync(options: {
       options.remoteCredentials ??
       (await uploadEphemeralCredentials(options.sourceSsh, options.ephemeralPrivateKeyPath));
 
-    const excludeArgs = (options.excludePatterns || [])
+    const excludeArgs = (options.sourceIsFile ? [] : options.excludePatterns || [])
       .map((pattern) => {
         assertSafePathString(pattern, 'Exclude pattern');
         return `--exclude=${shellSingleQuote(pattern)}`;
       })
       .join(' ');
 
-    const sourceArg = options.sourcePath.endsWith('/')
-      ? options.sourcePath
-      : `${options.sourcePath}/`;
-    const destArg = `${destUserHost}:${options.destPath}`;
+    const sourceArg =
+      options.sourceIsFile || options.sourcePath.endsWith('/')
+        ? options.sourcePath
+        : `${options.sourcePath}/`;
+    // The rsync of the *source* server builds the remote path: ask that one.
+    const style = await options.sourceSsh.execCommand(
+      `${REMOTE_STANDARD_PATH} ${RSYNC_ARG_ENV_SHELL} ${buildRsyncArgStyleProbeCommand()}`,
+      { signal: options.signal }
+    );
+    const destArg = rsyncRemoteOperand(
+      { username: options.destUsername, host: options.destHost },
+      options.sourceIsFile ? `${options.destPath.replace(/\/+$/, '')}/` : options.destPath,
+      parseRsyncArgStyle(`${style.stdout || ''}\n${style.stderr || ''}`) ?? 'escaped'
+    );
 
     const sshOptsQuoted = quoteEphemeralSshCliOptions(
       buildEphemeralSshCliOptions({
@@ -332,7 +353,8 @@ export async function runEphemeralDirectRsync(options: {
         knownHostsPath: credentials.knownHostsPath,
       })
     );
-    const deleteArg = options.deleteExtraneous ? '--delete ' : '';
+    const deleteArg = options.deleteExtraneous && !options.sourceIsFile ? '--delete ' : '';
+    const fileArg = options.sourceIsFile ? '--copy-links ' : '';
     const metadataArg = options.preserveMetadata
       ? `${PRESERVE_METADATA_RSYNC_FLAGS.join(' ')} `
       : '';
@@ -343,16 +365,26 @@ export async function runEphemeralDirectRsync(options: {
       options.bandwidthLimitKbps != null
         ? `--bwlimit=${assertBandwidthLimitKbps(options.bandwidthLimitKbps)} `
         : '';
-    const rsyncCmd = `${REMOTE_STANDARD_PATH} rsync -avz --stats --safe-links ${metadataArg}${bandwidthArg}${deleteArg}${linkDestArg}${excludeArgs} -e ${shellSingleQuote(`ssh ${sshOptsQuoted}`)} ${shellSingleQuote(sourceArg)} ${shellSingleQuote(destArg)}`;
+    const rsyncCmd = `${REMOTE_STANDARD_PATH} ${RSYNC_ARG_ENV_SHELL} rsync -avz --stats --safe-links ${fileArg}${metadataArg}${bandwidthArg}${deleteArg}${linkDestArg}${excludeArgs} -e ${shellSingleQuote(`ssh ${sshOptsQuoted}`)} ${shellSingleQuote(sourceArg)} ${shellSingleQuote(destArg)}`;
 
-    const result = await options.sourceSsh.execCommand(rsyncCmd);
-    if (result.code !== 0 && result.code !== null && result.code !== undefined) {
-      throw new Error(
-        `Ephemeral server-to-server rsync failed: ${result.stderr || result.stdout || `exit ${result.code}`}`
-      );
-    }
-
-    return { stdout: result.stdout || '', stderr: result.stderr || '' };
+    // Read as it arrives: the session's own buffer keeps the head of a long
+    // output, and rsync prints its statistics last.
+    const output = new RsyncOutputCollector();
+    const result = await options.sourceSsh.execCommand(rsyncCmd, {
+      signal: options.signal,
+      onStdout: output.onStdout,
+      onStderr: output.onStderr,
+    });
+    options.signal?.throwIfAborted();
+    if (result.stdout) output.onStdout(result.stdout);
+    if (result.stderr) output.onStderr(result.stderr);
+    return resolveRsyncExit({
+      code: result.code,
+      signal: result.signal,
+      output: output.finish(),
+      allowVanished: options.allowVanished === true,
+      failure: 'Ephemeral server-to-server rsync failed',
+    });
   } finally {
     if (ownsCredentials && credentials) {
       await cleanupEphemeralCredentials(options.sourceSsh, credentials);
