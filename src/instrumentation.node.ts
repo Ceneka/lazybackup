@@ -1,5 +1,6 @@
-import { applyPendingInstanceRestore } from './lib/recovery/apply-pending';
+import { applyPendingInstanceRestore, UnfinishedRestoreSwapError } from './lib/recovery/apply-pending';
 import { resolveSqliteFilePath } from './lib/db/sqlite-path';
+import { blockDatabase } from './lib/startup/state';
 
 /**
  * Swap in a staged instance restore before anything opens the database
@@ -14,6 +15,12 @@ async function applyStagedInstanceRestore(): Promise<void> {
       );
     }
   } catch (error) {
+    if (error instanceof UnfinishedRestoreSwapError) {
+      // The files are half-way moved: opening the path would create an empty
+      // database. Fail startup; the next start finishes the swap.
+      blockDatabase();
+      throw error;
+    }
     console.error('❌ Staged instance restore could not be applied; starting with the current database:', error);
   }
 }

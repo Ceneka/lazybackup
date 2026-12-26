@@ -14,6 +14,9 @@ export const SENSITIVE_SETTING_KEYS = [
   SESSION_SECRET_KEY,
   SESSION_EPOCH_KEY,
   'ageIdentity',
+  // Internal startup bookkeeping: not settings a person or token may change.
+  'startupFailureAlert',
+  'schemaMigrationAttempt',
 ] as const
 
 /**

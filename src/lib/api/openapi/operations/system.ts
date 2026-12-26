@@ -12,11 +12,11 @@ export const systemOperations: ApiOperation[] = [
     path: '/api/health',
     tag: 'System',
     summary: 'Liveness check',
-    description: 'Public Docker/compose healthcheck; verifies SQLite with `SELECT 1`. No inventory data.',
+    description: 'Public Docker/compose healthcheck; verifies that startup finished and SQLite answers `SELECT 1`. No inventory data and no error details (see the server log).',
     access: 'public',
     responses: {
       200: { description: '`{ status: "healthy", timestamp }`' },
-      500: { description: '`{ status: "unhealthy", error, timestamp }`' },
+      503: { description: 'Startup failed or the database is not readable: `{ status: "unhealthy", error, timestamp }` with a generic `error`' },
     },
     mcp: { none: 'Public liveness probe; use get_status for operator health.' },
   },

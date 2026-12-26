@@ -5,7 +5,7 @@
 Under **Settings → Notifications**, configure a failure webhook:
 
 - **Method** — `GET`, `POST`, or `PUT`
-- **URL / headers / body** — support `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{restoreId}}`, `{{restoreTarget}}`, `{{errorMessage}}`, `{{endedAt}}`, `{{retryAttempts}}`, `{{title}}` — `Backup failed`, `Backup overdue`, `Backup verification found problems`, `Backup restore test failed` or `Restore failed`)
+- **URL / headers / body** — support `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{restoreId}}`, `{{restoreTarget}}`, `{{errorMessage}}`, `{{endedAt}}`, `{{retryAttempts}}`, `{{title}}` — `Backup failed`, `Backup overdue`, `Backup verification found problems`, `Backup restore test failed`, `Restore failed` or `LazyBackup failed to start`)
 - **Presets** — Default JSON, Discord, Telegram, Gotify, Uptime Kuma (push), ntfy, Slack
 
 Empty body (POST/PUT) sends the built-in JSON:
@@ -32,6 +32,10 @@ HTTPS is required (`http://` only for localhost/LAN). With `ALLOW_LAN_WEBHOOKS=t
 **Interrupted runs alert too.** A run that was in progress when LazyBackup stopped is marked failed at the next start. A scheduled run is then retried like any other failed scheduled run (the attempt number is kept, so a backup that crashes the process stops at the configured number of retries) and alerts if the retries run out; a manual run or linked copy sends `backup.failed` right away.
 
 **A retry that cannot start** (a restore, repair or linked copy of the same backup is running) waits 10 minutes and tries again, up to 12 times, and then sends the alert.
+
+## Startup failure alert
+
+If LazyBackup cannot finish starting (for example the disk is too full to copy the database before an upgrade), no backup runs. The process stays up so you can read the log, `GET /api/health` answers `503`, Docker marks the container unhealthy after the health check's start period (10 minutes, so a long upgrade is not mistaken for a failure), and the failure webhook receives `event: "instance.startup_failed"` when the database can still be read. The same failure is sent at most once a day, however often the container restarts. The reason is in `errorMessage` and in the container log, never in the public health answer.
 
 ## Failed restore alerts
 

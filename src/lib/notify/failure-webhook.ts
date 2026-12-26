@@ -25,7 +25,8 @@ export type BackupWebhookEvent =
   | 'backup.overdue'
   | 'backup.verify_failed'
   | 'backup.restore_test_failed'
-  | 'restore.failed';
+  | 'restore.failed'
+  | 'instance.startup_failed';
 
 export type BackupFailedPayload = {
   event: BackupWebhookEvent;
@@ -167,6 +168,23 @@ export function buildRestoreFailedPayload(input: {
   };
 }
 
+export function buildStartupFailedPayload(input: {
+  version: string;
+  error: string;
+  endedAt?: Date;
+}): BackupFailedPayload {
+  return {
+    event: 'instance.startup_failed',
+    backupName: null,
+    configId: null,
+    historyId: '',
+    errorMessage:
+      `LazyBackup ${input.version} failed to start and is not running any backup: ${input.error}. ` +
+      'See the container log.',
+    endedAt: (input.endedAt ?? new Date()).toISOString(),
+  };
+}
+
 export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKey, string> {
   return {
     event: payload.event,
@@ -188,6 +206,8 @@ export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKe
             ? 'Backup restore test failed'
           : payload.event === 'restore.failed'
             ? 'Restore failed'
+          : payload.event === 'instance.startup_failed'
+            ? 'LazyBackup failed to start'
             : 'Backup failed',
   };
 }

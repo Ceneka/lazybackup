@@ -3379,7 +3379,7 @@ curl -sS "$LB_URL/api/events" \
 
 ### `GET /api/health` — Liveness check
 
-Public Docker/compose healthcheck; verifies SQLite with `SELECT 1`. No inventory data.
+Public Docker/compose healthcheck; verifies that startup finished and SQLite answers `SELECT 1`. No inventory data and no error details (see the server log).
 
 **Access:** `public` · **MCP:** none — Public liveness probe; use get_status for operator health.
 
@@ -3392,7 +3392,7 @@ curl -sS "$LB_URL/api/health"
 **Responses**
 
 - **200** — `{ status: "healthy", timestamp }`
-- **500** — `{ status: "unhealthy", error, timestamp }`
+- **503** — Startup failed or the database is not readable: `{ status: "unhealthy", error, timestamp }` with a generic `error`
 
 ### `GET /api/metrics` — Prometheus metrics
 
