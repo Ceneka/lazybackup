@@ -20,6 +20,9 @@ restore).
   (argv is explicitly bounded), not one exec per file. S3 tree downloads stage
   files with mode 0644 and directories 0755 (like the S3 path source) instead
   of 0600.
+  S3 trees list, search, download and restore the files named by the run's
+  `.lazybackup-tree-v1` object (see [Folders on S3](./features.md#folders-on-s3));
+  runs of older versions show everything under the prefix.
 - **Archives** (non-deduplicated `.tar.gz`/`.tar.gz.age` files and deduplicated
   `*.chunks.json` manifests) use a local, disposable member index cached at
   `<instanceDataDir>/cache/archive-index/indexes/<historyId>.ndjson.gz`
