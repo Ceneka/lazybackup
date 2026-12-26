@@ -140,7 +140,7 @@ describe('remote archive landing', () => {
     ssh: {
       good: 'echo "$last" | grep -o "[^/]*[.]partial" | head -n 1 > "$ROOT/target"; sh -c "$last"',
       cut: 'head -c 2 | sh -c "$last"',
-      corrupt: 'printf nXxt | sh -c "$last"',
+      corrupt: 'cat > /dev/null; printf nXxt | sh -c "$last"',
     },
   };
   for (const tool of ['rsync', 'ssh'] as const) {
