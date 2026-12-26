@@ -23,6 +23,14 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: eslint-config-next
         update-types: ["version-update:semver-major"]
+      # TypeScript 7 has no JS compiler API, which `next build` (15.5) loads.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
+      # age-encryption 0.4 creates post-quantum keys by default and refuses to
+      # encrypt to post-quantum and classic recipients together, so existing
+      # vaults and recovery keys would stop working. Moving needs its own work.
+      - dependency-name: age-encryption
+        versions: [">=0.4.0"]
     groups:
       app-minor-patch:
         patterns: ["*"]
@@ -31,6 +39,10 @@ updates:
     directory: /bro
     schedule:
       interval: weekly
+    ignore:
+      # Same reason as in / above: keys must stay compatible with LazyBackup.
+      - dependency-name: age-encryption
+        versions: [">=0.4.0"]
     groups:
       bro-minor-patch:
         patterns: ["*"]
