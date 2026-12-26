@@ -3216,6 +3216,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               : '',
             useEncryptedLand ? `Encryption: age` : '',
             fallbackLog,
+            ...packed.warnings,
             packed.selfTest ? formatArchiveSelfTest(packed.selfTest) : '',
             landed.stdout,
             // Repeat at the end: the 512 KiB log cap keeps the tail only.
