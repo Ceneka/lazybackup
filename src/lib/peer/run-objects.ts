@@ -1,6 +1,7 @@
 import { and, eq, inArray, ne } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { peerRunObjects } from '@/lib/db/schema';
+import { stagedObjectExists } from './staging';
 
 /**
  * Delivery tracking for deduplicated Bro Space runs. Each pack, index and
@@ -31,6 +32,49 @@ export async function recordPeerRunObject(options: {
         createdAt: now,
       },
     });
+}
+
+/** Add objects an earlier run staged; a row this run already has keeps its state. */
+export async function trackWaitingPeerObjects(options: {
+  historyId: string;
+  peerId: string;
+  objectKeys: string[];
+}): Promise<void> {
+  const createdAt = new Date();
+  for (let i = 0; i < options.objectKeys.length; i += 200) {
+    await db
+      .insert(peerRunObjects)
+      .values(
+        options.objectKeys.slice(i, i + 200).map((objectKey) => ({
+          historyId: options.historyId,
+          peerId: options.peerId,
+          objectKey,
+          acked: false,
+          createdAt,
+        }))
+      )
+      .onConflictDoNothing();
+  }
+}
+
+/**
+ * Objects a run still waits for although nothing is staged any more: they were
+ * neither delivered nor can they be, so no later run may build on them.
+ */
+export async function listLostPeerObjects(
+  peerId: string,
+  keyPrefix: string
+): Promise<Set<string>> {
+  const rows = await db
+    .selectDistinct({ objectKey: peerRunObjects.objectKey })
+    .from(peerRunObjects)
+    .where(and(eq(peerRunObjects.peerId, peerId), eq(peerRunObjects.acked, false)));
+  const lost = new Set<string>();
+  for (const { objectKey } of rows) {
+    if (!objectKey.startsWith(keyPrefix)) continue;
+    if (!(await stagedObjectExists(peerId, objectKey))) lost.add(objectKey);
+  }
+  return lost;
 }
 
 export async function listPeerRunObjects(historyId: string) {

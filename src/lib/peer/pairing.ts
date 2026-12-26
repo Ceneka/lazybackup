@@ -47,6 +47,7 @@ import { peerDataDir } from './storage';
 import { listStagedObjects, peerStagingDir, peerStagingTempDir } from './staging';
 import { peerDedupDir, removePeerDedupCatalog } from './dedup-catalog';
 import { invalidatePeerUsage } from './usage-cache';
+import { reconcileAfterClientDisconnect, unverifiedStoredState } from './stored-state';
 
 /** Uniform public error for invite not found / bad secret / quota / already used. */
 export const PAIRING_FAILED_MESSAGE = 'Pairing failed';
@@ -782,7 +783,10 @@ export async function acceptInvite(options: {
   };
 
   if (existing) {
-    await db.update(peers).set(values).where(eq(peers.id, existing.id));
+    await db
+      .update(peers)
+      .set({ ...values, ...unverifiedStoredState() })
+      .where(eq(peers.id, existing.id));
   } else {
     await db.insert(peers).values({
       id: peerId,
@@ -924,7 +928,10 @@ export async function completePairFromAcceptor(body: {
     }
 
     if (existing) {
-      await tx.update(peers).set(values).where(eq(peers.id, existing.id));
+      await tx
+        .update(peers)
+        .set({ ...values, ...unverifiedStoredState() })
+        .where(eq(peers.id, existing.id));
     } else {
       await tx.insert(peers).values({
         id: ourPeerId,
@@ -1087,15 +1094,27 @@ export async function revokePeer(peerId: string): Promise<void> {
  */
 export async function markRemoteDisconnected(peerId: string): Promise<void> {
   const now = new Date();
-  await db
+  const [row] = await db
     .update(peers)
     .set({
       status: 'revoked',
       remoteDisconnectedAt: now,
       outboundToken: null,
       updatedAt: now,
+      ...unverifiedStoredState(now),
     })
-    .where(eq(peers.id, peerId));
+    .where(eq(peers.id, peerId))
+    .returning({ remoteBaseUrl: peers.remoteBaseUrl });
+  // LazyBro (no address of its own) deletes its copies as it disconnects. A full
+  // LazyBackup may keep them, so its versions stay until it reports what it has.
+  if (row && !row.remoteBaseUrl?.trim()) {
+    await reconcileAfterClientDisconnect(peerId).catch((error) => {
+      console.warn(
+        `[peer] could not update stored versions of ${peerId} after the disconnect:`,
+        error instanceof Error ? error.message : error
+      );
+    });
+  }
 }
 
 /** Owner cap on what a friend may store here (GB → bytes); null restores the agreed quota. */

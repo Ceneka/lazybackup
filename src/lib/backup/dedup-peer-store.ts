@@ -24,6 +24,7 @@ import {
   isEncryptedIndexName,
   isSafeIndexName,
   parseChunkIndex,
+  parseChunkManifest,
   type ChunkStore,
   type PackRange,
   type StoreObjectInfo,
@@ -46,9 +47,15 @@ import {
   writeCatalogManifest,
 } from '@/lib/peer/dedup-catalog';
 import { parsePeerArtifactPath } from '@/lib/peer/delivery-state';
-import { deleteStagedObject, assertStagingQuota, writeStagedObject } from '@/lib/peer/staging';
+import { assertStagingQuota, stagedObjectExists, writeStagedObject } from '@/lib/peer/staging';
+import { packObjectKeys } from '@/lib/peer/run-packs';
+import { readStoredStateUnverifiedSince } from '@/lib/peer/stored-state';
 import { assertSafePeerObjectKey } from '@/lib/peer/storage';
-import { recordPeerRunObject } from '@/lib/peer/run-objects';
+import {
+  listLostPeerObjects,
+  recordPeerRunObject,
+  trackWaitingPeerObjects,
+} from '@/lib/peer/run-objects';
 
 type PeerRow = typeof peers.$inferSelect;
 
@@ -194,11 +201,9 @@ export async function deletePeerObjectKeys(options: {
   }
 
   const { enqueueMailboxDeletes } = await import('@/lib/peer/retention');
+  // Also frees the staged copies.
   await enqueueMailboxDeletes(peer.id, allowed);
-  for (const key of allowed) {
-    await deleteStagedObject(peer.id, key);
-    result.deletedKeys.push(key);
-  }
+  result.deletedKeys.push(...allowed);
   return result;
 }
 
@@ -317,9 +322,68 @@ export class PeerChunkStore implements ChunkStore {
     });
   }
 
+  /**
+   * Catalog indexes whose pack may be relied on: not the ones from before a
+   * disconnect or re-pair that the friend has not confirmed yet, nor packs a run
+   * still waits for although their staged copy is gone.
+   */
+  private async listUsableIndexes(): Promise<StoreObjectInfo[]> {
+    const indexes = await listCatalogIndexes(this.peer.id, this.base);
+    if (indexes.length === 0) return indexes;
+    const since = await readStoredStateUnverifiedSince(this.peer.id);
+    const lost =
+      this.peer.transport === 'direct'
+        ? new Set<string>()
+        : await listLostPeerObjects(this.peer.id, `${this.storePrefix}/packs/`);
+    return indexes.filter((info) => {
+      if (since !== null && info.mtimeMs < since) return false;
+      return !lost.has(this.packKey(info.name.replace(/\.idx(?:\.age)?$/, '')));
+    });
+  }
+
+  /**
+   * Packs of this run that an earlier run staged and the friend has not fetched
+   * yet: this run is not delivered before they are. Packs that are neither staged
+   * nor tracked were acknowledged earlier, so nothing waits for them.
+   */
+  private async trackReusedPacks(manifestBytes: Uint8Array): Promise<void> {
+    const { packs } = parseChunkManifest(manifestBytes);
+    const { withPeerLock } = await import('@/lib/peer/peer-lock');
+    // The ACK route takes the same lock to mark rows and drop the staged file, so
+    // an object is seen here either as staged or as delivered.
+    await withPeerLock(this.peer.id, async () => {
+      const waiting: string[] = [];
+      for (const packId of packs) {
+        const { packKey, indexKeys } = packObjectKeys(this.storePrefix, packId);
+        for (const key of [packKey, ...indexKeys]) {
+          if (await stagedObjectExists(this.peer.id, key)) waiting.push(key);
+        }
+      }
+      await trackWaitingPeerObjects({
+        historyId: this.historyId,
+        peerId: this.peer.id,
+        objectKeys: waiting,
+      });
+    });
+  }
+
+  /** The friend can disconnect while a run is on its way: its reused packs are gone then. */
+  private async assertPairingUnchanged(): Promise<void> {
+    const row = await db.query.peers.findFirst({
+      where: eq(peers.id, this.peer.id),
+      columns: { status: true, storedStateUnverifiedSince: true },
+    });
+    const since = row?.storedStateUnverifiedSince?.getTime() ?? null;
+    const before = this.peer.storedStateUnverifiedSince?.getTime() ?? null;
+    if (row?.status === 'active' && (since === null || since === before)) return;
+    throw new Error(
+      `The connection to ${this.peer.name} was closed or renewed during this backup, so parts it relies on may be gone. Run the backup again${row?.status === 'active' ? '' : ' after pairing'}.`
+    );
+  }
+
   async listPacks(signal?: AbortSignal): Promise<StoreObjectInfo[]> {
     signal?.throwIfAborted();
-    const indexes = await listCatalogIndexes(this.peer.id, this.base);
+    const indexes = await this.listUsableIndexes();
     const byPack = new Map<string, StoreObjectInfo>();
     for (const info of indexes) {
       signal?.throwIfAborted();
@@ -351,7 +415,7 @@ export class PeerChunkStore implements ChunkStore {
 
   async listIndexes(signal?: AbortSignal): Promise<StoreObjectInfo[]> {
     signal?.throwIfAborted();
-    return listCatalogIndexes(this.peer.id, this.base);
+    return this.listUsableIndexes();
   }
 
   async putPack(packId: string, localFilePath: string, signal?: AbortSignal): Promise<void> {
@@ -561,7 +625,9 @@ export class PeerChunkStore implements ChunkStore {
     signal?.throwIfAborted();
     this.assertPeerActive();
     assertSafeManifestRelPath(relPath);
+    await this.assertPairingUnchanged();
     const objectKey = this.manifestKey(relPath);
+    if (this.peer.transport !== 'direct') await this.trackReusedPacks(bytes);
     await this.recordPut(objectKey, false);
     if (this.peer.transport === 'direct') {
       await this.uploadBytes(objectKey, bytes, signal);

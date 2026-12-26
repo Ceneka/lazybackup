@@ -127,7 +127,7 @@ async function packReferencedByCatalogManifests(options: {
   try {
     rels = await listCatalogManifests(options.peerId, options.base);
   } catch {
-    return false;
+    return true; // Cannot tell: keep the pack, chunk GC decides later.
   }
   for (const relPath of rels) {
     if (options.excludedRelPaths.has(relPath)) continue;
@@ -136,7 +136,7 @@ async function packReferencedByCatalogManifests(options: {
       const manifest = parseChunkManifest(bytes);
       if (manifest.packs.includes(options.packId)) return true;
     } catch {
-      // Unreadable/corrupt catalog manifest: ignore for reference matching.
+      return true; // An unreadable manifest may need this pack.
     }
   }
   return false;
@@ -254,7 +254,7 @@ export async function cleanupPeerRunObjectsForHistory(
         historyId,
         peerId: row.peerId,
         objectKey: row.objectKey,
-      }).catch(() => false);
+      }).catch(() => true);
 
       if (!referenced && (info.kind === 'pack' || info.kind === 'index')) {
         const own = ownManifestsByBase.get(`${row.peerId}\u0000${info.base}`) ?? new Set();
@@ -275,7 +275,7 @@ export async function cleanupPeerRunObjectsForHistory(
               historyId,
               peerId: row.peerId,
               objectKey: relatedKey,
-            }).catch(() => false)
+            }).catch(() => true)
           ) {
             referenced = true;
             break;

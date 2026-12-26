@@ -41,6 +41,7 @@ await client.execute(`
     remote_app_version TEXT,
     remote_reported_at INTEGER,
   remote_features TEXT,
+  stored_state_unverified_since INTEGER,
     remote_disconnected_at INTEGER,
     purge_after INTEGER,
     inventory_requested_at INTEGER,
