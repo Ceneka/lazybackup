@@ -318,7 +318,9 @@ Rules for path backups that are not deduplicated or encrypted:
 - **Destination inside the source** (same machine). The destination is excluded
   from the backup and the run log says so. A destination equal to the source is
   refused, and so is deleting extra files at a destination that contains the
-  source.
+  source. An encrypted copy of such a source also fails, with a message, in the
+  Docker image (BusyBox tar) if the same folder path exists again deeper in the
+  source, because it could not be told apart from the destination.
 - **Symlinks.** Relative links that stay inside the folder are kept. Links to an
   absolute path (even one inside the folder) or out of the folder are left out:
   a stored link like that could make a later run or a restore write outside its
