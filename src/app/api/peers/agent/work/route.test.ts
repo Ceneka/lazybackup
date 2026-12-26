@@ -10,6 +10,8 @@ const realChecks = { ...(await import('@/lib/peer/checks')) };
 
 let authorized = true;
 let peerRow: Record<string, unknown> = {};
+let staged: Array<{ key: string; size: number; mtime: string }> = [];
+let pendingDeletes: Array<{ key: string }> = [];
 
 mock.module('@/lib/peer/pairing', () => ({
   authenticatePeerBearer: async () =>
@@ -21,10 +23,10 @@ mock.module('@/lib/peer/recall', () => ({
   listOpenRecallsForPeer: async () => [],
 }));
 mock.module('@/lib/peer/retention', () => ({
-  listPendingDeletesForWork: async () => [],
+  listPendingDeletesForWork: async () => pendingDeletes,
 }));
 mock.module('@/lib/peer/staging', () => ({
-  listStagedObjects: async () => [],
+  listStagedObjects: async () => staged,
   stagingUsedBytes: async () => 0,
 }));
 mock.module('@/lib/peer/checks', () => ({
@@ -86,5 +88,53 @@ describe('peer agent work route inventory flag', () => {
     };
     const body = await (await GET(request())).json();
     expect(body.inventory).toBe(false);
+  });
+});
+
+describe('peer agent work route with a large backlog', () => {
+  const pack = (n: number) =>
+    `srv/photos/.lazybackup-chunks/packs/${n.toString(16).padStart(64, '0')}.pack`;
+
+  beforeEach(() => {
+    authorized = true;
+    peerRow = {};
+    staged = [];
+    pendingDeletes = [];
+  });
+
+  test('stays below the 4 MiB old clients accept, and polls drain everything', async () => {
+    // A long destination prefix, as many objects as a peer may hold.
+    const long = 'x'.repeat(300);
+    staged = Array.from({ length: 13_500 }, (_, n) => ({
+      key: `${long}/${pack(n)}`,
+      size: 16 * 1024 * 1024,
+      mtime: '2026-12-01T00:00:00.000Z',
+    }));
+    pendingDeletes = Array.from({ length: 6_000 }, (_, n) => ({ key: `${long}/old/${pack(n)}` }));
+    let polls = 0;
+    while ((staged.length > 0 || pendingDeletes.length > 0) && polls < 100) {
+      const text = await (await GET(request())).text();
+      expect(Buffer.byteLength(text)).toBeLessThan(4 * 1024 * 1024);
+      const body = JSON.parse(text);
+      expect(body.pulls.length + body.deletes.length).toBeGreaterThan(0);
+      const pulled = new Set(body.pulls.map((p: { key: string }) => p.key));
+      const deleted = new Set(body.deletes.map((d: { key: string }) => d.key));
+      staged = staged.filter((p) => !pulled.has(p.key));
+      pendingDeletes = pendingDeletes.filter((d) => !deleted.has(d.key));
+      polls += 1;
+    }
+    expect(staged).toHaveLength(0);
+    expect(pendingDeletes).toHaveLength(0);
+  });
+
+  test('an object whose delete is queued is not offered even when that delete is on a later page', async () => {
+    pendingDeletes = Array.from({ length: 2_500 }, (_, n) => ({ key: pack(n) }));
+    staged = [
+      { key: pack(2_499), size: 1, mtime: '2026-12-01T00:00:00.000Z' },
+      { key: 'keep.gz', size: 1, mtime: '2026-12-02T00:00:00.000Z' },
+    ];
+    const body = await (await GET(request())).json();
+    expect(body.pulls.map((p: { key: string }) => p.key)).toEqual(['keep.gz']);
+    expect(body.deletes.some((d: { key: string }) => d.key === pack(2_499))).toBe(false);
   });
 });

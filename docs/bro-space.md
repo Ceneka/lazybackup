@@ -6,6 +6,14 @@ Deduplicated storage (`enableDedup`) is supported for Bro Space destinations. Pa
 
 The sender keeps a local catalog of the indexes and manifests it uploaded (never pack data). Restoring a deduplicated backup reads that catalog, or after a disaster fetches the manifest and the missing indexes named by its `packs` hint from the friend and rebuilds the catalog. Whole packs are then read from staging, downloaded directly, or recalled from the friend (one recall per pack, `expected_sha256` checked, 4 MiB upload chunks). If packs are not ready, restore/download answers HTTP 202 with `Waiting for <friend> to send X of Y packs` and continues once the friend uploads them. Peer chunk GC runs after retention with `repack: false` (no pack rewriting via recalls): dead packs and indexes are tombstoned (mailbox) or deleted (direct), never while a recall is open, and dead staged copies plus catalog copies of removed manifests are cleaned up. See [`docs/dedup.md`](dedup.md).
 
+### What your friend really holds
+
+- A run is **stored** only when every object it needs has arrived, including packs it shares with an earlier run that are still waiting here.
+- **Retention never removes the last version your friend has** while newer ones are only waiting. Your friend may therefore hold one version more than you keep until a newer one arrives. If their disk is too full for the new version, free space or raise the quota; the old one stays.
+- While your friend is offline, versions that retention drops before they were picked up free their waiting copy at once (parts of deduplicated backups follow with the next run), so the waiting area does not keep growing.
+- **After a disconnect or a new pairing** nothing stored before is reused until your friend's app has listed what it still has. Versions it no longer has are marked as removed in History, and the next backup uploads what is missing. LazyBro deletes its copies when it disconnects, so those are marked right away. An app too old to send the list gets one full upload.
+- Large backlogs are handed over in pages (up to 500 objects per sync), so they need several syncs.
+
 ### Verify and repair on Bro Space
 
 **Verify** works on deduplicated Bro Space destinations. LazyBackup checks the sender catalog's manifests and indexes against the live history, then asks the friend's app to inspect each delivered object on the friend's disk: existence and size for a quick check, plus SHA-256 for a deep check (or a pack already known damaged). Only the check results travel back, never backup data. The friend's app must support object checks (it announces `object-check` in its status ping); an older LazyBro or LazyBackup answers with a clear message asking to update it. For the mailbox transport the check stays `waiting` until the friend syncs; the row survives restarts and expires after 7 days (failed, without an alert). Direct transport answers during the request (`POST /api/peers/store/check`).

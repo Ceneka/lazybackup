@@ -34,6 +34,12 @@ await client.execute(`
   )
 `);
 await client.execute(`
+  CREATE TABLE peers (
+    id TEXT PRIMARY KEY NOT NULL,
+    stored_state_unverified_since INTEGER
+  )
+`);
+await client.execute(`
   CREATE TABLE peer_deletes (
     id TEXT PRIMARY KEY NOT NULL,
     peer_id TEXT NOT NULL,

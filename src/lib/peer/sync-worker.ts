@@ -7,6 +7,7 @@ import { purgeExpiredRemovedPeers } from './pairing';
 import { APP_VERSION } from '@/lib/app-version';
 import {
   PEER_CONTROL_JSON_LIMIT,
+  PEER_WORK_JSON_LIMIT,
   readCappedResponseJson,
 } from '@/lib/net/capped-json';
 import { pinnedFetch, type PinnedRequestInit } from '@/lib/net/pinned-fetch';
@@ -298,7 +299,7 @@ async function runPeerPass(
 
   const work = (await readCappedResponseJson(
     workRes,
-    PEER_CONTROL_JSON_LIMIT
+    PEER_WORK_JSON_LIMIT
   )) as {
     pulls: Array<{ key: string; size: number }>;
     recalls: Array<{ id: string; objectKey: string }>;

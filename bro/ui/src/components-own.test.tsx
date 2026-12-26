@@ -84,6 +84,8 @@ function folder(overrides: Partial<OwnFolder> = {}): OwnFolder {
     nextDueAt: null,
     lastRunAt: null,
     lastError: null,
+    lastErrorCode: null,
+    lastWarning: null,
     versions: { count: 0, latestAt: null, bytes: 0 },
     ...overrides,
   };
@@ -181,6 +183,24 @@ describe('recovered and retrying folders', () => {
       <FolderCard folder={folder({ lastError: 'disk full on Sam', nextDueAt: soon })} hostName="Sam" blockedReason="" activeJob={null} jobs={{}} track={NOOP} onChanged={NOOP} />
     );
     expect(markup).toMatch(/Will retry (at \d\d:\d\d|\S+ .+ at \d\d:\d\d)/);
+  });
+
+  test('an emptied folder can be accepted on purpose; other failures do not offer it', () => {
+    const card = (over: Partial<OwnFolder>) =>
+      renderToStaticMarkup(
+        <FolderCard folder={folder(over)} hostName="Sam" blockedReason="" activeJob={null} jobs={{}} track={NOOP} onChanged={NOOP} />
+      );
+    const emptied = card({ lastError: 'has no files now', lastErrorCode: 'source_empty' });
+    expect(emptied).toContain('Back up the empty folder');
+    expect(emptied).toContain('Only do this if you emptied the folder yourself.');
+    expect(card({ lastError: 'cannot read', lastErrorCode: 'source_unreadable' })).not.toContain('Back up the empty folder');
+  });
+
+  test('a backup that left files out keeps saying so', () => {
+    const markup = renderToStaticMarkup(
+      <FolderCard folder={folder({ lastWarning: 'The last backup left out 2 files.' })} hostName="Sam" blockedReason="" activeJob={null} jobs={{}} track={NOOP} onChanged={NOOP} />
+    );
+    expect(markup).toContain('The last backup left out 2 files.');
   });
 
   test('a finished backup with warnings says so, and lists them', () => {

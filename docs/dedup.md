@@ -487,6 +487,11 @@ manifest). Verify needs a friend app that supports object checks (see
   destinations (verifying the manifest, chunk hashes and content hash).
   `decrypt: false` downloads re-encrypt to `<archive>.age`; temp files and
   consumed spools are removed on success and failure.
+- **Reused packs:** before the manifest is staged, every pack or index it names
+  that is still staged from an earlier run is tracked for this run too. The
+  sender catalog only offers indexes whose pack was delivered or is still staged;
+  after a disconnect or re-pair, indexes from before it are left out until the
+  friend's inventory confirmed their packs (`peers.stored_state_unverified_since`).
 - **Peer GC:** after the normal history-driven peer retention, when the config
   uses dedup or has dedup history, `gcChunkStore` runs on the peer chunk store
   with `repack: false` (repacking would mean recalling packs) and the usual 1 h

@@ -499,6 +499,11 @@ export const peers = sqliteTable('peers', {
   /** When the friend last reported its object inventory for this peer. */
   inventoryReportedAt: integer('inventory_reported_at', { mode: 'timestamp_ms' }),
   /**
+   * Set when the friend disconnected or paired again: objects stored before this
+   * moment may be gone. Cleared once the friend's object list was compared.
+   */
+  storedStateUnverifiedSince: integer('stored_state_unverified_since', { mode: 'timestamp_ms' }),
+  /**
    * Owner cap on bytes the friend may store here, in bytes. NULL = same as the
    * agreed quota. Effective limit = min(quotaBytes, storeLimitBytes ?? quotaBytes).
    */

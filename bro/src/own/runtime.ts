@@ -3,6 +3,7 @@ import type { BroConfig } from '../config';
 import { isOwnError, OwnError } from './errors';
 import type { HostStore } from './host-store';
 import { deleteVersionRow, getVersion, listVersions, updateFolder, updateVersion } from './catalog';
+import { newestFullVersionId } from './source-guard';
 import { recipientFor, readDecryptIdentities, readPrimaryIdentity } from './identity';
 
 /** Everything a backup or restore needs. Built once per process by the service. */
@@ -86,14 +87,24 @@ export async function removeVersion(rt: OwnRuntime, folderId: string, versionId:
   deleteVersionRow(rt.db, versionId);
 }
 
-export function recordFolderRun(rt: OwnRuntime, folderId: string, error: string | null): void {
-  updateFolder(rt.db, folderId, { last_run_at: rt.now().toISOString(), last_error: error });
+export function recordFolderRun(
+  rt: OwnRuntime,
+  folderId: string,
+  outcome: { error: string | null; code?: string | null; warning?: string | null }
+): void {
+  updateFolder(rt.db, folderId, {
+    last_run_at: rt.now().toISOString(),
+    last_error: outcome.error,
+    last_error_code: outcome.code ?? null,
+    last_warning: outcome.warning ?? null,
+  });
 }
 
 /**
  * Remove complete versions beyond the newest `keep`, oldest first. A version a
- * queued or running job uses is skipped (it goes on a later run). Failures are
- * warnings: they never stop the caller.
+ * queued or running job uses is skipped (it goes on a later run), and so is the
+ * newest version that could read the whole folder. Failures are warnings: they
+ * never stop the caller.
  */
 export async function pruneComplete(
   rt: OwnRuntime,
@@ -102,7 +113,9 @@ export async function pruneComplete(
   warn: (message: string) => void
 ): Promise<void> {
   const complete = listVersions(rt.db, folderId).filter((row) => row.status === 'complete');
+  const fullVersionId = newestFullVersionId(complete);
   for (const row of complete.slice(Math.max(1, keep))) {
+    if (row.id === fullVersionId) continue;
     if (rt.versionInUse?.(row.id)) continue;
     try {
       await removeVersion(rt, folderId, row.id);

@@ -20,6 +20,8 @@ export type OwnErrorCode =
   | 'rejected'
   | 'host_error'
   | 'damaged'
+  | 'source_empty'
+  | 'source_unreadable'
   | 'failed';
 
 const DEFAULT_STATUS: Record<OwnErrorCode, number> = {
@@ -40,6 +42,8 @@ const DEFAULT_STATUS: Record<OwnErrorCode, number> = {
   rejected: 400,
   host_error: 502,
   damaged: 500,
+  source_empty: 409,
+  source_unreadable: 409,
   failed: 500,
 };
 

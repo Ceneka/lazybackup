@@ -601,6 +601,8 @@ export async function runMigration() {
       ['remote_client_id', 'TEXT'],
       // Optional capabilities reported in the peer's status ping (JSON array).
       ['remote_features', 'TEXT'],
+      // Disconnect/re-pair time until the friend's object list was compared (ms).
+      ['stored_state_unverified_since', 'INTEGER'],
     ];
     for (const [name, type] of peerReportColumns) {
       if (!peerReportCols.includes(name)) {

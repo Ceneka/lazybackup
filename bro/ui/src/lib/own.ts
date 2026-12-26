@@ -24,6 +24,10 @@ export type OwnFolder = {
   nextDueAt: string | null;
   lastRunAt: string | null;
   lastError: string | null;
+  /** Stable reason of `lastError`, e.g. `source_empty`. */
+  lastErrorCode: string | null;
+  /** Something the last finished backup left out. */
+  lastWarning: string | null;
   versions: OwnVersionsSummary;
 };
 
@@ -137,8 +141,12 @@ export const ownApi = {
       body: remoteBody(remote),
     }),
 
-  startBackup: (folderId: string) =>
-    api<{ jobId: string }>(`/api/own/folders/${enc(folderId)}/backup`, { method: 'POST', body: {} }),
+  /** `acceptEmpty` stores the folder even though it has no files now and earlier versions do. */
+  startBackup: (folderId: string, acceptEmpty = false) =>
+    api<{ jobId: string }>(`/api/own/folders/${enc(folderId)}/backup`, {
+      method: 'POST',
+      body: acceptEmpty ? { acceptEmpty: true } : {},
+    }),
 
   /** `refresh` asks the agent to re-read the host's list before answering. */
   versions: (folderId: string, refresh = true) =>

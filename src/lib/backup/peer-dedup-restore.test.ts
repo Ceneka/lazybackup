@@ -100,6 +100,16 @@ const realDbExports = { ...(await import('@/lib/db')) };
 const dbClient = createClient({ url: process.env.DATABASE_URL!, timeout: 5000 });
 const db = drizzle(dbClient, { schema: dbSchema });
 mock.module('@/lib/db', () => ({ db }));
+// Flushing to disk is covered in capped-body.test.ts; here dozens of staged objects
+// would only wait for the machine's disk.
+const { durable } = await import('@/lib/peer/durable');
+const realDurable = { ...durable };
+durable.syncFile = async () => {};
+durable.syncDir = async () => {};
+afterAll(() => {
+  Object.assign(durable, realDurable);
+});
+
 afterAll(() => {
   mock.module('@/lib/db', () => realDbExports);
   dbClient.close();

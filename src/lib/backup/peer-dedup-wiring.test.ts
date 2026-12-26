@@ -150,6 +150,25 @@ afterAll(async () => {
   await fs.rm(root, { recursive: true, force: true }).catch(() => {});
 });
 
+const { CHUNKER_V1, serializeChunkManifest } = await import('@/lib/dedup');
+
+function manifestBytesFor(packIds: string[]): Buffer {
+  return serializeChunkManifest({
+    format: 'lazybackup-chunks',
+    version: 2,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    archive: 'peer-dedup.tar.gz',
+    encoding: 'gzip-members',
+    encryption: null,
+    chunker: { ...CHUNKER_V1 },
+    packs: [...packIds].sort(),
+    store: '../.lazybackup-chunks',
+    chunks: packIds.map((_, n) => n.toString(16).padStart(64, '0')),
+    rawSize: 1,
+    contentSha256: 'ab'.repeat(32),
+  });
+}
+
 function sha256Hex(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
 }
@@ -519,7 +538,7 @@ describe('dedup Bro Space failure cleanup', () => {
     await store.putIndex(`${packP}.idx`, indexBytes(packP, packPBytes.length));
     await store.putPack(packQ, fileQ);
     await store.putIndex(`${packQ}.idx`, indexBytes(packQ, packQBytes.length));
-    await store.putManifest(manifestRel, Buffer.from('{"format":"lazybackup-chunks"}'));
+    await store.putManifest(manifestRel, manifestBytesFor([packP, packQ]));
 
     const packPKey = `${base}/.lazybackup-chunks/packs/${packP}.pack`;
     const packQKey = `${base}/.lazybackup-chunks/packs/${packQ}.pack`;
@@ -582,7 +601,7 @@ describe('dedup Bro Space failure cleanup', () => {
       )
     );
     await failedStore.putPack(otherPackId, otherFile);
-    await failedStore.putManifest(manifestRel, Buffer.from('{"format":"lazybackup-chunks"}'));
+    await failedStore.putManifest(manifestRel, manifestBytesFor([sharedPackId, otherPackId]));
 
     // Later run stages the identical pack (same content-addressed key).
     await insertHistoryRow('hist-ref-later', config, { status: 'success' });
@@ -723,7 +742,7 @@ describe('dedup Bro Space delivery errors and startup sweep', () => {
         })
       )
     );
-    await failedStore.putManifest(manifestRel, Buffer.from('{"format":"lazybackup-chunks"}'));
+    await failedStore.putManifest(manifestRel, manifestBytesFor([packId]));
 
     // Orphan tracking row whose history row is gone (staged key + acked on peer).
     const orphanBase = 'folders/orphan';

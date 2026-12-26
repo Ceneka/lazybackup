@@ -15,6 +15,10 @@ export type FolderRow = {
   next_due_at: string | null;
   last_run_at: string | null;
   last_error: string | null;
+  /** Stable code of `last_error`, so the UI can offer the right way out. */
+  last_error_code?: string | null;
+  /** Something the last finished run could not do, kept until the next run. */
+  last_warning?: string | null;
   created_at: string;
 };
 
@@ -31,6 +35,10 @@ export type VersionRow = {
   part_count: number;
   tar_sha256: string | null;
   error: string | null;
+  /** Files and links stored; null when an older LazyBro wrote the version. */
+  file_count?: number | null;
+  /** Items that existed but could not be read; null when unknown. */
+  unreadable_count?: number | null;
 };
 
 export type PartRow = {
@@ -91,7 +99,7 @@ export function getFolderBySource(db: Database, sourcePath: string): FolderRow |
 export function updateFolder(
   db: Database,
   id: string,
-  patch: Partial<Pick<FolderRow, 'label' | 'keep_versions' | 'enabled' | 'next_due_at' | 'last_run_at' | 'last_error'>> & {
+  patch: Partial<Pick<FolderRow, 'label' | 'keep_versions' | 'enabled' | 'next_due_at' | 'last_run_at' | 'last_error' | 'last_error_code' | 'last_warning'>> & {
     schedule?: Schedule;
   }
 ): void {
@@ -107,6 +115,8 @@ export function updateFolder(
   if (patch.next_due_at !== undefined) assign('next_due_at', '$next_due_at', patch.next_due_at);
   if (patch.last_run_at !== undefined) assign('last_run_at', '$last_run_at', patch.last_run_at);
   if (patch.last_error !== undefined) assign('last_error', '$last_error', patch.last_error);
+  if (patch.last_error_code !== undefined) assign('last_error_code', '$last_error_code', patch.last_error_code);
+  if (patch.last_warning !== undefined) assign('last_warning', '$last_warning', patch.last_warning);
   if (patch.schedule) {
     const { kind, value } = scheduleToRow(patch.schedule);
     assign('schedule_kind', '$schedule_kind', kind);

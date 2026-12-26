@@ -64,6 +64,7 @@ const {
   peers,
 } = await import('@/lib/db/schema');
 const { PeerChunkStore } = await import('./dedup-peer-store');
+const { CHUNKER_V1, serializeChunkManifest } = await import('@/lib/dedup');
 const { cleanupPeerRunObjectsForHistory, reconcilePeerRunObjectsAtStartup } = await import(
   './dedup-peer-cleanup'
 );
@@ -104,6 +105,24 @@ function indexBytes(packId: string, packSize: number): Uint8Array {
       chunks: [['ab'.repeat(32), 0, packSize]],
     })
   );
+}
+
+/** Manifest of a run whose only chunk is the one `indexBytes` lists. */
+function manifestBytesFor(packIds: string[]): Buffer {
+  return serializeChunkManifest({
+    format: 'lazybackup-chunks',
+    version: 2,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    archive: 'app.tar.gz',
+    encoding: 'gzip-members',
+    encryption: null,
+    chunker: { ...CHUNKER_V1 },
+    packs: [...packIds].sort(),
+    store: '.lazybackup-chunks',
+    chunks: packIds.map((_, n) => n.toString(16).padStart(64, '0')),
+    rawSize: 1,
+    contentSha256: 'ab'.repeat(32),
+  });
 }
 
 async function insertPeer(
@@ -212,7 +231,7 @@ describe('PeerChunkStore', () => {
     const { file, packId } = await writePack('pack1.bin', packBytes);
     const indexName = `${packId}.idx`;
     const idxBytes = indexBytes(packId, packBytes.length);
-    const manifestBytes = Buffer.from('{"format":"lazybackup-chunks"}');
+    const manifestBytes = manifestBytesFor([packId]);
 
     await store.putPack(packId, file);
     await store.putIndex(indexName, idxBytes);
@@ -422,7 +441,7 @@ describe('PeerChunkStore', () => {
     const indexName = `${packId}.idx`;
     const idxBytes = indexBytes(packId, packBytes.length);
     const manifestRel = 'app.tar.gz.chunks.json';
-    const manifestBytes = Buffer.from('{"format":"lazybackup-chunks","direct":true}');
+    const manifestBytes = manifestBytesFor([packId]);
 
     await store.putPack(packId, file);
     await store.putIndex(indexName, idxBytes);
@@ -620,7 +639,7 @@ describe('PeerChunkStore', () => {
     const indexName = `${packId}.idx`;
     await store.putPack(packId, file);
     await store.putIndex(indexName, indexBytes(packId, packBytes.length));
-    await store.putManifest(manifestRel, Buffer.from('{"format":"lazybackup-chunks"}'));
+    await store.putManifest(manifestRel, manifestBytesFor([packId]));
 
     const rows = await db.select().from(peerRunObjects);
     expect(rows).toHaveLength(3);

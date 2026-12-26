@@ -1,5 +1,7 @@
 import { db } from '@/lib/db';
 import { backupHistory } from '@/lib/db/schema';
+import { parsePeerArtifactPath } from '@/lib/peer/delivery-state';
+import { readStoredStateUnverifiedSince } from '@/lib/peer/stored-state';
 import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 
 /**
@@ -146,9 +148,17 @@ export async function findReusableArtifact(options: {
     )
     .orderBy(desc(backupHistory.startTime))
     .limit(1);
-  return reusableFromPreviousRun(previous, {
+  const reusable = reusableFromPreviousRun(previous, {
     sourceSha256: options.sourceSha256,
     artifactPath: options.artifactPath,
     versioned: options.versioned,
   });
+  if (!reusable) return null;
+  // The friend disconnected or paired again since: their copy may be gone.
+  const peer = parsePeerArtifactPath(reusable.artifactPath);
+  if (peer) {
+    const since = await readStoredStateUnverifiedSince(peer.peerId);
+    if (since !== null && reusable.artifactUploadedAt.getTime() < since) return null;
+  }
+  return reusable;
 }
