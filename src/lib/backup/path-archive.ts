@@ -155,6 +155,11 @@ export async function writeLocalPathArchive(options: {
     if (listing.skippedSpecial > 0) {
       stats.warnings.push(`${listing.skippedSpecial} special files (socket/fifo/device) skipped`);
     }
+    if (listing.vanishedDuringListing) {
+      stats.warnings.push(
+        `${listing.vanishedDuringListing} entries vanished while the source was listed; skipped`
+      );
+    }
     bytes = listedTarBytes({ adapter, listing, rootName, stats, signal });
   } catch (error) {
     if (!(error instanceof IncrementalSourceFallbackError)) throw error;

@@ -5,6 +5,7 @@ import path from 'path';
 import {
   IncrementalSourceFallbackError,
   buildFindPruneExpression,
+  countFindVanished,
   createLocalPathSourceAdapter,
   createServerPathSourceAdapter,
   probeGnuRemoteTools,
@@ -13,6 +14,8 @@ import {
   type ServerCommandRunner,
 } from './incremental-path-source';
 import type { PathSourceEntry } from './incremental-path-source';
+import { buildTarHeaderBlocks } from '@/lib/dedup/tar-writer';
+import { parseTarHeaderBlock } from '@/lib/dedup/tar-reader';
 
 const tempDirs: string[] = [];
 const DIR_MARKER = '__LAZYBACKUP_SOURCE_IS_DIR__';
@@ -263,6 +266,110 @@ describe('local path source adapter', () => {
   });
 });
 
+describe('live sources', () => {
+  const HAS_GNU =
+    /GNU/.test(Bun.spawnSync(['sh', '-c', 'find --version; tar --version'], { stderr: 'ignore' }).stdout.toString()) &&
+    /GNU tar/.test(Bun.spawnSync(['tar', '--version'], { stderr: 'ignore' }).stdout.toString());
+  /** Runs the adapter's real command in a local shell. */
+  const localRunner = async (options: {
+    command: string;
+    stdin?: Buffer | string;
+  }): Promise<ServerCommandResult> => {
+    const child = Bun.spawnSync(['sh', '-c', options.command], {
+      stdin: Buffer.from(options.stdin ?? ''),
+    });
+    return {
+      code: child.exitCode,
+      stdout: Buffer.from(child.stdout),
+      stderr: child.stderr.toString(),
+    };
+  };
+
+  test('local listing: a folder that vanishes is skipped, the source itself is not (TAR-8)', async () => {
+    const source = path.join(await tempDir(), 'src');
+    await fs.mkdir(path.join(source, 'gone', 'inner'), { recursive: true });
+    await fs.writeFile(path.join(source, 'keep.txt'), 'ok');
+    const vanishing = (strict: boolean) =>
+      createLocalPathSourceAdapter({
+        rootPath: source,
+        strict,
+        lstatImpl: async (target) => {
+          const stat = await fs.lstat(target, { bigint: true });
+          if (target.endsWith('/gone')) await fs.rm(target, { recursive: true });
+          return stat;
+        },
+      });
+    const listing = await vanishing(false).list();
+    expect(listing.entries.map((entry) => entry.relPath)).toEqual(['keep.txt']);
+    expect(listing.vanishedDuringListing).toBe(1);
+    await fs.mkdir(path.join(source, 'gone'));
+    await expect(vanishing(true).list()).rejects.toThrow(/vanished while listing: gone/);
+    await fs.rm(source, { recursive: true });
+    await expect(vanishing(false).list()).rejects.toThrow(/Cannot read source path/);
+  });
+
+  test('server listing: only vanished entries below the source are tolerated (TAR-8)', async () => {
+    expect(countFindVanished("find: './a/b': No such file or directory\n")).toBe(1);
+    expect(countFindVanished("find: '.': No such file or directory\n")).toBeNull();
+    expect(
+      countFindVanished("find: './a': No such file or directory\nfind: './b': Permission denied\n")
+    ).toBeNull();
+    expect(countFindVanished("find: './a': No such file or directory\n…(stderr truncated)")).toBeNull();
+    if (!HAS_GNU) return;
+    const source = path.join(await tempDir(), 'src');
+    await fs.mkdir(source, { recursive: true });
+    await fs.writeFile(path.join(source, 'keep.txt'), 'ok');
+    const listWith = (stderr: string, code: number) =>
+      createServerPathSourceAdapter({
+        remotePath: source,
+        runCommand: async (options) => ({ ...(await localRunner(options)), stderr, code }),
+      }).list();
+    const listing = await listWith("find: './sess/1': No such file or directory\n", 1);
+    expect(listing.entries.map((entry) => entry.relPath)).toEqual(['keep.txt']);
+    expect(listing.vanishedDuringListing).toBe(1);
+    await expect(listWith("find: './x': Permission denied\n", 1)).rejects.toThrow(/Permission denied/);
+    await expect(listWith('', 1)).rejects.toThrow(/exit 1/);
+  });
+
+  test('server fetch: any file name may vanish or be fetched (TAR-9)', async () => {
+    if (!HAS_GNU) return;
+    const source = path.join(await tempDir(), 'src');
+    await fs.mkdir(source, { recursive: true });
+    const names = [
+      'año.log', '1700.M1P2.host:2,S', 'a\\tb', 'back\\slash', 'tab\tx', 'new\nline', 'bell\x07',
+      '-dash', '--x=y', ' sp ', 'a: b', '\u200bzw', 'plain', '\x01\x7f',
+    ];
+    const adapter = createServerPathSourceAdapter({ remotePath: source, runCommand: localRunner });
+    const fetchAll = async () => {
+      const got: string[] = [];
+      let vanished: string[] = [];
+      for await (const file of adapter.fetch(names, {
+        onCompletion: (summary) => {
+          vanished = summary.vanishedPaths;
+        },
+      })) {
+        got.push(file.relPath);
+        if (file.kind === 'file') for await (const _ of file.data);
+      }
+      return { got, vanished };
+    };
+    for (const name of names) await fs.writeFile(path.join(source, name), 'x');
+    expect(await fetchAll()).toEqual({ got: names, vanished: [] });
+    for (const name of names.slice(1)) await fs.rm(path.join(source, name));
+    expect(await fetchAll()).toEqual({ got: names.slice(0, 1), vanished: names.slice(1) });
+  });
+
+  test('a symlink target that is not UTF-8 keeps its bytes (TAR-16)', async () => {
+    const source = path.join(await tempDir(), 'src');
+    await fs.mkdir(source, { recursive: true });
+    const target = Buffer.from([0x63, 0x61, 0x66, 0xe9]);
+    await fs.symlink(target, path.join(source, 'link'));
+    const listing = await createLocalPathSourceAdapter({ rootPath: source }).list();
+    const blocks = buildTarHeaderBlocks(listing.entries[0]!, 'src');
+    expect(parseTarHeaderBlock(blocks.at(-1)!).linknameBytes).toEqual(target);
+  });
+});
+
 describe('server path source adapter', () => {
   test('probeGnuRemoteTools checks the directory, GNU find and GNU tar', async () => {
     const calls: string[] = [];
@@ -414,7 +521,7 @@ describe('server path source adapter', () => {
       excludePatterns: ['skip/', 'a/**/b'],
     });
     expect(commands[0]).toContain("cd -- '/srv/data'");
-    expect(commands[0]).toContain('find . -mindepth 0');
+    expect(commands[0]).toContain('find . -ignore_readdir_race -mindepth 0');
     expect(commands[0]).toContain("-name 'skip'");
     expect(commands[0]).not.toContain('a/**/b');
     expect(commands[0]).toContain('%n');
@@ -569,9 +676,9 @@ describe('server path source adapter', () => {
       }
     }
     expect(commands[0]).toContain('tar -cf - --format=gnu --no-recursion --hard-dereference --null');
-    expect(commands[0]).toContain('--verbatim-files-from -T -');
+    expect(commands[0]).toContain('--null --no-unquote -T -');
     expect(commands[0]).not.toContain('--ignore-failed-read');
-    expect(stdins[0]!.toString('utf8')).toBe(`${requested.join('\0')}\0`);
+    expect(stdins[0]!.toString('utf8')).toBe(requested.map((name) => `./${name}\0`).join(''));
     expect(items).toEqual([
       'file:a.txt',
       'file:weird\nname.txt',
