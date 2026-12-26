@@ -2889,8 +2889,9 @@ export function BackupConfigForm({
 
         {formData.deleteExtraneous && !formData.enableVersioning && (
           <p className="pl-6.5 text-xs text-muted-foreground">
-            With <code>--delete</code> and versioning off, earlier timestamped version
-            folders at the destination are removed as extraneous.
+            Older backups of this configuration in the same folder (timestamped versions,
+            deduplicated storage, archives) are kept. Delete them by hand when you no longer
+            need them.
           </p>
         )}
 

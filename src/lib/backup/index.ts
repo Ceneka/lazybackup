@@ -2,6 +2,7 @@ import { db } from '@/lib/db';
 import { backupConfigs, backupHistory, gitRepos, peers, s3Profiles, servers } from '@/lib/db/schema';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
 import { prepareBackupDestination, runFailedVersionCleanup } from '@/lib/backup/destination-prep';
+import { otherRunExcludes, resolveMirrorProtection } from '@/lib/backup/mirror-protection';
 import { incompleteVersionNames } from '@/lib/backup/version-folders';
 import {
   landLocalFileArtifact,
@@ -637,6 +638,8 @@ export async function pullPathFromServer(options: {
   keyPath: string;
   excludePatterns: string[];
   deleteExtraneous?: boolean;
+  /** rsync rules for destination entries `--delete` must keep. */
+  protectFilters?: string[];
   /** Previous version (`../<version>`) to hard-link unchanged files from. */
   linkDest?: string | null;
   /** Optional transfer cap in KiB/s. */
@@ -666,6 +669,7 @@ export async function pullPathFromServer(options: {
         excludePatterns: options.excludePatterns,
         rsh,
         deleteExtraneous: options.deleteExtraneous,
+        protectFilters: options.protectFilters,
         preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
@@ -892,6 +896,8 @@ export async function pushPathToServer(options: {
   keyPath: string;
   excludePatterns: string[];
   deleteExtraneous?: boolean;
+  /** rsync rules for destination entries `--delete` must keep. */
+  protectFilters?: string[];
   /** Previous version (`../<version>`) to hard-link unchanged files from. */
   linkDest?: string | null;
   /** Optional transfer cap in KiB/s. */
@@ -926,6 +932,7 @@ export async function pushPathToServer(options: {
         excludePatterns: options.excludePatterns,
         rsh,
         deleteExtraneous: options.deleteExtraneous,
+        protectFilters: options.protectFilters,
         preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
@@ -967,7 +974,8 @@ async function localPathCopy(
   linkDest?: string | null,
   bandwidthLimitKbps?: number | null,
   signal?: AbortSignal,
-  preserveMetadata?: boolean
+  preserveMetadata?: boolean,
+  protectFilters?: string[]
 ): Promise<{ stdout: string; stderr: string }> {
   if (preserveMetadata) await assertLocalRsyncMetadataSupport();
   await fs.mkdir(destinationPath, { recursive: true });
@@ -978,6 +986,7 @@ async function localPathCopy(
       destinationPath,
       excludePatterns,
       deleteExtraneous,
+      protectFilters,
       preserveMetadata,
       linkDest,
       bandwidthLimitKbps,
@@ -1040,6 +1049,7 @@ async function relayServerToServer(
     destPath: string;
     excludePatterns: string[];
     deleteExtraneous?: boolean;
+    protectFilters?: string[];
     preserveMetadata?: boolean;
     linkDest?: string | null;
     bandwidthLimitKbps?: number | null;
@@ -1085,6 +1095,7 @@ async function relayServerToServer(
         keyPath: destKeyPath,
         excludePatterns: [],
         deleteExtraneous: options.deleteExtraneous,
+        protectFilters: options.protectFilters,
         preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
@@ -1119,6 +1130,7 @@ export async function transferServerToServer(
     destPath: string;
     excludePatterns: string[];
     deleteExtraneous?: boolean;
+    protectFilters?: string[];
     /** Preserve hard links/ACLs/xattrs/sparse/numeric ids on both rsync endpoints. */
     preserveMetadata?: boolean;
     linkDest?: string | null;
@@ -1237,6 +1249,7 @@ export async function transferServerToServer(
         ephemeralPrivateKeyPath: ephemeral.privateKeyPath,
         excludePatterns: options.excludePatterns,
         deleteExtraneous: options.deleteExtraneous,
+        protectFilters: options.protectFilters,
         preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
@@ -1883,6 +1896,31 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           await incompleteVersionNames(config, historyId)
         );
       }
+    }
+
+    // `--delete` must not remove older backups (version folders, dedup store,
+    // archives) that live in the same destination folder.
+    let mirrorProtection: { filters: string[]; log: string } = { filters: [], log: '' };
+    if (deleteExtraneous && !config.enableVersioning) {
+      const destSession = destSsh;
+      const sourceServer = sourceKind === 'server' ? config.server : null;
+      mirrorProtection = await resolveMirrorProtection({
+        config,
+        historyId,
+        destination: destSession
+          ? { path: remoteDestination!, connect: async () => destSession }
+          : { path: localDestination! },
+        source: {
+          path: config.sourcePath,
+          connect: sourceServer
+            ? async () =>
+                (sourceSsh ??= await connectToServer(
+                  normalizeServer(sourceServer),
+                  sshConnectOptions
+                ))
+            : undefined,
+        },
+      });
     }
 
     let backupResult: { stdout: string; stderr: string } = { stdout: '', stderr: '' };
@@ -3217,7 +3255,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         linkDest,
         bandwidthLimitKbps,
         signal,
-        preserveMetadata
+        preserveMetadata,
+        mirrorProtection.filters
       );
       usedMethod = 'local-rsync';
       artifactPath = localDestination;
@@ -3242,6 +3281,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         keyPath: destKeyPath,
         excludePatterns,
         deleteExtraneous,
+        protectFilters: mirrorProtection.filters,
         preserveMetadata,
         linkDest,
         bandwidthLimitKbps,
@@ -3266,6 +3306,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         keyPath,
         excludePatterns,
         deleteExtraneous,
+        protectFilters: mirrorProtection.filters,
         preserveMetadata,
         linkDest,
         bandwidthLimitKbps,
@@ -3298,6 +3339,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         destPath: remoteDestination,
         excludePatterns,
         deleteExtraneous,
+        protectFilters: mirrorProtection.filters,
         preserveMetadata,
         linkDest,
         bandwidthLimitKbps,
@@ -3490,7 +3532,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     if (deleteExtraneous) {
       backupResult = {
         ...backupResult,
-        stdout: [`Mirror deletes: rsync --delete`, backupResult.stdout].filter(Boolean).join('\n'),
+        stdout: [`Mirror deletes: rsync --delete`, mirrorProtection.log, backupResult.stdout]
+          .filter(Boolean)
+          .join('\n'),
       };
     }
 
@@ -3941,6 +3985,17 @@ async function executeLinkedCopyWithSignal(
         enableEncryption:
           Boolean(copyConfig.enableEncryption) || copyConfig.destinationKind === 'peer',
       }) === null;
+    // A non-versioned parent folder can still hold its older versions.
+    const olderParentRuns = await otherRunExcludes({
+      config: {
+        ...parentDestination,
+        id: parent.parentConfig.id,
+        destinationPath:
+          parent.parentSnapshot?.destinationPath ?? parent.parentConfig.destinationPath,
+      },
+      historyId: parent.parentRun.id,
+      artifactPath: parentArtifactPath,
+    });
     const transferConfig: BackupConfigWithEndpoints = {
       ...copyConfig,
       preserveMetadata: copyPreserveMetadata,
@@ -3958,7 +4013,7 @@ async function executeLinkedCopyWithSignal(
       preBackupCommands: null,
       postBackupCommands: null,
       onFailureCommands: null,
-      excludePatterns: null,
+      excludePatterns: olderParentRuns.length > 0 ? olderParentRuns.join('\n') : null,
       deleteExtraneous: false,
       linkedCopy: linkInfo,
     };
@@ -6335,6 +6390,8 @@ async function restorePathBackupUnlocked(
   let resolvedInput: ResolvedRestoreArtifactInput | null = null;
   let artifactModeLog: string | null = null;
   const transferLines: string[] = [];
+  /** Older runs of this backup that share a non-versioned run's folder. */
+  let olderRuns: string[] = [];
 
   try {
     signal?.throwIfAborted();
@@ -6388,6 +6445,16 @@ async function restorePathBackupUnlocked(
       });
       treePath = resolvedTree.treePath;
       tempDir = resolvedTree.tempDir;
+      olderRuns = await otherRunExcludes({
+        config: { ...effective, id: historyEntry.configId },
+        historyId: historyEntry.id,
+        artifactPath: historyEntry.artifactPath,
+      });
+      if (olderRuns.length > 0) {
+        transferLines.push(
+          `Skipped ${olderRuns.length} older backup item(s) stored in the same folder`
+        );
+      }
     }
     signal?.throwIfAborted();
 
@@ -6518,7 +6585,7 @@ async function restorePathBackupUnlocked(
         const copied = await localPathCopy(
           treePath,
           dest,
-          [],
+          olderRuns,
           undefined,
           undefined,
           undefined,
@@ -6568,7 +6635,7 @@ async function restorePathBackupUnlocked(
                 localSource: treePath,
                 remoteDestination: serverTargetPath,
                 keyPath,
-                excludePatterns: [],
+                excludePatterns: olderRuns,
                 preserveMetadata,
                 signal,
               });
@@ -6608,7 +6675,10 @@ async function restorePathBackupUnlocked(
             `Total size: ${uploaded.size} bytes`
           );
         } else {
-          const uploaded = await uploadDirectory(profile, treePath, prefix, { signal });
+          const uploaded = await uploadDirectory(profile, treePath, prefix, {
+            signal,
+            excludePatterns: olderRuns,
+          });
           signal?.throwIfAborted();
           transferLines.push(
             `S3 restore: ${treePath} → ${formatS3ArtifactPath(profile.bucket, prefix)}`,

@@ -17,6 +17,7 @@ import { PRESERVE_METADATA_RSYNC_FLAGS } from '@/lib/backup/preserve-metadata';
 import { ensureKnownHostsFile, sshStrictHostKeyPinnedCliOptions } from './known-hosts';
 import {
   assertLinkDest,
+  protectFilterArgs,
   shellSingleQuote,
   sshUserHost,
   assertSshPort,
@@ -291,6 +292,8 @@ export async function runEphemeralDirectRsync(options: {
   ephemeralPrivateKeyPath: string;
   excludePatterns?: string[];
   deleteExtraneous?: boolean;
+  /** rsync filter rules (`P /name`) for destination entries `--delete` must keep. */
+  protectFilters?: string[];
   /** Add -H -A -X -S --numeric-ids (hard links, ACLs, xattrs, sparse, numeric ids). */
   preserveMetadata?: boolean;
   /** Previous version (`../<version>`) on the destination to hard-link from. */
@@ -334,7 +337,11 @@ export async function runEphemeralDirectRsync(options: {
         knownHostsPath: credentials.knownHostsPath,
       })
     );
-    const deleteArg = options.deleteExtraneous ? '--delete ' : '';
+    const deleteArg = options.deleteExtraneous
+      ? `--delete ${protectFilterArgs(options.protectFilters)
+          .map((arg) => `${shellSingleQuote(arg)} `)
+          .join('')}`
+      : '';
     const metadataArg = options.preserveMetadata
       ? `${PRESERVE_METADATA_RSYNC_FLAGS.join(' ')} `
       : '';

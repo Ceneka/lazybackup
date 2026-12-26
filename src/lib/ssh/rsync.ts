@@ -137,6 +137,14 @@ export function assertLinkDest(value: string): string {
   return value;
 }
 
+/** `--filter=P …` args: destination entries that `--delete` must not remove. */
+export function protectFilterArgs(rules: readonly string[] | undefined): string[] {
+  return (rules ?? []).map((rule) => {
+    if (!rule.startsWith('P /')) throw new Error('Invalid rsync protect rule');
+    return assertSafeCliToken(`--filter=${rule}`, 'rsync filter');
+  });
+}
+
 export function buildRsyncArgv(options: {
   sourcePath: string;
   destinationPath: string;
@@ -145,6 +153,8 @@ export function buildRsyncArgv(options: {
   rsh?: string;
   /** Remove dest files that no longer exist at source (rsync --delete, not --delete-excluded) */
   deleteExtraneous?: boolean;
+  /** Filter rules (`P /name`) for destination entries `--delete` must keep. */
+  protectFilters?: string[];
   /** Add -H -A -X -S --numeric-ids (hard links, ACLs, xattrs, sparse files, numeric ids). */
   preserveMetadata?: boolean;
   /**
@@ -165,7 +175,7 @@ export function buildRsyncArgv(options: {
     args.push(`--bwlimit=${assertBandwidthLimitKbps(options.bandwidthLimitKbps)}`);
   }
   if (options.deleteExtraneous) {
-    args.push('--delete');
+    args.push('--delete', ...protectFilterArgs(options.protectFilters));
   }
   if (options.linkDest) {
     args.push(`--link-dest=${assertLinkDest(options.linkDest)}`);
