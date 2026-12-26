@@ -28,6 +28,7 @@ import {
 import { cleanupRemoteOldFiles } from '@/lib/ssh/ephemeral';
 import type { SshSession } from '@/lib/ssh/session';
 import { expandLocalPath } from './local-paths';
+import { automationHold } from '@/lib/recovery/pause';
 import { isRestoreTestActive } from './concurrent-run';
 import * as fs from 'fs/promises';
 import * as path from 'path';
@@ -414,6 +415,13 @@ export async function applyDestinationRetention(options: {
     return {
       fileRetentionLog:
         'Retention skipped: a restore test is reading this backup; the next run applies it',
+      destSsh,
+    };
+  }
+  const hold = automationHold();
+  if (hold) {
+    return {
+      fileRetentionLog: `Retention skipped: ${hold}. The next run after that applies it`,
       destSsh,
     };
   }

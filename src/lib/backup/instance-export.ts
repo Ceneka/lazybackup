@@ -13,6 +13,7 @@ import {
 import { db } from '@/lib/db';
 import { SQLITE_BUSY_TIMEOUT_MS } from '@/lib/db/pragmas';
 import { resolveSqliteFilePath } from '@/lib/db/sqlite-path';
+import { INSTANCE_SNAPSHOT_KEY } from '@/lib/recovery/pause';
 import type { ArchiveSelfTestResult } from '@/lib/backup/verify-artifact';
 import {
   createArtifactInspector,
@@ -115,6 +116,7 @@ export async function packLazybackupInstance(options?: {
       dbPath,
       path.join(staging, 'data.db')
     );
+    await stampInstanceSnapshot(path.join(staging, 'data.db'));
 
     const vault = await exportVaultSecrets();
     await fs.writeFile(
@@ -203,6 +205,28 @@ export async function packLazybackupInstance(options?: {
     // Never leave a plaintext DB / age vault / SSH keys in /tmp on failure.
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     throw error;
+  }
+}
+
+/**
+ * Mark the copy inside the archive (never the live database), so whoever
+ * restores it, by hand or not, starts paused. See `lib/recovery/pause.ts`.
+ */
+async function stampInstanceSnapshot(dbCopy: string): Promise<void> {
+  const client = createClient({ url: `file:${dbCopy}` });
+  try {
+    // The archive holds one file: nothing may stay behind in a -wal.
+    await client.execute('PRAGMA journal_mode=DELETE');
+    const table = await client.execute(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'"
+    );
+    if (table.rows.length === 0) return;
+    await client.execute({
+      sql: 'INSERT OR REPLACE INTO settings (id, key, value) VALUES (?, ?, ?)',
+      args: [INSTANCE_SNAPSHOT_KEY, INSTANCE_SNAPSHOT_KEY, new Date().toISOString()],
+    });
+  } finally {
+    client.close();
   }
 }
 

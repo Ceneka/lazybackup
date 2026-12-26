@@ -89,6 +89,7 @@ import {
   redactServer,
   redactSettingsForBearer,
 } from '@/lib/api/redact'
+import { resumeAutomation } from '@/lib/recovery/pause'
 import { SENSITIVE_SETTING_KEYS } from '@/lib/auth/constants'
 import { db } from '@/lib/db'
 import {
@@ -1317,6 +1318,19 @@ export async function getSettingsOp(_ctx: McpOpsContext) {
 
 export async function getBackupSchemaOp(_ctx: McpOpsContext) {
   return jsonResult(backupConfigJsonSchema())
+}
+
+export async function resumeSchedulesOp(ctx: McpOpsContext, confirm: boolean) {
+  if (!confirm) {
+    return errorResult(
+      'Refusing to resume: make sure the original instance is off, then pass confirm=true'
+    )
+  }
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'resume_schedules', undefined, async () =>
+    jsonResult({ resumed: await resumeAutomation(), paused: false })
+  ).catch((error) => errorResult(mcpErrorMessage(error, 'Failed to resume schedules')))
 }
 
 export async function runMaintenanceOp(ctx: McpOpsContext) {

@@ -179,7 +179,7 @@ export function buildStartupFailedPayload(input: {
     configId: null,
     historyId: '',
     errorMessage:
-      `LazyBackup ${input.version} failed to start and is not running any backup: ${input.error}. ` +
+      `LazyBackup ${input.version} did not finish starting, so scheduled backups may not run: ${input.error}. ` +
       'See the container log.',
     endedAt: (input.endedAt ?? new Date()).toISOString(),
   };

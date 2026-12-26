@@ -1,3 +1,4 @@
+import { getSchedulerStatus } from '@/lib/recovery/pause'
 import { listApiTokens } from '@/lib/auth/api-tokens'
 import { sessionCookieSecure } from '@/lib/auth/session'
 import { getPasswordHash } from '@/lib/auth/settings'
@@ -511,6 +512,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       lastSuccessAgeDays: lastRestoreTestAgeDays,
     },
     chunkGcSkips,
+    scheduler: getSchedulerStatus(),
     dedupVerify: {
       dedupConfigCount: dedupConfigs.length,
       problemConfigs: dedupVerifyProblems,

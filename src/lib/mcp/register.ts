@@ -935,6 +935,17 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
     )
 
     server.registerTool(
+      'resume_schedules',
+      {
+        title: 'Resume schedules after a recovery',
+        description:
+          'Start schedules, retries, verification and retention on an instance recovered from a backup (get_status shows the schedules-paused check). Only when the user confirms the original instance is off: two instances with the same backups delete each other\'s files. Requires confirm=true.',
+        inputSchema: z.object({ confirm: z.boolean() }),
+      },
+      async ({ confirm }) => ops.resumeSchedulesOp(c, confirm)
+    )
+
+    server.registerTool(
       'run_maintenance',
       {
         title: 'Run maintenance',

@@ -178,7 +178,9 @@ Curl examples assume `export LB_URL=http://localhost:3000` plus `LB_TOKEN` (API 
 | `GET` | `/api/health` | public | — |
 | `GET` | `/api/metrics` | read | — |
 | `GET` | `/api/openapi.json` | read | — |
+| `GET` | `/api/scheduler` | read | — |
 | `POST` | `/api/scheduler/restart` | write | — |
+| `POST` | `/api/scheduler/resume` | write | `resume_schedules` |
 | `POST` | `/api/seed` | write | — |
 | `GET` | `/api/version` | session | — |
 
@@ -3431,6 +3433,24 @@ curl -sS "$LB_URL/api/openapi.json" \
 - **200** — OpenAPI 3.1.0 JSON document
 - **401** — Missing or invalid credentials
 
+### `GET /api/scheduler` — Whether this instance runs backups by itself
+
+`paused` is true on an instance recovered from a backup until someone resumes it; `startup.status` is `failed` when LazyBackup did not finish starting. Allowed for `read_only` tokens.
+
+**Access:** `read` · **MCP:** none — get_status reports the same state in its checks (schedules-paused, startup-failed).
+
+**Example**
+
+```bash
+curl -sS "$LB_URL/api/scheduler" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — `{ paused, pause: { since, snapshotAt } | null, startup: { status, error, failedAt } }`
+- **401** — Missing or invalid credentials
+
 ### `POST /api/scheduler/restart` — Restart the backup scheduler
 
 Stops and re-initializes all cron jobs from the stored configs. Bodyless.
@@ -3449,7 +3469,38 @@ curl -sS -X POST "$LB_URL/api/scheduler/restart" \
 - **200** — `{ success: true, message: "Scheduler restarted successfully" }`
 - **401** — Missing or invalid credentials
 - **403** — Token permissions or step-up refused the request
+- **409** — Schedules are paused after a recovery, or startup failed
 - **500** — Failed to restart scheduler
+
+### `POST /api/scheduler/resume` — Resume schedules on a recovered instance
+
+Starts schedules, retries, catch-up, linked copies, verification and retention after a recovery. Only call it once the original instance is off: two instances with the same backups delete each other’s files. Harmless when nothing is paused (`resumed: false`).
+
+**Access:** `write` · **MCP:** `resume_schedules`
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `confirm` | boolean | yes |  |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/scheduler/resume" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"confirm":true}'
+```
+
+**Responses**
+
+- **200** — `{ resumed, paused: false }`
+- **400** — Missing `confirm: true`
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **409** — Startup failed; there is nothing to resume
+- **500** — Failed to resume schedules
 
 ### `POST /api/seed` — Seed demo data (dev only)
 

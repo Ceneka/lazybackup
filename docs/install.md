@@ -90,13 +90,18 @@ Set `DATABASE_URL` if you want a custom SQLite path (default: `file:./data.db`).
 ## Upgrade
 
 LazyBackup snapshots the database itself before migrations when the app version changed:
-`data.db.pre-<version>-<YYYYMMDD-HHmmss>.db` next to the database, owner-only, newest 3 kept. If you also copy it manually, include `data.db` plus any `-wal`/`-shm`. Then pull the new image:
+`data.db.pre-<version>-<YYYYMMDD-HHmmss>.db` next to the database, owner-only, newest 3 by date kept. If the copy cannot be made (usually a full disk) the upgrade stops before it changes anything. If you also copy it manually, include `data.db` plus any `-wal`/`-shm`. Then pull the new image:
 
 ```bash
 docker compose pull && docker compose up -d      # or: docker pull ghcr.io/ceneka/lazybackup:vX.Y.Z
 ```
 
-Migrations run automatically at startup; there is no manual migration step. 
+Migrations run automatically at startup; there is no manual migration step. If startup fails, no
+scheduled backup runs: the container turns `unhealthy`, `/api/health` answers `503`, the reason is in
+`docker compose logs lazybackup`, and the [failure webhook](./notifications.md#startup-failure-alert)
+is sent if it can be. If you copied `docker-compose.yml` earlier, raise its `start_period` to `10m`
+so that a long upgrade is not reported as a failure.
+ 
 ### Coming from 0.3.x
 
 Behavior changes worth knowing:
@@ -140,5 +145,20 @@ Without Docker, stop LazyBackup and do the same in the folder that holds `data.d
 - SSH keys that LazyBackup only knew by file path are not in the archive. Put those files back yourself.
 - Backups stored in `/backups` on the lost machine are not in the archive either. Backups on servers,
   S3 or a friend's disk can be restored as soon as the instance is back.
+- An archive made by an older LazyBackup does not mark itself as a copy. If the original instance may
+  still be running, also create an empty `data.db.recovered` file next to `data.db` before starting, so
+  the instance starts paused as described below.
+
+### Schedules start paused
+
+A recovered instance does not run schedules, retries, missed runs, linked copies, checks or retention
+until you say so, because the original may still be running: two instances with the same backups write
+to the same destinations, and each one deletes files the other needs. Every page shows a banner while
+it is paused. You can restore and download files right away.
+
+Once the original is off for good, press **Resume schedules** in the banner (or call
+`POST /api/scheduler/resume` with `{"confirm":true}`, or MCP `resume_schedules`). **Run now** works
+while paused, but it writes to the destination, so use it only when the original is off. Overdue
+alerts keep working, so a forgotten pause is noticed. Upgrades and normal restarts never pause.
 
 If a Bro Space friend stores the archive, the [recovery kit](./bro-space.md) does this from the browser.

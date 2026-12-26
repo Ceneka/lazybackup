@@ -17,6 +17,8 @@ export const SENSITIVE_SETTING_KEYS = [
   // Internal startup bookkeeping: not settings a person or token may change.
   'startupFailureAlert',
   'schemaMigrationAttempt',
+  'recoveryPause',
+  'instanceSnapshotAt',
 ] as const
 
 /**

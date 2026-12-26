@@ -28,7 +28,7 @@ export async function runStartup(
   } catch (error) {
     console.error('❌ Error during server initialization:', error);
     console.error(
-      '❌ LazyBackup is NOT running backups. /api/health answers 503 until a restart succeeds.'
+      '❌ LazyBackup did not finish starting: scheduled backups may not run. /api/health answers 503 until a restart succeeds.'
     );
     markStartupFailed(error);
     void hooks.onFailed(error).catch((alertError) => {

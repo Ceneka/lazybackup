@@ -24,6 +24,7 @@ import { db } from '@/lib/db'
 import { backupConfigs, backupHistory, settings } from '@/lib/db/schema'
 import { subscribeBackupEvents } from '@/lib/events/backup-events'
 import { and, desc, eq, gt, isNull, notInArray } from 'drizzle-orm'
+import { automationHold } from '@/lib/recovery/pause'
 import { waitScheduledJitter } from './jitter'
 import {
   RunQueue,
@@ -438,6 +439,12 @@ export async function enqueueScheduledRun(
     await waitScheduledJitter(config.id, {
       log: (line) => console.log(`[schedule] ${config.name}: ${line}`),
     })
+  }
+
+  const hold = automationHold()
+  if (hold) {
+    console.log(`Skipping ${reason} run of ${config.name}: ${hold}`)
+    return false
   }
 
   const queued = getQueue().enqueue({

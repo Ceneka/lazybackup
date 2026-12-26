@@ -1,3 +1,4 @@
+import type { SchedulerStatus } from '@/lib/recovery/pause'
 import { diskSpaceLevel, formatDiskBytes } from '@/lib/maintenance/disk-plan'
 import {
   latestFixedVersion,
@@ -68,6 +69,8 @@ export type StatusSnapshot = {
     /** Days since the last successful restore test; null when never. */
     lastSuccessAgeDays: number | null
   }
+  /** Startup and recovery-pause state. */
+  scheduler?: SchedulerStatus
   /** Backups whose chunk garbage collection keeps being skipped. */
   chunkGcSkips?: Array<{ id: string; name: string; count: number; since: string; reason: string }>
   dedupVerify?: {
@@ -115,6 +118,25 @@ const RESTORE_STALE_DAYS = 90
 /** Build operator-facing safety checks from a gathered snapshot. */
 export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
   const checks: StatusCheck[] = []
+
+  // --- Nothing runs by itself ---
+  if (s.scheduler?.startup.status === 'failed') {
+    checks.push({
+      id: 'startup-failed',
+      severity: 'critical',
+      title: 'LazyBackup did not finish starting',
+      detail: `Scheduled backups may not run. Fix the cause and restart it. Reason: ${s.scheduler.startup.error ?? 'see the server log'}`,
+    })
+  }
+  if (s.scheduler?.paused) {
+    checks.push({
+      id: 'schedules-paused',
+      severity: 'critical',
+      title: 'Schedules are paused after a recovery',
+      detail:
+        'This instance was recovered from a backup and runs nothing by itself. Make sure the original instance is off, then use Resume schedules (the banner on every page, POST /api/scheduler/resume, or MCP resume_schedules).',
+    })
+  }
 
   // --- Auth ---
   if (!s.auth.authEnabled) {

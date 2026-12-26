@@ -1,6 +1,7 @@
 "use client"
 
 import { AuthSetupPrompt } from "@/components/auth-setup-prompt"
+import { InstanceStateBanner } from "@/components/instance-state-banner"
 import { Navbar } from "@/components/navbar"
 import {
   NavigationPendingOverlay,
@@ -33,6 +34,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     <NavigationPendingProvider>
       <SkipToContentLink />
       <Navbar />
+      <InstanceStateBanner />
       <UnprotectedBanner />
       <BackupEventsProvider />
       <main
