@@ -10,7 +10,8 @@ import { GetObjectCommand } from '@aws-sdk/client-s3';
 import fs from 'fs/promises';
 import { createReadStream } from 'fs';
 import path from 'path';
-import { withS3Client, listObjectsUnderPrefixWithClient } from '@/lib/s3';
+import { headObjectSize, withS3Client, listObjectsUnderPrefixWithClient } from '@/lib/s3';
+import { loadS3TreeManifest, s3TreeManifestKey } from '@/lib/s3/tree-manifest';
 import { normalizeS3Prefix } from '../destination';
 import { formatS3ArtifactPath, parseS3ArtifactPath } from '@/lib/s3';
 import { toS3ProfileConfig } from '../destination-prep';
@@ -645,6 +646,8 @@ export async function testRemotePathTree(options: {
 export async function testS3PathTree(options: {
   artifactPath: string;
   destinationS3Profile: Parameters<typeof toS3ProfileConfig>[0];
+  /** The run's `artifactSha256`: which files a restore of it reads. */
+  manifestSha256?: string | null;
   expectedFileCount?: number | null;
   expectedTotalSize?: number | null;
   logOutput?: string | null;
@@ -660,12 +663,44 @@ export async function testS3PathTree(options: {
   const profile = toS3ProfileConfig(options.destinationS3Profile);
   const prefix = normalizeS3Prefix(parsed.key);
   return withS3Client(profile, async (client) => {
-    const objects = await listObjectsUnderPrefixWithClient(
+    let objects = await listObjectsUnderPrefixWithClient(
       client,
       profile.bucket,
       prefix,
       { signal: options.signal }
     );
+    const { manifest, warning } = await loadS3TreeManifest(
+      client,
+      profile.bucket,
+      prefix,
+      options.manifestSha256,
+      options.signal
+    );
+    if (warning) log(`WARNING: ${warning}`);
+    if (manifest) {
+      const byKey = new Map(objects.map((object) => [object.key, object]));
+      const missing: string[] = [];
+      objects = [];
+      for (const file of manifest.files) {
+        const key = prefix ? `${prefix}/${file.path}` : file.path;
+        let object = byKey.get(key);
+        if (!object) {
+          // MinIO leaves `a/b` out of listings while an object `a` exists.
+          const size = await headObjectSize(profile, key, { signal: options.signal });
+          if (size !== null) object = { key, size, lastModifiedMs: 0 };
+        }
+        if (object) objects.push(object);
+        else missing.push(file.path);
+        if (missing.length >= 20 && !options.enableFileRetention) break;
+      }
+      if (missing.length > 0 && !options.enableFileRetention) {
+        throw new Error(
+          `Files of this run are missing from S3 (${missing.length >= 20 ? 'at least ' : ''}${missing.length}): ${missing.slice(0, 5).map((name) => JSON.stringify(name)).join(', ')}`
+        );
+      }
+    } else {
+      objects = objects.filter((object) => object.key !== s3TreeManifestKey(prefix));
+    }
     if (objects.length === 0) {
       throw new Error(`No objects found under ${formatS3ArtifactPath(profile.bucket, prefix)}`);
     }

@@ -58,6 +58,7 @@ export async function restoreSingleFileLocal(
   options?: {
     signal?: AbortSignal;
     preserveMetadata?: boolean;
+    additionalOptions?: string[];
     deps?: Partial<SingleFileRestoreDeps>;
   }
 ): Promise<{ stdout: string; stderr: string }> {
@@ -71,6 +72,7 @@ export async function restoreSingleFileLocal(
       sourcePath: file,
       destinationPath: target,
       preserveMetadata: options?.preserveMetadata,
+      additionalOptions: options?.additionalOptions,
     }),
     { signal: options?.signal }
   );
@@ -85,6 +87,7 @@ export async function buildSingleFilePushArgv(options: {
   keyPath: string;
   knownHostsPath?: string;
   preserveMetadata?: boolean;
+  additionalOptions?: string[];
 }): Promise<string[]> {
   const remoteTarget = `${sshUserHost(options.server.username, options.server.host)}:${options.target}`;
   if (options.method === 'rsync') {
@@ -96,6 +99,7 @@ export async function buildSingleFilePushArgv(options: {
       destinationPath: remoteTarget,
       rsh,
       preserveMetadata: options.preserveMetadata,
+      additionalOptions: options.additionalOptions,
     });
   }
   if (!options.knownHostsPath) throw new Error('knownHostsPath is required for scp');
@@ -127,6 +131,7 @@ export async function restoreSingleFileToServer(options: {
   knownHostsPath: () => Promise<string>;
   signal?: AbortSignal;
   preserveMetadata?: boolean;
+  additionalOptions?: string[];
   deps?: Partial<SingleFileRestoreDeps>;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
   const deps = { ...defaultDeps, ...options.deps };
@@ -162,6 +167,7 @@ export async function restoreSingleFileToServer(options: {
       target: options.target,
       keyPath: options.keyPath,
       preserveMetadata: options.preserveMetadata,
+      additionalOptions: options.additionalOptions,
     });
     const result = await deps.runRsync(argv, { signal: options.signal });
     return { ...result, method: 'rsync' };

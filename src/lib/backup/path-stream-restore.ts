@@ -51,7 +51,7 @@ import {
 } from '@/lib/ssh/stream-command';
 import { remotePathShellWord, shellSingleQuote } from '@/lib/ssh/rsync';
 import type { SshCommandResult, SshExecOptions } from '@/lib/ssh/session';
-import { joinS3Key } from '@/lib/s3';
+import { joinS3Key, s3PartSizeFor } from '@/lib/s3';
 import { isRestoreError } from './restore-errors';
 import {
   captureLocalExistingDirMetadata,
@@ -1077,7 +1077,7 @@ export type S3RestoreSink = {
   /** Small object from memory. */
   putObject(key: string, body: Buffer): Promise<void>;
   /** Large object streamed with bounded part buffers (multipart). */
-  uploadStream(key: string, body: Readable): Promise<void>;
+  uploadStream(key: string, body: Readable, size: number): Promise<void>;
   /** Read back an object written earlier (hard links). */
   openObject(key: string): Promise<Readable>;
 };
@@ -1098,12 +1098,12 @@ export function createS3RestoreSink(
         { abortSignal: signal }
       );
     },
-    async uploadStream(key, body) {
+    async uploadStream(key, body, size) {
       const upload = new Upload({
         client,
         params: { Bucket: bucket, Key: key, Body: body },
         queueSize: 2,
-        partSize: S3_RESTORE_PART_BYTES,
+        partSize: s3PartSizeFor(size, S3_RESTORE_PART_BYTES),
       });
       const abortUpload = () => {
         void upload.abort().catch(() => {});
@@ -1166,7 +1166,7 @@ export async function restorePathStreamS3(options: {
       const body = await collect(data);
       await sink.putObject(key, body);
     } else {
-      await sink.uploadStream(key, Readable.from(data, { objectMode: false }));
+      await sink.uploadStream(key, Readable.from(data, { objectMode: false }), size);
     }
   };
 
