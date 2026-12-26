@@ -5,6 +5,8 @@ import type {
 } from '@/lib/backup/retry-state'
 import { SCHEDULED_RETRY_BACKOFF_MS } from './retry-policy'
 import {
+  RETRY_BLOCKED_DELAY_MS,
+  RETRY_BLOCKED_MAX_WAITS,
   ScheduledRetryController,
   STARTUP_RETRY_STAGGER_MS,
   STARTUP_RETRY_START_DELAY_MS,
@@ -13,6 +15,7 @@ import {
   type RetryEnqueueInput,
   type RetryFinalizeInput,
 } from './retry-runner'
+import { INTERRUPTED_RUN_MESSAGE } from '@/lib/backup/interrupted-runs'
 
 async function flush(times = 4): Promise<void> {
   for (let i = 0; i < times; i += 1) {
@@ -878,4 +881,94 @@ describe('ScheduledRetryController startup resume', () => {
       logs.some((line) => line.includes('leaving resolution to that run'))
     ).toBe(true)
   })
+})
+
+describe('a retry that cannot start', () => {
+  async function firstRetryFired(h: ReturnType<typeof harness>) {
+    await h.controller.onRunFinished({
+      configId: 'cfg-1',
+      name: 'Nightly',
+      reason: 'schedule',
+      outcome: failed('h1'),
+    })
+    h.timers[0]!.fn()
+    await flush()
+  }
+
+  test('waits and tries again as the same retry', async () => {
+    const h = harness({ retries: 1 })
+    await firstRetryFired(h)
+    expect(h.enqueued).toHaveLength(1)
+
+    // A restore was running: the queue skipped the run.
+    await h.controller.onRunNotStarted('cfg-1')
+    expect(h.timers.map((timer) => timer.ms)).toEqual([RETRY_BLOCKED_DELAY_MS])
+    expect(h.scheduled.at(-1)).toEqual({
+      historyId: 'h1',
+      retryAt: new Date(h.now.getTime() + RETRY_BLOCKED_DELAY_MS),
+    })
+    expect(h.finalized).toHaveLength(0)
+
+    h.timers[0]!.fn()
+    await flush()
+    expect(h.enqueued.map((item) => item.retryAttempt)).toEqual([1, 1])
+  })
+
+  test('gives up after a bounded number of waits and sends the alert', async () => {
+    const h = harness({ retries: 1 })
+    await firstRetryFired(h)
+    for (let i = 0; i < RETRY_BLOCKED_MAX_WAITS; i += 1) {
+      await h.controller.onRunNotStarted('cfg-1')
+      h.timers[0]!.fn()
+      await flush()
+    }
+    expect(h.finalized).toHaveLength(0)
+
+    await h.controller.onRunNotStarted('cfg-1')
+    expect(h.timers).toHaveLength(0)
+    expect(h.finalized).toMatchObject([
+      { historyId: 'h1', notify: true, forceExhausted: true, retryAttempts: 0 },
+    ])
+  })
+
+  test('is taken up again when the run it left the chain to never starts', async () => {
+    const h = harness({ retries: 1, enqueueAllowed: false, queued: true })
+    await firstRetryFired(h)
+    expect(h.finalized).toHaveLength(0)
+
+    await h.controller.onRunNotStarted('cfg-1')
+    expect(h.timers).toHaveLength(1)
+  })
+
+  test('a started run ends the wait, and other skips change nothing', async () => {
+    const h = harness({ retries: 1 })
+    await firstRetryFired(h)
+    h.controller.noteRunStarted('cfg-1', 'retry')
+    await h.controller.onRunNotStarted('cfg-1')
+    expect(h.timers).toHaveLength(0)
+    expect(h.finalized).toHaveLength(0)
+  })
+})
+
+test('a backup that kills the process is retried up to the limit, then alerts once', async () => {
+  const boot = async (retryAttempts: number) => {
+    const h = harness({
+      retries: 1,
+      persisted: [
+        persisted('cut', { errorMessage: INTERRUPTED_RUN_MESSAGE, retryAttempts }),
+      ],
+    })
+    await h.controller.resumePersistedRetries()
+    for (const timer of [...h.timers]) timer.fn()
+    await flush()
+    return h
+  }
+
+  const first = await boot(0)
+  expect(first.enqueued.map((item) => item.retryAttempt)).toEqual([1])
+  expect(first.finalized).toHaveLength(0)
+
+  const second = await boot(1)
+  expect(second.enqueued).toHaveLength(0)
+  expect(second.finalized).toMatchObject([{ historyId: 'cut', notify: true }])
 })

@@ -73,7 +73,7 @@ export async function createBackupHistoryEntry(
   options?: {
     backupName?: string;
     configSnapshot?: RestoreConfigSnapshot | string;
-    /** 1-based automatic retry number when this run is a scheduled retry. */
+    /** Runs started by the scheduler: 0 for the first attempt, 1+ for retries. */
     retryAttempt?: number;
   }
 ) {
