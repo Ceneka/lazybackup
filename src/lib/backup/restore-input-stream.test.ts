@@ -11,7 +11,7 @@ import os from 'os';
 import path from 'path';
 import { PassThrough, Readable } from 'stream';
 import { promisify } from 'util';
-import { gzipSync } from 'zlib';
+import { gunzipSync, gzipSync } from 'zlib';
 import { pack } from 'tar-stream';
 import type { StreamChildProcess, StreamSpawn } from '@/lib/ssh/stream-command';
 import { restoreDockerVolume, restoreDockerVolumeLocal } from '@/lib/docker/volumes';
@@ -218,7 +218,9 @@ describe('database restore with a stream input', () => {
     });
     expect(input.opens()).toBe(2);
     expect(spawn.calls.length).toBe(1);
-    expect(spawn.received().equals(Buffer.concat(parts))).toBe(true);
+    const sql = gunzipSync(spawn.received()).toString();
+    expect(sql).toContain('BEGIN;\nSELECT 1;\nSELECT 2;\n');
+    expect(sql.endsWith('\nCOMMIT;\n')).toBe(true);
   });
 
   test('local postgres: a truncated stream never starts the client', async () => {
@@ -233,7 +235,7 @@ describe('database restore with a stream input', () => {
     expect(spawn.calls).toEqual([]);
   });
 
-  test('local postgres: verified stream loads through the status-checked pipeline', async () => {
+  test('local postgres: verified stream loads in one transaction that ends with COMMIT', async () => {
     const sql = gzipSync(Buffer.from('SELECT 1;\n'));
     const input = streamInput([sql]);
     const spawn = recordingSpawn();
@@ -241,9 +243,10 @@ describe('database restore with a stream input', () => {
     expect(input.opens()).toBe(2);
     expect(spawn.calls.length).toBe(1);
     const script = spawn.calls[0]!.args.join(' ');
-    expect(script).toContain('gzip -dc');
-    expect(script).toContain('lazybackup-dbstatus');
-    expect(spawn.received().equals(sql)).toBe(true);
+    expect(script).toContain('psql');
+    const loaded = spawn.received().toString();
+    expect(loaded).toContain('BEGIN;\nSELECT 1;\n');
+    expect(loaded.endsWith('\nCOMMIT;\n')).toBe(true);
   });
 
   test('remote SQLite command gates the rename on the raw size', () => {

@@ -14,7 +14,6 @@ import {
   buildDumpArgs,
   buildDumpToGzipWithStatus,
   buildDumpToStdoutWithStatus,
-  buildMysqlDefinerStripCommand,
   buildMysqlEventsProbeArgv,
   buildMysqlEventsProbeCommand,
   buildMysqlEventsProbeQuery,
@@ -22,15 +21,13 @@ import {
   buildPackDatabaseStreamCommand,
   buildPackSqliteCommand,
   buildPackSqliteStreamCommand,
-  buildPostgresRestoreFilterCommand,
-  buildRestoreDatabaseCommand,
+  buildRestoreDatabaseLoadCommand,
   buildRestoreDatabaseStreamCommand,
   buildRestoreSqliteCommand,
   buildRestoreSqliteStreamCommand,
   buildSqliteVacuumIntoStatement,
   databaseArtifactEngine,
   defaultPortForEngine,
-  MYSQL_DEFINER_STRIP_SED_EXPRESSIONS,
   packDatabaseDumpLocal,
   packDatabaseDumpRemote,
   packSqliteSnapshotLocal,
@@ -218,33 +215,22 @@ describe('database command builders', () => {
     expect(cmd).not.toContain("-h '127.0.0.1'");
   });
 
-  test('restore pipes gunzip into client', () => {
-    const cmd = buildRestoreDatabaseCommand(basePostgres, '/backups/appdb.sql.gz');
-    expect(cmd).toContain('gzip -dc');
+  test('local load command reads plain SQL on stdin and stops at the first error', () => {
+    const cmd = buildRestoreDatabaseLoadCommand(basePostgres);
     expect(cmd).toContain('psql');
-    expect(cmd).toContain('ON_ERROR_STOP');
-    // Newer pg_dump emits a GUC older servers reject; it is filtered in-stream.
-    expect(cmd).toContain('transaction_timeout');
-  });
-
-  test('postgres restore filter drops the PG17 transaction_timeout statement', () => {
-    const filtered = execFileSync('sh', [
-      '-c',
-      `printf '%s\\n' 'SET transaction_timeout = 0;' 'SET client_encoding = UTF8;' 'CREATE TABLE t (id int);' | ${buildPostgresRestoreFilterCommand()}`,
-    ]).toString();
-    expect(filtered).toBe(
-      'SET client_encoding = UTF8;\nCREATE TABLE t (id int);\n'
-    );
+    expect(cmd).toContain('ON_ERROR_STOP=1');
+    // The stream decides when to commit; psql would commit on a cut input.
+    expect(cmd).not.toContain('--single-transaction');
+    expect(cmd).not.toContain('sed ');
   });
 
   test('docker restore uses docker exec -i', () => {
-    const cmd = buildRestoreDatabaseCommand(
+    const cmd = buildRestoreDatabaseLoadCommand(
       {
         ...baseMysql,
         client: 'docker',
         container: 'mysql',
       },
-      '/tmp/shop.sql.gz',
       { passwordFile: '/tmp/pw' }
     );
     expect(cmd).toContain('docker exec -i');
@@ -270,7 +256,7 @@ describe('database command builders', () => {
     };
     const commands = [
       buildPackDatabaseCommand(conn, '/tmp/out/appdb.sql.gz', { passwordFile: '/tmp/pw' }),
-      buildRestoreDatabaseCommand(conn, '/tmp/out/appdb.sql.gz', { passwordFile: '/tmp/pw' }),
+      buildRestoreDatabaseLoadCommand(conn, { passwordFile: '/tmp/pw' }),
       buildDatabaseTestCommand(conn, { passwordFile: '/tmp/pw' }),
     ];
     for (const cmd of commands) {
@@ -360,14 +346,14 @@ describe('streaming database restores', () => {
     expect(pg).toContain('client=$?');
     expect(pg).toContain('[ "$gz" -eq 0 ] && [ "$client" -eq 0 ]');
     expect(pg).toContain('ON_ERROR_STOP=1');
-    expect(pg).toContain('--single-transaction');
-    expect(pg).toContain('transaction_timeout');
+    // COMMIT is the last statement of the stream, never psql's own decision.
+    expect(pg).not.toContain('--single-transaction');
 
     const mysql = buildRestoreDatabaseStreamCommand(baseMysql);
     expect(mysql).toContain('gzip -dc; echo $? > "$status"');
-    expect(mysql).toMatch(/\} \| sed .* \| mysql /);
+    expect(mysql).toMatch(/\} \| mysql /);
+    expect(mysql).not.toContain('sed ');
     expect(mysql).toContain('[ "$gz" -eq 0 ] && [ "$client" -eq 0 ]');
-    expect(mysql).not.toContain('transaction_timeout');
   });
 
   test('docker client restore keeps stdin attached and the password file out of argv', () => {
@@ -421,78 +407,6 @@ function runShellWithInput(
     stderr: String(result.stderr),
   };
 }
-
-describe('postgres restore atomicity', () => {
-  test('native/docker/remote restore command uses ON_ERROR_STOP and --single-transaction', () => {
-    const native = buildRestoreDatabaseCommand(basePostgres, '/backups/appdb.sql.gz');
-    expect(native).toContain('ON_ERROR_STOP=1');
-    expect(native).toContain('--single-transaction');
-    expect(native).toMatch(/gzip -t .* && gzip -dc .* \| psql /);
-
-    const docker = buildRestoreDatabaseCommand(
-      { ...basePostgres, client: 'docker', container: 'postgres_1' },
-      '/tmp/appdb.sql.gz',
-      { passwordFile: '/tmp/pw' }
-    );
-    expect(docker).toContain('--single-transaction');
-    expect(docker).toContain('docker exec -i');
-  });
-
-  test('mysql/mariadb are not wrapped in --single-transaction (they strip DEFINERs instead)', () => {
-    const cmd = buildRestoreDatabaseCommand(baseMysql, '/tmp/shop.sql.gz');
-    expect(cmd).not.toContain('--single-transaction');
-  });
-});
-
-describe('mysql/mariadb DEFINER stripping at restore time', () => {
-  const dumpSample = [
-    '/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER trg BEFORE INSERT ON t FOR EACH ROW SET NEW.v = 1 */;',
-    'CREATE DEFINER=`root`@`localhost` PROCEDURE `p`()',
-    'SELECT 1',
-    '/*!50013 DEFINER=`root`@`%` SQL SECURITY DEFINER */',
-    '/*!50001 VIEW `vw` AS select 1 */;',
-    '/*!50106 CREATE*/ /*!50117 DEFINER=`root`@`localhost`*/ /*!50106 EVENT `ev` ON SCHEDULE EVERY 1 DAY DO DELETE FROM t */;',
-    "INSERT INTO t VALUES ('DEFINER=`not`@`stripped`');",
-  ].join('\n');
-
-  test('restore command pipes gunzip through sed before the client', () => {
-    for (const engine of ['mysql', 'mariadb'] as const) {
-      const cmd = buildRestoreDatabaseCommand({ ...baseMysql, engine }, '/tmp/shop.sql.gz');
-      expect(cmd).toContain('gzip -t');
-      expect(cmd).toMatch(/gzip -dc .* \| sed .* \| (mysql|mariadb) /);
-      expect(cmd).toContain('DEFINER=');
-    }
-  });
-
-  test('sed expressions remove all dump DEFINER forms but keep data literals', () => {
-    const out = execFileSync(
-      'sed',
-      MYSQL_DEFINER_STRIP_SED_EXPRESSIONS.flatMap((expression) => ['-e', expression]),
-      { input: dumpSample, encoding: 'utf8' }
-    );
-
-    expect(out).not.toContain('DEFINER=`root`');
-    expect(out).not.toContain('50017 DEFINER=');
-    expect(out).not.toContain('50013 DEFINER=');
-    expect(out).toContain('TRIGGER trg');
-    expect(out).toContain('PROCEDURE `p`');
-    expect(out).toContain('VIEW `vw`');
-    // MySQL/MariaDB event dumps use /*!50117 DEFINER=...*/; the same filter
-    // strips it while leaving the /*!50106 CREATE*/ and EVENT body intact.
-    expect(out).not.toContain('50117 DEFINER=');
-    expect(out).toContain('50106 CREATE');
-    expect(out).toContain('EVENT `ev`');
-    expect(out).toContain('ON SCHEDULE EVERY 1 DAY');
-    // INSERT data that happens to look like a DEFINER must be left untouched.
-    expect(out).toContain("INSERT INTO t VALUES ('DEFINER=`not`@`stripped`');");
-  });
-
-  test('definer strip command is shell-quotable', () => {
-    const cmd = buildMysqlDefinerStripCommand();
-    expect(cmd.startsWith('sed ')).toBe(true);
-    expect(cmd.match(/-e /g)?.length).toBe(MYSQL_DEFINER_STRIP_SED_EXPRESSIONS.length);
-  });
-});
 
 describe('sqlite snapshot without the sqlite3 CLI', () => {
   test('VACUUM INTO statement escapes single quotes', () => {
@@ -623,7 +537,7 @@ describe('sqlite dump engine', () => {
     const cmd = buildRestoreSqliteCommand('/var/lib/app/data.db', '/tmp/data.sqlite.gz');
     expect(cmd).toContain('gzip -dc');
     expect(cmd).toContain('/var/lib/app/data.db');
-    expect(buildRestoreDatabaseCommand(baseSqlite, '/tmp/data.sqlite.gz')).toContain(
+    expect(buildRestoreDatabaseStreamCommand(baseSqlite)).toContain(
       'gzip -dc'
     );
   });
@@ -650,10 +564,10 @@ describe('sqlite dump engine', () => {
     }
   });
 
-  test('test checks the file and optional sqlite3 SELECT 1', () => {
+  test('test checks the file and reads it without creating it', () => {
     const cmd = buildDatabaseTestCommand(baseSqlite);
-    expect(cmd).toContain('test -r');
-    expect(cmd).toContain('SELECT 1');
+    expect(cmd).toContain('[ ! -r "$db" ]');
+    expect(cmd).toContain('?mode=ro');
   });
 
   test('rejects path traversal', () => {
@@ -667,7 +581,7 @@ describe('sqlite snapshot temp dir', () => {
     expect(cmd).toContain('tdir="${TMPDIR:-/tmp}"');
     expect(cmd).toContain('mktemp "$tdir/lazybackup-sqlite-XXXXXX") || exit 1');
     expect(cmd).not.toContain('mktemp /tmp/lazybackup-sqlite');
-    expect(cmd).toContain(`trap '[ -z "$tmp" ] || rm -f "$tmp"; exit 143' HUP INT TERM`);
+    expect(cmd).toContain(`trap 'clean; exit 143' HUP INT TERM`);
     expect(cmd).toContain('df -Pk "$tdir"');
     expect(cmd).toContain('WARNING: low space for the SQLite snapshot');
     // The check runs before the snapshot is written.

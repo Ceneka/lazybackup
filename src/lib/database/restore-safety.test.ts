@@ -4,9 +4,8 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { PassThrough } from 'stream';
-import { gzipSync } from 'zlib';
+import { gunzipSync, gzipSync } from 'zlib';
 import {
-  buildRestoreDatabaseCommand,
   buildRestoreSqliteCommand,
   restoreDatabaseLocal,
   restoreDatabaseRemote,
@@ -68,29 +67,6 @@ describe('sqlite restore is not atomic today', () => {
     const cmd = buildRestoreSqliteCommand('/var/lib/app/data.db', '/tmp/data.sqlite.gz');
     expect(cmd).toContain('mktemp');
     expect(cmd).toMatch(/mv /);
-  });
-});
-
-describe('non-sqlite restores verify the archive before touching the database', () => {
-  test('postgres restore command checks gzip integrity first', () => {
-    const cmd = buildRestoreDatabaseCommand(postgresConn(), '/tmp/app.sql.gz');
-    expect(cmd).toMatch(/gzip -t/);
-  });
-
-  test('mysql restore command checks gzip integrity first', () => {
-    const cmd = buildRestoreDatabaseCommand(
-      { ...postgresConn(), engine: 'mysql', client: 'native', password: null },
-      '/tmp/app.sql.gz'
-    );
-    expect(cmd).toMatch(/gzip -t/);
-  });
-
-  test('docker-client restore command checks gzip integrity first', () => {
-    const cmd = buildRestoreDatabaseCommand(
-      { ...postgresConn(), client: 'docker', container: 'db' },
-      '/tmp/app.sql.gz'
-    );
-    expect(cmd).toMatch(/gzip -t/);
   });
 });
 
@@ -206,7 +182,7 @@ describe('remote restore exit status', () => {
     }
   });
 
-  test('streams the archive to the remote client instead of copying it', async () => {
+  test('streams the dump to the remote client inside one transaction, without a remote copy', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-db-restore-'));
     const archivePath = path.join(dir, 'app.sql.gz');
     const payload = gzipSync(Buffer.from('SELECT 1;\n'));
@@ -245,7 +221,10 @@ describe('remote restore exit status', () => {
 
       expect(result.stderr).toBe('');
       // The artifact itself is piped, never scp'd into a remote temp dir.
-      expect(received().equals(payload)).toBe(true);
+      const sql = gunzipSync(received()).toString();
+      expect(sql).toMatch(
+        /^SET application_name = 'lazybackup-restore-[0-9a-f]+';\nBEGIN;\nSELECT 1;\n\nCOMMIT;\n$/
+      );
       expect(sshCommands.some((cmd) => cmd.includes('mktemp -d /tmp/lazybackup-db-'))).toBe(
         false
       );

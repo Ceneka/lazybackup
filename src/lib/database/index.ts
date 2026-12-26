@@ -32,6 +32,10 @@ import { Transform, type Writable } from 'stream';
 import { promisify } from 'util';
 import { createGzip } from 'zlib';
 import type { SshSession } from '@/lib/ssh/session';
+import { assertRestorableLocalTarget } from '@/lib/backup/local-paths';
+import { OBJECT_COUNTS_LOG_PREFIX } from './object-counts';
+import { spawnGroup, spawnGroupForStream } from './process-group';
+import { loadSqlDump, type LoadConnection } from './restore-load';
 
 const execFileAsync = promisify(execFile);
 
@@ -155,14 +159,22 @@ export type DumpOptions = {
    * dump that works today.
    */
   includeEvents?: boolean;
+  /**
+   * Oracle `mysqldump` only: add `--set-gtid-purged=OFF`. With GTIDs enabled the
+   * dump would otherwise set `GTID_PURGED`, which its own server refuses on
+   * restore, and hide the restore from the binary log. `mariadb-dump` has no
+   * such option, so the caller checks the client version first.
+   */
+  gtidPurgedOff?: boolean;
 };
 
-function mysqlDumpFlags(includeEvents: boolean): string[] {
+function mysqlDumpFlags(options?: DumpOptions): string[] {
   return [
     '--single-transaction',
     '--routines',
     '--triggers',
-    ...(includeEvents ? ['--events'] : []),
+    ...(options?.includeEvents ? ['--events'] : []),
+    ...(options?.gtidPurgedOff ? ['--set-gtid-purged=OFF'] : []),
   ];
 }
 
@@ -206,7 +218,7 @@ export function buildDumpArgv(conn: DatabaseConnection, options?: DumpOptions): 
     String(port),
     '-u',
     user,
-    ...mysqlDumpFlags(Boolean(options?.includeEvents)),
+    ...mysqlDumpFlags(options),
     db,
   ];
 }
@@ -235,42 +247,8 @@ export function buildDumpArgs(conn: DatabaseConnection, options?: DumpOptions): 
     `-h ${shellSingleQuote(host)}`,
     `-P ${port}`,
     `-u ${shellSingleQuote(user)}`,
-    mysqlDumpFlags(Boolean(options?.includeEvents)).join(' '),
+    mysqlDumpFlags(options).join(' '),
     shellSingleQuote(db),
-  ].join(' ');
-}
-
-/**
- * MySQL/MariaDB dumps carry `DEFINER=`user`@`host`` clauses for triggers,
- * procedures and views. Restoring them as a non-superuser fails with
- * ERROR 1227 even when the user owns the target database, and the client
- * aborts halfway through (partial restore). Strip the clauses on the way
- * into the client so restored objects belong to the restoring user.
- *
- * Covered dump forms:
- *   CREATE DEFINER=`root`@`localhost` PROCEDURE ...
- *   /*!50017 DEFINER=`root`@`localhost`*\/ /*!50003 TRIGGER ...
- *   /*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER *\/
- * The version comment number varies between dump versions, so match any.
- * POSIX BRE keeps this portable to BusyBox sed on Alpine hosts.
- */
-export const MYSQL_DEFINER_STRIP_SED_EXPRESSIONS: readonly string[] = [
-  's#/\\*![0-9][0-9]* DEFINER=`[^`]*`@`[^`]*` *SQL SECURITY DEFINER *\\*/##g',
-  's#/\\*![0-9][0-9]* DEFINER=`[^`]*`@`[^`]*` *\\*/##g',
-  // Plain CREATE/ALTER DEFINER clauses are scoped to lines that start with
-  // CREATE/ALTER so DEFINER-looking text inside INSERT data is left alone.
-  '/^CREATE/s#DEFINER=`[^`]*`@`[^`]*`##g',
-  '/^ALTER/s#DEFINER=`[^`]*`@`[^`]*`##g',
-];
-
-/** `sed -e … | ` stage used between gunzip and the MySQL/MariaDB client. */
-export function buildMysqlDefinerStripCommand(): string {
-  return [
-    'sed',
-    ...MYSQL_DEFINER_STRIP_SED_EXPRESSIONS.flatMap((expression) => [
-      '-e',
-      shellSingleQuote(expression),
-    ]),
   ].join(' ');
 }
 
@@ -364,7 +342,8 @@ function oneLineProbeReason(error: unknown, result?: { code?: number | null; std
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
-    reason = lines[0] ?? `exit ${result.code ?? 'unknown'}`;
+    reason =
+      lines.find((line) => /^ERROR\b/.test(line)) ?? lines[0] ?? `exit ${result.code ?? 'unknown'}`;
   } else if (error instanceof Error) {
     reason = error.message.split(/\r?\n/, 1)[0]?.trim() || error.name || 'probe failed';
   } else {
@@ -486,8 +465,10 @@ export function buildRestoreClientArgs(conn: DatabaseConnection): string {
       `-p ${port}`,
       `-U ${shellSingleQuote(user)}`,
       `-d ${shellSingleQuote(db)}`,
+      // No psqlrc and no command tags. Not --single-transaction: psql would
+      // COMMIT at the end of any input, including one that was cut short.
+      '-X -q',
       '-v ON_ERROR_STOP=1',
-      '--single-transaction',
     ].join(' ');
   }
 
@@ -496,6 +477,12 @@ export function buildRestoreClientArgs(conn: DatabaseConnection): string {
     `-h ${shellSingleQuote(host)}`,
     `-P ${port}`,
     `-u ${shellSingleQuote(user)}`,
+    // The client's own packet limit (16 MiB) must not be smaller than the
+    // server's, which is checked before the load. A silent reconnect would
+    // lose the session settings of the dump.
+    '--max-allowed-packet=1G --skip-reconnect',
+    // The first statement prints the connection id (see restore-load.ts).
+    '--skip-column-names --unbuffered',
     shellSingleQuote(db),
   ].join(' ');
 }
@@ -644,16 +631,14 @@ function buildDumpPart(
 export function buildPackDatabaseCommand(
   conn: DatabaseConnection,
   archiveFilePath: string,
-  options?: { passwordFile?: string; includeEvents?: boolean }
+  options?: { passwordFile?: string } & DumpOptions
 ): string {
   if (conn.engine === 'sqlite') {
     return buildPackSqliteCommand(conn.database, archiveFilePath);
   }
   assertValidDatabaseName(conn.database);
   return buildDumpToGzipWithStatus(
-    `${REMOTE_STANDARD_PATH} ${buildDumpPart(conn, options?.passwordFile, {
-      includeEvents: options?.includeEvents,
-    })}`,
+    `${REMOTE_STANDARD_PATH} ${buildDumpPart(conn, options?.passwordFile, options)}`,
     archiveFilePath
   );
 }
@@ -664,16 +649,14 @@ export function buildPackDatabaseCommand(
  */
 export function buildPackDatabaseStreamCommand(
   conn: DatabaseConnection,
-  options?: { passwordFile?: string; includeEvents?: boolean }
+  options?: { passwordFile?: string } & DumpOptions
 ): string {
   if (conn.engine === 'sqlite') {
     return buildPackSqliteStreamCommand(conn.database);
   }
   assertValidDatabaseName(conn.database);
   return buildDumpToStdoutWithStatus(
-    `${REMOTE_STANDARD_PATH} ${buildDumpPart(conn, options?.passwordFile, {
-      includeEvents: options?.includeEvents,
-    })}`
+    `${REMOTE_STANDARD_PATH} ${buildDumpPart(conn, options?.passwordFile, options)}`
   );
 }
 
@@ -685,15 +668,13 @@ export function buildPackDatabaseStreamCommand(
  */
 export function buildLocalPackDatabaseStreamCommand(
   conn: DatabaseConnection,
-  options?: { passwordFile?: string; includeEvents?: boolean }
+  options?: { passwordFile?: string } & DumpOptions
 ): string {
   if (conn.engine === 'sqlite') {
     return buildPackSqliteStreamCommand(conn.database);
   }
   assertValidDatabaseName(conn.database);
-  const dumpPart = buildDumpPart(conn, options?.passwordFile, {
-    includeEvents: options?.includeEvents,
-  });
+  const dumpPart = buildDumpPart(conn, options?.passwordFile, options);
   return buildDumpToStdoutWithStatus(
     conn.client === 'docker' ? `${REMOTE_STANDARD_PATH} ${dumpPart}` : dumpPart
   );
@@ -727,56 +708,31 @@ function buildRestoreClientPart(conn: DatabaseConnection, passwordFile?: string)
   return clientArgs;
 }
 
-/**
- * `pg_dump` 17+ starts with `SET transaction_timeout = 0;`, a GUC older servers
- * (PG16 and below) reject as unknown. Strip that exact statement while
- * streaming so a new client can produce a dump an older server restores.
- */
-export const POSTGRES_TRANSACTION_TIMEOUT_STRIP_SED_EXPRESSION =
-  '/^SET transaction_timeout = /d';
-
-export function buildPostgresRestoreFilterCommand(): string {
-  return `sed -e ${shellSingleQuote(POSTGRES_TRANSACTION_TIMEOUT_STRIP_SED_EXPRESSION)}`;
+/** psql prints `setval` results; the MySQL client only its connection id. */
+function restoreClientOutput(conn: DatabaseConnection): string {
+  return conn.engine === 'postgres' ? ' >/dev/null' : ' 1>&2';
 }
 
-/** MySQL/MariaDB defuse: strip dumped DEFINER clauses before the client parses them. */
-function restoreStreamPrefix(conn: DatabaseConnection): string {
-  const filters: string[] = [];
-  if (conn.engine === 'postgres') {
-    filters.push(buildPostgresRestoreFilterCommand());
-  }
-  if (conn.engine === 'mysql' || conn.engine === 'mariadb') {
-    filters.push(buildMysqlDefinerStripCommand());
-  }
-  return filters.length > 0 ? `${filters.join(' | ')} | ` : '';
-}
-
-export function buildRestoreDatabaseCommand(
+/** Client that reads plain SQL on stdin (restore on this host). */
+export function buildRestoreDatabaseLoadCommand(
   conn: DatabaseConnection,
-  archiveFilePath: string,
   options?: { passwordFile?: string }
 ): string {
   if (conn.engine === 'sqlite') {
-    return buildRestoreSqliteCommand(conn.database, archiveFilePath);
+    throw new Error('SQLite restores use buildRestoreSqliteCommand');
   }
   assertValidDatabaseName(conn.database);
-  const quotedIn = shellSingleQuote(archiveFilePath);
-  const restorePart = buildRestoreClientPart(conn, options?.passwordFile);
-
-  // Verify the whole archive before the client sees a byte: `gzip -dc | client`
-  // reports only the client's exit status, so a truncated/corrupt dump would
-  // otherwise be restored partially and reported as success.
-  return `${REMOTE_STANDARD_PATH} gzip -t ${quotedIn} && gzip -dc ${quotedIn} | ${restoreStreamPrefix(conn)}${restorePart}`;
+  return `${buildRestoreClientPart(conn, options?.passwordFile)}${restoreClientOutput(conn)}`;
 }
 
 /**
- * Restore from a dump streamed on stdin (no archive file on the target host).
+ * Restore from a gzip stream on stdin (remote host: compressed on the wire, no
+ * archive file there).
  *
  * `gzip -dc | client` reports only the client's status, and a truncated stream
- * can make the MySQL client exit 0 at EOF. Record the decompressor's status in a
- * one-byte temp file and require both stages to succeed, so a partial restore is
- * never reported as success. PostgreSQL additionally rolls back on error
- * (`ON_ERROR_STOP` + `--single-transaction`).
+ * can make the client exit 0 at EOF. Record the decompressor's status in a
+ * one-byte temp file and require both stages to succeed. PostgreSQL cannot
+ * commit a cut stream: the final `COMMIT` is part of the stream itself.
  */
 export function buildRestoreDatabaseStreamCommand(
   conn: DatabaseConnection,
@@ -792,12 +748,90 @@ export function buildRestoreDatabaseStreamCommand(
 
   return [
     'status=$(mktemp /tmp/lazybackup-dbstatus-XXXXXX) || exit 1',
-    `{ ${REMOTE_STANDARD_PATH} gzip -dc; echo $? > "$status"; } | ${restoreStreamPrefix(conn)}${restorePart}`,
+    `{ ${REMOTE_STANDARD_PATH} gzip -dc; echo $? > "$status"; } | ${restorePart}${restoreClientOutput(conn)}`,
     'client=$?',
     'gz=$(cat "$status" 2>/dev/null || echo 1)',
     'rm -f "$status"',
     '[ "$gz" -eq 0 ] && [ "$client" -eq 0 ]',
   ].join('; ');
+}
+
+/**
+ * Run one or more statements with the backup's own client and print bare rows
+ * (`|` or tab separated). Used by the dump probe and the restore checks.
+ */
+export function buildClientQueryCommand(
+  conn: DatabaseConnection,
+  sql: string,
+  options?: { passwordFile?: string }
+): string {
+  assertValidDatabaseName(conn.database);
+  const connect = [
+    `-h ${shellSingleQuote(effectiveHost(conn))}`,
+    conn.engine === 'postgres' ? `-p ${resolveDbPort(conn)}` : `-P ${resolveDbPort(conn)}`,
+    conn.engine === 'postgres'
+      ? `-U ${shellSingleQuote(conn.user)} -d ${shellSingleQuote(conn.database)}`
+      : `-u ${shellSingleQuote(conn.user)}`,
+  ].join(' ');
+  const args =
+    conn.engine === 'postgres'
+      ? `${connect} -X -q -tA -v ON_ERROR_STOP=1 -c ${shellSingleQuote(sql)}`
+      : `${connect} -N -B -e ${shellSingleQuote(sql)} ${shellSingleQuote(conn.database)}`;
+  return buildClientInvocation(conn, clientBinary(conn.engine), args, options?.passwordFile);
+}
+
+/** `mysqldump --version` with the same binary the dump uses. */
+export function buildDumpClientVersionCommand(conn: DatabaseConnection): string {
+  return buildClientInvocation(conn, dumpBinary(conn.engine), '--version');
+}
+
+function buildClientInvocation(
+  conn: DatabaseConnection,
+  binary: string,
+  args: string,
+  passwordFile?: string
+): string {
+  if (conn.client === 'docker') {
+    const container = shellSingleQuote(requireContainer(conn));
+    return passwordFile
+      ? `${dockerPasswordPrefix(conn.engine, passwordFile)} docker exec ${dockerPasswordEnvFlag(conn.engine)} ${container} ${binary} ${args}`
+      : `docker exec ${container} ${binary} ${args}`;
+  }
+  if (!passwordFile) return `${binary} ${args}`;
+  return conn.engine === 'postgres'
+    ? `${nativePasswordPrefix(conn, passwordFile)} ${binary} ${args}`
+    : `${binary} --defaults-extra-file=${shellSingleQuote(passwordFile)} ${args}`;
+}
+
+export type DatabaseCommandResult = { stdout: string; stderr: string; code: number };
+
+/** Runs a command built for `conn` next to its client, with a password file. */
+export type DatabaseCommandRunner = (
+  build: (passwordFile: string) => string,
+  signal?: AbortSignal
+) => Promise<DatabaseCommandResult>;
+
+export function localDatabaseRunner(conn: DatabaseConnection): DatabaseCommandRunner {
+  return (build, signal) =>
+    withLocalPasswordFile(conn, (passwordFile) =>
+      runArgv(['/bin/sh', '-c', build(passwordFile)], { ...process.env }, undefined, signal)
+    );
+}
+
+export function remoteDatabaseRunner(
+  ssh: SshSession,
+  conn: DatabaseConnection
+): DatabaseCommandRunner {
+  return (build, signal) =>
+    withRemotePasswordFile(ssh, conn, async (passwordFile) => {
+      const result = await ssh.execCommand(build(passwordFile), signal ? { signal } : undefined);
+      return {
+        stdout: result.stdout ?? '',
+        stderr: result.stderr ?? '',
+        // An unknown exit status is not proof of success.
+        code: result.signal ? 1 : (result.code ?? 1),
+      };
+    });
 }
 
 export function buildDatabaseTestCommand(
@@ -897,19 +931,71 @@ function sqliteSnapshotSpaceCheck(quotedDb: string): string {
 function buildPackSqliteScript(dbPath: string, redirect: string): string {
   assertValidSqlitePath(dbPath);
   const quotedDb = shellSingleQuote(dbPath.trim());
+  const countsSql = `SELECT '${OBJECT_COUNTS_LOG_PREFIX} tables=' || total(type = 'table' AND name NOT LIKE 'sqlite_%') || ' views=' || total(type = 'view') || ' routines=0 triggers=' || total(type = 'trigger') || ' events=0' FROM sqlite_master`
+    .replace(/total\((.*?)\) \|\|/g, 'CAST(total($1) AS INTEGER) ||');
   return [
     REMOTE_STANDARD_PATH,
+    `db=${quotedDb}`,
+    `ro=${shellSingleQuote(sqliteFileUri(dbPath, 'ro'))}`,
+    `rw=${shellSingleQuote(sqliteFileUri(dbPath, 'rw'))}`,
+    SQLITE_SOURCE_CHECK,
     'tdir="${TMPDIR:-/tmp}" tmp=',
-    `; trap '[ -z "$tmp" ] || rm -f "$tmp"; exit 143' HUP INT TERM`,
-    `; ${sqliteSnapshotSpaceCheck(quotedDb)}`,
-    '; tmp=$(mktemp "$tdir/lazybackup-sqlite-XXXXXX") || exit 1',
-    `; if command -v sqlite3 >/dev/null 2>&1; then sqlite3 ${quotedDb} ".backup $tmp"; else echo ${shellSingleQuote(
+    'clean() { [ -z "$tmp" ] || rm -f "$tmp" "$tmp-journal" "$tmp-wal" "$tmp-shm"; }',
+    `trap 'clean; exit 143' HUP INT TERM`,
+    sqliteSnapshotSpaceCheck(quotedDb),
+    'tmp=$(mktemp "$tdir/lazybackup-sqlite-XXXXXX") || exit 1',
+    // Every attempt names the source as a URI with mode=ro/rw: the CLI would
+    // otherwise create a database that is not there. mode=rw is only the last
+    // resort, for a file whose rollback journal must be replayed first.
+    `sq() { u=$1; shift; "$@" -batch -cmd '.timeout 5000' "$u" "$sql"; }`,
+    'try() { : > "$tmp"; rm -f "$tmp-journal"; err=$(sq "$@" 2>&1) && [ -s "$tmp" ]; }',
+    'snapshot() {',
+    `  mode=$(sql='PRAGMA journal_mode;'; sq "$ro" sqlite3 2>/dev/null)`,
+    `  copy=".backup '$tmp'" vacuum="VACUUM INTO '$tmp'"`,
+    // .backup starts over whenever another process commits, so it may never end
+    // on a busy database; VACUUM INTO reads one snapshot. Without WAL that
+    // snapshot blocks writers, so a quiet .backup gets the first five minutes.
+    '  if [ "$mode" != wal ] && command -v timeout >/dev/null 2>&1; then',
+    '    sql=$copy; try "$ro" timeout 300 sqlite3 && return 0',
+    '  fi',
+    '  sql=$vacuum; if try "$ro" sqlite3; then',
+    // VACUUM INTO drops the persistent WAL setting of the source.
+    `    [ "$mode" != wal ] || sqlite3 -batch "$tmp" 'PRAGMA journal_mode=WAL;' >/dev/null 2>&1`,
+    '    return 0',
+    '  fi',
+    '  echo "NOTE: VACUUM INTO is not possible for this database ($err); using the slower .backup" >&2',
+    '  sql=$copy; try "$ro" sqlite3 || try "$rw" sqlite3 || { echo "$err" >&2; return 1; }',
+    '}',
+    'if command -v sqlite3 >/dev/null 2>&1; then',
+    `  snapshot && { sql=${shellSingleQuote(countsSql)}; counts=$(sq "$tmp" sqlite3) && echo "$counts" >&2; case $counts in *tables=0\\ *) echo ${shellSingleQuote(SQLITE_NO_TABLES_WARNING)} >&2 ;; esac; true; }`,
+    'else',
+    `  echo ${shellSingleQuote(
       'WARNING: sqlite3 is not installed on the source host; falling back to cp of the live SQLite file. The backup can be inconsistent if the database is being written. Install sqlite3 for a consistent snapshot.'
-    )} >&2; cp ${quotedDb} "$tmp"; fi`,
-    `&& gzip -c "$tmp"${redirect}`,
-    '; ec=$?; rm -f "$tmp"; exit $ec',
-  ].join(' ');
+    )} >&2; cp "$db" "$tmp"`,
+    `fi && gzip -c "$tmp"${redirect}`,
+    'ec=$?; clean; exit $ec',
+  ].join('\n');
 }
+
+const SQLITE_NO_TABLES_WARNING =
+  'WARNING: the SQLite database has no tables; this backup holds no data.';
+
+/** `file:` URI for the sqlite3 CLI. `mode=ro|rw` never creates the file. */
+function sqliteFileUri(dbPath: string, mode: 'ro' | 'rw'): string {
+  const encoded = encodeURI(dbPath.trim().replace(/^\/+/, '/'))
+    .replace(/\?/g, '%3F')
+    .replace(/#/g, '%23')
+    .replace(/'/g, '%27');
+  return `file:${encoded}?mode=${mode}`;
+}
+
+/** A missing or zero-length source must fail: SQLite opens both as an empty database. */
+const SQLITE_SOURCE_CHECK = [
+  'if [ ! -e "$db" ]; then echo "SQLite database not found: $db (is its disk mounted, or was the file moved?)" >&2; exit 1; fi',
+  'if [ ! -f "$db" ]; then echo "SQLite database is not a regular file: $db" >&2; exit 1; fi',
+  'if [ ! -r "$db" ]; then echo "SQLite database is not readable by this user: $db" >&2; exit 1; fi',
+  'if [ ! -s "$db" ]; then echo "SQLite database is empty (0 bytes): $db (did the application lose or move its data?)" >&2; exit 1; fi',
+].join('\n');
 
 /** Copy or sqlite3 .backup, then gzip to .sqlite.gz. Native only. */
 export function buildPackSqliteCommand(dbPath: string, archiveFilePath: string): string {
@@ -1046,6 +1132,25 @@ function commandFailureMessage(stdout: string, stderr: string, code: number): st
   return reason.length > 200 ? `${reason.slice(0, 199)}…` : reason;
 }
 
+/** Missing or empty source: no fallback may turn it into an empty backup. */
+export class SqliteSourceError extends Error {}
+
+async function assertSqliteSource(source: string): Promise<void> {
+  const stat = await fs.stat(source).catch((error: NodeJS.ErrnoException) => {
+    throw new SqliteSourceError(
+      `SQLite database ${error.code === 'ENOENT' ? 'not found' : `not accessible (${error.code})`}: ${source} (is its disk mounted, or was the file moved?)`
+    );
+  });
+  if (!stat.isFile()) {
+    throw new SqliteSourceError(`SQLite database is not a regular file: ${source}`);
+  }
+  if (stat.size === 0) {
+    throw new SqliteSourceError(
+      `SQLite database is empty (0 bytes): ${source} (did the application lose or move its data?)`
+    );
+  }
+}
+
 /**
  * Write a transactionally consistent copy of a live SQLite database using
  * Bun's bundled SQLite in a short-lived `bun -e` process (`VACUUM INTO`).
@@ -1061,12 +1166,17 @@ export async function snapshotSqliteLocal(
     throw new BunRuntimeUnavailableError();
   }
   const source = dbPath.trim();
+  await assertSqliteSource(source);
   const script = `
 import { Database } from 'bun:sqlite';
 const db = new Database(process.env.LAZYBACKUP_SQLITE_SOURCE, { readonly: true });
 try {
   db.run('PRAGMA busy_timeout = 5000');
   db.run(process.env.LAZYBACKUP_SQLITE_VACUUM_SQL);
+  const n = (where) => db.query('SELECT count(*) AS n FROM sqlite_master WHERE ' + where).get().n;
+  const tables = n("type = 'table' AND name NOT LIKE 'sqlite_%'");
+  if (tables === 0) console.error('${SQLITE_NO_TABLES_WARNING}');
+  console.error('${OBJECT_COUNTS_LOG_PREFIX} tables=' + tables + ' views=' + n("type = 'view'") + ' routines=0 triggers=' + n("type = 'trigger'") + ' events=0');
 } finally {
   db.close();
 }
@@ -1136,19 +1246,7 @@ function buildRestoreSqliteScript(
   ) {
     throw new Error(`Invalid expected SQLite restore size: ${expectedRawBytes}`);
   }
-  const target = dbPath.trim();
-  const quotedDb = shellSingleQuote(target);
   const sourceArg = source ? ` ${source}` : '';
-  const tempTemplate = shellSingleQuote(`${target}.restore-XXXXXX`);
-  // A replaced database must not inherit rollback/WAL sidecars from the old
-  // file: SQLite would replay frames that belong to the previous database into
-  // the restored one.
-  const staleSidecars = ['-wal', '-shm', '-journal']
-    .map((suffix) => shellSingleQuote(`${target}${suffix}`))
-    .join(' ');
-  // Decompress next to the target and rename only on success. Writing the
-  // archive straight over the live file truncates it even when gzip fails
-  // halfway, destroying the database the restore was supposed to fix.
   // A single-pass stream restore also requires the decompressed size to match
   // the manifest's raw size before the rename: the deduplicated stream holds
   // its last chunk back until every check passed, so a failed stream that
@@ -1158,14 +1256,42 @@ function buildRestoreSqliteScript(
       ? ` && { sz=$(wc -c < "$tmp" | tr -d ' \t'); [ "$sz" = "${expectedRawBytes}" ] || { echo "lazybackup: restored SQLite stream is incomplete ($sz of ${expectedRawBytes} bytes)" >&2; false; }; }`
       : '';
   return [
-    `${REMOTE_STANDARD_PATH} mkdir -p "$(dirname -- ${quotedDb})"`,
+    REMOTE_STANDARD_PATH,
+    `link=${shellSingleQuote(dbPath.trim())}`,
+    'target=$link',
+    // Replace the file behind a symbolic link, not the link.
+    'if [ -L "$link" ]; then target=$(readlink -f "$link") && [ -n "$target" ] || { echo "Cannot resolve the symbolic link $link" >&2; exit 1; }; fi',
+    'mkdir -p "$(dirname -- "$target")" || exit 1',
     // A killed restore (cancel) must not leave the database-sized temp file
     // next to the target.
-    `&& tmp= && trap '[ -z "$tmp" ] || rm -f "$tmp"; exit 143' HUP INT TERM`,
-    `&& tmp=$(mktemp ${tempTemplate})`,
-    `&& { gzip -dc${sourceArg} > "$tmp"${sizeGate} && mv -f "$tmp" ${quotedDb} && rm -f ${staleSidecars}; ec=$?`,
-    `; [ "$ec" -eq 0 ] || rm -f "$tmp"; exit "$ec"; }`,
-  ].join(' ');
+    'tmp=',
+    `trap '[ -z "$tmp" ] || rm -f "$tmp"; exit 143' HUP INT TERM`,
+    'tmp=$(mktemp "$target.restore-XXXXXX") || exit 1',
+    // mktemp makes a 0600 file of the restoring user (often root): give it the
+    // owner and mode of the file it replaces, or the owner of the directory.
+    'owner_of() { stat -c %u:%g "$1" 2>/dev/null || stat -f %u:%g "$1" 2>/dev/null; }',
+    'keep_owner() {',
+    '  if [ -e "$target" ]; then ref=$target; else ref=$(dirname -- "$target"); fi',
+    '  own=$(owner_of "$ref")',
+    '  if [ -n "$own" ] && [ "$own" != "$(owner_of "$tmp")" ] && ! chown "$own" "$tmp" 2>/dev/null; then',
+    '    chgrp "${own#*:}" "$tmp" 2>/dev/null',
+    '    [ "$ref" != "$target" ] || echo "WARNING: could not give the restored database its previous owner ($own); the application may not be able to open $target" >&2',
+    '  fi',
+    '  if [ "$ref" = "$target" ]; then',
+    '    mode=$(stat -c %a "$ref" 2>/dev/null || stat -f %Lp "$ref" 2>/dev/null); [ -z "$mode" ] || chmod "$mode" "$tmp"',
+    '  fi',
+    '  true',
+    '}',
+    // Decompress next to the target and rename only on success. Writing the
+    // archive straight over the live file truncates it even when gzip fails
+    // halfway, destroying the database the restore was supposed to fix.
+    // A replaced database must not inherit rollback/WAL sidecars from the old
+    // file: SQLite would replay frames that belong to the previous database.
+    `gzip -dc${sourceArg} > "$tmp"${sizeGate} && keep_owner && mv -f "$tmp" "$target" && rm -f "$target-wal" "$target-shm" "$target-journal"`,
+    'ec=$?',
+    '[ "$ec" -eq 0 ] || rm -f "$tmp"',
+    'exit "$ec"',
+  ].join('\n');
 }
 
 export function buildRestoreSqliteCommand(dbPath: string, archiveFilePath: string): string {
@@ -1185,12 +1311,14 @@ export function buildRestoreSqliteStreamCommand(
 
 export function buildSqliteTestCommand(dbPath: string): string {
   assertValidSqlitePath(dbPath);
-  const quotedDb = shellSingleQuote(dbPath.trim());
   return [
     REMOTE_STANDARD_PATH,
-    `test -r ${quotedDb}`,
-    `&& if command -v sqlite3 >/dev/null 2>&1; then sqlite3 ${quotedDb} 'SELECT 1'; fi`,
-  ].join(' ');
+    `db=${shellSingleQuote(dbPath.trim())}`,
+    SQLITE_SOURCE_CHECK,
+    `if command -v sqlite3 >/dev/null 2>&1; then sqlite3 -batch -cmd '.timeout 5000' ${shellSingleQuote(
+      sqliteFileUri(dbPath, 'ro')
+    )} 'SELECT count(*) FROM sqlite_master'; fi`,
+  ].join('\n');
 }
 
 export function connectionFromConfig(config: {
@@ -1435,9 +1563,9 @@ async function runArgv(
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   const [bin, ...args] = argv;
   signal?.throwIfAborted();
-  const child = spawn(bin, args, {
+  const child = spawnGroup(bin!, args, {
     env,
-    ...(signal ? { signal } : {}),
+    signal,
     stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
   if (stdin && child.stdin) {
@@ -1445,6 +1573,7 @@ async function runArgv(
   }
   const std = collectStd(child);
   const code = await waitChild(child);
+  signal?.throwIfAborted();
   return { stdout: std.stdout, stderr: std.stderr, code };
 }
 
@@ -1482,6 +1611,7 @@ export async function packDatabaseDumpLocal(
     signal?: AbortSignal;
     archiveName?: string;
     includeEvents?: boolean;
+    gtidPurgedOff?: boolean;
   }
 ): Promise<PackDatabaseResult> {
   const tmpDir = options?.outputPath
@@ -1502,7 +1632,12 @@ export async function packDatabaseDumpLocal(
             archiveName: options?.archiveName,
           });
         } catch (snapshotError) {
-          if (snapshotError instanceof ArchiveSelfTestError) throw snapshotError;
+          if (
+            snapshotError instanceof ArchiveSelfTestError ||
+            snapshotError instanceof SqliteSourceError
+          ) {
+            throw snapshotError;
+          }
           // Non-Bun runtime (or an SQLite too old for VACUUM INTO): the shell
           // command warns and copies the live file. Keep that warning in the
           // dump stderr so it reaches the backup log, and say why.
@@ -1523,6 +1658,7 @@ export async function packDatabaseDumpLocal(
         const cmd = buildPackDatabaseCommand(conn, archivePath, {
           passwordFile,
           includeEvents: options?.includeEvents,
+          gtidPurgedOff: options?.gtidPurgedOff,
         });
         return runArgv(
           ['/bin/sh', '-c', cmd],
@@ -1533,7 +1669,7 @@ export async function packDatabaseDumpLocal(
       });
     } else {
       result = await pipeDumpToGzip(
-        buildDumpArgv(conn, { includeEvents: options?.includeEvents }),
+        buildDumpArgv(conn, options),
         archivePath,
         localPasswordEnv(conn),
         options?.signal,
@@ -1602,6 +1738,7 @@ export async function packDatabaseDumpRemote(options: {
   archiveName?: string;
   /** MySQL/MariaDB: add --events after a successful SHOW EVENTS probe. */
   includeEvents?: boolean;
+  gtidPurgedOff?: boolean;
 }): Promise<StreamedDatabaseArchive> {
   const { ssh, conn, outputPath, target } = options;
   try {
@@ -1621,6 +1758,7 @@ export async function packDatabaseDumpRemote(options: {
             const remoteCommand = buildPackDatabaseStreamCommand(conn, {
               passwordFile,
               includeEvents: options.includeEvents,
+              gtidPurgedOff: options.gtidPurgedOff,
             });
             return streamRemoteCommandToFile({
               ...target,
@@ -1696,6 +1834,7 @@ export async function streamDatabaseDumpLocal(
     sqlite3Available?: () => Promise<boolean>;
     /** MySQL/MariaDB: add --events after a successful SHOW EVENTS probe. */
     includeEvents?: boolean;
+    gtidPurgedOff?: boolean;
   }
 ): Promise<StreamedDatabaseDump> {
   const archiveName = options.archiveName ?? archiveFileNameForDatabase(conn.database, conn.engine);
@@ -1727,6 +1866,7 @@ export async function streamDatabaseDumpLocal(
           if (
             snapshotError instanceof ArchiveSelfTestError ||
             snapshotError instanceof SqliteStreamWriteError ||
+            snapshotError instanceof SqliteSourceError ||
             options.signal?.aborted
           ) {
             throw snapshotError;
@@ -1746,6 +1886,7 @@ export async function streamDatabaseDumpLocal(
           buildLocalPackDatabaseStreamCommand(conn, {
             passwordFile,
             includeEvents: options.includeEvents,
+            gtidPurgedOff: options.gtidPurgedOff,
           })
         )
       );
@@ -1816,6 +1957,7 @@ export async function streamDatabaseDumpRemote(options: {
   archiveName?: string;
   /** MySQL/MariaDB: add --events after a successful SHOW EVENTS probe. */
   includeEvents?: boolean;
+  gtidPurgedOff?: boolean;
   /** Test seam: wraps the remote password file handling. */
   withPasswordFile?: <T>(fn: (passwordFile: string) => Promise<T>) => Promise<T>;
 }): Promise<StreamedDatabaseDump> {
@@ -1843,6 +1985,7 @@ export async function streamDatabaseDumpRemote(options: {
               buildPackDatabaseStreamCommand(conn, {
                 passwordFile,
                 includeEvents: options.includeEvents,
+              gtidPurgedOff: options.gtidPurgedOff,
               })
             )
           );
@@ -1858,111 +2001,102 @@ export async function streamDatabaseDumpRemote(options: {
   }
 }
 
+type DatabaseRestoreOptions = {
+  signal?: AbortSignal;
+  spawnImpl?: StreamSpawn;
+  /** What state the target is in after a failed or cancelled load. */
+  onLog?: (line: string) => void;
+};
+
+/**
+ * Restore into a database reachable from this host. PostgreSQL/MySQL/MariaDB go
+ * through {@link loadSqlDump}; SQLite writes a temp file next to the target.
+ */
 export async function restoreDatabaseLocal(
   conn: DatabaseConnection,
   input: RestoreArtifactInput,
-  options?: { signal?: AbortSignal; spawnImpl?: StreamSpawn }
-): Promise<{ stdout: string; stderr: string }> {
-  options?.signal?.throwIfAborted();
-  if (input.kind === 'stream') {
-    return restoreDatabaseLocalFromStream(conn, input, options);
-  }
-  const archiveFilePath = input.path;
-  if (conn.engine === 'sqlite') {
-    const cmd = buildRestoreDatabaseCommand(conn, archiveFilePath);
-    const result = await runArgv(
-      ['/bin/sh', '-c', cmd],
-      { ...process.env },
-      undefined,
-      options?.signal
-    );
-    if (result.code !== 0) {
-      throw new Error(
-        `Failed to restore database ${conn.database}: ${(result.stderr || result.stdout).trim()}`
-      );
-    }
-    return { stdout: result.stdout, stderr: result.stderr };
-  }
-  if (conn.client === 'docker') {
-    const result = await withLocalPasswordFile(conn, async (passwordFile) => {
-      const cmd = buildRestoreDatabaseCommand(conn, archiveFilePath, { passwordFile });
-      return runArgv(['/bin/sh', '-c', cmd], { ...process.env }, undefined, options?.signal);
-    });
-    if (result.code !== 0) {
-      throw new Error(
-        `Failed to restore database ${conn.database}: ${(result.stderr || result.stdout).trim()}`
-      );
-    }
-    return { stdout: result.stdout, stderr: result.stderr };
-  }
-
-  // Native restore runs the same verified pipeline as remote/docker restores:
-  // gzip integrity check, MySQL/MariaDB DEFINER stripping, and
-  // ON_ERROR_STOP + --single-transaction for PostgreSQL. Passwords still come
-  // from the environment (PGPASSWORD / MYSQL_PWD), never argv.
-  const result = await runArgv(
-    ['/bin/sh', '-c', buildRestoreDatabaseCommand(conn, archiveFilePath)],
-    localPasswordEnv(conn),
-    undefined,
-    options?.signal
-  );
-  if (result.code !== 0) {
-    throw new Error(
-      `Failed to restore database ${conn.database}: ${(result.stderr || result.stdout).trim()}`
-    );
-  }
-  return { stdout: result.stdout, stderr: result.stderr };
-}
-
-/**
- * Local restore from a reopenable stream (deduplicated artifact, no staged
- * archive). Non-SQLite: one full gunzip verification pass, then the load pass
- * through the same status-checked pipeline as remote restores (password via a
- * 0600 file). SQLite: one pass into the temp file next to the target, renamed
- * only when the decompressed size matches the manifest's raw size.
- */
-async function restoreDatabaseLocalFromStream(
-  conn: DatabaseConnection,
-  input: RestoreArtifactStreamInput,
-  options?: { signal?: AbortSignal; spawnImpl?: StreamSpawn }
+  options?: DatabaseRestoreOptions
 ): Promise<{ stdout: string; stderr: string }> {
   const signal = options?.signal;
+  signal?.throwIfAborted();
+  const spawnImpl = options?.spawnImpl ?? spawnGroupForStream;
   try {
-    if (conn.engine === 'sqlite' && input.rawSize == null) {
-      // No commit gate available: verify the whole stream first.
-      await verifyGzipStreamInput(input, signal);
-    } else if (conn.engine !== 'sqlite') {
-      await verifyGzipStreamInput(input, signal);
+    if (conn.engine === 'sqlite') {
+      return await restoreSqliteLocal(conn, input, { ...options, spawnImpl });
     }
-    signal?.throwIfAborted();
-    const run = (command: string) =>
-      streamFileToCommandInput({
-        argv: ['/bin/sh', '-c', command],
-        ...restoreInputStreamOptions(input, signal),
+    const run = localDatabaseRunner(conn);
+    const loaded = await withLocalPasswordFile(conn, (passwordFile) =>
+      loadSqlDump({
+        conn: { engine: conn.engine as LoadConnection['engine'], database: conn.database },
+        input,
+        compress: false,
         signal,
-        spawnImpl: options?.spawnImpl,
-        label: 'Database restore',
-        // SQLite: closing stdin is enough (the size gate refuses the rename and
-        // the script removes its temp file); killing could race the cleanup.
-        keepRunningOnInputError: conn.engine === 'sqlite',
-      });
-    const streamed =
-      conn.engine === 'sqlite'
-        ? await run(
-            buildRestoreDatabaseStreamCommand(conn, { expectedRawBytes: input.rawSize })
-          )
-        : await withLocalPasswordFile(conn, (passwordFile) =>
-            run(buildRestoreDatabaseStreamCommand(conn, { passwordFile }))
-          );
-    return { stdout: '', stderr: streamed.stderr };
+        onLog: options?.onLog,
+        query: (sql, querySignal) =>
+          run((file) => buildClientQueryCommand(conn, sql, { passwordFile: file }), querySignal),
+        load: (sql, label) =>
+          streamFileToCommandInput({
+            argv: ['/bin/sh', '-c', buildRestoreDatabaseLoadCommand(conn, { passwordFile })],
+            inputStream: sql,
+            inputLabel: label,
+            signal,
+            spawnImpl,
+            label: 'Database restore',
+          }),
+      })
+    );
+    return { stdout: '', stderr: loaded.stderr };
   } catch (error) {
-    if (signal?.aborted) throw error;
+    signal?.throwIfAborted();
     throw new Error(
       `Failed to restore database ${conn.database}: ${
         error instanceof Error ? error.message : 'Command failed'
       }`
     );
   }
+}
+
+async function restoreSqliteLocal(
+  conn: DatabaseConnection,
+  input: RestoreArtifactInput,
+  options: DatabaseRestoreOptions
+): Promise<{ stdout: string; stderr: string }> {
+  const signal = options.signal;
+  // The restore follows a symbolic link: the file behind it must be an allowed
+  // target too.
+  const real = await fs.realpath(conn.database.trim()).catch(() => null);
+  if (real && real !== path.resolve(conn.database.trim())) assertRestorableLocalTarget(real);
+  if (input.kind === 'file') {
+    const result = await runArgv(
+      ['/bin/sh', '-c', buildRestoreSqliteCommand(conn.database, input.path)],
+      { ...process.env },
+      undefined,
+      signal
+    );
+    if (result.code !== 0) {
+      throw new Error((result.stderr || result.stdout).trim() || `exit ${result.code}`);
+    }
+    return { stdout: result.stdout, stderr: result.stderr };
+  }
+  // One pass, renamed only when the decompressed size matches the manifest;
+  // without that size verify the whole stream first.
+  if (input.rawSize == null) await verifyGzipStreamInput(input, signal);
+  signal?.throwIfAborted();
+  const streamed = await streamFileToCommandInput({
+    argv: [
+      '/bin/sh',
+      '-c',
+      buildRestoreSqliteStreamCommand(conn.database, { expectedRawBytes: input.rawSize }),
+    ],
+    ...restoreInputStreamOptions(input, signal),
+    signal,
+    spawnImpl: options.spawnImpl,
+    label: 'Database restore',
+    // Closing stdin is enough (the size gate refuses the rename and the script
+    // removes its temp file); killing could race the cleanup.
+    keepRunningOnInputError: true,
+  });
+  return { stdout: '', stderr: streamed.stderr };
 }
 
 /**
@@ -1988,80 +2122,61 @@ async function verifyGzipStreamInput(
 }
 
 /**
- * Fail early when a local dump is not a complete gzip. `gzip` is already a
- * dependency of local database restores; if the binary is missing, skip the
- * pre-check (the streamed remote command still propagates decompressor errors).
- */
-async function assertLocalGzipArchive(
-  filePath: string,
-  signal?: AbortSignal
-): Promise<void> {
-  signal?.throwIfAborted();
-  try {
-    await execFileAsync('gzip', ['-t', filePath], signal ? { signal } : undefined);
-  } catch (error) {
-    signal?.throwIfAborted();
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw new Error('archive failed the gzip integrity check');
-  }
-  signal?.throwIfAborted();
-}
-
-/**
- * Restore a database on a remote host by streaming a local artifact into the
+ * Restore a database on a remote host by streaming the filtered dump into the
  * client's stdin over SSH. The dump is never copied to a remote temp directory;
  * the remote exit code covers both decompression and the SQL client.
  *
- * Non-SQLite dumps are verified with a local `gzip -t` first: stdin cannot be
- * rewound, and a truncated dump could otherwise be partially applied (MySQL has
- * no enclosing transaction) before the remote check reports the failure.
  * SQLite decompresses into a temp file next to the target and only renames it on
- * success, so it is atomic without the pre-check.
+ * success, so it is atomic without a verification pass.
  */
-export async function restoreDatabaseRemote(options: {
-  ssh: SshSession;
-  conn: DatabaseConnection;
-  /** Local dump file, or a reopenable stream (verify pass, then load pass). */
-  input: RestoreArtifactInput;
-  target: SshCommandTarget;
-  signal?: AbortSignal;
-  spawnImpl?: StreamSpawn;
-}): Promise<{ stderr: string }> {
-  const { ssh, conn, input, target } = options;
+export async function restoreDatabaseRemote(
+  options: DatabaseRestoreOptions & {
+    ssh: SshSession;
+    conn: DatabaseConnection;
+    /** Local dump file, or a reopenable stream (verify pass, then load pass). */
+    input: RestoreArtifactInput;
+    target: SshCommandTarget;
+  }
+): Promise<{ stderr: string }> {
+  const { ssh, conn, input, target, signal } = options;
   try {
-    options.signal?.throwIfAborted();
-    if (input.kind === 'file') {
-      if (conn.engine !== 'sqlite') {
-        await assertLocalGzipArchive(input.path, options.signal);
-        options.signal?.throwIfAborted();
+    signal?.throwIfAborted();
+    if (conn.engine === 'sqlite') {
+      const expectedRawBytes = input.kind === 'stream' ? input.rawSize : null;
+      if (input.kind === 'stream' && input.rawSize == null) {
+        await verifyGzipStreamInput(input, signal);
       }
-    } else if (conn.engine !== 'sqlite' || input.rawSize == null) {
-      await verifyGzipStreamInput(input, options.signal);
+      const streamed = await streamFileToRemoteCommand({
+        ...target,
+        remoteCommand: buildRestoreDatabaseStreamCommand(conn, { expectedRawBytes }),
+        ...restoreInputStreamOptions(input, signal),
+        signal,
+        spawnImpl: options.spawnImpl,
+        keepRunningOnInputError: input.kind === 'stream',
+      });
+      return { stderr: streamed.stderr };
     }
-    const expectedRawBytes = input.kind === 'stream' ? input.rawSize : null;
-    const streamed =
-      conn.engine === 'sqlite'
-        ? await streamFileToRemoteCommand({
+    const run = remoteDatabaseRunner(ssh, conn);
+    return await loadSqlDump({
+      conn: { engine: conn.engine as LoadConnection['engine'], database: conn.database },
+      input,
+      compress: true,
+      signal,
+      onLog: options.onLog,
+      query: (sql, querySignal) =>
+        run((file) => buildClientQueryCommand(conn, sql, { passwordFile: file }), querySignal),
+      load: (sql, label) =>
+        withRemotePasswordFile(ssh, conn, (passwordFile) =>
+          streamFileToRemoteCommand({
             ...target,
-            remoteCommand: buildRestoreDatabaseStreamCommand(conn, { expectedRawBytes }),
-            ...restoreInputStreamOptions(input, options.signal),
-            signal: options.signal,
+            remoteCommand: buildRestoreDatabaseStreamCommand(conn, { passwordFile }),
+            inputStream: sql,
+            inputLabel: label,
+            signal,
             spawnImpl: options.spawnImpl,
-            keepRunningOnInputError: input.kind === 'stream',
           })
-        : await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
-            const remoteCommand = buildRestoreDatabaseStreamCommand(conn, {
-              passwordFile,
-            });
-            return streamFileToRemoteCommand({
-              ...target,
-              remoteCommand,
-              ...restoreInputStreamOptions(input, options.signal),
-              signal: options.signal,
-              spawnImpl: options.spawnImpl,
-            });
-          });
-    return { stderr: streamed.stderr };
+        ),
+    });
   } catch (error) {
     throw new Error(
       `Failed to restore database ${conn.database}: ${

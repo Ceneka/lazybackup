@@ -159,6 +159,29 @@ describe('restore-test SQLite', () => {
     expect(result.bytes).toBeGreaterThan(0);
   });
 
+  test('fails when objects recorded at backup time are missing', async () => {
+    const dir = await fs.mkdtemp(path.join(root, 'sqlite-counts-'));
+    const { Database } = await import('bun:sqlite');
+    const dbPath = path.join(dir, 'source.db');
+    const db = new Database(dbPath, { create: true });
+    db.run('PRAGMA user_version = 1');
+    db.close();
+    const archive = path.join(dir, 'app.sqlite.gz');
+    await fs.writeFile(archive, gzipSync(await fs.readFile(dbPath)));
+    const recorded = { tables: 3, views: 0, routines: 0, triggers: 0, events: 0 };
+    const run = (extra: { recorded?: typeof recorded; log?: (line: string) => void }) =>
+      testSqliteRestoreArtifact({
+        input: { kind: 'file', path: archive },
+        tempParentDir: dir,
+        ...extra,
+      });
+    await expect(run({ recorded })).rejects.toThrow('3 of 3 tables');
+    // Older runs recorded nothing: only a warning.
+    const lines: string[] = [];
+    await run({ log: (line) => lines.push(line) });
+    expect(lines.join('\n')).toContain('WARNING: the restored database has no tables');
+  });
+
   test('rejects a truncated gzip and a corrupt SQLite file', async () => {
     const dir = await fs.mkdtemp(path.join(root, 'sqlite-bad-'));
     const good = path.join(dir, 'good.sqlite.gz');
