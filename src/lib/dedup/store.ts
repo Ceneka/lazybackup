@@ -52,6 +52,13 @@ export type ManifestLiveChunkIds = {
   parsedBytes: number;
 };
 
+/**
+ * Created by the filesystem at the root of a disk, root-only and never ours.
+ * Listings skip exactly this name at the destination root; any other folder
+ * that cannot be read could hold a manifest and must fail the listing.
+ */
+export const FSCK_DIR = 'lost+found';
+
 export type ChunkStore = {
   /** Human label for logs, e.g. `local /backups/x` or `s3://bucket/prefix`. */
   readonly label: string;
@@ -551,7 +558,12 @@ export class LocalChunkStore implements ChunkStore {
         if (isChunkManifestName(entry.name)) manifests.push(entry.name);
         continue;
       }
-      if (!entry.isDirectory() || entry.name === CHUNK_STORE_DIR || entry.name.startsWith('.')) {
+      if (
+        !entry.isDirectory() ||
+        entry.name === CHUNK_STORE_DIR ||
+        entry.name === FSCK_DIR ||
+        entry.name.startsWith('.')
+      ) {
         continue;
       }
       const childDir = path.join(this.baseDir, entry.name);
@@ -630,6 +642,7 @@ export class LocalChunkStore implements ChunkStore {
       if (
         !entry.isDirectory() ||
         entry.name === CHUNK_STORE_DIR ||
+        entry.name === FSCK_DIR ||
         entry.name.startsWith('.')
       ) {
         continue;

@@ -207,7 +207,15 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
       id: config.id,
       name: config.name,
       enabled: config.enabled,
-      overdue: isBackupOverdue(config, latest, now, timeZone),
+      overdue: isBackupOverdue(
+        config,
+        {
+          latestRun: latest,
+          lastSuccessEndedAt: latestSuccess?.endTime ?? null,
+        },
+        now,
+        timeZone
+      ),
       running: latest?.status === 'running',
       lastRunAtMs: latest ? latest.startTime.getTime() : null,
       lastRunSuccess:

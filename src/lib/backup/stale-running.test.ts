@@ -32,6 +32,17 @@ describe('selectStaleRunningIds', () => {
     expect(ids).toEqual(['old']);
   });
 
+  test('never selects a run that is still executing, however old', () => {
+    const entries = ['live', 'abandoned'].map((id) => ({
+      id,
+      status: 'running',
+      startTime: new Date(now.getTime() - 40 * 60 * 60 * 1000),
+    }));
+    expect(
+      selectStaleRunningIds(entries, now, undefined, (id) => id === 'live')
+    ).toEqual(['abandoned']);
+  });
+
   test('handles unix-second timestamps', () => {
     const startSec = Math.floor((now.getTime() - DEFAULT_STALE_RUNNING_MS - 5000) / 1000);
     expect(

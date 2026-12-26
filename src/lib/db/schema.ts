@@ -265,8 +265,10 @@ export const backupHistory = sqliteTable('backup_history', {
   retryAt: integer('retry_at', { mode: 'timestamp' }),
   /**
    * Automatic retry number of this run (1-based) for retry rows: 1 for the
-   * first retry, 2 for the second, etc. Null for scheduled/catch-up/manual
-   * rows. Lets a restarted process resume the chain at the right attempt.
+   * first retry, 2 for the second, etc. 0 for the original scheduled/catch-up
+   * run, null for runs the scheduler did not start (manual, linked copies, rows
+   * older than this rule). Lets a restarted process resume the chain at the
+   * right attempt, also when the restart interrupted the run itself.
    */
   retryAttempt: integer('retry_attempt'),
   /** Successful history row that recovered this failed attempt. */
@@ -282,6 +284,22 @@ export const backupHistory = sqliteTable('backup_history', {
    * types, legacy rows and when it could not be checked (empty-source guard).
    */
   sourceHasFiles: integer('source_has_files', { mode: 'boolean' }),
+});
+
+/**
+ * Failure alerts waiting to be delivered (see `lib/notify/alert-outbox.ts`).
+ * A row exists from just before the first attempt until the webhook accepts it
+ * or it is given up on.
+ */
+export const alertOutbox = sqliteTable('alert_outbox', {
+  /** `<event>:<run id>`, so one failure is one alert. */
+  id: text('id').primaryKey().notNull(),
+  /** Webhook payload as JSON; the URL and templates are read when sending. */
+  payload: text('payload').notNull(),
+  attempts: integer('attempts').notNull().default(0),
+  lastError: text('last_error'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  nextAttemptAt: integer('next_attempt_at', { mode: 'timestamp' }).notNull(),
 });
 
 /**

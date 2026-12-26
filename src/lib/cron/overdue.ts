@@ -1,60 +1,91 @@
-import { CronJob } from 'cron'
-import { DEFAULT_TIMEZONE, isValidTimezone } from './format'
+import { DEFAULT_TIMEZONE } from './format'
+import { getFiresAround } from './next'
 
-const GRACE_MS = 2 * 60 * 60 * 1000
+const HOUR_MS = 60 * 60 * 1000
 
-/** Gap between the next two fires (used as the expected period). */
-export function estimateCronIntervalMs(
-  schedule: string,
-  timeZone: string = DEFAULT_TIMEZONE
-): number | null {
-  if (!isValidTimezone(timeZone)) return null
-  try {
-    const job = CronJob.from({
-      cronTime: schedule,
-      onTick: () => {},
-      start: false,
-      timeZone,
-    })
-    const dates = job.nextDates(2)
-    if (dates.length < 2) return null
-    const first = dates[0]?.toJSDate().getTime()
-    const second = dates[1]?.toJSDate().getTime()
-    if (first == null || second == null) return null
-    const delta = second - first
-    return delta > 0 ? delta : null
-  } catch {
-    return null
-  }
-}
+/** Slack after an expected run: queue waits, retries and the run itself. */
+export const OVERDUE_GRACE_MS = 2 * HOUR_MS
 
-export type OverdueLatestRun = {
-  status: string
-  endTime: Date | string | null
-} | null
+/** A run is never reported as stuck before this, however short its schedule. */
+export const LONG_RUNNING_MIN_MS = 24 * HOUR_MS
 
 /**
- * Overdue badge / metrics rule shared by `GET /api/backups` and
- * `GET /api/metrics`: only enabled backups count, and a run in progress is not
- * overdue.
+ * When the run after `ref` should be done: `ref` plus the real gap between the
+ * fires around it, plus the grace. A weekday schedule therefore has a 72 h gap
+ * after Friday's run, and a backup that usually waits in the queue and ends at
+ * 09:00 is not late at 04:00. Null for a schedule that cannot be evaluated.
  */
-export function isBackupOverdue(
-  config: {
-    enabled: boolean
-    schedule: string
-    createdAt?: Date | null
-    /** Linked copies run after their parent and have no schedule of their own. */
-    copyOfConfigId?: string | null
-  },
-  latestRun: OverdueLatestRun,
+export function expectedRunDeadline(
+  schedule: string,
+  ref: Date,
+  timeZone: string = DEFAULT_TIMEZONE
+): Date | null {
+  const fires = getFiresAround(schedule, ref, timeZone)
+  if (!fires) return null
+  const gap = fires.next.getTime() - fires.previous.getTime()
+  return new Date(ref.getTime() + gap + OVERDUE_GRACE_MS)
+}
+
+type OverdueConfig = {
+  enabled: boolean
+  schedule: string
+  createdAt?: Date | null
+  /** Linked copies run after their parent and have no schedule of their own. */
+  copyOfConfigId?: string | null
+}
+
+export type OverdueRuns = {
+  /** Newest run of any status. */
+  latestRun: {
+    status: string
+    startTime?: Date | string | null
+    endTime: Date | string | null
+  } | null
+  /** End of the newest successful run; null when none ever succeeded. */
+  lastSuccessEndedAt: Date | string | null
+}
+
+/**
+ * True when the current run has been going for longer than its schedule's gap
+ * plus the grace, and at least 24 h: probably hung. It is only reported, never
+ * stopped, because a first upload can legitimately take days.
+ */
+export function isRunStuck(
+  config: OverdueConfig,
+  latestRun: OverdueRuns['latestRun'],
   now: Date,
   timeZone: string = DEFAULT_TIMEZONE
 ): boolean {
   if (!config.enabled || config.copyOfConfigId) return false
-  if (latestRun?.status === 'running') return false
+  if (latestRun?.status !== 'running' || !latestRun.startTime) return false
+  const started = new Date(latestRun.startTime)
+  const deadline = expectedRunDeadline(config.schedule, started, timeZone)
+  if (!deadline) return false
+  return (
+    now.getTime() >
+    Math.max(deadline.getTime(), started.getTime() + LONG_RUNNING_MIN_MS)
+  )
+}
+
+/**
+ * Overdue rule shared by the badge, Status, `GET /api/metrics` and the overdue
+ * alert: no *successful* run since the schedule expected one. Failed and
+ * interrupted runs do not count as a backup. A run in progress is not overdue
+ * unless it looks hung (`isRunStuck`).
+ */
+export function isBackupOverdue(
+  config: OverdueConfig,
+  runs: OverdueRuns,
+  now: Date,
+  timeZone: string = DEFAULT_TIMEZONE
+): boolean {
+  if (!config.enabled || config.copyOfConfigId) return false
+  if (runs.latestRun?.status === 'running') {
+    return isRunStuck(config, runs.latestRun, now, timeZone)
+  }
   return isScheduleOverdue(
     config.schedule,
-    latestRun?.endTime ? new Date(latestRun.endTime) : null,
+    runs.lastSuccessEndedAt ? new Date(runs.lastSuccessEndedAt) : null,
     now,
     timeZone,
     config.createdAt
@@ -62,8 +93,8 @@ export function isBackupOverdue(
 }
 
 /**
- * True when the last completed run (or createdAt if never run) is older than
- * one cron interval plus a 2h grace. Invalid schedules never count as overdue.
+ * True when the run expected after `lastEndedAt` (or createdAt if there is
+ * none) is late. Invalid schedules never count as overdue.
  */
 export function isScheduleOverdue(
   schedule: string,
@@ -72,9 +103,8 @@ export function isScheduleOverdue(
   timeZone: string = DEFAULT_TIMEZONE,
   createdAt?: Date | null
 ): boolean {
-  const interval = estimateCronIntervalMs(schedule, timeZone)
-  if (interval == null) return false
   const last = lastEndedAt ?? createdAt ?? null
   if (!last) return false
-  return now.getTime() > last.getTime() + interval + GRACE_MS
+  const deadline = expectedRunDeadline(schedule, last, timeZone)
+  return deadline != null && now.getTime() > deadline.getTime()
 }

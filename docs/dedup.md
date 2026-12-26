@@ -401,6 +401,15 @@ touched:
   `Chunk GC: removed N pack(s) and M index(es) (size)`. GC errors are warnings,
   not run failures.
 
+A `lost+found` folder at the destination root (created by the filesystem on a
+dedicated disk, readable only by root) is ignored by exact name on local and SSH
+destinations; any other folder that cannot be read still makes GC skip. When GC
+is skipped on several runs in a row, the run log says so from the second one and
+Status shows **Deduplicated storage is not freeing space** from the third, with
+the reason. Right before the manifest is written, the run lists the store again
+and fails if a pack or index it needs has disappeared, instead of recording a
+backup that could not be restored.
+
 After the deletion pass (only when GC was not skipped), GC may repack or
 consolidate packs:
 

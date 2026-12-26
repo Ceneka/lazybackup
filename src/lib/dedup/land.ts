@@ -334,6 +334,34 @@ function describeError(error: unknown): string {
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
+/**
+ * Last check before a manifest makes the run restorable: every pack it needs is
+ * still listed, together with its index. Packs uploaded or chosen for reuse
+ * hours ago can be gone by now (garbage collection of another run on the same
+ * store, a cleanup at the destination). One listing of each folder, no reads.
+ */
+async function assertManifestPacksPresent(
+  store: ChunkStore,
+  packIds: readonly string[],
+  signal: AbortSignal
+): Promise<void> {
+  if (packIds.length === 0) return;
+  const [packs, indexes] = await Promise.all([
+    store.listPacks(signal),
+    store.listIndexes(signal),
+  ]);
+  signal.throwIfAborted();
+  const present = new Set(packs.map((pack) => pack.name));
+  const indexed = new Set(indexes.map((info) => packIdFromIndexName(info.name)));
+  const missing = packIds.filter((id) => !present.has(id) || !indexed.has(id));
+  if (missing.length === 0) return;
+  throw new Error(
+    `${missing.length} of ${packIds.length} pack(s) this backup needs disappeared from ${store.label} while it was running ` +
+      `(first: ${missing[0]}.pack). The backup would not be restorable, so it was not completed. ` +
+      `Run it again; if this repeats, check that nothing else deletes files under .lazybackup-chunks.`
+  );
+}
+
 // Chunk table columns used by landing (one entry per chunk id known this run).
 /** Sorted position of the index holding the smallest pack id with this chunk, or NO_VALUE. */
 const COL_EXISTING = 0;
@@ -983,6 +1011,7 @@ export async function landChunkedArtifact(
     });
     const manifestSha256 = createHash('sha256').update(manifestBytes).digest('hex');
     signal.throwIfAborted();
+    await assertManifestPacksPresent(store, manifestPacks, signal);
     await store.putManifest(manifestRelPath, manifestBytes, signal);
     // Local disposable cache for random-access reads (never at the destination;
     // a cache failure must not affect the landed backup).

@@ -2,7 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
+import { prepareDirectLocalArtifact } from '@/lib/backup/land-file';
 import {
+  PARTIAL_ARCHIVE_RE,
   PARTIAL_WALK_MAX_DEPTH,
   isLazybackupTempName,
   sweepStaleAppTemps,
@@ -25,6 +27,14 @@ async function entry(fullPath: string, mtime: Date, kind: 'dir' | 'file' = 'dir'
   }
   await fs.utimes(fullPath, mtime, mtime);
 }
+
+/** Names other programs use; the storage root also holds mirrors of user folders. */
+const USER_PARTIAL_FILES = [
+  '.movie.mkv.partial',
+  '.dataset.tar.gz.partial',
+  '.export.tar.gz.deadbeef.partial',
+  '.photo.jpg.deadbeefdeadbeef.partial',
+];
 
 const exists = (p: string) =>
   fs
@@ -56,22 +66,26 @@ beforeAll(async () => {
   await fs.symlink(target, path.join(tmpDir, 'lazybackup-link'));
 
   // Partial archives under the storage root.
-  await entry(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.deadbeef.partial'), oldTime, 'file');
-  await entry(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.cafebabe.partial'), freshTime, 'file');
+  await entry(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.deadbeefdeadbeef.partial'), oldTime, 'file');
+  await entry(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.cafebabecafebabe.partial'), freshTime, 'file');
   await entry(path.join(storageRoot, 'srv', 'backup', 'db.tar.gz'), oldTime, 'file');
+  // Files of the user's own tree, mirrored under the storage root.
+  for (const name of USER_PARTIAL_FILES) {
+    await entry(path.join(storageRoot, 'srv', 'mirror', name), oldTime, 'file');
+  }
   // peers/ has its own sweep.
-  await entry(path.join(storageRoot, 'peers', '.incoming.partial'), oldTime, 'file');
+  await entry(path.join(storageRoot, 'peers', '.incoming.tar.gz.deadbeefdeadbeef.partial'), oldTime, 'file');
   // Too deep for the bounded walk.
   const deep = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].slice(0, PARTIAL_WALK_MAX_DEPTH + 2);
   await entry(
-    path.join(storageRoot, ...deep, '.deep.partial'),
+    path.join(storageRoot, ...deep, '.deep.tar.gz.deadbeefdeadbeef.partial'),
     oldTime,
     'file'
   );
   // A symlink named like a partial is skipped, and its target survives.
   const partialTarget = path.join(root, 'partial-target.bin');
   await fs.writeFile(partialTarget, 'keep');
-  await fs.symlink(partialTarget, path.join(storageRoot, 'srv', '.link.partial'));
+  await fs.symlink(partialTarget, path.join(storageRoot, 'srv', '.link.tar.gz.deadbeefdeadbeef.partial'));
 
   await sweepStaleAppTemps({
     tmpDir,
@@ -116,18 +130,34 @@ describe('sweepStaleAppTemps', () => {
   });
 
   test('removes only old .partial files and skips peers/, depth and symlinks', async () => {
-    expect(await exists(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.deadbeef.partial'))).toBe(
+    expect(await exists(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.deadbeefdeadbeef.partial'))).toBe(
       false
     );
-    expect(await exists(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.cafebabe.partial'))).toBe(
+    expect(await exists(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.cafebabecafebabe.partial'))).toBe(
       true
     );
     expect(await exists(path.join(storageRoot, 'srv', 'backup', 'db.tar.gz'))).toBe(true);
-    expect(await exists(path.join(storageRoot, 'peers', '.incoming.partial'))).toBe(true);
+    expect(await exists(path.join(storageRoot, 'peers', '.incoming.tar.gz.deadbeefdeadbeef.partial'))).toBe(true);
     const deep = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].slice(0, PARTIAL_WALK_MAX_DEPTH + 2);
-    expect(await exists(path.join(storageRoot, ...deep, '.deep.partial'))).toBe(true);
-    expect(await exists(path.join(storageRoot, 'srv', '.link.partial'))).toBe(true);
+    expect(await exists(path.join(storageRoot, ...deep, '.deep.tar.gz.deadbeefdeadbeef.partial'))).toBe(true);
+    expect(await exists(path.join(storageRoot, 'srv', '.link.tar.gz.deadbeefdeadbeef.partial'))).toBe(true);
     expect(await exists(path.join(root, 'partial-target.bin'))).toBe(true);
+  });
+
+  test('keeps .partial files LazyBackup did not write', async () => {
+    for (const name of USER_PARTIAL_FILES) {
+      expect(await exists(path.join(storageRoot, 'srv', 'mirror', name))).toBe(true);
+    }
+  });
+
+  test('matches the name of every archive written in place', async () => {
+    for (const fileName of ['vol.tar.gz', 'app.sql.gz', 'app db.sqlite.gz']) {
+      const direct = await prepareDirectLocalArtifact({
+        localDestination: path.join(root, 'direct'),
+        archiveName: fileName,
+      });
+      expect(PARTIAL_ARCHIVE_RE.test(path.basename(direct.outputPath))).toBe(true);
+    }
   });
 
   test('reports counts', async () => {

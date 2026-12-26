@@ -1,4 +1,5 @@
 import type { peers, servers } from '@/lib/db/schema';
+import { formatChunkGcStreak, recordChunkGcOutcome } from './chunk-gc-skips';
 import {
   cleanupS3FileRetention,
   deletePrefix,
@@ -184,6 +185,10 @@ function formatChunkGcLine(result: Awaited<ReturnType<typeof gcChunkStore>>): st
   return `Chunk GC: ${parts.join('; ')}`;
 }
 
+function gcSkipReason(result: Awaited<ReturnType<typeof gcChunkStore>>): string | null {
+  return result.skipped ? (result.reason ?? 'unknown reason') : null;
+}
+
 function joinGcLines(...lines: string[]): string {
   return lines.filter(Boolean).join('\n');
 }
@@ -232,7 +237,12 @@ async function runDestinationChunkGc(options: {
   historyId?: string | null;
   /** Current run's manifest (not yet in history when retention runs). */
   peerExtraManifests?: string[];
-}): Promise<{ log: string; destSsh: SshSession | null }> {
+}): Promise<{
+  log: string;
+  destSsh: SshSession | null;
+  /** Why GC did not run; null when it did, undefined when there was nothing to do. */
+  skipReason?: string | null;
+}> {
   const { config, destinationKind } = options;
   let destSsh = options.destSsh;
   const shouldGc = Boolean(config.enableDedup) || Boolean(options.dedupHistoryUsed);
@@ -244,7 +254,7 @@ async function runDestinationChunkGc(options: {
       const store = createLocalChunkStore({ baseDir });
       try {
         const result = await gcChunkStore(chunkStoreGcOptions(store));
-        return { log: formatChunkGcLine(result), destSsh };
+        return { log: formatChunkGcLine(result), destSsh, skipReason: gcSkipReason(result) };
       } finally {
         await store.dispose().catch(() => {});
       }
@@ -289,7 +299,11 @@ async function runDestinationChunkGc(options: {
       );
       try {
         const result = await gcChunkStore(chunkStoreGcOptions(store));
-        return { log: joinGcLines(formatChunkGcLine(result), formatGcCacheLine(store)), destSsh };
+        return {
+          log: joinGcLines(formatChunkGcLine(result), formatGcCacheLine(store)),
+          destSsh,
+          skipReason: gcSkipReason(result),
+        };
       } finally {
         await store.dispose().catch(() => {});
       }
@@ -319,7 +333,11 @@ async function runDestinationChunkGc(options: {
       );
       try {
         const result = await gcChunkStore(chunkStoreGcOptions(store));
-        return { log: joinGcLines(formatChunkGcLine(result), formatGcCacheLine(store)), destSsh };
+        return {
+          log: joinGcLines(formatChunkGcLine(result), formatGcCacheLine(store)),
+          destSsh,
+          skipReason: gcSkipReason(result),
+        };
       } finally {
         await store.dispose().catch(() => {});
       }
@@ -350,7 +368,7 @@ async function runDestinationChunkGc(options: {
           ...chunkStoreGcOptions(store),
           repack: false,
         });
-        return { log: formatChunkGcLine(result), destSsh };
+        return { log: formatChunkGcLine(result), destSsh, skipReason: gcSkipReason(result) };
       } finally {
         await store.dispose().catch(() => {});
       }
@@ -360,7 +378,7 @@ async function runDestinationChunkGc(options: {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.warn(`Chunk GC failed for ${config.id}: ${message}`);
-    return { log: `Chunk GC warning: ${message}`, destSsh };
+    return { log: `Chunk GC warning: ${message}`, destSsh, skipReason: message };
   } finally {
     await cleanupIdentity?.().catch(() => {});
   }
@@ -604,9 +622,13 @@ export async function applyDestinationRetention(options: {
       peerExtraManifests,
     });
     destSsh = gc.destSsh;
-    if (gc.log) {
-      fileRetentionLog = [fileRetentionLog, gc.log].filter(Boolean).join('\n');
-    }
+    const gcStreak =
+      gc.skipReason === undefined
+        ? null
+        : await recordChunkGcOutcome(config.id, gc.skipReason);
+    fileRetentionLog = [fileRetentionLog, gc.log, formatChunkGcStreak(gcStreak)]
+      .filter(Boolean)
+      .join('\n');
   }
 
   return { fileRetentionLog, destSsh };

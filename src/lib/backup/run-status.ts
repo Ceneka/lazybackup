@@ -16,6 +16,8 @@ export type LatestRunSummary = {
   startTime: string
   endTime: string | null
   errorSnippet: string | null
+  /** `running` rows only: the run is executing in the server right now. */
+  live?: boolean
 }
 
 export function toDate(value: Date | string | number): Date {
@@ -47,14 +49,24 @@ export function toLatestRunSummary(row: HistoryRunRow): LatestRunSummary {
 }
 
 /**
- * Newest non-stale `running` row, or null. Mirrors the server's
- * `findActiveRunningEntry` so a crashed run does not block the Run button
- * forever. Rows may come straight from `/api/history`.
+ * Newest active `running` row, or null. Mirrors the server's
+ * `findActiveRunningEntry`: a row the server reports as `live` is active at any
+ * age, and one that is not live stops blocking the Run button after the stale
+ * cutoff. Rows may come straight from `/api/history`.
  */
 export function pickActiveRunningRun<
-  T extends { id: string; status: string; startTime: Date | string | number },
+  T extends {
+    id: string
+    status: string
+    startTime: Date | string | number
+    live?: boolean
+  },
 >(rows: readonly T[], now: Date = new Date()): T | null {
-  const stale = new Set(selectStaleRunningIds(rows, now))
+  const stale = new Set(
+    selectStaleRunningIds(rows, now, undefined, (id) =>
+      rows.some((row) => row.id === id && row.live === true)
+    )
+  )
   let best: T | null = null
   let bestMs = -1
 

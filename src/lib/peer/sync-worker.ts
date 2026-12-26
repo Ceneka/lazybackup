@@ -36,8 +36,15 @@ export const OBJECT_CHECK_BATCH_MAX = 100;
 const OBJECT_CHECK_FLUSH_MS = 10_000;
 
 let timer: ReturnType<typeof setInterval> | null = null;
-/** Peer IDs with a sync pass already running. */
-const inFlight = new Set<string>();
+/**
+ * Peer IDs with a sync pass already running. On globalThis because "Sync now"
+ * (a route) and the worker (instrumentation) load separate module copies.
+ */
+type GlobalWithPeerSync = typeof globalThis & {
+  __lazybackupPeerSyncInFlight?: Set<string>;
+};
+const inFlight = ((globalThis as GlobalWithPeerSync).__lazybackupPeerSyncInFlight ??=
+  new Set<string>());
 /** A peer that keeps failing to answer is retried on a growing delay, not every pass. */
 const peerBackoff = new SyncBackoff(DEFAULT_INTERVAL_MS);
 

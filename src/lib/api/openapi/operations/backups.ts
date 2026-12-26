@@ -71,7 +71,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'Backups',
     summary: 'List backup configurations',
     description:
-      'All From→To configs with endpoints, latest run, next scheduled run, overdue flag, validation result and linked copy summaries. Secrets are redacted.',
+      'All From→To configs with endpoints, latest run, next scheduled run, overdue flag, validation result and linked copy summaries. Secrets are redacted. `overdue` is true when no run succeeded since the schedule expected one (2 h grace), or when the current run has been going for longer than the schedule interval plus 2 h and at least 24 h. A `running` `latestRun` also has `live`: the run is executing in this process now.',
     access: 'read',
     responses: {
       200: {
@@ -517,7 +517,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'History',
     summary: 'List backup history',
     description:
-      'Newest runs first without `logOutput`, with delivery state, retry lifecycle and artifact damage. ' +
+      'Newest runs first without `logOutput`, with delivery state, retry lifecycle and artifact damage. `running` rows have `live`: the run is executing in this process now. ' +
       historyListQuerySchemaNote,
     access: 'read',
     query: historyListQuery,

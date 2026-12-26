@@ -5,6 +5,7 @@ import { eq, inArray } from 'drizzle-orm';
 import { BackupConfigNotFoundError } from './config-errors';
 import { removeDedupCatalog } from '@/lib/dedup/catalog';
 import { removeDedupIndexCache } from '@/lib/dedup/index-cache';
+import { recordChunkGcOutcome } from './chunk-gc-skips';
 
 /**
  * Delete a backup config (and its linked copies) with the REST route's side
@@ -59,6 +60,10 @@ export async function deleteBackupConfig(id: string) {
     }
   } catch (indexError) {
     console.warn('Failed to remove archive index cache:', indexError);
+  }
+
+  for (const configId of [id, ...copies.map((copy) => copy.id)]) {
+    await recordChunkGcOutcome(configId, null);
   }
 
   try {

@@ -3,8 +3,10 @@ import { backupConfigs, backupHistory } from '@/lib/db/schema';
 import { and, eq, inArray } from 'drizzle-orm';
 import {
   DEFAULT_STALE_RUNNING_MS,
+  type RunLiveness,
   type RunningHistoryLike,
 } from './stale-running';
+import { isRunActive } from './run-control';
 import { RestoreError, RestoreConflictError } from './restore-errors';
 
 function toMillis(value: Date | string | number): number {
@@ -16,13 +18,15 @@ function toMillis(value: Date | string | number): number {
 }
 
 /**
- * Among running history rows, return the freshest non-stale one (if any).
- * Stale "running" rows do not block a new start (same cutoff as mark-stale-running).
+ * Among running history rows, return the freshest active one (if any). A run
+ * registered in `run-control` is active however long it has been running; any
+ * other row stops counting after the stale cutoff.
  */
 export function findActiveRunningEntry(
   entries: readonly RunningHistoryLike[],
   now: Date = new Date(),
-  maxAgeMs: number = DEFAULT_STALE_RUNNING_MS
+  maxAgeMs: number = DEFAULT_STALE_RUNNING_MS,
+  isLive: RunLiveness = isRunActive
 ): RunningHistoryLike | null {
   const cutoff = now.getTime() - maxAgeMs;
   let best: RunningHistoryLike | null = null;
@@ -31,7 +35,7 @@ export function findActiveRunningEntry(
   for (const entry of entries) {
     if (entry.status !== 'running') continue;
     const started = toMillis(entry.startTime);
-    if (started < cutoff) continue;
+    if (started < cutoff && !isLive(entry.id)) continue;
     if (started >= bestMs) {
       best = entry;
       bestMs = started;
@@ -73,7 +77,7 @@ export function isBackupAlreadyRunningError(
 }
 
 /**
- * Throws BackupAlreadyRunningError if this config has a non-stale running history row.
+ * Throws BackupAlreadyRunningError if this config has an active running history row.
  * Also refuses while a restore of the same config is in flight (in-process registry).
  */
 export async function assertCanStartBackup(configId: string): Promise<void> {

@@ -20,7 +20,13 @@ type PeerLockState = {
   pending: number;
 };
 
-const states = new Map<string, PeerLockState>();
+// The sync worker (instrumentation) and the peer routes load separate copies of
+// this module; they must share one lock per peer.
+type GlobalWithPeerLocks = typeof globalThis & {
+  __lazybackupPeerLocks?: Map<string, PeerLockState>;
+};
+const states = ((globalThis as GlobalWithPeerLocks).__lazybackupPeerLocks ??=
+  new Map<string, PeerLockState>());
 
 /** Reject non-positive / non-numeric values so a typo cannot disable the bound. */
 export function peerLockQueueMax(): number {

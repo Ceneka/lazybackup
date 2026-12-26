@@ -49,10 +49,14 @@ import {
 } from './pack-index';
 import {
   ChunkMissingError,
+  FSCK_DIR,
   readFileBounded,
   type ChunkStore,
   type StoreObjectInfo,
 } from './store';
+
+/** `find` tests that skip the root's `lost+found` (pruned before it is opened). */
+const PRUNE_FSCK_DIR = `-path './${FSCK_DIR}' -prune -o`;
 
 const REMOTE_STANDARD_PATH =
   'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH";';
@@ -607,7 +611,7 @@ export class SshChunkStore implements ChunkStore {
     signal?.throwIfAborted();
     const baseWord = remotePathShellWord(this.basePath);
     const result = await this.exec(
-      `if [ -d ${baseWord} ]; then cd ${baseWord} && find . -maxdepth 2 -type f -name '*.chunks.json'; fi`,
+      `if [ -d ${baseWord} ]; then cd ${baseWord} && find . -maxdepth 2 ${PRUNE_FSCK_DIR} -type f -name '*.chunks.json' -print; fi`,
       { signal }
     );
     if (result.code !== 0) {
@@ -635,7 +639,7 @@ export class SshChunkStore implements ChunkStore {
     const baseWord = remotePathShellWord(this.basePath);
     const result = await this.exec(
       `if [ -d ${baseWord} ]; then cd ${baseWord} && ` +
-        `find . -maxdepth 2 -type f -name '*.chunks.json' -exec stat -c '%s %Y %i %n' {} +; fi`,
+        `find . -maxdepth 2 ${PRUNE_FSCK_DIR} -type f -name '*.chunks.json' -exec stat -c '%s %Y %i %n' {} +; fi`,
       { signal }
     );
     if (result.code === 0) {

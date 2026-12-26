@@ -18,7 +18,8 @@ import {
   lookupHistoryRetryState,
   markHistoryRetryScheduled,
 } from '@/lib/backup/retry-state'
-import { DEFAULT_STALE_RUNNING_MS } from '@/lib/backup/stale-running'
+import { isRunActive } from '@/lib/backup/run-control'
+import { selectStaleRunningIds } from '@/lib/backup/stale-running'
 import { db } from '@/lib/db'
 import { backupConfigs, backupHistory, settings } from '@/lib/db/schema'
 import { subscribeBackupEvents } from '@/lib/events/backup-events'
@@ -89,9 +90,10 @@ export async function getScheduledRunRetries(): Promise<number> {
 
 /**
  * Count live `running` history rows not owned by this queue. Manual runs appear
- * here and occupy a concurrency slot; stale rows (crash/restart) do not.
+ * here and occupy a concurrency slot for as long as they are alive; abandoned
+ * rows do not.
  */
-async function countActiveRunningRuns(
+export async function countActiveRunningRuns(
   excludeConfigIds: readonly string[]
 ): Promise<number> {
   const rows = await db.query.backupHistory.findMany({
@@ -102,11 +104,15 @@ async function countActiveRunningRuns(
             notInArray(backupHistory.configId, [...excludeConfigIds])
           )
         : eq(backupHistory.status, 'running'),
-    columns: { startTime: true },
+    columns: { id: true, status: true, startTime: true },
   })
-  const cutoff = Date.now() - DEFAULT_STALE_RUNNING_MS
-  return rows.filter((row) => new Date(row.startTime).getTime() >= cutoff)
-    .length
+  const abandoned = selectStaleRunningIds(
+    rows,
+    new Date(),
+    undefined,
+    isRunActive
+  )
+  return rows.length - abandoned.length
 }
 
 /** Is there a run for this config that started after `after`? */
@@ -208,9 +214,7 @@ async function startScheduledBackupRun(
       await assertLinkedCopiesIdle(config.id)
       return createBackupHistoryEntry(config.id, {
         backupName: config.name,
-        ...(item.reason === 'retry' && item.retryAttempt !== undefined
-          ? { retryAttempt: item.retryAttempt }
-          : {}),
+        retryAttempt: item.reason === 'retry' ? (item.retryAttempt ?? 1) : 0,
       })
     })
   } catch (error) {
@@ -231,6 +235,9 @@ async function startScheduledBackupRun(
     }
   }
 
+  // Only now is the run real: a start refused above must leave an armed retry
+  // of this config in place.
+  retryController.noteRunStarted(item.configId, item.reason)
   const historyId = historyEntry.id
   const startedAt = new Date(historyEntry.startTime)
 
@@ -317,7 +324,9 @@ const retryController =
 async function runQueuedItem(item: QueuedRun): Promise<RunQueueOutcome> {
   const config = await loadRunnableBackupConfig(item.configId)
   if (!config) {
-    retryController.forget(item.configId)
+    // Any other run leaves an armed retry alone: its timer finds the same
+    // config state and resolves the failed row with an alert.
+    if (item.reason === 'retry') retryController.forget(item.configId)
     // A retry queued before the config was disabled/skipped must not disappear
     // without an alert. Deleted configs cascade their rows away (no webhook).
     if (item.reason === 'retry' && item.retryOfHistoryId) {
@@ -349,7 +358,6 @@ async function runQueuedItem(item: QueuedRun): Promise<RunQueueOutcome> {
     return { status: 'skipped', reason: 'not-runnable' }
   }
 
-  retryController.noteRunStarted(item.configId, item.reason)
   return startScheduledBackupRun(config, item)
 }
 
@@ -386,7 +394,11 @@ function getQueue(): RunQueue {
             reason: item.reason,
             outcome,
           })
+          return
         }
+        // Skipped (restore, repair or linked copy in progress) or failed to
+        // start: a retry waiting on this slot must not vanish.
+        await retryController.onRunNotStarted(item.configId)
       },
       log: (line) => console.log(`[run-queue] ${line}`),
     })
