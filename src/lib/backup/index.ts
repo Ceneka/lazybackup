@@ -67,15 +67,15 @@ import {
   databaseArtifactEngine,
   cleanupLocalDbTmpDir,
   connectionFromConfig,
-  probeMysqlEventsLocal,
-  probeMysqlEventsRemote,
   packDatabaseDumpLocal,
   packDatabaseDumpRemote,
   streamDatabaseDumpLocal,
   streamDatabaseDumpRemote,
   restoreDatabaseLocal,
   restoreDatabaseRemote,
+  type DumpOptions,
 } from '@/lib/database';
+import { probeDatabaseDump } from '@/lib/database/dump-probe';
 import {
   cleanupLocalDockerTmpDir,
   DockerVolumeArchiveError,
@@ -2129,8 +2129,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let landed: Awaited<ReturnType<typeof landLocalFileArtifact>>;
       let landedEncrypted = false;
       let selfTestLine = '';
-      let includeEvents = false;
-      let mysqlEventsWarning = '';
+      let dumpOptions: DumpOptions = {};
+      let dumpWarnings: string[] = [];
+      let objectCountsLine = '';
 
       try {
         let remoteTarget: SshCommandTarget | null = null;
@@ -2159,24 +2160,16 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           );
         }
 
-        // MySQL/MariaDB `--events` needs the EVENT privilege; probe with the
-        // same client/host first and only add it when `SHOW EVENTS` works.
-        // A failed probe never fails the run: the dump proceeds and logs one
-        // warning explaining how to include events.
-        if (dbConn.engine === 'mysql' || dbConn.engine === 'mariadb') {
-          const probe = remoteTarget
-            ? await probeMysqlEventsRemote({
-                ssh: sourceSsh!,
-                conn: dbConn,
-                signal,
-              })
-            : await probeMysqlEventsLocal(dbConn, { signal });
-          includeEvents = probe.includeEvents;
-          if (probe.warning) {
-            mysqlEventsWarning = probe.warning;
-            liveLog(probe.warning);
-          }
-        }
+        // Decide the dump flags and find out what the dump will leave out
+        // (events, hidden triggers/routines…): one WARNING each, never a failure.
+        const probe = await probeDatabaseDump({
+          conn: dbConn,
+          ssh: remoteTarget ? sourceSsh : null,
+          signal,
+        });
+        dumpOptions = probe.dumpOptions;
+        dumpWarnings = probe.warnings;
+        for (const warning of probe.warnings) liveLog(warning);
 
         const dedupLandOptions = {
           archiveName,
@@ -2209,12 +2202,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
                     sink,
                     target: remoteTarget,
                     archiveName,
+                    ...dumpOptions,
                     bandwidthLimitKbps,
                     signal: produceSignal,
                   })
                 : streamDatabaseDumpLocal(dbConn, {
                     sink,
                     archiveName,
+                    ...dumpOptions,
                     signal: produceSignal,
                   }),
             land: (stream) => landDedupArtifact({ ...dedupLandOptions, stream }),
@@ -2240,7 +2235,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             const packed = await packDatabaseDumpLocal(dbConn, {
               outputPath: directLanding?.outputPath,
               archiveName,
-              includeEvents,
+              ...dumpOptions,
               signal,
             });
             localDbTmpDir = packed.tmpDir;
@@ -2259,7 +2254,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               conn: dbConn,
               outputPath: directLanding?.outputPath ?? path.join(dumpTmpDir!, archiveName),
               archiveName,
-              includeEvents,
+              ...dumpOptions,
               target: remoteTarget,
               bandwidthLimitKbps,
               signal,
@@ -2338,6 +2333,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             landedEncrypted = encrypted;
           }
         }
+        objectCountsLine = await probe.finish();
       } catch (error) {
         await directLanding?.discard();
         throw error;
@@ -2370,7 +2366,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           `Client: ${dbConn.client}`,
           dedupMode?.logLine ?? null,
           packLog,
-          mysqlEventsWarning || null,
+          ...dumpWarnings,
+          objectCountsLine || null,
           `Packed size: ${packBytes} bytes`,
           selfTestLine || null,
           // A remote dump always streams through this host first, even when the
@@ -6115,7 +6112,10 @@ async function restoreDatabaseBackupUnlocked(
     if (host.kind === 'local') {
       livePhase('loading database');
       liveLog(`Restoring database ${dbConn.database} (${dbConn.engine})…`);
-      const restored = await restoreDatabaseLocal(dbConn, restoreInput, { signal });
+      const restored = await restoreDatabaseLocal(dbConn, restoreInput, {
+        signal,
+        onLog: liveLog,
+      });
       signal?.throwIfAborted();
       const log = [
         LOG_SECTION.restore,
@@ -6167,6 +6167,7 @@ async function restoreDatabaseBackupUnlocked(
             identityKeyPath: keyPath,
           },
           signal,
+          onLog: liveLog,
         });
       } catch (error) {
         if (host.retargeted) {

@@ -747,4 +747,85 @@ describe('executeBackup', () => {
     expect(message).toBe('Cancelled: run exceeded its time limit of 5 min');
     expect(options?.notify).toBe(true);
   });
+
+  test('a missing SQLite source fails, is not created, and the last good backup stays', async () => {
+    const source = path.join(tmpRoot, 'app', 'app.db');
+    const destDir = path.join(tmpRoot, 'dest');
+    await fs.mkdir(path.dirname(source));
+    const { Database } = await import('bun:sqlite');
+    const db = new Database(source, { create: true });
+    db.run('CREATE TABLE t (x INTEGER)');
+    db.close();
+    for (const enableDedup of [false, true]) {
+      updateSuccess.mockClear();
+      const config = baseLocalConfig({
+        sourceType: 'database',
+        dbEngine: 'sqlite',
+        dbName: source,
+        dbClient: 'native',
+        sourcePath: source,
+        destinationPath: path.join(destDir, String(enableDedup)),
+        enableDedup,
+      });
+      await executeBackup(config, 'hist-sqlite-ok');
+      const { artifactPath, logOutput } = updateSuccess.mock.calls[0]![1] as {
+        artifactPath: string;
+        logOutput: string;
+      };
+      expect(logOutput).toContain('Database objects at backup: tables=1 ');
+      const good = await fs.readFile(artifactPath);
+
+      await fs.rename(source, `${source}.away`);
+      await expect(executeBackup(config, 'hist-sqlite-gone')).rejects.toThrow(
+        'SQLite database not found'
+      );
+      expect(updateSuccess).toHaveBeenCalledTimes(1);
+      expect(await fs.readdir(path.dirname(source))).toEqual(['app.db.away']);
+      expect((await fs.readFile(artifactPath)).equals(good)).toBe(true);
+      await fs.rename(`${source}.away`, source);
+    }
+  });
+
+  test('every MySQL dump path passes the probed flags (events, GTID)', async () => {
+    const bin = path.join(tmpRoot, 'bin');
+    await fs.mkdir(bin);
+    await fs.writeFile(path.join(bin, 'mysql'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await fs.writeFile(
+      path.join(bin, 'mysqldump'),
+      `#!/bin/sh
+case "$*" in *--version*) echo 'mysqldump  Ver 8.0.46 for Linux on x86_64'; exit 0;; esac
+printf '%s\\n' "$*" >> '${bin}/dumps'
+echo 'CREATE TABLE t (id int);'
+`,
+      { mode: 0o755 }
+    );
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ''}`;
+    try {
+      for (const enableDedup of [false, true]) {
+        await executeBackup(
+          baseLocalConfig({
+            sourceType: 'database',
+            dbEngine: 'mysql',
+            dbName: 'shop',
+            dbUser: 'backup',
+            dbPassword: 'pw',
+            dbClient: 'native',
+            sourcePath: 'shop',
+            destinationPath: path.join(tmpRoot, `mysql-${enableDedup}`),
+            enableDedup,
+          }),
+          `hist-mysql-${enableDedup}`
+        );
+      }
+    } finally {
+      process.env.PATH = previousPath;
+    }
+    const dumps = (await fs.readFile(path.join(bin, 'dumps'), 'utf8')).trim().split('\n');
+    expect(dumps).toHaveLength(2);
+    for (const args of dumps) {
+      expect(args).toContain('--events');
+      expect(args).toContain('--set-gtid-purged=OFF');
+    }
+  });
 });
