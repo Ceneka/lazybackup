@@ -2612,6 +2612,11 @@ export function BackupConfigForm({
               spellCheck={false}
               aria-invalid={Boolean(fieldError("excludePatterns"))}
             />
+            <p className="text-xs text-muted-foreground">
+              rsync rules: <code>cache</code> matches at any depth, <code>/cache</code> only at the
+              top of the source, <code>cache/</code> only folders. <code>./cache</code> matches
+              nothing.
+            </p>
             <FieldError message={fieldError("excludePatterns")} />
           </div>
         )}

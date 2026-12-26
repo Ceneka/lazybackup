@@ -15,6 +15,7 @@ import {
   type ArtifactInspection,
 } from '@/lib/backup/artifact-inspect';
 import { shellSingleQuote } from '@/lib/ssh/rsync';
+import { busyboxTarExcludes } from './volume-excludes';
 import {
   streamCommandOutputToFile,
   streamCommandOutputToStream,
@@ -58,12 +59,9 @@ export function assertValidDockerVolumeName(name: string): void {
   }
 }
 
-/**
- * Build tar --exclude args. Patterns are passed through shell-quoted.
- */
+/** BusyBox tar `--exclude` args with rsync's meaning (see volume-excludes.ts). */
 export function buildTarExcludeArgs(excludePatterns: string[] = []): string {
-  return excludePatterns
-    .filter(Boolean)
+  return busyboxTarExcludes(excludePatterns)
     .map((pattern) => `--exclude=${shellSingleQuote(pattern)}`)
     .join(' ');
 }
@@ -92,7 +90,7 @@ export function buildPackDockerVolumeCommand(
     'docker run --rm',
     `--mount ${shellSingleQuote(`type=volume,source=${volumeName},target=/data,readonly,volume-nocopy`)}`,
     HELPER_IMAGE,
-    'tar czf -',
+    'env LC_ALL=C tar czf -',
     excludeArgs,
     '-C /data .',
   ]

@@ -12,7 +12,9 @@ import fs from 'fs/promises';
 import type { BigIntStats } from 'fs';
 import path from 'path';
 import {
+  byteStringToUtf8,
   createExcludeMatcher,
+  parseExcludeRules,
   type ExcludeMatcher,
 } from '@/lib/backup/exclude-patterns';
 import { remotePathShellWord, shellSingleQuote } from '@/lib/ssh/rsync';
@@ -647,38 +649,25 @@ function shellWordForFindTest(value: string): string {
 /**
  * Translate exclude patterns that have an exact GNU find pruning equivalent:
  * slash-free basename patterns (`-name`, including `*`/`?` globs) and anchored
- * literal paths (`-path './a/b'`). Everything else stays filtered locally.
+ * literal paths (`-path './a/b'`). Everything else stays filtered locally, and
+ * so do patterns that a `+ pattern` rule may override.
  */
 export function buildFindPruneExpression(excludePatterns: readonly string[]): string {
   const tests = new Set<string>();
-  for (const raw of excludePatterns) {
-    let pattern = raw;
-    if (!pattern) continue;
-    while (pattern.startsWith('./')) pattern = pattern.slice(2);
-    if (!pattern) continue;
-    if (pattern.endsWith('/***')) {
-      pattern = pattern.slice(0, -4);
-    } else if (pattern.endsWith('/')) {
-      pattern = pattern.replace(/\/+$/, '');
-    }
-    let anchored = false;
-    if (pattern.startsWith('/')) {
-      anchored = true;
-      pattern = pattern.replace(/^\/+/, '');
-    }
-    if (!pattern) continue;
-    if (!anchored) {
-      pattern = pattern.replace(/^(?:\*\*\/)+/, '');
-      if (!pattern) continue;
-    }
-    if (pattern.includes('**') || pattern.includes('\\')) continue;
-    if (anchored) {
-      if (/[*?\[\]]/.test(pattern)) continue;
-      tests.add(`-path ${shellWordForFindTest(`./${pattern}`)}`);
+  for (const rule of parseExcludeRules(excludePatterns)) {
+    if (rule.include) break;
+    let pattern = rule.pattern;
+    // Only directories are pruned, and `dir/***` matches the directory too.
+    if (pattern.endsWith('/***')) pattern = pattern.slice(0, -4);
+    if (!rule.anchored) pattern = pattern.replace(/^(?:\*\*\/)+/, '');
+    if (!pattern || pattern.includes('**') || /[\\[\]\r\n]/.test(pattern)) continue;
+    const word = shellWordForFindTest(byteStringToUtf8(pattern));
+    if (rule.anchored) {
+      if (/[*?]/.test(pattern)) continue;
+      tests.add(`-path ${shellWordForFindTest(`./${byteStringToUtf8(pattern)}`)}`);
     } else if (!pattern.includes('/')) {
       // -name uses fnmatch on the basename, same as slash-free rsync patterns.
-      if (/[\r\n]/.test(pattern)) continue;
-      tests.add(`-name ${shellWordForFindTest(pattern)}`);
+      tests.add(`-name ${word}`);
     }
   }
   if (tests.size === 0) return '';

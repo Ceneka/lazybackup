@@ -25,6 +25,7 @@ import { normalizeS3Prefix } from '@/lib/backup/destination';
 import { nextS3ContinuationToken, withS3Client } from '@/lib/s3';
 import type { S3ProfileConfig } from '@/lib/s3';
 import { buildListDockerVolumeFilesCommand } from '@/lib/docker/volumes';
+import { applicableVolumeExcludes } from '@/lib/docker/volume-excludes';
 import { remotePathShellWord } from '@/lib/ssh/rsync';
 import { streamCommandOutput } from '@/lib/ssh/stream-command';
 
@@ -172,9 +173,7 @@ export async function probeS3Source(
 
 /**
  * Docker volume, listed read-only in the same helper image that packs it.
- * Volume excludes go to BusyBox tar, which treats leading `/`, `./` and
- * trailing `/` differently from rsync: those patterns are not applied here, so
- * the probe can only err towards "has files".
+ * Only the excludes the pack really applies count (see volume-excludes.ts).
  */
 export async function probeDockerVolume(
   exec: SourceProbeExec,
@@ -188,9 +187,7 @@ export async function probeDockerVolume(
       cappedFind('find . \\( -type f -o -type l \\) -print0', maxBytes)
     )
   );
-  const isExcluded = createExcludeMatcher(
-    excludePatterns.filter((pattern) => !/^\.?\/|\/$/.test(pattern))
-  );
+  const isExcluded = createExcludeMatcher(applicableVolumeExcludes(excludePatterns));
   return probeFromNames(result, (rel) => isExcluded(rel, false), maxBytes);
 }
 
