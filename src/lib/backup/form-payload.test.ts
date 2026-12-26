@@ -33,6 +33,7 @@ function makeFormData(overrides: Partial<BackupFormData> = {}): BackupFormData {
     enableDedup: false,
     deleteExtraneous: false,
     preserveMetadata: false,
+    allowEmptySource: false,
     bandwidthLimitMbps: '',
     runTimeoutMinutes: '',
     enableVersioning: false,
@@ -400,6 +401,18 @@ describe('formDataToPayload Bro (peer) destinations', () => {
   });
 });
 
+
+describe('formDataToPayload allowEmptySource', () => {
+  test('is sent for path, volume and copy, and dropped for other types', () => {
+    const send = (sourceType: 'path' | 'docker_volume' | 'database', copyOf?: string) =>
+      formDataToPayload(makeFormData({ allowEmptySource: true, sourceType }), copyOf)
+        .allowEmptySource;
+    expect(send('path')).toBe(true);
+    expect(send('docker_volume')).toBe(true);
+    expect(send('path', 'parent-1')).toBe(true);
+    expect(send('database')).toBe(false);
+  });
+});
 
 describe('formDataToPayload preserveMetadata', () => {
   test('forwards preserveMetadata for a plain path backup', () => {

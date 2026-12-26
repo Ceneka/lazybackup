@@ -11,7 +11,7 @@ import {
   createArtifactInspector,
   type ArtifactInspection,
 } from '@/lib/backup/artifact-inspect';
-import { streamCommandOutputToFile } from '@/lib/ssh/stream-command';
+import { writeLocalPathArchive } from '@/lib/backup/path-archive';
 
 /**
  * If encryption is enabled, encrypt a local file and return the `.age` path + name.
@@ -63,7 +63,13 @@ export async function maybeEncryptLocalArtifact(options: {
   };
 }
 
-/** Tar a local directory (or file) to a .tar.gz then optionally encrypt. */
+/**
+ * Tar a local directory (or file) to a .tar.gz then optionally encrypt.
+ *
+ * The members come from the source listing and the deterministic tar writer
+ * (`path-archive.ts`), so excludes mean the same as in every other mode and
+ * never match the source folder's own name.
+ */
 export async function packLocalPathArchive(options: {
   sourcePath: string;
   archiveBaseName: string;
@@ -79,6 +85,8 @@ export async function packLocalPathArchive(options: {
   tmpDir: string;
   sourceSha256?: string;
   selfTest: ArchiveSelfTestResult | null;
+  /** Lines for the run log (skipped/changed files). */
+  warnings: string[];
   /** Hash + self-test computed on the streamed tar bytes (single pass). */
   inspection: ArtifactInspection;
   /** SHA-256 of the returned `localPath` file (ciphertext when encrypted). */
@@ -88,25 +96,18 @@ export async function packLocalPathArchive(options: {
   const tarName = `${options.archiveBaseName}.tar.gz`;
   const tarPath = path.join(tmpDir, tarName);
 
-  const excludeArgs: string[] = [];
-  for (const pattern of options.excludePatterns || []) {
-    const p = pattern.trim();
-    if (p) excludeArgs.push(`--exclude=${p}`);
-  }
-
-  const resolved = path.resolve(options.sourcePath);
-  const parent = path.dirname(resolved);
-  const base = path.basename(resolved);
+  const rootName = path.basename(path.resolve(options.sourcePath)) || options.archiveBaseName;
 
   try {
     options.signal?.throwIfAborted();
     const inspector = createArtifactInspector(tarName);
-    await streamCommandOutputToFile({
-      argv: ['tar', '-czf', '-', ...excludeArgs, '-C', parent, base],
+    const { warnings } = await writeLocalPathArchive({
+      sourcePath: options.sourcePath,
+      rootName,
+      excludePatterns: options.excludePatterns ?? [],
       outputPath: tarPath,
+      inspector,
       signal: options.signal,
-      outputTransform: inspector,
-      label: 'Path archive pack',
     });
 
     // Fail here, on the plaintext, rather than landing/encrypting a truncated tar.
@@ -122,6 +123,7 @@ export async function packLocalPathArchive(options: {
         tmpDir,
         sourceSha256,
         selfTest,
+        warnings,
         inspection,
         artifactSha256: inspection.sha256,
       };
@@ -145,6 +147,7 @@ export async function packLocalPathArchive(options: {
       tmpDir,
       sourceSha256,
       selfTest,
+      warnings,
       inspection,
       artifactSha256: encrypted.artifactSha256,
     };

@@ -58,6 +58,7 @@ import {
 import { streamFileToCommandInput, streamFileToRemoteCommand } from '@/lib/ssh/stream-command';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import { extractTarGzArchive } from './tar-extract';
+import { guardEmptySource } from '@/lib/backup/empty-source-guard';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
 import { landGitMirrorDedup } from '@/lib/backup/git-dedup-source';
@@ -360,6 +361,8 @@ export type BackupConfigWithEndpoints = {
   deleteExtraneous?: boolean | null;
   /** Plain path trees: preserved hard links, ACLs, xattrs, sparse files and numeric ids. */
   preserveMetadata?: boolean | null;
+  /** Run even when the source is unexpectedly empty (empty-source guard). */
+  allowEmptySource?: boolean | null;
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null = unlimited. */
   bandwidthLimitKbps?: number | null;
   /** Optional wall-clock limit in minutes; null/undefined = no limit. */
@@ -1836,6 +1839,33 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       }
     }
 
+    // After the pre-backup commands (they may mount the source), before anything
+    // touches the destination: an unexpectedly empty source fails the run.
+    const sourceLog = await guardEmptySource({
+      configId: config.id,
+      historyId,
+      sourceType,
+      sourceKind,
+      sourcePath: config.sourcePath,
+      allowEmptySource: Boolean(config.allowEmptySource),
+      // A plain S3 → local copy downloads the whole prefix (no excludes).
+      excludePatterns:
+        sourceKind === 's3' && destinationKind === 'local' && !useDedup && !useEncryptedLand
+          ? []
+          : excludePatterns,
+      s3SourceProfile: config.sourceS3Profile ? toS3ProfileConfig(config.sourceS3Profile) : null,
+      parentHistoryId: config.linkedCopy?.parentHistoryId ?? null,
+      remoteExec: async (command) => {
+        sourceSsh ??= await connectToServer(normalizeServer(config.server!), sshConnectOptions);
+        return sourceSsh.execCommand(command, { signal });
+      },
+      signal,
+    });
+    if (sourceLog) {
+      liveLog(sourceLog);
+      diskSpaceLog = [diskSpaceLog, sourceLog].filter(Boolean).join('\n');
+    }
+
     signal.throwIfAborted();
     livePhase('preparing destination');
     liveLog('Preparing destination…');
@@ -3186,6 +3216,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               : '',
             useEncryptedLand ? `Encryption: age` : '',
             fallbackLog,
+            ...packed.warnings,
             packed.selfTest ? formatArchiveSelfTest(packed.selfTest) : '',
             landed.stdout,
             // Repeat at the end: the 512 KiB log cap keeps the tail only.

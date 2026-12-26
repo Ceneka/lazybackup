@@ -100,6 +100,24 @@ export function buildPackDockerVolumeCommand(
     .join(' ');
 }
 
+/**
+ * Run a listing script inside the volume root with the same read-only mount as
+ * the pack command (a missing volume fails instead of being created).
+ */
+export function buildListDockerVolumeFilesCommand(volumeName: string, script: string): string {
+  assertValidDockerVolumeName(volumeName);
+  return [
+    REMOTE_STANDARD_PATH,
+    `docker volume inspect ${shellSingleQuote(volumeName)} >/dev/null`,
+    '&&',
+    REMOTE_STANDARD_PATH,
+    'docker run --rm -w /data',
+    `--mount ${shellSingleQuote(`type=volume,source=${volumeName},target=/data,readonly,volume-nocopy`)}`,
+    HELPER_IMAGE,
+    `sh -c ${shellSingleQuote(script)}`,
+  ].join(' ');
+}
+
 export type DockerVolumeRestoreScriptOptions = {
   /**
    * Selective restore: keep the existing volume root and existing ancestor

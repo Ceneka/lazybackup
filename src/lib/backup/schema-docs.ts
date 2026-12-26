@@ -46,6 +46,8 @@ export const BACKUP_FIELD_DOCS = {
     'Delete files at the destination that are gone from the source; plain folder backups only',
   preserveMetadata:
     'Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only',
+  allowEmptySource:
+    'Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder and Docker volume backups, and linked copies',
   bandwidthLimitKbps: 'Transfer cap in KiB/s; null is unlimited',
   runTimeoutMinutes: 'Stop a run after this many minutes; null is no limit',
   restoreTestIntervalDays: 'Days between automatic restore tests; null or 0 is off',
