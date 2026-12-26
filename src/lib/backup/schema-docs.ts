@@ -43,7 +43,7 @@ export const BACKUP_FIELD_DOCS = {
   enableDedup:
     'Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination',
   deleteExtraneous:
-    'Delete files at the destination that are gone from the source; plain folder backups only',
+    'Delete files at the destination that are gone from the source; plain folder backups only. Older versions, dedup storage and archives in the same folder are kept',
   preserveMetadata:
     'Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only',
   bandwidthLimitKbps: 'Transfer cap in KiB/s; null is unlimited',
@@ -59,7 +59,7 @@ export const BACKUP_FIELD_DOCS = {
   gfsKeepDaily: 'Daily versions to keep in `gfs` mode',
   gfsKeepWeekly: 'Weekly versions to keep in `gfs` mode',
   gfsKeepMonthly: 'Monthly versions to keep in `gfs` mode',
-  enableFileRetention: 'Delete files older than `retentionMaxAge`',
+  enableFileRetention: 'Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has',
   retentionMaxAge: 'Maximum file age, in `retentionMaxAgeUnit`',
   retentionMaxAgeUnit: 'Unit of `retentionMaxAge`',
   retentionMinKeep: 'Newest files always kept, whatever their age',
