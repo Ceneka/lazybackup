@@ -1,5 +1,5 @@
 import { listLocalEntryNames, listRemoteEntryNames } from './source-file-names';
-import { parseVersionDirName } from './version-names';
+import { DELETING_VERSION_PREFIX, parseVersionDirName } from './version-names';
 import {
   entryNameUnderDestination,
   ownRunEntryNames,
@@ -18,6 +18,14 @@ const GENERIC_RULES = [
   `P /${VERSION_GLOB}-[0-9]*/`,
   `P /${CHUNK_STORE}/`,
   'P /*.chunks.json',
+];
+
+/** `.deleting-<version>` folders and `PARTIAL_ARCHIVE_RE` files, as rsync patterns. */
+const UNFINISHED_ENTRY_PATTERNS = [
+  `/${DELETING_VERSION_PREFIX}${VERSION_GLOB}*`,
+  ...['tar', 'sql', 'sqlite'].flatMap((kind) =>
+    ['', '.age'].map((suffix) => `/.*.${kind}.gz${suffix}.${'[0-9a-f]'.repeat(16)}.partial`)
+  ),
 ];
 
 function isLazyBackupEntry(name: string): boolean {
@@ -107,14 +115,19 @@ export async function resolveMirrorProtection(options: {
 /**
  * Anchored exclude patterns for the older runs that share a non-versioned
  * run's folder, so restoring or copying that run does not carry them along.
+ * Half-deleted versions and interrupted archive uploads have no name on a
+ * history row, so they are matched by the exact shape LazyBackup gives them.
  */
 export async function otherRunExcludes(options: {
   config: DestinationRef & { id: string; destinationPath: string };
   historyId: string;
   artifactPath: string;
-}): Promise<string[]> {
+}): Promise<{ patterns: string[]; count: number }> {
   // A versioned run's folder is itself below the destination: nothing to skip.
-  if (entryNameUnderDestination(options.artifactPath, options.config)) return [];
+  if (entryNameUnderDestination(options.artifactPath, options.config)) {
+    return { patterns: [], count: 0 };
+  }
   const names = await ownRunEntryNames(options.config, { exceptHistoryId: options.historyId });
-  return [...names].filter(usableName).sort().map(anchoredRsyncName);
+  const patterns = [...names].filter(usableName).sort().map(anchoredRsyncName);
+  return { patterns: [...patterns, ...UNFINISHED_ENTRY_PATTERNS], count: patterns.length };
 }

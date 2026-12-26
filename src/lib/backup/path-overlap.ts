@@ -109,9 +109,11 @@ type RemoteExec = (command: string) => Promise<{ code: number | null; stdout?: s
 
 /** Canonical path on the server, or null when it cannot be read there. */
 async function canonicalRemote(exec: RemoteExec, value: string): Promise<string | null> {
+  // Like `canonicalLocal`: missing trailing parts are kept as written.
   const script =
-    `p=${remotePathShellWord(value)}; if [ -d "$p" ]; then cd "$p" && pwd -P; ` +
-    `else d=$(dirname "$p"); cd "$d" && d=$(pwd -P) && printf '%s/%s\\n' "\${d%/}" "$(basename "$p")"; fi`;
+    `p=${remotePathShellWord(value)}; r=; while [ ! -d "$p" ]; do ` +
+    `r="/$(basename "$p")$r"; n=$(dirname "$p"); [ "$n" != "$p" ] || exit 1; p=$n; done; ` +
+    `cd "$p" && d=$(pwd -P) && d="\${d%/}$r" && printf '%s\\n' "\${d:-/}"`;
   const result = await exec(`sh -c ${shellSingleQuote(script)}`).catch(() => null);
   const line = result?.code === 0 ? (result.stdout || '').replace(/\n$/, '') : '';
   return line.startsWith('/') ? line : null;
@@ -160,6 +162,15 @@ export async function findPathOverlap(
     destination: source && destination ? destination : config.destinationPath,
     ...rules,
   });
+}
+
+/**
+ * Add {@link PathOverlap.exclude} to the user's patterns, in place. The first
+ * matching rule wins, so it goes before every user rule (a `+ …` rule must not
+ * bring the destination back) but after the last `!`, which clears the list.
+ */
+export function addOverlapExclude(patterns: string[], exclude: string): void {
+  patterns.splice(patterns.lastIndexOf('!') + 1, 0, exclude);
 }
 
 /** Log line for {@link PathOverlap.exclude}. */

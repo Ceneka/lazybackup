@@ -143,6 +143,27 @@ describe('plain S3 tree', () => {
     expect(s3.objects.has('www/gone.txt')).toBe(true);
   });
 
+  test('a single-file source records its list, so older objects are not part of the run', async () => {
+    await fs.writeFile(path.join(src, 'app.conf'), 'v1');
+    s3.objects.set('www/older', Buffer.from('older'));
+    const file = path.join(src, 'app.conf');
+    const row = await run(await makeConfig({ sourcePath: file, excludePatterns: '*.conf' }));
+    expect(row).toMatchObject({ status: 'success', fileCount: 1, totalSize: 2 });
+    expect(row.artifactSha256).toMatch(/^[0-9a-f]{64}$/);
+    const checked = await testS3PathTree({
+      artifactPath: row.artifactPath!,
+      destinationS3Profile: profile,
+      manifestSha256: row.artifactSha256,
+      expectedFileCount: row.fileCount,
+      expectedTotalSize: row.totalSize,
+      logOutput: row.logOutput,
+    });
+    expect(checked.files).toBe(1);
+    await fs.writeFile(file, 'v2');
+    await restore(row.id, file);
+    expect(await fs.readFile(file, 'utf8')).toBe('v1');
+  });
+
   test('the restore test reads the same files and notices a missing one', async () => {
     await fs.writeFile(path.join(src, 'a.txt'), 'aa');
     await fs.writeFile(path.join(src, 'b.txt'), 'bb');

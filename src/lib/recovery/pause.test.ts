@@ -95,6 +95,36 @@ describe('recovery pause', () => {
     }
   });
 
+  test('a version that was being written at the snapshot is not a leftover', async () => {
+    await database.insert(schema.backupConfigs).values({
+      id: 'rec', name: 'Rec', sourcePath: '/src', destinationPath: '/dst', schedule: '0 0 * * *',
+    });
+    const row = { configId: 'rec', startTime: new Date() };
+    const versionPath = '/dst/2026-01-01_00-00-00';
+    await database.insert(schema.backupHistory).values([
+      { ...row, id: 'was-running', status: 'running', versionPath },
+      { ...row, id: 'had-failed', status: 'failed', versionPath: '/dst/2025-12-31_00-00-00' },
+    ]);
+    const paths = async () =>
+      Object.fromEntries(
+        (await database.query.backupHistory.findMany()).map((entry) => [entry.id, entry.versionPath])
+      );
+    try {
+      // An ordinary restart keeps it: that folder really is unfinished.
+      await atBoot.loadRecoveryPause(recovered);
+      expect((await paths())['was-running']).toBe(versionPath);
+
+      await fs.writeFile(recovered, '');
+      await atBoot.loadRecoveryPause(recovered);
+      expect(await paths()).toEqual({
+        'was-running': null,
+        'had-failed': '/dst/2025-12-31_00-00-00',
+      });
+    } finally {
+      await database.delete(schema.backupConfigs);
+    }
+  });
+
   test('only the database inside an instance archive carries the stamp', async () => {
     const previous = process.env.DATABASE_URL;
     process.env.DATABASE_URL = `file:${dbPath}`;

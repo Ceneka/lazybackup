@@ -138,6 +138,35 @@ describe('source and destination on the same machine', () => {
     expect(await fs.readdir(path.join(cfg.destinationPath, 'x'))).toEqual(['back[1]']);
   });
 
+  withRsync('backups inside the source do not hide that the source was emptied', async () => {
+    for (const mode of [{ deleteExtraneous: true }, { enableVersioning: true }]) {
+      const source = `src-${counter}`;
+      await write(`${source}/a`, 'a');
+      const cfg = config({
+        sourcePath: path.join(dir, source),
+        destinationPath: path.join(dir, source, 'back'),
+        ...mode,
+      });
+      const good = await run(cfg);
+      expect(good.status).toBe('success');
+      await fs.rm(path.join(dir, source, 'a'));
+      const emptied = await run(cfg);
+      expect(emptied.errorMessage).toContain('Source is empty');
+      expect(await fs.readFile(path.join(good.artifactPath!, 'a'), 'utf8')).toBe('a');
+    }
+  });
+
+  withRsync('an include rule does not bring the destination back', async () => {
+    await write('src/a', 'a');
+    await write('src/skip/b', 'b');
+    const cfg = config({
+      destinationPath: path.join(dir, 'src/back'),
+      excludePatterns: '*.old\n!\n+ back\n+ a\n*',
+    });
+    for (let i = 0; i < 2; i += 1) expect((await run(cfg)).errorMessage).toBeNull();
+    expect(await fs.readdir(cfg.destinationPath)).toEqual(['a']);
+  });
+
   test('a deduplicated backup inside its source does not store itself', async () => {
     await write('src/a', 'a');
     const cfg = config({ destinationPath: path.join(dir, 'src/back'), enableDedup: true });
@@ -195,6 +224,30 @@ describe('source and destination on the same machine', () => {
       { deleteExtraneous: false }
     );
     expect(same.exclude).toBe('/b');
+  });
+
+  test('on one server, a missing destination is resolved through its links', async () => {
+    await write('src/a', 'a');
+    await fs.symlink(path.join(dir, 'src'), path.join(dir, 'link'));
+    const server = { id: 'a', host: 'h1', port: 22 };
+    const overlap = await findPathOverlap(
+      {
+        sourceKind: 'server',
+        destinationKind: 'server',
+        sourcePath: path.join(dir, 'src'),
+        destinationPath: path.join(dir, 'link/new folder/back'),
+        server,
+        destinationServer: server,
+      },
+      {
+        deleteExtraneous: false,
+        exec: async (command) => {
+          const result = spawnSync('sh', ['-c', command], { encoding: 'utf8' });
+          return { code: result.status, stdout: result.stdout };
+        },
+      }
+    );
+    expect(overlap.exclude).toBe('/new folder/back');
   });
 });
 

@@ -166,7 +166,7 @@ import { transferWarnings } from '@/lib/ssh/rsync-output';
 import { SSH_TRANSFER_LOG_LINE, pushFileOverSsh } from '@/lib/ssh/push-file';
 import { checkRemoteHasTar, pullTreeOverSsh, pushTreeOverSsh } from './ssh-tar-transfer';
 import { pullTreeWithScp } from './scp-fallback';
-import { findPathOverlap, overlapExcludeLog } from './path-overlap';
+import { addOverlapExclude, findPathOverlap, overlapExcludeLog } from './path-overlap';
 import {
   detectSingleFileSource,
   recordSingleFileSource,
@@ -1106,8 +1106,10 @@ async function relayServerToServer(
         remoteDestination: options.destPath,
         keyPath: destKeyPath,
         excludePatterns: [],
-        deleteExtraneous: options.deleteExtraneous,
-        protectFilters: options.protectFilters,
+        // The relay folder holds only the one file: a mirror push would delete
+        // everything else in the destination folder.
+        deleteExtraneous: options.sourceIsFile ? false : options.deleteExtraneous,
+        protectFilters: options.sourceIsFile ? [] : options.protectFilters,
         preserveMetadata: options.preserveMetadata,
         linkDest: options.linkDest,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
@@ -1872,6 +1874,35 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       }
     }
 
+    // Plain copies of one file land in the destination folder under its name.
+    // Archives handle a single file themselves, except when it is pulled first.
+    let sourceIsFile = false;
+    if (sourceType === 'path' && sourceKind !== 's3' && !useDedup) {
+      if (sourceKind === 'server' && config.server && !sourceSsh) {
+        sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
+      }
+      sourceIsFile = await detectSingleFileSource(sourceKind, config.sourcePath, sourceSsh);
+      if (sourceIsFile && !useEncryptedLand) await recordSingleFileSource(historyId);
+    }
+    // Before the empty-source guard: backups stored inside the source are not
+    // source files, and an emptied source must not look like it still has some.
+    const overlap = await findPathOverlap(config, {
+      sourceIsFile,
+      deleteExtraneous,
+      exec: async (command) => {
+        // Only called when both ends are the same server.
+        sourceSsh ??= await connectToServer(normalizeServer(config.server!), sshConnectOptions);
+        return sourceSsh.execCommand(command, { signal });
+      },
+    });
+    if (overlap.problem) throw new Error(overlap.problem);
+    let overlapLog = '';
+    if (overlap.exclude) {
+      addOverlapExclude(excludePatterns, overlap.exclude);
+      overlapLog = overlapExcludeLog(config.destinationPath, overlap.exclude);
+      liveLog(overlapLog);
+    }
+
     // After the pre-backup commands (they may mount the source), before anything
     // touches the destination: an unexpectedly empty source fails the run.
     const sourceLog = await guardEmptySource({
@@ -1922,28 +1953,6 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     destSsh = preparedDestination.destSsh;
     failedVersionCleanup = preparedDestination.failedVersionCleanup;
 
-    // Plain copies of one file land in the destination folder under its name.
-    // Archives handle a single file themselves, except when it is pulled first.
-    let sourceIsFile = false;
-    if (sourceType === 'path' && sourceKind !== 's3' && !useDedup) {
-      if (sourceKind === 'server' && config.server && !sourceSsh) {
-        sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
-      }
-      sourceIsFile = await detectSingleFileSource(sourceKind, config.sourcePath, sourceSsh);
-      if (sourceIsFile && !useEncryptedLand) await recordSingleFileSource(historyId);
-    }
-    const overlap = await findPathOverlap(config, {
-      sourceIsFile,
-      deleteExtraneous,
-      exec: destSsh ? (command) => destSsh!.execCommand(command, { signal }) : null,
-    });
-    if (overlap.problem) throw new Error(overlap.problem);
-    let overlapLog = '';
-    if (overlap.exclude) {
-      excludePatterns.push(overlap.exclude);
-      overlapLog = overlapExcludeLog(config.destinationPath, overlap.exclude);
-      liveLog(overlapLog);
-    }
     // A linked copy reads a finished backup: nothing may vanish there.
     const copyMode = { sourceIsFile, allowVanished: !config.linkedCopy };
 
@@ -3442,27 +3451,13 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       artifactPath = remoteDestination;
     } else if (sourceKind === 'local' && destinationKind === 's3' && s3DestProfile && s3DestinationPrefix != null) {
       const localSource = expandLocalPath(config.sourcePath);
-      const uploaded = sourceIsFile
-        ? {
-            fileCount: 1,
-            totalSize: (
-              await uploadFile(
-                s3DestProfile,
-                localSource,
-                [s3DestinationPrefix, path.basename(localSource)].filter(Boolean).join('/'),
-                { bandwidthLimitKbps, signal }
-              )
-            ).size,
-            skippedSymlinks: [],
-            warnings: [],
-            manifestSha256: undefined,
-          }
-        : await uploadDirectory(s3DestProfile, localSource, s3DestinationPrefix, {
-            bandwidthLimitKbps,
-            signal,
-            excludePatterns,
-            writeManifest: true,
-          });
+      // A single file is stored under its name; exclude patterns select inside folders.
+      const uploaded = await uploadDirectory(s3DestProfile, localSource, s3DestinationPrefix, {
+        bandwidthLimitKbps,
+        signal,
+        excludePatterns: sourceIsFile ? [] : excludePatterns,
+        writeManifest: true,
+      });
       usedMethod = 'local-s3';
       s3TreeStats = uploaded;
       artifactSha256 = uploaded.manifestSha256;
@@ -4148,7 +4143,7 @@ async function executeLinkedCopyWithSignal(
       preBackupCommands: null,
       postBackupCommands: null,
       onFailureCommands: null,
-      excludePatterns: olderParentRuns.length > 0 ? olderParentRuns.join('\n') : null,
+      excludePatterns: olderParentRuns.patterns.length > 0 ? olderParentRuns.patterns.join('\n') : null,
       deleteExtraneous: false,
       linkedCopy: linkInfo,
     };
@@ -6624,14 +6619,15 @@ async function restorePathBackupUnlocked(
         treePath = nested.treePath;
         transferLines.push(nested.log);
       } else {
-        olderRuns = await otherRunExcludes({
+        const older = await otherRunExcludes({
           config: { ...effective, id: historyEntry.configId },
           historyId: historyEntry.id,
           artifactPath: historyEntry.artifactPath,
         });
-        if (olderRuns.length > 0) {
+        olderRuns = older.patterns;
+        if (older.count > 0) {
           transferLines.push(
-            `Skipped ${olderRuns.length} older backup item(s) stored in the same folder`
+            `Skipped ${older.count} older backup item(s) stored in the same folder`
           );
         }
       }

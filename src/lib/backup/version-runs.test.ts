@@ -177,6 +177,10 @@ describe('mirror deletes after versioning or dedup was switched off', () => {
     expect(await exists(path.join(dest, 'stale.txt'))).toBe(false);
     expect(mirrored.logOutput).toContain('Mirror deletes: kept 4 older backup item(s)');
 
+    // What an interrupted deletion and an interrupted upload leave behind.
+    await fs.mkdir(path.join(dest, '.deleting-2025-01-01_00-00-00.0a1b'));
+    await fs.writeFile(path.join(dest, '.site.tar.gz.age.0123456789abcdef.partial'), 'cut');
+
     // Those older items are not part of the mirrored run.
     const target = path.join(root, 'restored');
     await restorePathBackup(mirrored.id, { confirm: true, targetPath: target, allowRetarget: true });

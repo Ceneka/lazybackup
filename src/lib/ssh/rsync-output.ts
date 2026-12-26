@@ -160,6 +160,17 @@ export function vanishedFilesWarning(vanished: { count: number; names: string[] 
   return lines.join('\n');
 }
 
+/** Sum of the {@link vanishedFilesWarning} counts in a run log. */
+export function parseVanishedFileCount(logOutput: string | null | undefined): number {
+  let count = 0;
+  for (const match of (logOutput ?? '').matchAll(
+    /^WARNING: (\d+) file\(s\) vanished from the source while the backup was reading it/gm
+  )) {
+    count += Number(match[1]);
+  }
+  return count;
+}
+
 /** rsync's "Partial transfer due to vanished source files". */
 export const RSYNC_EXIT_VANISHED = 24;
 

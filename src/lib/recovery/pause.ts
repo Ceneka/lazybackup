@@ -45,12 +45,12 @@ function automation(): AutomationState {
 }
 
 async function open(database?: RuntimeDb) {
-  const [db, { settings }, orm] = await Promise.all([
+  const [db, { settings, backupHistory }, orm] = await Promise.all([
     database ?? import('@/lib/db').then((module) => module.db),
     import('@/lib/db/schema'),
     import('drizzle-orm'),
   ]);
-  return { db, settings, orm };
+  return { db, settings, backupHistory, orm };
 }
 
 export function getRecoveryPause(): RecoveryPause | null {
@@ -105,7 +105,7 @@ export async function loadRecoveryPause(
   options: { database?: RuntimeDb; now?: Date } = {}
 ): Promise<RecoveryPause | null> {
   const now = options.now ?? new Date();
-  const { db, settings, orm } = await open(options.database);
+  const { db, settings, backupHistory, orm } = await open(options.database);
   const rows = await db
     .select({ key: settings.key, value: settings.value })
     .from(settings)
@@ -129,6 +129,13 @@ export async function loadRecoveryPause(
     .values({ id: RECOVERY_PAUSE_KEY, key: RECOVERY_PAUSE_KEY, value })
     .onConflictDoUpdate({ target: settings.key, set: { value, updatedAt: now } });
   automation().pause = pause;
+  // Runs that were in progress when the snapshot was taken may have finished
+  // on the original. Startup marks them failed next; without its folder on the
+  // row, a complete version is not taken for the leftover of a failed run.
+  await db
+    .update(backupHistory)
+    .set({ versionPath: null })
+    .where(orm.eq(backupHistory.status, 'running'));
   await db.delete(settings).where(orm.eq(settings.key, INSTANCE_SNAPSHOT_KEY));
   await fs.rm(recoveredFile, { force: true });
   return pause;
