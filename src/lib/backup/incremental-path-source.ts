@@ -31,6 +31,8 @@ export type PathSourceEntry = Omit<TarEntry, 'mtime'> & {
   ino: string;
   nlink: number;
   linkTarget: string;
+  /** Local adapter only: device number (inode numbers repeat across mounts). */
+  dev?: string;
 };
 
 export type PathSourceListing = {
@@ -250,6 +252,7 @@ function localEntryFromStat(
     mtime: formatNsTime(stat.mtimeNs),
     ctime: formatNsTime(stat.ctimeNs),
     ino: stat.ino.toString(),
+    dev: stat.dev.toString(),
     nlink: Number(stat.nlink),
     mode: Number(stat.mode & 0o7777n),
     uid: Number(stat.uid),
@@ -268,7 +271,20 @@ function localFullPath(rootPath: string, relPath: string): string {
 export function createLocalPathSourceAdapter(
   options: LocalPathSourceOptions
 ): PathSourceAdapter {
-  const rootPath = path.resolve(options.rootPath);
+  // A root that is a symlink is followed, like rsync and the shell do: listing
+  // the link itself would store an empty archive. Names, catalog identity and
+  // error messages keep the configured path.
+  const configuredPath = path.resolve(options.rootPath);
+  let rootPath = configuredPath;
+  let rootResolved = false;
+  const resolveRoot = async (): Promise<void> => {
+    try {
+      rootPath = await fs.realpath(configuredPath);
+      rootResolved = true;
+    } catch (error) {
+      throw new Error(`Cannot read source path ${configuredPath}: ${describeError(error)}`);
+    }
+  };
   const lstat = options.lstatImpl ?? lstatBig;
   const strict = options.strict === true;
 
@@ -280,20 +296,12 @@ export function createLocalPathSourceAdapter(
       const matcher: ExcludeMatcher = createExcludeMatcher(
         listOptions.excludePatterns ?? []
       );
+      await resolveRoot();
       let rootStat: BigIntStats;
       try {
         rootStat = await lstat(rootPath);
       } catch (error) {
-        throw new Error(`Cannot read source path ${rootPath}: ${describeError(error)}`);
-      }
-      if (rootStat.isSymbolicLink()) {
-        const linkTarget = await fs.readlink(rootPath).catch(() => '');
-        return {
-          root: localEntryFromStat(rootStat, '', 'l', linkTarget),
-          entries: [],
-          skippedSpecial: 0,
-          vanishedDuringListing: 0,
-        };
+        throw new Error(`Cannot read source path ${configuredPath}: ${describeError(error)}`);
       }
       if (rootStat.isFile()) {
         return {
@@ -389,6 +397,8 @@ export function createLocalPathSourceAdapter(
     async *fetch(relPaths, fetchOptions = {}): AsyncIterable<PathSourceFetchedFile> {
       const signal = fetchOptions.signal;
       signal?.throwIfAborted();
+      // Read the same folder that was listed, even if the link moved since.
+      if (!rootResolved) await resolveRoot();
       const vanished: string[] = [];
       const changed: string[] = [];
       const openHandles = new Set<Awaited<ReturnType<typeof fs.open>>>();
