@@ -34,6 +34,8 @@ const USER_PARTIAL_FILES = [
   '.dataset.tar.gz.partial',
   '.export.tar.gz.deadbeef.partial',
   '.photo.jpg.deadbeefdeadbeef.partial',
+  '.notes.age.deadbeefdeadbeef.partial',
+  'db.sql.gz.age.deadbeefdeadbeef.partial',
 ];
 
 const exists = (p: string) =>
@@ -68,6 +70,7 @@ beforeAll(async () => {
   // Partial archives under the storage root.
   await entry(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.deadbeefdeadbeef.partial'), oldTime, 'file');
   await entry(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.cafebabecafebabe.partial'), freshTime, 'file');
+  await entry(path.join(storageRoot, 'srv', 'backup', '.db.sql.gz.age.deadbeefdeadbeef.partial'), oldTime, 'file');
   await entry(path.join(storageRoot, 'srv', 'backup', 'db.tar.gz'), oldTime, 'file');
   // Files of the user's own tree, mirrored under the storage root.
   for (const name of USER_PARTIAL_FILES) {
@@ -133,6 +136,8 @@ describe('sweepStaleAppTemps', () => {
     expect(await exists(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.deadbeefdeadbeef.partial'))).toBe(
       false
     );
+    // Encrypted archives land under the same kind of temporary name.
+    expect(await exists(path.join(storageRoot, 'srv', 'backup', '.db.sql.gz.age.deadbeefdeadbeef.partial'))).toBe(false);
     expect(await exists(path.join(storageRoot, 'srv', 'backup', '.db.tar.gz.cafebabecafebabe.partial'))).toBe(
       true
     );

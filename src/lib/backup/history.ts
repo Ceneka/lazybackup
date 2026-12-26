@@ -1,5 +1,5 @@
 import { db } from '@/lib/db';
-import { backupConfigs, backupHistory } from '@/lib/db/schema';
+import { backupConfigs, backupHistory, s3Profiles } from '@/lib/db/schema';
 import { emitBackupEvent } from '@/lib/events/backup-events';
 import { beginLiveRun, finishLiveRun } from '@/lib/events/run-live-log';
 import { markSupersededArtifacts } from '@/lib/backup/artifact-retention';
@@ -65,6 +65,18 @@ function emitFinished(options: {
   });
 }
 
+async function withDestinationS3Location(
+  snapshot: RestoreConfigSnapshot
+): Promise<RestoreConfigSnapshot> {
+  if (snapshot.destinationKind !== 's3' || !snapshot.destinationS3ProfileId) return snapshot;
+  const profile = await db.query.s3Profiles.findFirst({
+    where: eq(s3Profiles.id, snapshot.destinationS3ProfileId),
+    columns: { endpoint: true, bucket: true },
+  });
+  if (!profile) return snapshot;
+  return { ...snapshot, destinationS3Location: `${profile.endpoint}|${profile.bucket}` };
+}
+
 /**
  * Create a new backup history entry for a started backup
  */
@@ -88,11 +100,12 @@ export async function createBackupHistoryEntry(
   // Freeze the restore-relevant config now: later edits must not redirect
   // restores of this run. Legacy rows keep configSnapshot null (live config).
   // Linked copies pass their own merged snapshot (parent source + copy dest).
-  const configSnapshot = options?.configSnapshot
-    ? typeof options.configSnapshot === 'string'
+  const configSnapshot =
+    typeof options?.configSnapshot === 'string'
       ? options.configSnapshot
-      : JSON.stringify(options.configSnapshot)
-    : JSON.stringify(buildRestoreSnapshot(config));
+      : JSON.stringify(
+          await withDestinationS3Location(options?.configSnapshot ?? buildRestoreSnapshot(config))
+        );
 
   const newEntry = await db
     .insert(backupHistory)

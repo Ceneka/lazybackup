@@ -123,9 +123,14 @@ export function createThrottleTransform(
  */
 export function createThrottledReadStream(
   filePath: string,
-  bytesPerSecond: number | null | undefined
+  bytesPerSecond: number | null | undefined,
+  /** Stop after this many bytes (a file that keeps growing while it is read). */
+  maxBytes?: number
 ): ReturnType<typeof createReadStream> | PassThrough {
-  const source = createReadStream(filePath);
+  const source = createReadStream(
+    filePath,
+    maxBytes != null && maxBytes > 0 ? { start: 0, end: maxBytes - 1 } : undefined
+  );
   if (!bytesPerSecond || bytesPerSecond <= 0) return source;
   const output = new PassThrough();
   pipeline(source, createThrottleTransform(bytesPerSecond), output).catch((error) => {

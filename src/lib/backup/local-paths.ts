@@ -52,6 +52,30 @@ export function confineRelativePath(rootDir: string, relativePath: string): stri
   return resolved;
 }
 
+/**
+ * Like {@link confineRelativePath} for names that come from an S3 key. Only `/`
+ * separates folders there: a backslash, CR or newline is part of the file name
+ * (`dev-disk-by\x2duuid.swap`, macOS `Icon\r`) and has to survive a restore.
+ */
+export function confineS3KeyPath(rootDir: string, relativeKey: string): string {
+  if (relativeKey.includes('\0')) {
+    throw new Error('Path contains a NUL byte');
+  }
+  const segments = relativeKey.split('/').filter((s) => s && s !== '.');
+  if (segments.length === 0) {
+    throw new Error('Invalid path');
+  }
+  if (segments.includes('..')) {
+    throw new Error('Path traversal is not allowed');
+  }
+  const root = path.resolve(rootDir);
+  const resolved = path.resolve(root, ...segments);
+  if (resolved === root || !isPathInside(root, resolved)) {
+    throw new Error('Path escapes destination directory');
+  }
+  return resolved;
+}
+
 export function allowArbitraryLocalPaths(): boolean {
   return process.env.ALLOW_ARBITRARY_LOCAL_PATHS === 'true';
 }

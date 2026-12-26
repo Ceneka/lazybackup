@@ -188,6 +188,8 @@ export type PushFileOptions = {
   identityKeyPath: string;
   rsyncAvailable: boolean;
   scpAvailable: boolean;
+  /** `remotePath` is itself a temporary name the caller renames and cleans up. */
+  toTemporaryName?: boolean;
   /** Cap the transfer in KiB/s. Omitted/null = unlimited. */
   bandwidthLimitKbps?: number | null;
   /** Abort the transfer (run cancelled); the child process is killed. */
@@ -221,6 +223,7 @@ export async function pushFileToRemote(options: PushFileOptions): Promise<{
     target: options,
     localPath: options.localPath,
     remotePath: options.remotePath,
+    toTemporaryName: options.toTemporaryName,
     bandwidthLimitKbps: options.bandwidthLimitKbps,
     signal: options.signal,
   });

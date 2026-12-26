@@ -12,8 +12,16 @@ import path from 'path';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { normalizeS3Prefix } from './destination';
+import { confineS3KeyPath } from './local-paths';
 import { S3_SOURCE_DIR_MODE, S3_SOURCE_FILE_MODE } from './s3-path-source';
 import { joinS3Key, uploadFile, withS3Client, type S3ProfileConfig } from '@/lib/s3';
+import {
+  loadS3TreeManifest,
+  S3_TREE_MANIFEST_NAME,
+  s3TreeManifestKey,
+  type S3TreeManifest,
+  type S3TreeManifestFile,
+} from '@/lib/s3/tree-manifest';
 import {
   buildRsyncArgv,
   remotePathShellWord,
@@ -56,6 +64,8 @@ export type S3TreeLocation = {
   profile: S3ProfileConfig;
   bucket: string;
   prefix: string;
+  /** File list of the run; null/omitted = everything under the prefix. */
+  manifest?: S3TreeManifest | null;
 };
 export type TreeLocation = LocalTreeLocation | SshTreeLocation | S3TreeLocation;
 
@@ -441,6 +451,133 @@ async function listS3DirectoryPages(
   });
 }
 
+/** S3 tree of one run: loads the file list the run recorded, when it did. */
+export async function openS3TreeLocation(options: {
+  profile: S3ProfileConfig;
+  bucket: string;
+  prefix: string;
+  manifestSha256: string | null | undefined;
+  signal?: AbortSignal;
+}): Promise<S3TreeLocation> {
+  const loaded = await withS3Client(options.profile, (client) =>
+    loadS3TreeManifest(
+      client,
+      options.bucket,
+      options.prefix,
+      options.manifestSha256,
+      options.signal
+    )
+  );
+  return {
+    kind: 's3',
+    profile: options.profile,
+    bucket: options.bucket,
+    prefix: options.prefix,
+    manifest: loaded.manifest,
+  };
+}
+
+function manifestFileEntry(file: S3TreeManifestFile): TreeEntry {
+  return {
+    name: file.path.slice(file.path.lastIndexOf('/') + 1),
+    path: file.path,
+    type: 'file',
+    size: file.size,
+    mtime: Math.floor(file.mtimeMs / 1000),
+    mode: 0o644,
+  };
+}
+
+function manifestDirEntry(relPath: string): TreeEntry {
+  return {
+    name: relPath.slice(relPath.lastIndexOf('/') + 1),
+    path: relPath,
+    type: 'dir',
+    size: 0,
+    mtime: 0,
+    mode: 0o755,
+  };
+}
+
+function listManifestDirectory(manifest: S3TreeManifest, rel: string): TreeEntry[] {
+  const base = rel ? `${rel}/` : '';
+  const entries = new Map<string, TreeEntry>();
+  for (const file of manifest.files) {
+    if (!file.path.startsWith(base)) continue;
+    const slash = file.path.indexOf('/', base.length);
+    if (slash === -1) {
+      entries.set(file.path, manifestFileEntry(file));
+    } else {
+      const dir = file.path.slice(0, slash);
+      if (!entries.has(dir)) entries.set(dir, manifestDirEntry(dir));
+    }
+  }
+  if (entries.size === 0) {
+    throw restoreRequestError(`Path not found in backup: ${rel || '/'}`, 'invalid-request');
+  }
+  return [...entries.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function statManifestEntry(manifest: S3TreeManifest, rel: string): TreeEntry | null {
+  let isDir = false;
+  for (const file of manifest.files) {
+    if (file.path === rel) return manifestFileEntry(file);
+    if (file.path.startsWith(`${rel}/`)) isDir = true;
+  }
+  return isDir ? manifestDirEntry(rel) : null;
+}
+
+/** Objects of the tree selected by `selection` ('' = all); throws when one is missing. */
+async function resolveS3Selection(
+  source: S3TreeLocation,
+  selection: readonly string[],
+  signal?: AbortSignal
+): Promise<Array<{ key: string; rel: string; size: number }>> {
+  const base = normalizeS3Prefix(source.prefix);
+  const keyOf = (rel: string) => (base ? `${base}/${rel}` : rel);
+  const out = new Map<string, { key: string; rel: string; size: number }>();
+  const add = (key: string, size: number) => {
+    const rel = base && key.startsWith(`${base}/`) ? key.slice(base.length + 1) : key;
+    if (!rel || rel === S3_TREE_MANIFEST_NAME || out.has(rel)) return;
+    out.set(rel, { key, rel, size });
+  };
+  for (const selected of selection) {
+    signal?.throwIfAborted();
+    if (source.manifest) {
+      const before = out.size;
+      let found = false;
+      for (const file of source.manifest.files) {
+        if (selected === '' || file.path === selected || file.path.startsWith(`${selected}/`)) {
+          found = true;
+          add(keyOf(file.path), file.size);
+        }
+      }
+      if (!found && out.size === before) {
+        throw selected === ''
+          ? restoreRequestError('Backup S3 tree is empty', 'artifact-missing')
+          : restoreRequestError(`Path not found in backup: ${selected}`, 'invalid-request');
+      }
+      continue;
+    }
+    if (selected !== '') {
+      const exact = await listS3ExactKey(source.profile, source.bucket, keyOf(selected), signal);
+      if (exact) {
+        add(keyOf(selected), exact.size);
+        continue;
+      }
+    }
+    const listPrefix = selected === '' ? (base ? `${base}/` : '') : `${keyOf(selected)}/`;
+    const objects = await listS3PrefixObjects(source.profile, source.bucket, listPrefix, signal);
+    if (objects.length === 0) {
+      throw selected === ''
+        ? restoreRequestError('Backup S3 tree is empty', 'artifact-missing')
+        : restoreRequestError(`Path not found in backup: ${selected}`, 'invalid-request');
+    }
+    for (const obj of objects) add(obj.key, obj.size);
+  }
+  return [...out.values()];
+}
+
 export async function listS3TreeDirectory(
   profile: S3ProfileConfig,
   bucket: string,
@@ -467,7 +604,7 @@ export async function listS3TreeDirectory(
   }
   for (const obj of objects) {
     const name = obj.key.slice(prefix.length);
-    if (!name || name.includes('/')) continue;
+    if (!name || name.includes('/') || obj.key === s3TreeManifestKey(base)) continue;
     entries.push({
       name,
       path: rel ? `${rel}/${name}` : name,
@@ -558,6 +695,7 @@ export async function listTreeDirectory(
 ): Promise<TreeEntry[]> {
   if (loc.kind === 'local') return listLocalTreeDirectory(loc.root, relPath, signal);
   if (loc.kind === 'ssh') return listSshTreeDirectory(loc.ssh, loc.root, relPath, signal);
+  if (loc.manifest) return listManifestDirectory(loc.manifest, normalizeTreeRequestPath(relPath));
   return listS3TreeDirectory(loc.profile, loc.bucket, loc.prefix, relPath, signal);
 }
 
@@ -643,6 +781,7 @@ export async function statTreeEntry(
   if (!rel) {
     return { name: '', path: '', type: 'dir', size: 0, mtime: 0, mode: 0o755 };
   }
+  if (loc.manifest) return statManifestEntry(loc.manifest, rel);
   const exact = await listS3ExactKey(loc.profile, loc.bucket, key, signal);
   if (exact) {
     return {
@@ -1147,6 +1286,8 @@ export async function runRsyncSelected(options: {
   paths: readonly string[];
   rsh?: string;
   preserveMetadata?: boolean;
+  /** Extra rsync flags (e.g. `S3_TREE_RESTORE_RSYNC_FLAGS`). */
+  extraFlags?: readonly string[];
   signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string }> {
   const dir = await fs.mkdtemp(path.join((await import('os')).tmpdir(), 'lazybackup-rsync-list-'));
@@ -1182,6 +1323,7 @@ export async function runRsyncSelected(options: {
             '--relative',
             '--recursive',
             '--no-implied-dirs',
+            ...(options.extraFlags ?? []),
           ],
           preserveMetadata: options.preserveMetadata,
           checksum: true,
@@ -1197,6 +1339,16 @@ export async function runRsyncSelected(options: {
   }
 }
 
+/**
+ * S3 objects carry no mode or owner, so a restore must not apply the staged
+ * ones: files already at the target keep theirs, new files get 0644/0755
+ * limited by the umask.
+ */
+export const S3_TREE_RESTORE_RSYNC_FLAGS = ['--no-perms', '--no-owner', '--no-group'] as const;
+
+export const S3_TREE_RESTORE_NOTE =
+  'Note: S3 trees hold no permissions, owners, symlinks or empty folders. Existing files kept their permissions; new ones got the defaults.';
+
 /** Download selected objects of an S3 tree into a local directory (validates first). */
 export async function downloadS3TreeSelection(options: {
   source: S3TreeLocation;
@@ -1205,50 +1357,7 @@ export async function downloadS3TreeSelection(options: {
   signal?: AbortSignal;
 }): Promise<{ files: number; bytes: number }> {
   const { source, selection, signal } = options;
-  const sourceBase = normalizeS3Prefix(source.prefix);
-  const keys: Array<{ key: string; rel: string; size: number }> = [];
-  const seen = new Set<string>();
-  const addObject = (key: string, size: number) => {
-    const rel =
-      sourceBase && key.startsWith(`${sourceBase}/`)
-        ? key.slice(sourceBase.length + 1)
-        : key;
-    if (!rel || seen.has(rel)) return;
-    seen.add(rel);
-    keys.push({ key, rel, size });
-  };
-  for (const selected of selection) {
-    signal?.throwIfAborted();
-    if (selected === '') {
-      const objects = await listS3PrefixObjects(
-        source.profile,
-        source.bucket,
-        sourceBase ? `${sourceBase}/` : '',
-        signal
-      );
-      if (objects.length === 0) {
-        throw restoreRequestError('Backup S3 tree is empty', 'artifact-missing');
-      }
-      for (const obj of objects) addObject(obj.key, obj.size);
-      continue;
-    }
-    const exactKey = joinS3Key(sourceBase, selected);
-    const exact = await listS3ExactKey(source.profile, source.bucket, exactKey, signal);
-    if (exact) {
-      addObject(exactKey, exact.size);
-      continue;
-    }
-    const objects = await listS3PrefixObjects(
-      source.profile,
-      source.bucket,
-      `${exactKey}/`,
-      signal
-    );
-    if (objects.length === 0) {
-      throw restoreRequestError(`Path not found in backup: ${selected}`, 'invalid-request');
-    }
-    for (const obj of objects) addObject(obj.key, obj.size);
-  }
+  const keys = await resolveS3Selection(source, selection, signal);
   await fs.mkdir(options.destDir, { recursive: true });
   const chmodDirs = new Set<string>();
   const ensureDir = async (dir: string): Promise<void> => {
@@ -1267,7 +1376,7 @@ export async function downloadS3TreeSelection(options: {
   let bytes = 0;
   for (const item of keys) {
     signal?.throwIfAborted();
-    const target = path.join(options.destDir, ...item.rel.split('/'));
+    const target = confineS3KeyPath(options.destDir, item.rel);
     await ensureDir(path.dirname(target));
     const result = await withS3Client(source.profile, (client) =>
       client.send(
@@ -1302,49 +1411,7 @@ export async function copyS3TreeSelection(options: {
   signal?: AbortSignal;
 }): Promise<{ files: number; bytes: number }> {
   const { source, selection, signal } = options;
-  const sourceBase = normalizeS3Prefix(source.prefix);
-  const keys: Array<{ key: string; rel: string }> = [];
-  const seen = new Set<string>();
-  const addObject = (key: string) => {
-    const rel = sourceBase && key.startsWith(`${sourceBase}/`)
-      ? key.slice(sourceBase.length + 1)
-      : key;
-    if (!rel || seen.has(rel)) return;
-    seen.add(rel);
-    keys.push({ key, rel });
-  };
-  for (const selected of selection) {
-    signal?.throwIfAborted();
-    if (selected === '') {
-      const objects = await listS3PrefixObjects(
-        source.profile,
-        source.bucket,
-        sourceBase ? `${sourceBase}/` : '',
-        signal
-      );
-      if (objects.length === 0) {
-        throw restoreRequestError('Backup S3 tree is empty', 'artifact-missing');
-      }
-      for (const obj of objects) addObject(obj.key);
-      continue;
-    }
-    const exactKey = joinS3Key(sourceBase, selected);
-    const exact = await listS3ExactKey(source.profile, source.bucket, exactKey, signal);
-    if (exact) {
-      addObject(exactKey);
-      continue;
-    }
-    const objects = await listS3PrefixObjects(
-      source.profile,
-      source.bucket,
-      `${exactKey}/`,
-      signal
-    );
-    if (objects.length === 0) {
-      throw restoreRequestError(`Path not found in backup: ${selected}`, 'invalid-request');
-    }
-    for (const obj of objects) addObject(obj.key);
-  }
+  const keys = await resolveS3Selection(source, selection, signal);
   let bytes = 0;
   for (const item of keys) {
     signal?.throwIfAborted();
@@ -1357,7 +1424,8 @@ export async function copyS3TreeSelection(options: {
     if (!result.Body) {
       throw restoreRequestError(`Object not found: s3://${source.bucket}/${item.key}`, 'artifact-missing');
     }
-    const targetKey = joinS3Key(normalizeS3Prefix(options.targetPrefix), item.rel);
+    const targetBase = normalizeS3Prefix(options.targetPrefix);
+    const targetKey = targetBase ? `${targetBase}/${item.rel}` : item.rel;
     const tempDir = await fs.mkdtemp(path.join((await import('os')).tmpdir(), 'lazybackup-s3-copy-'));
     const tempFile = path.join(tempDir, 'object');
     try {

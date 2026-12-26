@@ -179,12 +179,16 @@ async function* localTreeTar(options: {
   root: string;
   excludePatterns: readonly string[];
   stats: TransferStats;
+  /** Modes of entries already at the destination, by relative path bytes (latin1). */
+  existingModes?: ReadonlyMap<string, number>;
   signal?: AbortSignal;
 }): AsyncGenerator<Buffer> {
   const { stats, signal } = options;
   const excluded = createExcludeMatcher(options.excludePatterns);
   const rootBytes = Buffer.from(options.root.replace(/\/+$/, '') || '/');
   const full = (rel: Buffer) => (rel.length === 0 ? rootBytes : joinBytes(rootBytes, rel));
+  const modeOf = (rel: Buffer, stat: LocalStat) =>
+    options.existingModes?.get(rel.toString('latin1')) ?? stat.mode;
 
   async function* walk(dir: Buffer): AsyncGenerator<Buffer> {
     signal?.throwIfAborted();
@@ -210,9 +214,9 @@ async function* localTreeTar(options: {
           stats.dirs += 1;
           // Writable while its contents are extracted, then the real mode and
           // date: BusyBox tar applies both as soon as it reads the member.
-          yield headerBlocks(rel, '5', stat, { mode: stat.mode | 0o700 });
+          yield headerBlocks(rel, '5', stat, { mode: modeOf(rel, stat) | 0o700 });
           yield* walk(rel);
-          yield headerBlocks(rel, '5', stat);
+          yield headerBlocks(rel, '5', stat, { mode: modeOf(rel, stat) });
         } else if (stat.isSymbolicLink()) {
           const link = await fs.readlink(full(rel), { encoding: 'buffer' });
           if (stats.link(display, link)) yield headerBlocks(rel, '2', stat, { link });
@@ -237,7 +241,7 @@ async function* localTreeTar(options: {
     try {
       const stat = await handle.stat();
       if (!stat.isFile()) throw new Error(`${display} is no longer a regular file`);
-      yield headerBlocks(rel, '0', stat, { size: stat.size });
+      yield headerBlocks(rel, '0', stat, { size: stat.size, mode: modeOf(rel, stat) });
       let left = stat.size;
       while (left > 0) {
         signal?.throwIfAborted();
@@ -336,6 +340,36 @@ async function removeReplacedSymlinks(options: {
   }
 }
 
+/** Modes of the files and folders already at the destination. */
+async function listExistingModes(options: {
+  target: SshCommandTarget;
+  remoteDestination: string;
+  signal?: AbortSignal;
+}): Promise<Map<string, number>> {
+  const listing = await streamRemoteCommandOutput({
+    ...options.target,
+    remoteCommand: `${REMOTE_PATH}; cd ${remotePathShellWord(options.remoteDestination)} && find . \\( -type f -o -type d \\) -exec stat -c '%a %n' {} +`,
+    signal: options.signal,
+    maxBytes: MAX_LINK_LIST_BYTES,
+    label: 'Destination listing',
+  });
+  const chunks: Buffer[] = [];
+  for await (const chunk of listing.stdout) chunks.push(chunk);
+  const done = await listing.completion;
+  options.signal?.throwIfAborted();
+  if (done.code !== 0) {
+    throw new Error(
+      `Cannot read the permissions of existing files in ${options.remoteDestination}: ${done.stderr || `exit ${done.code ?? 'unknown'}`}`
+    );
+  }
+  const modes = new Map<string, number>();
+  for (const line of Buffer.concat(chunks).toString('latin1').split('\n')) {
+    const match = /^([0-7]{1,4}) \.\/(.+)$/.exec(line);
+    if (match) modes.set(match[2]!, parseInt(match[1]!, 8));
+  }
+  return modes;
+}
+
 export type TreeTransferResult = { stdout: string; stderr: string };
 
 /** Copy the contents of `localSource` into the existing folder `remoteDestination`. */
@@ -348,15 +382,19 @@ export async function pushTreeOverSsh(options: {
   deleteExtraneous?: boolean;
   bandwidthLimitKbps?: number | null;
   allowVanished?: boolean;
+  /** Entries already at the destination keep their mode (the source has none to give). */
+  keepExistingModes?: boolean;
   signal?: AbortSignal;
 }): Promise<TreeTransferResult> {
   const stats = new TransferStats();
   await removeReplacedSymlinks(options);
+  const existingModes = options.keepExistingModes ? await listExistingModes(options) : undefined;
   let input: Readable = Readable.from(
     localTreeTar({
       root: options.localSource,
       excludePatterns: options.excludePatterns,
       stats,
+      existingModes,
       signal: options.signal,
     }),
     { objectMode: false, highWaterMark: 1024 * 1024 }

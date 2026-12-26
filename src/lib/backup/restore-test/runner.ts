@@ -557,6 +557,7 @@ export async function runRestoreTest(options: {
       result = await testS3PathTree({
         artifactPath,
         destinationS3Profile: endpoints.destinationS3Profile,
+        manifestSha256: history.artifactSha256,
         ...treeCompareOptions,
         signal,
         log,

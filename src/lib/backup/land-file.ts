@@ -3,8 +3,18 @@ import { sha256File } from '@/lib/peer/digest';
 import { uploadPeerObject } from '@/lib/peer/client';
 import { verifyRemoteSha256 } from '@/lib/backup/verify-artifact';
 import {
+  commitRemotePartial,
+  discardRemotePartial,
+  fsyncDirectory,
+  fsyncFile,
+  partialArchiveName,
+  sweepRemotePartials,
+} from '@/lib/backup/partial-artifact';
+import {
   formatS3ArtifactPath,
+  headObjectSize,
   joinS3Key,
+  parseS3ArtifactPath,
   uploadFile,
   type S3ProfileConfig,
 } from '@/lib/s3';
@@ -16,7 +26,7 @@ import {
   writeTemporarySshIdentityFile,
   type Server,
 } from '@/lib/ssh';
-import { randomBytes } from 'crypto';
+import { constants as fsConstants } from 'fs';
 import fs from 'fs/promises';
 import type { SshSession } from '@/lib/ssh/session';
 import path from 'path';
@@ -64,7 +74,7 @@ export async function prepareDirectLocalArtifact(options: {
   const finalPath = path.join(options.localDestination, options.archiveName);
   const partialPath = path.join(
     options.localDestination,
-    `.${options.archiveName}.${randomBytes(8).toString('hex')}.partial`
+    partialArchiveName(options.archiveName)
   );
   let committed = false;
   return {
@@ -73,8 +83,12 @@ export async function prepareDirectLocalArtifact(options: {
       const artifactSha256 =
         commitOptions?.sha256?.trim().toLowerCase() || (await sha256File(partialPath));
       const stats = await fs.stat(partialPath);
+      // On disk before the rename: a power cut must never leave the final name
+      // pointing at bytes that were still in the page cache.
+      await fsyncFile(partialPath);
       await fs.rename(partialPath, finalPath);
       committed = true;
+      await fsyncDirectory(options.localDestination);
       return {
         artifactPath: finalPath,
         usedMethod: 'file-local',
@@ -190,7 +204,7 @@ export async function landLocalFileArtifact(options: {
       ].join('\n'),
       destSsh: options.destSsh ?? null,
       artifactSha256: reused.artifactSha256,
-      size: localSize,
+      size: reused.artifactSize ?? localSize,
       sourceSha256,
       uploadSkipped: true,
       artifactUploadedAt: reused.artifactUploadedAt,
@@ -202,18 +216,27 @@ export async function landLocalFileArtifact(options: {
     if (!options.localDestination) {
       throw new Error('Local destination path is required');
     }
-    const localArchivePath = path.join(options.localDestination, archiveName);
-    await fs.mkdir(options.localDestination, { recursive: true });
-    await fs.copyFile(localFilePath, localArchivePath);
-    const stats = await fs.stat(localArchivePath);
-    return {
-      artifactPath: localArchivePath,
-      usedMethod: 'file-local',
-      stdout: `Archive: ${archiveName}\nLocal path: ${localArchivePath}\nSize: ${stats.size} bytes`,
-      destSsh: options.destSsh ?? null,
-      artifactSha256,
-      size: stats.size,
-    };
+    // Never copy over the final name: a full disk or a killed process would
+    // truncate the previous good archive (often the only copy).
+    const landing = await prepareDirectLocalArtifact({
+      localDestination: options.localDestination,
+      archiveName,
+    });
+    try {
+      await fs.copyFile(localFilePath, landing.outputPath, fsConstants.COPYFILE_EXCL);
+      const copied = (await fs.stat(landing.outputPath)).size;
+      if (copied !== localSize) {
+        throw new Error(
+          `Archive copy is incomplete: ${copied} of ${localSize} bytes written to ${options.localDestination}`
+        );
+      }
+      options.signal?.throwIfAborted();
+      const landed = await landing.commit({ sha256: artifactSha256 });
+      return { ...landed, destSsh: options.destSsh ?? null };
+    } catch (error) {
+      await landing.discard();
+      throw error;
+    }
   }
 
   if (destinationKind === 'server') {
@@ -229,26 +252,46 @@ export async function landLocalFileArtifact(options: {
       await writeTemporarySshIdentityFile(destKey);
     const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(destSsh);
     const remoteArchivePath = `${options.remoteDestination.replace(/\/+$/, '')}/${archiveName}`;
-    const push = await pushFileToRemote({
-      localPath: localFilePath,
-      remotePath: remoteArchivePath,
-      username: options.destinationServer.username,
-      host: options.destinationServer.host,
-      port: options.destinationServer.port,
-      identityKeyPath: destKeyPath,
-      rsyncAvailable,
-      scpAvailable,
-      bandwidthLimitKbps: options.bandwidthLimitKbps,
-      signal: options.signal,
-    });
-    // Re-read the landed bytes: rsync/scp report success even if the remote
-    // disk silently truncated or the file was replaced. Password servers can
-    // run this through the same control session.
-    const remoteCheck = await verifyRemoteSha256({
-      run: (command) => destSsh!.execCommand(command),
-      remotePath: remoteArchivePath,
-      expectedSha256Hex: artifactSha256,
-    });
+    // Upload under a temporary name, check it there and only then rename: an
+    // interrupted or corrupted upload never replaces the previous good archive.
+    const run = (command: string) => destSsh!.execCommand(command);
+    await sweepRemotePartials(run, options.remoteDestination, archiveName);
+    const remotePartialPath = `${options.remoteDestination.replace(/\/+$/, '')}/${partialArchiveName(archiveName)}`;
+    let push: Awaited<ReturnType<typeof pushFileToRemote>>;
+    let remoteCheck: Awaited<ReturnType<typeof verifyRemoteSha256>>;
+    try {
+      push = await pushFileToRemote({
+        localPath: localFilePath,
+        remotePath: remotePartialPath,
+        toTemporaryName: true,
+        username: options.destinationServer.username,
+        host: options.destinationServer.host,
+        port: options.destinationServer.port,
+        identityKeyPath: destKeyPath,
+        rsyncAvailable,
+        scpAvailable,
+        bandwidthLimitKbps: options.bandwidthLimitKbps,
+        signal: options.signal,
+      });
+      // Re-read the landed bytes: rsync/scp report success even if the remote
+      // disk silently truncated or the file was replaced. Password servers can
+      // run this through the same control session.
+      remoteCheck = await verifyRemoteSha256({
+        run,
+        remotePath: remotePartialPath,
+        expectedSha256Hex: artifactSha256,
+      });
+      options.signal?.throwIfAborted();
+      await commitRemotePartial(run, {
+        partialPath: remotePartialPath,
+        finalPath: remoteArchivePath,
+        expectedSize: localSize,
+      });
+    } catch (error) {
+      await discardRemotePartial(run, remotePartialPath);
+      await cleanupDestIdentity().catch(() => {});
+      throw error;
+    }
     return {
       artifactPath: remoteArchivePath,
       usedMethod: 'file-push',
@@ -276,7 +319,17 @@ export async function landLocalFileArtifact(options: {
     const key = joinS3Key(options.s3DestinationPrefix, archiveName);
     const artifactPath = formatS3ArtifactPath(options.s3DestProfile.bucket, key);
     const reused = await reusable(artifactPath);
-    if (reused) return skippedResult(reused, 'file-s3-unchanged');
+    if (reused) {
+      // History alone cannot tell that the object was deleted by hand, by a
+      // lifecycle rule or with the bucket: upload again unless it is there.
+      const reusedKey = parseS3ArtifactPath(reused.artifactPath)?.key;
+      const storedSize = reusedKey
+        ? await headObjectSize(options.s3DestProfile, reusedKey, { signal: options.signal })
+        : null;
+      if (storedSize !== null && storedSize === reused.artifactSize) {
+        return skippedResult(reused, 'file-s3-unchanged');
+      }
+    }
     const uploaded = await uploadFile(options.s3DestProfile, localFilePath, key, {
       sha256Hex: artifactSha256,
       bandwidthLimitKbps: options.bandwidthLimitKbps,

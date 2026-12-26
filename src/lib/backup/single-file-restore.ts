@@ -57,6 +57,7 @@ export async function restoreSingleFileLocal(
   options?: {
     signal?: AbortSignal;
     preserveMetadata?: boolean;
+    additionalOptions?: string[];
     deps?: Partial<SingleFileRestoreDeps>;
   }
 ): Promise<{ stdout: string; stderr: string }> {
@@ -71,6 +72,7 @@ export async function restoreSingleFileLocal(
       destinationPath: target,
       preserveMetadata: options?.preserveMetadata,
       checksum: true,
+      additionalOptions: options?.additionalOptions,
     }),
     { signal: options?.signal }
   );
@@ -90,6 +92,9 @@ export async function restoreSingleFileToServer(options: {
   rsyncAvailable: boolean;
   signal?: AbortSignal;
   preserveMetadata?: boolean;
+  additionalOptions?: string[];
+  /** A file already at the target keeps its mode when the server has no rsync. */
+  keepExistingMode?: boolean;
   deps?: Partial<SingleFileRestoreDeps>;
 }): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'ssh' }> {
   const deps = { ...defaultDeps, ...options.deps };
@@ -126,6 +131,7 @@ export async function restoreSingleFileToServer(options: {
       ),
       preserveMetadata: options.preserveMetadata,
       checksum: true,
+      additionalOptions: options.additionalOptions,
     });
     const result = await deps.runRsync(argv, { signal: options.signal });
     return { ...result, method: 'rsync' };
@@ -134,6 +140,7 @@ export async function restoreSingleFileToServer(options: {
     target: { ...options.server, identityKeyPath: options.keyPath },
     localPath: options.file,
     remotePath: options.target,
+    keepExistingMode: options.keepExistingMode,
     signal: options.signal,
   });
   return { ...result, method: 'ssh' };

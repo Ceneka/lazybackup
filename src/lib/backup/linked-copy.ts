@@ -283,6 +283,8 @@ export type LinkedCopyLogInfo = {
   parentSourcePath?: string;
   /** Parent's destination base path (stable catalog source key, not the version folder). */
   parentDestinationPath?: string;
+  /** Parent run's `artifactSha256`: names the files of an S3 tree to copy. */
+  parentArtifactSha256?: string | null;
 };
 
 /** First lines of a copy run's log (traceability back to the parent run). */

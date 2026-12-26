@@ -148,6 +148,47 @@ Archive backups are verified during the run, not only on restore day:
 
 Each check leaves one compact `Verified: …` line in the run log. Plain path trees (rsync and per-file S3 uploads) are not included.
 
+An archive is never written over the previous one. It goes to a hidden
+`.<archive>.<random>.partial` file next to its final name (local folder or SSH
+server), is checked and synced there, and only then renamed. A full disk, a cut
+connection or a killed run leaves the previous archive intact. The destination
+therefore needs room for the old and the new archive at the same time.
+
+An S3 upload is skipped as unchanged only when the previous run used the same
+profile, endpoint and bucket, and the object is still there with the recorded
+size.
+
+## Folders on S3
+
+A folder stored on S3 without deduplication or encryption is one object per
+file:
+
+- **Deleted files.** LazyBackup never deletes objects from a plain S3 folder
+  copy, because the prefix can hold data it did not write. Each run ends by
+  writing `.lazybackup-tree-v1` under the prefix: the list of the files that run
+  stored. Restore, Browse files, restore tests and linked copies read exactly
+  those files, so a file you deleted at the source does not come back. Runs made
+  by older versions have no list and still restore everything under the prefix.
+- **Not stored:** permissions, owners, symlinks and empty folders. A restore
+  leaves the permissions of files that already exist alone and gives new files
+  the defaults. Use deduplication if you need them back.
+- **Files S3 cannot hold.** Unreadable files, names that are not valid UTF-8 and
+  object keys over 1024 bytes make the run **fail at the end**, after everything
+  else was uploaded, with a list of the files. Fix, rename or exclude them. A
+  file that disappears or changes during the upload is only a warning.
+
+## Git mirrors
+
+- The cached mirror is checked on every run (every commit and folder is
+  followed, and packs up to 1 GiB in total are compared with their checksum).
+  A full `git fsck` runs once a week and after an interrupted update. A damaged
+  mirror is replaced by a fresh clone. If the remote itself is damaged, the run
+  fails and says so.
+- **Git LFS files and submodules are not in the backup**, only the LFS pointers
+  and the submodule URLs. The run log warns when the default branch uses them.
+- The restored mirror's default branch follows the remote. A remote without any
+  branch or tag fails the run.
+
 ## Restore tests
 
 **Verify** proves the stored chunks are intact; a **restore test** proves the

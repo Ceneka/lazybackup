@@ -8,6 +8,16 @@ import { expandLocalPath, instanceDataDir } from '@/lib/backup/local-paths';
 import { writeTemporarySshIdentityFile } from '@/lib/ssh';
 import type { ArtifactInspection } from '@/lib/backup/artifact-inspect';
 import { packGitMirrorTar } from './mirror-tar';
+import {
+  assertMirrorConnected,
+  assertPackChecksums,
+  describeMissingContent,
+  fullMirrorCheck,
+  fullMirrorCheckDue,
+  MirrorDamagedError,
+  recordFullMirrorCheck,
+  type GitRunner,
+} from './mirror-health';
 import { sshGitEnv, withoutRepoGitEnv } from './ssh-env';
 
 const execFileAsync = promisify(execFile);
@@ -250,6 +260,8 @@ export type GitMirrorPackResult = {
 /** Repack incremental fetch packs once the mirror has more than this many. */
 export const GIT_MIRROR_REPACK_PACK_THRESHOLD = 16;
 const MIRROR_INCOMPLETE_MARKER = '.incomplete';
+/** Present while a mirror is being updated; left behind by a crash or cancel. */
+const MIRROR_UPDATING_MARKER = '.updating';
 
 /**
  * Stable cache key input: canonicalize scheme/host casing and drop fragments
@@ -348,11 +360,61 @@ async function countRefs(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal
 ): Promise<number> {
-  const refs = await runGit(['--git-dir', mirrorDir, 'show-ref'], { env, signal });
+  let refs: { stdout: string };
+  try {
+    refs = await runGit(['--git-dir', mirrorDir, 'show-ref'], { env, signal });
+  } catch (error) {
+    // show-ref exits 1 without output when there is nothing to show.
+    const err = error as { code?: unknown; stdout?: unknown };
+    if (err?.code === 1 && !String(err.stdout ?? '').trim()) throw new GitRemoteEmptyError();
+    throw error;
+  }
   return refs.stdout
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean).length;
+}
+
+/** The remote answered but has no branches or tags: nothing to back up. */
+export class GitRemoteEmptyError extends Error {
+  constructor() {
+    super(
+      'The Git remote has no refs (no branches or tags), so there is nothing to back up. ' +
+        'Push a first commit, or check that the repository was not emptied or recreated. Earlier backups were not touched.'
+    );
+    this.name = 'GitRemoteEmptyError';
+  }
+}
+
+/**
+ * Point the mirror's HEAD at the remote's current default branch: a fetch
+ * updates every branch but not HEAD, and a clone of a restored mirror whose
+ * HEAD names a deleted branch checks out nothing. Best effort.
+ */
+async function syncMirrorHead(
+  mirrorDir: string,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal
+): Promise<string> {
+  try {
+    const remote = await runGit(
+      ['--git-dir', mirrorDir, 'ls-remote', '--symref', 'origin', 'HEAD'],
+      { env, timeoutMs: gitCallTimeout('ls-remote'), signal }
+    );
+    const target = /^ref: (refs\/heads\/\S+)\tHEAD$/m.exec(remote.stdout)?.[1];
+    if (!target) return '';
+    const current = await runGit(['--git-dir', mirrorDir, 'symbolic-ref', '-q', 'HEAD'], { env })
+      .then((result) => result.stdout.trim())
+      .catch(() => '');
+    if (current === target) return '';
+    // Fails when the branch appeared after the fetch: the next run handles it.
+    await runGit(['--git-dir', mirrorDir, 'show-ref', '--verify', '--quiet', target], { env });
+    await runGit(['--git-dir', mirrorDir, 'symbolic-ref', 'HEAD', target], { env });
+    return `Default branch is now ${target.slice('refs/heads/'.length)}`;
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return '';
+  }
 }
 
 type MirrorEntryKind = 'missing' | 'file' | 'dir' | 'other';
@@ -498,6 +560,34 @@ async function maybeGeometricRepack(
   }
 }
 
+/**
+ * A clone checks everything the remote sent, so it counts as a full check. The
+ * connectivity walk covers remotes on this host, which git copies unchecked.
+ */
+async function finishFreshClone(options: {
+  mirrorDir: string;
+  keyDir: string;
+  env: NodeJS.ProcessEnv;
+  git: GitRunner;
+  signal?: AbortSignal;
+}): Promise<number> {
+  const refCount = await countRefs(options.mirrorDir, options.env, options.signal);
+  await assertFreshMirrorConnected(options.git);
+  await recordFullMirrorCheck(options.keyDir);
+  return refCount;
+}
+
+async function assertFreshMirrorConnected(git: GitRunner): Promise<string | null> {
+  try {
+    return await assertMirrorConnected(git);
+  } catch (error) {
+    if (!(error instanceof MirrorDamagedError)) throw error;
+    throw new Error(
+      `The Git remote itself is damaged: a fresh clone is missing objects (${error.message}). Run "git fsck --full" on the remote repository; nothing was backed up and earlier backups were not touched.`
+    );
+  }
+}
+
 async function syncPersistentMirror(options: {
   mirrorDir: string;
   keyDir: string;
@@ -509,11 +599,19 @@ async function syncPersistentMirror(options: {
   const { mirrorDir, keyDir, markerPath, url, env, signal } = options;
   await fs.mkdir(keyDir, { recursive: true });
   await cleanupMirrorTempDirs(keyDir);
+  const git: GitRunner = (args) =>
+    runGit(['--git-dir', mirrorDir, ...args], {
+      env,
+      timeoutMs: gitCallTimeout('fetch'),
+      signal,
+    });
+  const updatingPath = path.join(keyDir, MIRROR_UPDATING_MARKER);
 
   const state = await inspectMirror(mirrorDir, url, markerPath);
   if (state !== 'ok') {
     await clonePersistentMirror({ keyDir, mirrorDir, markerPath, url, env, signal });
-    const refCount = await countRefs(mirrorDir, env, signal);
+    await fs.rm(updatingPath, { force: true });
+    const refCount = await finishFreshClone({ mirrorDir, keyDir, env, git, signal });
     return {
       refCount,
       mirrorReused: false,
@@ -521,11 +619,13 @@ async function syncPersistentMirror(options: {
     };
   }
 
-  // No marker here: fetch and repack are crash-safe in git (objects first,
-  // refs/old packs updated last), so an interrupted fetch leaves a usable
-  // mirror and the next run just fetches again instead of re-cloning.
-  let fetchError: unknown;
+  // Fetch and repack are crash-safe in git (objects first, refs/old packs
+  // updated last), so an interrupted fetch leaves a usable mirror. The marker
+  // only asks the next run for a full check instead of waiting for the weekly one.
+  let updateError: unknown;
   try {
+    const interrupted = (await entryKind(updatingPath)) !== 'missing';
+    await fs.writeFile(updatingPath, 'updating\n');
     await runGit(['--git-dir', mirrorDir, 'config', 'gc.auto', '0'], { env });
     await runGit(['--git-dir', mirrorDir, 'remote', 'update', '--prune'], {
       env,
@@ -533,38 +633,54 @@ async function syncPersistentMirror(options: {
       signal,
     });
     const refCount = await countRefs(mirrorDir, env, signal);
+    const headLog = await syncMirrorHead(mirrorDir, env, signal);
     await maybeGeometricRepack(mirrorDir, env, signal);
-    return {
-      refCount,
-      mirrorReused: true,
-      mirrorLog: 'Git mirror: incremental fetch (cache hit)',
-    };
+    const lines = ['Git mirror: incremental fetch (cache hit)', headLog];
+    // Old objects are never read by a fetch: without these checks a damaged
+    // mirror would be backed up as a success until retention removed every
+    // good version.
+    lines.push((await assertMirrorConnected(git)) ?? '');
+    if (interrupted || (await fullMirrorCheckDue(keyDir))) {
+      const incomplete = await fullMirrorCheck(git);
+      // Recorded even when it ran out of time: a repository too big for it
+      // must not spend that time on every run.
+      await recordFullMirrorCheck(keyDir);
+      lines.push(incomplete ?? 'Git mirror: full integrity check ok');
+    } else {
+      await assertPackChecksums(mirrorDir, { signal });
+    }
+    await fs.rm(updatingPath, { force: true });
+    return { refCount, mirrorReused: true, mirrorLog: lines.filter(Boolean).join('\n') };
   } catch (error) {
-    fetchError = error;
-    if (signal?.aborted || isGitTimeoutError(error)) throw error;
+    updateError = error;
+    if (signal?.aborted || isGitTimeoutError(error) || error instanceof GitRemoteEmptyError) {
+      throw error;
+    }
   }
 
   // Corrupt mirror or failed fetch: try one clean clone. If the remote itself
   // is unreachable/auth fails, keep both errors readable (fetch error first).
-  let cloneError: unknown;
+  const damaged = updateError instanceof MirrorDamagedError;
+  const updateMessage = updateError instanceof Error ? updateError.message : String(updateError);
   try {
     await clonePersistentMirror({ keyDir, mirrorDir, markerPath, url, env, signal });
-  } catch (error) {
-    cloneError = error;
-  }
-  if (cloneError !== undefined) {
+  } catch (cloneError) {
     if (signal?.aborted) throw cloneError;
-    const fetchMessage = fetchError instanceof Error ? fetchError.message : String(fetchError);
     const cloneMessage = cloneError instanceof Error ? cloneError.message : String(cloneError);
     throw new Error(
-      `Git mirror update failed: ${fetchMessage}; fresh clone also failed: ${cloneMessage}`
+      damaged
+        ? `The cached Git mirror is damaged (${updateMessage}) and a fresh clone failed: ${cloneMessage}. Nothing was backed up; the next run tries again.`
+        : `Git mirror update failed: ${updateMessage}; fresh clone also failed: ${cloneMessage}`
     );
   }
-  const refCount = await countRefs(mirrorDir, env, signal);
+  await fs.rm(updatingPath, { force: true });
+  const refCount = await finishFreshClone({ mirrorDir, keyDir, env, git, signal });
   return {
     refCount,
     mirrorReused: false,
-    mirrorLog: 'Git mirror: fresh clone (incremental fetch failed)',
+    mirrorLog: damaged
+      ? `Git mirror: fresh clone (the cached mirror was damaged: ${updateMessage})`
+      : 'Git mirror: fresh clone (incremental fetch failed)',
   };
 }
 
@@ -623,13 +739,21 @@ export async function withUpdatedGitMirror<T>(
           signal: options.signal,
         });
         const refCount = await countRefs(mirrorDir, env, options.signal);
+        const git: GitRunner = (args) =>
+          runGit(['--git-dir', mirrorDir, ...args], {
+            env,
+            timeoutMs: gitCallTimeout('fetch'),
+            signal: options.signal,
+          });
+        await assertFreshMirrorConnected(git);
+        const missing = await describeMissingContent(git);
         options.signal?.throwIfAborted();
         return await fn({
           mirrorDir,
           cacheKey: null,
           refCount,
           mirrorReused: false,
-          mirrorLog: 'Git mirror: fresh clone (no persistent cache)',
+          mirrorLog: ['Git mirror: fresh clone (no persistent cache)', ...missing].join('\n'),
         });
       } finally {
         if (ownScratch) await fs.rm(ownScratch, { recursive: true, force: true }).catch(() => {});
@@ -649,8 +773,16 @@ export async function withUpdatedGitMirror<T>(
         env,
         signal: options.signal,
       });
+      const missing = await describeMissingContent((args) =>
+        runGit(['--git-dir', mirrorDir, ...args], { env, signal: options.signal })
+      );
       options.signal?.throwIfAborted();
-      return fn({ mirrorDir, cacheKey: key, ...synced });
+      return fn({
+        mirrorDir,
+        cacheKey: key,
+        ...synced,
+        mirrorLog: [synced.mirrorLog, ...missing].join('\n'),
+      });
     });
   } finally {
     await cleanup?.();

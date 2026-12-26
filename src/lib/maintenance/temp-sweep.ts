@@ -1,3 +1,4 @@
+import { PARTIAL_ARCHIVE_RE } from '@/lib/backup/partial-artifact';
 import { PEER_UPLOAD_TEMP_PREFIX } from '@/lib/peer/capped-body';
 import type { Dirent } from 'fs';
 import fs from 'fs/promises';
@@ -27,14 +28,7 @@ export const LAZYBACKUP_TEMP_PREFIXES = [
  */
 export const PERSISTENT_TEMP_NAMES = new Set(['lazybackup-ssh']);
 
-/**
- * Exactly what `prepareDirectLocalArtifact` writes into a destination:
- * `.<archive>.<16 hex>.partial`, where the archive is a volume (`.tar.gz`), a
- * SQL dump (`.sql.gz`) or a SQLite snapshot (`.sqlite.gz`). The storage root
- * also holds mirrors of user folders, whose own `.partial` files must survive.
- */
-export const PARTIAL_ARCHIVE_RE =
-  /^\.[^/]+\.(?:tar|sql|sqlite)\.gz\.[0-9a-f]{16}\.partial$/;
+export { PARTIAL_ARCHIVE_RE };
 
 /** Bounded depth for the `.partial` walk; deeper trees are left alone. */
 export const PARTIAL_WALK_MAX_DEPTH = 6;

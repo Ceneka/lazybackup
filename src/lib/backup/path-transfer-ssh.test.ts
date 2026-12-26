@@ -12,6 +12,7 @@ import type { ServerRow } from '@/lib/db/schema';
 import { parseRsyncOutput } from '@/lib/utils/rsync-parser';
 import { pullFileFromRemote, pushFileToRemote } from '@/lib/ssh';
 import { runEphemeralDirectRsync } from '@/lib/ssh/ephemeral';
+import { pushFileOverSsh } from '@/lib/ssh/push-file';
 import { runRsync } from '@/lib/ssh/rsync';
 import type { SshExecOptions, SshSession } from '@/lib/ssh/session';
 import { parseBackupSkippedSymlinks, combineBackupLog } from './log-format';
@@ -314,6 +315,46 @@ describe('server without rsync', () => {
     expect(await read('dst/b')).toBe('shared');
     expect(await read('dst/c')).toBe('shared');
     expect(parseRsyncOutput(result.stdout).fileCount).toBe(3);
+  });
+
+  test('a restore of a tree without modes keeps those already on the server', async () => {
+    const source = path.join(dir, 'staged');
+    const dest = path.join(dir, 'app data');
+    await fs.mkdir(path.join(source, 'sub'), { recursive: true });
+    await fs.mkdir(path.join(dest, 'sub'), { recursive: true });
+    for (const name of ['run.sh', 'sub/secret', 'new']) {
+      await fs.writeFile(path.join(source, name), `restored ${name}`, { mode: 0o644 });
+    }
+    await fs.writeFile(path.join(dest, 'run.sh'), 'old');
+    await fs.chmod(path.join(dest, 'run.sh'), 0o755);
+    await fs.writeFile(path.join(dest, 'sub', 'secret'), 'old');
+    await fs.chmod(path.join(dest, 'sub', 'secret'), 0o600);
+    await fs.chmod(path.join(dest, 'sub'), 0o700);
+    const push = {
+      ssh: session({ rsync: false }),
+      server,
+      remoteDestination: dest,
+      keyPath: '/dev/null',
+      excludePatterns: [],
+      restore: true,
+      keepExistingModes: true,
+    };
+    await pushPathToServer({ ...push, localSource: source });
+    const mode = async (name: string) => (await fs.stat(path.join(dest, name))).mode & 0o777;
+    expect(await mode('run.sh')).toBe(0o755);
+    expect(await mode('sub/secret')).toBe(0o600);
+    expect(await mode('sub')).toBe(0o700);
+    expect(await mode('new')).toBe(0o644);
+    expect(await fs.readFile(path.join(dest, 'sub', 'secret'), 'utf8')).toBe('restored sub/secret');
+
+    await pushFileOverSsh({
+      target: { username: 'backup', host: 'box', port: 22, identityKeyPath: '/dev/null' },
+      localPath: path.join(source, 'new'),
+      remotePath: path.join(dest, 'run.sh'),
+      keepExistingMode: true,
+    });
+    expect(await mode('run.sh')).toBe(0o755);
+    expect(await fs.readFile(path.join(dest, 'run.sh'), 'utf8')).toBe('restored new');
   });
 
   test('without tar too, push fails with what to install', async () => {

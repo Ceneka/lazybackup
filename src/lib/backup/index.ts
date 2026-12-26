@@ -292,7 +292,10 @@ import {
   copyS3TreeSelection,
   downloadS3TreeSelection,
   expandRootTreeSelection,
+  openS3TreeLocation,
   runRsyncSelected,
+  S3_TREE_RESTORE_NOTE,
+  S3_TREE_RESTORE_RSYNC_FLAGS,
   validateTreeSelection,
   type TreeLocation,
 } from '@/lib/backup/tree-files';
@@ -642,12 +645,22 @@ type PathCopyMode = {
 };
 
 /** rsync argv for the source side: folder contents, or one file (a link is followed). */
-function rsyncSourceArgs(source: string, mode: PathCopyMode, excludePatterns: string[]) {
+function rsyncSourceArgs(
+  source: string,
+  mode: PathCopyMode,
+  excludePatterns: string[],
+  additionalOptions: string[] = []
+) {
   return mode.sourceIsFile
-    ? { sourcePath: source, additionalOptions: ['--copy-links'], checksum: mode.restore }
+    ? {
+        sourcePath: source,
+        additionalOptions: ['--copy-links', ...additionalOptions],
+        checksum: mode.restore,
+      }
     : {
         sourcePath: source.endsWith('/') ? source : `${source}/`,
         excludePatterns,
+        additionalOptions,
         checksum: mode.restore,
       };
 }
@@ -899,6 +912,10 @@ export async function pushPathToServer(options: {
   bandwidthLimitKbps?: number | null;
   /** Add rsync -H -A -X -S --numeric-ids and require ACL/xattr support on both ends. */
   preserveMetadata?: boolean;
+  /** Extra rsync flags. */
+  additionalOptions?: string[];
+  /** Files already at the target keep their mode when the server has no rsync. */
+  keepExistingModes?: boolean;
   /** Abort the transfer (run cancelled). */
   signal?: AbortSignal;
 } & PathCopyMode): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'ssh' }> {
@@ -916,7 +933,7 @@ export async function pushPathToServer(options: {
   if (rsyncAvailable) {
     const result = await runRsync(
       buildRsyncArgv({
-        ...rsyncSourceArgs(options.localSource, options, options.excludePatterns),
+        ...rsyncSourceArgs(options.localSource, options, options.excludePatterns, options.additionalOptions),
         destinationPath: await localRsyncOperand(options.server, options.remoteDestination),
         rsh: await sshRshForIdentity(options.server.port, options.keyPath),
         deleteExtraneous: options.deleteExtraneous,
@@ -965,13 +982,14 @@ export async function localPathCopy(
   signal?: AbortSignal,
   preserveMetadata?: boolean,
   mode: PathCopyMode = {},
-  protectFilters?: string[]
+  protectFilters?: string[],
+  additionalOptions?: string[]
 ): Promise<{ stdout: string; stderr: string }> {
   if (preserveMetadata) await assertLocalRsyncMetadataSupport();
   await fs.mkdir(destinationPath, { recursive: true });
   return runRsync(
     buildRsyncArgv({
-      ...rsyncSourceArgs(sourcePath, mode, excludePatterns),
+      ...rsyncSourceArgs(sourcePath, mode, excludePatterns, additionalOptions),
       destinationPath,
       deleteExtraneous,
       protectFilters,
@@ -1984,6 +2002,12 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     let mailboxPending = false;
     let artifactSha256: string | undefined;
     let landProvenance: LandProvenance = {};
+    /** Plain S3 legs count their own files; rsync statistics do not exist there. */
+    let s3TreeStats: { fileCount: number; totalSize: number } | null = null;
+    // A linked copy of an S3 tree takes the files of the parent run only.
+    const s3SourceTree = config.linkedCopy
+      ? { manifestSha256: config.linkedCopy.parentArtifactSha256 }
+      : undefined;
     /** Set when this run landed deduplicated chunks: logical vs newly stored bytes. */
     let dedupRunStats: { packedSize: number; newStoredBytes: number } | null = null;
     artifactPath =
@@ -3206,6 +3230,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           await fs.mkdir(localSourceDir, { recursive: true });
           await downloadPrefix(s3SourceProfile, normalizeS3Prefix(config.sourcePath), localSourceDir, {
             signal,
+            tree: s3SourceTree,
           });
         } else {
           throw new Error('Unsupported source for encrypted path backup');
@@ -3429,13 +3454,18 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
               )
             ).size,
             skippedSymlinks: [],
+            warnings: [],
+            manifestSha256: undefined,
           }
         : await uploadDirectory(s3DestProfile, localSource, s3DestinationPrefix, {
             bandwidthLimitKbps,
             signal,
             excludePatterns,
+            writeManifest: true,
           });
       usedMethod = 'local-s3';
+      s3TreeStats = uploaded;
+      artifactSha256 = uploaded.manifestSha256;
       artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
       backupResult = {
         stdout: [
@@ -3444,6 +3474,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           `Files: ${uploaded.fileCount}`,
           `Total size: ${uploaded.totalSize} bytes`,
           buildSkippedSymlinkWarning(uploaded.skippedSymlinks),
+          ...uploaded.warnings,
         ]
           .filter(Boolean)
           .join('\n'),
@@ -3478,8 +3509,11 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         const uploaded = await uploadDirectory(s3DestProfile, relayDir, s3DestinationPrefix, {
           bandwidthLimitKbps,
           signal,
+          writeManifest: true,
         });
         usedMethod = 'server-s3';
+        s3TreeStats = uploaded;
+        artifactSha256 = uploaded.manifestSha256;
         artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
         backupResult = {
           stdout: [
@@ -3488,6 +3522,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             `Files: ${uploaded.fileCount}`,
             `Total size: ${uploaded.totalSize} bytes`,
             buildSkippedSymlinkWarning(uploaded.skippedSymlinks),
+            ...uploaded.warnings,
             pull.stdout?.trim() ? `--- pull stdout ---\n${pull.stdout.trim()}` : '',
           ]
             .filter(Boolean)
@@ -3501,8 +3536,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const sourcePrefix = normalizeS3Prefix(config.sourcePath);
       const downloaded = await downloadPrefix(s3SourceProfile, sourcePrefix, localDestination, {
         signal,
+        tree: s3SourceTree,
       });
       usedMethod = 's3-local';
+      s3TreeStats = downloaded;
       artifactPath = localDestination;
       backupResult = {
         stdout: [
@@ -3525,6 +3562,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       try {
         const downloaded = await downloadPrefix(s3SourceProfile, sourcePrefix, relayDir, {
           signal,
+          tree: s3SourceTree,
         });
         if (!destSsh) {
           destSsh = await connectToServer(
@@ -3548,6 +3586,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           signal,
         });
         usedMethod = 's3-server';
+        s3TreeStats = downloaded;
         artifactPath = remoteDestination;
         backupResult = {
           stdout: [
@@ -3575,13 +3614,17 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       try {
         const downloaded = await downloadPrefix(s3SourceProfile, sourcePrefix, relayDir, {
           signal,
+          tree: s3SourceTree,
         });
-        const uploaded = await uploadDirectory(s3DestProfile, relayDir, s3DestinationPrefix, {
+        const uploaded = await uploadDirectory(s3DestProfile, downloaded.treePath, s3DestinationPrefix, {
           bandwidthLimitKbps,
           signal,
           excludePatterns,
+          writeManifest: true,
         });
         usedMethod = 's3-s3';
+        s3TreeStats = uploaded;
+        artifactSha256 = uploaded.manifestSha256;
         artifactPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
         backupResult = {
           stdout: [
@@ -3590,6 +3633,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             `Downloaded: ${downloaded.fileCount} files`,
             `Uploaded: ${uploaded.fileCount} files (${uploaded.totalSize} bytes)`,
             buildSkippedSymlinkWarning(uploaded.skippedSymlinks),
+            ...uploaded.warnings,
           ]
             .filter(Boolean)
             .join('\n'),
@@ -3683,7 +3727,13 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             totalSize: (await fs.stat(artifactPath)).size,
             transferredSize: (await fs.stat(artifactPath)).size,
           }
-        : archiveStats ?? parseRsyncOutput(backupResult.stdout);
+        : s3TreeStats
+          ? {
+              fileCount: s3TreeStats.fileCount,
+              totalSize: s3TreeStats.totalSize,
+              transferredSize: s3TreeStats.totalSize,
+            }
+          : archiveStats ?? parseRsyncOutput(backupResult.stdout);
     if (landProvenance.uploadSkipped) {
       // Nothing was sent: the destination already holds these bytes.
       parsedOutput.transferredSize = 0;
@@ -4008,6 +4058,7 @@ async function executeLinkedCopyWithSignal(
       parent.parentSnapshot?.sourcePath ?? parent.parentConfig.sourcePath,
     parentDestinationPath:
       parent.parentSnapshot?.destinationPath ?? parent.parentConfig.destinationPath,
+    parentArtifactSha256: parent.parentRun.artifactSha256,
   };
 
   // Instance archives are passphrase-wrapped, not age-vault encrypted: the copy
@@ -4891,7 +4942,12 @@ export async function resolveLocalPathRestoreTree(options: {
   /** Owning backup config (S3/SSH dedup index cache scope). */
   configId?: string | null;
   signal?: AbortSignal;
-}): Promise<{ treePath: string; tempDir: string | null }> {
+}): Promise<{
+  treePath: string;
+  tempDir: string | null;
+  /** Set for a plain S3 tree: its staged modes must not reach the target. */
+  s3Tree?: { warnings: string[] };
+}> {
   options.signal?.throwIfAborted();
   const kind = options.destinationKind || 'local';
   let tempDir: string | null = null;
@@ -4962,6 +5018,8 @@ export async function resolveLocalPathRestoreTree(options: {
       } else {
         const downloaded = await downloadPrefix(profile, parsed.key, tempDir, {
           signal: options.signal,
+          tree: { manifestSha256: options.expectedSha256, allowMissing: true },
+          restoreModes: true,
         });
         if (downloaded.fileCount === 0) {
           throw restoreRequestError(
@@ -4969,7 +5027,11 @@ export async function resolveLocalPathRestoreTree(options: {
             'artifact-missing'
           );
         }
-        return { treePath: tempDir, tempDir };
+        return {
+          treePath: downloaded.treePath,
+          tempDir,
+          s3Tree: { warnings: downloaded.warnings },
+        };
       }
     } else if (kind === 'peer' || kind === 'server') {
       const resolved = await resolveLocalRestoreArtifact({
@@ -5170,6 +5232,7 @@ function createRestoreArchiveHandleOpener(input: {
 
 async function openRestoreTreeLocation(input: {
   artifactPath: string;
+  artifactSha256: string | null;
   effective: EffectiveRestoreConfig;
   endpoints: RestoreEndpointRows;
   signal?: AbortSignal;
@@ -5193,12 +5256,13 @@ async function openRestoreTreeLocation(input: {
       throw restoreRequestError(`Invalid S3 artifact path: ${artifactPath}`, 'artifact-missing');
     }
     return {
-      loc: {
-        kind: 's3',
+      loc: await openS3TreeLocation({
         profile: toS3ProfileConfig(endpoints.destinationS3Profile),
         bucket: parsed.bucket,
         prefix: normalizeS3Prefix(parsed.key),
-      },
+        manifestSha256: input.artifactSha256,
+        signal,
+      }),
       cleanup: async () => {},
     };
   }
@@ -5357,6 +5421,7 @@ async function restorePathSelectionUnlocked(input: {
   if (kind === 'tree') {
     const { loc, cleanup } = await openRestoreTreeLocation({
       artifactPath,
+      artifactSha256,
       effective,
       endpoints,
       signal,
@@ -5472,12 +5537,14 @@ async function restorePathSelectionUnlocked(input: {
               destinationPath: dest,
               paths: rsyncSelection,
               preserveMetadata,
+              extraFlags: S3_TREE_RESTORE_RSYNC_FLAGS,
               signal,
             });
           } finally {
             await restoreLocalExistingDirMetadata(dirSnap);
           }
           transferLines.push(
+            S3_TREE_RESTORE_NOTE,
             `S3 restore: s3://${loc.bucket}/${loc.prefix} → ${dest}`,
             `Files: ${downloaded.files}`,
             `Total size: ${downloaded.bytes} bytes`,
@@ -5580,6 +5647,7 @@ async function restorePathSelectionUnlocked(input: {
                 paths: rsyncSelection,
                 rsh: rshTarget,
                 preserveMetadata,
+                extraFlags: loc.kind === 's3' ? S3_TREE_RESTORE_RSYNC_FLAGS : undefined,
                 signal,
               });
             } finally {
@@ -6487,6 +6555,8 @@ async function restorePathBackupUnlocked(
   const transferLines: string[] = [];
   /** Older runs of this backup that share a non-versioned run's folder. */
   let olderRuns: string[] = [];
+  /** Plain S3 trees: keep the permissions of files already at the target. */
+  let treeRsyncFlags: string[] | undefined;
 
   try {
     signal?.throwIfAborted();
@@ -6555,6 +6625,10 @@ async function restorePathBackupUnlocked(
             `Skipped ${olderRuns.length} older backup item(s) stored in the same folder`
           );
         }
+      }
+      if (resolvedTree.s3Tree) {
+        treeRsyncFlags = [...S3_TREE_RESTORE_RSYNC_FLAGS];
+        transferLines.push(...resolvedTree.s3Tree.warnings, S3_TREE_RESTORE_NOTE);
       }
     }
     signal?.throwIfAborted();
@@ -6676,6 +6750,7 @@ async function restorePathBackupUnlocked(
         liveLog(`Restoring local file ${dest}…`);
         const copied = await restoreSingleFileLocal(treePath, dest, {
           signal,
+          additionalOptions: treeRsyncFlags,
           preserveMetadata,
         });
         signal?.throwIfAborted();
@@ -6699,7 +6774,9 @@ async function restorePathBackupUnlocked(
           undefined,
           signal,
           preserveMetadata,
-          { restore: true }
+          { restore: true },
+          undefined,
+          treeRsyncFlags
         );
         signal?.throwIfAborted();
         transferLines.push(
@@ -6729,6 +6806,8 @@ async function restorePathBackupUnlocked(
           const push = singleFile
             ? await restoreSingleFileToServer({
                 ssh,
+                additionalOptions: treeRsyncFlags,
+                keepExistingMode: treeRsyncFlags !== undefined,
                 server: targetServer,
                 file: treePath,
                 target: serverTargetPath,
@@ -6744,6 +6823,8 @@ async function restorePathBackupUnlocked(
                 remoteDestination: serverTargetPath,
                 keyPath,
                 excludePatterns: olderRuns,
+                additionalOptions: treeRsyncFlags,
+                keepExistingModes: treeRsyncFlags !== undefined,
                 preserveMetadata,
                 signal,
                 restore: true,

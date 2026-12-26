@@ -26,6 +26,10 @@ export async function pushFileOverSsh(options: {
   localPath: string;
   remotePath: string;
   bandwidthLimitKbps?: number | null;
+  /** `remotePath` is itself a temporary name the caller checks, renames and cleans up. */
+  toTemporaryName?: boolean;
+  /** A file already at the target keeps its mode. */
+  keepExistingMode?: boolean;
   signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string }> {
   options.signal?.throwIfAborted();
@@ -41,9 +45,9 @@ export async function pushFileOverSsh(options: {
     input = throttle;
   }
   const target = remotePathShellWord(options.remotePath);
-  const temp = remotePathShellWord(
-    `${options.remotePath}.${randomBytes(6).toString('hex')}.partial`
-  );
+  const temp = options.toTemporaryName
+    ? target
+    : remotePathShellWord(`${options.remotePath}.${randomBytes(6).toString('hex')}.partial`);
   const mode = (stat.mode & 0o777).toString(8).padStart(3, '0');
   const result = await streamFileToRemoteCommand({
     username: options.target.username,
@@ -54,7 +58,7 @@ export async function pushFileOverSsh(options: {
       'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; umask 077; ' +
       `if cat > ${temp} && size=$(wc -c < ${temp}) && { [ "$size" -eq ${stat.size} ] || ` +
       `{ echo "wrote $size of ${stat.size} bytes" >&2; false; }; } && ` +
-      `chmod ${mode} ${temp} && mv -f ${temp} ${target}; then exit 0; fi; rm -f ${temp}; exit 1`,
+      `chmod ${options.keepExistingMode ? `"$(stat -c %a ${target} 2>/dev/null || echo ${mode})"` : mode} ${temp}${options.toTemporaryName ? '' : ` && mv -f ${temp} ${target}`}; then exit 0; fi; rm -f ${temp}; exit 1`,
     inputStream: input,
     inputLabel: options.localPath,
     signal: options.signal,
