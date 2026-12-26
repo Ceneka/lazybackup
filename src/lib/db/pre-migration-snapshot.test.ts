@@ -189,9 +189,11 @@ describe('maybeSnapshotBeforeMigration', () => {
       expect(await fs.readFile(snapshotPath)).toEqual(
         await fs.readFile(database.dbPath)
       );
-      expect(await fs.readFile(`${snapshotPath}-wal`)).toEqual(
-        await fs.readFile(`${database.dbPath}-wal`)
-      );
+      // The live WAL has gone on since: it starts with the copied frames.
+      const copiedWal = await fs.readFile(`${snapshotPath}-wal`);
+      const liveWal = await fs.readFile(`${database.dbPath}-wal`);
+      expect(copiedWal.length).toBeGreaterThan(0);
+      expect(liveWal.subarray(0, copiedWal.length).equals(copiedWal)).toBe(true);
       expect((await fs.stat(snapshotPath)).mode & 0o777).toBe(0o600);
       expect(logs.some((line) => line.includes('copy fallback'))).toBe(true);
     } finally {
@@ -254,6 +256,129 @@ describe('prunePreMigrationSnapshots', () => {
       expect(snapshots).not.toContain(
         'prune-on-create.db.pre-0.1.0-20260101-000000.db'
       );
+    } finally {
+      database.client.close();
+    }
+  });
+});
+
+describe('snapshots across upgrades', () => {
+  test('prunes by creation time, not by version name', async () => {
+    const database = await openDatabase('order.db');
+    try {
+      for (const name of ['0.8.1-20260101-000000', '0.9.0-20260201-000000', '0.9.1-20260301-000000']) {
+        await fs.writeFile(path.join(dir, `order.db.pre-${name}.db`), 'old');
+      }
+      const snapshot = await createPreMigrationSnapshot({
+        run: (query) => database.db.run(query),
+        dbPath: database.dbPath,
+        appVersion: '0.10.0',
+        now: FIXED_NOW,
+        log: () => undefined,
+      });
+      await fs.access(snapshot.path);
+      expect(await listPreMigrationSnapshots(database.dbPath)).toEqual([
+        'order.db.pre-0.9.0-20260201-000000.db',
+        'order.db.pre-0.9.1-20260301-000000.db',
+        'order.db.pre-0.10.0-20261212-102030.db',
+      ]);
+    } finally {
+      database.client.close();
+    }
+  });
+
+  test('never prunes the file just written, even when the clock went back', async () => {
+    const database = await openDatabase('clock.db');
+    try {
+      for (const stamp of ['20300101-000000', '20300102-000000', '20300103-000000']) {
+        await fs.writeFile(path.join(dir, `clock.db.pre-0.9.1-${stamp}.db`), 'old');
+      }
+      const snapshot = await createPreMigrationSnapshot({
+        run: (query) => database.db.run(query),
+        dbPath: database.dbPath,
+        appVersion: '0.10.0',
+        now: FIXED_NOW,
+        log: () => undefined,
+      });
+      await fs.access(snapshot.path);
+    } finally {
+      database.client.close();
+    }
+  });
+
+  test('a failing upgrade keeps its first snapshot and those of older versions', async () => {
+    const database = await openDatabase('retry.db');
+    const run = (query: SQL) => database.db.run(query);
+    const attempt = (minute: number) =>
+      maybeSnapshotBeforeMigration({
+        run,
+        databaseUrl: `file:${database.dbPath}`,
+        appVersion: '0.10.0',
+        now: new Date(Date.UTC(2026, 11, 12, 10, minute)),
+        log: () => undefined,
+      });
+    try {
+      await markVersion(database, '0.9.1');
+      const older = 'retry.db.pre-0.9.1-20260301-000000.db';
+      await fs.writeFile(path.join(dir, older), 'old');
+      const first = await attempt(0);
+      await database.db.run(sql`DELETE FROM widgets`); // the migration broke something
+      let last = first;
+      for (let minute = 1; minute <= 6; minute += 1) last = await attempt(minute);
+
+      expect(await listPreMigrationSnapshots(database.dbPath)).toEqual([
+        older,
+        path.basename(first.snapshotPath!),
+        path.basename(last.snapshotPath!),
+      ]);
+      const kept = createClient({ url: `file:${first.snapshotPath}` });
+      expect((await kept.execute('SELECT * FROM widgets')).rows).toHaveLength(1);
+      kept.close();
+    } finally {
+      database.client.close();
+    }
+  });
+
+  test('a failed snapshot leaves no file behind and says what to do', async () => {
+    const database = await openDatabase('full.db');
+    try {
+      const failing = createPreMigrationSnapshot({
+        run: (query) => database.db.run(query),
+        dbPath: database.dbPath,
+        appVersion: '0.10.0',
+        now: FIXED_NOW,
+        vacuumInto: async (target) => {
+          await fs.writeFile(target, 'half');
+          throw new Error('database or disk is full');
+        },
+        copyDatabase: async (_source, target) => {
+          await fs.writeFile(target, 'half');
+          await fs.writeFile(`${target}-wal`, 'half');
+          throw new Error('ENOSPC');
+        },
+        log: () => undefined,
+      });
+      await expect(failing).rejects.toThrow(/Free some space/);
+      const left = (await fs.readdir(dir)).filter((name) => name.startsWith('full.db.pre-'));
+      expect(left).toEqual([]);
+    } finally {
+      database.client.close();
+    }
+  });
+
+  test('removes a partial snapshot left by a killed start', async () => {
+    const database = await openDatabase('killed.db');
+    try {
+      const partial = path.join(dir, 'killed.db.pre-0.10.0-20261212-100000.db.partial');
+      await fs.writeFile(partial, 'half');
+      expect(await listPreMigrationSnapshots(database.dbPath)).toEqual([]);
+      await createPreMigrationSnapshot({
+        run: (query) => database.db.run(query),
+        dbPath: database.dbPath,
+        now: FIXED_NOW,
+        log: () => undefined,
+      });
+      await expect(fs.access(partial)).rejects.toThrow();
     } finally {
       database.client.close();
     }
