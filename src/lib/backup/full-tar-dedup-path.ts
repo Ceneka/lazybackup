@@ -135,7 +135,7 @@ export type TarStderrPolicy = {
 
 const IGNORED_LINE_RE = [
   /^tar: Exiting with failure status due to previous errors\s*$/,
-  /^tar: Error exit delayed from previous errors\.?\s*$/,
+  /^tar: Error exit delayed from previous errors\.?\s*$/i,
   /^tar: Removing leading [`'"]?\/['"]? from member names\s*$/,
 ];
 const VANISHED_RE = [

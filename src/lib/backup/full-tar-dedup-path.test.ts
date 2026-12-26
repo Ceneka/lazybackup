@@ -295,6 +295,10 @@ describe('source tar exit policy', () => {
     );
     expect(vanished.ok).toBe(true);
     expect(vanished.vanished).toBe(1);
+    // BusyBox words it differently (TAR-10).
+    const busybox = 'tar: ./s1: No such file or directory\ntar: error exit delayed from previous errors\n';
+    expect(evaluateSourceTarExit(1, null, busybox)).toMatchObject({ ok: true, vanished: 1 });
+    expect(evaluateSourceTarExit(1, null, `tar: short read\n${busybox}`).ok).toBe(false);
     expect(evaluateSourceTarExit(2, null, 'sh: cd: /x: No such file or directory\n').ok).toBe(false);
     expect(evaluateSourceTarExit(2, null, 'tar: boom\n').ok).toBe(false);
   });
