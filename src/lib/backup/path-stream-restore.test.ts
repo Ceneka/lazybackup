@@ -154,7 +154,6 @@ describe('scanPathRestoreArchive', () => {
     const cases: Array<{ entries: Array<Entry & { content?: string }>; error: RegExp }> = [
       { entries: [{ name: '/etc/passwd', content: 'x' }], error: /absolute path/ },
       { entries: [{ name: 'app/../../x', content: 'x' }], error: /path traversal/ },
-      { entries: [{ name: 'app\\x', content: 'x' }], error: /invalid path encoding/ },
       {
         entries: [
           { name: 'app/', type: 'directory' },
@@ -480,7 +479,7 @@ describe('restorePathStreamRemote', () => {
     );
     expect(streamed).toHaveLength(1);
     expect(streamed[0]!.remoteCommand).toContain(
-      "umask 000 && tar -xzf - -C '/srv/.restored.lazybackup-restore-AbC123'"
+      "tar -xzf - -C '/srv/.restored.lazybackup-restore-AbC123'"
     );
     const names = await tarNames(streamed[0]!.bytes);
     expect(names[0]).toBe('5:./');
@@ -523,7 +522,7 @@ describe('restorePathStreamRemote', () => {
     ).rejects.toThrow(/exited with code 2/);
     expect(calls.map((call) => call.command)).toEqual([
       buildRemotePathRestoreCommands('/srv/restored').prepare('tree'),
-      "rm -rf -- '/srv/.restored.lazybackup-restore-AbC123'",
+      "chmod -R u+rwX -- '/srv/.restored.lazybackup-restore-AbC123' 2>/dev/null; rm -rf -- '/srv/.restored.lazybackup-restore-AbC123'",
     ]);
   });
 
@@ -674,5 +673,143 @@ describe('restorePathStreamS3', () => {
     const { sink, objects } = fakeSink();
     await restorePathStreamS3({ input, scan, bucket: 'b', targetPath: '/dumps/app.db', sink });
     expect([...objects.keys()]).toEqual(['dumps/app.db']);
+  });
+});
+
+/** Raw archive writer: any mode, order and name. */
+function rawArchive(
+  members: Array<{ name: string; type?: '0' | '1' | '2' | '5'; mode?: number; body?: string; link?: string }>
+): Buffer {
+  const parts: Buffer[] = [];
+  for (const m of members) {
+    const body = Buffer.from(m.body ?? '');
+    parts.push(
+      ...buildRawTarHeaderBlocks({
+        nameBytes: Buffer.from(m.name),
+        typeflag: m.type ?? '0',
+        linkBytes: m.link ? Buffer.from(m.link) : null,
+        size: body.length,
+        mode: m.mode ?? 0o644,
+        uid: process.getuid!(),
+        gid: process.getgid!(),
+        mtime: 1_600_000_000,
+        uname: '',
+        gname: '',
+        pax: [],
+      }),
+      body,
+      Buffer.alloc((512 - (body.length % 512)) % 512)
+    );
+  }
+  return gzipSync(Buffer.concat([...parts, Buffer.alloc(1024)]));
+}
+
+describe('read-only folders (TAR-6)', () => {
+  // Byte order puts `ro-x` between `ro` and `ro/f`, which makes GNU tar apply
+  // the mode of `ro` before its files arrive.
+  const archive = rawArchive([
+    { name: 'app/', type: '5', mode: 0o555 },
+    { name: 'app/ro/', type: '5', mode: 0o555 },
+    { name: 'app/ro-x', body: 'x' },
+    { name: 'app/ro/deep/', type: '5', mode: 0o500 },
+    { name: 'app/ro/f', body: 'new' },
+    { name: 'app/ro/deep/g', body: 'g' },
+  ]);
+  const runners = [
+    { name: 'system tar', prefix: [] as string[] },
+    ...(Bun.which('busybox') ? [{ name: 'BusyBox tar', prefix: ['busybox'] }] : []),
+  ];
+
+  for (const runner of runners) {
+    test(`${runner.name}: new target, then merged into the read-only result`, async () => {
+      const dir = await scratch('ro');
+      const target = path.join(dir, 'out');
+      const input = bufferInput(archive);
+      const scan = await scanPathRestoreArchive(input.open(), { allowExternalSymlinks: true });
+      const { streamFileToCommandInput } = await import('@/lib/ssh/stream-command');
+      const restore = () =>
+        restorePathStreamLocal({
+          input,
+          scan,
+          target,
+          runTar: (o) =>
+            streamFileToCommandInput({ ...o, argv: [...runner.prefix, ...o.argv], label: 'tar' }),
+        });
+      const check = async () => {
+        expect(await fs.readFile(path.join(target, 'ro/f'), 'utf8')).toBe('new');
+        expect(await fs.readFile(path.join(target, 'ro/deep/g'), 'utf8')).toBe('g');
+        for (const [name, mode] of [['', 0o555], ['ro', 0o555], ['ro/deep', 0o500]] as const) {
+          const st = await fs.stat(path.join(target, name));
+          expect([name, st.mode & 0o777]).toEqual([name, mode]);
+        }
+      };
+      try {
+        await restore();
+        await check();
+        // A second restore replaces files inside the now read-only folders.
+        await fs.chmod(path.join(target, 'ro/f'), 0o644);
+        await fs.writeFile(path.join(target, 'ro/f'), 'old');
+        await restore();
+        await check();
+      } finally {
+        execFileSync('chmod', ['-R', 'u+rwX', dir]);
+      }
+    });
+  }
+
+  test('a failed restore leaves no read-only temp folder behind', async () => {
+    const dir = await scratch('ro-fail');
+    const target = path.join(dir, 'out');
+    const input = bufferInput(archive);
+    const scan = await scanPathRestoreArchive(input.open(), { allowExternalSymlinks: true });
+    await expect(
+      restorePathStreamLocal({
+        input,
+        scan,
+        target,
+        runTar: async (o) => {
+          for await (const _ of o.inputStream);
+          const tmp = o.argv.at(-1)!;
+          await fs.mkdir(path.join(tmp, 'ro'));
+          await fs.writeFile(path.join(tmp, 'ro/f'), 'x');
+          await fs.chmod(path.join(tmp, 'ro'), 0o555);
+          throw new Error('disk full');
+        },
+      })
+    ).rejects.toThrow('disk full');
+    expect(await fs.readdir(dir)).toEqual([]);
+  });
+});
+
+describe('staged extraction (extractTarGzArchive)', () => {
+  test('restores odd names and reports the links it leaves out (TAR-3, TAR-17)', async () => {
+    const { extractTarGzArchive } = await import('./tar-extract');
+    const dir = await scratch('staged');
+    const file = path.join(dir, 'a.tar.gz');
+    await fs.writeFile(
+      file,
+      rawArchive([
+        { name: 'app/', type: '5', mode: 0o555 },
+        { name: 'app/win\\cache\\f', body: 'data' },
+        { name: 'app/ok', type: '2', link: 'win\\cache\\f' },
+        ...Array.from({ length: 30 }, (_, i) => ({
+          name: `app/abs${i}`,
+          type: '2' as const,
+          link: `/srv/${i}`,
+        })),
+      ])
+    );
+    const extracted = await extractTarGzArchive(file);
+    expect(await fs.readFile(path.join(extracted.treePath, 'win\\cache\\f'), 'utf8')).toBe('data');
+    expect((await fs.readdir(extracted.treePath)).sort()).toEqual(['ok', 'win\\cache\\f']);
+    expect(extracted.symlinks).toBe(1);
+    expect(extracted.notes[0]).toBe('Symlinks not restored: 30');
+    expect(extracted.notes[1]).toBe(
+      'Warning: Skipping symlink abs0 -> /srv/0 (points outside the backup)'
+    );
+    expect(extracted.notes).toHaveLength(22);
+    const { removeTree } = await import('./remove-tree');
+    await removeTree(extracted.tempDir);
+    await expect(fs.lstat(extracted.tempDir)).rejects.toThrow(/ENOENT/);
   });
 });

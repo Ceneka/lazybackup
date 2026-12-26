@@ -1,7 +1,9 @@
 import type { peers, servers } from '@/lib/db/schema';
+import { formatChunkGcStreak, recordChunkGcOutcome } from './chunk-gc-skips';
 import {
   cleanupS3FileRetention,
-  deletePrefix,
+  deletePrefixDetailed,
+  describeS3DeleteErrors,
   formatS3ArtifactPath,
   joinS3Key,
   listVersionPrefixes,
@@ -27,10 +29,12 @@ import {
 import { cleanupRemoteOldFiles } from '@/lib/ssh/ephemeral';
 import type { SshSession } from '@/lib/ssh/session';
 import { expandLocalPath } from './local-paths';
+import { automationHold } from '@/lib/recovery/pause';
 import { isRestoreTestActive } from './concurrent-run';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import {
+  ARTIFACT_PARTLY_REMOVED,
   ARTIFACT_REMOVED_BY_FILE_RETENTION,
   ARTIFACT_REMOVED_BY_SMART_RETENTION,
   ARTIFACT_REMOVED_BY_VERSION_RETENTION,
@@ -44,24 +48,37 @@ import {
 } from './gfs-retention';
 import { getAppTimezone } from '@/lib/settings/timezone';
 import {
-  selectFilesToDelete,
+  planFileRetentionWithSource,
+  type FileCleanupResult,
   type RetentionAgeUnit,
+  type SourceNamesLister,
 } from './file-retention';
+import { listSourceFileNames, type SourceNamesConfig } from './source-file-names';
+import {
+  clearVersionPaths,
+  loadVersionFolderStates,
+  type VersionFolderStates,
+} from './version-folders';
 import { buildFileRetentionLog, buildPeerRetentionLog } from './log-format';
 import { normalizeS3Prefix } from './destination';
 import { cleanupRemoteVersionDirs } from './remote-version-dirs';
 import { listLocalArtifactFiles } from './retention-list';
 import {
   cleanupLocalVersionDirs,
-  selectVersionDirNamesToDeleteByPolicy,
+  planVersionRetention,
+  type VersionCleanupOptions,
+  type VersionCleanupResult,
 } from './version-dirs';
 
 type PeerRow = typeof peers.$inferSelect;
 type ServerRow = typeof servers.$inferSelect;
 
-export type RetentionConfig = VersionRetentionConfig & {
+export type RetentionConfig = VersionRetentionConfig & SourceNamesConfig & {
   id: string;
   destinationKind?: string | null;
+  destinationServerId?: string | null;
+  destinationS3ProfileId?: string | null;
+  destinationPeerId?: string | null;
   destinationPath: string;
   enableDedup?: boolean | null;
   enableVersioning?: boolean | null;
@@ -80,14 +97,14 @@ export type RetentionResult = {
   destSsh: SshSession | null;
 };
 
-/** Delete S3 version prefixes outside the retention policy; returns deleted s3:// artifact paths. */
+/** Delete S3 version prefixes outside the retention policy, plus known leftovers. */
 async function cleanupS3VersionPrefixes(
   profile: S3ProfileConfig,
   basePrefix: string,
   retention: VersionRetentionInput,
-  protectedPrefix?: string | null,
-  timeZone?: string
-): Promise<string[]> {
+  protectedPrefix: string | null | undefined,
+  options: VersionCleanupOptions & { onPartial: (artifactPath: string) => Promise<void> }
+): Promise<VersionCleanupResult> {
   const versions = await listVersionPrefixes(profile, basePrefix);
   const byName = new Map(versions.map((version) => [version.name, version]));
   const normalizedProtected = protectedPrefix
@@ -98,43 +115,87 @@ async function cleanupS3VersionPrefixes(
         .filter((version) => normalizeS3Prefix(version.prefix) === normalizedProtected)
         .map((version) => version.name)
     : [];
-  const toDelete = selectVersionDirNamesToDeleteByPolicy(
+  const plan = planVersionRetention(
     versions.map((version) => ({ name: version.name, time: version.lastModifiedMs })),
     retention,
-    { protectedNames, timeZone }
-  )
-    .map((name) => byName.get(name))
-    .filter((version): version is NonNullable<typeof version> => Boolean(version));
+    { ...options, protectedNames }
+  );
 
-  const deleted: string[] = [];
-  for (const version of toDelete) {
-    await deletePrefix(profile, version.prefix);
-    deleted.push(formatS3ArtifactPath(profile.bucket, version.prefix));
+  const result: VersionCleanupResult = {
+    removed: [],
+    failures: [],
+    leftovers: plan.leftovers,
+  };
+  for (const name of plan.delete) {
+    const version = byName.get(name);
+    if (!version) continue;
+    const artifactPath = formatS3ArtifactPath(profile.bucket, version.prefix);
+    try {
+      const outcome = await deletePrefixDetailed(profile, version.prefix);
+      if (outcome.state === 'deleted') {
+        result.removed.push(artifactPath);
+        await options.onRetired?.(artifactPath);
+        continue;
+      }
+      // Untouched versions stay restorable; half-deleted ones must not.
+      if (outcome.state === 'partial') await options.onPartial(artifactPath);
+      result.failures.push(
+        `could not delete version ${name}: ${describeS3DeleteErrors(outcome.errors)}`
+      );
+    } catch (error) {
+      result.failures.push(
+        `could not delete version ${name}: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
   }
-  return deleted;
+  return result;
 }
 
 async function cleanupOldFiles(
   destinationPath: string,
   maxAge: number,
   unit: RetentionAgeUnit,
-  minKeep: number
-): Promise<string[]> {
+  minKeep: number,
+  listSourceNames: SourceNamesLister
+): Promise<FileCleanupResult> {
   const expandedDir = expandLocalPath(destinationPath);
   const listing = await listLocalArtifactFiles(destinationPath);
   if (!listing.exists) {
     console.log(`Directory does not exist, skipping file retention: ${expandedDir}`);
-    return [];
+    return { deleted: [], failures: [] };
   }
 
-  const toDelete = selectFilesToDelete(listing.files, { maxAge, unit, minKeep });
+  const { delete: toDelete } = await planFileRetentionWithSource(
+    listing.files,
+    { maxAge, unit, minKeep },
+    listSourceNames
+  );
 
+  const result: FileCleanupResult = { deleted: [], failures: [] };
   for (const name of toDelete) {
     console.log(`Deleting old backup file (retention): ${name}`);
-    await fs.unlink(path.join(expandedDir, name));
+    try {
+      await fs.unlink(path.join(expandedDir, name));
+      result.deleted.push(name);
+    } catch (error) {
+      result.failures.push(
+        `could not delete ${name}: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
   }
 
-  return toDelete;
+  return result;
+}
+
+const MAX_RETENTION_FAILURE_LINES = 10;
+
+/** One `Retention failed: …` line per item, capped so a broken disk cannot flood the log. */
+function formatRetentionFailures(failures: readonly string[]): string {
+  const lines = failures.slice(0, MAX_RETENTION_FAILURE_LINES).map(formatRetentionFailure);
+  if (failures.length > lines.length) {
+    lines.push(`Retention failed for ${failures.length - lines.length} more item(s)`);
+  }
+  return lines.join('\n');
 }
 
 const CHUNK_GC_MIN_AGE_MS = 60 * 60 * 1000;
@@ -182,6 +243,10 @@ function formatChunkGcLine(result: Awaited<ReturnType<typeof gcChunkStore>>): st
   // Quiet when there was nothing to collect or repack: a line on every run is noise.
   if (parts.length === 0) return '';
   return `Chunk GC: ${parts.join('; ')}`;
+}
+
+function gcSkipReason(result: Awaited<ReturnType<typeof gcChunkStore>>): string | null {
+  return result.skipped ? (result.reason ?? 'unknown reason') : null;
 }
 
 function joinGcLines(...lines: string[]): string {
@@ -232,7 +297,12 @@ async function runDestinationChunkGc(options: {
   historyId?: string | null;
   /** Current run's manifest (not yet in history when retention runs). */
   peerExtraManifests?: string[];
-}): Promise<{ log: string; destSsh: SshSession | null }> {
+}): Promise<{
+  log: string;
+  destSsh: SshSession | null;
+  /** Why GC did not run; null when it did, undefined when there was nothing to do. */
+  skipReason?: string | null;
+}> {
   const { config, destinationKind } = options;
   let destSsh = options.destSsh;
   const shouldGc = Boolean(config.enableDedup) || Boolean(options.dedupHistoryUsed);
@@ -244,7 +314,7 @@ async function runDestinationChunkGc(options: {
       const store = createLocalChunkStore({ baseDir });
       try {
         const result = await gcChunkStore(chunkStoreGcOptions(store));
-        return { log: formatChunkGcLine(result), destSsh };
+        return { log: formatChunkGcLine(result), destSsh, skipReason: gcSkipReason(result) };
       } finally {
         await store.dispose().catch(() => {});
       }
@@ -289,7 +359,11 @@ async function runDestinationChunkGc(options: {
       );
       try {
         const result = await gcChunkStore(chunkStoreGcOptions(store));
-        return { log: joinGcLines(formatChunkGcLine(result), formatGcCacheLine(store)), destSsh };
+        return {
+          log: joinGcLines(formatChunkGcLine(result), formatGcCacheLine(store)),
+          destSsh,
+          skipReason: gcSkipReason(result),
+        };
       } finally {
         await store.dispose().catch(() => {});
       }
@@ -319,7 +393,11 @@ async function runDestinationChunkGc(options: {
       );
       try {
         const result = await gcChunkStore(chunkStoreGcOptions(store));
-        return { log: joinGcLines(formatChunkGcLine(result), formatGcCacheLine(store)), destSsh };
+        return {
+          log: joinGcLines(formatChunkGcLine(result), formatGcCacheLine(store)),
+          destSsh,
+          skipReason: gcSkipReason(result),
+        };
       } finally {
         await store.dispose().catch(() => {});
       }
@@ -350,7 +428,7 @@ async function runDestinationChunkGc(options: {
           ...chunkStoreGcOptions(store),
           repack: false,
         });
-        return { log: formatChunkGcLine(result), destSsh };
+        return { log: formatChunkGcLine(result), destSsh, skipReason: gcSkipReason(result) };
       } finally {
         await store.dispose().catch(() => {});
       }
@@ -360,7 +438,7 @@ async function runDestinationChunkGc(options: {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.warn(`Chunk GC failed for ${config.id}: ${message}`);
-    return { log: `Chunk GC warning: ${message}`, destSsh };
+    return { log: `Chunk GC warning: ${message}`, destSsh, skipReason: message };
   } finally {
     await cleanupIdentity?.().catch(() => {});
   }
@@ -399,6 +477,13 @@ export async function applyDestinationRetention(options: {
       destSsh,
     };
   }
+  const hold = automationHold();
+  if (hold) {
+    return {
+      fileRetentionLog: `Retention skipped: ${hold}. The next run after that applies it`,
+      destSsh,
+    };
+  }
   // Count ("keep last N") and smart (daily/weekly/monthly) share one policy
   // object and one deletion path; the mode only changes which versions survive.
   const versionRetention = versionRetentionPolicyFromConfig(config);
@@ -412,17 +497,47 @@ export async function applyDestinationRetention(options: {
   const retentionTimeZone =
     pruneVersions && versionRetention.mode === 'gfs' ? await getAppTimezone() : undefined;
 
+  const listSourceNames: SourceNamesLister = () => listSourceFileNames(config);
+  const addLog = (...lines: string[]) => {
+    fileRetentionLog = [fileRetentionLog, ...lines].filter(Boolean).join('\n');
+  };
+
   try {
+    // Bro retention only ever looks at successful runs, so it needs no states.
+    const versionStates: VersionFolderStates | null =
+      pruneVersions && destinationKind !== 'peer'
+        ? await loadVersionFolderStates(config, { currentHistoryId: options.historyId })
+        : null;
+    const versionCleanupOptions: VersionCleanupOptions = {
+      timeZone: retentionTimeZone,
+      leftoverNames: versionStates?.leftovers.keys(),
+      runningNames: versionStates?.running,
+      onRetired: async (versionPath) => {
+        await markArtifactsRemoved(config.id, [versionPath], versionRemovalReason, config);
+        const historyIds = versionStates?.leftovers.get(path.posix.basename(versionPath));
+        if (historyIds) await clearVersionPaths(historyIds);
+      },
+    };
+    const logVersionCleanup = (result: VersionCleanupResult) => {
+      const removed = new Set(result.removed.map((entry) => path.posix.basename(entry)));
+      const leftovers = result.leftovers.filter((name) => removed.has(name));
+      addLog(
+        leftovers.length > 0
+          ? `Removed ${leftovers.length} incomplete version folder(s) left by failed or interrupted runs: ${leftovers.join(', ')}`
+          : '',
+        formatRetentionFailures(result.failures)
+      );
+    };
+
     if (destinationKind === 'local' && options.localDestination) {
       if (pruneVersions) {
         const baseDir = path.dirname(options.localDestination);
-        const deleted = await cleanupLocalVersionDirs(baseDir, versionRetention, {
-          protectedNames: [path.basename(options.localDestination)],
-          timeZone: retentionTimeZone,
-        });
-        if (deleted.length > 0) {
-          await markArtifactsRemoved(config.id, deleted, versionRemovalReason);
-        }
+        logVersionCleanup(
+          await cleanupLocalVersionDirs(baseDir, versionRetention, {
+            ...versionCleanupOptions,
+            protectedNames: [path.basename(options.localDestination)],
+          })
+        );
       }
       if (
         !config.enableVersioning &&
@@ -430,21 +545,23 @@ export async function applyDestinationRetention(options: {
         config.retentionMaxAge &&
         config.retentionMinKeep
       ) {
-        const deletedFiles = await cleanupOldFiles(
+        const { deleted: deletedFiles, failures } = await cleanupOldFiles(
           config.destinationPath,
           config.retentionMaxAge,
           (config.retentionMaxAgeUnit || 'days') as RetentionAgeUnit,
-          config.retentionMinKeep
+          config.retentionMinKeep,
+          listSourceNames
         );
         if (deletedFiles.length > 0) {
           const destinationDir = expandLocalPath(config.destinationPath);
           await markArtifactsRemoved(
             config.id,
             deletedFiles.map((name) => path.join(destinationDir, name)),
-            ARTIFACT_REMOVED_BY_FILE_RETENTION
+            ARTIFACT_REMOVED_BY_FILE_RETENTION,
+            config
           );
         }
-        fileRetentionLog = buildFileRetentionLog(deletedFiles);
+        addLog(buildFileRetentionLog(deletedFiles), formatRetentionFailures(failures));
       }
     } else if (destinationKind === 'server' && options.remoteDestination) {
       if (!destSsh) {
@@ -455,16 +572,12 @@ export async function applyDestinationRetention(options: {
       }
       if (pruneVersions) {
         const baseDir = path.posix.dirname(options.remoteDestination);
-        const deleted = await cleanupRemoteVersionDirs(
-          destSsh,
-          baseDir,
-          versionRetention,
-          [path.posix.basename(options.remoteDestination)],
-          retentionTimeZone
+        logVersionCleanup(
+          await cleanupRemoteVersionDirs(destSsh, baseDir, versionRetention, {
+            ...versionCleanupOptions,
+            protectedNames: [path.posix.basename(options.remoteDestination)],
+          })
         );
-        if (deleted.length > 0) {
-          await markArtifactsRemoved(config.id, deleted, versionRemovalReason);
-        }
       }
       if (
         !config.enableVersioning &&
@@ -472,22 +585,24 @@ export async function applyDestinationRetention(options: {
         config.retentionMaxAge &&
         config.retentionMinKeep
       ) {
-        const deleted = await cleanupRemoteOldFiles(
+        const { deleted, failures } = await cleanupRemoteOldFiles(
           destSsh,
           config.destinationPath,
           config.retentionMaxAge,
           (config.retentionMaxAgeUnit || 'days') as RetentionAgeUnit,
-          config.retentionMinKeep
+          config.retentionMinKeep,
+          listSourceNames
         );
         if (deleted.length > 0) {
           const destinationDir = config.destinationPath.replace(/\/+$/, '');
           await markArtifactsRemoved(
             config.id,
             deleted.map((name) => `${destinationDir}/${name}`),
-            ARTIFACT_REMOVED_BY_FILE_RETENTION
+            ARTIFACT_REMOVED_BY_FILE_RETENTION,
+            config
           );
         }
-        fileRetentionLog = buildFileRetentionLog(deleted);
+        addLog(buildFileRetentionLog(deleted), formatRetentionFailures(failures));
       }
     } else if (destinationKind === 's3' && options.s3DestProfile) {
       const profile = options.s3DestProfile;
@@ -499,19 +614,22 @@ export async function applyDestinationRetention(options: {
           options.uploadSkipped && options.artifactPath.startsWith(bucketRoot)
             ? path.posix.dirname(options.artifactPath.slice(bucketRoot.length))
             : options.s3DestinationPrefix;
-        const deleted = await cleanupS3VersionPrefixes(
+        const result = await cleanupS3VersionPrefixes(
           profile,
           basePrefix,
           versionRetention,
           protectedS3Prefix,
-          retentionTimeZone
+          {
+            ...versionCleanupOptions,
+            onPartial: async (versionPath) => {
+              await markArtifactsRemoved(config.id, [versionPath], ARTIFACT_PARTLY_REMOVED, config);
+            },
+          }
         );
-        if (deleted.length > 0) {
-          await markArtifactsRemoved(config.id, deleted, versionRemovalReason);
-          fileRetentionLog = buildFileRetentionLog(
-            deleted.map((artifact) => path.posix.basename(artifact))
-          );
-        }
+        addLog(
+          buildFileRetentionLog(result.removed.map((artifact) => path.posix.basename(artifact)))
+        );
+        logVersionCleanup(result);
       }
       if (
         !config.enableVersioning &&
@@ -523,17 +641,22 @@ export async function applyDestinationRetention(options: {
           maxAge: config.retentionMaxAge,
           unit: (config.retentionMaxAgeUnit || 'days') as 'days' | 'months',
           minKeep: config.retentionMinKeep,
+          listSourceNames,
         });
-        if (cleaned.names.length > 0) {
+        if (cleaned.deleted.length > 0) {
           await markArtifactsRemoved(
             config.id,
-            cleaned.names.map((name) =>
+            cleaned.deleted.map((name) =>
               formatS3ArtifactPath(profile.bucket, joinS3Key(basePrefix, name))
             ),
-            ARTIFACT_REMOVED_BY_FILE_RETENTION
+            ARTIFACT_REMOVED_BY_FILE_RETENTION,
+            config
           );
         }
-        fileRetentionLog = buildFileRetentionLog(cleaned.names);
+        addLog(
+          buildFileRetentionLog(cleaned.deleted),
+          formatRetentionFailures(cleaned.failures)
+        );
       }
     } else if (destinationKind === 'peer' && config.destinationPeer) {
       const parsedCurrent = options.artifactPath.match(/^peer:\/\/([^/]+)\/(.+)$/);
@@ -604,9 +727,13 @@ export async function applyDestinationRetention(options: {
       peerExtraManifests,
     });
     destSsh = gc.destSsh;
-    if (gc.log) {
-      fileRetentionLog = [fileRetentionLog, gc.log].filter(Boolean).join('\n');
-    }
+    const gcStreak =
+      gc.skipReason === undefined
+        ? null
+        : await recordChunkGcOutcome(config.id, gc.skipReason);
+    fileRetentionLog = [fileRetentionLog, gc.log, formatChunkGcStreak(gcStreak)]
+      .filter(Boolean)
+      .join('\n');
   }
 
   return { fileRetentionLog, destSsh };

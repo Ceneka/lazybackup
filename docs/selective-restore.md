@@ -20,6 +20,9 @@ restore).
   (argv is explicitly bounded), not one exec per file. S3 tree downloads stage
   files with mode 0644 and directories 0755 (like the S3 path source) instead
   of 0600.
+  S3 trees list, search, download and restore the files named by the run's
+  `.lazybackup-tree-v1` object (see [Folders on S3](./features.md#folders-on-s3));
+  runs of older versions show everything under the prefix.
 - **Archives** (non-deduplicated `.tar.gz`/`.tar.gz.age` files and deduplicated
   `*.chunks.json` manifests) use a local, disposable member index cached at
   `<instanceDataDir>/cache/archive-index/indexes/<historyId>.ndjson.gz`
@@ -66,8 +69,8 @@ filtered in one pass.
   selected member (plus hard-link targets); plain `.tar.gz` files are filtered
   in one sequential pass. A hard link whose target is not selected is emitted
   as a regular file with the target's content and metadata instead of failing.
-  External symlinks follow the existing rules (dropped with a warning for path
-  restores, rejected for volume restores).
+  External symlinks follow the full-restore rules (dropped with a warning for
+  path restores, kept for volume restores).
 - That filtered archive is then written through the existing restore paths
   (`restorePathStreamLocal`/`restorePathStreamRemote`/`restorePathStreamS3`
   for paths, `restoreDockerVolume`/`restoreDockerVolumeLocal` for volumes):
@@ -99,14 +102,14 @@ filtered in one pass.
   `202 {status:"indexing"|"waiting"}` states, or the JSON error (used before a
   native browser download).
 - `POST /api/history/:id/restore` accepts `includePaths: string[]` (1–1000
-  relative paths, no absolute paths/`..`/NUL/`\\`) for path and Docker volume
+  relative paths, no absolute paths/`..`/NUL) for path and Docker volume
   backups. Selecting a folder includes everything below it; relative paths are
   preserved under the target, parent directories are created, only selected
   entries are overwritten and nothing else is deleted. Missing paths fail
   before the target is touched. Hard links whose target is not selected are
   restored as regular files when possible (otherwise the restore fails with a
   clear error before writing). Existing safety rules apply (archive-safety,
-  external symlinks are refused/dropped as in full restores, forbidden targets,
+  external symlinks are kept/dropped as in full restores, forbidden targets,
   full validation before writing). `restore_runs.target_summary` records
   `selectionCount`.
 - `read_only` API tokens receive `403` on the file listing/download routes (file

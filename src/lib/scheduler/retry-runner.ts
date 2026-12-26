@@ -28,6 +28,13 @@ export const STARTUP_RETRY_START_DELAY_MS = 30_000
 /** Spread overdue/pending retries across configs so they do not burst. */
 export const STARTUP_RETRY_STAGGER_MS = 5_000
 
+/**
+ * A retry that comes due while a restore, repair or linked copy holds the
+ * config tries again after this delay, this many times, and then alerts.
+ */
+export const RETRY_BLOCKED_DELAY_MS = 10 * 60_000
+export const RETRY_BLOCKED_MAX_WAITS = 12
+
 export type ResumePersistedRetriesOptions = {
   startDelayMs?: number
   staggerMs?: number
@@ -113,11 +120,25 @@ function defaultClearTimer(timer: unknown): void {
   clearTimeout(timer as ReturnType<typeof setTimeout>)
 }
 
+type RetryTimerInput = {
+  configId: string
+  name: string
+  attempt: number
+  total: number
+  failedHistoryId: string
+  failedStartedAt: Date
+  errorMessage?: string | null
+  /** Times this retry already came due and could not start. */
+  blockedWaits?: number
+}
+
 export class ScheduledRetryController {
   /** Retries already used in the current failure chain, per config. */
   private readonly retriesUsed = new Map<string, number>()
   /** Pending retry timers, per config. */
   private readonly timers = new Map<string, unknown>()
+  /** Retries handed to the queue whose run has not started yet, per config. */
+  private readonly awaitingStart = new Map<string, RetryTimerInput>()
   /** Persisted rows already handled by startup resume (idempotency). */
   private readonly handledPersistedRetries = new Set<string>()
   private resumePromise: Promise<ResumePersistedRetriesSummary> | null = null
@@ -356,9 +377,8 @@ export class ScheduledRetryController {
     const failedHistoryId = row.historyId
     const failedStartedAt = row.startedAt
     const errorMessage = row.errorMessage
-    const timer = (this.deps.setTimer ?? defaultSetTimer)(() => {
-      this.timers.delete(configId)
-      void this.fireRetry({
+    this.armTimer(
+      {
         configId,
         name: displayName,
         attempt,
@@ -366,9 +386,9 @@ export class ScheduledRetryController {
         failedHistoryId,
         failedStartedAt,
         errorMessage,
-      })
-    }, delayMs)
-    this.timers.set(configId, timer)
+      },
+      delayMs
+    )
 
     this.deps.log?.(
       `Resuming retry ${attempt}/${total} for ${displayName} in ${Math.round(
@@ -384,6 +404,7 @@ export class ScheduledRetryController {
    * its chain.
    */
   noteRunStarted(configId: string, reason: RunQueueReason): void {
+    this.awaitingStart.delete(configId)
     if (reason === 'retry') return
     this.forget(configId)
   }
@@ -395,10 +416,52 @@ export class ScheduledRetryController {
   /** Drop the chain and any pending retry (config deleted/disabled/skipped). */
   forget(configId: string): void {
     this.retriesUsed.delete(configId)
+    this.awaitingStart.delete(configId)
     const timer = this.timers.get(configId)
     if (timer === undefined) return
     this.timers.delete(configId)
     ;(this.deps.clearTimer ?? defaultClearTimer)(timer)
+  }
+
+  /**
+   * A queued run of this config ended without starting. If a retry was relying
+   * on it, wait and try again a bounded number of times, then resolve the
+   * failed row with its alert. Otherwise there is nothing to do.
+   */
+  async onRunNotStarted(configId: string): Promise<void> {
+    const retry = this.awaitingStart.get(configId)
+    if (!retry) return
+    this.awaitingStart.delete(configId)
+    const blockedWaits = (retry.blockedWaits ?? 0) + 1
+
+    if (blockedWaits > RETRY_BLOCKED_MAX_WAITS) {
+      this.forget(configId)
+      this.deps.log?.(
+        `Retry ${retry.attempt}/${retry.total} for ${retry.name} abandoned: it could not start`
+      )
+      await this.finalizeSkippedRetry(retry, Math.max(0, retry.attempt - 1))
+      return
+    }
+
+    const now = this.deps.now?.() ?? new Date()
+    this.armTimer({ ...retry, blockedWaits }, RETRY_BLOCKED_DELAY_MS)
+    this.deps.log?.(
+      `Retry ${retry.attempt}/${retry.total} for ${retry.name} could not start; trying again in ${
+        RETRY_BLOCKED_DELAY_MS / 60_000
+      } min`
+    )
+    await this.scheduleRetryState(
+      retry.failedHistoryId,
+      new Date(now.getTime() + RETRY_BLOCKED_DELAY_MS)
+    )
+  }
+
+  private armTimer(input: RetryTimerInput, delayMs: number): void {
+    const timer = (this.deps.setTimer ?? defaultSetTimer)(() => {
+      this.timers.delete(input.configId)
+      void this.fireRetry(input)
+    }, delayMs)
+    this.timers.set(input.configId, timer)
   }
 
   /** Number of pending retry timers; used by tests and diagnostics. */
@@ -479,6 +542,7 @@ export class ScheduledRetryController {
    */
   async onRunFinished(run: FinishedScheduledRun): Promise<void> {
     const { configId, name, outcome } = run
+    this.awaitingStart.delete(configId)
     const used = this.retriesUsed.get(configId) ?? 0
 
     const [retriesAllowed, config] = await Promise.all([
@@ -547,9 +611,8 @@ export class ScheduledRetryController {
     const retryAt = new Date(now.getTime() + decision.delayMs)
     await this.scheduleRetryState(failedHistoryId, retryAt)
 
-    const timer = (this.deps.setTimer ?? defaultSetTimer)(() => {
-      this.timers.delete(configId)
-      void this.fireRetry({
+    this.armTimer(
+      {
         configId,
         name,
         attempt,
@@ -557,9 +620,9 @@ export class ScheduledRetryController {
         failedHistoryId,
         failedStartedAt,
         errorMessage,
-      })
-    }, decision.delayMs)
-    this.timers.set(configId, timer)
+      },
+      decision.delayMs
+    )
 
     this.deps.log?.(
       `Retry ${attempt}/${total} for ${name} in ${Math.round(
@@ -569,15 +632,7 @@ export class ScheduledRetryController {
   }
 
   /** Timer fired: re-check the config/queue, then enqueue the retry run. */
-  private async fireRetry(input: {
-    configId: string
-    name: string
-    attempt: number
-    total: number
-    failedHistoryId: string
-    failedStartedAt: Date
-    errorMessage?: string | null
-  }): Promise<void> {
+  private async fireRetry(input: RetryTimerInput): Promise<void> {
     const retryAttempts = Math.max(0, input.attempt - 1)
     try {
       const config = await this.deps.loadConfig(input.configId)
@@ -608,6 +663,8 @@ export class ScheduledRetryController {
       }
 
       let queued = false
+      // Before enqueueing: the queue may finish with it right away.
+      this.awaitingStart.set(input.configId, input)
       try {
         queued = this.deps.enqueue({
           configId: input.configId,
@@ -631,15 +688,16 @@ export class ScheduledRetryController {
       }
 
       if (!queued) {
-        this.forget(input.configId)
         if (this.deps.isQueuedOrRunning?.(input.configId)) {
           // Another run (catch-up/schedule/retry) already owns this config in
-          // the queue. Let it resolve the chain instead of alerting early.
+          // the queue. Let it resolve the chain instead of alerting early; if
+          // it never starts, `onRunNotStarted` takes the retry up again.
           this.deps.log?.(
             `Retry ${input.attempt}/${input.total} for ${input.name} skipped: already queued or running (leaving resolution to that run)`
           )
           return
         }
+        this.forget(input.configId)
         this.deps.log?.(
           `Retry ${input.attempt}/${input.total} for ${input.name} skipped: already queued or running`
         )

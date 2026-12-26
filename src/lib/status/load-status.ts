@@ -1,10 +1,16 @@
+import { getSchedulerStatus } from '@/lib/recovery/pause'
 import { listApiTokens } from '@/lib/auth/api-tokens'
 import { sessionCookieSecure } from '@/lib/auth/session'
 import { getPasswordHash } from '@/lib/auth/settings'
 import { countPasskeys } from '@/lib/auth/webauthn'
 import { getEncryptionKeyStatus } from '@/lib/crypto/keys'
+import { listLastSuccessEndByConfig, listLatestRunsByConfig } from '@/lib/backup/latest-run'
 import { parseRestoreTargetSummary, type RestoreTargetSummary } from '@/lib/backup/restore-target-summary'
-import { isScheduleOverdue } from '@/lib/cron/overdue'
+import {
+  CHUNK_GC_SKIP_WARN_AFTER,
+  loadChunkGcSkips,
+} from '@/lib/backup/chunk-gc-skips'
+import { isBackupOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
 import { backupHistory, restoreRuns, settings, verifyRuns } from '@/lib/db/schema'
 import { gatherDiskSpaceSnapshot } from '@/lib/maintenance/disk-space'
@@ -24,7 +30,6 @@ import {
   summarizeStatusChecks,
   type StatusSnapshot,
 } from './build-status'
-import { listLastEndedByConfig } from './last-ended'
 
 function daysSince(date: Date | null | undefined): number | null {
   if (!date) return null
@@ -300,19 +305,21 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
   // cron check on the placeholder would be a false alarm.
   const enabledConfigs = allConfigs.filter((c) => c.enabled && !c.copyOfConfigId)
   const enabledIds = enabledConfigs.map((c) => c.id)
-  const lastEndedByConfig =
-    enabledIds.length > 0
-      ? await listLastEndedByConfig(enabledIds)
-      : new Map<string, Date>()
+  const [latestRuns, lastSuccessEnds] = await Promise.all([
+    listLatestRunsByConfig(enabledIds),
+    listLastSuccessEndByConfig(enabledIds),
+  ])
   const now = new Date()
   const overdueSchedules = enabledConfigs
     .filter((c) =>
-      isScheduleOverdue(
-        c.schedule,
-        lastEndedByConfig.get(c.id) ?? null,
+      isBackupOverdue(
+        c,
+        {
+          latestRun: latestRuns.get(c.id) ?? null,
+          lastSuccessEndedAt: lastSuccessEnds.get(c.id) ?? null,
+        },
         now,
-        timeZone,
-        c.createdAt
+        timeZone
       )
     )
     .map((c) => ({ id: c.id, name: c.name }))
@@ -391,6 +398,13 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
   }
 
   const dedupConfigs = allConfigs.filter((c) => c.enableDedup)
+  const gcSkips = await loadChunkGcSkips()
+  const chunkGcSkips = allConfigs.flatMap((config) => {
+    const skip = gcSkips[config.id]
+    return skip && skip.count >= CHUNK_GC_SKIP_WARN_AFTER
+      ? [{ id: config.id, name: config.name, ...skip }]
+      : []
+  })
   const dedupVerifyProblems: Array<{ id: string; name: string }> = []
   const dedupVerifyUnchecked: Array<{ id: string; name: string }> = []
   if (dedupConfigs.length > 0) {
@@ -497,6 +511,8 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       unavailableConfigs: restoreTestUnavailableConfigs,
       lastSuccessAgeDays: lastRestoreTestAgeDays,
     },
+    chunkGcSkips,
+    scheduler: getSchedulerStatus(),
     dedupVerify: {
       dedupConfigCount: dedupConfigs.length,
       problemConfigs: dedupVerifyProblems,

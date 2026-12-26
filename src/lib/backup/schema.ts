@@ -103,6 +103,8 @@ const backupConfigFields = {
    * files and numeric ids (-H -A -X -S --numeric-ids). Copies inherit it.
    */
   preserveMetadata: z.boolean(),
+  /** Opt out of the empty-source guard (path and Docker volume backups, and copies). */
+  allowEmptySource: z.boolean(),
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null/omitted = unlimited */
   bandwidthLimitKbps: z
     .preprocess(
@@ -237,6 +239,7 @@ const backupConfigObjectSchema = z.object(describeFields({
   enableDedup: backupConfigFields.enableDedup.optional(),
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
   preserveMetadata: backupConfigFields.preserveMetadata.default(false),
+  allowEmptySource: backupConfigFields.allowEmptySource.default(false),
   bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
   runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
   restoreTestIntervalDays: backupConfigFields.restoreTestIntervalDays.default(null),
@@ -646,6 +649,9 @@ export const backupConfigSchema = backupConfigObjectSchema
       enableDedup,
       deleteExtraneous,
       preserveMetadata: Boolean(data.preserveMetadata),
+      allowEmptySource:
+        (data.sourceType === 'path' || data.sourceType === 'docker_volume') &&
+        Boolean(data.allowEmptySource),
       instanceBackupPassphrase: isInstance
         ? data.instanceBackupPassphrase ?? null
         : null,
@@ -704,6 +710,7 @@ export const backupConfigUpdateSchema = z
     enableDedup: z.boolean().nullable(),
     deleteExtraneous: z.boolean().nullable(),
     preserveMetadata: z.boolean().nullable(),
+    allowEmptySource: z.boolean().nullable(),
     enableVersioning: z.boolean().nullable(),
     enableFileRetention: z.boolean().nullable(),
   }))

@@ -6,8 +6,10 @@ import { promisify } from 'util';
 import type { SshSession } from './session';
 import {
   isBackupArtifactFileName,
-  selectFilesToDelete,
+  planFileRetentionWithSource,
   type FileCandidate,
+  type FileCleanupResult,
+  type SourceNamesLister,
 } from '@/lib/backup/file-retention';
 import { assertSafePathString } from '@/lib/backup/local-paths';
 import { assertBandwidthLimitKbps } from '@/lib/backup/bandwidth';
@@ -15,6 +17,7 @@ import { PRESERVE_METADATA_RSYNC_FLAGS } from '@/lib/backup/preserve-metadata';
 import { ensureKnownHostsFile, sshStrictHostKeyPinnedCliOptions } from './known-hosts';
 import {
   assertLinkDest,
+  protectFilterArgs,
   shellSingleQuote,
   sshUserHost,
   assertSshPort,
@@ -23,6 +26,13 @@ import {
   remotePathShellWord,
   withTransferSshKeepalive,
 } from './rsync';
+import {
+  RSYNC_ARG_ENV_SHELL,
+  buildRsyncArgStyleProbeCommand,
+  parseRsyncArgStyle,
+  rsyncRemoteOperand,
+} from './remote-operand';
+import { RsyncOutputCollector, resolveRsyncExit } from './rsync-output';
 import { ensureSshTempDir } from './temp-dir';
 
 const execFileAsync = promisify(execFile);
@@ -289,6 +299,8 @@ export async function runEphemeralDirectRsync(options: {
   ephemeralPrivateKeyPath: string;
   excludePatterns?: string[];
   deleteExtraneous?: boolean;
+  /** rsync filter rules (`P /name`) for destination entries `--delete` must keep. */
+  protectFilters?: string[];
   /** Add -H -A -X -S --numeric-ids (hard links, ACLs, xattrs, sparse, numeric ids). */
   preserveMetadata?: boolean;
   /** Previous version (`../<version>`) on the destination to hard-link from. */
@@ -300,11 +312,15 @@ export async function runEphemeralDirectRsync(options: {
    * step). When set, this function neither uploads nor removes them.
    */
   remoteCredentials?: EphemeralRemoteCredentials;
+  /** The source is one file: copy it into `destPath` (no excludes, no delete). */
+  sourceIsFile?: boolean;
+  /** Accept a few files that vanished while reading (rsync exit 24). Backups only. */
+  allowVanished?: boolean;
+  signal?: AbortSignal;
 }): Promise<{ stdout: string; stderr: string }> {
   const destPort = assertSshPort(options.destPort);
   assertSafePositionalPath(options.sourcePath, 'Source path');
   assertSafePositionalPath(options.destPath, 'Destination path');
-  const destUserHost = sshUserHost(options.destUsername, options.destHost);
   const ownsCredentials = !options.remoteCredentials;
   let credentials: EphemeralRemoteCredentials | null = null;
 
@@ -313,17 +329,27 @@ export async function runEphemeralDirectRsync(options: {
       options.remoteCredentials ??
       (await uploadEphemeralCredentials(options.sourceSsh, options.ephemeralPrivateKeyPath));
 
-    const excludeArgs = (options.excludePatterns || [])
+    const excludeArgs = (options.sourceIsFile ? [] : options.excludePatterns || [])
       .map((pattern) => {
         assertSafePathString(pattern, 'Exclude pattern');
         return `--exclude=${shellSingleQuote(pattern)}`;
       })
       .join(' ');
 
-    const sourceArg = options.sourcePath.endsWith('/')
-      ? options.sourcePath
-      : `${options.sourcePath}/`;
-    const destArg = `${destUserHost}:${options.destPath}`;
+    const sourceArg =
+      options.sourceIsFile || options.sourcePath.endsWith('/')
+        ? options.sourcePath
+        : `${options.sourcePath}/`;
+    // The rsync of the *source* server builds the remote path: ask that one.
+    const style = await options.sourceSsh.execCommand(
+      `${REMOTE_STANDARD_PATH} ${RSYNC_ARG_ENV_SHELL} ${buildRsyncArgStyleProbeCommand()}`,
+      { signal: options.signal }
+    );
+    const destArg = rsyncRemoteOperand(
+      { username: options.destUsername, host: options.destHost },
+      options.sourceIsFile ? `${options.destPath.replace(/\/+$/, '')}/` : options.destPath,
+      parseRsyncArgStyle(`${style.stdout || ''}\n${style.stderr || ''}`) ?? 'escaped'
+    );
 
     const sshOptsQuoted = quoteEphemeralSshCliOptions(
       buildEphemeralSshCliOptions({
@@ -332,7 +358,12 @@ export async function runEphemeralDirectRsync(options: {
         knownHostsPath: credentials.knownHostsPath,
       })
     );
-    const deleteArg = options.deleteExtraneous ? '--delete ' : '';
+    const deleteArg = options.deleteExtraneous && !options.sourceIsFile
+      ? `--delete ${protectFilterArgs(options.protectFilters)
+          .map((arg) => `${shellSingleQuote(arg)} `)
+          .join('')}`
+      : '';
+    const fileArg = options.sourceIsFile ? '--copy-links ' : '';
     const metadataArg = options.preserveMetadata
       ? `${PRESERVE_METADATA_RSYNC_FLAGS.join(' ')} `
       : '';
@@ -343,16 +374,26 @@ export async function runEphemeralDirectRsync(options: {
       options.bandwidthLimitKbps != null
         ? `--bwlimit=${assertBandwidthLimitKbps(options.bandwidthLimitKbps)} `
         : '';
-    const rsyncCmd = `${REMOTE_STANDARD_PATH} rsync -avz --stats --safe-links ${metadataArg}${bandwidthArg}${deleteArg}${linkDestArg}${excludeArgs} -e ${shellSingleQuote(`ssh ${sshOptsQuoted}`)} ${shellSingleQuote(sourceArg)} ${shellSingleQuote(destArg)}`;
+    const rsyncCmd = `${REMOTE_STANDARD_PATH} ${RSYNC_ARG_ENV_SHELL} rsync -avz --stats --safe-links ${fileArg}${metadataArg}${bandwidthArg}${deleteArg}${linkDestArg}${excludeArgs} -e ${shellSingleQuote(`ssh ${sshOptsQuoted}`)} ${shellSingleQuote(sourceArg)} ${shellSingleQuote(destArg)}`;
 
-    const result = await options.sourceSsh.execCommand(rsyncCmd);
-    if (result.code !== 0 && result.code !== null && result.code !== undefined) {
-      throw new Error(
-        `Ephemeral server-to-server rsync failed: ${result.stderr || result.stdout || `exit ${result.code}`}`
-      );
-    }
-
-    return { stdout: result.stdout || '', stderr: result.stderr || '' };
+    // Read as it arrives: the session's own buffer keeps the head of a long
+    // output, and rsync prints its statistics last.
+    const output = new RsyncOutputCollector();
+    const result = await options.sourceSsh.execCommand(rsyncCmd, {
+      signal: options.signal,
+      onStdout: output.onStdout,
+      onStderr: output.onStderr,
+    });
+    options.signal?.throwIfAborted();
+    if (result.stdout) output.onStdout(result.stdout);
+    if (result.stderr) output.onStderr(result.stderr);
+    return resolveRsyncExit({
+      code: result.code,
+      signal: result.signal,
+      output: output.finish(),
+      allowVanished: options.allowVanished === true,
+      failure: 'Ephemeral server-to-server rsync failed',
+    });
   } finally {
     if (ownsCredentials && credentials) {
       await cleanupEphemeralCredentials(options.sourceSsh, credentials);
@@ -492,15 +533,16 @@ export async function cleanupRemoteOldFiles(
   destinationPath: string,
   maxAge: number,
   unit: 'days' | 'months',
-  minKeep: number
-): Promise<string[]> {
+  minKeep: number,
+  listSourceNames?: SourceNamesLister
+): Promise<FileCleanupResult> {
   const listing = await listRemoteArtifactFiles(ssh, destinationPath);
   if (!listing.ok) {
     console.warn(
       `File retention: could not list remote files in ${destinationPath}` +
         `${listing.error ? `: ${listing.error}` : ''}. Skipping age-based cleanup.`
     );
-    return [];
+    return { deleted: [], failures: [] };
   }
 
   if (listing.invalidLines > 0) {
@@ -510,17 +552,29 @@ export async function cleanupRemoteOldFiles(
     );
   }
 
-  const toDelete = selectFilesToDelete(listing.files, {
-    maxAge,
-    unit,
-    minKeep,
-  });
+  const { delete: toDelete } = await planFileRetentionWithSource(
+    listing.files,
+    { maxAge, unit, minKeep },
+    listSourceNames
+  );
 
+  const deleted: string[] = [];
+  const failures: string[] = [];
   for (const name of toDelete) {
     const full = `${destinationPath.replace(/\/+$/, '')}/${name}`;
     console.log(`Deleting old remote backup file (retention): ${name}`);
-    await ssh.execCommand(`${REMOTE_STANDARD_PATH} rm -f -- ${remotePathShellWord(full)}`);
+    const removed = await ssh.execCommand(
+      `${REMOTE_STANDARD_PATH} rm -f -- ${remotePathShellWord(full)}`
+    );
+    if (removed.code === 0) {
+      deleted.push(name);
+    } else {
+      const detail = (removed.stderr || removed.stdout || '').trim();
+      failures.push(
+        `could not delete ${name}: ${detail || `exit ${removed.code ?? 'unknown'}`}`
+      );
+    }
   }
 
-  return toDelete;
+  return { deleted, failures };
 }

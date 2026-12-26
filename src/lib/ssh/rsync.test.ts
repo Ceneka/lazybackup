@@ -198,11 +198,11 @@ describe('remotePathShellWord', () => {
 });
 
 describe('buildFindCommand', () => {
-  test('quotes remote path and does not interpolate excludes into double quotes', () => {
-    const cmd = buildFindCommand('/var/www', ['*.log', 'secret"file']);
+  test('quotes the remote path and lists sizes', () => {
+    const cmd = buildFindCommand('/var/www');
     expect(cmd).toContain("cd '/var/www'");
-    expect(cmd).toContain('find .');
-    expect(cmd).toContain(shellSingleQuote('./*.log'));
+    expect(cmd).toContain('find . -type f');
+    expect(cmd).toContain("stat -c '%s %n'");
     expect(cmd).not.toContain('find "/var/www"');
     expect(cmd).not.toContain('| sed');
   });

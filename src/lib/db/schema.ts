@@ -152,6 +152,8 @@ export const backupConfigs = sqliteTable('backup_configs', {
   deleteExtraneous: integer('delete_extraneous', { mode: 'boolean' }).notNull().default(false),
   /** rsync -H -A -X -S --numeric-ids on plain path trees (hard links, ACLs, xattrs, sparse, numeric ids) */
   preserveMetadata: integer('preserve_metadata', { mode: 'boolean' }).notNull().default(false),
+  /** Let a run with no source files proceed even though earlier runs had some. */
+  allowEmptySource: integer('allow_empty_source', { mode: 'boolean' }).notNull().default(false),
   /** Optional per-backup transfer cap in KiB/s (rsync --bwlimit unit); NULL = unlimited */
   bandwidthLimitKbps: integer('bandwidth_limit_kbps'),
   /** Optional wall-clock limit in minutes; NULL = no limit. Aborts a hung run. */
@@ -205,6 +207,13 @@ export const backupHistory = sqliteTable('backup_history', {
   logOutput: text('log_output'),
   /** Local/remote/S3 path to artifact (.tar.gz / .sql.gz for volume|database, directory for path) */
   artifactPath: text('artifact_path'),
+  /**
+   * Version folder/prefix this run allocated (local/SSH path or `s3://…`), set
+   * before the transfer starts. Retention uses it to tell folders of failed or
+   * interrupted runs from complete versions; cleared once such a folder is
+   * gone. Null for non-versioned, Bro and older runs. Internal: not in the API.
+   */
+  versionPath: text('version_path'),
   /**
    * SHA-256 hex of the landed ciphertext (age blob, archive, or dump).
    * Used to detect peer store substitution on restore/recall.
@@ -263,8 +272,10 @@ export const backupHistory = sqliteTable('backup_history', {
   retryAt: integer('retry_at', { mode: 'timestamp' }),
   /**
    * Automatic retry number of this run (1-based) for retry rows: 1 for the
-   * first retry, 2 for the second, etc. Null for scheduled/catch-up/manual
-   * rows. Lets a restarted process resume the chain at the right attempt.
+   * first retry, 2 for the second, etc. 0 for the original scheduled/catch-up
+   * run, null for runs the scheduler did not start (manual, linked copies, rows
+   * older than this rule). Lets a restarted process resume the chain at the
+   * right attempt, also when the restart interrupted the run itself.
    */
   retryAttempt: integer('retry_attempt'),
   /** Successful history row that recovered this failed attempt. */
@@ -275,6 +286,27 @@ export const backupHistory = sqliteTable('backup_history', {
    * known damage. Synced by verify/repair jobs.
    */
   artifactDamage: text('artifact_damage'),
+  /**
+   * Path/volume runs: the source had at least one included file. Null on other
+   * types, legacy rows and when it could not be checked (empty-source guard).
+   */
+  sourceHasFiles: integer('source_has_files', { mode: 'boolean' }),
+});
+
+/**
+ * Failure alerts waiting to be delivered (see `lib/notify/alert-outbox.ts`).
+ * A row exists from just before the first attempt until the webhook accepts it
+ * or it is given up on.
+ */
+export const alertOutbox = sqliteTable('alert_outbox', {
+  /** `<event>:<run id>`, so one failure is one alert. */
+  id: text('id').primaryKey().notNull(),
+  /** Webhook payload as JSON; the URL and templates are read when sending. */
+  payload: text('payload').notNull(),
+  attempts: integer('attempts').notNull().default(0),
+  lastError: text('last_error'),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
+  nextAttemptAt: integer('next_attempt_at', { mode: 'timestamp' }).notNull(),
 });
 
 /**
@@ -473,6 +505,11 @@ export const peers = sqliteTable('peers', {
   inventoryRequestedAt: integer('inventory_requested_at', { mode: 'timestamp_ms' }),
   /** When the friend last reported its object inventory for this peer. */
   inventoryReportedAt: integer('inventory_reported_at', { mode: 'timestamp_ms' }),
+  /**
+   * Set when the friend disconnected or paired again: objects stored before this
+   * moment may be gone. Cleared once the friend's object list was compared.
+   */
+  storedStateUnverifiedSince: integer('stored_state_unverified_since', { mode: 'timestamp_ms' }),
   /**
    * Owner cap on bytes the friend may store here, in bytes. NULL = same as the
    * agreed quota. Effective limit = min(quotaBytes, storeLimitBytes ?? quotaBytes).

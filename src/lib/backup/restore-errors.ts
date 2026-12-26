@@ -8,6 +8,8 @@ export type RestoreErrorCode =
   | 'not-restorable'
   | 'artifact-missing'
   | 'artifact-removed'
+  | 'artifact-changed'
+  | 'artifact-mismatch'
   | 'destination-missing'
   | 'target-refused'
   | 'target-unwritable'

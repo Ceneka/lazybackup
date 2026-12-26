@@ -708,6 +708,7 @@ export function backupToFormData(backup: Backup): BackupFormData {
         : Boolean(backup.enableDedup),
     deleteExtraneous: Boolean(backup.deleteExtraneous),
     preserveMetadata: Boolean(backup.preserveMetadata),
+    allowEmptySource: Boolean(backup.allowEmptySource),
     bandwidthLimitMbps: formatBandwidthLimitInput(backup.bandwidthLimitKbps),
     runTimeoutMinutes:
       backup.runTimeoutMinutes != null ? String(backup.runTimeoutMinutes) : "",
@@ -2611,6 +2612,11 @@ export function BackupConfigForm({
               spellCheck={false}
               aria-invalid={Boolean(fieldError("excludePatterns"))}
             />
+            <p className="text-xs text-muted-foreground">
+              rsync rules: <code>cache</code> matches at any depth, <code>/cache</code> only at the
+              top of the source, <code>cache/</code> only folders. <code>./cache</code> matches
+              nothing.
+            </p>
             <FieldError message={fieldError("excludePatterns")} />
           </div>
         )}
@@ -2889,8 +2895,9 @@ export function BackupConfigForm({
 
         {formData.deleteExtraneous && !formData.enableVersioning && (
           <p className="pl-6.5 text-xs text-muted-foreground">
-            With <code>--delete</code> and versioning off, earlier timestamped version
-            folders at the destination are removed as extraneous.
+            Older backups of this configuration in the same folder (timestamped versions,
+            deduplicated storage, archives) are kept. Delete them by hand when you no longer
+            need them.
           </p>
         )}
 
@@ -2909,6 +2916,28 @@ export function BackupConfigForm({
                 Adds rsync <code>-H -A -X -S --numeric-ids</code>. Preserving owners and
                 ACLs may require root on the destination. Runs fail instead of degrading
                 if rsync on either end lacks ACL or xattr support.
+              </span>
+            </label>
+          </div>
+        )}
+
+        {(isCopyMode ||
+          formData.sourceType === "path" ||
+          formData.sourceType === "docker_volume") && (
+          <div className="flex items-start">
+            <input
+              id="allowEmptySource"
+              type="checkbox"
+              className={checkClass}
+              checked={formData.allowEmptySource}
+              onChange={(e) => updateField("allowEmptySource", e.target.checked)}
+            />
+            <label htmlFor="allowEmptySource" className="ml-2.5 block min-w-0 text-sm font-medium">
+              Allow empty source
+              <span className="block mt-0.5 text-xs font-normal text-muted-foreground">
+                If the source has no files but earlier runs did, the run fails and keeps
+                your backups as they are. This usually means a disk is not mounted. Turn
+                this on only if the source can really be empty.
               </span>
             </label>
           </div>
@@ -3377,6 +3406,7 @@ export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
     enableDedup: false,
     deleteExtraneous: false,
     preserveMetadata: false,
+    allowEmptySource: false,
     bandwidthLimitMbps: formatBandwidthLimitInput(parent.bandwidthLimitKbps),
     runTimeoutMinutes:
       parent.runTimeoutMinutes != null ? String(parent.runTimeoutMinutes) : "",
@@ -3430,6 +3460,7 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     enableDedup: false,
     deleteExtraneous: false,
     preserveMetadata: false,
+    allowEmptySource: false,
     bandwidthLimitMbps: "",
     runTimeoutMinutes: "",
     restoreTestIntervalDays: "",

@@ -124,6 +124,8 @@ export function redactGitRepo<T extends Record<string, unknown>>(repo: T) {
 /** Redact nested backupConfig on a history row (list or detail). */
 export function redactHistoryEntry<T extends Record<string, unknown>>(entry: T) {
   const copy = { ...entry } as Record<string, unknown>;
+  // Internal retention bookkeeping, not part of the API.
+  delete copy.versionPath;
   if (copy.backupConfig && typeof copy.backupConfig === 'object') {
     copy.backupConfig = redactBackup(
       copy.backupConfig as Record<string, unknown>

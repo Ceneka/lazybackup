@@ -106,7 +106,9 @@ async function route(req: Request, url: URL, svc: OwnService): Promise<Response>
 
   if (head === 'folders' && segments.length === 3 && a && b === 'backup') {
     if (method !== 'POST') return methodNotAllowed();
-    const { job, created } = svc.startBackup(pathId(a));
+    // acceptEmpty: store the folder even though it has no files and earlier versions do.
+    const input = await body(req);
+    const { job, created } = svc.startBackup(pathId(a), { acceptEmpty: input.acceptEmpty === true });
     return json({ jobId: job.jobId, job, created }, 202);
   }
 

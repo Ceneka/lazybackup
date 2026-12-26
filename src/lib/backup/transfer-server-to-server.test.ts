@@ -321,6 +321,24 @@ describe('transferServerToServer preserveMetadata', () => {
     expect(directOptions?.preserveMetadata).toBe(true);
   });
 
+  test('relaying one file never mirrors deletes into the destination folder', async () => {
+    const { deps } = makeDeps({
+      probeReachable: (async () => ({ ok: false, detail: 'unreachable' })) as unknown as S2sTransferDeps['probeReachable'],
+    });
+    const seen: Array<Record<string, unknown>> = [];
+    deps.pushPath = (async (options: Record<string, unknown>) => {
+      seen.push(options);
+      return { stdout: '', stderr: '', method: 'rsync' };
+    }) as unknown as S2sTransferDeps['pushPath'];
+    const mirror = { deleteExtraneous: true, protectFilters: ['P /x'] };
+    await transferServerToServer({ ...transferOptions(), ...mirror, sourceIsFile: true }, deps);
+    await transferServerToServer({ ...transferOptions(), ...mirror }, deps);
+    expect(seen.map((options) => [options.deleteExtraneous, options.protectFilters])).toEqual([
+      [false, []],
+      [true, ['P /x']],
+    ]);
+  });
+
   test('forwards preserveMetadata to both relay legs', async () => {
     const { deps, calls } = makeDeps({
       probeReachable: (async () => ({ ok: false, detail: 'unreachable' })) as unknown as S2sTransferDeps['probeReachable'],

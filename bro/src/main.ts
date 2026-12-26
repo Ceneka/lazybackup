@@ -22,7 +22,7 @@ import {
   validateLocalControlRequest,
 } from './control';
 import { disconnectFromHost, notifyHostDisconnect } from './disconnect';
-import { closeDb, deleteAllObjects, getDb, listObjects } from './db';
+import { closeDb, deleteAllObjects, getDb, getObject, listObjects } from './db';
 import { statusDiskFreeBytes } from './disk';
 import { isDesktopMode, writeDesktopEvent } from './desktop';
 import { listFolderSuggestions, prepareShareDir, shareDirChangeError } from './folders';
@@ -87,8 +87,8 @@ if (!mayMovePort && (await isPortInUse(cfg.port))) {
   await exitPortInUse(cfg.port);
 }
 getDb(cfg);
-// A crash mid-download leaves *.partial-* files behind forever; clear them.
-const swept = await sweepPartialFiles(objectsDir(cfg)).catch(() => 0);
+// A crash mid-download leaves *.partial-<uuid> files behind forever; clear them.
+const swept = await sweepPartialFiles(objectsDir(cfg), (key) => getObject(cfg, key) !== null).catch(() => 0);
 if (swept > 0) console.log(`[lazybro] removed ${swept} unfinished download(s)`);
 const own = createOwnService({
   db: getDb(cfg),

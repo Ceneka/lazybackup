@@ -7,6 +7,7 @@
  * - A scheduled check that cannot complete (ends `failed`) alerts once when no
  *   completed check of that kind landed for 3x its interval.
  */
+import { sendAlertReliably } from './alert-outbox';
 import { createHash } from 'crypto';
 import {
   buildRestoreTestFailedPayload,
@@ -177,7 +178,7 @@ export type VerifyAlertOverrides = {
 function resolveAlertDeps(overrides: VerifyAlertOverrides = {}) {
   return {
     loadWebhook: overrides.loadWebhook ?? loadFailureWebhookConfig,
-    send: overrides.send ?? ((config, payload) => postFailureWebhook(config, payload)),
+    send: overrides.send ?? ((config, payload) => sendAlertReliably(config, payload)),
     logError:
       overrides.logError ??
       ((message: string, error?: unknown) => {
@@ -424,7 +425,9 @@ export async function notifyStaleScheduledVerificationFailure(
       backupName: input.configName ?? null,
       endedAt: input.endedAt ?? now,
     });
-    const sent = await deps.send(webhook, payload);
+    // Not stored for resending: an unsent alert leaves the state unmarked, so
+    // the next failed check sends a fresh one.
+    const sent = await (overrides.send ?? postFailureWebhook)(webhook, payload);
     if (!sent.ok) {
       deps.logError(
         `Verification failure webhook failed for backup "${input.configName ?? input.configId}": ${

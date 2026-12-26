@@ -56,6 +56,8 @@ export type BackupFormData = {
   deleteExtraneous: boolean
   /** Plain path trees: rsync -H -A -X -S --numeric-ids (hard links, ACLs, xattrs, sparse, numeric ids). */
   preserveMetadata: boolean
+  /** Path/volume backups and copies: run even when the source is unexpectedly empty. */
+  allowEmptySource: boolean
   /** Optional cap in MB/s (decimal); empty = unlimited. Stored as KiB/s. */
   bandwidthLimitMbps: string
   /** Optional run time limit in minutes; empty = no limit. */
@@ -123,6 +125,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
         data.sourceType === "lazybackup_instance" ? false : data.enableDedup,
       deleteExtraneous: false,
       preserveMetadata: false,
+      allowEmptySource: data.allowEmptySource,
       bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
       runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
       restoreTestIntervalDays:
@@ -238,6 +241,9 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
         enableEncryption:
           data.destinationKind === "peer" ? true : data.enableEncryption,
       }) === null,
+    allowEmptySource:
+      (data.sourceType === "path" || data.sourceType === "docker_volume") &&
+      data.allowEmptySource,
     bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
     runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
     restoreTestIntervalDays:

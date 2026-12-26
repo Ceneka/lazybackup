@@ -71,6 +71,9 @@ export type SshExecOptions = {
   /** Stream a local file into the remote command's stdin (no memory buffer). */
   stdinPath?: string;
   signal?: AbortSignal;
+  /** Receive raw output as it arrives; that stream is then empty in the result. */
+  onStdout?: (chunk: Buffer | string) => void;
+  onStderr?: (chunk: Buffer | string) => void;
 };
 
 export type SshSpawnOptions = {
@@ -207,6 +210,8 @@ async function runSshProcess(options: {
   signal?: AbortSignal;
   timeoutMs?: number;
   label: string;
+  onStdout?: (chunk: Buffer | string) => void;
+  onStderr?: (chunk: Buffer | string) => void;
 }): Promise<SshCommandResult> {
   const stdout = collector(STDOUT_LIMIT);
   const stderr = collector(STDERR_LIMIT);
@@ -223,8 +228,12 @@ async function runSshProcess(options: {
     throw new Error(`${options.label} failed: ${errorMessage(error)}`);
   }
 
-  child.stdout?.on('data', (chunk: unknown) => stdout.onChunk(chunk));
-  child.stderr?.on('data', (chunk: unknown) => stderr.onChunk(chunk));
+  child.stdout?.on('data', (chunk: unknown) =>
+    options.onStdout ? options.onStdout(chunk as Buffer) : stdout.onChunk(chunk)
+  );
+  child.stderr?.on('data', (chunk: unknown) =>
+    options.onStderr ? options.onStderr(chunk as Buffer) : stderr.onChunk(chunk)
+  );
 
   let exited = false;
   let exitCode: number | null = null;
@@ -573,6 +582,8 @@ export class SshSession {
       stdin: options?.stdin,
       stdinPath: options?.stdinPath,
       signal: options?.signal,
+      onStdout: options?.onStdout,
+      onStderr: options?.onStderr,
       label: 'SSH command',
     });
   }

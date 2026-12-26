@@ -60,6 +60,15 @@ const MIGRATIONS: Array<(db: Database) => void> = [
       );
     `);
   },
+  (db) => {
+    // NULL = written by a LazyBro that did not record it.
+    db.exec(`
+      ALTER TABLE own_versions ADD COLUMN file_count INTEGER;
+      ALTER TABLE own_versions ADD COLUMN unreadable_count INTEGER;
+      ALTER TABLE own_folders ADD COLUMN last_error_code TEXT;
+      ALTER TABLE own_folders ADD COLUMN last_warning TEXT;
+    `);
+  },
 ];
 
 export function migrateDb(db: Database): void {

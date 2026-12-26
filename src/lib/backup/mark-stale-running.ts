@@ -1,6 +1,7 @@
 import { db } from '@/lib/db';
 import { backupHistory } from '@/lib/db/schema';
 import { eq } from 'drizzle-orm';
+import { isRunActive } from './run-control';
 import {
   DEFAULT_STALE_RUNNING_MS,
   selectStaleRunningIds,
@@ -26,7 +27,7 @@ export async function markStaleRunningBackups(
     },
   });
 
-  const staleIds = selectStaleRunningIds(running, now, maxAgeMs);
+  const staleIds = selectStaleRunningIds(running, now, maxAgeMs, isRunActive);
   if (staleIds.length === 0) {
     return 0;
   }

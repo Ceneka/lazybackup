@@ -1,7 +1,9 @@
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { peerInventory, peers } from '@/lib/db/schema';
 import { listPeerObjects as listDirectPeerObjects } from './client';
+import { withPeerLock } from './peer-lock';
+import { readStoredStateUnverifiedSince, reconcileStoredStateUnlocked } from './stored-state';
 
 export type InventoryObject = { key: string; size: number; mtime: number };
 
@@ -76,7 +78,24 @@ export async function replacePeerInventory(
     reportedAt,
   }));
 
+  const since = await readStoredStateUnverifiedSince(peerId);
+  if (since !== null) {
+    // Same lock as staging and ACKs, so every object is either still staged or in
+    // the list. A failure leaves the request open and the friend reports again.
+    await withPeerLock(peerId, () =>
+      reconcileStoredStateUnlocked({ peerId, since, present: new Set(byKey.keys()) })
+    );
+  }
+
   await db.transaction(async (tx) => {
+    if (since !== null) {
+      await tx
+        .update(peers)
+        .set({ storedStateUnverifiedSince: null })
+        .where(
+          and(eq(peers.id, peerId), eq(peers.storedStateUnverifiedSince, new Date(since)))
+        );
+    }
     await tx.delete(peerInventory).where(eq(peerInventory.peerId, peerId));
     for (let i = 0; i < rows.length; i += INSERT_CHUNK) {
       await tx.insert(peerInventory).values(rows.slice(i, i + INSERT_CHUNK));

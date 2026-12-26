@@ -64,6 +64,8 @@ export interface Backup {
   deleteExtraneous?: boolean
   /** Plain path trees: keep ACLs, xattrs, hard links, sparse files and numeric ids. */
   preserveMetadata?: boolean
+  /** Run even when the source is unexpectedly empty. */
+  allowEmptySource?: boolean
   /** Optional transfer cap in KiB/s; null/undefined = unlimited. */
   bandwidthLimitKbps?: number | null
   /** Optional wall-clock limit in minutes; null/undefined = no limit. */

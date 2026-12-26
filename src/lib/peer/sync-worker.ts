@@ -7,6 +7,7 @@ import { purgeExpiredRemovedPeers } from './pairing';
 import { APP_VERSION } from '@/lib/app-version';
 import {
   PEER_CONTROL_JSON_LIMIT,
+  PEER_WORK_JSON_LIMIT,
   readCappedResponseJson,
 } from '@/lib/net/capped-json';
 import { pinnedFetch, type PinnedRequestInit } from '@/lib/net/pinned-fetch';
@@ -36,8 +37,15 @@ export const OBJECT_CHECK_BATCH_MAX = 100;
 const OBJECT_CHECK_FLUSH_MS = 10_000;
 
 let timer: ReturnType<typeof setInterval> | null = null;
-/** Peer IDs with a sync pass already running. */
-const inFlight = new Set<string>();
+/**
+ * Peer IDs with a sync pass already running. On globalThis because "Sync now"
+ * (a route) and the worker (instrumentation) load separate module copies.
+ */
+type GlobalWithPeerSync = typeof globalThis & {
+  __lazybackupPeerSyncInFlight?: Set<string>;
+};
+const inFlight = ((globalThis as GlobalWithPeerSync).__lazybackupPeerSyncInFlight ??=
+  new Set<string>());
 /** A peer that keeps failing to answer is retried on a growing delay, not every pass. */
 const peerBackoff = new SyncBackoff(DEFAULT_INTERVAL_MS);
 
@@ -291,7 +299,7 @@ async function runPeerPass(
 
   const work = (await readCappedResponseJson(
     workRes,
-    PEER_CONTROL_JSON_LIMIT
+    PEER_WORK_JSON_LIMIT
   )) as {
     pulls: Array<{ key: string; size: number }>;
     recalls: Array<{ id: string; objectKey: string }>;

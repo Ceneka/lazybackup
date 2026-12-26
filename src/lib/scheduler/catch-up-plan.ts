@@ -1,7 +1,9 @@
 // Pure planning for the opt-in startup catch-up (no DB imports, so tests and
 // callers can load it without touching SQLite).
-import { CronTime } from 'cron/dist/time.js'
-import { DEFAULT_TIMEZONE, isValidTimezone } from '../cron/format'
+import { DEFAULT_TIMEZONE } from '../cron/format'
+import { getNextFireAfter } from '../cron/next'
+
+export { getNextFireAfter }
 
 /**
  * Settings KV key for the opt-in startup catch-up. Stored as 'true'/'false',
@@ -46,26 +48,6 @@ function toDate(value: Date | string | number): Date {
     return new Date(value < 1e12 ? value * 1000 : value)
   }
   return new Date(value)
-}
-
-/**
- * First cron fire strictly after `ref` in `timeZone`. Null when the schedule or
- * the timezone is invalid (or the library cannot find an occurrence).
- */
-export function getNextFireAfter(
-  schedule: string,
-  ref: Date,
-  timeZone: string = DEFAULT_TIMEZONE
-): Date | null {
-  if (!isValidTimezone(timeZone)) return null
-  if (!schedule?.trim()) return null
-
-  try {
-    const next = new CronTime(schedule, timeZone).getNextDateFrom(ref, timeZone)
-    return next.toJSDate()
-  } catch {
-    return null
-  }
 }
 
 /**

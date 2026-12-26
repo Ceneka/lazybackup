@@ -77,19 +77,13 @@ export type RawRangeSource = {
 
 export const MAX_SELECTION_PATHS = 1000;
 
-/** Normalize one relative selection path; rejects absolute paths, `..`, NUL and `\\`. */
+/** Normalize one relative selection path; rejects absolute paths, `..` and NUL. */
 export function normalizeSelectionPath(raw: string): string {
   if (typeof raw !== 'string') {
     throw restoreRequestError('Selection paths must be strings', 'invalid-request');
   }
   if (raw.includes('\0')) {
     throw restoreRequestError('Selection path contains a NUL byte', 'invalid-request');
-  }
-  if (raw.includes('\\')) {
-    throw restoreRequestError(
-      `Selection path contains a backslash: ${JSON.stringify(raw)}`,
-      'invalid-request'
-    );
   }
   if (raw.startsWith('/')) {
     throw restoreRequestError(
@@ -791,6 +785,14 @@ export async function validateArchiveSelection(
   }
 }
 
+const MAX_SELECTION_WARNINGS = 20;
+
+function addWarning(counters: { warnings: string[] }, line: string): void {
+  const { warnings } = counters;
+  if (warnings.length < MAX_SELECTION_WARNINGS) warnings.push(line);
+  else if (warnings.length === MAX_SELECTION_WARNINGS) warnings.push('… (further warnings omitted)');
+}
+
 function validateSelectionSymlink(
   relPath: string,
   targetBytes: Buffer,
@@ -803,16 +805,13 @@ function validateSelectionSymlink(
   if (targetBytes.length === 0) {
     throw new Error(`Unsafe tar symlink "${relPath}": target is missing`);
   }
-  if (target.startsWith('/')) {
-    if (mode === 'path') return { ok: false, target, reason: 'absolute target' };
-    throw new Error(`Unsafe tar symlink "${relPath}": absolute target`);
-  }
+  // The container that uses the volume resolves its links, so any target is
+  // kept; no member may pass through one (assertNotThroughSymlink).
+  if (mode === 'volume') return { ok: true, target };
+  if (target.startsWith('/')) return { ok: false, target, reason: 'absolute target' };
   const normalized = path.posix.normalize(path.posix.join(path.posix.dirname(relPath), target));
   if (normalized === '..' || normalized.startsWith('../') || normalized.startsWith('/')) {
-    if (mode === 'path') return { ok: false, target, reason: 'points outside the backup' };
-    throw new Error(
-      `Unsafe tar symlink "${relPath}": target "${target}" escapes the backup root`
-    );
+    return { ok: false, target, reason: 'points outside the backup' };
   }
   return { ok: true, target };
 }
@@ -955,7 +954,8 @@ async function* generateDedupFilteredTar(
         params.mode
       );
       if (!validation.ok) {
-        counters.warnings.push(
+        addWarning(
+          counters,
           `Skipping symlink ${entry.path} -> ${validation.target} (${validation.reason})`
         );
         continue;
@@ -1233,7 +1233,8 @@ export async function stageArchiveSelectionSequential(
               params.mode
             );
             if (!validation.ok) {
-              counters.warnings.push(
+              addWarning(
+                counters,
                 `Skipping symlink ${relPath} -> ${validation.target} (${validation.reason})`
               );
               continue;

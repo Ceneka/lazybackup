@@ -47,6 +47,7 @@ await client.execute(`
     remote_app_version TEXT,
     remote_reported_at INTEGER,
   remote_features TEXT,
+  stored_state_unverified_since INTEGER,
     remote_disconnected_at INTEGER,
     purge_after INTEGER,
     created_at INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -57,6 +58,7 @@ await client.execute(`
   CREATE TABLE backup_history (
     id TEXT PRIMARY KEY NOT NULL,
     config_id TEXT NOT NULL,
+    version_path TEXT,
     artifact_path TEXT,
     artifact_removed INTEGER NOT NULL DEFAULT 0,
     artifact_removed_reason TEXT,

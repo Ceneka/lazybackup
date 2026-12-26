@@ -89,6 +89,9 @@ import {
   redactServer,
   redactSettingsForBearer,
 } from '@/lib/api/redact'
+import { acceptingChangedArtifact } from '@/lib/backup/changed-artifact'
+import { CHANGED_ARTIFACT_NEEDS_WHOLE } from '@/lib/backup/history-schema'
+import { resumeAutomation } from '@/lib/recovery/pause'
 import { SENSITIVE_SETTING_KEYS } from '@/lib/auth/constants'
 import { db } from '@/lib/db'
 import {
@@ -439,7 +442,7 @@ export async function listHistoryOp(
   ).catch(() => new Map<string, string[]>())
 
   return jsonResult(
-    rows.map((row) => ({
+    rows.map(({ versionPath: _versionPath, ...row }) => ({
       ...row,
       artifactDamage: artifactDamageForRow(row),
       deliveryState: deliveryStateForHistoryRow({
@@ -503,6 +506,7 @@ export async function restoreHistoryOp(
     targetPath?: string
     targetServerId?: string
     includePaths?: string[]
+    acceptChangedArtifact?: boolean
     wait?: boolean
   }
 ) {
@@ -511,6 +515,9 @@ export async function restoreHistoryOp(
   }
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
+  if (opts.acceptChangedArtifact && opts.includePaths) {
+    return errorResult(CHANGED_ARTIFACT_NEEDS_WHOLE)
+  }
   const wait = opts.wait !== false
   return audited(ctx.actor, 'restore_history', id, async () => {
     const historyEntry = await db.query.backupHistory.findFirst({
@@ -595,7 +602,7 @@ export async function restoreHistoryOp(
           target,
           triggeredBy: RESTORE_TRIGGER_MCP,
         },
-        async ({ signal, onLog, onPhase }): Promise<{ body: Record<string, unknown>; log: string }> => {
+        ({ signal, onLog, onPhase }) => acceptingChangedArtifact(opts.acceptChangedArtifact, onLog, async (): Promise<{ body: Record<string, unknown>; log: string }> => {
           const restoreOptions = {
             confirm: true,
             allowRetarget,
@@ -633,7 +640,7 @@ export async function restoreHistoryOp(
             targetPath: opts.targetPath,
           })
           return { body: { targetPath: restored.targetPath }, log: restored.log }
-        },
+        }),
         { onFinally: releaseRestoreLock, rememberPending: !wait }
       )
     } catch (error) {
@@ -908,6 +915,8 @@ export async function previewRetentionOp(
   const config = await db.query.backupConfigs.findFirst({
     where: eq(backupConfigs.id, id),
     with: {
+      server: true,
+      sourceS3Profile: true,
       destinationServer: true,
       destinationS3Profile: true,
       destinationPeer: true,
@@ -1317,6 +1326,19 @@ export async function getSettingsOp(_ctx: McpOpsContext) {
 
 export async function getBackupSchemaOp(_ctx: McpOpsContext) {
   return jsonResult(backupConfigJsonSchema())
+}
+
+export async function resumeSchedulesOp(ctx: McpOpsContext, confirm: boolean) {
+  if (!confirm) {
+    return errorResult(
+      'Refusing to resume: make sure the original instance is off, then pass confirm=true'
+    )
+  }
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'resume_schedules', undefined, async () =>
+    jsonResult({ resumed: await resumeAutomation(), paused: false })
+  ).catch((error) => errorResult(mcpErrorMessage(error, 'Failed to resume schedules')))
 }
 
 export async function runMaintenanceOp(ctx: McpOpsContext) {

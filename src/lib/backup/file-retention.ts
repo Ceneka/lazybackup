@@ -71,6 +71,8 @@ export function planFileRetention(
     unit: RetentionAgeUnit;
     minKeep: number;
     nowMs?: number;
+    /** Names the source still has: never deleted, whatever their age. */
+    presentAtSource?: ReadonlySet<string>;
   }
 ): FileRetentionPlan {
   const minKeep = Math.max(0, options.minKeep);
@@ -84,13 +86,17 @@ export function planFileRetention(
 
   const items = sortedNewestFirst.map((file) => {
     const withinNewest = protectedNames.has(file.name);
-    const keep = withinNewest || file.mtimeMs >= cutoff;
+    const young = file.mtimeMs >= cutoff;
+    const atSource = options.presentAtSource?.has(file.name) ?? false;
+    const keep = withinNewest || young || atSource;
     const reasons: string[] = [];
     if (keep) {
       reasons.push(
         withinNewest
           ? `within newest ${minKeep}`
-          : `younger than ${options.maxAge} ${options.unit}`
+          : young
+            ? `younger than ${options.maxAge} ${options.unit}`
+            : 'still at the source'
       );
     }
     return { name: file.name, mtimeMs: file.mtimeMs, keep, reasons };
@@ -101,6 +107,31 @@ export function planFileRetention(
     delete: items.filter((item) => !item.keep).map((item) => item.name),
   };
 }
+
+/** Lists the top-level names the source has now; throws when it cannot. */
+export type SourceNamesLister = () => Promise<ReadonlySet<string>>;
+
+/**
+ * `planFileRetention` that asks the source which files it still has, but only
+ * when the age rule would delete something.
+ */
+export async function planFileRetentionWithSource(
+  files: FileCandidate[],
+  options: Omit<Parameters<typeof planFileRetention>[1], 'presentAtSource'>,
+  listSourceNames?: SourceNamesLister
+): Promise<FileRetentionPlan> {
+  // One clock for both passes, so the second can only keep more.
+  const fixed = { ...options, nowMs: options.nowMs ?? Date.now() };
+  const plan = planFileRetention(files, fixed);
+  if (plan.delete.length === 0 || !listSourceNames) return plan;
+  return planFileRetention(files, { ...fixed, presentAtSource: await listSourceNames() });
+}
+
+export type FileCleanupResult = {
+  /** Names that were really deleted. */
+  deleted: string[];
+  failures: string[];
+};
 
 export type PeerObjectCandidate = {
   key: string;

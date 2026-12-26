@@ -13,8 +13,9 @@ import {
   runRsync,
   runScp,
   sshCliArgv,
-  sshUserHost,
 } from './rsync';
+import { pushFileOverSsh } from './push-file';
+import { localRsyncOperand, scpRemoteSource } from './remote-operand';
 
 const execFileAsync = promisify(execFile);
 
@@ -123,7 +124,7 @@ export async function connectToServer(
 }
 
 /**
- * Test SSH and report transport: backups **prefer rsync on the remote**, then **fall back to local scp**.
+ * Test SSH and report transport: backups **prefer rsync on the remote**, then fall back to SSH streams.
  */
 export async function testServerBackupCapabilities(server: Server): Promise<{
   success: boolean;
@@ -148,7 +149,7 @@ export async function testServerBackupCapabilities(server: Server): Promise<{
         'Backups will use rsync on the remote host (preferred). SCP is not used when rsync is available.';
     } else if (scpAvailable) {
       message +=
-        'Rsync is not on the remote host; backups will fall back to the SCP client on this machine.';
+        'Rsync is not on the remote host; folders will be copied as a tar stream over SSH (every file each run, no mirror deletes). Install rsync there for incremental copies.';
     } else {
       message +=
         'No rsync on the remote host and no SCP client on this machine — nothing to fall back to. Backups cannot run.';
@@ -187,6 +188,8 @@ export type PushFileOptions = {
   identityKeyPath: string;
   rsyncAvailable: boolean;
   scpAvailable: boolean;
+  /** `remotePath` is itself a temporary name the caller renames and cleans up. */
+  toTemporaryName?: boolean;
   /** Cap the transfer in KiB/s. Omitted/null = unlimited. */
   bandwidthLimitKbps?: number | null;
   /** Abort the transfer (run cancelled); the child process is killed. */
@@ -194,21 +197,20 @@ export type PushFileOptions = {
 };
 
 /**
- * Push a local file to the remote host (rsync preferred, else scp).
+ * Push a local file to the remote host: rsync, or a plain SSH stream when the
+ * server has no rsync (see push-file.ts for why not scp).
  */
 export async function pushFileToRemote(options: PushFileOptions): Promise<{
-  method: 'rsync' | 'scp';
+  method: 'rsync' | 'ssh';
   stdout: string;
   stderr: string;
 }> {
-  const remoteTarget = `${sshUserHost(options.username, options.host)}:${options.remotePath}`;
-
   if (options.rsyncAvailable) {
     const rsh = formatRshArgument(await sshCliArgv({ port: options.port, keyPath: options.identityKeyPath }));
     const result = await runRsync(
       buildRsyncArgv({
         sourcePath: options.localPath,
-        destinationPath: remoteTarget,
+        destinationPath: await localRsyncOperand(options, options.remotePath),
         rsh,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
       }),
@@ -217,28 +219,15 @@ export async function pushFileToRemote(options: PushFileOptions): Promise<{
     return { method: 'rsync', stdout: result.stdout, stderr: result.stderr };
   }
 
-  if (options.scpAvailable) {
-    const { ensureKnownHostsFile } = await import('./known-hosts');
-    const knownHostsPath = await ensureKnownHostsFile();
-    const result = await runScp(
-      [
-        ...buildScpArgv({
-          port: options.port,
-          keyPath: options.identityKeyPath,
-          knownHostsPath,
-          bandwidthLimitKbps: options.bandwidthLimitKbps,
-        }),
-        options.localPath,
-        remoteTarget,
-      ],
-      { signal: options.signal }
-    );
-    return { method: 'scp', stdout: result.stdout, stderr: result.stderr };
-  }
-
-  throw new Error(
-    'Cannot push file: rsync was not found on the remote host and the SCP client was not found on this machine.'
-  );
+  const result = await pushFileOverSsh({
+    target: options,
+    localPath: options.localPath,
+    remotePath: options.remotePath,
+    toTemporaryName: options.toTemporaryName,
+    bandwidthLimitKbps: options.bandwidthLimitKbps,
+    signal: options.signal,
+  });
+  return { method: 'ssh', ...result };
 }
 
 /**
@@ -262,13 +251,11 @@ export async function pullFileFromRemote(options: {
   stdout: string;
   stderr: string;
 }> {
-  const remoteSource = `${sshUserHost(options.username, options.host)}:${options.remotePath}`;
-
   if (options.rsyncAvailable) {
     const rsh = formatRshArgument(await sshCliArgv({ port: options.port, keyPath: options.identityKeyPath }));
     const result = await runRsync(
       buildRsyncArgv({
-        sourcePath: remoteSource,
+        sourcePath: await localRsyncOperand(options, options.remotePath),
         destinationPath: options.localPath,
         rsh,
         bandwidthLimitKbps: options.bandwidthLimitKbps,
@@ -289,7 +276,7 @@ export async function pullFileFromRemote(options: {
           knownHostsPath,
           bandwidthLimitKbps: options.bandwidthLimitKbps,
         }),
-        remoteSource,
+        scpRemoteSource(options, options.remotePath),
         options.localPath,
       ],
       { signal: options.signal }

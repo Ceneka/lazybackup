@@ -3,7 +3,10 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
+import { durable } from './durable';
+import { writeStagedObject } from './staging';
 import {
+  moveCappedTempToDest,
   sweepOrphanPeerUploadTemps,
   writeCappedBodyToTempFile,
   writeCappedBufferToTempFile,
@@ -123,5 +126,55 @@ describe('writeCappedBodyToTempFile temp root', () => {
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('power-loss durability', () => {
+  const real = { ...durable };
+  const previousRoot = process.env.BACKUP_STORAGE_PATH;
+  afterEach(() => {
+    Object.assign(durable, real);
+    if (previousRoot === undefined) delete process.env.BACKUP_STORAGE_PATH;
+    else process.env.BACKUP_STORAGE_PATH = previousRoot;
+  });
+
+  function record(dest: () => string) {
+    const calls: string[] = [];
+    durable.syncFile = async (file) => {
+      await expect(fs.access(dest())).rejects.toThrow();
+      calls.push('file');
+      await real.syncFile(file);
+    };
+    durable.syncDir = async (dir) => {
+      await fs.access(dest());
+      calls.push('dir');
+      await real.syncDir(dir);
+    };
+    return calls;
+  }
+
+  test('a received object is flushed before it is moved into place and acknowledged', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-peer-durable-'));
+    cleanup.push(dir);
+    const dest = path.join(dir, 'object');
+    const calls = record(() => dest);
+    const upload = await writeCappedBufferToTempFile(Buffer.from('hello'), 10);
+    await fs.copyFile(upload.tempPath, path.join(dir, 'temp'));
+    await upload.cleanup();
+    await moveCappedTempToDest(path.join(dir, 'temp'), dest);
+    expect(calls).toEqual(['file', 'dir']);
+    expect(await fs.readFile(dest, 'utf8')).toBe('hello');
+  });
+
+  test('a staged object is flushed before it is visible to the friend', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-peer-durable-'));
+    cleanup.push(dir);
+    process.env.BACKUP_STORAGE_PATH = dir;
+    await fs.writeFile(path.join(dir, 'src'), 'hello');
+    const dest = path.join(dir, 'peers-staging', 'p1', 'object');
+    const calls = record(() => dest);
+    await writeStagedObject('p1', 'object', path.join(dir, 'src'));
+    expect(calls[0]).toBe('file');
+    expect(calls).toContain('dir');
   });
 });

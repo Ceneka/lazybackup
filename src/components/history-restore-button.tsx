@@ -41,6 +41,7 @@ import {
   restoreSupportsTargetModes,
   type RestoreTargetMode,
 } from "@/lib/backup/restore-defaults"
+import { isChangedArtifactMessage } from "@/lib/backup/changed-artifact-text"
 import {
   deliveryErrorFor,
   deriveDeliveryState,
@@ -154,6 +155,7 @@ type RestoreRequestPayload = {
   targetPath?: string
   volumeName?: string
   includePaths?: string[]
+  acceptChangedArtifact?: boolean
   retry?: boolean
   wait?: boolean
 }
@@ -238,6 +240,7 @@ export function HistoryRestoreButton({
   const [restoredTarget, setRestoredTarget] = useState<string | null>(null)
   const [retargetAcknowledged, setRetargetAcknowledged] = useState(false)
   const [overwriteAcknowledged, setOverwriteAcknowledged] = useState(false)
+  const [changedAccepted, setChangedAccepted] = useState(false)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const inFlightRef = useRef(false)
   const waitingForBroRef = useRef(false)
@@ -482,6 +485,10 @@ export function HistoryRestoreButton({
     originalTarget,
   })
   const overwriteAckMissing = needsOverwriteAck && !overwriteAcknowledged
+  // The stored file is good but newer than this record: restoring it needs an
+  // explicit yes. Selected files come from an index of the recorded file.
+  const artifactChanged = isChangedArtifactMessage(restoreError)
+  const changedAckMissing = artifactChanged && !changedAccepted
   const overwriteConfirmLabel = restoreOverwriteConfirmLabel({
     sourceType,
     targetName: requestedTarget,
@@ -528,6 +535,7 @@ export function HistoryRestoreButton({
     setTargetHost(defaultHostValue)
     setRetargetAcknowledged(false)
     setOverwriteAcknowledged(false)
+    setChangedAccepted(false)
     setRestoreError(null)
     setRestoredTarget(null)
     endWaitingForBro()
@@ -556,7 +564,8 @@ export function HistoryRestoreButton({
       waitingForBro ||
       activeRestoreId ||
       needsRetargetAck ||
-      overwriteAckMissing
+      overwriteAckMissing ||
+      changedAckMissing
     ) {
       return
     }
@@ -569,6 +578,7 @@ export function HistoryRestoreButton({
       allowRetarget: retargeting,
       targetServerId: selectedServerId || undefined,
       ...(selectedPaths ? { includePaths: selectedPaths } : {}),
+      ...(changedAccepted ? { acceptChangedArtifact: true } : {}),
       ...(isDatabase
         ? { databaseName: requestedTarget || undefined }
         : isPath || isGit
@@ -708,7 +718,7 @@ export function HistoryRestoreButton({
                     : "This copies the backed-up files back onto the target path (this host, an SSH host, or an S3 prefix). Choose a new location to keep the original untouched, or restore in place to overwrite it. Files at the target that are not in the backup are not deleted."
                   : isGit
                     ? "This unpacks the bare Git mirror archive into the target directory (this host or an SSH dest). Existing files at that path may be overwritten."
-                    : "This uploads the backup archive to the target host and extracts it into the selected paths of the target volume. Existing files in that volume will be overwritten. Images, networks, and compose config are not restored."}
+                    : "This uploads the backup archive to the target host and extracts it into the selected paths of the target volume. Existing files in that volume will be overwritten, so stop the containers that use it first. Images, networks, and compose config are not restored."}
           </AlertDialogDescription>
         </AlertDialogHeader>
 
@@ -751,8 +761,29 @@ export function HistoryRestoreButton({
         {restoreError ? (
           <Alert variant="destructive">
             <AlertTriangleIcon className="h-4 w-4" />
-            <AlertTitle>Restore failed</AlertTitle>
-            <AlertDescription>{restoreError}</AlertDescription>
+            <AlertTitle>
+              {artifactChanged ? "The stored file is not the one from this run" : "Restore failed"}
+            </AlertTitle>
+            <AlertDescription>
+              {restoreError}
+              {artifactChanged && selectedPaths ? (
+                <span className="mt-2 block font-medium">
+                  Selected files cannot be restored from it. Restore the whole backup to a new
+                  location and take the files from there.
+                </span>
+              ) : null}
+              {artifactChanged && !selectedPaths ? (
+                <label className="mt-2 flex items-start gap-2 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={changedAccepted}
+                    onChange={(event) => setChangedAccepted(event.target.checked)}
+                    className="mt-0.5 size-4 shrink-0 accent-primary"
+                  />
+                  Restore this newer file anyway. I know its date and settings are unknown.
+                </label>
+              ) : null}
+            </AlertDescription>
           </Alert>
         ) : null}
 
@@ -1070,7 +1101,8 @@ export function HistoryRestoreButton({
                   restoreMutation.isPending ||
                   waitingForBro ||
                   needsRetargetAck ||
-                  overwriteAckMissing
+                  overwriteAckMissing ||
+                  changedAckMissing
                 }
               >
                 {actionLabel}

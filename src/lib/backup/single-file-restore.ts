@@ -18,16 +18,15 @@ import {
   assertLocalRsyncMetadataSupport,
   assertRsyncMetadataCapabilities,
   buildRsyncArgv,
-  buildScpArgv,
   formatRshArgument,
   probeRemoteRsyncCapabilities,
   remotePathShellWord,
   rsyncMetadataMissingRsyncError,
   runRsync,
-  runScp,
   sshCliArgv,
-  sshUserHost,
 } from '@/lib/ssh/rsync';
+import { pushFileOverSsh } from '@/lib/ssh/push-file';
+import { localRsyncOperand } from '@/lib/ssh/remote-operand';
 
 const REMOTE_STANDARD_PATH =
   'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
@@ -46,10 +45,10 @@ export function targetIsDirectoryError(target: string): Error {
 
 export type SingleFileRestoreDeps = {
   runRsync: typeof runRsync;
-  runScp: typeof runScp;
+  pushFile: typeof pushFileOverSsh;
 };
 
-const defaultDeps: SingleFileRestoreDeps = { runRsync, runScp };
+const defaultDeps: SingleFileRestoreDeps = { runRsync, pushFile: pushFileOverSsh };
 
 /** Copy a restored single file to the exact local `target` path. */
 export async function restoreSingleFileLocal(
@@ -58,6 +57,7 @@ export async function restoreSingleFileLocal(
   options?: {
     signal?: AbortSignal;
     preserveMetadata?: boolean;
+    additionalOptions?: string[];
     deps?: Partial<SingleFileRestoreDeps>;
   }
 ): Promise<{ stdout: string; stderr: string }> {
@@ -71,50 +71,17 @@ export async function restoreSingleFileLocal(
       sourcePath: file,
       destinationPath: target,
       preserveMetadata: options?.preserveMetadata,
+      checksum: true,
+      additionalOptions: options?.additionalOptions,
     }),
     { signal: options?.signal }
   );
 }
 
-/** argv for pushing one file to `user@host:target` (rsync, or scp without -r). */
-export async function buildSingleFilePushArgv(options: {
-  method: 'rsync' | 'scp';
-  file: string;
-  server: { username: string; host: string; port: number };
-  target: string;
-  keyPath: string;
-  knownHostsPath?: string;
-  preserveMetadata?: boolean;
-}): Promise<string[]> {
-  const remoteTarget = `${sshUserHost(options.server.username, options.server.host)}:${options.target}`;
-  if (options.method === 'rsync') {
-    const rsh = formatRshArgument(
-      await sshCliArgv({ port: options.server.port, keyPath: options.keyPath })
-    );
-    return buildRsyncArgv({
-      sourcePath: options.file,
-      destinationPath: remoteTarget,
-      rsh,
-      preserveMetadata: options.preserveMetadata,
-    });
-  }
-  if (!options.knownHostsPath) throw new Error('knownHostsPath is required for scp');
-  return [
-    ...buildScpArgv({
-      port: options.server.port,
-      keyPath: options.keyPath,
-      knownHostsPath: options.knownHostsPath,
-      recursive: false,
-    }),
-    options.file,
-    remoteTarget,
-  ];
-}
-
 /**
  * Push a restored single file to the exact remote `target` path: refuse when
- * the target is a directory, create its parent directory, then rsync (or scp
- * when the remote has no rsync) the file itself, no trailing slash.
+ * the target is a directory, create its parent directory, then rsync the file
+ * itself (no trailing slash), or stream it over SSH when the remote has no rsync.
  */
 export async function restoreSingleFileToServer(options: {
   ssh: SshSession;
@@ -123,12 +90,13 @@ export async function restoreSingleFileToServer(options: {
   target: string;
   keyPath: string;
   rsyncAvailable: boolean;
-  scpAvailable: boolean;
-  knownHostsPath: () => Promise<string>;
   signal?: AbortSignal;
   preserveMetadata?: boolean;
+  additionalOptions?: string[];
+  /** A file already at the target keeps its mode when the server has no rsync. */
+  keepExistingMode?: boolean;
   deps?: Partial<SingleFileRestoreDeps>;
-}): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' }> {
+}): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'ssh' }> {
   const deps = { ...defaultDeps, ...options.deps };
   const serverLabel = `destination server ${options.server.username}@${options.server.host}`;
   if (options.preserveMetadata && !options.rsyncAvailable) {
@@ -155,32 +123,27 @@ export async function restoreSingleFileToServer(options: {
     );
   }
   if (options.rsyncAvailable) {
-    const argv = await buildSingleFilePushArgv({
-      method: 'rsync',
-      file: options.file,
-      server: options.server,
-      target: options.target,
-      keyPath: options.keyPath,
+    const argv = buildRsyncArgv({
+      sourcePath: options.file,
+      destinationPath: await localRsyncOperand(options.server, options.target),
+      rsh: formatRshArgument(
+        await sshCliArgv({ port: options.server.port, keyPath: options.keyPath })
+      ),
       preserveMetadata: options.preserveMetadata,
+      checksum: true,
+      additionalOptions: options.additionalOptions,
     });
     const result = await deps.runRsync(argv, { signal: options.signal });
     return { ...result, method: 'rsync' };
   }
-  if (!options.scpAvailable) {
-    throw new Error(
-      'Cannot push: rsync was not found on the remote host and the SCP client was not found on this machine.'
-    );
-  }
-  const argv = await buildSingleFilePushArgv({
-    method: 'scp',
-    file: options.file,
-    server: options.server,
-    target: options.target,
-    keyPath: options.keyPath,
-    knownHostsPath: await options.knownHostsPath(),
+  const result = await deps.pushFile({
+    target: { ...options.server, identityKeyPath: options.keyPath },
+    localPath: options.file,
+    remotePath: options.target,
+    keepExistingMode: options.keepExistingMode,
+    signal: options.signal,
   });
-  const result = await deps.runScp(argv, { signal: options.signal });
-  return { ...result, method: 'scp' };
+  return { ...result, method: 'ssh' };
 }
 
 /** Normalized object key for a single-file S3 restore (refuses an empty key). */

@@ -104,6 +104,7 @@ export type ExportBackupRow = {
   deleteExtraneous: boolean
   /** Plain path trees only: rsync preserve hard links/ACLs/xattrs/sparse/numeric ids. */
   preserveMetadata?: boolean
+  allowEmptySource?: boolean
   enableVersioning: boolean
   versionsToKeep?: number | null
   versionRetentionMode?: string | null
@@ -206,6 +207,7 @@ export type ConfigExportSnapshot = {
     enableDedup: boolean
     deleteExtraneous: boolean
     preserveMetadata: boolean
+    allowEmptySource: boolean
     enableVersioning: boolean
     versionsToKeep: number | null
     versionRetentionMode: string | null
@@ -382,6 +384,7 @@ function exportBackup(row: ExportBackupRow) {
     enableDedup: Boolean(row.enableDedup),
     deleteExtraneous: Boolean(row.deleteExtraneous),
     preserveMetadata: Boolean(row.preserveMetadata),
+    allowEmptySource: Boolean(row.allowEmptySource),
     enableVersioning: Boolean(row.enableVersioning),
     versionsToKeep: row.versionsToKeep ?? null,
     versionRetentionMode: row.versionRetentionMode ?? "count",

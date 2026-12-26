@@ -1,7 +1,9 @@
+import { PARTIAL_ARCHIVE_RE } from '@/lib/backup/partial-artifact';
 import { PEER_UPLOAD_TEMP_PREFIX } from '@/lib/peer/capped-body';
 import type { Dirent } from 'fs';
 import fs from 'fs/promises';
 import os from 'os';
+import { removeTree } from '@/lib/backup/remove-tree';
 import path from 'path';
 
 /** Temp entries older than this are crash leftovers, not work in progress. */
@@ -27,11 +29,15 @@ export const LAZYBACKUP_TEMP_PREFIXES = [
  */
 export const PERSISTENT_TEMP_NAMES = new Set(['lazybackup-ssh']);
 
-/** `.<name>.<random>.partial` archives written straight into a destination. */
-export const PARTIAL_ARCHIVE_RE = /^\..+\.partial$/;
+export { PARTIAL_ARCHIVE_RE };
 
 /** Bounded depth for the `.partial` walk; deeper trees are left alone. */
 export const PARTIAL_WALK_MAX_DEPTH = 6;
+
+/** When this process started: whatever it wrote may belong to a run in progress. */
+export function processStartMs(): number {
+  return Date.now() - process.uptime() * 1000;
+}
 
 export type TempSweepResult = {
   tempDirsRemoved: number;
@@ -71,7 +77,8 @@ async function newestMtimeMs(fullPath: string, isDirectory: boolean): Promise<nu
 async function sweepTempRoot(
   tmpDir: string,
   maxAgeMs: number,
-  nowMs: number
+  nowMs: number,
+  liveSinceMs: number
 ): Promise<Pick<TempSweepResult, 'tempDirsRemoved' | 'skippedSymlinks'>> {
   let tempDirsRemoved = 0;
   let skippedSymlinks = 0;
@@ -93,9 +100,10 @@ async function sweepTempRoot(
         continue;
       }
       if (!stat.isDirectory() && !stat.isFile()) continue;
+      if (stat.ctimeMs >= liveSinceMs) continue;
       const newest = await newestMtimeMs(fullPath, stat.isDirectory());
       if (nowMs - newest < maxAgeMs) continue;
-      await fs.rm(fullPath, { recursive: true, force: true });
+      await removeTree(fullPath);
       tempDirsRemoved += 1;
     } catch {
       // Already gone or not ours to remove.
@@ -109,7 +117,8 @@ async function sweepTempRoot(
 async function sweepPartialFiles(
   root: string,
   maxAgeMs: number,
-  nowMs: number
+  nowMs: number,
+  liveSinceMs: number
 ): Promise<Pick<TempSweepResult, 'partialFilesRemoved' | 'skippedSymlinks'>> {
   let partialFilesRemoved = 0;
   let skippedSymlinks = 0;
@@ -139,6 +148,7 @@ async function sweepPartialFiles(
       try {
         const stat = await fs.lstat(fullPath);
         if (!stat.isFile()) continue;
+        if (stat.ctimeMs >= liveSinceMs) continue;
         if (nowMs - stat.mtimeMs < maxAgeMs) continue;
         await fs.unlink(fullPath);
         partialFilesRemoved += 1;
@@ -159,25 +169,33 @@ async function sweepPartialFiles(
  *
  * Only names LazyBackup itself produces are touched, only when their newest
  * mtime is older than `maxAgeMs`, and symlinks are never followed.
+ *
+ * Production callers pass `liveSinceMs: processStartMs()`: a run in progress can
+ * leave its staged archive untouched for hours (a slow upload reads it), and a
+ * copied tree keeps old mtimes, so age alone cannot tell it from a leftover.
+ * Nothing created or changed since then is removed; the next start sweeps it.
  */
 export async function sweepStaleAppTemps(options: {
   tmpDir?: string;
   storageRoot?: string;
   maxAgeMs?: number;
   nowMs?: number;
+  /** Entries changed (ctime) at or after this moment are kept. */
+  liveSinceMs?: number;
 } = {}): Promise<TempSweepResult> {
   const tmpDir = options.tmpDir ?? os.tmpdir();
   const storageRoot = options.storageRoot ?? (process.env.BACKUP_STORAGE_PATH || './backups');
   const maxAgeMs = options.maxAgeMs ?? STALE_TEMP_MAX_AGE_MS;
   const nowMs = options.nowMs ?? Date.now();
+  const liveSinceMs = options.liveSinceMs ?? Number.POSITIVE_INFINITY;
 
-  const temp = await sweepTempRoot(tmpDir, maxAgeMs, nowMs);
+  const temp = await sweepTempRoot(tmpDir, maxAgeMs, nowMs, liveSinceMs);
   let partial: Pick<TempSweepResult, 'partialFilesRemoved' | 'skippedSymlinks'> = {
     partialFilesRemoved: 0,
     skippedSymlinks: 0,
   };
   try {
-    partial = await sweepPartialFiles(path.resolve(storageRoot), maxAgeMs, nowMs);
+    partial = await sweepPartialFiles(path.resolve(storageRoot), maxAgeMs, nowMs, liveSinceMs);
   } catch {
     // An unwritable/unmounted storage root must not fail startup.
   }

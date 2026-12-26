@@ -57,7 +57,7 @@ import {
   historyDisplayStats,
   peerIdForHistoryRow,
 } from "@/lib/backup/delivery-state"
-import { splitBackupLog } from "@/lib/backup/log-format"
+import { parseBackupSkippedSymlinks, splitBackupLog } from "@/lib/backup/log-format"
 import { historyArtifactIsEncrypted } from "@/lib/backup/restore-snapshot"
 import {
   canRestoreBackup,
@@ -395,6 +395,7 @@ export default function HistoryDetailPage() {
     (!stats?.filesLabel || stats.filesLabel === String(entry.fileCount))
       ? formatCount(entry.fileCount)
       : (stats?.filesLabel ?? "—")
+  const skippedSymlinks = parseBackupSkippedSymlinks(entry?.logOutput).count
   const hasRunSections =
     isRunning ||
     Boolean(entry?.logOutput) ||
@@ -446,6 +447,20 @@ export default function HistoryDetailPage() {
               </Alert>
             ) : null}
 
+            {skippedSymlinks > 0 ? (
+              <Alert variant="warning">
+                <AlertTitle>
+                  {skippedSymlinks === 1
+                    ? "1 symbolic link is not in this backup"
+                    : `${skippedSymlinks} symbolic links are not in this backup`}
+                </AlertTitle>
+                <AlertDescription>
+                  The run log lists them. Links to an absolute path or outside
+                  the backed-up folder are left out, and S3 cannot store links
+                  at all.
+                </AlertDescription>
+              </Alert>
+            ) : null}
             {query.data.artifactDamage ? (
               <ArtifactDamageAlert
                 damage={query.data.artifactDamage}

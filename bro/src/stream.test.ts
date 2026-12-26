@@ -1,3 +1,4 @@
+import { durable } from './durable';
 import { afterEach, describe, expect, test } from 'bun:test';
 import fs from 'fs/promises';
 import os from 'os';
@@ -182,23 +183,84 @@ describe('sweepPartialFiles', () => {
     cleanup.push(dir);
     const objects = path.join(dir, 'objects');
     await fs.mkdir(path.join(objects, 'docs'), { recursive: true });
-    await fs.writeFile(path.join(objects, 'docs', 'a.tar.gz.partial-1234'), 'half');
-    await fs.writeFile(path.join(objects, 'b.sql.gz.partial-5678'), 'half');
+    await fs.writeFile(path.join(objects, 'docs', 'a.tar.gz.partial-3f0c9a52-1d7e-4b6a-9f31-0a2b4c6d8e10'), 'half');
+    await fs.writeFile(path.join(objects, 'b.sql.gz.partial-9b1d2f34-5a6c-4e7f-8a90-b1c2d3e4f506'), 'half');
     await fs.writeFile(path.join(objects, 'docs', 'keep.tar.gz.age'), 'whole');
     const outside = path.join(dir, 'outside');
     await fs.mkdir(outside);
-    await fs.writeFile(path.join(outside, 'escaped.partial-9999'), 'must stay');
+    await fs.writeFile(path.join(outside, 'escaped.partial-7c5e3a19-2b4d-4f60-8172-93a4b5c6d7e8'), 'must stay');
     await fs.symlink(outside, path.join(objects, 'link'));
 
     expect(await sweepPartialFiles(objects)).toBe(2);
 
-    await expect(fs.access(path.join(objects, 'docs', 'a.tar.gz.partial-1234'))).rejects.toThrow();
-    await expect(fs.access(path.join(objects, 'b.sql.gz.partial-5678'))).rejects.toThrow();
+    await expect(fs.access(path.join(objects, 'docs', 'a.tar.gz.partial-3f0c9a52-1d7e-4b6a-9f31-0a2b4c6d8e10'))).rejects.toThrow();
+    await expect(fs.access(path.join(objects, 'b.sql.gz.partial-9b1d2f34-5a6c-4e7f-8a90-b1c2d3e4f506'))).rejects.toThrow();
     expect(await fs.readFile(path.join(objects, 'docs', 'keep.tar.gz.age'), 'utf8')).toBe('whole');
-    expect(await fs.readFile(path.join(outside, 'escaped.partial-9999'), 'utf8')).toBe('must stay');
+    expect(await fs.readFile(path.join(outside, 'escaped.partial-7c5e3a19-2b4d-4f60-8172-93a4b5c6d7e8'), 'utf8')).toBe('must stay');
+  });
+
+  test('never removes a stored object whose own name looks like a temp file', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybro-sweep-'));
+    cleanup.push(dir);
+    const objects = path.join(dir, 'objects');
+    await fs.mkdir(path.join(objects, 'b'), { recursive: true });
+    const named = 'my.partial-export.tar.gz.age';
+    const lookalike = 'x.partial-3f0c9a52-1d7e-4b6a-9f31-0a2b4c6d8e10';
+    await fs.writeFile(path.join(objects, 'b', named), 'whole');
+    await fs.writeFile(path.join(objects, 'b', lookalike), 'whole');
+
+    expect(await sweepPartialFiles(objects, (key) => key === `b/${lookalike}`)).toBe(0);
+    expect((await fs.readdir(path.join(objects, 'b'))).sort()).toEqual([named, lookalike].sort());
   });
 
   test('returns 0 for a missing objects dir', async () => {
     expect(await sweepPartialFiles('/tmp/lazybro-does-not-exist-objects')).toBe(0);
+  });
+});
+
+describe('durability', () => {
+  const real = { ...durable };
+  afterEach(() => {
+    Object.assign(durable, real);
+  });
+
+  test('bytes and folder entries are flushed before the download reports success', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybro-durable-'));
+    cleanup.push(dir);
+    const dest = path.join(dir, 'new', 'deep', 'object');
+    const calls: string[] = [];
+    durable.syncFile = async (file) => {
+      expect(await fs.readFile(file, 'utf8')).toBe('hello');
+      await expect(fs.access(dest)).rejects.toThrow();
+      calls.push('file');
+      await real.syncFile(file);
+    };
+    durable.syncDir = async (folder) => {
+      await fs.access(dest);
+      calls.push(path.relative(dir, folder) || '.');
+      await real.syncDir(folder);
+    };
+    await streamResponseToFile({
+      response: new Response('hello', { headers: { 'Content-Length': '5' } }),
+      destPath: dest,
+      maxBytes: 100,
+    });
+    expect(calls).toEqual(['file', path.join('new', 'deep'), 'new', '.']);
+  });
+
+  test('a failed flush fails the download and leaves nothing behind', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybro-durable-'));
+    cleanup.push(dir);
+    durable.syncFile = async () => {
+      throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' });
+    };
+    await expect(
+      streamResponseToFile({
+        response: new Response('hello', { headers: { 'Content-Length': '5' } }),
+        destPath: path.join(dir, 'object'),
+        maxBytes: 100,
+      })
+    ).rejects.toThrow('EIO');
+    expect(await fs.readdir(dir)).toEqual([]);
   });
 });

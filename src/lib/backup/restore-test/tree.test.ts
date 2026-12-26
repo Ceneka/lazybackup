@@ -7,7 +7,8 @@ import { promisify } from 'util';
 import { buildRsyncArgv } from '@/lib/ssh/rsync';
 import { combineBackupLog } from '../log-format';
 import { parseRsyncOutput } from '@/lib/utils/rsync-parser';
-import { compareRunCounts, testLocalPathTree } from './tree';
+import { buildRemoteTreeCheckCommand, compareRunCounts, testLocalPathTree } from './tree';
+import { vanishedFilesWarning } from '@/lib/ssh/rsync-output';
 
 const execFileAsync = promisify(execFile);
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-tree-test-'));
@@ -67,6 +68,37 @@ describe('path tree comparison rules', () => {
         destinationKind: 'local',
       })
     ).toThrow(/file count mismatch/);
+  });
+
+  test('files that vanished during the backup are expected to be missing, and only those', () => {
+    const log = [
+      'Number of files: 6 (reg: 4, dir: 1, link: 1)',
+      'Total file size: 1,000 bytes',
+      vanishedFilesWarning({ count: 2, names: ['a', 'b'] }),
+    ].join('\n');
+    const check = (files: number) =>
+      compareRunCounts({
+        files,
+        dirs: 0,
+        symlinks: 1,
+        bytes: 10,
+        expectedFileCount: 6,
+        expectedTotalSize: 1000,
+        logOutput: log,
+        destinationKind: 'local',
+      });
+    expect(check(2).note).toContain('2 fewer than recorded; explained by files that vanished');
+    expect(() => check(1)).toThrow(/1 missing after accounting for .* 2 file\(s\) that vanished/);
+  });
+
+  test('the check on a server reads files whose names have spaces', async () => {
+    const tree = path.join(root, 'spaces $(x) here');
+    await fs.mkdir(path.join(tree, 'my docs'), { recursive: true });
+    await fs.writeFile(path.join(tree, 'my docs', 'a  b.txt'), '12345');
+    await fs.writeFile(path.join(tree, 'back\\slash `id` $HOME'), '678');
+    await fs.writeFile(path.join(tree, 'two\nlines'), '9');
+    const { stdout } = await execFileAsync('sh', ['-c', buildRemoteTreeCheckCommand(tree)]);
+    expect(stdout).toContain('dirs=1 links=0 linkbytes=0 bytes=9 sample_files=2 sample_bytes=8');
   });
 
   test('S3 trees allow extra objects, fail on missing ones and use S3 regular-file counts', () => {

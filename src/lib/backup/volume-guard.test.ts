@@ -316,3 +316,38 @@ describe('docker volume pack: direct local destination', () => {
     expect(await fs.readdir(dir)).toEqual([]);
   });
 });
+
+describe('docker volume pack: live volume (TAR-12)', () => {
+  const pack = async (stderr: string, code = 1) => {
+    const dir = await fs.mkdtemp('/tmp/lazybackup-docker-direct-');
+    tmpDirs.push(dir);
+    return packDockerVolumeLocal('vol', [], fakeLocalShell({ exists: true, calls: [] }), {
+      spawnImpl: fakeStreamSpawn({ calls: [], output: 'tar-bytes', code, stderr }),
+      outputPath: path.join(dir, 'vol.partial'),
+    });
+  };
+  const DELAYED = 'tar: error exit delayed from previous errors\n';
+
+  test('vanished files are capped warnings', async () => {
+    const lines = Array.from({ length: 50 }, (_, i) => `tar: ./s${i}: No such file or directory\n`);
+    const packed = await pack(
+      `Unable to find image 'alpine:latest' locally\n${lines.join('')}${DELAYED}`
+    );
+    expect(packed.stderr.split('\n')).toHaveLength(21);
+    expect(packed.stderr).toContain('./s0: No such file or directory (vanished; skipped)');
+    expect(packed.stderr).toContain('… and 30 more warnings');
+  });
+
+  test('every other error still fails the pack', async () => {
+    const gone = 'tar: ./s: No such file or directory\n';
+    for (const stderr of [
+      `${gone}tar: ./b: short read\n${DELAYED}`,
+      `${gone}tar: can't open './b': Permission denied\n${DELAYED}`,
+      'docker: Error response from daemon: No such file or directory\n',
+      '',
+    ]) {
+      await expect(pack(stderr)).rejects.toThrow(/exited with code 1/);
+    }
+    await expect(pack(gone, 125)).rejects.toThrow(/exited with code 125/);
+  });
+});

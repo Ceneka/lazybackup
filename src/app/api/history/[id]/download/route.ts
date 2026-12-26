@@ -5,6 +5,7 @@ import {
   downloadBlockedReason,
   downloadFilenameForLocalPath,
 } from '@/lib/backup/restore-eligibility';
+import { acceptingChangedArtifact } from '@/lib/backup/changed-artifact';
 import { httpStatusForRestoreError } from '@/lib/backup/restore-errors';
 import type { RestoreArtifactStreamInput } from '@/lib/backup/restore-input';
 import {
@@ -212,8 +213,10 @@ export async function GET(
       );
     }
 
-    const resolved = await resolveRestoreArtifactInput({
-      artifactPath: historyEntry.artifactPath,
+    const accept = request.nextUrl.searchParams.get('acceptChanged') === '1';
+    const artifactPath = historyEntry.artifactPath;
+    const resolve = () => resolveRestoreArtifactInput({
+      artifactPath,
       destinationKind: effective.destinationKind,
       destinationS3Profile: endpoints.destinationS3Profile,
       destinationPeer: endpoints.destinationPeer,
@@ -227,6 +230,11 @@ export async function GET(
       streamPasses: 'single pass',
       signal: request.signal,
     });
+    const { resolved } = await acceptingChangedArtifact(
+      accept,
+      (line) => console.warn(`Download ${id}: ${line.trimEnd()}`),
+      async () => ({ resolved: await resolve(), log: '' })
+    );
     disposeResolved = resolved.dispose;
     if (resolved.modeLog) console.info(`Download ${id}: ${resolved.modeLog}`);
 

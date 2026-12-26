@@ -60,8 +60,8 @@ export function NotificationsSection() {
                   <p className="mt-1.5 text-xs text-muted-foreground">
                     Uses the same failure webhook to send one{" "}
                     <code className="text-xs">backup.overdue</code> alert when
-                    a scheduled backup has not completed within its expected
-                    interval plus 2 hours. Saved immediately; does nothing
+                    a scheduled backup has not succeeded within its expected
+                    interval plus 2 hours, or one run seems stuck. Saved immediately; does nothing
                     while the webhook URL is empty.
                   </p>
                 </div>

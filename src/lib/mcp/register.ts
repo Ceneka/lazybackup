@@ -11,7 +11,8 @@ S3 sources only support sourceType=path. Destinations are paths or S3 prefixes.
 lazybackup_instance may use Bro destinations; instanceBackupPassphrase wraps the archive (required for Bro and other non-local destinations, never age-vault encrypted).
 Versioned destinations: versionRetentionMode=count keeps the newest versionsToKeep; versionRetentionMode=gfs keeps the newest copy per day/week/month (gfsKeepDaily/gfsKeepWeekly/gfsKeepMonthly, at least one > 0).
 SSH key required on every server endpoint used in a transfer.
-preserveMetadata=true (default false) adds rsync -H -A -X -S --numeric-ids on plain path backups between local/SSH server endpoints (hard links, ACLs, xattrs, sparse files, numeric ids); rejected with enableDedup, enableEncryption, S3/Bro destinations or non-path backups; linked copies inherit their parent's value.`
+preserveMetadata=true (default false) adds rsync -H -A -X -S --numeric-ids on plain path backups between local/SSH server endpoints (hard links, ACLs, xattrs, sparse files, numeric ids); rejected with enableDedup, enableEncryption, S3/Bro destinations or non-path backups; linked copies inherit their parent's value.
+A path or docker_volume run whose source has no files fails without touching the destination when an earlier successful run had files (usually an unmounted disk). Fix the source first; set allowEmptySource=true (default false) only when the user confirms the source is meant to be empty.`
 
 const DISCOVER_FIRST = `Never invent server names, volume names, container names, or IDs.
 Always resolve with find_server / list_servers / list_docker_volumes / list_docker_containers first.
@@ -708,6 +709,12 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
             .describe(
               'Selective restore (path and docker_volume only): relative paths to restore instead of the whole backup'
             ),
+          acceptChangedArtifact: z
+            .boolean()
+            .optional()
+            .describe(
+              'Only after a restore was refused because the stored file is not the one this run recorded, and the user confirms it: a later run wrote it, so its date and settings are unknown. Damaged files are still refused. Whole backups only.'
+            ),
           wait: z
             .boolean()
             .optional()
@@ -716,13 +723,14 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
             ),
         }),
       },
-      async ({ id, confirm, targetPath, volumeName, databaseName, targetServerId, includePaths, wait }) =>
+      async ({ id, confirm, targetPath, volumeName, databaseName, targetServerId, includePaths, acceptChangedArtifact, wait }) =>
         ops.restoreHistoryOp(c, id, confirm, {
           targetPath,
           volumeName,
           databaseName,
           targetServerId,
           includePaths,
+          acceptChangedArtifact,
           wait,
         })
     )
@@ -931,6 +939,17 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
         }),
       },
       async ({ id, confirm }) => ops.deleteHistoryOp(c, id, confirm)
+    )
+
+    server.registerTool(
+      'resume_schedules',
+      {
+        title: 'Resume schedules after a recovery',
+        description:
+          'Start schedules, retries, verification and retention on an instance recovered from a backup (get_status shows the schedules-paused check). Only when the user confirms the original instance is off: two instances with the same backups delete each other\'s files. Requires confirm=true.',
+        inputSchema: z.object({ confirm: z.boolean() }),
+      },
+      async ({ confirm }) => ops.resumeSchedulesOp(c, confirm)
     )
 
     server.registerTool(

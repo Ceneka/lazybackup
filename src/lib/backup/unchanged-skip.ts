@@ -1,5 +1,8 @@
 import { db } from '@/lib/db';
 import { backupHistory } from '@/lib/db/schema';
+import { parsePeerArtifactPath } from '@/lib/peer/delivery-state';
+import { readStoredStateUnverifiedSince } from '@/lib/peer/stored-state';
+import { parseRestoreSnapshot } from './restore-snapshot';
 import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 
 /**
@@ -21,7 +24,9 @@ import { and, desc, eq, inArray, ne } from 'drizzle-orm';
  *   with the same source hash, so a failed or partial run always forces a fresh
  *   upload;
  * - the bytes are re-sent at least every {@link UNCHANGED_SKIP_MAX_AGE_MS}, so a
- *   friend that silently lost the object is repaired within a week.
+ *   friend that silently lost the object is repaired within a week;
+ * - on S3 both runs must have used the same profile, endpoint and bucket, and
+ *   the caller confirms the object still exists with its recorded size.
  */
 export const UNCHANGED_SKIP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -51,6 +56,8 @@ export type PreviousRunForSkip = {
   mailboxPending: boolean;
   artifactRemoved: boolean;
   deliveryError: string | null;
+  artifactSize?: number | null;
+  configSnapshot?: string | null;
 };
 
 export type ReusableArtifact = {
@@ -58,7 +65,16 @@ export type ReusableArtifact = {
   artifactPath: string;
   artifactSha256: string;
   artifactUploadedAt: Date;
+  /** Stored bytes recorded by that run; null when it recorded none. */
+  artifactSize: number | null;
 };
+
+/** Profile, endpoint and bucket of an S3 run; null when not (fully) recorded. */
+export function s3DestinationIdentity(configSnapshot: unknown): string | null {
+  const snapshot = parseRestoreSnapshot(configSnapshot);
+  if (!snapshot?.destinationS3ProfileId || !snapshot.destinationS3Location) return null;
+  return `${snapshot.destinationS3ProfileId}|${snapshot.destinationS3Location}`;
+}
 
 const VERSION_SEGMENT = /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(?:-\d+)?$/;
 
@@ -89,7 +105,14 @@ export function sameArtifactSlot(
 /** Pure decision: can `previous` (the latest finished run) be reused? */
 export function reusableFromPreviousRun(
   previous: PreviousRunForSkip | null | undefined,
-  expected: { sourceSha256: string; artifactPath: string; versioned?: boolean; now?: Date }
+  expected: {
+    sourceSha256: string;
+    artifactPath: string;
+    versioned?: boolean;
+    now?: Date;
+    /** Snapshot of the current run (S3 destinations compare where they point). */
+    configSnapshot?: string | null;
+  }
 ): ReusableArtifact | null {
   if (!previous) return null;
   if (previous.status !== 'success') return null;
@@ -99,6 +122,12 @@ export function reusableFromPreviousRun(
     !sameArtifactSlot(previous.artifactPath, expected.artifactPath, Boolean(expected.versioned))
   ) {
     return null;
+  }
+  if (expected.artifactPath.startsWith('s3://')) {
+    // `s3://bucket/key` does not name the provider: an edited or replaced
+    // profile can point at another one whose bucket has the same name.
+    const current = s3DestinationIdentity(expected.configSnapshot);
+    if (!current || s3DestinationIdentity(previous.configSnapshot) !== current) return null;
   }
   if (!previous.artifactSha256) return null;
   if (previous.mailboxPending || previous.artifactRemoved || previous.deliveryError) {
@@ -112,6 +141,7 @@ export function reusableFromPreviousRun(
     artifactPath: previous.artifactPath,
     artifactSha256: previous.artifactSha256,
     artifactUploadedAt: uploadedAt,
+    artifactSize: previous.artifactSize ?? null,
   };
 }
 
@@ -135,6 +165,8 @@ export async function findReusableArtifact(options: {
       mailboxPending: backupHistory.mailboxPending,
       artifactRemoved: backupHistory.artifactRemoved,
       deliveryError: backupHistory.deliveryError,
+      artifactSize: backupHistory.artifactSize,
+      configSnapshot: backupHistory.configSnapshot,
     })
     .from(backupHistory)
     .where(
@@ -146,9 +178,23 @@ export async function findReusableArtifact(options: {
     )
     .orderBy(desc(backupHistory.startTime))
     .limit(1);
-  return reusableFromPreviousRun(previous, {
+  const [current] = await db
+    .select({ configSnapshot: backupHistory.configSnapshot })
+    .from(backupHistory)
+    .where(eq(backupHistory.id, options.currentHistoryId))
+    .limit(1);
+  const reusable = reusableFromPreviousRun(previous, {
+    configSnapshot: current?.configSnapshot ?? null,
     sourceSha256: options.sourceSha256,
     artifactPath: options.artifactPath,
     versioned: options.versioned,
   });
+  if (!reusable) return null;
+  // The friend disconnected or paired again since: their copy may be gone.
+  const peer = parsePeerArtifactPath(reusable.artifactPath);
+  if (peer) {
+    const since = await readStoredStateUnverifiedSince(peer.peerId);
+    if (since !== null && reusable.artifactUploadedAt.getTime() < since) return null;
+  }
+  return reusable;
 }

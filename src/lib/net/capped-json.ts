@@ -18,6 +18,13 @@ export class CappedJsonError extends Error {
 }
 
 export const PEER_CONTROL_JSON_LIMIT = 4 * 1024 * 1024;
+/**
+ * Work list from a host that does not page it yet: 20 000 objects with long keys
+ * pass 4 MiB, and refusing the list would stop the sync for good.
+ */
+export const PEER_WORK_JSON_LIMIT = 32 * 1024 * 1024;
+/** Inventory report: up to 20 000 objects with keys of up to 1024 bytes. */
+export const PEER_INVENTORY_JSON_LIMIT = 32 * 1024 * 1024;
 export const PEER_PAIR_JSON_LIMIT = 64 * 1024;
 export const PEER_PAIR_RESPONSE_JSON_LIMIT = 256 * 1024;
 /** Small status report body (C3); anything bigger is not a real peer. */

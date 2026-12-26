@@ -196,9 +196,10 @@ describe('remote file retention listing (BusyBox + GNU)', () => {
       warnings.push(args);
     };
     try {
-      await expect(cleanupRemoteOldFiles(fakeSsh, '/srv/backups', 1, 'days', 0)).resolves.toEqual(
-        []
-      );
+      await expect(cleanupRemoteOldFiles(fakeSsh, '/srv/backups', 1, 'days', 0)).resolves.toEqual({
+        deleted: [],
+        failures: [],
+      });
     } finally {
       console.warn = originalWarn;
     }
@@ -224,7 +225,7 @@ describe('remote file retention listing (BusyBox + GNU)', () => {
       warnings.push(args);
     };
     try {
-      const deleted = await cleanupRemoteOldFiles(fakeSsh, '/srv/backups', 1, 'days', 0);
+      const { deleted } = await cleanupRemoteOldFiles(fakeSsh, '/srv/backups', 1, 'days', 0);
       expect(deleted).toEqual(['old.sql.gz']);
     } finally {
       console.warn = originalWarn;

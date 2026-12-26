@@ -10,10 +10,17 @@ import { listPendingPeerChecksForWork } from '@/lib/peer/checks';
 import { listPendingDeletesForWork } from '@/lib/peer/retention';
 import { effectiveStoreLimitBytes } from '@/lib/peer/store-policy';
 import { listStagedObjects, stagingUsedBytes } from '@/lib/peer/staging';
+import {
+  pageWorkList,
+  WORK_DELETES_MAX,
+  WORK_PULLS_MAX,
+  WORK_RECALLS_MAX,
+} from '@/lib/peer/work-page';
 import { NextRequest, NextResponse } from 'next/server';
 
 /**
  * GET /api/peers/agent/work — staged pulls + open recalls + retention deletes for the calling peer.
+ * Every list is one bounded page (see `work-page.ts`); later polls bring the rest.
  */
 export async function GET(request: NextRequest) {
   const auth = await authenticatePeerBearer(request.headers.get('authorization'));
@@ -33,7 +40,30 @@ export async function GET(request: NextRequest) {
   ]);
 
   const deleteKeys = new Set(deletes.map((d) => d.key));
-  const advertisedPulls = pulls.filter((p) => !deleteKeys.has(p.key));
+  const advertisedPulls = pageWorkList({
+    peerId: peer.id,
+    list: 'pulls',
+    items: pulls
+      .filter((p) => !deleteKeys.has(p.key))
+      .sort((a, b) => a.mtime.localeCompare(b.mtime))
+      .map((p) => ({ key: p.key, size: p.size, mtime: p.mtime })),
+    idOf: (p) => p.key,
+    maxItems: WORK_PULLS_MAX,
+  });
+  const advertisedDeletes = pageWorkList({
+    peerId: peer.id,
+    list: 'deletes',
+    items: deletes,
+    idOf: (d) => d.key,
+    maxItems: WORK_DELETES_MAX,
+  });
+  const advertisedRecalls = pageWorkList({
+    peerId: peer.id,
+    list: 'recalls',
+    items: recalls,
+    idOf: (r) => r.id,
+    maxItems: WORK_RECALLS_MAX,
+  });
 
   return NextResponse.json({
     peerId: peer.id,
@@ -45,9 +75,9 @@ export async function GET(request: NextRequest) {
     acceptBackups: peer.acceptBackups !== false,
     /** Bytes this host currently stores for the peer (its usedBytes). */
     storedBytes: peer.usedBytes,
-    pulls: advertisedPulls.map((p) => ({ key: p.key, size: p.size, mtime: p.mtime })),
-    recalls,
-    deletes,
+    pulls: advertisedPulls,
+    recalls: advertisedRecalls,
+    deletes: advertisedDeletes,
     /** On-disk checks the friend should answer via POST /api/peers/agent/check (max 500, oldest first). */
     checks,
     /** Clients should upload recalls in chunks no larger than this. */

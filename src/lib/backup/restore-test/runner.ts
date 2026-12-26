@@ -11,6 +11,7 @@ import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { backupConfigs, backupHistory } from '@/lib/db/schema';
 import { databaseArtifactEngine } from '@/lib/database';
+import { parseObjectCounts } from '@/lib/database/object-counts';
 import {
   assertHistoryArtifactRestorable,
   loadRestoreEndpointRows,
@@ -314,6 +315,15 @@ export async function runRestoreTest(options: {
     const artifactEngine = databaseArtifactEngine(artifactPath);
     const engine = connection.dbEngine ?? config.dbEngine ?? artifactEngine;
     const started = Date.now();
+    // A linked copy re-lands its parent's artifact: the parent run counted.
+    const parentRun =
+      snapshot?.copyOfConfigId && snapshot.parentHistoryId
+        ? await db.query.backupHistory.findFirst({
+            where: eq(backupHistory.id, snapshot.parentHistoryId),
+            columns: { logOutput: true },
+          })
+        : null;
+    const recorded = parseObjectCounts(history.logOutput) ?? parseObjectCounts(parentRun?.logOutput);
     if (engine === 'sqlite' || artifactEngine === 'sqlite') {
       const resolved = await resolveArtifact(deps, {
         ...resolveOptions,
@@ -322,7 +332,7 @@ export async function runRestoreTest(options: {
       });
       try {
         const result = await withInput(resolved, (input) =>
-          testSqliteRestoreArtifact({ input, signal, log })
+          testSqliteRestoreArtifact({ input, recorded, signal, log })
         );
         return {
           status: 'ok',
@@ -376,6 +386,7 @@ export async function runRestoreTest(options: {
             dbClient: connection.dbClient,
             dbContainer: connection.dbContainer,
             restoreTestImage: config.restoreTestImage ?? null,
+            recordedObjects: recorded,
             signal,
             log,
           })
@@ -546,6 +557,7 @@ export async function runRestoreTest(options: {
       result = await testS3PathTree({
         artifactPath,
         destinationS3Profile: endpoints.destinationS3Profile,
+        manifestSha256: history.artifactSha256,
         ...treeCompareOptions,
         signal,
         log,

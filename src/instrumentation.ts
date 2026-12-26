@@ -11,10 +11,6 @@ export async function register() {
     return;
   }
 
-  try {
-    const { registerNode } = await import('./instrumentation.node');
-    await registerNode();
-  } catch (error) {
-    console.error('❌ Error during server initialization:', error);
-  }
+  const { runStartup } = await import('./lib/startup/run');
+  await runStartup(() => import('./instrumentation.node'));
 }

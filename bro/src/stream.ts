@@ -4,17 +4,26 @@ import { createWriteStream } from 'fs';
 import path from 'path';
 import { Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
+import { commitDurably } from './durable';
 
 export const BRO_OBJECT_HARD_CAP_BYTES = 32 * 1024 * 1024 * 1024;
 
+/** Exactly the temp names `streamResponseToFile` creates: `<object>.partial-<uuid>`. */
+const PARTIAL_FILE_RE = /\.partial-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
 /**
- * Remove `*.partial-*` temp files left by a crash mid-download. Walks the
- * objects dir without following symlinks so a stray link can never delete
- * files outside the share folder.
+ * Remove temp files left by a crash mid-download. An object's own name may
+ * contain `.partial-` (it comes from the friend's file names), so only the
+ * exact temp pattern counts, and an object the index knows is never touched.
+ * Walks the objects dir without following symlinks so a stray link can never
+ * delete files outside the share folder.
  */
-export async function sweepPartialFiles(objectsDir: string): Promise<number> {
+export async function sweepPartialFiles(
+  objectsDir: string,
+  isStored: (key: string) => boolean = () => false
+): Promise<number> {
   let removed = 0;
-  const walk = async (dir: string): Promise<void> => {
+  const walk = async (dir: string, prefix: string): Promise<void> => {
     let entries;
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
@@ -24,11 +33,12 @@ export async function sweepPartialFiles(objectsDir: string): Promise<number> {
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        await walk(full);
+        await walk(full, `${prefix}${entry.name}/`);
         continue;
       }
       if (!entry.isFile()) continue;
-      if (!entry.name.includes('.partial-')) continue;
+      if (!PARTIAL_FILE_RE.test(entry.name)) continue;
+      if (isStored(`${prefix}${entry.name}`)) continue;
       try {
         await fs.unlink(full);
         removed += 1;
@@ -37,7 +47,7 @@ export async function sweepPartialFiles(objectsDir: string): Promise<number> {
       }
     }
   };
-  await walk(objectsDir);
+  await walk(objectsDir, '');
   return removed;
 }
 
@@ -79,7 +89,7 @@ export async function streamResponseToFile(options: {
   }
   if (!options.response.body) throw new Error('Peer response body is missing');
 
-  await fs.mkdir(path.dirname(options.destPath), { recursive: true });
+  const createdDir = await fs.mkdir(path.dirname(options.destPath), { recursive: true });
   const tempPath = `${options.destPath}.partial-${randomUUID()}`;
   const hash = createHash('sha256');
   let size = 0;
@@ -123,7 +133,7 @@ export async function streamResponseToFile(options: {
       throw new Error(`Download size mismatch: expected ${declared} bytes, received ${size}`);
     }
     report(true);
-    await fs.rename(tempPath, options.destPath);
+    await commitDurably(tempPath, options.destPath, createdDir);
     return { size, sha256: hash.digest('hex') };
   } catch (error) {
     await fs.unlink(tempPath).catch(() => {});

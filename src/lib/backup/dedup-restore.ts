@@ -72,6 +72,7 @@ import {
   mapS3DownloadError,
   restoreRequestError,
 } from './restore-errors';
+import { settleChangedManifest } from './changed-artifact';
 
 type ServerRow = typeof servers.$inferSelect;
 type S3ProfileRow = typeof s3Profiles.$inferSelect;
@@ -312,7 +313,7 @@ async function preparePeerDedupStore(
       } finally {
         await fs.rm(manifestFetchPath, { force: true }).catch(() => {});
       }
-      verifyManifestBytes(manifestBytes, artifactPath, expectedSha256);
+      verifyManifestBytes(manifestBytes, artifactPath, expectedSha256, { strict: true });
       const fetchedManifest = parseManifestOrThrow(manifestBytes, artifactPath);
       const derived = derivePeerManifestLocation(objectKey, fetchedManifest);
       if (!derived) throw invalidStoreLocation(artifactPath, fetchedManifest.store);
@@ -320,7 +321,7 @@ async function preparePeerDedupStore(
       manifestRelPath = derived.relPath;
       await catalog.writeCatalogManifest(peerId, base, manifestRelPath, manifestBytes);
     }
-    verifyManifestBytes(manifestBytes, artifactPath, expectedSha256);
+    verifyManifestBytes(manifestBytes, artifactPath, expectedSha256, { strict: true });
     const manifest = parseManifestOrThrow(manifestBytes, artifactPath);
     if (!manifestStoreResolvesToStore(manifestRelPath, manifest.store)) {
       throw invalidStoreLocation(artifactPath, manifest.store);
@@ -808,7 +809,8 @@ function invalidStoreLocation(artifactPath: string, detail?: string): Error {
 function verifyManifestBytes(
   manifestBytes: Uint8Array,
   artifactPath: string,
-  expectedSha256?: string | null
+  expectedSha256?: string | null,
+  options: { strict?: boolean } = {}
 ): void {
   if (manifestBytes.byteLength > MAX_MANIFEST_BYTES) {
     throw restoreRequestError(
@@ -820,6 +822,12 @@ function verifyManifestBytes(
     const expected = expectedSha256.trim().toLowerCase();
     const actual = createHash('sha256').update(manifestBytes).digest('hex');
     if (expected !== actual) {
+      if (!options.strict) {
+        settleChangedManifest(artifactPath, expected, actual, () =>
+          parseManifestOrThrow(manifestBytes, artifactPath)
+        );
+        return;
+      }
       throw restoreRequestError(
         `Chunk manifest integrity check failed for ${artifactPath}: expected sha256 ${expected}, got ${actual}`,
         'not-restorable'
@@ -1130,10 +1138,10 @@ export async function openDedupArtifactSource(
 
     // The manifest was read, hash-checked and parsed once above; the plan
     // reuses the verified bytes so it never re-reads them from storage.
+    // No expected hash here: a manifest newer than its record may have been accepted.
     const plan = await planChunkedArtifact({
       store,
       manifestRelPath,
-      expectedManifestSha256: options.expectedSha256 ?? null,
       manifestBytes,
       identities,
       neededChunkIndices: options.neededChunkIndices,

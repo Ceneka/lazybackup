@@ -987,6 +987,26 @@ describe('backupConfigSchema null round-trip', () => {
 });
 
 
+describe('allowEmptySource', () => {
+  const base = {
+    name: 'x',
+    sourceKind: 'local',
+    sourceType: 'path',
+    sourcePath: '/srv/x',
+    destinationPath: '/backups/x',
+    schedule: '0 0 * * *',
+  };
+  test('defaults to off, is kept for paths and copies, and cleared elsewhere', () => {
+    expect(backupConfigSchema.parse(base).allowEmptySource).toBe(false);
+    const on = { ...base, allowEmptySource: true };
+    expect(backupConfigSchema.parse(on).allowEmptySource).toBe(true);
+    expect(backupConfigSchema.parse({ ...on, copyOfConfigId: 'p' }).allowEmptySource).toBe(true);
+    expect(
+      backupConfigSchema.parse({ ...on, sourceType: 'lazybackup_instance' }).allowEmptySource
+    ).toBe(false);
+  });
+});
+
 describe('preserveMetadata validation', () => {
   const pathBase = {
     name: 'Tree',

@@ -10,10 +10,13 @@ import path from 'path';
 import type { RestoreArtifactInput } from '../restore-input';
 import { checkTempSpace, estimateExtractionNeedBytes, gunzipInputToFile } from './archive';
 import { RestoreTestUnavailableError } from './types';
+import type { DatabaseObjectCounts } from '@/lib/database/object-counts';
+import { assertObjectCounts } from './object-counts';
 
 export type SqliteRestoreTestResult = {
   integrity: string;
   tables: number;
+  counts: DatabaseObjectCounts;
   bytes: number;
   note: string;
 };
@@ -21,6 +24,8 @@ export type SqliteRestoreTestResult = {
 export async function testSqliteRestoreArtifact(options: {
   input: RestoreArtifactInput;
   tempParentDir?: string;
+  /** Objects the run recorded in its log (null for older runs). */
+  recorded?: DatabaseObjectCounts | null;
   signal?: AbortSignal;
   log?: (line: string) => void;
 }): Promise<SqliteRestoreTestResult> {
@@ -63,13 +68,24 @@ export async function testSqliteRestoreArtifact(options: {
       );
     }
     const tablesResult = await client.execute(
-      "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+      "SELECT type, count(*) AS n FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' GROUP BY type"
     );
-    const tables = Number(Object.values(tablesResult.rows[0] ?? { n: 0 })[0] ?? 0);
+    const count = (type: string) =>
+      Number(tablesResult.rows.find((row) => row.type === type)?.n ?? 0);
+    const tables = count('table');
+    const counts: DatabaseObjectCounts = {
+      tables,
+      views: count('view'),
+      routines: 0,
+      triggers: count('trigger'),
+      events: 0,
+    };
+    assertObjectCounts(options.recorded, counts, log);
     log(`SQLite integrity_check: ok; ${tables} table(s).`);
     return {
       integrity: 'ok',
       tables,
+      counts,
       bytes,
       note: `Restored SQLite snapshot to a temporary file: integrity_check ok, ${tables} table${tables === 1 ? '' : 's'}`,
     };

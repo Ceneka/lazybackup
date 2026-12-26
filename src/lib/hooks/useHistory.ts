@@ -280,6 +280,7 @@ export function useRestoreBackupHistory() {
       allowRetarget,
       targetServerId,
       includePaths,
+      acceptChangedArtifact,
       retry,
       wait,
     }: {
@@ -291,6 +292,8 @@ export function useRestoreBackupHistory() {
       targetServerId?: string | null
       /** Selective restore: relative paths to restore instead of the whole backup. */
       includePaths?: string[]
+      /** Use a complete file that differs from the run's record. */
+      acceptChangedArtifact?: boolean
       /** Forget a failed friend recall and ask again (server: `retry: true`). */
       retry?: boolean
       /** Await the restore result synchronously (server: `wait: true`). */
@@ -307,6 +310,7 @@ export function useRestoreBackupHistory() {
           allowRetarget,
           targetServerId,
           ...(includePaths && includePaths.length > 0 ? { includePaths } : {}),
+          ...(acceptChangedArtifact ? { acceptChangedArtifact: true } : {}),
           ...(retry ? { retry: true } : {}),
           ...(wait ? { wait: true } : {}),
         }),

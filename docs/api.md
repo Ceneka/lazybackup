@@ -228,7 +228,10 @@ deleteCount, truncated, warnings, policy }`. `items` are newest first, capped at
 `{ name, date, keep, reasons }`, where `date` is the version's calendar day
 (`YYYY-MM-DD`) or the file's modification time, and `reasons` names the rule
 that keeps it (`newest`, `daily 2026-12-10`, `weekly 2026-W49`,
-`monthly 2026-12`, `within newest N`, `just written`). Local, SSH, S3 and Bro
+`monthly 2026-12`, `within newest N`, `just written`, `run in progress`,
+`still at the source` for a file the source still has). A folder left by a
+failed or interrupted run is never kept: `keep: false` with the reason
+`incomplete: left by a failed or interrupted run`. Local, SSH, S3 and Bro
 Space destinations are supported; an endpoint that is not configured answers
 `{ supported: false, reason }`.
 

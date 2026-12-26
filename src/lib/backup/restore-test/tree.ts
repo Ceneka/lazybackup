@@ -10,13 +10,15 @@ import { GetObjectCommand } from '@aws-sdk/client-s3';
 import fs from 'fs/promises';
 import { createReadStream } from 'fs';
 import path from 'path';
-import { withS3Client, listObjectsUnderPrefixWithClient } from '@/lib/s3';
+import { headObjectSize, withS3Client, listObjectsUnderPrefixWithClient } from '@/lib/s3';
+import { loadS3TreeManifest, s3TreeManifestKey } from '@/lib/s3/tree-manifest';
 import { normalizeS3Prefix } from '../destination';
 import { formatS3ArtifactPath, parseS3ArtifactPath } from '@/lib/s3';
 import { toS3ProfileConfig } from '../destination-prep';
 import { connectToServer } from '@/lib/ssh';
 import type { ServerRow } from './runner-types';
 import { shellSingleQuote } from '@/lib/ssh/rsync';
+import { parseVanishedFileCount } from '@/lib/ssh/rsync-output';
 import { parseBackupSkippedSymlinks } from '../log-format';
 
 export const TREE_SAMPLE_MAX_FILES = 32;
@@ -162,8 +164,15 @@ export function compareRunCounts(input: CompareRunCountsInput): CompareRunCounts
   // warning block lists the skipped links so their entries/bytes are explained.
   const skippedCount = skipped.source === 'rsync' ? skipped.count : 0;
   const skippedTargetBytes = skipped.source === 'rsync' ? skipped.targetBytes : 0;
-  const skippedTargetsKnown =
-    skippedCount === 0 || skipped.detailLines >= skippedCount;
+  // Files that vanished while being read are in the run's totals but were never
+  // stored; their sizes are unknown.
+  const vanishedCount = parseVanishedFileCount(input.logOutput);
+  const allowedMissing = skippedCount + vanishedCount;
+  const missingSizesKnown =
+    vanishedCount === 0 && (skippedCount === 0 || skipped.detailLines >= skippedCount);
+  const allowedText =
+    `${skippedCount} skipped symlink(s)` +
+    (vanishedCount > 0 ? ` and ${vanishedCount} file(s) that vanished during the backup` : '');
 
   type Convention =
     | {
@@ -273,11 +282,11 @@ export function compareRunCounts(input: CompareRunCountsInput): CompareRunCounts
     const missingDirs = Math.max(0, expectedDirs - input.dirs);
     const missingLinks = Math.max(0, convention.links - input.symlinks);
     const totalMissing = missingFiles + missingDirs + missingLinks;
-    explainedMissing = Math.min(totalMissing, skippedCount);
+    explainedMissing = Math.min(totalMissing, allowedMissing);
     const unexplained = totalMissing - explainedMissing;
     if (unexplained > 0) {
       throw new Error(
-        `Path tree file count mismatch: backup run recorded ${expectedFiles ?? convention.reg + convention.dirs + convention.links} file(s), stored tree has ${input.files} file(s), ${input.dirs} director${input.dirs === 1 ? 'y' : 'ies'} and ${input.symlinks} symlink(s); ${unexplained} missing after accounting for ${skippedCount} skipped symlink(s)`
+        `Path tree file count mismatch: backup run recorded ${expectedFiles ?? convention.reg + convention.dirs + convention.links} file(s), stored tree has ${input.files} file(s), ${input.dirs} director${input.dirs === 1 ? 'y' : 'ies'} and ${input.symlinks} symlink(s); ${unexplained} missing after accounting for ${allowedText}`
       );
     }
     extra =
@@ -289,10 +298,10 @@ export function compareRunCounts(input: CompareRunCountsInput): CompareRunCounts
         0,
         convention.totalBytes -
           symlinkBytes -
-          (skippedTargetsKnown ? skippedTargetBytes : 0)
+          (missingSizesKnown ? skippedTargetBytes : 0)
       );
       if (input.bytes < expectedRegular) {
-        if (!(skippedCount > 0 && !skippedTargetsKnown)) {
+        if (missingSizesKnown) {
           throw new Error(
             `Path tree size mismatch: backup run recorded ${convention.totalBytes} byte(s), stored tree has ${input.bytes} regular-file bytes; expected at least ${expectedRegular} byte(s) after symlink targets`
           );
@@ -306,11 +315,11 @@ export function compareRunCounts(input: CompareRunCountsInput): CompareRunCounts
       // rsync counts its root directory too; the walk counts subdirectories only.
       const storedEntries = input.files + input.dirs + input.symlinks + 1;
       const missing = Math.max(0, convention.files - storedEntries);
-      explainedMissing = Math.min(missing, skippedCount);
+      explainedMissing = Math.min(missing, allowedMissing);
       const unexplained = missing - explainedMissing;
       if (unexplained > 0) {
         throw new Error(
-          `Path tree file count mismatch: backup run recorded ${convention.files} file(s), stored tree has ${storedEntries} entries including its root (${input.files} files, ${input.dirs} directories, ${input.symlinks} symlinks); ${unexplained} missing after accounting for ${skippedCount} skipped symlink(s)`
+          `Path tree file count mismatch: backup run recorded ${convention.files} file(s), stored tree has ${storedEntries} entries including its root (${input.files} files, ${input.dirs} directories, ${input.symlinks} symlinks); ${unexplained} missing after accounting for ${allowedText}`
         );
       }
       extra = Math.max(0, storedEntries - convention.files);
@@ -320,10 +329,10 @@ export function compareRunCounts(input: CompareRunCountsInput): CompareRunCounts
         0,
         convention.bytes -
           symlinkBytes -
-          (skippedTargetsKnown ? skippedTargetBytes : 0)
+          (missingSizesKnown ? skippedTargetBytes : 0)
       );
       if (input.bytes < expectedRegular) {
-        if (!(skippedCount > 0 && !skippedTargetsKnown)) {
+        if (missingSizesKnown) {
           throw new Error(
             `Path tree size mismatch: backup run recorded ${convention.bytes} byte(s), stored tree has ${input.bytes} regular-file bytes; expected at least ${expectedRegular} byte(s) after symlink targets`
           );
@@ -335,7 +344,8 @@ export function compareRunCounts(input: CompareRunCountsInput): CompareRunCounts
   } else {
     if (convention.files != null) {
       const missing = Math.max(0, convention.files - input.files);
-      if (missing > 0) {
+      explainedMissing = Math.min(missing, vanishedCount);
+      if (missing > explainedMissing) {
         throw new Error(
           `Path tree file count mismatch: backup run recorded ${convention.files} file(s), stored tree has ${input.files} file(s); ${missing} missing`
         );
@@ -343,7 +353,7 @@ export function compareRunCounts(input: CompareRunCountsInput): CompareRunCounts
       extra = Math.max(0, input.files - convention.files);
     }
     if (convention.bytes != null) {
-      if (input.bytes < convention.bytes) {
+      if (input.bytes < convention.bytes && vanishedCount === 0) {
         throw new Error(
           `Path tree size mismatch: backup run recorded ${convention.bytes} byte(s), stored tree has ${input.bytes} byte(s); ${convention.bytes - input.bytes} missing`
         );
@@ -359,7 +369,7 @@ export function compareRunCounts(input: CompareRunCountsInput): CompareRunCounts
     );
   }
   if (explainedMissing > 0) {
-    parts.push(`${explainedMissing} fewer than recorded; explained by skipped symlinks`);
+    parts.push(`${explainedMissing} fewer than recorded; explained by ${vanishedCount > 0 ? 'files that vanished during the backup or skipped symlinks' : 'skipped symlinks'}`);
   }
   if (parts.length === 0) {
     if (extraBytes > 0) {
@@ -549,16 +559,22 @@ export function buildRemoteTreeCheckCommand(root: string): string {
     `dirs=$(find "$root" -mindepth 1 -type d | wc -l | tr -d ' ')`,
     `links=$(find "$root" -type l | wc -l | tr -d ' ')`,
     `linkbytes=$(find "$root" -type l -exec sh -c 'for l do printf "%s" "$(readlink "$l")"; done' sh {} + 2>/dev/null | wc -c | tr -d ' ')`,
-    `bytes=$(find "$root" -type f -exec wc -c {} + 2>/dev/null | awk '{s+=$1} END{printf "%.0f", s+0}')`,
+    // wc adds a `total` line per batch; stored paths are absolute, so it is unmistakable.
+    `bytes=$(LC_ALL=C find "$root" -type f -exec wc -c {} + 2>/dev/null | awk '!(NF == 2 && $2 == "total") {s+=$1} END{printf "%.0f", s+0}')`,
     `sf=0; sb=0`,
-    `for f in $(find "$root" -type f | LC_ALL=C sort | head -n 500); do`,
+    `while IFS= read -r f; do`,
+    // A name with a line break arrives in pieces: not sampled.
+    `  [ -f "$f" ] || continue`,
     `  [ "$sf" -ge ${TREE_SAMPLE_MAX_FILES} ] && break`,
     `  sz=$(wc -c < "$f" 2>/dev/null) || { echo "LB_SAMPLE_FAIL"; exit 4; }`,
     `  if [ "$sf" -gt 0 ] && [ $((sb + sz)) -gt ${TREE_SAMPLE_MAX_BYTES} ]; then continue; fi`,
     `  cat -- "$f" >/dev/null 2>&1 || { echo "LB_SAMPLE_FAIL"; exit 4; }`,
     `  sf=$((sf+1)); sb=$((sb+sz))`,
     `  [ "$sb" -ge ${TREE_SAMPLE_MAX_BYTES} ] && break`,
-    `done`,
+    // A here-document keeps the loop (and its counters) in this shell.
+    `done <<LB_FILES`,
+    `$(find "$root" -type f | LC_ALL=C sort | head -n 500)`,
+    `LB_FILES`,
     `printf 'LB_STATS files=%s dirs=%s links=%s linkbytes=%s bytes=%s sample_files=%s sample_bytes=%s\\n' "$files" "$dirs" "$links" "$linkbytes" "$bytes" "$sf" "$sb"`,
   ].join('\n');
 }
@@ -645,6 +661,8 @@ export async function testRemotePathTree(options: {
 export async function testS3PathTree(options: {
   artifactPath: string;
   destinationS3Profile: Parameters<typeof toS3ProfileConfig>[0];
+  /** The run's `artifactSha256`: which files a restore of it reads. */
+  manifestSha256?: string | null;
   expectedFileCount?: number | null;
   expectedTotalSize?: number | null;
   logOutput?: string | null;
@@ -660,12 +678,44 @@ export async function testS3PathTree(options: {
   const profile = toS3ProfileConfig(options.destinationS3Profile);
   const prefix = normalizeS3Prefix(parsed.key);
   return withS3Client(profile, async (client) => {
-    const objects = await listObjectsUnderPrefixWithClient(
+    let objects = await listObjectsUnderPrefixWithClient(
       client,
       profile.bucket,
       prefix,
       { signal: options.signal }
     );
+    const { manifest, warning } = await loadS3TreeManifest(
+      client,
+      profile.bucket,
+      prefix,
+      options.manifestSha256,
+      options.signal
+    );
+    if (warning) log(`WARNING: ${warning}`);
+    if (manifest) {
+      const byKey = new Map(objects.map((object) => [object.key, object]));
+      const missing: string[] = [];
+      objects = [];
+      for (const file of manifest.files) {
+        const key = prefix ? `${prefix}/${file.path}` : file.path;
+        let object = byKey.get(key);
+        if (!object) {
+          // MinIO leaves `a/b` out of listings while an object `a` exists.
+          const size = await headObjectSize(profile, key, { signal: options.signal });
+          if (size !== null) object = { key, size, lastModifiedMs: 0 };
+        }
+        if (object) objects.push(object);
+        else missing.push(file.path);
+        if (missing.length >= 20 && !options.enableFileRetention) break;
+      }
+      if (missing.length > 0 && !options.enableFileRetention) {
+        throw new Error(
+          `Files of this run are missing from S3 (${missing.length >= 20 ? 'at least ' : ''}${missing.length}): ${missing.slice(0, 5).map((name) => JSON.stringify(name)).join(', ')}`
+        );
+      }
+    } else {
+      objects = objects.filter((object) => object.key !== s3TreeManifestKey(prefix));
+    }
     if (objects.length === 0) {
       throw new Error(`No objects found under ${formatS3ArtifactPath(profile.bucket, prefix)}`);
     }

@@ -140,6 +140,17 @@ type StreamingRunOptions = {
   label: string;
   /** Pass-through transform inserted on the receive side before the output file. */
   outputTransform?: Transform;
+} & ExitPolicy;
+
+/**
+ * Lets a caller accept a non-zero exit whose stderr only holds known harmless
+ * notices (e.g. tar on a live folder). It returns the text to report as
+ * `stderr`, or null to fail as usual. Signals and stream errors always fail.
+ */
+export type ExitPolicy = {
+  acceptExit?: (result: { code: number; stderr: string }) => string | null;
+  /** Characters of stderr kept (a policy must see all of it). */
+  stderrLimit?: number;
 };
 
 type StreamDirection = 'stdin' | 'stdout';
@@ -186,7 +197,7 @@ async function runStreaming(
   options: StreamingRunOptions
 ): Promise<{ bytes: number; stderr: string }> {
   const spawnImpl = options.spawnImpl ?? defaultSpawn;
-  const stderr = collectStderr();
+  const stderr = collectStderr(options.stderrLimit);
 
   // The output directory must exist *before* the process starts: an await
   // between spawn and attaching the stdout pipeline leaves nobody draining the
@@ -432,8 +443,10 @@ async function runStreaming(
     return fail(`local write failed: ${errorMessage(outputWriteError)}`);
   }
   if (exitSignal) return fail(`terminated by signal ${exitSignal}`);
+  let acceptedStderr: string | null = null;
   if (exitCode !== null && exitCode !== 0) {
-    return fail(`exited with code ${exitCode}`);
+    acceptedStderr = options.acceptExit?.({ code: exitCode, stderr: stderr.value() }) ?? null;
+    if (acceptedStderr === null) return fail(`exited with code ${exitCode}`);
   }
   const stdinFailure = failureOf('stdin');
   if (stdinFailure) {
@@ -451,7 +464,7 @@ async function runStreaming(
   const bytes = options.outputPath
     ? (await fs.stat(options.outputPath)).size
     : streamedBytes;
-  return { bytes, stderr: stderr.value() };
+  return { bytes, stderr: acceptedStderr ?? stderr.value() };
 }
 
 /** Build `ssh … user@host <remoteCommand>` argv (single argv token for the command). */
@@ -482,7 +495,7 @@ export async function streamCommandOutputToFile(options: {
   label?: string;
   /** Pass-through transform on the receive side before the output file. */
   outputTransform?: Transform;
-}): Promise<{ bytes: number; stderr: string }> {
+} & ExitPolicy): Promise<{ bytes: number; stderr: string }> {
   if (!options.argv.length) {
     throw new Error('Command argv is empty');
   }
@@ -494,6 +507,8 @@ export async function streamCommandOutputToFile(options: {
     maxBytes: options.maxBytes,
     label: options.label || 'Command',
     outputTransform: options.outputTransform,
+    acceptExit: options.acceptExit,
+    stderrLimit: options.stderrLimit,
   });
 }
 
@@ -510,7 +525,7 @@ export async function streamCommandOutputToStream(options: {
   label?: string;
   /** Pass-through transform on the receive side before the sink. */
   outputTransform?: Transform;
-}): Promise<{ bytes: number; stderr: string }> {
+} & ExitPolicy): Promise<{ bytes: number; stderr: string }> {
   if (!options.argv.length) {
     throw new Error('Command argv is empty');
   }
@@ -521,6 +536,8 @@ export async function streamCommandOutputToStream(options: {
     spawnImpl: options.spawnImpl,
     label: options.label || 'Command',
     outputTransform: options.outputTransform,
+    acceptExit: options.acceptExit,
+    stderrLimit: options.stderrLimit,
   });
 }
 
@@ -572,7 +589,7 @@ export async function streamRemoteCommandToFile(
     maxBytes?: number;
     /** Pass-through transform on the receive side before the output file. */
     outputTransform?: Transform;
-  }
+  } & ExitPolicy
 ): Promise<{ bytes: number; stderr: string }> {
   const argv = await buildSshCommandArgv(options, options.remoteCommand);
   return runStreaming({
@@ -588,6 +605,8 @@ export async function streamRemoteCommandToFile(
         : undefined,
     label: 'SSH command',
     outputTransform: options.outputTransform,
+    acceptExit: options.acceptExit,
+    stderrLimit: options.stderrLimit,
   });
 }
 
@@ -607,7 +626,7 @@ export async function streamRemoteCommandToStream(
     bandwidthLimitKbps?: number | null;
     /** Pass-through transform on the receive side before the sink. */
     outputTransform?: Transform;
-  }
+  } & ExitPolicy
 ): Promise<{ bytes: number; stderr: string }> {
   const argv = await buildSshCommandArgv(options, options.remoteCommand);
   return runStreaming({
@@ -622,6 +641,8 @@ export async function streamRemoteCommandToStream(
         : undefined,
     label: 'SSH command',
     outputTransform: options.outputTransform,
+    acceptExit: options.acceptExit,
+    stderrLimit: options.stderrLimit,
   });
 }
 

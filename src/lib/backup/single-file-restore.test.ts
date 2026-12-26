@@ -7,7 +7,6 @@ import { pipeline } from 'stream/promises';
 import { createGzip } from 'zlib';
 import { pack } from 'tar-stream';
 import {
-  buildSingleFilePushArgv,
   isSingleFileRestoreTree,
   restoreSingleFileLocal,
   restoreSingleFileToS3,
@@ -105,8 +104,6 @@ describe('single-file path restore', () => {
       target: '/srv/app/notes.txt',
       keyPath: '/tmp/lazybackup-ssh/id',
       rsyncAvailable: true,
-      scpAvailable: true,
-      knownHostsPath: async () => path.join(root, 'known_hosts'),
       deps: {
         runRsync: async (argv) => {
           calls.push(argv);
@@ -124,19 +121,29 @@ describe('single-file path restore', () => {
       'deploy@10.0.0.5:/srv/app/notes.txt',
     ]);
     expect(argv).toContain('-e');
+    expect(argv).toContain('--checksum');
   });
 
-  test('remote: scp fallback is not recursive and targets the exact path', async () => {
-    const argv = await buildSingleFilePushArgv({
-      method: 'scp',
-      file: '/tmp/x/notes.txt',
+  test('remote without rsync: the file is streamed to the exact path', async () => {
+    const pushed: Array<{ localPath: string; remotePath: string }> = [];
+    const result = await restoreSingleFileToServer({
+      ssh: {
+        execCommand: async () => ({ code: 0, signal: null, stdout: '', stderr: '' }),
+      } as never,
       server: { username: 'deploy', host: 'h', port: 22 },
-      target: '/srv/notes.txt',
+      file: '/tmp/x/notes.txt',
+      target: '/srv/no[1]tes.txt',
       keyPath: '/tmp/key',
-      knownHostsPath: path.join(root, 'known_hosts'),
+      rsyncAvailable: false,
+      deps: {
+        pushFile: async (options) => {
+          pushed.push({ localPath: options.localPath, remotePath: options.remotePath });
+          return { stdout: '', stderr: '' };
+        },
+      },
     });
-    expect(argv).not.toContain('-r');
-    expect(argv.slice(-2)).toEqual(['/tmp/x/notes.txt', 'deploy@h:/srv/notes.txt']);
+    expect(result.method).toBe('ssh');
+    expect(pushed).toEqual([{ localPath: '/tmp/x/notes.txt', remotePath: '/srv/no[1]tes.txt' }]);
   });
 
   test('remote: a directory target is refused before any transfer', async () => {
@@ -152,8 +159,6 @@ describe('single-file path restore', () => {
         target: '/srv/dir',
         keyPath: '/tmp/key',
         rsyncAvailable: true,
-        scpAvailable: true,
-        knownHostsPath: async () => path.join(root, 'known_hosts'),
         deps: {
           runRsync: async () => {
             transferred = true;

@@ -377,6 +377,7 @@ type RunningHistoryRow = {
   id: string
   status: string
   startTime: string
+  live?: boolean
 }
 
 export default function BackupDetailPage() {

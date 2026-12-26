@@ -9,6 +9,7 @@ import {
   PEER_UPLOAD_HARD_CAP_BYTES,
   PeerUploadLimitError,
 } from './upload-limit';
+import { commitDurably, durable } from './durable';
 
 export type CappedBodyResult = {
   tempPath: string;
@@ -165,11 +166,11 @@ export async function moveCappedTempToDest(
   tempPath: string,
   destPath: string
 ): Promise<void> {
-  await fs.mkdir(path.dirname(destPath), { recursive: true });
   // Same-filesystem moves are atomic and avoid holding two copies of a large
   // peer upload (temp + destination) at once. Fall back for /tmp on another FS.
+  // Flushed to disk first: the sender deletes its copy once we acknowledge.
   try {
-    await fs.rename(tempPath, destPath);
+    await commitDurably(tempPath, destPath);
     return;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -178,6 +179,8 @@ export async function moveCappedTempToDest(
     }
   }
   await fs.copyFile(tempPath, destPath);
+  await durable.syncFile(destPath);
+  await durable.syncDir(path.dirname(destPath));
 }
 
 /** Stream an outbound peer response to disk with declared and actual byte ceilings. */

@@ -6,6 +6,7 @@ import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { sha256File } from './digest';
 import { assertDiskHasRoom, type StatfsFn } from './disk';
+import { commitDurably } from './durable';
 
 /**
  * Outbound mailbox staging: objects waiting for the peer to pull.
@@ -54,6 +55,11 @@ export function peerStagingTempPath(peerId: string, _objectKey: string): string 
   );
 }
 
+function ignoreMissing(error: unknown): null {
+  if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+  throw error;
+}
+
 async function dirSize(dir: string): Promise<number> {
   let total = 0;
   let entries: Dirent[];
@@ -67,8 +73,8 @@ async function dirSize(dir: string): Promise<number> {
     if (entry.isDirectory()) {
       total += await dirSize(full);
     } else if (entry.isFile()) {
-      const st = await fs.stat(full);
-      total += st.size;
+      // An ACK or a delete can remove it while we walk.
+      total += (await fs.stat(full).catch(ignoreMissing))?.size ?? 0;
     }
   }
   return total;
@@ -142,8 +148,9 @@ export async function writeStagedObject(
     });
     await pipeline(createReadStream(localFilePath), tee, createWriteStream(temp));
     const sha256 = hash.digest('hex');
-    await fs.mkdir(path.dirname(dest), { recursive: true });
-    await fs.rename(temp, dest);
+    // Flushed before the run counts as finished: a staged file torn by a power
+    // cut would be pulled, hashed and acknowledged as if it were the backup.
+    await commitDurably(temp, dest);
     return { size, sha256 };
   } catch (error) {
     await fs.unlink(temp).catch(() => {});
@@ -219,7 +226,8 @@ export async function listStagedObjects(
       if (entry.isDirectory()) {
         await walk(full, key);
       } else if (entry.isFile()) {
-        const st = await fs.stat(full);
+        const st = await fs.stat(full).catch(ignoreMissing);
+        if (!st) continue;
         out.push({ key, size: st.size, mtime: st.mtime.toISOString() });
       }
     }

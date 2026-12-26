@@ -2,19 +2,22 @@ import { db } from '@/lib/db';
 import { backupHistory, type peers, type s3Profiles, type servers } from '@/lib/db/schema';
 import { connectToServer, type ConnectToServerOptions } from '@/lib/ssh';
 import { ensureRemoteDirectory } from '@/lib/ssh/ephemeral';
-import { remotePathShellWord } from '@/lib/ssh/rsync';
 import type { SshSession } from '@/lib/ssh/session';
 import {
+  formatS3ArtifactPath,
   joinS3Key,
   listObjectsUnderPrefix,
   type S3ProfileConfig,
 } from '@/lib/s3';
 import { eq } from 'drizzle-orm';
 import * as fs from 'fs/promises';
+import * as path from 'path';
 import { normalizeS3Prefix } from './destination';
 import { assertLocalDestinationPath } from './local-paths';
 import { createUniqueRemoteVersionDir } from './remote-version-dirs';
 import { createUniqueLocalVersionDir, formatVersionDirName } from './version-dirs';
+import { clearVersionPaths, recordVersionPath } from './version-folders';
+import { removeLocalVersionDirs, removeRemoteVersionDirs } from './version-removal';
 
 type ServerRow = typeof servers.$inferSelect;
 type S3ProfileRow = typeof s3Profiles.$inferSelect;
@@ -87,10 +90,59 @@ export type PreparedDestination = {
   destSsh: SshSession | null;
   /**
    * Removes the version folder allocated for a run that never landed, so a
-   * failed run cannot consume a retention slot.
+   * failed run cannot consume a retention slot. Throws when it could not;
+   * call it through `runFailedVersionCleanup` to get a log line instead.
    */
   failedVersionCleanup: (() => Promise<void>) | null;
 };
+
+/** Remove one version folder/prefix (rename first, so no partial keeps its name). */
+export async function removeVersionFolder(
+  target:
+    | { kind: 'local'; path: string }
+    | { kind: 'server'; path: string; server: ServerRow }
+    | { kind: 's3'; prefix: string; profile: S3ProfileConfig }
+): Promise<void> {
+  if (target.kind === 's3') {
+    const { deletePrefix } = await import('@/lib/s3');
+    await deletePrefix(target.profile, target.prefix);
+    return;
+  }
+  let failures: string[];
+  if (target.kind === 'local') {
+    const names = [path.basename(target.path)];
+    ({ failures } = await removeLocalVersionDirs(path.dirname(target.path), names));
+  } else {
+    // Always a fresh session: by the time a run failed, its own one may be
+    // closed (server to server) or dead (dropped link), or its signal aborted.
+    const ssh = await connectToServer(normalizeServerRow(target.server));
+    try {
+      ({ failures } = await removeRemoteVersionDirs(ssh, path.posix.dirname(target.path), [
+        path.posix.basename(target.path),
+      ]));
+    } finally {
+      ssh.dispose();
+    }
+  }
+  if (failures.length > 0) throw new Error(failures.join('; '));
+}
+
+/** Run a failed run's cleanup; returns the log line when it did not work. */
+export async function runFailedVersionCleanup(
+  cleanup: (() => Promise<void>) | null
+): Promise<string> {
+  if (!cleanup) return '';
+  try {
+    await cleanup();
+    return '';
+  } catch (error) {
+    const reason = (error instanceof Error ? error.message : String(error))
+      .replace(/\s+/g, ' ')
+      .trim();
+    console.warn(`Failed to remove partial version directory: ${reason}`);
+    return `WARNING: the incomplete version folder of this run could not be removed: ${reason}. It does not count as a version, and version retention removes it after the next successful run.`;
+  }
+}
 
 /**
  * Resolve and prepare a backup destination (local mkdir, remote mkdir, S3
@@ -100,7 +152,11 @@ export type PreparedDestination = {
 export async function prepareBackupDestination(
   config: DestinationPrepConfig,
   timestamp: string,
-  options: { connectOptions?: ConnectToServerOptions } = {}
+  options: {
+    connectOptions?: ConnectToServerOptions;
+    /** Run that owns the version folder, so retention can tell if it completed. */
+    historyId?: string;
+  } = {}
 ): Promise<PreparedDestination> {
   const destinationKind: 'local' | 'server' | 's3' | 'peer' =
     (config.destinationKind as 'local' | 'server' | 's3' | 'peer') || 'local';
@@ -158,27 +214,34 @@ export async function prepareBackupDestination(
   }
 
   if (config.enableVersioning) {
+    let versionPath: string | null = null;
+    let target: Parameters<typeof removeVersionFolder>[0] | null = null;
     if (destinationKind === 'local' && localDestination) {
-      const createdDir = localDestination;
-      failedVersionCleanup = async () => {
-        await fs.rm(createdDir, { recursive: true, force: true });
-      };
+      versionPath = localDestination;
+      target = { kind: 'local', path: localDestination };
     } else if (destinationKind === 'server' && remoteDestination) {
-      const createdDir = remoteDestination;
-      const ssh = destSsh;
-      failedVersionCleanup = async () => {
-        if (!ssh) return;
-        await ssh.execCommand(
-          `PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" rm -rf -- ${remotePathShellWord(createdDir)}`
-        );
-      };
+      versionPath = remoteDestination;
+      target = { kind: 'server', path: remoteDestination, server: config.destinationServer! };
     } else if (destinationKind === 's3' && s3DestinationPrefix != null && s3DestProfile) {
-      const createdPrefix = s3DestinationPrefix;
-      const profile = s3DestProfile;
-      const { deletePrefix } = await import('@/lib/s3');
+      versionPath = formatS3ArtifactPath(s3DestProfile.bucket, s3DestinationPrefix);
+      target = { kind: 's3', prefix: s3DestinationPrefix, profile: s3DestProfile };
+    }
+    if (target && versionPath) {
+      const { historyId } = options;
+      const folder = target;
       failedVersionCleanup = async () => {
-        await deletePrefix(profile, createdPrefix);
+        await removeVersionFolder(folder);
+        if (historyId) await clearVersionPaths([historyId]);
       };
+      if (historyId) {
+        try {
+          await recordVersionPath(historyId, versionPath);
+        } catch (error) {
+          await runFailedVersionCleanup(failedVersionCleanup);
+          destSsh?.dispose();
+          throw error;
+        }
+      }
     }
   }
 

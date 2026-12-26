@@ -1,10 +1,16 @@
-import { beforeEach, afterEach, describe, expect, test } from 'bun:test';
+import { afterAll, beforeEach, afterEach, describe, expect, mock, test } from 'bun:test';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import type { SshSession } from '@/lib/ssh/session';
-import { applyDestinationRetention, type RetentionConfig } from './retention-apply';
-import { beginRestoreTest, resetRestoreLocksForTests } from './concurrent-run';
+import { useMigratedTestDb } from '@/lib/db/test-db';
+import type { RetentionConfig } from './retention-apply';
+
+const testDb = await useMigratedTestDb(mock);
+afterAll(() => testDb.close());
+
+const { applyDestinationRetention } = await import('./retention-apply');
+const { beginRestoreTest, resetRestoreLocksForTests } = await import('./concurrent-run');
 
 let root: string;
 

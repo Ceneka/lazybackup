@@ -56,6 +56,7 @@ import {
   validateTreeSelection,
   type TreeEntry,
   type TreeLocation,
+  openS3TreeLocation,
 } from './tree-files';
 import { toS3ProfileConfig } from './destination-prep';
 import { normalizeS3Prefix } from './destination';
@@ -171,7 +172,7 @@ function slugifyArchiveBase(name: string): string {
 }
 
 function stableArchiveRootName(sourcePath: string, fallback: string): string {
-  const base = path.posix.basename(sourcePath.replace(/\\/g, '/').replace(/\/+$/, ''));
+  const base = path.posix.basename(sourcePath.replace(/\/+$/, ''));
   if (!base || base === '.' || base === '..' || base.includes('\0')) return fallback;
   return base;
 }
@@ -679,12 +680,13 @@ async function openTreeLocation(
   }
   if (ctx.treeKind === 's3') {
     return {
-      loc: {
-        kind: 's3',
+      loc: await openS3TreeLocation({
         profile: ctx.treeS3Profile!,
         bucket: ctx.treeS3Bucket!,
         prefix: ctx.treeRoot,
-      },
+        manifestSha256: ctx.artifactSha256,
+        signal,
+      }),
       cleanup: async () => {},
     };
   }

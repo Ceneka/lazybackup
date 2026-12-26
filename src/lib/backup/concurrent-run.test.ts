@@ -6,6 +6,7 @@ import {
   isBackupAlreadyRunningError,
   isBackupStartConflictError,
 } from './concurrent-run';
+import { acquireRunControl } from './run-control';
 import { DEFAULT_STALE_RUNNING_MS } from './stale-running';
 
 describe('findActiveRunningEntry', () => {
@@ -36,6 +37,21 @@ describe('findActiveRunningEntry', () => {
       startTime: new Date(now.getTime() - DEFAULT_STALE_RUNNING_MS - 1000),
     };
     expect(findActiveRunningEntry([stale], now)).toBeNull();
+  });
+
+  test('a run registered in this process is active at any age', () => {
+    const old = {
+      id: 'concurrent-run-live-old',
+      status: 'running' as const,
+      startTime: new Date(now.getTime() - 5 * DEFAULT_STALE_RUNNING_MS),
+    };
+    const control = acquireRunControl(old.id);
+    try {
+      expect(findActiveRunningEntry([old], now)).toEqual(old);
+    } finally {
+      control.finish();
+    }
+    expect(findActiveRunningEntry([old], now)).toBeNull();
   });
 
   test('prefers the newest non-stale running row', () => {

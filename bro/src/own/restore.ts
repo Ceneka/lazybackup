@@ -12,14 +12,18 @@ import { manifestKey } from './layout';
 import { openBytes, openFileStream, removeFile } from './age';
 import { parseManifest, type Manifest } from './manifest';
 import { isInside, normalizeAbsolutePath, resolveReal } from './paths';
-import { relativeEntryPath, symlinkStaysInside } from './pack';
+import {
+  createEntryNamer,
+  escapingPath,
+  printableName,
+  storableLinkTarget,
+} from './entry-names';
+import { symlinkStaysInside } from './pack';
 import type { JobContext } from './jobs';
 
 const MANIFEST_LIMIT_BYTES = 8 * 1024 * 1024;
 /** Allowed overshoot of the manifest's uncompressed size before a restore is stopped. */
 const TAR_SLACK_BYTES = 64 * 1024;
-
-const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 /**
  * Where a restore may write. Absolute, outside LazyBro's own data, and either
@@ -53,89 +57,33 @@ export async function checkRestoreTarget(input: unknown, protectedPathList: stri
 
 /**
  * Reject entries that could write outside the destination or create devices.
- * `platform` is the machine being restored onto: Windows names and paths are
- * checked only there, since a Linux file may legitimately be called `aux:x`.
+ * LazyBro never packs one, so an archive that holds one was tampered with. Odd
+ * but harmless names are not a reason: see `entry-names.ts`.
  */
 export function unsafeEntryReason(
   entryPath: string,
-  entry: { type?: string; linkpath?: string | null },
-  platform: NodeJS.Platform = process.platform
+  entry: { type?: string; linkpath?: string | null }
 ): string | null {
-  const pathProblem = unsafePath(entryPath, platform);
-  if (pathProblem) return `${pathProblem}: ${entryPath}`;
+  const shown = printableName(entryPath);
+  const pathProblem = escapingPath(entryPath);
+  if (pathProblem) return `${pathProblem}: ${shown}`;
   const type = entry.type ?? '';
   if (type === 'Link') {
-    const linkProblem = unsafePath(entry.linkpath ?? '', platform);
-    if (linkProblem) return `hard link ${linkProblem}: ${entryPath}`;
+    const linkProblem = escapingPath(entry.linkpath ?? '');
+    if (linkProblem) return `hard link ${linkProblem}: ${shown}`;
   }
   if (type === 'SymbolicLink') {
-    if (!symlinkStaysInside(relativeEntryPath(entryPath), entry.linkpath ?? '')) {
-      return `link points outside the folder: ${entryPath}`;
+    // The path as archived: a `\\` in a Linux name is not a folder level.
+    const rel = entryPath.replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+    if (!symlinkStaysInside(rel, entry.linkpath ?? '')) {
+      return `link points outside the folder: ${shown}`;
     }
   }
   // tar v7 called a FIFO `FIFOFile`; tar v8 calls it `FIFO`.
   if (type === 'BlockDevice' || type === 'CharacterDevice' || type === 'FIFO' || type === 'FIFOFile') {
-    return `device or pipe: ${entryPath}`;
+    return `device or pipe: ${shown}`;
   }
   return null;
-}
-
-/** Why a name cannot be restored safely on `platform`, or null when it can. */
-export function unsafePath(value: string, platform: NodeJS.Platform = process.platform): string | null {
-  if (value.startsWith('/') || value.startsWith('\\') || /^[A-Za-z]:/.test(value)) {
-    return 'absolute path';
-  }
-  // NUL and control characters cannot be in a file name on Windows, and have no
-  // place in a name shown in a terminal anywhere.
-  if (/[\u0000-\u001f\u007f]/.test(value)) return 'control character in name';
-  if (value.replace(/\\/g, '/').split('/').includes('..')) return 'parent-folder path';
-  if (platform !== 'win32') return null;
-
-  if (value.includes('\\')) return 'backslash in name';
-  // Drive letters and NTFS alternate data streams (`file:stream`).
-  if (value.includes(':')) return 'drive or stream name';
-  for (const segment of value.split('/')) {
-    // Windows strips trailing dots and spaces, so `.. `, `...` and `.. .` all
-    // name the parent folder.
-    if (/^[. ]*\.\.[. ]*$/.test(segment)) return 'parent-folder path';
-    const base = segment.split('.')[0]!.trim();
-    if (WINDOWS_RESERVED_NAME.test(base)) return 'reserved device name';
-  }
-  return null;
-}
-
-/**
- * On case-insensitive systems two entries that differ only by case are one
- * file. The later one is renamed with a ` (2)` suffix (or the next free
- * number) instead of silently overwriting the earlier one. Returns the new
- * entry path, or null when the name is used as it is.
- */
-export function caseCollisionName(
-  seen: Map<string, string>,
-  entryPath: string,
-  isDirectory: boolean,
-  platform: NodeJS.Platform
-): string | null {
-  if (platform !== 'win32' && platform !== 'darwin') return null;
-  const exact = relativeEntryPath(entryPath);
-  if (!exact) return null;
-  const folded = exact.toLowerCase();
-  const prior = seen.get(folded);
-  if (prior === undefined || prior === exact) {
-    seen.set(folded, exact);
-    return null;
-  }
-  // Folders with different case merge on disk, which is what they mean.
-  if (isDirectory) return null;
-  for (let n = 2; ; n += 1) {
-    const candidate = `${exact} (${n})`;
-    const key = candidate.toLowerCase();
-    if (!seen.has(key)) {
-      seen.set(key, candidate);
-      const lead = /^(?:\.\/)*/.exec(entryPath)?.[0] ?? '';
-      return `${lead}${candidate}`;
-    }
-  }
 }
 
 /**
@@ -320,7 +268,7 @@ export async function extractArchive(
 ): Promise<LinkEntry[]> {
   const violations: string[] = [];
   const links: LinkEntry[] = [];
-  const seenNames = new Map<string, string>();
+  const namer = createEntryNamer(options.platform);
 
   // tar v8 pulls the input lazily. Gunzip feeds it through a small writer loop,
   // so the decompressed size stays capped and every part is read to the end
@@ -396,27 +344,34 @@ export async function extractArchive(
       cwd: dest,
       strict: true,
       preservePaths: false,
-      filter: (entryPath: string, entry: tar.ReadEntry) => {
-        const reason = unsafeEntryReason(entryPath, entry, options.platform);
+      filter: (_path: string, entry: tar.ReadEntry) => {
+        // The names as they were archived: on Windows tar has already turned a
+        // `\` that is part of a Linux name into a folder separator.
+        const entryPath = entry.extended?.path ?? entry.header.path ?? entry.path;
+        const linkpath = entry.extended?.linkpath ?? entry.header.linkpath ?? entry.linkpath ?? '';
+        const reason = unsafeEntryReason(entryPath, { type: entry.type, linkpath });
         if (reason) {
           violations.push(reason);
           return false;
         }
+        const placed = namer.place(entryPath, entry.type === 'Directory');
+        if (placed.renamed === 'collision') {
+          options.warn(
+            `Restore note: ${printableName(entryPath)} has the same name on this computer as an earlier file, so it was saved as ${printableName(placed.rel)}`
+          );
+        } else if (placed.renamed === 'name') {
+          options.warn(
+            `Restore note: ${printableName(entryPath)} cannot be used as a name on this computer, so it was saved as ${printableName(placed.rel)}`
+          );
+        }
         if (entry.type === 'SymbolicLink') {
-          links.push({ rel: relativeEntryPath(entryPath), target: entry.linkpath ?? '' });
+          links.push({ rel: placed.rel, target: storableLinkTarget(linkpath, options.platform) });
           return false;
         }
-        // Rename before node-tar resolves the path: the file is opened at that point.
-        const renamed = caseCollisionName(
-          seenNames,
-          entryPath,
-          entry.type === 'Directory',
-          options.platform
-        );
-        if (renamed) {
-          entry.path = renamed;
-          options.warn(`Restore note: ${entryPath} differs only by case from an earlier entry, so it was saved as ${renamed}`);
-        }
+        // Set before node-tar resolves the path: the file is opened at that point.
+        // The leading `./` keeps it from reading `Q: notes` as a drive.
+        entry.path = `./${placed.rel}${entry.type === 'Directory' ? '/' : ''}`;
+        if (entry.type === 'Link') entry.linkpath = `./${namer.locate(linkpath)}`;
         return true;
       },
       onwarn: (_code: string, message: string) => options.warn(`Restore note: ${message}`),
@@ -465,12 +420,12 @@ export async function createLinks(
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'EPERM' || code === 'EACCES' || code === 'ENOTSUP' || code === 'EOPNOTSUPP') {
         options.warn(
-          `Restore note: skipped link ${link.rel}, this computer does not allow creating links (${code}). On Windows, turn on Developer Mode or run as administrator.`
+          `Restore note: skipped link ${printableName(link.rel)}, this computer does not allow creating links (${code}). On Windows, turn on Developer Mode or run as administrator.`
         );
         continue;
       }
       if (code === 'EEXIST') {
-        options.warn(`Restore note: skipped link ${link.rel}, a file with that name already exists.`);
+        options.warn(`Restore note: skipped link ${printableName(link.rel)}, a file with that name already exists.`);
         continue;
       }
       throw error;

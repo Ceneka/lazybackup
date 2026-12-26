@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { execFileSync } from 'child_process';
+import { randomBytes } from 'crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -20,6 +24,12 @@ import {
   withGitMirrorLock,
   type ParsedGitUrl,
 } from './mirror';
+import {
+  assertMirrorConnected,
+  FULL_MIRROR_CHECK_INTERVAL_MS,
+  fullMirrorCheck,
+  MirrorDamagedError,
+} from './mirror-health';
 import { withoutRepoGitEnv } from './ssh-env';
 
 // Real git processes: give loaded CI hosts room beyond the 5 s default.
@@ -340,5 +350,161 @@ describe('persistent Git mirror', () => {
         'HEAD',
       ])
     ).toBe(upstream.sha);
+  });
+});
+
+describe('mirror health', () => {
+  const cachedMirror = async () => {
+    const root = makeTempDir('lb-git-health-');
+    const upstream = initUpstream(path.join(root, 'upstream'), 'first\n');
+    // Incompressible, so the middle of the pack is inside this old content.
+    commitFile(upstream.url, 'data.txt', randomBytes(200_000).toString('base64'));
+    const cacheDir = path.join(root, 'cache');
+    await packGitMirror(packOptions(upstream.url, cacheDir));
+    return { root, upstream, cacheDir, mirror: mirrorDirFor(cacheDir, upstream.url) };
+  };
+  const packFiles = (mirror: string) =>
+    readdirSync(path.join(mirror, 'objects/pack'))
+      .filter((name) => name.endsWith('.pack'))
+      .map((name) => path.join(mirror, 'objects/pack', name));
+  /** One pack holding everything, whatever way git copied the local remote. */
+  const packAll = (repo: string) => runGit(null, ['--git-dir', repo, 'repack', '-adq']);
+  const flipByte = (file: string) => {
+    chmodSync(file, 0o644);
+    const bytes = readFileSync(file);
+    bytes[Math.floor(bytes.length / 2)]! ^= 0xff;
+    writeFileSync(file, bytes);
+  };
+  const blobPath = (repo: string, spec: string) => {
+    const id = runGit(null, ['--git-dir', repo, 'rev-parse', spec]);
+    return path.join(repo, 'objects', id.slice(0, 2), id.slice(2));
+  };
+  const fsck = (mirror: string) => runGit(null, ['--git-dir', mirror, 'fsck', '--full']);
+
+  test('a rotten pack is found on the next run and replaced by a fresh clone', async () => {
+    const { upstream, cacheDir, mirror } = await cachedMirror();
+    packAll(mirror);
+    expect(packFiles(mirror)).toHaveLength(1);
+    flipByte(packFiles(mirror)[0]!);
+    const packed = await packGitMirror(packOptions(upstream.url, cacheDir));
+    expect(packed.mirrorReused).toBe(false);
+    expect(packed.mirrorLog).toContain('the cached mirror was damaged');
+    fsck(mirror);
+  });
+
+  test('a missing old object is found although the fetch succeeds', async () => {
+    const { upstream, cacheDir, mirror } = await cachedMirror();
+    const pack = packFiles(mirror);
+    if (pack.length > 0) {
+      // Loose objects, so exactly one file content can go missing.
+      const loose = makeTempDir('lb-git-loose-');
+      for (const file of pack) {
+        const moved = path.join(loose, path.basename(file));
+        renameSync(file, moved);
+        rmSync(file.replace(/pack$/, 'idx'));
+        execFileSync('git', ['--git-dir', mirror, 'unpack-objects', '-q'], {
+          input: readFileSync(moved),
+          env: withoutRepoGitEnv(process.env),
+        });
+      }
+    }
+    rmSync(blobPath(mirror, 'HEAD:data.txt'), { force: true });
+    commitFile(upstream.url, 'new.txt', 'new');
+    const packed = await packGitMirror(packOptions(upstream.url, cacheDir));
+    expect(packed.mirrorLog).toContain('the cached mirror was damaged');
+    fsck(mirror);
+  });
+
+  test('a damaged remote is reported instead of being backed up', async () => {
+    const root = makeTempDir('lb-git-badremote-');
+    const upstream = initUpstream(path.join(root, 'upstream'), 'first\n');
+    commitFile(upstream.url, 'data.txt', 'lost');
+    rmSync(blobPath(path.join(upstream.url, '.git'), 'HEAD:data.txt'), { force: true });
+    await expect(
+      packGitMirror(packOptions(upstream.url, path.join(root, 'cache')))
+    ).rejects.toThrow();
+  });
+
+  test('the full check runs weekly and after an interrupted update', async () => {
+    const { upstream, cacheDir, mirror } = await cachedMirror();
+    const again = async () => (await packGitMirror(packOptions(upstream.url, cacheDir))).mirrorLog;
+    const keyDir = path.dirname(mirror);
+    expect(await again()).not.toContain('full integrity check');
+    writeFileSync(path.join(keyDir, '.updating'), 'x');
+    expect(await again()).toContain('full integrity check ok');
+    expect(await again()).not.toContain('full integrity check');
+    writeFileSync(
+      path.join(keyDir, '.last-full-check'),
+      String(Date.now() - FULL_MIRROR_CHECK_INTERVAL_MS - 1000)
+    );
+    expect(await again()).toContain('full integrity check ok');
+  });
+
+  test('odd but intact old objects are not damage', async () => {
+    const gitError = (stderr: string) => async () => {
+      throw Object.assign(new Error('fsck'), { code: 4, stderr, stdout: '' });
+    };
+    const id = 'a'.repeat(40);
+    expect(
+      await fullMirrorCheck(gitError(`error in commit ${id}: badTimezone: invalid author\n`))
+    ).toBeNull();
+    await expect(fullMirrorCheck(gitError(`missing blob ${id}\n`))).rejects.toThrow(
+      MirrorDamagedError
+    );
+  });
+
+  test('a check that runs out of time warns instead of failing the run', async () => {
+    const slow = async () => {
+      throw Object.assign(new Error('timed out'), { gitTimedOut: true });
+    };
+    expect(await fullMirrorCheck(slow)).toContain('WARNING');
+    expect(await assertMirrorConnected(slow)).toContain('WARNING');
+  });
+});
+
+describe('what a mirror contains', () => {
+  test('LFS and submodules are called out in the log', async () => {
+    const root = makeTempDir('lb-git-lfs-');
+    const upstream = initUpstream(path.join(root, 'upstream'), 'x\n');
+    const cacheDir = path.join(root, 'cache');
+    const log = async (cache: string | null) =>
+      (await packGitMirror(packOptions(upstream.url, cache))).mirrorLog;
+    commitFile(upstream.url, '.gitattributes', '# *.bin filter=lfs\n*.txt text\n');
+    expect(await log(cacheDir)).not.toContain('WARNING');
+    mkdirSync(path.join(upstream.url, 'media'));
+    commitFile(upstream.url, 'media/.gitattributes', '*.bin filter=lfs diff=lfs -text\n');
+    commitFile(upstream.url, '.gitmodules', '[submodule "s"]\n\tpath = s\n\turl = ../s\n');
+    for (const cache of [cacheDir, null]) {
+      const text = await log(cache);
+      expect(text).toContain('Git LFS');
+      expect(text).toContain('submodules');
+    }
+  });
+
+  test('HEAD follows a renamed default branch', async () => {
+    const root = makeTempDir('lb-git-head-');
+    const upstream = initUpstream(path.join(root, 'upstream'), 'x\n');
+    const cacheDir = path.join(root, 'cache');
+    await packGitMirror(packOptions(upstream.url, cacheDir));
+    runGit(upstream.url, ['branch', '-m', 'renamed']);
+    // Recent Git versions already do this during the fetch; older ones never do.
+    await packGitMirror(packOptions(upstream.url, cacheDir));
+    const mirror = mirrorDirFor(cacheDir, upstream.url);
+    expect(runGit(null, ['--git-dir', mirror, 'symbolic-ref', 'HEAD'])).toBe('refs/heads/renamed');
+  });
+
+  test('an empty or emptied remote fails with a clear message', async () => {
+    const root = makeTempDir('lb-git-empty-');
+    const empty = path.join(root, 'empty');
+    runGit(null, ['init', '--quiet', empty]);
+    for (const cacheDir of [path.join(root, 'cache'), null]) {
+      await expect(packGitMirror(packOptions(empty, cacheDir))).rejects.toThrow(/has no refs/);
+    }
+    const upstream = initUpstream(path.join(root, 'upstream'), 'x\n');
+    await packGitMirror(packOptions(upstream.url, path.join(root, 'cache')));
+    runGit(upstream.url, ['update-ref', '-d', 'HEAD']);
+    await expect(
+      packGitMirror(packOptions(upstream.url, path.join(root, 'cache')))
+    ).rejects.toThrow(/has no refs/);
   });
 });

@@ -51,6 +51,16 @@ export type RestoreConfigSnapshot = {
   enableVersioning: boolean;
   /** Plain path restore: use rsync -H -A -X -S --numeric-ids (run-scoped). */
   preserveMetadata: boolean;
+  /**
+   * The source was one file, stored in the artifact folder under its own name
+   * (plain copies only; archives describe themselves). Set once the run knows.
+   */
+  sourceIsFile?: boolean;
+  /**
+   * `<endpoint>|<bucket>` the profile pointed at when an S3 run started. Only
+   * the unchanged-upload check reads it: editing a profile must force an upload.
+   */
+  destinationS3Location?: string | null;
   /** Recorded for the history view only; restores are never bandwidth-limited. */
   bandwidthLimitKbps?: number | null;
   /**
@@ -199,6 +209,10 @@ export function parseRestoreSnapshot(value: unknown): RestoreConfigSnapshot | nu
     enableDedup: obj.enableDedup === true,
     enableVersioning: obj.enableVersioning === true,
     preserveMetadata: obj.preserveMetadata === true,
+    ...(obj.sourceIsFile === true ? { sourceIsFile: true } : {}),
+    ...(asStringOrNull(obj.destinationS3Location)
+      ? { destinationS3Location: asStringOrNull(obj.destinationS3Location) }
+      : {}),
     bandwidthLimitKbps:
       typeof obj.bandwidthLimitKbps === 'number' ? obj.bandwidthLimitKbps : null,
     ...(asStringOrNull(obj.copyOfConfigId)

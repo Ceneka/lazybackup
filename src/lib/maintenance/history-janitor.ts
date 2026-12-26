@@ -174,6 +174,7 @@ async function selectPrunableIds(
         mailboxPending: backupHistory.mailboxPending,
         artifactRemoved: backupHistory.artifactRemoved,
         artifactPath: backupHistory.artifactPath,
+        versionPath: backupHistory.versionPath,
         rank: sql<number>`row_number() over (
           partition by ${backupHistory.configId}
           order by ${backupHistory.startTime} desc
@@ -192,6 +193,7 @@ async function selectPrunableIds(
       mailboxPending: ranked.mailboxPending,
       artifactRemoved: ranked.artifactRemoved,
       artifactPath: ranked.artifactPath,
+      versionPath: ranked.versionPath,
     })
     .from(ranked)
     .where(
@@ -204,6 +206,7 @@ async function selectPrunableIds(
           eq(ranked.artifactRemoved, true),
           and(isNull(ranked.artifactPath), eq(ranked.status, 'failed'))
         ),
+        or(ne(ranked.status, 'failed'), isNull(ranked.versionPath)),
         options.protectedIds.length > 0
           ? notInArray(ranked.id, options.protectedIds)
           : undefined
@@ -637,8 +640,8 @@ export async function runMaintenancePass(
       console.warn('Maintenance: restore-test container cleanup failed:', error);
     }
     try {
-      const { sweepStaleAppTemps } = await import('@/lib/maintenance/temp-sweep');
-      const swept = await sweepStaleAppTemps();
+      const { processStartMs, sweepStaleAppTemps } = await import('@/lib/maintenance/temp-sweep');
+      const swept = await sweepStaleAppTemps({ liveSinceMs: processStartMs() });
       if (swept.tempDirsRemoved > 0) {
         console.log(`Maintenance: removed ${swept.tempDirsRemoved} stale temp dir(s)`);
       }

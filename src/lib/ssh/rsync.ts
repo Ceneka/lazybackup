@@ -1,12 +1,13 @@
 /**
  * Utility functions for building rsync/scp argv (never interpolate into a shell).
  */
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { assertSafePathString } from '@/lib/backup/local-paths';
 import { assertBandwidthLimitKbps } from '@/lib/backup/bandwidth';
 import { PRESERVE_METADATA_RSYNC_FLAGS } from '@/lib/backup/preserve-metadata';
 import { ensureKnownHostsFile, sshStrictHostKeyCliOptions } from './known-hosts';
+import { RsyncOutputCollector, resolveRsyncExit } from './rsync-output';
 
 const execFileAsync = promisify(execFile);
 
@@ -137,6 +138,14 @@ export function assertLinkDest(value: string): string {
   return value;
 }
 
+/** `--filter=P …` args: destination entries that `--delete` must not remove. */
+export function protectFilterArgs(rules: readonly string[] | undefined): string[] {
+  return (rules ?? []).map((rule) => {
+    if (!rule.startsWith('P /')) throw new Error('Invalid rsync protect rule');
+    return assertSafeCliToken(`--filter=${rule}`, 'rsync filter');
+  });
+}
+
 export function buildRsyncArgv(options: {
   sourcePath: string;
   destinationPath: string;
@@ -145,6 +154,8 @@ export function buildRsyncArgv(options: {
   rsh?: string;
   /** Remove dest files that no longer exist at source (rsync --delete, not --delete-excluded) */
   deleteExtraneous?: boolean;
+  /** Filter rules (`P /name`) for destination entries `--delete` must keep. */
+  protectFilters?: string[];
   /** Add -H -A -X -S --numeric-ids (hard links, ACLs, xattrs, sparse files, numeric ids). */
   preserveMetadata?: boolean;
   /**
@@ -154,6 +165,11 @@ export function buildRsyncArgv(options: {
   linkDest?: string | null;
   /** Cap the transfer in KiB/s (rsync --bwlimit). Omitted/null = unlimited. */
   bandwidthLimitKbps?: number | null;
+  /**
+   * Restores: compare file contents (`--checksum`). The default size+mtime
+   * check would leave a damaged file with an unchanged size and date alone.
+   */
+  checksum?: boolean;
 }): string[] {
   const sourcePath = assertSafePositionalPath(options.sourcePath, 'Source path');
   const destinationPath = assertSafePositionalPath(options.destinationPath, 'Destination path');
@@ -161,11 +177,14 @@ export function buildRsyncArgv(options: {
   if (options.preserveMetadata) {
     args.push(...PRESERVE_METADATA_RSYNC_FLAGS);
   }
+  if (options.checksum) {
+    args.push('--checksum');
+  }
   if (options.bandwidthLimitKbps != null) {
     args.push(`--bwlimit=${assertBandwidthLimitKbps(options.bandwidthLimitKbps)}`);
   }
   if (options.deleteExtraneous) {
-    args.push('--delete');
+    args.push('--delete', ...protectFilterArgs(options.protectFilters));
   }
   if (options.linkDest) {
     args.push(`--link-dest=${assertLinkDest(options.linkDest)}`);
@@ -380,15 +399,63 @@ export function buildRsyncCommand(
   return ['rsync', ...argv.map(shellSingleQuote)].join(' ');
 }
 
+/**
+ * Environment for every rsync client: a user's `RSYNC_OLD_ARGS` or
+ * `RSYNC_PROTECT_ARGS` would change who quotes remote paths (see
+ * remote-operand.ts). Harmless on versions that do not know them.
+ */
+export const RSYNC_ARG_ENV = { RSYNC_OLD_ARGS: '0', RSYNC_PROTECT_ARGS: '0' } as const;
+
+/** How long an aborted rsync may take to exit before it is killed hard. */
+const RSYNC_ABORT_GRACE_MS = 5_000;
+
+/**
+ * Run rsync with bounded memory whatever it prints (see rsync-output.ts).
+ * `allowVanished` accepts exit 24 with a warning; only backups may set it, a
+ * restore that cannot read part of the backup must fail.
+ */
 export async function runRsync(
   argv: string[],
-  options?: { maxBuffer?: number; signal?: AbortSignal }
+  options?: { signal?: AbortSignal; allowVanished?: boolean }
 ): Promise<{ stdout: string; stderr: string }> {
-  const { stdout, stderr } = await execFileAsync('rsync', argv, {
-    maxBuffer: options?.maxBuffer ?? 32 * 1024 * 1024,
-    ...(options?.signal ? { signal: options.signal } : {}),
+  const signal = options?.signal;
+  signal?.throwIfAborted();
+  const collector = new RsyncOutputCollector();
+  const child = spawn('rsync', argv, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, ...RSYNC_ARG_ENV },
   });
-  return { stdout: stdout || '', stderr: stderr || '' };
+  child.stdout.on('data', collector.onStdout);
+  child.stderr.on('data', collector.onStderr);
+  let hardKill: ReturnType<typeof setTimeout> | undefined;
+  const onAbort = () => {
+    child.kill('SIGTERM');
+    hardKill = setTimeout(() => {
+      child.kill('SIGKILL');
+      // A surviving ssh child may hold the pipes: do not wait for their EOF.
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, RSYNC_ABORT_GRACE_MS);
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', (code, exitSignal) => resolve({ code, signal: exitSignal }));
+      }
+    );
+    signal?.throwIfAborted();
+    return resolveRsyncExit({
+      ...exit,
+      output: collector.finish(),
+      allowVanished: options?.allowVanished === true,
+      failure: 'rsync failed',
+    });
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    clearTimeout(hardKill);
+  }
 }
 
 export function buildScpArgv(options: {
@@ -432,18 +499,12 @@ export async function runScp(
 }
 
 /**
- * Remote `find` listing relative paths under remotePath (no shell interpolation).
- * Uses `cd` + `find .` so results are relative (not absolute) and excludes are quoted.
+ * Remote listing of regular files under remotePath as `<size> ./<path>` lines
+ * (no shell interpolation). Exclude patterns are applied by the caller with
+ * the rsync-compatible matcher: `find -path` globs cross `/` and would drop
+ * files rsync keeps.
  */
-export function buildFindCommand(remotePath: string, excludePatterns: string[] = []): string {
+export function buildFindCommand(remotePath: string): string {
   assertSafeCliToken(remotePath, 'Remote path');
-  const quoted = remotePathShellWord(remotePath);
-  const pruneParts: string[] = [];
-  for (const pattern of excludePatterns) {
-    assertSafeCliToken(pattern, 'Exclude pattern');
-    const rel = pattern.replace(/^\.\//, '');
-    pruneParts.push(`-path ${shellSingleQuote(`./${rel}`)} -prune -o`);
-  }
-  const prune = pruneParts.length ? `${pruneParts.join(' ')} ` : '';
-  return `cd ${quoted} && find . ${prune}-type f -print`;
+  return `cd ${remotePathShellWord(remotePath)} && find . -type f -exec stat -c '%s %n' {} +`;
 }

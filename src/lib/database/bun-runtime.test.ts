@@ -15,7 +15,6 @@ import {
   snapshotSqliteLocal,
 } from './index';
 import {
-  copySqliteWithWalSidecars,
   packLazybackupInstance,
   snapshotInstanceDatabase,
 } from '@/lib/backup/instance-export';
@@ -193,7 +192,7 @@ describe('snapshotSqliteLocal without Bun', () => {
       });
       await fs.chmod(fakeBun, 0o755);
       const dbPath = path.join(dir, 'data.db');
-      await fs.writeFile(dbPath, '');
+      await fs.writeFile(dbPath, 'SQLite format 3');
 
       await simulateNodeRuntime(dir);
       process.env.BUN_BINARY = fakeBun;
@@ -206,10 +205,10 @@ describe('snapshotSqliteLocal without Bun', () => {
 });
 
 describe('instance snapshot fallback', () => {
-  test('wal-copy keeps commits that only exist in the live WAL', async () => {
+  test('without Bun the snapshot keeps commits that only exist in the live WAL', async () => {
     const { Database } = await import('bun:sqlite');
     await withTmpDir(async (dir) => {
-      const dbPath = path.join(dir, 'data.db');
+      const dbPath = path.join(dir, 'odd %41 name#.db');
       const copyPath = path.join(dir, 'bundle', 'data.db');
       await fs.mkdir(path.dirname(copyPath), { recursive: true });
 
@@ -223,10 +222,10 @@ describe('instance snapshot fallback', () => {
         // main-file-only copy would silently lose them.
         await simulateNodeRuntime(dir);
         const fallback = await snapshotInstanceDatabase(dbPath, copyPath);
-        expect(fallback).toBe('wal-copy');
+        expect(fallback).toBe('app-client');
 
-        const wal = await fs.stat(`${copyPath}-wal`).catch(() => null);
-        expect(wal?.size ?? 0).toBeGreaterThan(0);
+        // One self-contained file: nothing can be out of step with it.
+        expect(await fs.readdir(path.dirname(copyPath))).toEqual(['data.db']);
 
         const check = new Database(copyPath, { readonly: true });
         const row = check.query('SELECT SUM(x) AS s FROM t').get() as { s: number };
@@ -238,21 +237,22 @@ describe('instance snapshot fallback', () => {
     });
   });
 
-  test('copy helper works without a WAL sidecar', async () => {
+  test('without Bun a corrupt source fails instead of being packed', async () => {
     const { Database } = await import('bun:sqlite');
     await withTmpDir(async (dir) => {
-      const dbPath = path.join(dir, 'plain.db');
-      const copyPath = path.join(dir, 'copy.db');
+      const dbPath = path.join(dir, 'corrupt.db');
       const db = new Database(dbPath, { create: true });
-      db.run('CREATE TABLE t (x INTEGER)');
-      db.run('INSERT INTO t VALUES (1)');
+      db.run('CREATE TABLE t (x TEXT)');
+      for (let i = 0; i < 200; i += 1) db.run('INSERT INTO t VALUES (?)', ['x'.repeat(500)]);
       db.close();
+      const bytes = await fs.readFile(dbPath);
+      bytes.fill(0xff, 8192, 16384);
+      await fs.writeFile(dbPath, bytes);
 
-      await copySqliteWithWalSidecars(dbPath, copyPath);
-      const check = new Database(copyPath, { readonly: true });
-      const row = check.query('SELECT x FROM t').get() as { x: number };
-      check.close();
-      expect(row.x).toBe(1);
+      await simulateNodeRuntime(dir);
+      await expect(
+        snapshotInstanceDatabase(dbPath, path.join(dir, 'copy.db'))
+      ).rejects.toThrow();
     });
   });
 

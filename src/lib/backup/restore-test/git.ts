@@ -9,6 +9,7 @@ import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import type { RestoreArtifactInput } from '../restore-input';
+import { removeTree } from '../remove-tree';
 import { extractTarGzArchive } from '../tar-extract';
 import { restorePathStreamLocal } from '../path-stream-restore';
 import { withoutRepoGitEnv } from '@/lib/git/ssh-env';
@@ -142,9 +143,7 @@ export async function testGitRestoreArtifact(options: {
       note: `Extracted Git mirror and ran git fsck: ${refs} ref${refs === 1 ? '' : 's'}, OK`,
     };
   } finally {
-    if (extractedTempDir) {
-      await fs.rm(extractedTempDir, { recursive: true, force: true }).catch(() => {});
-    }
-    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    if (extractedTempDir) await removeTree(extractedTempDir);
+    await removeTree(tempDir);
   }
 }

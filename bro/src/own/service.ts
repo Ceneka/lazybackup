@@ -95,6 +95,10 @@ export type FolderView = {
   nextDueAt: string | null;
   lastRunAt: string | null;
   lastError: string | null;
+  /** Why the last run failed, e.g. `source_empty`; null when it did not or the reason has no code. */
+  lastErrorCode: string | null;
+  /** Something the last finished run left out. */
+  lastWarning: string | null;
   versions: { count: number; latestAt: string | null; bytes: number };
 };
 
@@ -149,6 +153,8 @@ function folderView(row: FolderRow, summary: { count: number; latestAt: string |
     nextDueAt: row.next_due_at,
     lastRunAt: row.last_run_at,
     lastError: row.last_error,
+    lastErrorCode: row.last_error_code ?? null,
+    lastWarning: row.last_warning ?? null,
     versions: summary ?? { count: 0, latestAt: null, bytes: 0 },
   };
 }
@@ -268,7 +274,7 @@ export function createOwnService(options: OwnServiceOptions) {
     return null;
   }
 
-  function enqueueBackup(folderId: string, origin: 'scheduled' | 'manual'): OwnJob {
+  function enqueueBackup(folderId: string, origin: 'scheduled' | 'manual', acceptEmpty = false): OwnJob {
     const existing = jobs.active('backup', folderId);
     if (existing) return existing;
     return jobs.enqueue({
@@ -276,7 +282,7 @@ export function createOwnService(options: OwnServiceOptions) {
       folderId,
       run: async (ctx) => {
         try {
-          await runBackup(rt, folderId, ctx);
+          await runBackup(rt, folderId, ctx, { acceptEmpty });
         } catch (error) {
           if (origin === 'scheduled') scheduleRetry(folderId);
           throw error;
@@ -551,14 +557,15 @@ export function createOwnService(options: OwnServiceOptions) {
     return { removed: true, remoteRemoved: options.deleteRemote, remoteKept: !options.deleteRemote && hasVersions };
   }
 
-  function startBackup(folderId: string): { job: OwnJob; created: boolean } {
+  /** `acceptEmpty`: the owner says the folder is empty on purpose. Scheduled runs never do. */
+  function startBackup(folderId: string, options: { acceptEmpty?: boolean } = {}): { job: OwnJob; created: boolean } {
     requireFolder(folderId);
     if (deletingFolders.has(folderId)) throw new OwnError('busy', 'This folder is being removed.');
     const existing = jobs.active('backup', folderId);
     if (existing) return { job: existing, created: false };
     const block = backupBlock();
     if (block) throw block;
-    return { job: enqueueBackup(folderId, 'manual'), created: true };
+    return { job: enqueueBackup(folderId, 'manual', options.acceptEmpty === true), created: true };
   }
 
   /**

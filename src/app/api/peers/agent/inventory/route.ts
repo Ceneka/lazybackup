@@ -1,6 +1,6 @@
 import {
   CappedJsonError,
-  PEER_CONTROL_JSON_LIMIT,
+  PEER_INVENTORY_JSON_LIMIT,
   readCappedRequestJson,
 } from '@/lib/net/capped-json';
 import { touchPeerSeen, verifyPeerBearer } from '@/lib/peer/pairing';
@@ -23,7 +23,7 @@ export async function POST(request: NextRequest) {
 
   try {
     const body = peerAgentInventorySchema.parse(
-      await readCappedRequestJson(request, PEER_CONTROL_JSON_LIMIT)
+      await readCappedRequestJson(request, PEER_INVENTORY_JSON_LIMIT)
     );
     await replacePeerInventory(peer.id, body.objects);
     return NextResponse.json({ ok: true, count: body.objects.length });

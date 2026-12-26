@@ -80,6 +80,7 @@ const WRITE_TOOLS = [
   'generate_ssh_key',
   'delete_ssh_key',
   'delete_history',
+  'resume_schedules',
   'run_maintenance',
   'cancel_verification',
 ] as const

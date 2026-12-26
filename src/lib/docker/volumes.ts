@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import type { Writable } from 'stream';
 import { promisify } from 'util';
-import { assertSafeTarGzArchiveStreaming } from '@/lib/backup/archive-safety';
+import type { ArchiveNameGuard } from '@/lib/backup/archive-names';
 import {
   restoreInputStreamOptions,
   type RestoreArtifactInput,
@@ -15,6 +15,16 @@ import {
   type ArtifactInspection,
 } from '@/lib/backup/artifact-inspect';
 import { shellSingleQuote } from '@/lib/ssh/rsync';
+import { evaluateSourceTarExit } from '@/lib/backup/full-tar-dedup-path';
+import { busyboxTarExcludes } from './volume-excludes';
+import {
+  buildVolumeStateCommand,
+  LIST_VOLUME_SCRIPT,
+  parseVolumeState,
+  scanVolumeArchive,
+  VolumeConflictSink,
+  volumeConflictMessage,
+} from './volume-restore-check';
 import {
   streamCommandOutputToFile,
   streamCommandOutputToStream,
@@ -58,15 +68,35 @@ export function assertValidDockerVolumeName(name: string): void {
   }
 }
 
-/**
- * Build tar --exclude args. Patterns are passed through shell-quoted.
- */
+/** BusyBox tar `--exclude` args with rsync's meaning (see volume-excludes.ts). */
 export function buildTarExcludeArgs(excludePatterns: string[] = []): string {
-  return excludePatterns
-    .filter(Boolean)
+  return busyboxTarExcludes(excludePatterns)
     .map((pattern) => `--exclude=${shellSingleQuote(pattern)}`)
     .join(' ');
 }
+
+/** Progress lines of `docker run` pulling the helper image. */
+const DOCKER_PULL_LINE =
+  /^(?:Unable to find image '[^']+' locally|[\w./-]+: Pulling from \S+|[0-9a-f]{12}: (?:Pulling fs layer|Waiting|Verifying Checksum|Download complete|Pull complete|Already exists)|Digest: sha256:[0-9a-f]+|Status: Downloaded newer image for \S+)$/;
+
+/**
+ * BusyBox tar exits 1 when a file of a live volume disappears before it is
+ * read. That alone is a warning; a short read or any other complaint fails.
+ */
+export function acceptVolumeTarExit(result: { code: number; stderr: string }): string | null {
+  const stderr = result.stderr
+    .split(/\r?\n/)
+    .filter((line) => !DOCKER_PULL_LINE.test(line))
+    .join('\n');
+  const policy = evaluateSourceTarExit(result.code, null, stderr);
+  if (!policy.ok) return null;
+  const shown = policy.warnings.slice(0, MAX_PACK_WARNINGS);
+  const more = policy.warnings.length - shown.length;
+  return [...shown, ...(more > 0 ? [`… and ${more} more warnings`] : [])].join('\n');
+}
+
+const MAX_PACK_WARNINGS = 20;
+const volumePackPolicy = { acceptExit: acceptVolumeTarExit, stderrLimit: 1024 * 1024 };
 
 /**
  * Pack a named volume to stdout (`tar czf -`) so the archive can be streamed to
@@ -92,12 +122,30 @@ export function buildPackDockerVolumeCommand(
     'docker run --rm',
     `--mount ${shellSingleQuote(`type=volume,source=${volumeName},target=/data,readonly,volume-nocopy`)}`,
     HELPER_IMAGE,
-    'tar czf -',
+    'env LC_ALL=C tar czf -',
     excludeArgs,
     '-C /data .',
   ]
     .filter(Boolean)
     .join(' ');
+}
+
+/**
+ * Run a listing script inside the volume root with the same read-only mount as
+ * the pack command (a missing volume fails instead of being created).
+ */
+export function buildListDockerVolumeFilesCommand(volumeName: string, script: string): string {
+  assertValidDockerVolumeName(volumeName);
+  return [
+    REMOTE_STANDARD_PATH,
+    `docker volume inspect ${shellSingleQuote(volumeName)} >/dev/null`,
+    '&&',
+    REMOTE_STANDARD_PATH,
+    'docker run --rm -w /data',
+    `--mount ${shellSingleQuote(`type=volume,source=${volumeName},target=/data,readonly,volume-nocopy`)}`,
+    HELPER_IMAGE,
+    `sh -c ${shellSingleQuote(script)}`,
+  ].join(' ');
 }
 
 export type DockerVolumeRestoreScriptOptions = {
@@ -316,6 +364,7 @@ export async function packDockerVolume(options: {
       spawnImpl: options.spawnImpl,
       bandwidthLimitKbps: options.bandwidthLimitKbps,
       outputTransform: inspector,
+      ...volumePackPolicy,
     });
     const inspection = await inspector.result();
     return {
@@ -377,6 +426,7 @@ export async function streamDockerVolume(options: {
       spawnImpl: options.spawnImpl,
       bandwidthLimitKbps: options.bandwidthLimitKbps,
       outputTransform: inspector,
+      ...volumePackPolicy,
     });
     const inspection = await inspector.result();
     return { bytes: streamed.bytes, stderr: streamed.stderr, inspection };
@@ -389,6 +439,8 @@ export async function streamDockerVolume(options: {
 
 export type RestoreDockerVolumeResult = {
   stderr: string;
+  /** Warnings for the restore log (running containers, skipped checks). */
+  notes: string[];
 };
 
 /**
@@ -402,27 +454,19 @@ export class DockerVolumeArchiveError extends Error {
 
 /**
  * Volume restores stream stdin, so the archive can only be read once. Validate
- * every member on this host first (absolute names, `..` traversal, and
- * symlink/hardlink targets escaping the volume root) with a streaming parser:
- * volume archives can have hundreds of thousands of members and listing them
- * would hit the in-memory cap used by path restores.
- *
- * Extraction is not transactional, so the caller reports a mid-stream failure
- * as "partially restored".
+ * every member on this host first (`volume-restore-check.ts`). For a stream
+ * input this is one full pass over the chunk store: the restore only starts
+ * after it ended cleanly (including the final size/content check).
  */
 async function assertSafeDockerVolumeArchive(
   input: RestoreArtifactInput,
   signal?: AbortSignal
-): Promise<void> {
+): Promise<ArchiveNameGuard> {
   signal?.throwIfAborted();
   try {
-    // A stream input is one full pass over the chunk store: the restore only
-    // starts after it ended cleanly (including the final size/content check).
-    await assertSafeTarGzArchiveStreaming(
-      input.kind === 'file' ? input.path : input.open(signal),
-      { signal }
-    );
+    const names = await scanVolumeArchive(input, signal);
     signal?.throwIfAborted();
+    return names;
   } catch (error) {
     if (signal?.aborted) throw error;
     throw new DockerVolumeArchiveError(
@@ -431,6 +475,65 @@ async function assertSafeDockerVolumeArchive(
       }`
     );
   }
+}
+
+/**
+ * Look at the volume before extracting: a path that is a folder on one side
+ * only would stop tar halfway, so refuse it while nothing has changed. Returns
+ * notes for the restore log. A volume that cannot be listed is only noted.
+ */
+async function checkVolumeBeforeRestore(options: {
+  volumeName: string;
+  names: ArchiveNameGuard;
+  runShell: (command: string) => Promise<{ stdout: string }>;
+  listTo: (command: string, sink: Writable) => Promise<unknown>;
+  onNote?: (line: string) => void;
+  signal?: AbortSignal;
+}): Promise<string[]> {
+  const { volumeName, names, signal } = options;
+  const state = parseVolumeState(
+    (await options.runShell(`${REMOTE_STANDARD_PATH}; ${buildVolumeStateCommand(volumeName)}`)).stdout
+  );
+  signal?.throwIfAborted();
+  if (!state.exists) return [];
+  const notes: string[] = [];
+  const note = (line: string) => {
+    notes.push(line);
+    options.onNote?.(line);
+  };
+  if (state.usedBy.length > 0) {
+    const shown = state.usedBy.slice(0, 10).join(', ');
+    const more = state.usedBy.length > 10 ? ` and ${state.usedBy.length - 10} more` : '';
+    note(
+      `Warning: volume ${volumeName} is in use by running container(s): ${shown}${more}. They see files change during the restore and may overwrite them; stop them first for a consistent result.`
+    );
+  }
+  const conflicts = new VolumeConflictSink(names);
+  const inner = [
+    'docker run --rm',
+    `--mount ${shellSingleQuote(`type=volume,source=${volumeName},target=/data,readonly,volume-nocopy`)}`,
+    HELPER_IMAGE,
+    'sh -c',
+    shellSingleQuote(LIST_VOLUME_SCRIPT),
+  ].join(' ');
+  try {
+    await options.listTo(`${REMOTE_STANDARD_PATH} sh -c ${shellSingleQuote(inner)}`, conflicts);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    const detail = error instanceof Error ? error.message : String(error);
+    note(`Note: could not list volume ${volumeName} to look for conflicts first: ${detail}`);
+  }
+  if (conflicts.count > 0) {
+    throw new DockerVolumeArchiveError(volumeConflictMessage(volumeName, conflicts));
+  }
+  return notes;
+}
+
+function volumeRestoreError(volumeName: string, error: unknown): Error {
+  const detail = error instanceof Error ? error.message : String(error);
+  return new Error(
+    `Failed to restore Docker volume ${volumeName}: ${detail}. The volume may be partially restored: fix the cause above, then restore again (into a new volume to start clean).`
+  );
 }
 
 /**
@@ -446,6 +549,8 @@ export async function restoreDockerVolume(options: {
   target: SshCommandTarget;
   signal?: AbortSignal;
   spawnImpl?: StreamSpawn;
+  /** Called with each note before anything is written. */
+  onNote?: (line: string) => void;
   preserveExistingMetadata?: boolean;
   preserveDirs?: readonly string[];
 }): Promise<RestoreDockerVolumeResult> {
@@ -453,9 +558,25 @@ export async function restoreDockerVolume(options: {
   assertValidDockerVolumeName(volumeName);
   // Always validate here (not in a caller) so no future caller can skip it.
   options.signal?.throwIfAborted();
-  await assertSafeDockerVolumeArchive(input, options.signal);
+  const names = await assertSafeDockerVolumeArchive(input, options.signal);
   options.signal?.throwIfAborted();
   await assertDockerAvailable(ssh);
+  const notes = await checkVolumeBeforeRestore({
+    volumeName,
+    names,
+    runShell: (command) =>
+      ssh.execCommand(command, options.signal ? { signal: options.signal } : undefined),
+    listTo: (remoteCommand, outputStream) =>
+      streamRemoteCommandToStream({
+        ...target,
+        remoteCommand,
+        outputStream,
+        signal: options.signal,
+        spawnImpl: options.spawnImpl,
+      }),
+    onNote: options.onNote,
+    signal: options.signal,
+  });
 
   try {
     const streamed = await streamFileToRemoteCommand({
@@ -468,12 +589,9 @@ export async function restoreDockerVolume(options: {
       signal: options.signal,
       spawnImpl: options.spawnImpl,
     });
-    return { stderr: streamed.stderr };
+    return { stderr: streamed.stderr, notes };
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `Failed to restore Docker volume ${volumeName}: ${detail}. The volume may be partially restored; re-run the restore.`
-    );
+    throw volumeRestoreError(volumeName, error);
   }
 }
 
@@ -659,6 +777,7 @@ export async function packDockerVolumeLocal(
       spawnImpl: options?.spawnImpl,
       label: 'Docker volume pack',
       outputTransform: inspector,
+      ...volumePackPolicy,
     });
     const inspection = await inspector.result();
     return {
@@ -708,6 +827,7 @@ export async function streamDockerVolumeLocal(
       spawnImpl: options.spawnImpl,
       label: 'Docker volume pack',
       outputTransform: inspector,
+      ...volumePackPolicy,
     });
     const inspection = await inspector.result();
     return { bytes: streamed.bytes, stderr: streamed.stderr, inspection };
@@ -726,15 +846,32 @@ export async function restoreDockerVolumeLocal(
     runShell?: DockerShellRunner;
     signal?: AbortSignal;
     spawnImpl?: StreamSpawn;
+    onNote?: (line: string) => void;
     preserveExistingMetadata?: boolean;
     preserveDirs?: readonly string[];
   }
-): Promise<{ stderr: string }> {
+): Promise<RestoreDockerVolumeResult> {
   assertValidDockerVolumeName(volumeName);
   options?.signal?.throwIfAborted();
-  await assertSafeDockerVolumeArchive(input, options?.signal);
+  const names = await assertSafeDockerVolumeArchive(input, options?.signal);
   options?.signal?.throwIfAborted();
-  await assertLocalDockerAvailable(options?.runShell ?? execLocalSh);
+  const runShell = options?.runShell ?? execLocalSh;
+  await assertLocalDockerAvailable(runShell);
+  const notes = await checkVolumeBeforeRestore({
+    volumeName,
+    names,
+    runShell,
+    listTo: (command, outputStream) =>
+      streamCommandOutputToStream({
+        argv: ['sh', '-c', command],
+        outputStream,
+        signal: options?.signal,
+        spawnImpl: options?.spawnImpl,
+        label: 'Docker volume listing',
+      }),
+    onNote: options?.onNote,
+    signal: options?.signal,
+  });
 
   try {
     const streamed = await streamFileToCommandInput({
@@ -751,12 +888,9 @@ export async function restoreDockerVolumeLocal(
       spawnImpl: options?.spawnImpl,
       label: 'Docker volume restore',
     });
-    return { stderr: streamed.stderr };
+    return { stderr: streamed.stderr, notes };
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `Failed to restore Docker volume ${volumeName}: ${detail}. The volume may be partially restored; re-run the restore.`
-    );
+    throw volumeRestoreError(volumeName, error);
   }
 }
 

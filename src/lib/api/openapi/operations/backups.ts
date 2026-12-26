@@ -71,7 +71,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'Backups',
     summary: 'List backup configurations',
     description:
-      'All From→To configs with endpoints, latest run, next scheduled run, overdue flag, validation result and linked copy summaries. Secrets are redacted.',
+      'All From→To configs with endpoints, latest run, next scheduled run, overdue flag, validation result and linked copy summaries. Secrets are redacted. `overdue` is true when no run succeeded since the schedule expected one (2 h grace), or when the current run has been going for longer than the schedule interval plus 2 h and at least 24 h. A `running` `latestRun` also has `live`: the run is executing in this process now.',
     access: 'read',
     responses: {
       200: {
@@ -517,7 +517,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'History',
     summary: 'List backup history',
     description:
-      'Newest runs first without `logOutput`, with delivery state, retry lifecycle and artifact damage. ' +
+      'Newest runs first without `logOutput`, with delivery state, retry lifecycle and artifact damage. `running` rows have `live`: the run is executing in this process now. ' +
       historyListQuerySchemaNote,
     access: 'read',
     query: historyListQuery,
@@ -561,7 +561,7 @@ export const backupOperations: ApiOperation[] = [
     responses: {
       200: {
         description:
-          'Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, retry fields and `backupConfig`',
+          'Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files to back up; null when unknown or not a path/volume run), retry fields and `backupConfig`',
         example: {
           id: 'hist_1',
           configId: 'cfg_1',
@@ -571,6 +571,7 @@ export const backupOperations: ApiOperation[] = [
           artifactPath: '/backups/nas/app-data/2026-01-01_02-00-00',
           logOutput: 'Path backup completed successfully',
           artifactDamage: null,
+          sourceHasFiles: true,
           deliveryState: 'local',
           deliveryError: null,
           deliveryProgress: null,
@@ -628,6 +629,11 @@ export const backupOperations: ApiOperation[] = [
     params: { id: 'History entry id' },
     query: {
       retry: { description: 'Set to `1` to retry a failed Bro Space recall before downloading', schema: z.enum(['1']) },
+      acceptChanged: {
+        description:
+          'Set to `1` to download a complete file that differs from the run’s record (see the 409)',
+        schema: z.enum(['1']),
+      },
     },
     responses: {
       200: {
@@ -635,9 +641,10 @@ export const backupOperations: ApiOperation[] = [
         contentType: 'application/octet-stream',
       },
       202: { description: 'Bro Space recall pending: `{ status: "waiting", recallId, message }`' },
-      400: { description: 'Artifact removed or cannot be downloaded / recall blocked' },
+      400: { description: 'Artifact removed, damaged or cannot be downloaded / recall blocked' },
       403: { description: 'Token is `read_only`' },
       404: { description: 'History entry or backup configuration not found' },
+      409: { description: 'The file is complete but is not the one this run recorded; repeat with `acceptChanged=1`' },
     },
     mcp: { none: 'MCP tools return JSON and do not stream backup artifacts; use GET with a non-read_only token.' },
   },
@@ -703,7 +710,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'Restore',
     summary: 'Restore a backup run',
     description:
-      'Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first.',
+      'Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.',
     access: 'write',
     params: { id: 'History entry id' },
     query: {
@@ -721,7 +728,7 @@ export const backupOperations: ApiOperation[] = [
       400: { description: 'Confirm missing, validation error, unsupported source type or peer recall blocked/failed' },
       403: { description: 'Retarget needs `remote_exec` or token is `read_only`' },
       404: { description: 'Backup history entry not found' },
-      409: { description: 'A restore for this run/config is already active or a backup is running' },
+      409: { description: 'A restore for this run/config is already active, a backup is running, or (wait mode) the stored file is not the one this run recorded' },
       502: { description: 'Retarget server unreachable' },
     },
     mcp: { tool: 'restore_history' },

@@ -37,6 +37,7 @@ async function makeDb(): Promise<TestDb> {
       end_time INTEGER,
       status TEXT NOT NULL,
       log_output TEXT,
+      version_path TEXT,
       artifact_path TEXT,
       mailbox_pending INTEGER NOT NULL DEFAULT 0,
       artifact_removed INTEGER NOT NULL DEFAULT 0,
@@ -116,6 +117,7 @@ async function insertHistory(
     artifactRemoved?: boolean;
     mailboxPending?: boolean;
     configSnapshot?: string | null;
+    versionPath?: string | null;
   }
 ) {
   const startTime = daysAgo(values.daysOld ?? 60);
@@ -124,12 +126,13 @@ async function insertHistory(
   await database.run(sql`
     insert into backup_history (
       id, config_id, start_time, end_time, status, log_output, artifact_path,
-      mailbox_pending, artifact_removed, config_snapshot
+      mailbox_pending, artifact_removed, config_snapshot, version_path
     ) values (
       ${values.id}, ${values.configId}, ${startSeconds}, ${endSeconds},
       ${values.status ?? 'failed'}, ${values.logOutput ?? null},
       ${values.artifactPath ?? null}, ${values.mailboxPending ? 1 : 0},
-      ${values.artifactRemoved ? 1 : 0}, ${values.configSnapshot ?? null}
+      ${values.artifactRemoved ? 1 : 0}, ${values.configSnapshot ?? null},
+      ${values.versionPath ?? null}
     )
   `)
 }
@@ -249,6 +252,19 @@ describe('runMaintenancePass - history pruning safety', () => {
 
     expect(result.deletedHistoryRows).toBe(1);
     expect(await remainingIds(database)).toEqual(['pending', 'running']);
+  });
+
+  test('keeps a failed run whose incomplete version folder is still there', async () => {
+    const { database } = await makeDb();
+    await insertConfig(database, 'cfg-1');
+    await insertHistory(database, {
+      id: 'leftover',
+      configId: 'cfg-1',
+      versionPath: '/backups/site/2026-01-01_00-00-00',
+    });
+    await insertHistory(database, { id: 'plain-old', configId: 'cfg-1' });
+    await pass(database, { retentionDays: 30, keepPerBackup: 0 });
+    expect(await remainingIds(database)).toEqual(['leftover']);
   });
 
   test('always keeps the newest N runs per config', async () => {

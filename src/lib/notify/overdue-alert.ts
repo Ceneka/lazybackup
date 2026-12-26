@@ -1,9 +1,11 @@
 import { DEFAULT_TIMEZONE, formatInTimezone } from '@/lib/cron/format'
+import { getFiresAround } from '@/lib/cron/next'
 import {
-  estimateCronIntervalMs,
   isBackupOverdue,
-  type OverdueLatestRun,
+  isRunStuck,
+  isScheduleOverdue,
 } from '@/lib/cron/overdue'
+import { INTERRUPTED_RUN_MESSAGE } from '@/lib/backup/interrupted-runs'
 import {
   buildBackupOverduePayload,
   loadFailureWebhookConfig,
@@ -15,9 +17,10 @@ import {
 /** Opt-out switch (default true when unset). */
 export const OVERDUE_ALERTS_ENABLED_KEY = 'overdueAlertsEnabled'
 /**
- * Settings KV holding a JSON `{ [configId]: referenceIso }` map. The reference
- * is the latest finished run's end time (or the config's createdAt when it
- * never ran), so one alert fires per overdue stretch and survives restarts.
+ * Settings KV holding a JSON `{ [configId]: reference }` map. The reference is
+ * the last successful run's end time (or the config's createdAt when none
+ * succeeded), or `running:<historyId>` for a run that looks stuck, so one alert
+ * fires per overdue stretch and survives restarts.
  */
 export const OVERDUE_ALERT_STATE_KEY = 'overdueAlertState'
 
@@ -37,13 +40,18 @@ export type OverdueAlertConfig = {
 export type OverdueAlertLatestRun = {
   id?: string | null
   status: string
+  startTime?: Date | string | null
   endTime: Date | string | null
+  /** Failed only because LazyBackup restarted. */
+  interrupted?: boolean
+  /** End of the newest successful run (implied when this run succeeded). */
+  lastSuccessEndedAt?: Date | string | null
 } | null
 
 export type OverdueAlertPlanItem = {
   configId: string
   configName: string
-  /** ISO timestamp the alert is keyed on. */
+  /** What the alert is keyed on (see OVERDUE_ALERT_STATE_KEY). */
   reference: string
   payload: BackupFailedPayload
 }
@@ -77,29 +85,6 @@ export function isOverdueAlertsEnabledValue(
   return (raw ?? '').trim().toLowerCase() !== 'false'
 }
 
-/** Human label for the estimated cron gap, e.g. `1 hour`, `2 days`. */
-export function formatOverdueInterval(ms: number): string {
-  const MINUTE = 60 * 1000
-  const HOUR = 60 * MINUTE
-  const DAY = 24 * HOUR
-  if (!Number.isFinite(ms) || ms <= 0) return 'unknown interval'
-
-  if (ms % DAY === 0) {
-    const days = ms / DAY
-    return days === 1 ? '1 day' : `${days} days`
-  }
-  if (ms % HOUR === 0) {
-    const hours = ms / HOUR
-    return hours === 1 ? '1 hour' : `${hours} hours`
-  }
-  if (ms % MINUTE === 0) {
-    const minutes = ms / MINUTE
-    return minutes === 1 ? '1 minute' : `${minutes} minutes`
-  }
-  const minutes = Math.max(1, Math.round(ms / MINUTE))
-  return `${minutes} minutes`
-}
-
 function toIso(value: Date | string | null | undefined): string | null {
   if (!value) return null
   const date = value instanceof Date ? value : new Date(value)
@@ -107,8 +92,13 @@ function toIso(value: Date | string | null | undefined): string | null {
   return date.toISOString()
 }
 
-/** Exactly the timestamp `isScheduleOverdue` compares against. */
-function overdueReference(
+function lastSuccessEnd(run: OverdueAlertLatestRun): Date | string | null {
+  if (run?.status === 'success' && run.endTime) return run.endTime
+  return run?.lastSuccessEndedAt ?? null
+}
+
+/** Key used up to v0.10.0: the last finished run, whatever its result. */
+function legacyReference(
   config: OverdueAlertConfig,
   latestRun: OverdueAlertLatestRun
 ): string | null {
@@ -119,26 +109,52 @@ function overdueReference(
   return toIso(config.createdAt)
 }
 
+/**
+ * The newest run failed on schedule. That failure had its own alert (or was a
+ * deliberate cancel), so an overdue alert on top would be noise. Interrupted
+ * runs do not qualify: up to v0.10.0 nobody was told about them.
+ */
+function failureAlreadyReported(
+  config: OverdueAlertConfig,
+  latestRun: OverdueAlertLatestRun,
+  now: Date,
+  timeZone: string
+): boolean {
+  if (latestRun?.status !== 'failed' || latestRun.interrupted) return false
+  const ended = latestRun.endTime ? new Date(latestRun.endTime) : null
+  return ended != null && !isScheduleOverdue(config.schedule, ended, now, timeZone)
+}
+
 export function buildOverdueErrorMessage(input: {
+  /** Last success, or creation time when `neverSucceeded`. */
   reference: Date
   schedule: string
   timeZone?: string
+  neverSucceeded?: boolean
 }): string {
   const timeZone = input.timeZone ?? DEFAULT_TIMEZONE
-  const interval = estimateCronIntervalMs(input.schedule, timeZone)
-  const intervalLabel =
-    interval != null ? formatOverdueInterval(interval) : input.schedule
-  return `Backup is overdue: no completed run since ${formatInTimezone(
-    input.reference,
-    timeZone
-  )} (expected about every ${intervalLabel})`
+  const due = getFiresAround(input.schedule, input.reference, timeZone)?.next
+  const since = formatInTimezone(input.reference, timeZone)
+  return (
+    `Backup is overdue: no successful run since ${
+      input.neverSucceeded ? `it was created on ${since}` : since
+    }` + (due ? ` (the next one was due ${formatInTimezone(due, timeZone)})` : '')
+  )
+}
+
+export function buildStuckRunMessage(startedAt: Date, timeZone: string): string {
+  return (
+    `Backup may be stuck: still running since ${formatInTimezone(startedAt, timeZone)}. ` +
+    'It was not stopped, and this backup does not run again until it ends. Check its live log and cancel it if it hangs.'
+  )
 }
 
 /**
  * Pure planning for overdue alerts. Uses the same `isBackupOverdue` rule as the
- * dashboard badge / Status / metrics. When alerts are disabled or no webhook
- * URL is configured it does nothing and leaves the persisted state untouched
- * (so configuring the webhook later still alerts currently-overdue backups).
+ * dashboard badge / Status / metrics, minus the backups whose latest failure
+ * already sent its own alert. When alerts are disabled or no webhook URL is
+ * configured it does nothing and leaves the persisted state untouched (so
+ * configuring the webhook later still alerts currently-overdue backups).
  */
 export function planOverdueAlerts(input: {
   configs: readonly OverdueAlertConfig[]
@@ -159,45 +175,62 @@ export function planOverdueAlerts(input: {
 
   for (const config of input.configs) {
     const latestRun = input.latestRuns.get(config.id) ?? null
+    const previous = input.previousState[config.id]
     const createdAt = config.createdAt ? new Date(config.createdAt) : null
+    const rule = { ...config, createdAt }
+    const lastSuccess = lastSuccessEnd(latestRun)
+    const runs = {
+      latestRun: latestRun && { ...latestRun, startTime: latestRun.startTime ?? null },
+      lastSuccessEndedAt: lastSuccess,
+    }
+    if (!isBackupOverdue(rule, runs, input.now, timeZone)) {
+      // A new attempt does not end the stretch, only a success does.
+      if (previous && config.enabled && latestRun?.status === 'running') {
+        nextState[config.id] = previous
+      }
+      continue
+    }
+
+    const stuck = isRunStuck(rule, runs.latestRun, input.now, timeZone)
+    if (!stuck && failureAlreadyReported(config, latestRun, input.now, timeZone)) {
+      if (previous) nextState[config.id] = previous
+      continue
+    }
+
+    const reference = stuck
+      ? `running:${latestRun?.id ?? ''}`
+      : toIso(lastSuccess) ?? toIso(config.createdAt)
+    if (!reference) continue
+    nextState[config.id] = reference
+
     if (
-      !isBackupOverdue(
-        { ...config, createdAt },
-        latestRun as OverdueLatestRun,
-        input.now,
-        timeZone
-      )
+      previous === reference ||
+      // Alerted before the reference became the last success: same stretch.
+      (!stuck && previous && previous === legacyReference(config, latestRun))
     ) {
       continue
     }
-    const reference = overdueReference(config, latestRun)
-    if (!reference) continue
 
-    if (input.previousState[config.id] === reference) {
-      nextState[config.id] = reference
-      continue
-    }
-
-    const referenceDate = new Date(reference)
-    const errorMessage = buildOverdueErrorMessage({
-      reference: referenceDate,
-      schedule: config.schedule,
-      timeZone,
-    })
-    const payload = buildBackupOverduePayload({
-      historyId: latestRun?.id ?? '',
-      errorMessage,
-      configId: config.id,
-      backupName: config.name,
-      endedAt: input.now,
-    })
+    const errorMessage = stuck
+      ? buildStuckRunMessage(new Date(latestRun!.startTime!), timeZone)
+      : buildOverdueErrorMessage({
+          reference: new Date(reference),
+          schedule: config.schedule,
+          timeZone,
+          neverSucceeded: !lastSuccess,
+        })
     alerts.push({
       configId: config.id,
       configName: config.name,
       reference,
-      payload,
+      payload: buildBackupOverduePayload({
+        historyId: latestRun?.id ?? '',
+        errorMessage,
+        configId: config.id,
+        backupName: config.name,
+        endedAt: input.now,
+      }),
     })
-    nextState[config.id] = reference
   }
 
   return { alerts, nextState }
@@ -262,14 +295,22 @@ async function defaultLoadConfigs(): Promise<OverdueAlertConfig[]> {
 async function defaultLoadLatestRuns(
   configIds: readonly string[]
 ): Promise<ReadonlyMap<string, OverdueAlertLatestRun>> {
-  const { listLatestRunsByConfig } = await import('@/lib/backup/latest-run')
-  const latest = await listLatestRunsByConfig(configIds)
+  const { listLastSuccessEndByConfig, listLatestRunsByConfig } = await import(
+    '@/lib/backup/latest-run'
+  )
+  const [latest, lastSuccess] = await Promise.all([
+    listLatestRunsByConfig(configIds),
+    listLastSuccessEndByConfig(configIds),
+  ])
   const runs = new Map<string, OverdueAlertLatestRun>()
   for (const [configId, run] of latest) {
     runs.set(configId, {
       id: run.id,
       status: run.status,
+      startTime: run.startTime,
       endTime: run.endTime,
+      interrupted: run.errorSnippet === INTERRUPTED_RUN_MESSAGE,
+      lastSuccessEndedAt: lastSuccess.get(configId) ?? null,
     })
   }
   return runs
@@ -423,6 +464,22 @@ export async function runOverdueCheck(
   }
 }
 
+/**
+ * One pass of the 10-minute checker: resend failure alerts that did not get
+ * through, then look for overdue backups. The first is independent of the
+ * overdue opt-out.
+ */
+export async function runAlertChecks(): Promise<void> {
+  try {
+    const { resendUndeliveredAlerts } = await import('@/lib/notify/alert-outbox')
+    const { sent } = await resendUndeliveredAlerts()
+    if (sent > 0) console.log(`Delivered ${sent} failure alert(s) that had failed before`)
+  } catch (error) {
+    console.error('Resending failure alerts failed:', error)
+  }
+  await runOverdueCheck()
+}
+
 type OverdueTimers = {
   timeout: ReturnType<typeof setTimeout> | null
   interval: ReturnType<typeof setInterval> | null
@@ -448,7 +505,7 @@ function unrefTimer(timer: { unref?: () => void }): void {
 }
 
 /**
- * In-process overdue check: first run ~5 min after boot (after catch-up had a
+ * In-process alert checks (`runAlertChecks`): first run ~5 min after boot (after catch-up had a
  * chance), then every 10 min. Timers are unref'd so they never hold the
  * process open; errors are logged and swallowed.
  */
@@ -467,7 +524,7 @@ export function startOverdueAlertChecker(options?: {
     if (state.inFlight) return
     state.inFlight = true
     void Promise.resolve()
-      .then(() => (options?.run ? options.run() : runOverdueCheck()))
+      .then(() => (options?.run ? options.run() : runAlertChecks()))
       .catch((error) => {
         console.error('❌ Overdue alert check failed:', error)
       })

@@ -360,7 +360,7 @@ export const authOperations: ApiOperation[] = [
     tag: 'Encryption',
     summary: 'Manage the age encryption vault',
     description:
-      'Browser session only. Discriminated by `action`; sensitive actions require fresh step-up proof.',
+      'Browser session only. Discriminated by `action`; sensitive actions require fresh step-up proof. `deleteKey` and `clear` are refused with 409 while stored encrypted runs may need the key; `deleteKey` accepts `force: true` to delete it anyway.',
     access: 'session',
     body: encryptionPostSchema,
     example: { action: 'generate', label: 'primary key' },
@@ -371,6 +371,7 @@ export const authOperations: ApiOperation[] = [
       401: { description: 'Session required or step-up failed' },
       403: { description: 'Step-up refusal' },
       404: { description: 'Key not found' },
+      409: { description: 'Stored encrypted runs may need the key: `{ error, backups: [{ configId, name, runs, latestRun }] }`' },
       429: { description: 'Rate limited step-up' },
     },
     mcp: { none: 'Age vault management needs a locked browser session with step-up.' },

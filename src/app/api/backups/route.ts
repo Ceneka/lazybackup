@@ -14,7 +14,7 @@ import {
 import { LinkedCopyValidationError } from '@/lib/backup/linked-copy';
 import { TransferKeyRequiredError } from '@/lib/backup/transfer-keys';
 import { attachLastValidation } from '@/lib/backup/validate';
-import { listLatestRunsByConfig } from '@/lib/backup/latest-run';
+import { listLastSuccessEndByConfig, listLatestRunsByConfig } from '@/lib/backup/latest-run';
 import { buildUpcomingEntry } from '@/lib/cron/next';
 import { isBackupOverdue } from '@/lib/cron/overdue';
 import { db } from '@/lib/db';
@@ -39,7 +39,11 @@ export async function GET() {
       }),
       getAppTimezone(),
     ]);
-    const latestRuns = await listLatestRunsByConfig(configs.map((c) => c.id));
+    const configIds = configs.map((c) => c.id);
+    const [latestRuns, lastSuccessEnds] = await Promise.all([
+      listLatestRunsByConfig(configIds),
+      listLastSuccessEndByConfig(configIds),
+    ]);
     const now = new Date();
 
     const nameById = new Map(configs.map((c) => [c.id, c.name]));
@@ -56,9 +60,14 @@ export async function GET() {
         const upcoming = buildUpcomingEntry(c, timeZone);
         const latestRun = latestRuns.get(c.id) ?? null;
         const isCopy = Boolean(c.copyOfConfigId);
-        // Same rule as the Status page; a run in progress is not overdue, and
-        // copies (triggered by their parent, no schedule of their own) never are.
-        const overdue = isBackupOverdue(c, latestRun, now, timeZone);
+        // Same rule as the Status page: no successful run since the schedule
+        // expected one, or a run that looks hung. Copies (triggered by their parent, no schedule of their own) never are.
+        const overdue = isBackupOverdue(
+          c,
+          { latestRun, lastSuccessEndedAt: lastSuccessEnds.get(c.id) ?? null },
+          now,
+          timeZone
+        );
         const childCopies = copiesByParent.get(c.id) ?? [];
         return {
           ...attachLastValidation(

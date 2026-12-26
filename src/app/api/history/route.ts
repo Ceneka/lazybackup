@@ -1,3 +1,4 @@
+import { isRunActive } from '@/lib/backup/run-control';
 import { historyBackupConfigWith } from '@/lib/api/history-query';
 import { parseHistoryListLimit, parseHistoryListOffset } from '@/lib/api/history-params';
 import { redactHistoryEntry } from '@/lib/api/redact';
@@ -141,6 +142,7 @@ export async function GET(request: NextRequest) {
         const deliveryError = deliveryErrorForHistoryRow(deliveryRow, deliveryState);
         return {
           ...redactHistoryEntry(row as unknown as Record<string, unknown>),
+          ...(row.status === 'running' ? { live: isRunActive(row.id) } : {}),
           artifactDamage: artifactDamageForRow(row),
           deliveryState,
           deliveryError,

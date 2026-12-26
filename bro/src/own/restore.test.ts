@@ -8,15 +8,14 @@ import * as tar from 'tar';
 import { OwnError } from './errors';
 import { sealFile } from './age';
 import { generateSecretKey, recipientFor } from './identity';
+import { createEntryNamer } from './entry-names';
 import { packFolder } from './pack';
 import {
-  caseCollisionName,
   checkTargetRoom,
   createLinks,
   extractArchive,
   plaintextOfParts,
   unsafeEntryReason,
-  unsafePath,
   type LinkEntry,
 } from './restore';
 import { makeSourceTree, tempDir, treeSnapshot } from './harness';
@@ -172,67 +171,114 @@ describe('uncompressed size bound', () => {
   });
 });
 
-describe('Windows names and paths', () => {
-  test('names Windows cannot store are refused on Windows', () => {
-    expect(unsafePath('CON.txt', 'win32')).toMatch(/reserved/);
-    expect(unsafePath('docs/aux', 'win32')).toMatch(/reserved/);
-    expect(unsafePath('NUL', 'win32')).toMatch(/reserved/);
-    expect(unsafePath('logs/COM1 .log', 'win32')).toMatch(/reserved/);
-    expect(unsafePath('lpt9.tar.gz', 'win32')).toMatch(/reserved/);
+describe('unusual names', () => {
+  const place = (name: string, platform: NodeJS.Platform) =>
+    createEntryNamer(platform).place(name, false).rel;
+
+  test('Windows gets a close, safe name for what it cannot store', () => {
+    expect(place('CON.txt', 'win32')).toBe('_CON.txt');
+    expect(place('docs/aux', 'win32')).toBe('docs/_aux');
+    expect(place('logs/COM1 .log', 'win32')).toBe('logs/_COM1 .log');
+    expect(place('C:stuff', 'win32')).toBe('C_stuff');
+    expect(place('file.txt:secret', 'win32')).toBe('file.txt_secret');
+    expect(place('a\\..\\..\\b', 'win32')).toBe('a_.._.._b');
+    expect(place('Icon\r', 'win32')).toBe('Icon_');
+    // Windows would read these as the parent folder.
+    expect(place('a/.. /b', 'win32')).toBe('a/.. _/b');
+    expect(place('...', 'win32')).toBe('..._');
+    expect(place('a/./b', 'win32')).toBe('a/b');
   });
 
-  test('segments that normalise to a parent folder are refused on Windows', () => {
-    expect(unsafePath('a/.. /b', 'win32')).toMatch(/parent/);
-    expect(unsafePath('a/...', 'win32')).toMatch(/parent/);
-    expect(unsafePath('.. .', 'win32')).toMatch(/parent/);
-    expect(unsafePath('a/./b', 'win32')).toBeNull();
+  test('ordinary names, and names Linux can store, are left alone', () => {
+    for (const name of ['console.txt', 'com10.txt', 'auxiliary.txt', '.hidden', 'a..b']) {
+      expect(place(name, 'win32')).toBe(name);
+    }
+    for (const name of ['CON.txt', 'file.txt:secret', 'Q: notes', 'a\\b', '\\lead', 'Icon\r', 'a\nb', 'x ', '..hidden']) {
+      expect(place(name, 'linux')).toBe(name);
+      expect(place(name, 'darwin')).toBe(name);
+    }
   });
 
-  test('drive letters, stream names and backslashes are refused on Windows', () => {
-    expect(unsafePath('C:stuff', 'win32')).toMatch(/absolute|drive/);
-    expect(unsafePath('file.txt:secret', 'win32')).toMatch(/stream/);
-    expect(unsafePath('a\\b', 'win32')).toMatch(/backslash/);
+  test('two names that become the same one do not overwrite each other', () => {
+    const namer = createEntryNamer('win32');
+    expect(namer.place('a_b', false)).toEqual({ rel: 'a_b', renamed: null });
+    expect(namer.place('a:b', false)).toEqual({ rel: 'a_b (2)', renamed: 'collision' });
+    expect(namer.place('a?b', false)).toEqual({ rel: 'a_b (3)', renamed: 'collision' });
+    expect(namer.locate('./a:b')).toBe('a_b (2)');
   });
 
-  test('control characters and NUL are refused on every system', () => {
-    expect(unsafePath('a\u0007b', 'linux')).toMatch(/control/);
-    expect(unsafePath('a\u0000b', 'win32')).toMatch(/control/);
+  test('a name that is too long here is shortened and keeps its extension', () => {
+    const long = `${'é'.repeat(200)}.txt`;
+    const rel = place(long, 'linux');
+    expect(Buffer.byteLength(rel)).toBeLessThanOrEqual(255);
+    expect(rel).toMatch(/~[0-9a-f]{8}\.txt$/);
+    expect(place(long, 'darwin')).toBe(long);
   });
 
-  test('the same names are fine on Linux, and harmless Windows-looking names are fine on Windows', () => {
-    expect(unsafePath('CON.txt', 'linux')).toBeNull();
-    expect(unsafePath('file.txt:secret', 'linux')).toBeNull();
-    expect(unsafePath('a\\b', 'linux')).toBeNull();
-    expect(unsafePath('docs/..hidden', 'linux')).toBeNull();
-    expect(unsafePath('console.txt', 'win32')).toBeNull();
-    expect(unsafePath('com10.txt', 'win32')).toBeNull();
-    expect(unsafePath('auxiliary.txt', 'win32')).toBeNull();
+  test('entries that try to leave the folder are still refused everywhere', () => {
+    expect(unsafeEntryReason('/etc/passwd', { type: 'File' })).toMatch(/absolute/);
+    expect(unsafeEntryReason('a/../../b', { type: 'File' })).toMatch(/parent/);
+    expect(unsafeEntryReason('a\u0000b', { type: 'File' })).toMatch(/invalid/);
+    // A backslash is part of the name here, so this link sits at the top and climbs out.
+    expect(unsafeEntryReason('a\\b', { type: 'SymbolicLink', linkpath: '../x' })).toMatch(/outside/);
   });
 
-  test('entry checks apply the Windows rules only on Windows', () => {
-    expect(unsafeEntryReason('./CON', { type: 'File' }, 'win32')).toMatch(/reserved/);
-    expect(unsafeEntryReason('./CON', { type: 'File' }, 'linux')).toBeNull();
+  const odd = ['Icon\r', 'Q: notes.txt', 'line\nbreak.txt', '\\server.txt', 'a\\..\\b.txt'];
+  const posixTest = process.platform === 'win32' ? test.skip : test;
+
+  posixTest('one odd name does not block the restore: everything comes back', async () => {
+    const src = await scratch('lazybro-odd-src-');
+    for (const name of [...odd, 'plain.txt']) await fs.writeFile(path.join(src, name), `body of ${name}`);
+    await fs.mkdir(path.join(src, 'D: drive'));
+    await fs.writeFile(path.join(src, 'D: drive', 'in.txt'), 'inside');
+    const dest = await scratch('lazybro-odd-dest-');
+    const warnings: string[] = [];
+    await extractArchive(chunked(await packedBytes(src)), dest, quiet(process.platform, warnings));
+    // The tar reader splits on `\`, so only the name holding `\..\` is changed.
+    const expected = [...odd.slice(0, 4), 'a_.._b.txt', 'plain.txt', 'D: drive'];
+    expect((await fs.readdir(dest)).sort()).toEqual(expected.sort());
+    expect(await fs.readFile(path.join(dest, 'Icon\r'), 'utf8')).toBe('body of Icon\r');
+    expect(await fs.readFile(path.join(dest, 'a_.._b.txt'), 'utf8')).toBe('body of a\\..\\b.txt');
+    expect(await fs.readFile(path.join(dest, 'D: drive', 'in.txt'), 'utf8')).toBe('inside');
+    expect(warnings).toHaveLength(1);
+  });
+
+  posixTest('the same backup restores on Windows under names it can store', async () => {
+    const src = await scratch('lazybro-odd-src-');
+    for (const name of [...odd, 'CON.txt', 'plain.txt']) await fs.writeFile(path.join(src, name), `body of ${name}`);
+    await fs.symlink('./CON.txt', path.join(src, 'link'));
+    const dest = await scratch('lazybro-odd-dest-');
+    const warnings: string[] = [];
+    const links = await extractArchive(chunked(await packedBytes(src)), dest, quiet('win32', warnings));
+    const names = (await fs.readdir(dest)).sort();
+    expect(names).toEqual(['Icon_', 'Q_ notes.txt', '_CON.txt', '_server.txt', 'a_.._b.txt', 'line_break.txt', 'plain.txt'].sort());
+    expect(links).toEqual([{ rel: 'link', target: './_CON.txt' }]);
+    expect(warnings).toHaveLength(6);
+    // Control characters never reach the page or a terminal.
+    expect(warnings.join('')).not.toMatch(/[\r\n]/);
   });
 });
 
 describe('case-insensitive collisions', () => {
   test('a name that differs only by case is renamed on Windows and macOS', () => {
-    const seen = new Map<string, string>();
-    expect(caseCollisionName(seen, './Readme.txt', false, 'win32')).toBeNull();
-    expect(caseCollisionName(seen, './README.txt', false, 'win32')).toBe('./README.txt (2)');
-    expect(caseCollisionName(seen, 'readme.TXT', false, 'darwin')).toBe('readme.TXT (3)');
+    for (const platform of ['win32', 'darwin'] as const) {
+      const namer = createEntryNamer(platform);
+      expect(namer.place('./Readme.txt', false).rel).toBe('Readme.txt');
+      expect(namer.place('./README.txt', false).rel).toBe('README.txt (2)');
+      expect(namer.place('readme.TXT', false).rel).toBe('readme.TXT (3)');
+    }
   });
 
   test('the name is left alone on Linux, where both files can exist', () => {
-    const seen = new Map<string, string>();
-    expect(caseCollisionName(seen, 'Readme.txt', false, 'linux')).toBeNull();
-    expect(caseCollisionName(seen, 'README.txt', false, 'linux')).toBeNull();
+    const namer = createEntryNamer('linux');
+    expect(namer.place('Readme.txt', false).renamed).toBeNull();
+    expect(namer.place('README.txt', false).renamed).toBeNull();
   });
 
   test('folders that differ only by case merge and are not renamed', () => {
-    const seen = new Map<string, string>();
-    expect(caseCollisionName(seen, 'Photos/', true, 'win32')).toBeNull();
-    expect(caseCollisionName(seen, 'photos/', true, 'win32')).toBeNull();
+    const namer = createEntryNamer('win32');
+    expect(namer.place('Photos/', true).renamed).toBeNull();
+    expect(namer.place('photos/', true).renamed).toBeNull();
   });
 
   test('extracting two names that differ only by case keeps both, renaming the later one', async () => {

@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, mock, test } from 'bun:test';
 import { createClient } from '@libsql/client';
+import { eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/libsql';
 import * as dbSchema from '@/lib/db/schema';
 import { Database } from 'bun:sqlite';
@@ -42,6 +43,8 @@ const { CHUNK_STORE_DIR, parseChunkManifest } = await import(
 );
 const { buildRestoreSnapshot } = await import('./restore-snapshot');
 const { landDedupArtifact } = await import('./dedup-landing');
+const { acceptingChangedArtifact } = await import('./changed-artifact');
+const { isChangedArtifactMessage } = await import('./changed-artifact-text');
 const {
   executeBackup,
   executeLinkedCopy,
@@ -756,6 +759,63 @@ describe('dedup hardening (A4/B2/B3/B6/B7)', () => {
     expect((s3Error as Error).message).toMatch(/normalized destination path/i);
   });
 
+  test('a later run of a non-versioned backup can be restored from an older record', async () => {
+    const pair = await generateAgeKeyPair();
+    await db.insert(ageKeys).values({
+      id: 'changed-key',
+      label: 'changed',
+      identity: pair.identity,
+      recipient: pair.recipient,
+      status: 'active',
+    });
+    try {
+      for (const dedup of [true, false]) {
+        const name = `changed-${dedup ? 'dedup' : 'age'}`;
+        const sourceDir = path.join(root, `${name}-src`);
+        await fs.mkdir(sourceDir, { recursive: true });
+        await fs.writeFile(path.join(sourceDir, 'a.txt'), 'old');
+        const config = baseConfig({
+          id: name,
+          name,
+          sourcePath: sourceDir,
+          destinationPath: path.join(storageRoot, name),
+          enableDedup: dedup,
+          enableEncryption: true,
+        });
+        const older = await runBackup(config, `${name}-1`);
+        await fs.writeFile(path.join(sourceDir, 'a.txt'), 'new');
+        const newer = await runBackup(config, `${name}-2`);
+        expect(newer.artifactPath).toBe(older.artifactPath);
+        // What a recovered instance has: only the older record.
+        await db
+          .update(backupHistory)
+          .set({ artifactSha256: older.artifactSha256 })
+          .where(eq(backupHistory.id, newer.id));
+
+        const target = path.join(root, `${name}-restore`);
+        const restore = () =>
+          restorePathBackup(newer.id, { confirm: true, targetPath: target, allowRetarget: true });
+        const error = await restore().catch((err: unknown) => err as Error);
+        expect(isChangedArtifactMessage((error as Error).message)).toBe(true);
+        await expect(fs.access(target)).rejects.toThrow();
+
+        const { log } = await acceptingChangedArtifact(true, undefined, restore);
+        expect(log.match(/it was used because the request accepted/g)).toHaveLength(1);
+        expect(await fs.readFile(path.join(target, 'a.txt'), 'utf8')).toBe('new');
+
+        // Damage is refused although the caller accepts a changed file.
+        const damagedFile = newer.artifactPath!;
+        const bytes = await fs.readFile(damagedFile);
+        await fs.writeFile(damagedFile, bytes.subarray(0, bytes.length - 40));
+        await expect(acceptingChangedArtifact(true, undefined, restore)).rejects.toThrow(
+          'could not be verified'
+        );
+      }
+    } finally {
+      await db.delete(ageKeys).where(eq(ageKeys.id, 'changed-key'));
+    }
+  }, 30_000);
+
   test('A4 local dedup restore checks manifest sha before parsing JSON', async () => {
     const badPath = path.join(root, 'bad-restore.chunks.json');
     await fs.writeFile(badPath, '{not json');
@@ -1038,7 +1098,6 @@ describe('full-tar fallback (step 3a)', () => {
       expectedSha256: landed.manifestSha256,
     });
     try {
-      expect(path.basename(tree.treePath)).toBe('app.db');
       expect((await fs.stat(tree.treePath)).isFile()).toBe(true);
       expect((await fs.readFile(tree.treePath)).equals(content)).toBe(true);
     } finally {
