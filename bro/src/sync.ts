@@ -24,6 +24,8 @@ import { BRO_OBJECT_HARD_CAP_BYTES, streamResponseToFile } from './stream';
 import { safeRemoteFetch, type RemoteRequestInit } from './remote';
 
 export const PEER_CONTROL_JSON_LIMIT = 4 * 1024 * 1024;
+/** Hosts that do not page the work list yet can send up to 20 000 objects at once. */
+export const PEER_WORK_JSON_LIMIT = 32 * 1024 * 1024;
 const CONTROL_TIMEOUT_MS = 30_000;
 export const OBJECT_CHECK_BUDGET_MS = 60_000;
 export const OBJECT_CHECK_BATCH_MAX = 100;
@@ -715,7 +717,7 @@ async function runSyncPass(cfg: BroConfig, options?: SyncPassOptions): Promise<S
       return getSyncStatus(cfg);
     }
 
-    const work = (await readCappedJson(workRes, PEER_CONTROL_JSON_LIMIT)) as {
+    const work = (await readCappedJson(workRes, PEER_WORK_JSON_LIMIT)) as {
       pulls: Array<{ key: string; size: number }>;
       recalls: Array<{ id: string; objectKey: string }>;
       deletes?: Array<{ key: string }>;

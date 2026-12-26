@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, lt } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, lt } from 'drizzle-orm';
 import fs from 'fs/promises';
 import { nanoid } from 'nanoid';
 import path from 'path';
@@ -277,6 +277,7 @@ export async function listOpenRecallsForPeer(
       eq(peerRecalls.peerId, peerId),
       inArray(peerRecalls.status, ['pending', 'uploading'])
     ),
+    orderBy: [asc(peerRecalls.createdAt)],
   });
   return rows.map((r) => ({ id: r.id, objectKey: r.objectKey }));
 }

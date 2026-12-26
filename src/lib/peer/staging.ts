@@ -55,6 +55,11 @@ export function peerStagingTempPath(peerId: string, _objectKey: string): string 
   );
 }
 
+function ignoreMissing(error: unknown): null {
+  if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+  throw error;
+}
+
 async function dirSize(dir: string): Promise<number> {
   let total = 0;
   let entries: Dirent[];
@@ -68,8 +73,8 @@ async function dirSize(dir: string): Promise<number> {
     if (entry.isDirectory()) {
       total += await dirSize(full);
     } else if (entry.isFile()) {
-      const st = await fs.stat(full);
-      total += st.size;
+      // An ACK or a delete can remove it while we walk.
+      total += (await fs.stat(full).catch(ignoreMissing))?.size ?? 0;
     }
   }
   return total;
@@ -221,7 +226,8 @@ export async function listStagedObjects(
       if (entry.isDirectory()) {
         await walk(full, key);
       } else if (entry.isFile()) {
-        const st = await fs.stat(full);
+        const st = await fs.stat(full).catch(ignoreMissing);
+        if (!st) continue;
         out.push({ key, size: st.size, mtime: st.mtime.toISOString() });
       }
     }

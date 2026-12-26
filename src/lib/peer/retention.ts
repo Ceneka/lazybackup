@@ -1,4 +1,4 @@
-import { and, eq, ne } from 'drizzle-orm';
+import { and, asc, eq, ne } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { db } from '@/lib/db';
 import { backupHistory, peerDeletes, peers } from '@/lib/db/schema';
@@ -118,6 +118,8 @@ function mergeCandidates(
 export async function listPendingDeleteKeys(peerId: string): Promise<string[]> {
   const rows = await db.query.peerDeletes.findMany({
     where: and(eq(peerDeletes.peerId, peerId), eq(peerDeletes.status, 'pending')),
+    columns: { objectKey: true },
+    orderBy: [asc(peerDeletes.createdAt)],
   });
   return rows.map((row) => row.objectKey);
 }

@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { PEER_INVENTORY_JSON_LIMIT } from '@/lib/net/capped-json';
 import { NextRequest } from 'next/server';
 // Snapshot before mocking: Bun patches a mocked module's namespace in place,
 // so restoring the imported namespace would keep the mock for later files.
@@ -120,8 +121,14 @@ describe('peer agent inventory route', () => {
     expect(reported).toEqual([]);
   });
 
-  test('rejects a body over the 4 MiB cap', async () => {
-    const huge = 'x'.repeat(4 * 1024 * 1024 + 1);
+  test('accepts the largest report a friend can hold (over 4 MiB)', async () => {
+    const objects = Array.from({ length: 20_000 }, (_, n) => ({ key: `${'x'.repeat(300)}/${n}`, size: 1, mtime: 0 }));
+    const res = await POST(request(JSON.stringify({ objects })));
+    expect(res.status).toBe(200);
+  });
+
+  test('rejects a body over the cap', async () => {
+    const huge = 'x'.repeat(PEER_INVENTORY_JSON_LIMIT + 1);
     const res = await POST(request(`{"objects":[],"pad":"${huge}"}`));
     expect(res.status).toBe(413);
     expect(reported).toEqual([]);
