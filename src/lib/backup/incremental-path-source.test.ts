@@ -268,7 +268,7 @@ describe('local path source adapter', () => {
 
 describe('live sources', () => {
   const HAS_GNU =
-    /GNU/.test(Bun.spawnSync(['sh', '-c', 'find --version; tar --version'], { stderr: 'ignore' }).stdout.toString()) &&
+    /GNU find/.test(Bun.spawnSync(['sh', '-c', 'find --version'], { stderr: 'ignore' }).stdout.toString()) &&
     /GNU tar/.test(Bun.spawnSync(['tar', '--version'], { stderr: 'ignore' }).stdout.toString());
   /** Runs the adapter's real command in a local shell. */
   const localRunner = async (options: {
