@@ -164,8 +164,8 @@ export class VolumeConflictSink extends Writable {
     this.count += 1;
     if (this.shown.length < MAX_SHOWN) {
       const what = this.listingDirs
-        ? 'a folder in the volume, not in the backup'
-        : 'a folder in the backup, not in the volume';
+        ? 'a folder in the volume, a file or link in the backup'
+        : 'a file or link in the volume, a folder in the backup';
       this.shown.push(`${JSON.stringify(name.toString('utf8'))} (${what})`);
     }
   }

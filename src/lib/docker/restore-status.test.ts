@@ -203,8 +203,8 @@ describe('restoreDockerVolumeLocal: existing volume (TAR-13)', () => {
     expect(result).toBeInstanceOf(DockerVolumeArchiveError);
     const message = (result as Error).message;
     expect(message).toContain('2 path(s)');
-    expect(message).toContain('"cache" (a folder in the volume, not in the backup)');
-    expect(message).toContain('"implied" (a folder in the backup, not in the volume)');
+    expect(message).toContain('"cache" (a folder in the volume, a file or link in the backup)');
+    expect(message).toContain('"implied" (a file or link in the volume, a folder in the backup)');
     expect(message).toContain('Nothing was changed');
     expect(spawned).toEqual(['list']);
   });
