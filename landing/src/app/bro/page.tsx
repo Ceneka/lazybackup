@@ -93,7 +93,7 @@ const recovery = [
   },
   {
     title: "Fresh install → /recover",
-    body: "Start a new LazyBackup at the same address, open /recover, paste the kit and the passphrase. It pulls the archive from your friend and restores it on the next restart: configs, keys, history.",
+    body: "Start a new LazyBackup at the same address, open /recover, paste the kit and the passphrase. It pulls the archive from your friend and restores it on the next restart: configs, keys, history. Schedules stay paused until you press Resume schedules; backups newer than the recovered records restore after you confirm.",
   },
 ] as const;
 
@@ -120,11 +120,11 @@ const polite = [
   },
   {
     title: "Retention presets",
-    body: "Keep 1 week, 2 weeks, 1 month or 3 months. The number of versions follows the backup's schedule.",
+    body: "Keep 1 week, 2 weeks, 1 month or 3 months. The number of versions follows the backup's schedule; the last version your friend holds stays until a newer one arrives.",
   },
   {
     title: "Confirmed, not assumed",
-    body: "A run only counts as offsite once your friend's side reports the file arrived and its SHA-256 matches. Until then History says waiting, not done.",
+    body: "A run only counts as offsite once your friend's side reports every object it needs arrived and its SHA-256 matches. Until then History says waiting, not done. After a disconnect or new pairing, nothing is reused until their app lists what it still has.",
   },
   {
     title: "A 7-day goodbye",

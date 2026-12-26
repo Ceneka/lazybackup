@@ -24,6 +24,121 @@ export type BlogPost = {
 
 export const posts: BlogPost[] = [
   {
+    slug: "lazybackup-0-11-0-data-safety",
+    title: "LazyBackup 0.11.0: fail loudly, never lose the good copy",
+    description:
+      "0.11.0 fixes about 85 problems found in an audit of backups, retention and restores. Empty sources stop the run, retention only counts complete versions, alerts are resent, and a recovered instance starts paused.",
+    date: "2026-12-26",
+    dateLabel: "Dec 26, 2026",
+    readingMinutes: 5,
+    tags: ["release", "restore", "retention"],
+    cover: {
+      src: "/screenshots/dashboard.png",
+      alt: "LazyBackup dashboard with recent runs, storage and backups that need attention",
+    },
+    body: [
+      {
+        type: "p",
+        text: "The worst backup failure is the one that looks fine. A disk was not mounted, the run copied an empty folder, and a week later retention had replaced every good version with nothing. For 0.11.0 we went through LazyBackup looking for every way that could happen, or a restore could fail. We found about 85 problems and fixed them.",
+      },
+      {
+        type: "callout",
+        text: "Upgrading is recommended for everyone. Some backups that used to pass can now fail, because the old result was wrong. The list is at the end of this post.",
+      },
+      {
+        type: "h2",
+        text: "An empty source stops the run",
+      },
+      {
+        type: "p",
+        text: "If a folder, S3 prefix or Docker volume has no files to back up and an earlier run had some, the run fails and alerts before it touches the destination. Your last good copy stays where it is. A source that has always been empty keeps running with a warning, and Allow empty source turns the check off for one backup. LazyBro protects your friend's own folders the same way.",
+      },
+      {
+        type: "h2",
+        text: "Retention only removes what it should",
+      },
+      {
+        type: "ul",
+        items: [
+          "Only completed versions count. Folders left by failed runs no longer push good versions out, and they are cleaned up.",
+          "Delete files removed at the source keeps older versions, archives and deduplicated data that live in the same folder, and names them in the run log.",
+          "On Bro Space, the last version your friend really holds stays until a newer one arrives.",
+          "A new archive lands under a temporary name, is verified, and only then replaces the previous one. A full disk or a cut connection leaves the old archive intact.",
+        ],
+      },
+      {
+        type: "h2",
+        text: "Restores that finish or tell you what happened",
+      },
+      {
+        type: "p",
+        text: "PostgreSQL restores now commit only after the whole dump was read, so an interrupted restore leaves the database as it was. MySQL and MariaDB cannot undo a load that stops halfway, so the dump is checked completely before the first statement, and an error says whether the target is unchanged or partly restored. Archives with backslashes in names, unusual links or read-only folders restore correctly, and files you deleted at the source no longer come back from a plain S3 folder.",
+      },
+      {
+        type: "h2",
+        text: "Alerts that arrive",
+      },
+      {
+        type: "p",
+        text: "An outage often breaks the backup and the webhook together. Failure alerts are now stored and sent again for up to 3 days, also after a restart. Runs interrupted by a restart alert or retry, and a run that seems stuck is reported once. If LazyBackup itself cannot start, the health check fails and the webhook receives instance.startup_failed.",
+      },
+      {
+        type: "h2",
+        text: "Recovering LazyBackup without a fight",
+      },
+      {
+        type: "p",
+        text: "After you restore LazyBackup from its own backup, the original may still be running, and two copies with the same schedules delete each other's files. A recovered instance now starts with its schedules paused. You can restore and download right away, and press Resume schedules when the original is off for good.",
+      },
+      {
+        type: "h2",
+        text: "A documented API and a bigger MCP server",
+      },
+      {
+        type: "p",
+        text: "Every endpoint now has a reference page, and your instance serves an OpenAPI spec at /api/openapi.json. Agents connected over MCP can manage S3 profiles, Git repositories and SSH keys, follow restores and restore tests, and read storage and statistics. One fix matters if an agent has edited your backups: update_backup used to reset the settings the agent left out, such as encryption or retention. Check that those are still set the way you want.",
+      },
+      {
+        type: "h2",
+        text: "A calmer interface",
+      },
+      {
+        type: "p",
+        text: "Every screen was reworked for phone and desktop: shorter pages, bigger tap targets, one line per run in History, a Save bar that is always visible in the backup form, and smaller cards in Settings.",
+      },
+      {
+        type: "img",
+        src: "/screenshots/backup-form.png",
+        alt: "Backup form with titled From and To sections and a Save bar at the bottom",
+        caption: "The backup form, with titled sections and the Save bar always in view.",
+      },
+      {
+        type: "h2",
+        text: "Check these after upgrading",
+      },
+      {
+        type: "ul",
+        items: [
+          "Exclude patterns mean the same as in rsync everywhere. Docker volume excludes such as /cache or cache/ now take effect.",
+          "A folder backup to S3 fails at the end, after uploading everything else, when a file cannot be stored. The log lists the files.",
+          "Archive backups without versioning need room for the old and the new archive during a run.",
+          "Unchanged archives on S3 are uploaded once more on the first run.",
+          "If you use your own docker-compose.yml, raise the health check's start_period to 10m so a long upgrade is not reported as a failure.",
+        ],
+      },
+      {
+        type: "code",
+        lang: "bash",
+        code: `docker compose pull && docker compose up -d`,
+      },
+      {
+        type: "link",
+        href: "/changelog#0-11-0",
+        text: "Full 0.11.0 changelog →",
+      },
+    ],
+  },
+  {
     slug: "test-docker-backup-restore",
     title: "How to test that your Docker backups actually restore",
     description:
@@ -559,7 +674,7 @@ GET  /api/verifications/<verifyId>`,
           "On the running instance, open Settings → Bro Space and choose Recovery kit. It needs an app password or passkey set on the instance, and a signed-in session.",
           "Copy the lbrk1. code. It is secret, so store it somewhere safe.",
           "Install LazyBackup fresh. Open /recover, paste the kit, and wait for the list of stored backups to arrive from the friend.",
-          "Choose the instance archive, enter its passphrase, and restart the instance. The restore runs on the next start.",
+          "Choose the instance archive, enter its passphrase, and restart the instance. The restore runs on the next start, and schedules stay paused until you press Resume schedules.",
         ],
       },
       {
@@ -577,7 +692,7 @@ GET  /api/verifications/<verifyId>`,
       {
         type: "ul",
         items: [
-          "Versioned folder backups to a local or SSH destination hard-link files that did not change since the previous version. The run log says “Incremental: unchanged files hard-linked from …”. Thirty versions cost about one copy plus the changes, and storage totals count shared files once. Encrypted, S3 and scp-only backups without deduplicated storage still keep full archive copies.",
+          "Versioned folder backups to a local or SSH destination hard-link files that did not change since the previous version. The run log says “Incremental: unchanged files hard-linked from …”. Thirty versions cost about one copy plus the changes, and storage totals count shared files once. Encrypted and S3 backups without deduplicated storage, and folder copies to servers without rsync, still keep full copies.",
           "Bro and S3 backups without file retention skip the upload when the archive is identical to the last delivered one; versioned Bro and S3 runs reuse the previous version's object instead of filling a new folder. The run records 0 bytes transferred and “upload skipped”. The bytes are still re-sent at least once a week, so a remote copy that went missing is repaired.",
         ],
       },
@@ -1094,7 +1209,7 @@ Land:  age ciphertext → local mailbox staging → peer pull → ack`,
       },
       {
         type: "p",
-        text: "If the object is still in staging, restore can use it immediately. After the bro has pulled it, restore may wait for a recall: LazyBackup asks the peer to upload the blob back. Waiting for Bro is a soft 202—not a critical failure. Keep LazyBro running so recalls can finish. Mailbox destinations honor the same version-count and age-based file retention as S3: LazyBackup advertises deletes; LazyBro unlinks and acks. Open recalls are not deleted until they finish.",
+        text: "If the object is still in staging, restore can use it immediately. After the bro has pulled it, restore may wait for a recall: LazyBackup asks the peer to upload the blob back. Waiting for Bro is a soft 202—not a critical failure. Keep LazyBro running so recalls can finish. Mailbox destinations honor the same version-count and age-based file retention as S3: LazyBackup advertises deletes; LazyBro unlinks and acks. The last version your friend holds is kept until a newer one arrives. Open recalls are not deleted until they finish.",
       },
       {
         type: "h2",
@@ -1293,7 +1408,7 @@ If anything failed in the last day, summarize the error from history.`,
       {
         type: "ul",
         items: [
-          "Paths — rsync/scp between filesystems or object prefixes",
+          "Paths — rsync (or a tar stream over SSH) between filesystems, or object prefixes",
           "Docker volumes — pack a named volume on a source server (or this host, with the Docker CLI available) to .tar.gz, streamed over SSH",
           "Databases — Postgres / MySQL / MariaDB / SQLite logical dumps to .sql.gz or .sqlite.gz",
           "Bro Space — land age-encrypted blobs on a friend’s LazyBro or another LazyBackup (mailbox sync)",
@@ -1554,7 +1669,7 @@ Out:   something like app_2026-08-11_….sql.gz`,
       {
         type: "ul",
         items: [
-          "{{event}} — backup.failed, backup.overdue, backup.verify_failed, backup.restore_test_failed or restore.failed",
+          "{{event}} — backup.failed, backup.overdue, backup.verify_failed, backup.restore_test_failed, restore.failed or instance.startup_failed",
           "{{title}} — short event label, e.g. Backup failed or Restore failed",
           "{{backupName}} — job name (may be empty)",
           "{{configId}} / {{historyId}} — IDs for deep links or log correlation (for verifications and restore tests, historyId carries the verify id)",

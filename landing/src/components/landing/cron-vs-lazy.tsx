@@ -7,11 +7,11 @@ const questions = [
   },
   {
     q: "Did it copy anything?",
-    a: "Each run keeps its size, file count, duration, and full log. A 20-byte dump is easy to spot.",
+    a: "Each run keeps its size, file count, duration, and full log. A 20-byte dump is easy to spot. A folder, S3 or volume source that is suddenly empty fails the run before anything at the destination is touched.",
   },
   {
     q: "Who finds out when it breaks?",
-    a: "A failure webhook to Discord, ntfy, Slack, Telegram, Gotify, or Uptime Kuma, with the real error.",
+    a: "A failure webhook to Discord, ntfy, Slack, Telegram, Gotify, or Uptime Kuma, with the real error. Alerts that cannot be sent are retried for up to 3 days, and a failed startup alerts too.",
   },
   {
     q: "Can you get it back?",

@@ -36,17 +36,17 @@ const vsRsyncRows = [
   {
     topic: "From → To",
     rsync: "You invent paths, wrappers, and which host initiates the push/pull.",
-    lazy: "Local, SSH server, or S3 on either side—including server→server (ephemeral SSH or host relay).",
+    lazy: "Local, SSH server, or S3 on either side, including server→server (ephemeral SSH or host relay). Git remotes as source, a Bro Space friend as destination.",
   },
   {
     topic: "Docker volumes",
     rsync: "Mount paths by hand; named volumes need extra docker run / alpine glue.",
-    lazy: "sourceType=docker_volume packs a named volume to .tar.gz on the source server (or this host, with the Docker CLI) and streams it over SSH—no temp archive on the source.",
+    lazy: "sourceType=docker_volume packs a named volume to .tar.gz on the source server (or this host, with the Docker CLI) and streams it over SSH—no temp archive on the source. A missing volume fails before packing, and so does an empty volume after earlier runs had files unless Allow empty source is on.",
   },
   {
     topic: "Databases",
     rsync: "Separate pg_dump/mysqldump scripts, credentials, and cron.",
-    lazy: "Postgres / MySQL / MariaDB → .sql.gz; SQLite → .sqlite.gz (native client or docker exec + inspect hints).",
+    lazy: "Postgres / MySQL / MariaDB → .sql.gz; SQLite → .sqlite.gz (native client or docker exec + inspect hints). A PostgreSQL restore commits only after the whole dump was read; MySQL/MariaDB dumps are checked before anything is loaded.",
   },
   {
     topic: "S3 / peers",
@@ -61,7 +61,7 @@ const vsRsyncRows = [
   {
     topic: "Agents / API",
     rsync: "Shell only.",
-    lazy: "Streamable HTTP MCP at /mcp + Bearer API tokens with Read only / Read & write / shell access levels; validate_backup and get_status.",
+    lazy: "Streamable HTTP MCP at /mcp + Bearer API tokens with Read only / Read & write / shell access levels. API reference in docs and an OpenAPI spec at GET /api/openapi.json; MCP manages backups, servers, S3 profiles, Git repos, SSH keys, restores, storage and statistics.",
   },
   {
     topic: "Offsite at a friend’s place",
@@ -71,7 +71,7 @@ const vsRsyncRows = [
   {
     topic: "Recovering the backup tool",
     rsync: "Your cron lines and scripts are the recovery plan; you back them up yourself.",
-    lazy: "Instance archive (SQLite, age vault, DB-stored SSH key rows) behind a passphrase, optionally kept at a Bro friend. A recovery kit (lbrk1.) restores it on a fresh install via /recover. Keys that exist only as files on disk are not in the archive.",
+    lazy: "Instance archive (SQLite, age vault, DB-stored SSH key rows) behind a passphrase, optionally kept at a Bro friend. A recovery kit (lbrk1.) restores it on a fresh install via /recover; schedules start paused until you press Resume schedules, and backups newer than the recovered records restore after you confirm. Keys that exist only as files on disk are not in the archive.",
   },
   {
     topic: "Incremental and versioned storage",
@@ -81,7 +81,7 @@ const vsRsyncRows = [
   {
     topic: "Proving it restores",
     rsync: "You try a restore by hand, or find out when you actually need the files.",
-    lazy: "Restore tests load the latest run into a throwaway container or temp folder, by hand or on a schedule, check it and clean up.",
+    lazy: "Restore tests load the latest run into a throwaway container or temp folder, by hand or on a schedule, check it and clean up. A database dump fails the test when objects recorded at backup are missing.",
   },
   {
     topic: "Getting one file back",
@@ -175,7 +175,7 @@ const wedge = [
   },
   {
     title: "MCP for agents",
-    desc: "Point Cursor/Claude at /mcp with a Bearer token. Read only / Read & write / shell access levels; validate_backup, verify_backup, test_restore, get_status and selective restore. Destructive tools require confirm=true.",
+    desc: "Point Cursor/Claude at /mcp with a Bearer token. Read only / Read & write / shell access levels. Manage backups, servers, S3 profiles, Git repos and SSH keys, follow restores and restore tests, read storage, stats and settings, and use get_backup_schema. Destructive tools require confirm=true.",
     Icon: IconMcp,
   },
   {
@@ -206,7 +206,8 @@ export default function ComparePage() {
             </strong>{" "}
             for From→To transfers across SSH boxes, Docker volumes, database
             dumps, Git, S3, and MCP, with its own streaming deduplicated
-            storage. Plain folder jobs still use rsync/scp under the hood.
+            storage. Plain folder jobs still use rsync, or a tar stream over SSH
+            to a server without rsync, under the hood.
           </p>
           <div className="mt-8 flex flex-wrap gap-3">
             <Link

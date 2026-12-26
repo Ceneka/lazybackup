@@ -4,29 +4,29 @@ import Image from "next/image";
 const pins = [
   {
     n: 1,
-    x: 43.5,
-    y: 30.9,
+    x: 36.5,
+    y: 72.6,
     title: "When it last worked",
     desc: "Last successful backup by name, plus an Overdue count when a schedule should have fired and didn't.",
   },
   {
     n: 2,
-    x: 55,
-    y: 37.8,
+    x: 24,
+    y: 33.5,
     title: "What needs you",
     desc: "Overdue or failing backups are listed by name, not buried in a log.",
   },
   {
     n: 3,
-    x: 25,
-    y: 45.8,
+    x: 17.5,
+    y: 44.2,
     title: "Honest success rate",
     desc: "Counts finished runs only. Five failures out of 130 never rounds up to 100%.",
   },
   {
     n: 4,
-    x: 27.5,
-    y: 93,
+    x: 30.5,
+    y: 82.2,
     title: "The actual error",
     desc: "The last failure keeps its real message, here an SSH timeout, and how many runs succeeded since.",
   },
@@ -67,7 +67,7 @@ export function DashboardShowcase() {
               <div className="relative aspect-[1440/900]">
                 <Image
                   src="/screenshots/dashboard.png"
-                  alt="LazyBackup dashboard: last success with an Overdue badge, a Needs attention box naming the Redis backup, a 96% success rate of finished runs, a 30-day chart, storage totals, and the last failure with its SSH timeout error."
+                  alt="LazyBackup dashboard: last success with an Overdue badge, a Needs attention box naming the Nginx and Redis backups, a 96% success rate of finished runs, a 30-day chart, storage totals, and the last failure with its SSH timeout error."
                   fill
                   sizes="(max-width: 1024px) 100vw, 900px"
                   className="object-cover object-top"

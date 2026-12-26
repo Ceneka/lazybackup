@@ -14,7 +14,7 @@ import { LATEST_VERSION } from "@/lib/version";
 export const metadata: Metadata = {
   title: "Features",
   description:
-    "Technical reference for LazyBackup: agentless From→To endpoints, streaming deduplicated storage, restore tests, Browse files and selective restore, verify and repair, linked copies, verified archives, file metadata preservation, age vault, Bro Space, MCP.",
+    "Technical reference for LazyBackup: agentless From→To endpoints, streaming deduplicated storage, restore tests, Browse files and selective restore, verify and repair, linked copies, verified archives, file metadata preservation, age vault, Bro Space, API reference and OpenAPI spec, MCP.",
   alternates: {
     canonical: "/features",
   },
@@ -54,7 +54,7 @@ export default function FeaturesPage() {
             page over marketing blurbs when wiring backups, health checks,
             restores, restore tests, Browse files and selective restore,
             deduplicated storage verification and repair, validation, webhooks,
-            encryption, metadata preservation, or MCP.
+            encryption, metadata preservation, the API and OpenAPI spec, or MCP.
           </p>
           <p className="mt-3 max-w-2xl text-sm text-slate-500">
             Version {LATEST_VERSION} adds {lazybackupHighlights.summary}.

@@ -52,6 +52,7 @@ Root directory = `landing` still has the parent repo on disk.)
 - `/changelog` — user-facing release notes (from repo `CHANGELOG.md`)
 - `/blog` — guides and product notes
 - `/blog/test-docker-backup-restore` — how to test that volume, Postgres, MySQL and folder backups restore (manual steps, script, LazyBackup)
+- `/blog/lazybackup-0-11-0-data-safety` — v0.11.0 empty-source protection, safer retention and restores, resent alerts
 - `/blog/lazybackup-0-10-0-restore-tests` — v0.10.0 restore tests, Browse files, verify/repair and metadata preservation
 - `/blog/lazybackup-0-5-0-bro-recovery` — v0.5.0 Bro Space recovery kit, incremental storage, guest controls
 - `/blog/lazybackup-0-3-0-ui-ux` — v0.3.0 UI/UX release (health, restores, settings)
@@ -119,8 +120,8 @@ build is missing. On machines without the browser's system libraries
 instead. `SHOTS=dashboard,history` captures only those files while
 iterating. The Bro shots (`bro-space`, `bro-invite-wizard`,
 `bro-recovery-kit`, `bro-retention`) and `history-incremental` need the seed's
-Bro friend and versioned runs; `bro-retention` is 984×2060 so both the To panel
-and the retention presets fit. Stop the dev server when done; the disposable DB and storage path keep
+Bro friend and versioned runs; `bro-retention` is 984×1920 and scrolls to
+the Versions and cleanup section with the restore-point presets. Stop the dev server when done; the disposable DB and storage path keep
 `data.db` and the repo `backups/` untouched. The seed only writes demo placeholder
 files when `BACKUP_STORAGE_PATH` is set, and cleans only its own marked fixture
 directories on re-runs. Those fixtures include a versioned WordPress folder tree

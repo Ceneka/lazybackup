@@ -75,7 +75,7 @@ const broPoints = [
   },
   {
     title: "Survive losing your server",
-    desc: "Make a recovery kit. On a fresh install, /recover fetches your instance backup from the friend and restores it.",
+    desc: "Make a recovery kit. On a fresh install, /recover fetches your instance backup from the friend and restores it. Schedules start paused until you press Resume schedules.",
   },
 ] as const;
 
@@ -145,8 +145,9 @@ export default function Home() {
               A self-hosted panel that copies files, Docker volumes, databases,
               and Git repos from any server to any disk, SSH host, S3
               bucket, or a friend&rsquo;s machine over Bro Space. It checks the route before it runs, can test that
-              a backup really restores, shows every backup&rsquo;s last and next
-              run, and tells you the moment one fails.
+              a backup really restores, refuses to replace good copies when
+              a source is suddenly empty, and tells you the moment a backup
+              fails.
             </p>
             <div className="mt-9 flex flex-wrap items-center gap-3">
               <Link

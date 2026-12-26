@@ -61,15 +61,15 @@ const also = [
   },
   {
     title: "Retention",
-    desc: "Keep the newest N versions, one per day / week / month (GFS), or files by age. Preview what would be deleted first.",
+    desc: "Keep the newest N versions, one per day / week / month (GFS), or files by age. Preview what would be deleted first. Only completed versions count, and file retention never deletes a folder file the source still has.",
   },
   {
     title: "Alerts & pings",
-    desc: "Failure, overdue, restore-failure, verification and restore-test webhooks with presets for Discord, ntfy, Slack, Telegram, Gotify and Uptime Kuma. Healthchecks-style success pings.",
+    desc: "Failure, overdue, restore-failure, startup-failure, verification and restore-test webhooks with presets for Discord, ntfy, Slack, Telegram, Gotify and Uptime Kuma. Alerts are retried for up to 3 days if the endpoint is down. Healthchecks-style success pings.",
   },
   {
     title: "Status posture",
-    desc: "A checklist of what's weak on this instance: no password, unexported keys, overdue schedules, password-only SSH, restore tests failed or unavailable, damaged dedup storage.",
+    desc: "A checklist of what's weak on this instance: no password, unexported keys, overdue schedules, password-only SSH, restore tests failed or unavailable, damaged dedup storage, a failed startup, or a recovered instance still paused.",
   },
   {
     title: "Bandwidth limit",
@@ -93,7 +93,7 @@ const also = [
   },
   {
     title: "Instance meta-backup",
-    desc: "Back up LazyBackup itself: SQLite, age vault, and SSH keys, passphrase-wrapped. Can go to a Bro friend.",
+    desc: "Back up LazyBackup itself: SQLite, age vault, and SSH keys, passphrase-wrapped. Can go to a Bro friend. A recovered instance starts paused until you press Resume schedules.",
   },
   {
     title: "Metadata preservation",
@@ -272,7 +272,8 @@ export function FeatureBento() {
             Nothing to install on your servers: everything runs over SSH from
             one place. Between two servers, LazyBackup installs a short-lived
             key so the source rsyncs straight to the destination, and removes
-            it when the run ends.
+            it when the run ends. For plain folder copies, a server without
+            rsync receives one tar stream over SSH.
           </Card>
 
           <Card
@@ -425,7 +426,7 @@ export function FeatureBento() {
             }
           >
             Pair with an invite code and trade disk space. They only ever see
-            encrypted blobs. A recovery kit (<code className="font-mono text-[13px] text-slate-300">lbrk1.</code>) lets a fresh install fetch its instance backup back from a friend.{" "}
+            encrypted blobs. A recovery kit (<code className="font-mono text-[13px] text-slate-300">lbrk1.</code>) lets a fresh install fetch its instance backup back from a friend; schedules start paused until you press Resume schedules.{" "}
             <Link href="/bro" className="text-emerald-300 hover:text-emerald-200">
               Learn more →
             </Link>
@@ -458,8 +459,10 @@ export function FeatureBento() {
           >
             A Streamable HTTP MCP server at{" "}
             <code className="font-mono text-[13px] text-emerald-300/90">/mcp</code>.
-            Tokens are Read only, Read &amp; write, or shell. Destructive tools
-            need <code className="font-mono text-[13px] text-slate-300">confirm=true</code>.{" "}
+            It manages backups, servers, S3 profiles, Git repos, SSH keys,
+            restores, storage and stats. Tokens are Read only, Read &amp; write,
+            or shell. Destructive tools need{" "}
+            <code className="font-mono text-[13px] text-slate-300">confirm=true</code>.{" "}
             <Link href="/blog/manage-backups-with-mcp" className="text-emerald-300 hover:text-emerald-200">
               MCP guide →
             </Link>

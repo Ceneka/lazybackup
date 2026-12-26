@@ -63,14 +63,14 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
     file: "dashboard.png",
     path: "/",
     waitFor: "Backup status",
-    waitForSelector: "dd.text-lg.font-semibold",
+    waitForSelector: '[aria-label="Daily backup runs"]',
   },
   {
     file: "dashboard-dark.png",
     path: "/",
     theme: "dark",
     waitFor: "Backup status",
-    waitForSelector: "dd.text-lg.font-semibold",
+    waitForSelector: '[aria-label="Daily backup runs"]',
   },
   {
     file: "status.png",
@@ -81,6 +81,7 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
     file: "backups.png",
     path: "/backups",
     waitFor: "Backup Configurations",
+    actions: [{ type: "waitForText", text: "WordPress site" }],
   },
   {
     file: "backup-detail.png",
@@ -116,7 +117,8 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
     viewport: FORM,
     waitFor: "Database connection",
     actions: [
-      { type: "scrollTo", selector: "#db-container", block: "center" },
+      { type: "scrollTo", text: "Database connection", block: "start" },
+      { type: "scrollBy", y: -60 },
     ],
   },
   {
@@ -126,7 +128,8 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
     waitFor: "Database connection",
     allowToast: true,
     actions: [
-      { type: "scrollTo", selector: "#db-container", block: "center" },
+      { type: "scrollTo", text: "Database connection", block: "start" },
+      { type: "scrollBy", y: -60 },
       { type: "click", text: "Test connection" },
       { type: "waitForText", text: "Database connection OK", timeoutMs: 8000 },
     ],
@@ -276,8 +279,11 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
   {
     file: "bro-retention.png",
     path: "/backups/{backups.brodocs}/edit",
-    viewport: { width: 984, height: 2060 },
+    viewport: { width: 984, height: 1920 },
     waitFor: "Keep restore points for",
+    actions: [
+      { type: "scrollTo", text: "Keep restore points for", block: "center" },
+    ],
   },
   {
     file: "history-incremental.png",
@@ -295,7 +301,7 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
     path: "/",
     mobile: true,
     waitFor: "Backup status",
-    waitForSelector: "dd.text-lg.font-semibold",
+    waitForSelector: '[aria-label="Daily backup runs"]',
   },
   {
     file: "mobile-dashboard-dark.png",
@@ -303,13 +309,14 @@ export const SCREENSHOTS: ScreenshotSpec[] = [
     mobile: true,
     theme: "dark",
     waitFor: "Backup status",
-    waitForSelector: "dd.text-lg.font-semibold",
+    waitForSelector: '[aria-label="Daily backup runs"]',
   },
   {
     file: "mobile-backups.png",
     path: "/backups",
     mobile: true,
     waitFor: "Backup Configurations",
+    actions: [{ type: "waitForText", text: "WordPress site" }],
   },
   {
     file: "mobile-backup-detail.png",

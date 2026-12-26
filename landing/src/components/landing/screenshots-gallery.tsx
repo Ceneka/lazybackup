@@ -22,12 +22,12 @@ const screenshots = [
   {
     src: "/screenshots/backup-form.png",
     title: "Backup form",
-    alt: "New backup From → To form with a server to S3 destination, schedule label, next run, encryption, and retention options",
+    alt: "New backup From → To form with titled sections, a server to S3 destination, schedule label, next run, encryption, retention options, and an always-visible Save bar",
   },
   {
     src: "/screenshots/history.png",
     title: "History",
-    alt: "History list with mixed run statuses, search and status filters, Today / 7 days / 30 days date chips, and a statistics link",
+    alt: "History table with one row per run, mixed run statuses, search and status filters, Today / 7 days / 30 days date chips, and a statistics link",
   },
   {
     src: "/screenshots/history-detail.png",
@@ -77,7 +77,7 @@ const screenshots = [
   {
     src: "/screenshots/settings.png",
     title: "Settings",
-    alt: "Settings General tab with timezone, SSH defaults, failure webhook and success-ping presets, and an explicit Save changes button",
+    alt: "Settings General tab with Time and schedule and Run queue cards, timezone, and an explicit Save changes button",
   },
   {
     src: "/screenshots/encryption.png",
@@ -87,7 +87,7 @@ const screenshots = [
   {
     src: "/screenshots/mcp-api.png",
     title: "API / MCP",
-    alt: "Settings API / MCP tab with token access levels Read only, Read & write, and shell, permission badges including Full access, and an MCP client config snippet",
+    alt: "Settings API & MCP tab with token access levels Read only, Read & write, and shell, permission badges including Full access, and an MCP client config snippet",
   },
   {
     src: "/screenshots/bro-space.png",

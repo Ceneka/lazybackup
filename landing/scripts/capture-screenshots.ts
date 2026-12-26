@@ -145,6 +145,22 @@ async function replaceText(page: Page, from: string, to: string): Promise<void> 
         }
         node = walker.nextNode()
       }
+      // Path components are rendered across sibling text nodes separated by
+      // <wbr> (e.g. PathText wraps after every slash), so a node-by-node
+      // replacement misses them. Replace inside elements that only contain
+      // text and <wbr> children.
+      const candidates = Array.from(
+        document.querySelectorAll("span, div, p, code, dd, dt, li, strong, em, small")
+      )
+      for (const el of candidates) {
+        if (el.closest("script, style, input, textarea")) continue
+        if (el.childElementCount > 0) {
+          const onlyWbr = Array.from(el.children).every((child) => child.tagName === "WBR")
+          if (!onlyWbr) continue
+        }
+        if (!el.textContent?.includes(from)) continue
+        el.textContent = el.textContent.split(from).join(to)
+      }
       for (const input of Array.from(document.querySelectorAll("input, textarea"))) {
         const field = input as HTMLInputElement
         if (field.value.includes(from)) field.value = field.value.split(from).join(to)
@@ -273,9 +289,21 @@ async function dismissFirstRun(page: Page, timeoutMs = 2500): Promise<void> {
 
 /** Hide the Next.js dev-tools bubble; it must never appear in marketing shots. */
 async function hideDevIndicators(page: Page): Promise<void> {
-  await page.addStyleTag({
-    content: "nextjs-portal { display: none !important; }",
-  })
+  await page
+    .addStyleTag({
+      content: "nextjs-portal { display: none !important; }",
+    })
+    .catch(() => {})
+  // The dev overlay may mount after the first pass or style its host in a way
+  // that wins over the stylesheet; hide the elements directly too.
+  await page
+    .evaluate(() => {
+      for (const portal of Array.from(document.querySelectorAll("nextjs-portal"))) {
+        const el = portal as HTMLElement
+        el.style.setProperty("display", "none", "important")
+      }
+    })
+    .catch(() => {})
 }
 
 async function clearToasts(page: Page, timeoutMs = 9000): Promise<void> {
@@ -424,8 +452,9 @@ async function captureShot(
       await clearToasts(page)
     }
 
-    // The disposable BACKUP_STORAGE_PATH is a scratch dir; show the Docker
-    // default instead so shots match a real install.
+    // Re-hide the dev overlay in case it mounted after page load, then re-apply
+    // the scratch-path mask after any late React repaint.
+    await hideDevIndicators(page)
     if (storageRootToMask) {
       await replaceText(page, storageRootToMask, DISPLAY_STORAGE_ROOT)
     }
