@@ -168,9 +168,21 @@ export async function previewRetention(
   }
 
   const finishVersions = (
-    candidates: ReadonlyArray<VersionDirCandidate>
+    candidates: ReadonlyArray<VersionDirCandidate>,
+    /** The last version the friend holds, kept while newer ones only wait here. */
+    lastDelivered: string | null = null
   ): RetentionPreview => {
     const plan = planVersionRetention(candidates, versionRetention, { timeZone });
+    const waiting = lastDelivered != null && plan.delete.includes(lastDelivered);
+    if (waiting) {
+      plan.keep.push(lastDelivered);
+      plan.delete = plan.delete.filter((name) => name !== lastDelivered);
+      plan.items = plan.items.map((item) =>
+        item.name === lastDelivered
+          ? { ...item, keep: true, reasons: ['last version your friend has, until a newer one arrives'] }
+          : item
+      );
+    }
     return {
       ...base,
       items: plan.items.slice(0, MAX_RETENTION_PREVIEW_ITEMS),
@@ -286,8 +298,15 @@ export async function previewRetention(
       );
     }
     const versions = groupPeerVersionCandidates(objects, prefix);
+    let lastDelivered: string | null = null;
+    if (config.destinationPeer.transport !== 'direct') {
+      const { newestDeliveredObjectKey } = await import('@/lib/peer/last-delivered');
+      const key = await newestDeliveredObjectKey(config.id, config.destinationPeer.id);
+      lastDelivered = versions.find((version) => key && version.keys.includes(key))?.name ?? null;
+    }
     return finishVersions(
-      versions.map((version) => ({ name: version.name, time: version.lastModifiedMs }))
+      versions.map((version) => ({ name: version.name, time: version.lastModifiedMs })),
+      lastDelivered
     );
   }
 

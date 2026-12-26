@@ -14,7 +14,8 @@ import { normalizeS3Prefix } from '@/lib/backup/destination';
 import { ARTIFACT_REMOVED_BY_NEWER_RUN } from '@/lib/backup/artifact-retention';
 import { deletePeerObject } from './client';
 import { cleanupPeerDedupManifestState, isDedupManifestObjectKey } from './dedup-manifest-cleanup';
-import { withPeerLock } from './peer-lock';
+import { heldMailboxDeletes, newestDeliveredObjectKey } from './last-delivered';
+import { PeerLockQueueFullError, withPeerLock } from './peer-lock';
 import { expireRecallsForObject, listObjectKeysWithOpenRecalls } from './recall';
 import { deleteStagedObject } from './staging';
 import { assertSafePeerObjectKey } from './storage';
@@ -27,6 +28,8 @@ import {
 export { advertiseMailboxDeletes, parsePeerArtifactPath };
 
 export const ARTIFACT_REMOVED_BY_RETENTION = 'artifact removed by retention';
+export const ARTIFACT_REMOVED_BEFORE_DELIVERY =
+  'removed by retention before your friend picked it up; newer versions are waiting';
 /** A non-versioned destination reused this object key for a newer run. */
 export const ARTIFACT_SUPERSEDED_MESSAGE = ARTIFACT_REMOVED_BY_NEWER_RUN;
 
@@ -131,7 +134,11 @@ export async function listPendingDeletesForWork(
     listPendingDeleteKeys(peerId),
     listObjectKeysWithOpenRecalls(peerId),
   ]);
-  return advertiseMailboxDeletes(pendingKeys, openRecallKeys);
+  const held = await heldMailboxDeletes(peerId, pendingKeys);
+  return advertiseMailboxDeletes(
+    pendingKeys.filter((key) => !held.has(key)),
+    openRecallKeys
+  );
 }
 
 export async function getPeerDelete(
@@ -145,7 +152,57 @@ export async function getPeerDelete(
   );
 }
 
+/** Keys handled per lock turn, so ACKs and new landings are never held up for long. */
+const ENQUEUE_BATCH = 50;
+const LOCK_RETRY_MS = 250;
+const LOCK_RETRIES = 40;
+
+/**
+ * Queue deletes for the friend and free the copies still staged here. Both happen
+ * under the peer lock, so a new run landing on the same key cannot lose its file.
+ * The delete is queued even for a staged copy: the friend may be pulling it now.
+ */
 export async function enqueueMailboxDeletes(
+  peerId: string,
+  keys: string[]
+): Promise<string[]> {
+  const queued: string[] = [];
+  for (let i = 0; i < keys.length; i += ENQUEUE_BATCH) {
+    const batch = keys.slice(i, i + ENQUEUE_BATCH);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        queued.push(
+          ...(await withPeerLock(peerId, () => enqueueMailboxDeletesUnlocked(peerId, batch)))
+        );
+        break;
+      } catch (error) {
+        if (!(error instanceof PeerLockQueueFullError) || attempt >= LOCK_RETRIES) throw error;
+        await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+      }
+    }
+  }
+  return queued;
+}
+
+/** A version that never left this host is gone as soon as its staged copy is. */
+async function markUndeliveredArtifactRemoved(peerId: string, objectKey: string): Promise<void> {
+  await db
+    .update(backupHistory)
+    .set({
+      artifactRemoved: true,
+      artifactRemovedReason: ARTIFACT_REMOVED_BEFORE_DELIVERY,
+      mailboxPending: false,
+    })
+    .where(
+      and(
+        eq(backupHistory.artifactPath, `peer://${peerId}/${objectKey}`),
+        eq(backupHistory.mailboxPending, true)
+      )
+    );
+}
+
+/** Caller must hold `withPeerLock(peerId)` (the lock is not reentrant). */
+export async function enqueueMailboxDeletesUnlocked(
   peerId: string,
   keys: string[]
 ): Promise<string[]> {
@@ -157,6 +214,8 @@ export async function enqueueMailboxDeletes(
     } catch {
       continue;
     }
+    await deleteStagedObject(peerId, objectKey);
+    await markUndeliveredArtifactRemoved(peerId, objectKey);
     const existing = await getPeerDelete(peerId, objectKey);
     if (existing?.status === 'acked') {
       await markPeerArtifactRemoved(peerId, objectKey);
@@ -366,6 +425,13 @@ export async function applyPeerDestinationRetention(options: {
       unit: options.retentionMaxAgeUnit || 'days',
       minKeep: options.retentionMinKeep,
     });
+  }
+
+  if (options.peer.transport !== 'direct' && selected.some(isDedupManifestObjectKey)) {
+    // Chunk GC follows this list right away, so the last delivered version must
+    // stay live as a whole. Plain archives may queue: the delete itself waits.
+    const lastDelivered = await newestDeliveredObjectKey(options.configId, options.peer.id);
+    selected = selected.filter((key) => key !== lastDelivered || !isDedupManifestObjectKey(key));
   }
 
   if (selected.length === 0) return { keys: [] };
