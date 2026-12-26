@@ -826,6 +826,11 @@ export async function runMigration() {
         sql`ALTER TABLE backup_history ADD COLUMN retry_attempt INTEGER`
       );
     }
+    // Version folder allocated by the run, so retention can recognise folders
+    // left by failed or interrupted runs. Older rows stay NULL (unknown).
+    if (!retryStateColumns.includes('version_path')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN version_path TEXT`);
+    }
 
     // --- dedup: content-defined chunk deduplication at the destination ---
     // Destination-side flag; peer and instance destinations are rejected by

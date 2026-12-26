@@ -19,7 +19,15 @@ export class HistoryNotFoundError extends Error {
 export async function deleteHistoryEntry(id: string) {
   const existing = await db.query.backupHistory.findFirst({
     where: eq(backupHistory.id, id),
-    columns: { id: true, configId: true, artifactPath: true, artifactRemoved: true },
+    columns: {
+      id: true,
+      configId: true,
+      artifactPath: true,
+      artifactRemoved: true,
+      status: true,
+      versionPath: true,
+      configSnapshot: true,
+    },
   });
   if (existing) {
     try {
@@ -37,6 +45,16 @@ export async function deleteHistoryEntry(id: string) {
 
   if (deletedHistoryEntry.length === 0) {
     throw new HistoryNotFoundError(id);
+  }
+
+  if (existing?.status === 'failed' && existing.versionPath) {
+    // Without its row, retention would take the incomplete folder for a good
+    // old version. Remove it in the background: the host may be slow or down.
+    void import('./leftover-version')
+      .then(({ removeLeftoverVersion }) => removeLeftoverVersion(existing))
+      .catch((error) =>
+        console.warn(`Failed to remove the incomplete version of run ${id}:`, error)
+      );
   }
 
   const deletedConfigId =

@@ -183,7 +183,7 @@ describe('redactHistoryEntry', () => {
   });
 
   test('leaves rows without backupConfig unchanged', () => {
-    const result = redactHistoryEntry({ id: 'h1', status: 'failed' });
+    const result = redactHistoryEntry({ id: 'h1', status: 'failed', versionPath: '/backups/x' });
     expect(result).toEqual({ id: 'h1', status: 'failed' });
   });
 });

@@ -254,7 +254,7 @@ describe('local version folders', () => {
     }
     await fs.writeFile(path.join(created[0]!, 'file.txt'), 'old');
 
-    const deleted = await cleanupLocalVersionDirs(root, 2);
+    const { removed: deleted } = await cleanupLocalVersionDirs(root, 2);
 
     expect(deleted.sort()).toEqual([created[0]!, created[1]!].sort());
     const remaining = (await fs.readdir(root)).sort();
@@ -271,7 +271,7 @@ describe('local version folders', () => {
     const current = await createUniqueLocalVersionDir(root, '2026-08-07_23-15-01');
     await fs.writeFile(path.join(current, 'new.txt'), 'fresh backup');
 
-    const deleted = await cleanupLocalVersionDirs(root, 1, {
+    const { removed: deleted } = await cleanupLocalVersionDirs(root, 1, {
       protectedNames: [path.basename(current)],
     });
 

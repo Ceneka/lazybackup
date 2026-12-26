@@ -1,13 +1,19 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { selectFilesToDelete, isBackupArtifactFileName } from './file-retention';
-import { previewRetention, type RetentionPreviewConfig } from './retention-preview';
+import { useMigratedTestDb } from '@/lib/db/test-db';
+import type { RetentionPreviewConfig } from './retention-preview';
 import {
   cleanupLocalVersionDirs,
   selectVersionDirNamesToDeleteByPolicy,
 } from './version-dirs';
+
+const testDb = await useMigratedTestDb(mock);
+afterAll(() => testDb.close());
+
+const { previewRetention } = await import('./retention-preview');
 
 let root: string;
 
@@ -81,7 +87,7 @@ describe('previewRetention (local destination)', () => {
 
     // Parity: the real cleanup (what applyDestinationRetention runs) removes
     // exactly the set the preview flagged as `keep: false`.
-    const deleted = (await cleanupLocalVersionDirs(root, 2)).map((entry) => path.basename(entry));
+    const deleted = (await cleanupLocalVersionDirs(root, 2)).removed.map((entry) => path.basename(entry));
     expect(deleted.sort()).toEqual(
       preview.items.filter((item) => !item.keep).map((item) => item.name).sort()
     );
@@ -137,7 +143,7 @@ describe('previewRetention (local destination)', () => {
       await cleanupLocalVersionDirs(root, { mode: 'gfs', ...policy }, {
         timeZone: 'America/Argentina/Buenos_Aires',
       })
-    ).map((entry) => path.basename(entry));
+    ).removed.map((entry) => path.basename(entry));
     expect(deleted.sort()).toEqual(
       preview.items.filter((item) => !item.keep).map((item) => item.name).sort()
     );

@@ -16,6 +16,12 @@ import {
   formatVersionDirName,
   parseVersionDirName,
 } from './version-names';
+import {
+  removeLocalVersionDirs,
+  sweepLocalDeletingVersions,
+  type VersionRemovalResult,
+  type VersionRetiredHook,
+} from './version-removal';
 
 export {
   VERSION_DIR_BASE_PATTERN,
@@ -32,7 +38,17 @@ export type VersionDirRetentionOptions = {
   protectedNames?: Iterable<string>;
   /** App timezone for GFS calendar boundaries. */
   timeZone?: string;
+  /**
+   * Folders known (from history) to be left by failed or interrupted runs:
+   * they never fill a keep slot and are always deleted.
+   */
+  leftoverNames?: Iterable<string>;
+  /** Folders another run is still writing: not counted and never deleted. */
+  runningNames?: Iterable<string>;
 };
+
+export const LEFTOVER_VERSION_REASON = 'incomplete: left by a failed or interrupted run';
+export const RUNNING_VERSION_REASON = 'run in progress';
 
 export type VersionDirCandidate = string | VersionCandidate;
 
@@ -50,7 +66,10 @@ export type VersionRetentionPlan = {
   /** Newest first. */
   items: VersionRetentionPlanItem[];
   keep: string[];
+  /** Everything to delete, leftovers included. */
   delete: string[];
+  /** The part of `delete` that was never a complete version. */
+  leftovers: string[];
 };
 
 function asVersionCandidate(value: VersionDirCandidate): VersionCandidate {
@@ -76,11 +95,51 @@ export function planVersionRetention(
   retention: VersionRetentionInput,
   options: VersionDirRetentionOptions = {}
 ): VersionRetentionPlan {
+  const timeZone = options.timeZone ?? DEFAULT_TIMEZONE;
+  const written = new Set(options.protectedNames ?? []);
+  const running = new Set(options.runningNames ?? []);
+  const leftover = new Set(options.leftoverNames ?? []);
+  const complete: VersionCandidate[] = [];
+  const incomplete: VersionRetentionPlanItem[] = [];
+  for (const version of versions.map(asVersionCandidate)) {
+    if (parseVersionDirName(version.name) === null) continue;
+    const isRunning = running.has(version.name);
+    if (written.has(version.name) || (!isRunning && !leftover.has(version.name))) {
+      complete.push(version);
+      continue;
+    }
+    incomplete.push({
+      name: version.name,
+      date: calendarDay(version, timeZone),
+      keep: isRunning,
+      reasons: [isRunning ? RUNNING_VERSION_REASON : LEFTOVER_VERSION_REASON],
+    });
+  }
+
+  const plan = planCompleteVersions(complete, retention, options);
+  if (incomplete.length === 0) return plan;
+  const items = [...plan.items, ...incomplete].sort((a, b) =>
+    compareVersionDirNames(b.name, a.name)
+  );
+  return {
+    ...plan,
+    items,
+    keep: items.filter((item) => item.keep).map((item) => item.name),
+    delete: items.filter((item) => !item.keep).map((item) => item.name),
+    leftovers: incomplete
+      .filter((item) => !item.keep)
+      .map((item) => item.name)
+      .sort((a, b) => compareVersionDirNames(b, a)),
+  };
+}
+
+function planCompleteVersions(
+  candidates: readonly VersionCandidate[],
+  retention: VersionRetentionInput,
+  options: VersionDirRetentionOptions
+): VersionRetentionPlan {
   const policy = normalizeVersionRetention(retention);
   const timeZone = options.timeZone ?? DEFAULT_TIMEZONE;
-  const candidates = versions
-    .map(asVersionCandidate)
-    .filter((version) => parseVersionDirName(version.name) !== null);
 
   if (policy.mode === 'count') {
     return planCountRetention(
@@ -109,6 +168,7 @@ export function planVersionRetention(
     items,
     keep: items.filter((item) => item.keep).map((item) => item.name),
     delete: items.filter((item) => !item.keep).map((item) => item.name),
+    leftovers: [],
   };
 }
 
@@ -148,6 +208,7 @@ function planCountRetention(
     items,
     keep: items.filter((item) => item.keep).map((item) => item.name),
     delete: items.filter((item) => !item.keep).map((item) => item.name),
+    leftovers: [],
   };
 }
 
@@ -204,23 +265,28 @@ export function selectVersionDirNamesToDelete(
  */
 export function pickPreviousVersionName(
   names: readonly string[],
-  currentName: string
+  currentName: string,
+  /** Incomplete folders: a complete version shares more unchanged files. */
+  skip: ReadonlySet<string> = new Set()
 ): string | null {
   if (!parseVersionDirName(currentName)) return null;
   const older = names
-    .filter((name) => name !== currentName && parseVersionDirName(name) !== null)
+    .filter((name) => !skip.has(name) && name !== currentName && parseVersionDirName(name) !== null)
     .filter((name) => compareVersionDirNames(name, currentName) < 0)
     .sort(compareVersionDirNames);
   return older.length > 0 ? older[older.length - 1]! : null;
 }
 
 /** `../<previous version>` for a freshly created local version folder, or null. */
-export async function findLocalLinkDest(versionDir: string): Promise<string | null> {
+export async function findLocalLinkDest(
+  versionDir: string,
+  skip?: ReadonlySet<string>
+): Promise<string | null> {
   try {
     const parent = path.dirname(versionDir);
     const entries = await fs.readdir(parent, { withFileTypes: true });
     const names = entries.filter((e) => e.isDirectory()).map((e) => e.name);
-    const previous = pickPreviousVersionName(names, path.basename(versionDir));
+    const previous = pickPreviousVersionName(names, path.basename(versionDir), skip);
     return previous ? `../${previous}` : null;
   } catch {
     return null;
@@ -260,36 +326,39 @@ export async function createUniqueLocalVersionDir(
   );
 }
 
+export type VersionCleanupOptions = VersionDirRetentionOptions & {
+  /** A version stopped being one (renamed): flag its history rows now. */
+  onRetired?: VersionRetiredHook;
+};
+
+export type VersionCleanupResult = VersionRemovalResult & {
+  /** Names of incomplete folders that were due for removal in this pass. */
+  leftovers: string[];
+};
+
 /**
  * Delete local version folders outside the retention policy (newest N, or the
- * smart daily/weekly/monthly union). Returns the deleted absolute paths so
- * callers can flag their history rows as removed.
+ * smart daily/weekly/monthly union), plus known leftovers. One folder that
+ * cannot be deleted never stops the others.
  */
 export async function cleanupLocalVersionDirs(
   baseDir: string,
   retention: VersionRetentionInput,
-  options: VersionDirRetentionOptions = {}
-): Promise<string[]> {
+  options: VersionCleanupOptions = {}
+): Promise<VersionCleanupResult> {
   const expandedBaseDir = path.resolve(expandHome(baseDir));
   const listing = await listLocalVersionDirs(expandedBaseDir);
   if (!listing.exists) {
     console.log(`Directory does not exist, skipping cleanup: ${expandedBaseDir}`);
-    return [];
+    return { removed: [], failures: [], leftovers: [] };
   }
 
-  const toDelete = selectVersionDirNamesToDeleteByPolicy(
-    listing.names,
-    retention,
-    options
-  );
-  const deleted: string[] = [];
-
-  for (const dir of toDelete) {
-    const fullPath = path.join(expandedBaseDir, dir);
-    console.log(`Deleting old backup version: ${dir}`);
-    await fs.rm(fullPath, { recursive: true, force: true });
-    deleted.push(fullPath);
-  }
-
-  return deleted;
+  const sweepFailures = await sweepLocalDeletingVersions(expandedBaseDir);
+  const plan = planVersionRetention(listing.names, retention, options);
+  const result = await removeLocalVersionDirs(expandedBaseDir, plan.delete, options.onRetired);
+  return {
+    removed: result.removed,
+    failures: [...sweepFailures, ...result.failures],
+    leftovers: plan.leftovers,
+  };
 }

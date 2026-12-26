@@ -4,8 +4,12 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { gunzipSync } from 'zlib';
+import { useMigratedTestDb } from '@/lib/db/test-db';
 
 process.env.NEXT_RUNTIME = 'nodejs';
+
+const testDb = await useMigratedTestDb(mock);
+afterAll(() => testDb.close());
 
 const updateSuccess = mock(
   async (_historyId: string, _stats: Record<string, unknown>) => ({ id: _historyId })

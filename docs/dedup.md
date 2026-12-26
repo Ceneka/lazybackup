@@ -375,7 +375,10 @@ version, not an edit to existing data. Never modify files inside
 ## Retention and garbage collection
 
 Version and file retention work on manifests like any other archive (they are
-listed/deleted as files in version folders). After retention, each run runs a
+listed/deleted as files in version folders). If
+versioning or dedup is switched off later and mirror deletes (`rsync --delete`)
+are on, the version folders, manifests and `.lazybackup-chunks/` are kept.
+After retention, each run runs a
 best-effort, conservative pack GC on the destination only when dedup is
 enabled or the config still has history runs whose snapshot enabled dedup
 (e.g. after switching dedup off). A destination that never used dedup is never

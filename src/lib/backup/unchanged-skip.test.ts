@@ -23,6 +23,7 @@ await client.execute(`
     config_id TEXT NOT NULL,
     start_time INTEGER NOT NULL,
     status TEXT NOT NULL,
+    version_path TEXT,
     artifact_path TEXT,
     artifact_sha256 TEXT,
     source_sha256 TEXT,

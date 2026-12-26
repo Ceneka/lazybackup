@@ -6,8 +6,10 @@ import { promisify } from 'util';
 import type { SshSession } from './session';
 import {
   isBackupArtifactFileName,
-  selectFilesToDelete,
+  planFileRetentionWithSource,
   type FileCandidate,
+  type FileCleanupResult,
+  type SourceNamesLister,
 } from '@/lib/backup/file-retention';
 import { assertSafePathString } from '@/lib/backup/local-paths';
 import { assertBandwidthLimitKbps } from '@/lib/backup/bandwidth';
@@ -15,6 +17,7 @@ import { PRESERVE_METADATA_RSYNC_FLAGS } from '@/lib/backup/preserve-metadata';
 import { ensureKnownHostsFile, sshStrictHostKeyPinnedCliOptions } from './known-hosts';
 import {
   assertLinkDest,
+  protectFilterArgs,
   shellSingleQuote,
   sshUserHost,
   assertSshPort,
@@ -289,6 +292,8 @@ export async function runEphemeralDirectRsync(options: {
   ephemeralPrivateKeyPath: string;
   excludePatterns?: string[];
   deleteExtraneous?: boolean;
+  /** rsync filter rules (`P /name`) for destination entries `--delete` must keep. */
+  protectFilters?: string[];
   /** Add -H -A -X -S --numeric-ids (hard links, ACLs, xattrs, sparse, numeric ids). */
   preserveMetadata?: boolean;
   /** Previous version (`../<version>`) on the destination to hard-link from. */
@@ -332,7 +337,11 @@ export async function runEphemeralDirectRsync(options: {
         knownHostsPath: credentials.knownHostsPath,
       })
     );
-    const deleteArg = options.deleteExtraneous ? '--delete ' : '';
+    const deleteArg = options.deleteExtraneous
+      ? `--delete ${protectFilterArgs(options.protectFilters)
+          .map((arg) => `${shellSingleQuote(arg)} `)
+          .join('')}`
+      : '';
     const metadataArg = options.preserveMetadata
       ? `${PRESERVE_METADATA_RSYNC_FLAGS.join(' ')} `
       : '';
@@ -492,15 +501,16 @@ export async function cleanupRemoteOldFiles(
   destinationPath: string,
   maxAge: number,
   unit: 'days' | 'months',
-  minKeep: number
-): Promise<string[]> {
+  minKeep: number,
+  listSourceNames?: SourceNamesLister
+): Promise<FileCleanupResult> {
   const listing = await listRemoteArtifactFiles(ssh, destinationPath);
   if (!listing.ok) {
     console.warn(
       `File retention: could not list remote files in ${destinationPath}` +
         `${listing.error ? `: ${listing.error}` : ''}. Skipping age-based cleanup.`
     );
-    return [];
+    return { deleted: [], failures: [] };
   }
 
   if (listing.invalidLines > 0) {
@@ -510,17 +520,29 @@ export async function cleanupRemoteOldFiles(
     );
   }
 
-  const toDelete = selectFilesToDelete(listing.files, {
-    maxAge,
-    unit,
-    minKeep,
-  });
+  const { delete: toDelete } = await planFileRetentionWithSource(
+    listing.files,
+    { maxAge, unit, minKeep },
+    listSourceNames
+  );
 
+  const deleted: string[] = [];
+  const failures: string[] = [];
   for (const name of toDelete) {
     const full = `${destinationPath.replace(/\/+$/, '')}/${name}`;
     console.log(`Deleting old remote backup file (retention): ${name}`);
-    await ssh.execCommand(`${REMOTE_STANDARD_PATH} rm -f -- ${remotePathShellWord(full)}`);
+    const removed = await ssh.execCommand(
+      `${REMOTE_STANDARD_PATH} rm -f -- ${remotePathShellWord(full)}`
+    );
+    if (removed.code === 0) {
+      deleted.push(name);
+    } else {
+      const detail = (removed.stderr || removed.stdout || '').trim();
+      failures.push(
+        `could not delete ${name}: ${detail || `exit ${removed.code ?? 'unknown'}`}`
+      );
+    }
   }
 
-  return toDelete;
+  return { deleted, failures };
 }

@@ -21,7 +21,7 @@ function fakeSsh(options: {
   const ssh: RemoteShell = {
     async execCommand(command: string): Promise<ExecResult> {
       commands.push(command);
-      if (command.includes(' ls -1 ')) {
+      if (command.includes(' ls -1A ')) {
         return {
           code: 0,
           stdout: (options.list ?? []).join('\n'),
@@ -72,11 +72,16 @@ describe('remote version directories expand ~ like rsync', () => {
 
     const deleted = await cleanupRemoteVersionDirs(ssh, '~/backups', 1);
 
-    expect(deleted).toEqual(['~/backups/2026-08-07_23-15-01']);
-    const ls = commands.find((command) => command.includes(' ls -1 -- '));
+    expect(deleted.removed).toEqual(['~/backups/2026-08-07_23-15-01']);
+    expect(deleted.failures).toEqual([]);
+    const ls = commands.find((command) => command.includes(' ls -1A -- '));
     expect(ls).toContain(`"$HOME"/'backups'`);
     const rm = commands.find((command) => command.includes(' rm -rf -- '));
-    expect(rm).toContain(`"$HOME"/'backups/2026-08-07_23-15-01'`);
+    // Renamed first, so a delete that stops half way is not a version any more.
+    expect(rm).toContain(`"$HOME"/'backups/.deleting-2026-08-07_23-15-01'`);
+    const mv = commands.findIndex((command) => command.includes('mv -- '));
+    expect(mv).toBeGreaterThan(-1);
+    expect(mv).toBeLessThan(commands.indexOf(rm!));
   });
 
   test('the current version is protected from a future-dated folder', async () => {
@@ -84,20 +89,24 @@ describe('remote version directories expand ~ like rsync', () => {
       list: ['2030-01-01_00-00-00', '2026-08-07_23-15-03'],
     });
 
-    const deleted = await cleanupRemoteVersionDirs(ssh, '~/backups', 1, [
-      '2026-08-07_23-15-03',
-    ]);
+    const deleted = await cleanupRemoteVersionDirs(ssh, '~/backups', 1, {
+      protectedNames: ['2026-08-07_23-15-03'],
+    });
 
-    expect(deleted).toEqual([]);
+    expect(deleted.removed).toEqual([]);
     expect(commands.some((command) => command.includes(' rm -rf -- '))).toBe(false);
   });
 
-  test('a failed remote delete is not reported as removed', async () => {
+  test('a failed remote delete is reported and does not stop the others', async () => {
     const { ssh } = fakeSsh({
-      list: ['2026-08-07_23-15-01', '2026-08-07_23-15-02'],
+      list: ['2026-08-07_23-15-01', '2026-08-07_23-15-02', '2026-08-07_23-15-03'],
       rmCode: 1,
     });
 
-    expect(await cleanupRemoteVersionDirs(ssh, '/srv/backups', 1)).toEqual([]);
+    const result = await cleanupRemoteVersionDirs(ssh, '/srv/backups', 1);
+    // Both were renamed away, so neither is a restorable version any more.
+    expect(result.removed).toHaveLength(2);
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures[0]).toContain('rm failed');
   });
 });

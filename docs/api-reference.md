@@ -1035,7 +1035,7 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `enabled` | boolean | no | Run on schedule · default: `true` |
 | `enableEncryption` | boolean | no | Encrypt with the active age key before storing; always on for `peer` · default: `false` |
 | `enableDedup` | boolean | no | Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination |
-| `deleteExtraneous` | boolean | no | Delete files at the destination that are gone from the source; plain folder backups only · default: `false` |
+| `deleteExtraneous` | boolean | no | Delete files at the destination that are gone from the source; plain folder backups only. Older versions, dedup storage and archives in the same folder are kept · default: `false` |
 | `preserveMetadata` | boolean | no | Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only · default: `false` |
 | `allowEmptySource` | boolean | no | Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder and Docker volume backups, and linked copies · default: `false` |
 | `bandwidthLimitKbps` | integer \| null | no | Transfer cap in KiB/s; null is unlimited · 1–10000000 |
@@ -1048,7 +1048,7 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `gfsKeepDaily` | integer \| null | no | Daily versions to keep in `gfs` mode · default: `7` · 0–1000 |
 | `gfsKeepWeekly` | integer \| null | no | Weekly versions to keep in `gfs` mode · default: `4` · 0–1000 |
 | `gfsKeepMonthly` | integer \| null | no | Monthly versions to keep in `gfs` mode · default: `12` · 0–1000 |
-| `enableFileRetention` | boolean | no | Delete files older than `retentionMaxAge` · default: `false` |
+| `enableFileRetention` | boolean | no | Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has · default: `false` |
 | `retentionMaxAge` | number \| null | no | Maximum file age, in `retentionMaxAgeUnit` · default: `30` · 1–3650 |
 | `retentionMaxAgeUnit` | string \| null | no | Unit of `retentionMaxAge` · enum: `days`, `months` · default: `"days"` |
 | `retentionMinKeep` | number \| null | no | Newest files always kept, whatever their age · default: `5` · 1–10000 |
@@ -1260,7 +1260,7 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `enabled` | boolean \| null | no | Run on schedule |
 | `enableEncryption` | boolean \| null | no | Encrypt with the active age key before storing; always on for `peer` |
 | `enableDedup` | boolean \| null | no | Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination |
-| `deleteExtraneous` | boolean \| null | no | Delete files at the destination that are gone from the source; plain folder backups only |
+| `deleteExtraneous` | boolean \| null | no | Delete files at the destination that are gone from the source; plain folder backups only. Older versions, dedup storage and archives in the same folder are kept |
 | `preserveMetadata` | boolean \| null | no | Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only |
 | `allowEmptySource` | boolean \| null | no | Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder and Docker volume backups, and linked copies |
 | `bandwidthLimitKbps` | integer \| null | no | Transfer cap in KiB/s; null is unlimited · 1–10000000 |
@@ -1273,7 +1273,7 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `gfsKeepDaily` | integer \| null | no | Daily versions to keep in `gfs` mode · 0–1000 |
 | `gfsKeepWeekly` | integer \| null | no | Weekly versions to keep in `gfs` mode · 0–1000 |
 | `gfsKeepMonthly` | integer \| null | no | Monthly versions to keep in `gfs` mode · 0–1000 |
-| `enableFileRetention` | boolean \| null | no | Delete files older than `retentionMaxAge` |
+| `enableFileRetention` | boolean \| null | no | Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has |
 | `retentionMaxAge` | number \| null | no | Maximum file age, in `retentionMaxAgeUnit` · 1–3650 |
 | `retentionMaxAgeUnit` | string \| null | no | Unit of `retentionMaxAge` · enum: `days`, `months` |
 | `retentionMinKeep` | number \| null | no | Newest files always kept, whatever their age · 1–10000 |

@@ -53,6 +53,8 @@ export async function GET(
     const config = await db.query.backupConfigs.findFirst({
       where: eq(backupConfigs.id, id),
       with: {
+        server: true,
+        sourceS3Profile: true,
         destinationServer: true,
         destinationS3Profile: true,
         destinationPeer: true,

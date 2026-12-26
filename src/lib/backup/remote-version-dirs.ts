@@ -6,20 +6,20 @@ import {
   formatVersionDirName,
   parseVersionDirName,
   pickPreviousVersionName,
-  selectVersionDirNamesToDeleteByPolicy,
+  planVersionRetention,
+  type VersionCleanupOptions,
+  type VersionCleanupResult,
 } from './version-dirs';
+import {
+  removeRemoteVersionDirs,
+  sweepRemoteDeletingVersions,
+  type RemoteShell,
+} from './version-removal';
 
 const REMOTE_STANDARD_PATH =
   'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
 
-export type RemoteShell = {
-  execCommand(command: string): Promise<{
-    code?: number | null;
-    signal?: string | null;
-    stdout: string;
-    stderr: string;
-  }>;
-};
+export type { RemoteShell };
 
 /**
  * Pick a free remote version directory (rare same-second collision).
@@ -70,48 +70,34 @@ export async function listRemoteVersionDirNames(
 }
 
 /**
- * Delete remote version dirs outside the retention policy; returns deleted
- * absolute paths.
+ * Delete remote version dirs outside the retention policy, plus known
+ * leftovers. One folder that cannot be deleted never stops the others.
  */
 export async function cleanupRemoteVersionDirs(
   ssh: RemoteShell,
   baseDir: string,
   retention: VersionRetentionInput,
-  protectedNames: Iterable<string> = [],
-  timeZone?: string
-): Promise<string[]> {
-  const names = await listRemoteVersionDirNames(ssh, baseDir);
-  const toDelete = selectVersionDirNamesToDeleteByPolicy(names, retention, {
-    protectedNames,
-    timeZone,
-  });
-
-  const deleted: string[] = [];
-  for (const name of toDelete) {
-    const full = `${baseDir.replace(/\/+$/, '')}/${name}`;
-    console.log(`Deleting old remote backup version: ${full}`);
-    const removed = await ssh.execCommand(
-      `${REMOTE_STANDARD_PATH} rm -rf -- ${remotePathShellWord(full)}`
-    );
-    // Do not flag history as removed when the delete did not actually happen.
-    if (
-      removed.signal ||
-      (removed.code !== 0 && removed.code !== null && removed.code !== undefined)
-    ) {
-      console.warn(
-        `Failed to delete old remote backup version ${full}: ${removed.stderr || removed.stdout}`
-      );
-      continue;
-    }
-    deleted.push(full);
-  }
-  return deleted;
+  options: VersionCleanupOptions = {}
+): Promise<VersionCleanupResult> {
+  const list = await ssh.execCommand(
+    `${REMOTE_STANDARD_PATH} ls -1A -- ${remotePathShellWord(baseDir)} 2>/dev/null || true`
+  );
+  const entries = (list.stdout || '').split('\n').map((name) => name.trim());
+  const sweepFailures = await sweepRemoteDeletingVersions(ssh, baseDir, entries);
+  const plan = planVersionRetention(entries, retention, options);
+  const result = await removeRemoteVersionDirs(ssh, baseDir, plan.delete, options.onRetired);
+  return {
+    removed: result.removed,
+    failures: [...sweepFailures, ...result.failures],
+    leftovers: plan.leftovers,
+  };
 }
 
 /** `../<previous version>` for a freshly created remote version folder, or null. */
 export async function findRemoteLinkDest(
   ssh: RemoteShell,
-  versionDir: string
+  versionDir: string,
+  skip?: ReadonlySet<string>
 ): Promise<string | null> {
   const trimmed = versionDir.replace(/\/+$/, '');
   const slash = trimmed.lastIndexOf('/');
@@ -123,7 +109,7 @@ export async function findRemoteLinkDest(
       `${REMOTE_STANDARD_PATH} ls -1 -- ${remotePathShellWord(parent)} 2>/dev/null || true`
     );
     const names = (list.stdout || '').split('\n').map((name) => name.trim());
-    const previous = pickPreviousVersionName(names, current);
+    const previous = pickPreviousVersionName(names, current, skip);
     return previous ? `../${previous}` : null;
   } catch {
     return null;
