@@ -35,7 +35,7 @@ const { findReusableArtifact } = await import('./unchanged-skip');
 const { replacePeerInventory } = await import('@/lib/peer/inventory');
 const { listCatalogIndexes } = await import('@/lib/peer/dedup-catalog');
 const pairing = await import('@/lib/peer/pairing');
-const { ensureRecall } = await import('@/lib/peer/recall');
+const { ensureRecall, expireRecallsForObject } = await import('@/lib/peer/recall');
 const { applyPeerDestinationRetention, completePeerDeleteAck, listPendingDeletesForWork } = await import(
   '@/lib/peer/retention'
 );
@@ -436,7 +436,18 @@ describe('retention while newer versions are not delivered', () => {
       keys: [manifestKey(1), packKey('one'), indexKey('one'), 'other/old.age'],
     });
     expect(await offeredDeletes()).toEqual(['other/old.age']);
+    // It is the only copy, so it can still be restored; the delete then waits for the recall.
+    const recall = await ensureRecall({ peerId: PEER, objectKey: manifestKey(1) });
+    expect(recall.status).toBe('pending');
+    await expect(ensureRecall({ peerId: PEER, objectKey: 'other/old.age' })).rejects.toThrow(
+      /queued for deletion/
+    );
     for (const key of await stagedKeys()) await ack(key);
+    expect(await offeredDeletes()).not.toContain(manifestKey(1));
+    await expireRecallsForObject(PEER, manifestKey(1));
+    await expect(ensureRecall({ peerId: PEER, objectKey: manifestKey(1) })).rejects.toThrow(
+      /queued for deletion/
+    );
     expect(await offeredDeletes()).toEqual(
       [manifestKey(1), packKey('one'), indexKey('one'), 'other/old.age'].sort()
     );

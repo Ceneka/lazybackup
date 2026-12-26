@@ -46,6 +46,10 @@ await client.execute(`
   CREATE TABLE backup_history (
     id TEXT PRIMARY KEY NOT NULL,
     version_path TEXT,
+    config_id TEXT,
+    status TEXT,
+    start_time INTEGER,
+    mailbox_pending INTEGER NOT NULL DEFAULT 0,
     artifact_path TEXT,
     artifact_removed INTEGER NOT NULL DEFAULT 0
   )

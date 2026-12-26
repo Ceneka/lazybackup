@@ -374,6 +374,11 @@ Rules for path backups that are not deduplicated or encrypted:
 - **Files that vanish while they are read** (rsync exit code 24) only add a
   warning, unless they are more than 10% of the entries (at least 100) or half
   of them. Any other rsync error, and any vanished file in a restore, fails.
+- **Changed files are found by size and date, in whole seconds** (as rsync does).
+  A file that is backed up and then changed again within the same second,
+  without its size changing, keeps its older content in later runs until it
+  changes again. Turn on **Deduplicate storage** for folders where that can
+  happen.
 - **Restores compare file contents**, not only size and date, so a damaged file
   that kept both is repaired. Large restores over existing data read both sides.
 

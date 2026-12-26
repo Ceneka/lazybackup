@@ -36,6 +36,7 @@ import {
   restoreDatabaseLocal,
   snapshotSqliteLocal,
   type DatabaseConnection,
+  passwordFileContents,
 } from './index';
 import type {
   StreamChildProcess,
@@ -290,6 +291,12 @@ describe('streaming database dumps', () => {
     expect(cmd).toContain("PGPASSFILE='/tmp/pw'");
     expect(cmd).toContain('pg_dump');
     expect(cmd).not.toContain("s'ecret");
+  });
+
+  test('the password file lets new MariaDB clients talk to a server with its own certificate', () => {
+    const contents = passwordFileContents({ ...baseMysql, engine: 'mysql', client: 'native' });
+    // Oracle's client would refuse the option, so it must stay in MariaDB's own group.
+    expect(contents).toMatch(/^\[client\]\npassword=".*"\n\[client-mariadb\]\nssl-verify-server-cert=0\n$/);
   });
 
   test('mysql/mariadb stream uses the defaults-extra-file and no archive path', () => {

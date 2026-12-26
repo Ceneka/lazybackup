@@ -116,12 +116,18 @@ export function buildPgpassContents(conn: DatabaseConnection): string {
   return `*:*:${conn.database}:${conn.user}:${escaped}\n`;
 }
 
-/** MySQL/MariaDB defaults file used via --defaults-extra-file (not argv password). */
+/**
+ * MySQL/MariaDB defaults file used via --defaults-extra-file (not argv password).
+ *
+ * MariaDB clients from 11.4 on refuse a certificate they cannot verify as soon
+ * as a password comes from a file, and MySQL 8 servers create a self-signed
+ * one. Only they read `[client-mariadb]`; the connection stays encrypted.
+ */
 export function buildMysqlDefaultsContents(conn: DatabaseConnection): string {
   const password = conn.password ?? '';
   assertSafeSecret(password);
   const escaped = password.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  return `[client]\npassword="${escaped}"\n`;
+  return `[client]\npassword="${escaped}"\n[client-mariadb]\nssl-verify-server-cert=0\n`;
 }
 
 export function passwordFileContents(conn: DatabaseConnection): string {

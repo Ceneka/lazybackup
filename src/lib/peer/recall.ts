@@ -166,6 +166,15 @@ async function latestRecallFor(options: {
   );
 }
 
+async function isDeleteHeld(peerId: string, objectKey: string): Promise<boolean> {
+  const pending = await db.query.peerDeletes.findMany({
+    where: and(eq(peerDeletes.peerId, peerId), eq(peerDeletes.status, 'pending')),
+    columns: { objectKey: true },
+  });
+  const { heldMailboxDeletes } = await import('./last-delivered');
+  return (await heldMailboxDeletes(peerId, pending.map((row) => row.objectKey))).has(objectKey);
+}
+
 /**
  * Create or reuse an open recall for (peerId, objectKey).
  */
@@ -202,6 +211,8 @@ export async function ensureRecall(options: {
 
   // A delete already queued for this key wins over a recall: otherwise the peer
   // could upload an object the host is about to delete (and retention would race).
+  // Except while that delete is held back because this is the friend's only
+  // copy; once the recall is open, the open recall holds it back too.
   const deletion = await db.query.peerDeletes.findFirst({
     where: and(
       eq(peerDeletes.peerId, options.peerId),
@@ -234,7 +245,7 @@ export async function ensureRecall(options: {
           'This backup was deleted from your friend’s disk and can no longer be restored. Run a new backup.'
         );
       }
-    } else {
+    } else if (!(await isDeleteHeld(options.peerId, options.objectKey))) {
       throw new PeerRecallBlockedError(
         'This backup is queued for deletion on your friend’s disk. Wait for the deletion to finish, then run a new backup.'
       );
