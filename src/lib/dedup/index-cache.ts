@@ -451,8 +451,10 @@ export class IndexCachedChunkStore implements ChunkStore {
     // A listing error propagates before any prune: never prune on a failure.
     const list = await this.inner.listIndexes(signal);
     const listed = new Map(list.map((info) => [info.name, info]));
+    // The log line describes the index scan of this operation: landing lists
+    // again before the manifest, and that count would include its own packs.
+    if (!this.listed) this.stats.listed = list.length;
     this.listed = listed;
-    this.stats.listed = list.length;
     if (this.cacheDir && (await this.ensureDir())) {
       signal?.throwIfAborted();
       await this.prune(listed);
