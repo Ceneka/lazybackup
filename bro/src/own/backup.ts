@@ -2,12 +2,19 @@ import { createHash } from 'crypto';
 import path from 'path';
 import { assertDiskRoom } from '../disk';
 import type { JobContext } from './jobs';
-import { errorMessage, OwnError } from './errors';
+import { errorMessage, isOwnError, OwnError } from './errors';
 import { getFolder, insertPart, insertVersion, listVersions, updateVersion } from './catalog';
 import { checkSourceFolder } from './paths';
 import { manifestKey, newVersionId, partKey } from './layout';
 import { buildManifest, type ManifestPart } from './manifest';
 import { packFolder } from './pack';
+import {
+  emptyRunNeedsConsent,
+  emptySourceError,
+  firstFileState,
+  unreadableNote,
+  unreadableSourceError,
+} from './source-guard';
 import { removeFile, sealBytes, sealFile } from './age';
 import type { StoreInfo } from './host-store';
 import {
@@ -88,8 +95,16 @@ async function makeRoomBeforeUpload(
  * uploads each one, and writes the manifest last. Only a version with a manifest
  * exists for restore. A run that fails leaves a "failed" version that the next
  * run removes.
+ *
+ * A folder that suddenly has no files fails the run before anything on the host
+ * changes, unless `acceptEmpty` says the owner emptied it on purpose.
  */
-export async function runBackup(rt: OwnRuntime, folderId: string, ctx: JobContext): Promise<void> {
+export async function runBackup(
+  rt: OwnRuntime,
+  folderId: string,
+  ctx: JobContext,
+  options: { acceptEmpty?: boolean } = {}
+): Promise<void> {
   const cfg = rt.getCfg();
   const folder = getFolder(rt.db, folderId);
   if (!folder) throw new OwnError('not_found', 'That folder was removed.');
@@ -102,13 +117,18 @@ export async function runBackup(rt: OwnRuntime, folderId: string, ctx: JobContex
 
   try {
     const source = await checkSourceFolder(folder.source_path, protectedPaths(cfg));
+    const emptyRefused = !options.acceptEmpty && emptyRunNeedsConsent(listVersions(rt.db, folderId));
+    const state = await firstFileState(source.path);
+    if (state === 'unreadable') throw unreadableSourceError(source.path);
+    if (state === 'empty' && emptyRefused) throw emptySourceError(source.path);
+    const target = { source: source.path, recipient, emptyRefused };
     await cleanupLeftovers(rt, folderId, ctx.warn);
     await makeRoomBeforeUpload(rt, folderId, keep(), ctx);
 
     let result: UploadResult;
     const first: AttemptState = { versionId: null };
     try {
-      result = await uploadVersion(rt, folderId, { source: source.path, recipient }, ctx, first);
+      result = await uploadVersion(rt, folderId, target, ctx, first);
     } catch (error) {
       if (!isQuotaRefusal(error)) throw error;
       // The host is full: drop the partial version, free room down to keep-1, retry once.
@@ -119,23 +139,27 @@ export async function runBackup(rt: OwnRuntime, folderId: string, ctx: JobContex
         );
       }
       await pruneComplete(rt, folderId, Math.max(1, keep() - 1), ctx.warn);
-      result = await uploadVersion(rt, folderId, { source: source.path, recipient }, ctx, {
-        versionId: null,
-      });
+      result = await uploadVersion(rt, folderId, target, ctx, { versionId: null });
     }
 
     ctx.progress({ phase: 'Cleaning up old versions' });
     await applyRetention(rt, folderId, keep(), ctx.warn);
-    recordFolderRun(rt, folderId, null);
+    recordFolderRun(rt, folderId, {
+      error: null,
+      warning: result.unreadableCount > 0 ? unreadableNote(result.unreadableCount) : null,
+    });
     ctx.progress({ phase: 'Saved', bytesDone: result.plainBytes, bytesTotal: result.plainBytes });
   } catch (error) {
-    recordFolderRun(rt, folderId, errorMessage(error, 'The backup failed'));
+    recordFolderRun(rt, folderId, {
+      error: errorMessage(error, 'The backup failed'),
+      code: isOwnError(error) ? error.code : null,
+    });
     throw error;
   }
 }
 
 type AttemptState = { versionId: string | null };
-type UploadResult = { versionId: string; plainBytes: number };
+type UploadResult = { versionId: string; plainBytes: number; unreadableCount: number };
 
 /**
  * Pack, encrypt and upload one version, then write its manifest. A failure marks
@@ -145,7 +169,7 @@ type UploadResult = { versionId: string; plainBytes: number };
 async function uploadVersion(
   rt: OwnRuntime,
   folderId: string,
-  target: { source: string; recipient: string },
+  target: { source: string; recipient: string; emptyRefused: boolean },
   ctx: JobContext,
   attempt: AttemptState
 ): Promise<UploadResult> {
@@ -221,6 +245,13 @@ async function uploadVersion(
     const extra = (packed as { warnings?: unknown }).warnings;
     if (Array.isArray(extra)) for (const note of extra) ctx.warn(String(note));
 
+    // The check before the run can pass and the folder still go away (or turn out
+    // unreadable) while it is packed. No manifest: the copy never counts as a version.
+    if (packed.fileCount === 0) {
+      if (packed.unreadableCount > 0) throw unreadableSourceError(target.source);
+      if (target.emptyRefused) throw emptySourceError(target.source);
+    }
+
     if (packed.partCount !== parts.length) {
       throw new OwnError('failed', 'A part was not uploaded. Try the backup again.');
     }
@@ -255,9 +286,11 @@ async function uploadVersion(
       cipher_bytes: cipherTotal,
       part_count: parts.length,
       tar_sha256: packed.tarSha256,
+      file_count: packed.fileCount,
+      unreadable_count: packed.unreadableCount,
       error: null,
     });
-    return { versionId: id, plainBytes: packed.plainBytes };
+    return { versionId: id, plainBytes: packed.plainBytes, unreadableCount: packed.unreadableCount };
   } catch (error) {
     updateVersion(rt.db, id, {
       status: 'failed',

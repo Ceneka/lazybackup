@@ -89,6 +89,8 @@ export function createOwnFake(overrides: Partial<OwnState> = {}): OwnFake {
         nextDueAt: null,
         lastRunAt: null,
         lastError: null,
+        lastErrorCode: null,
+        lastWarning: null,
         versions: { count: 0, latestAt: null, bytes: 0 },
       };
       state.folders = [...state.folders, folder];

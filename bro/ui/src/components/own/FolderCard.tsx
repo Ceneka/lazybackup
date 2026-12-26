@@ -59,11 +59,11 @@ export function FolderCard({
   const running = activeJob !== null && isActiveJob(activeJob);
   const percent = running && activeJob ? jobPercent(activeJob) : null;
 
-  const backUpNow = async () => {
+  const backUpNow = async (acceptEmpty = false) => {
     setBusy(true);
     setActionError('');
     try {
-      const { jobId } = await ownApi.startBackup(folder.id);
+      const { jobId } = await ownApi.startBackup(folder.id, acceptEmpty);
       setStarting(true);
       track(jobId, () => {
         setStarting(false);
@@ -163,8 +163,27 @@ export function FolderCard({
       )}
 
       {folder.lastError && (
-        <Alert tone="warn">The last backup didn’t finish: {folder.lastError}</Alert>
+        <Alert tone="warn">
+          <p>The last backup didn’t finish: {folder.lastError}</p>
+          {folder.lastErrorCode === 'source_empty' && !running && (
+            <div className="mt-3 grid justify-items-start gap-2">
+              <p>
+                Only do this if you emptied the folder yourself. New versions will be empty, and older ones are removed
+                as usual once there are more than you keep.
+              </p>
+              <Button
+                variant="secondary"
+                disabled={busy || starting || blockedReason !== ''}
+                onClick={() => void backUpNow(true)}
+              >
+                Back up the empty folder
+              </Button>
+            </div>
+          )}
+        </Alert>
       )}
+
+      {folder.lastWarning && <Alert tone="warn">{folder.lastWarning}</Alert>}
 
       {finishedJob && finishedJob.warnings.length > 0 && (
         <JobWarnings warnings={finishedJob.warnings} done={finishedJob.state === 'done'} />
@@ -184,7 +203,7 @@ export function FolderCard({
 
       {!editing && (
         <div className="flex flex-wrap gap-2">
-          <Button disabled={busy || starting || running || blockedReason !== ''} onClick={backUpNow}>
+          <Button disabled={busy || starting || running || blockedReason !== ''} onClick={() => void backUpNow()}>
             {busy ? 'Starting…' : running || starting ? 'Backing up…' : 'Back up now'}
           </Button>
           <Button variant="secondary" onClick={() => setEditing(true)}>

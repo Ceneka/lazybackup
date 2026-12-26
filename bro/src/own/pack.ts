@@ -16,6 +16,10 @@ export type PackResult = {
   partCount: number;
   /** Size of the uncompressed tar stream (what extraction will write, headers included). */
   tarBytes: number;
+  /** Regular files and links stored. 0 means the archive holds no data. */
+  fileCount: number;
+  /** Items that exist but could not be read (permissions, a failing or locked disk). */
+  unreadableCount: number;
 };
 
 /** How a file is opened for reading. A seam so tests can simulate locked or vanished files. */
@@ -36,6 +40,9 @@ type OpenPart = { n: number; file: string; handle: FileHandle; bytes: number };
 
 type WalkContext = {
   skip: (rel: string, reason: string) => void;
+  /** `skip` for something that is still there but could not be read. */
+  skipUnread: (rel: string, error: unknown, what: string) => void;
+  stored: () => void;
   openFile: OpenFile;
   openHandles: Set<FileHandle>;
 };
@@ -124,8 +131,16 @@ export async function packFolder(options: PackOptions): Promise<PackResult> {
     }
   };
 
+  const counts = { files: 0, unreadable: 0 };
   const walk: WalkContext = {
     skip: (rel, reason) => options.onSkip?.(rel || '.', reason),
+    skipUnread: (rel, error, what) => {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') counts.unreadable += 1;
+      options.onSkip?.(rel || '.', vanishedOr(error, what));
+    },
+    stored: () => {
+      counts.files += 1;
+    },
     openFile: options.openFile ?? ((file) => fs.open(file, OPEN_FLAGS)),
     openHandles,
   };
@@ -172,6 +187,8 @@ export async function packFolder(options: PackOptions): Promise<PackResult> {
     tarSha256: hash.digest('hex'),
     partCount: state.partNumber,
     tarBytes: state.tarBytes,
+    fileCount: counts.files,
+    unreadableCount: counts.unreadable,
   };
 }
 
@@ -206,28 +223,29 @@ async function* walkDirectory(
     try {
       stat = await fs.lstat(full);
     } catch (error) {
-      walk.skip(childRel, vanishedOr(error, 'cannot be read'));
+      walk.skipUnread(childRel, error, 'cannot be read');
       continue;
     }
     if (stat.isSymbolicLink()) {
       let target: string;
       try {
         target = await fs.readlink(full);
-      } catch {
-        walk.skip(childRel, 'link cannot be read');
+      } catch (error) {
+        walk.skipUnread(childRel, error, 'link cannot be read');
         continue;
       }
       if (!symlinkStaysInside(childRel, target)) {
         walk.skip(childRel, 'link points outside the folder');
         continue;
       }
+      walk.stored();
       yield* headerBlocks({ path: childRel, type: 'SymbolicLink', mode: stat.mode, size: 0, mtime: stat.mtime, linkpath: target });
     } else if (stat.isDirectory()) {
       let children: string[];
       try {
         children = await fs.readdir(full);
-      } catch {
-        walk.skip(childRel, 'folder cannot be read');
+      } catch (error) {
+        walk.skipUnread(childRel, error, 'folder cannot be read');
         continue;
       }
       yield* headerBlocks({ path: `${childRel}/`, type: 'Directory', mode: stat.mode, size: 0, mtime: stat.mtime });
@@ -250,7 +268,7 @@ async function* packFile(walk: WalkContext, full: string, rel: string): AsyncGen
   try {
     handle = await walk.openFile(full);
   } catch (error) {
-    walk.skip(rel, vanishedOr(error, 'file cannot be read'));
+    walk.skipUnread(rel, error, 'file cannot be read');
     return;
   }
   walk.openHandles.add(handle);
@@ -261,6 +279,7 @@ async function* packFile(walk: WalkContext, full: string, rel: string): AsyncGen
       return;
     }
     const size = opened.size;
+    walk.stored();
     yield* headerBlocks({ path: rel, type: 'File', mode: opened.mode, size, mtime: opened.mtime });
     let remaining = size;
     const buffer = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, Math.max(size, 1)));
