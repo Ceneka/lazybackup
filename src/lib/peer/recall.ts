@@ -209,10 +209,20 @@ export async function ensureRecall(options: {
     );
   }
 
+  // A restore polls until its object arrives. The delete waits for an open
+  // recall, so one queued or released meanwhile must not end that restore.
+  const existing = await db.query.peerRecalls.findFirst({
+    where: and(
+      eq(peerRecalls.peerId, options.peerId),
+      eq(peerRecalls.objectKey, options.objectKey),
+      inArray(peerRecalls.status, ['pending', 'uploading', 'ready'])
+    ),
+  });
+  if (existing) return existing;
+
   // A delete already queued for this key wins over a recall: otherwise the peer
   // could upload an object the host is about to delete (and retention would race).
-  // Except while that delete is held back because this is the friend's only
-  // copy; once the recall is open, the open recall holds it back too.
+  // Except while that delete is held back because this is the friend's only copy.
   const deletion = await db.query.peerDeletes.findFirst({
     where: and(
       eq(peerDeletes.peerId, options.peerId),
@@ -251,15 +261,6 @@ export async function ensureRecall(options: {
       );
     }
   }
-
-  const existing = await db.query.peerRecalls.findFirst({
-    where: and(
-      eq(peerRecalls.peerId, options.peerId),
-      eq(peerRecalls.objectKey, options.objectKey),
-      inArray(peerRecalls.status, ['pending', 'uploading', 'ready'])
-    ),
-  });
-  if (existing) return existing;
 
   const id = nanoid();
   const expiresAt = new Date(Date.now() + (options.ttlMs ?? DEFAULT_TTL_MS));

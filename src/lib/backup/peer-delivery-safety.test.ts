@@ -444,6 +444,8 @@ describe('retention while newer versions are not delivered', () => {
     );
     for (const key of await stagedKeys()) await ack(key);
     expect(await offeredDeletes()).not.toContain(manifestKey(1));
+    // The restore keeps polling although a newer version has arrived.
+    expect((await ensureRecall({ peerId: PEER, objectKey: manifestKey(1) })).id).toBe(recall.id);
     await expireRecallsForObject(PEER, manifestKey(1));
     await expect(ensureRecall({ peerId: PEER, objectKey: manifestKey(1) })).rejects.toThrow(
       /queued for deletion/
