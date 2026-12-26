@@ -67,18 +67,44 @@ export async function maybeEncryptLocalArtifact(options: {
   };
 }
 
+const escapeGlob = (value: string) => value.replace(/[\\*?[\]]/g, '\\$&');
+
 /**
- * tar arguments that leave out exactly one folder. GNU tar would also match the
- * same path deeper in the tree unless it is anchored; BusyBox tar always
- * matches a pattern with a slash from the start and has no such option.
+ * tar arguments that leave out exactly one folder of the source. A tar pattern
+ * also matches the same path deeper in the tree. GNU tar can anchor it; BusyBox
+ * tar cannot, so there the run fails if such a deeper folder exists instead of
+ * silently leaving it out of the backup.
  */
-async function excludeFolderArgs(memberPath: string): Promise<string[]> {
-  const exclude = `--exclude=${memberPath.replace(/[\\*?[\]]/g, '\\$&')}`;
+async function excludeFolderArgs(sourceDir: string, folder: string): Promise<string[]> {
+  const base = path.basename(sourceDir);
+  const exclude = `--exclude=${escapeGlob(`${base}/${folder}`)}`;
   const gnu = await execFileAsync('tar', ['--version']).then(
     ({ stdout }) => stdout.includes('GNU tar'),
     () => false
   );
-  return gnu ? ['--anchored', exclude, '--no-anchored'] : [exclude];
+  if (gnu) return ['--anchored', exclude, '--no-anchored'];
+
+  const root = escapeGlob(sourceDir);
+  const found = await execFileAsync(
+    'find',
+    [
+      sourceDir,
+      '-path', `${root}/${escapeGlob(folder)}`, '-prune',
+      '-o', '-path', `${root}*/${escapeGlob(`${base}/${folder}`)}`, '-print', '-prune',
+    ],
+    { maxBuffer: 16 * 1024 * 1024 }
+  ).catch((error: { code?: unknown; stdout?: string }) => {
+    // Unreadable or vanished entries: tar reports those itself.
+    if (typeof error.code === 'number') return { stdout: error.stdout ?? '' };
+    throw error;
+  });
+  const deeper = found.stdout.split('\n')[0];
+  if (deeper) {
+    throw new Error(
+      `The backup destination "${path.join(sourceDir, folder)}" is inside the source, and tar on this host cannot leave it out without also leaving out "${deeper}". Move the destination outside the source.`
+    );
+  }
+  return [exclude];
 }
 
 /** Tar a local directory (or file) to a .tar.gz then optionally encrypt. */
@@ -117,12 +143,12 @@ export async function packLocalPathArchive(options: {
   const resolved = path.resolve(options.sourcePath);
   const parent = path.dirname(resolved);
   const base = path.basename(resolved);
-  if (options.excludeFolder) {
-    excludeArgs.push(...(await excludeFolderArgs(`${base}/${options.excludeFolder}`)));
-  }
 
   try {
     options.signal?.throwIfAborted();
+    if (options.excludeFolder) {
+      excludeArgs.push(...(await excludeFolderArgs(resolved, options.excludeFolder)));
+    }
     const inspector = createArtifactInspector(tarName);
     await streamCommandOutputToFile({
       argv: ['tar', '-czf', '-', ...excludeArgs, '-C', parent, base],
