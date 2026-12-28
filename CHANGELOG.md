@@ -11,6 +11,12 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- **Unraid template** — `appdata` is now mounted read-only at `/source`, so it
+  can be backed up right after installing. SSH keys are optional, and there are
+  new settings for a temp folder and for S3 storage on your LAN.
+
 ## [0.11.0] - 2026-12-28
 
 This release follows an audit of everything that could lose a backup or stop one

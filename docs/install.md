@@ -70,7 +70,7 @@ Before the instance is reachable from anything you do not trust, go through the
 
 ## Install catalogs
 
-- **Unraid** — Community Applications XML: [`deploy/unraid/lazybackup.xml`](../deploy/unraid/lazybackup.xml) (`ghcr.io/ceneka/lazybackup:latest`, port 3000, data / backups / SSH mounts).
+- **Unraid** — Community Applications XML: [`deploy/unraid/lazybackup.xml`](../deploy/unraid/lazybackup.xml) (`ghcr.io/ceneka/lazybackup:latest`, port 3000). It mounts `/mnt/user/appdata` read-only at `/source`, so pick **This host** and a folder such as `/source/nextcloud` as the source; backups land in `/backups` (`/mnt/user/backups/lazybackup`). To restore in place, change that mount to Read/Write. For Docker volumes and container databases, add the Unraid server itself over SSH ([why](./docker-volumes.md)).
 - **TrueNAS SCALE** — Compose: [`deploy/truenas/compose.yml`](../deploy/truenas/compose.yml) (same mounts as the root `docker-compose.yml`).
 
 ## Manual install
