@@ -13,6 +13,7 @@ import { bandwidthLimitBytesPerSecond } from '@/lib/backup/bandwidth';
 import { createThrottleTransform } from '@/lib/net/throttle';
 import { remotePathShellWord } from './rsync';
 import { streamFileToRemoteCommand, type SshCommandTarget } from './stream-command';
+import { REMOTE_STANDARD_PATH } from './remote-path';
 
 /** First log line of every copy that ran without rsync on the server. */
 export const SSH_TRANSFER_LOG_LINE = 'Transfer: SSH stream (no rsync on the server)';
@@ -55,7 +56,7 @@ export async function pushFileOverSsh(options: {
     port: options.target.port,
     identityKeyPath: options.target.identityKeyPath,
     remoteCommand:
-      'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; umask 077; ' +
+      `${REMOTE_STANDARD_PATH}; umask 077; ` +
       `if cat > ${temp} && size=$(wc -c < ${temp}) && { [ "$size" -eq ${stat.size} ] || ` +
       `{ echo "wrote $size of ${stat.size} bytes" >&2; false; }; } && ` +
       `chmod ${options.keepExistingMode ? `"$(stat -c %a ${target} 2>/dev/null || echo ${mode})"` : mode} ${temp}${options.toTemporaryName ? '' : ` && mv -f ${temp} ${target}`}; then exit 0; fi; rm -f ${temp}; exit 1`,

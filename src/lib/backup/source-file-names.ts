@@ -9,6 +9,7 @@ import { isBackupArtifactFileName } from './file-retention';
 import { LINKED_COPY_SOURCE_PATH } from './linked-copy';
 import { expandLocalPath } from './local-paths';
 import { parseRestoreSnapshot } from './restore-snapshot';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
 type ServerRow = typeof servers.$inferSelect;
 type S3ProfileRow = typeof s3Profiles.$inferSelect;
@@ -35,7 +36,7 @@ export async function listRemoteEntryNames(
 ): Promise<string[]> {
   const word = remotePathShellWord(remotePath);
   const result = await ssh.execCommand(
-    `export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; ` +
+    `export ${REMOTE_STANDARD_PATH}; ` +
       `if [ -f ${word} ]; then basename -- ${word}; else cd ${word} && ls -1A; fi`
   );
   if (result.code !== 0) {

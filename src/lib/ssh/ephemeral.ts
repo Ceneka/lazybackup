@@ -34,11 +34,9 @@ import {
 } from './remote-operand';
 import { RsyncOutputCollector, resolveRsyncExit } from './rsync-output';
 import { ensureSshTempDir } from './temp-dir';
+import { REMOTE_STANDARD_PATH } from './remote-path';
 
 const execFileAsync = promisify(execFile);
-
-const REMOTE_STANDARD_PATH =
-  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
 
 /** Marker prefix embedded in authorized_keys comments for reliable cleanup. */
 export const EPHEMERAL_KEY_MARKER_PREFIX = 'lazybackup-ephemeral:';

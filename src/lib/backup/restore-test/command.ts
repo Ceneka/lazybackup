@@ -14,11 +14,9 @@ import type { SshSession } from '@/lib/ssh/session';
 import { shellSingleQuote } from '@/lib/ssh/rsync';
 import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
 type ServerRow = typeof servers.$inferSelect;
-
-const REMOTE_STANDARD_PATH =
-  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
 
 export const RESTORE_TEST_CONTAINER_PREFIX = 'lazybackup-restore-test-';
 export const RESTORE_TEST_LABEL = 'lazybackup.restore-test';

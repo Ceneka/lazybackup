@@ -7,9 +7,7 @@ import {
 } from '@/lib/docker/volumes';
 import { shellSingleQuote } from '@/lib/ssh/rsync';
 import type { SshSession } from '@/lib/ssh/session';
-
-const REMOTE_STANDARD_PATH =
-  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
 export type DatabaseEngineHint = 'postgres' | 'mysql' | 'mariadb';
 

@@ -9,9 +9,7 @@ import { randomBytes } from 'crypto';
 import fs from 'fs/promises';
 import { remotePathShellWord, shellSingleQuote } from '@/lib/ssh/rsync';
 import type { RemoteCommandRunner } from './verify-artifact';
-
-const REMOTE_STANDARD_PATH =
-  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
 /** `.<archive>.<16 hex>.partial`, matched by {@link PARTIAL_ARCHIVE_RE}. */
 export function partialArchiveName(archiveName: string): string {

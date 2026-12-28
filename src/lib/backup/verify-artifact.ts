@@ -19,6 +19,7 @@ import {
   type ArchiveSelfTestKind,
   type ArchiveSelfTestResult,
 } from './artifact-inspect';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
 export type { ArchiveSelfTestKind, ArchiveSelfTestResult };
 export { archiveSelfTestKind };
@@ -68,7 +69,7 @@ export function buildRemoteSha256Command(remotePath: string): string {
     'elif command -v shasum >/dev/null 2>&1; then shasum -a 256 -- "$1";',
     `else echo ${REMOTE_SHA256_NO_TOOL}; fi`,
   ].join(' ');
-  return `PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" sh -c ${shellSingleQuote(
+  return `${REMOTE_STANDARD_PATH} sh -c ${shellSingleQuote(
     script
   )} sh ${remotePathShellWord(remotePath)}`;
 }

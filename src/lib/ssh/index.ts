@@ -16,6 +16,7 @@ import {
 } from './rsync';
 import { pushFileOverSsh } from './push-file';
 import { localRsyncOperand, scpRemoteSource } from './remote-operand';
+import { REMOTE_STANDARD_PATH } from './remote-path';
 
 const execFileAsync = promisify(execFile);
 
@@ -55,9 +56,6 @@ export function remoteCommandFound(result: {
 }
 
 /** Non-interactive SSH sessions often get a minimal PATH (no /usr/bin), so bare `command -v rsync` fails. */
-const REMOTE_STANDARD_PATH =
-  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
-
 /**
  * Whether rsync exists on the remote host. Backups **prefer** this: if true, rsync is used and SCP is not.
  */
