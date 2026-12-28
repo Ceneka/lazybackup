@@ -1,0 +1,79 @@
+name: Mirror to Docker Hub
+
+# Copies the image CI already tested and published on GHCR. GHCR stays the main
+# registry; nothing is rebuilt here. CI calls this after each release, and "Run
+# workflow" copies an existing release by hand.
+#
+# Needs the DOCKERHUB_TOKEN repository secret: a Docker Hub access token of the
+# `ceneka` account with Read & Write permission.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to copy, for example v0.11.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    env:
+      SOURCE_IMAGE: ghcr.io/ceneka/lazybackup
+      TARGET_IMAGE: docker.io/ceneka/lazybackup
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - name: Check the Docker Hub token
+        id: token
+        run: |
+          if [ -n "$DOCKERHUB_TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "::error::Add the DOCKERHUB_TOKEN repository secret first."
+            exit 1
+          else
+            echo "::warning::DOCKERHUB_TOKEN is not set: Docker Hub was not updated."
+          fi
+
+      - name: Checkout repository
+        if: steps.token.outputs.present == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        if: steps.token.outputs.present == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GitHub Container Registry (GHCR)
+        if: steps.token.outputs.present == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login to Docker Hub
+        if: steps.token.outputs.present == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ceneka
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Copy the image
+        if: steps.token.outputs.present == 'true'
+        env:
+          TAG: ${{ inputs.tag }}
+        run: bash scripts/mirror-image.sh "$TAG"

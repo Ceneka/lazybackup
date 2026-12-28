@@ -11,6 +11,11 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Docker Hub** — the image is also available as `ceneka/lazybackup`. It is an
+  exact copy; `ghcr.io/ceneka/lazybackup` is still the main address.
+
 ### Changed
 
 - **Unraid template** — `appdata` is now mounted read-only at `/source`, so it

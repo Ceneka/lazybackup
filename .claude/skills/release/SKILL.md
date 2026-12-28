@@ -146,12 +146,17 @@ gh run list --limit 5                              # CI + Publish LazyBro on the
 gh run watch <run-id> --exit-status                # or check back later
 gh release view vX.Y.Z                             # title "LazyBackup vX.Y.Z", notes + install footer, LazyBro files
 docker manifest inspect ghcr.io/ceneka/lazybackup:vX.Y.Z   # amd64 + arm64
+docker manifest inspect ceneka/lazybackup:vX.Y.Z   # Docker Hub copy
 ```
 
 The `deploy-landing` job (after `github-release`) triggers the lazy.zic.ar
 build; pushes to `main` alone never publish the landing.
 
 Report: tag, Release URL, image tags, and any failed job with its log excerpt.
+If only `mirror-docker-hub` failed, the release is fine: run the "Mirror to
+Docker Hub" workflow by hand with the tag (`gh workflow run
+mirror-docker-hub.yml -f tag=vX.Y.Z`). A warning there about `DOCKERHUB_TOKEN`
+means the secret is missing.
 If `github-release` failed but images pushed, re-running that job is safe
 (it edits an existing Release).
 
