@@ -310,6 +310,20 @@ jobs:
             "${IMAGE}:${TAG}-arm64"
           docker buildx imagetools inspect "${IMAGE}:${TAG}"
 
+  # Docker Hub gets a copy of the same image. No other job waits for it, so a
+  # Docker Hub problem never holds back a release.
+  mirror-docker-hub:
+    needs: [publish-ghcr]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/mirror-docker-hub.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
   # v* tags: GitHub Release body = CHANGELOG section (see bun run release).
   # LazyBro may create the same tag first to attach binaries; edit keeps assets.
   github-release:

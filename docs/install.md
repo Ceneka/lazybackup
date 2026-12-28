@@ -39,6 +39,7 @@ source.
 The image is multi-arch (`linux/amd64` and `linux/arm64`). `:latest` moves on every `v*` release;
 pin a release tag (`ghcr.io/ceneka/lazybackup:vX.Y.Z`, see the
 [latest release](https://github.com/Ceneka/lazybackup/releases/latest)) if you prefer reproducible upgrades.
+The same image is copied to Docker Hub as `ceneka/lazybackup`, if you cannot use GHCR.
 
 Or with Docker Compose (pulls the image, persists the database volume). No `.env` is required —
 defaults are port 3000 and `./backups` on the host.
