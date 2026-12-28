@@ -8,6 +8,7 @@ import { assertBandwidthLimitKbps } from '@/lib/backup/bandwidth';
 import { PRESERVE_METADATA_RSYNC_FLAGS } from '@/lib/backup/preserve-metadata';
 import { ensureKnownHostsFile, sshStrictHostKeyCliOptions } from './known-hosts';
 import { RsyncOutputCollector, resolveRsyncExit } from './rsync-output';
+import { REMOTE_STANDARD_PATH } from './remote-path';
 
 const execFileAsync = promisify(execFile);
 
@@ -312,9 +313,6 @@ export type RsyncExecTarget = {
   }>;
 };
 
-const REMOTE_RSYNC_PATH =
-  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
-
 /**
  * Probe the remote rsync binary's ACL/xattr support (`rsync --version`).
  * Never throws; returns `available:false` with detail when rsync is absent.
@@ -323,7 +321,7 @@ export async function probeRemoteRsyncCapabilities(
   ssh: RsyncExecTarget
 ): Promise<RsyncMetadataCapabilities> {
   try {
-    const result = await ssh.execCommand(`${REMOTE_RSYNC_PATH} rsync --version`);
+    const result = await ssh.execCommand(`${REMOTE_STANDARD_PATH} rsync --version`);
     const output = `${result.stdout || ''}${result.stderr ? `\n${result.stderr}` : ''}`;
     if (result.code !== 0 && result.code !== null && result.code !== undefined) {
       const line = (result.stderr || result.stdout || '')

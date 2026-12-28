@@ -15,9 +15,7 @@ import {
   sweepRemoteDeletingVersions,
   type RemoteShell,
 } from './version-removal';
-
-const REMOTE_STANDARD_PATH =
-  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
 export type { RemoteShell };
 

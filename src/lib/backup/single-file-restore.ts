@@ -27,9 +27,7 @@ import {
 } from '@/lib/ssh/rsync';
 import { pushFileOverSsh } from '@/lib/ssh/push-file';
 import { localRsyncOperand } from '@/lib/ssh/remote-operand';
-
-const REMOTE_STANDARD_PATH =
-  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
 /** True when the restored tree is one regular file (single-file source). */
 export async function isSingleFileRestoreTree(treePath: string): Promise<boolean> {

@@ -54,13 +54,10 @@ import {
   type ChunkStore,
   type StoreObjectInfo,
 } from './store';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
 /** `find` tests that skip the root's `lost+found` (pruned before it is opened). */
 const PRUNE_FSCK_DIR = `-path './${FSCK_DIR}' -prune -o`;
-
-const REMOTE_STANDARD_PATH =
-  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH";';
-
 
 /**
  * Shell lines that verify an uploaded temp file's exact byte size and (when
@@ -223,7 +220,7 @@ export class SshChunkStore implements ChunkStore {
     command: string,
     options?: { stdin?: string | Buffer; stdinPath?: string; signal?: AbortSignal }
   ): Promise<ChunkSshCommandResult> {
-    return this.session.execCommand(`${REMOTE_STANDARD_PATH} ${command}`, options);
+    return this.session.execCommand(`${REMOTE_STANDARD_PATH}; ${command}`, options);
   }
 
   private async listDirObjects(

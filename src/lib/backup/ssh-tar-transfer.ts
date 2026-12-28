@@ -50,15 +50,15 @@ import {
   streamRemoteCommandOutput,
   type SshCommandTarget,
 } from '@/lib/ssh/stream-command';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
-const REMOTE_PATH = 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
 const MAX_NAMES = 20;
 const READ_BYTES = 256 * 1024;
 const MAX_LINK_LIST_BYTES = 256 * 1024 * 1024;
 
 /** Whether the server has a `tar` command. */
 export async function checkRemoteHasTar(ssh: SshSession): Promise<boolean> {
-  const result = await ssh.execCommand(`${REMOTE_PATH}; command -v tar`);
+  const result = await ssh.execCommand(`${REMOTE_STANDARD_PATH}; command -v tar`);
   return result.code === 0 && Boolean(result.stdout?.trim());
 }
 
@@ -295,7 +295,7 @@ async function removeReplacedSymlinks(options: {
   const word = remotePathShellWord(options.remoteDestination);
   const listing = await streamRemoteCommandOutput({
     ...options.target,
-    remoteCommand: `${REMOTE_PATH}; cd ${word} && { find . -type l -print0 2>/dev/null || find . -type l | tr '\\n' '\\000'; }`,
+    remoteCommand: `${REMOTE_STANDARD_PATH}; cd ${word} && { find . -type l -print0 2>/dev/null || find . -type l | tr '\\n' '\\000'; }`,
     signal: options.signal,
     maxBytes: MAX_LINK_LIST_BYTES,
     label: 'Destination listing',
@@ -333,7 +333,7 @@ async function removeReplacedSymlinks(options: {
       return shellSingleQuote(`./${text}`);
     });
     const removed = await options.ssh.execCommand(
-      `${REMOTE_PATH}; cd ${word} && rm -f -- ${words.join(' ')}`,
+      `${REMOTE_STANDARD_PATH}; cd ${word} && rm -f -- ${words.join(' ')}`,
       { signal: options.signal }
     );
     if (removed.code !== 0) {
@@ -352,7 +352,7 @@ async function listExistingModes(options: {
 }): Promise<Map<string, number>> {
   const listing = await streamRemoteCommandOutput({
     ...options.target,
-    remoteCommand: `${REMOTE_PATH}; cd ${remotePathShellWord(options.remoteDestination)} && find . \\( -type f -o -type d \\) -exec stat -c '%a %n' {} +`,
+    remoteCommand: `${REMOTE_STANDARD_PATH}; cd ${remotePathShellWord(options.remoteDestination)} && find . \\( -type f -o -type d \\) -exec stat -c '%a %n' {} +`,
     signal: options.signal,
     maxBytes: MAX_LINK_LIST_BYTES,
     label: 'Destination listing',
@@ -415,7 +415,7 @@ export async function pushTreeOverSsh(options: {
   const result = await streamFileToRemoteCommand({
     ...options.target,
     // umask 000: tar applies the source modes, as `rsync -a` does.
-    remoteCommand: `${REMOTE_PATH}; cd ${remotePathShellWord(options.remoteDestination)} && umask 000 && tar -xf -`,
+    remoteCommand: `${REMOTE_STANDARD_PATH}; cd ${remotePathShellWord(options.remoteDestination)} && umask 000 && tar -xf -`,
     inputStream: input,
     inputLabel: options.localSource,
     signal: options.signal,
@@ -466,7 +466,7 @@ function buildPullCommand(remotePath: string, excludePatterns: readonly string[]
   const script = excludes
     ? `if tar --help 2>&1 | grep -q -e --exclude; then LC_ALL=C tar ${excludes} -cf - .; else ${plain}; fi`
     : plain;
-  return `${REMOTE_PATH}; ${wrapTarCommand(remotePathShellWord(remotePath), script, false)}`;
+  return `${REMOTE_STANDARD_PATH}; ${wrapTarCommand(remotePathShellWord(remotePath), script, false)}`;
 }
 
 /** Writes tar members below `root` without ever following a symlink there. */
@@ -698,7 +698,7 @@ export async function pullTreeOverSsh(options: {
     }
     let index = 0;
     await run(
-      `${REMOTE_PATH}; ${buildHardlinkTarCommand({ kind: 'server', sourcePath: options.remotePath, gzip: false })}`,
+      `${REMOTE_STANDARD_PATH}; ${buildHardlinkTarCommand({ kind: 'server', sourcePath: options.remotePath, gzip: false })}`,
       Buffer.concat(deferred.flatMap((link) => [Buffer.from('./'), link.target, Buffer.from('\n')])),
       async (member) => {
         const name = normalizeSourceMemberName(member.header.nameBytes);

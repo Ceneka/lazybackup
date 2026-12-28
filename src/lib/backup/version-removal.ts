@@ -4,6 +4,7 @@ import * as path from 'path';
 import { remotePathShellWord } from '@/lib/ssh/rsync';
 import { errorSnippet } from './error-snippet';
 import { DELETING_VERSION_PREFIX, parseDeletingVersionName } from './version-names';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
 export type RemoteShell = {
   execCommand(command: string): Promise<{
@@ -109,8 +110,7 @@ export async function sweepLocalDeletingVersions(baseDir: string): Promise<strin
   return failures;
 }
 
-const REMOTE_PATH_EXPORT =
-  'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";';
+const REMOTE_PATH_EXPORT = `export ${REMOTE_STANDARD_PATH};`;
 
 function joinRemote(baseDir: string, name: string): string {
   return `${baseDir.replace(/\/+$/, '')}/${name}`;

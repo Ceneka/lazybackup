@@ -23,6 +23,7 @@ import {
 import { remotePathShellWord } from '@/lib/ssh/rsync';
 import { sshStrictHostKeyPinnedCliOptions } from '@/lib/ssh/known-hosts';
 import type { SshSession } from './session';
+import { REMOTE_STANDARD_PATH } from './remote-path';
 
 describe('ephemeral authorized_keys helpers', () => {
   test('builds marker with prefix', () => {
@@ -143,7 +144,7 @@ describe('remote path expansion and mkdir safety', () => {
 describe('remote file retention listing (BusyBox + GNU)', () => {
   test('builds a portable find/stat command with ~ expansion and quoting', () => {
     expect(buildRemoteFileListCommand('~/backups')).toBe(
-      `PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" cd "$HOME"/'backups' && find . -maxdepth 1 -type f -exec stat -c '%Y %n' {} +`
+      `${REMOTE_STANDARD_PATH} cd "$HOME"/'backups' && find . -maxdepth 1 -type f -exec stat -c '%Y %n' {} +`
     );
     expect(buildRemoteFileListCommand('/srv/my backups')).toContain(`cd '/srv/my backups'`);
     expect(buildRemoteFileListCommand("/srv/it's here")).toContain(`cd '/srv/it'\\''s here'`);

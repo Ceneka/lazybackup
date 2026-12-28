@@ -17,6 +17,13 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   can be backed up right after installing. SSH keys are optional, and there are
   new settings for a temp folder and for S3 storage on your LAN.
 
+### Fixed
+
+- **NixOS servers** — LazyBackup now finds `rsync`, `docker` and database tools
+  on servers that keep them outside the usual folders, such as NixOS. Before,
+  folder backups from those servers used a slower method and Docker sources
+  failed. Folders in the server's own `PATH` are now searched too.
+
 ## [0.11.0] - 2026-12-28
 
 This release follows an audit of everything that could lose a backup or stop one

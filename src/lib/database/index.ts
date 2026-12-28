@@ -36,11 +36,9 @@ import { assertRestorableLocalTarget } from '@/lib/backup/local-paths';
 import { OBJECT_COUNTS_LOG_PREFIX } from './object-counts';
 import { spawnGroup, spawnGroupForStream } from './process-group';
 import { loadSqlDump, type LoadConnection } from './restore-load';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
 const execFileAsync = promisify(execFile);
-
-const REMOTE_STANDARD_PATH =
-  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
 
 export type DbEngine = 'postgres' | 'mysql' | 'mariadb' | 'sqlite';
 export type DbClient = 'native' | 'docker';

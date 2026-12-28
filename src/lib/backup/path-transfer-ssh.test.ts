@@ -47,9 +47,7 @@ function session(options: { rsync?: boolean; tar?: boolean; commands?: string[] 
       if (command.includes('command -v tar') && options.tar === false) {
         return { code: 1, signal: null, stdout: '', stderr: '' };
       }
-      // The app probes a fixed PATH; this machine may keep rsync elsewhere (NixOS).
-      const local = command.endsWith('command -v rsync') ? 'command -v rsync' : command;
-      const run = spawnSync('sh', ['-c', local], { encoding: 'utf8', input: '' });
+      const run = spawnSync('sh', ['-c', command], { encoding: 'utf8', input: '' });
       void execOptions;
       return { code: run.status, signal: null, stdout: run.stdout, stderr: run.stderr };
     },

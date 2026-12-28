@@ -36,14 +36,12 @@ import {
   type StreamSpawn,
 } from '@/lib/ssh/stream-command';
 import type { SshSession } from '@/lib/ssh/session';
+import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 
 const execFileAsync = promisify(execFile);
 
 /** Docker volume names: start with alphanumeric, then alnum / _ . - */
 export const DOCKER_VOLUME_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
-
-const REMOTE_STANDARD_PATH =
-  'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"';
 
 const HELPER_IMAGE = 'alpine';
 
