@@ -97,6 +97,21 @@ describe('remote version directories expand ~ like rsync', () => {
     expect(commands.some((command) => command.includes(' rm -rf -- '))).toBe(false);
   });
 
+  test('retention orders remote folders by known history instants', async () => {
+    const { ssh } = fakeSsh({
+      list: ['2026-12-13_02-30-00', '2026-12-12_20-30-00'],
+    });
+    const deleted = await cleanupRemoteVersionDirs(ssh, '/srv/backups', 1, {
+      timeZone: 'America/Los_Angeles',
+      folderTimes: new Map([
+        ['2026-12-13_02-30-00', Date.parse('2026-12-13T02:30:00Z')],
+        ['2026-12-12_20-30-00', Date.parse('2026-12-13T04:30:00Z')],
+      ]),
+    });
+
+    expect(deleted.removed).toEqual(['/srv/backups/2026-12-13_02-30-00']);
+  });
+
   test('a failed remote delete is reported and does not stop the others', async () => {
     const { ssh } = fakeSsh({
       list: ['2026-08-07_23-15-01', '2026-08-07_23-15-02', '2026-08-07_23-15-03'],

@@ -7,6 +7,7 @@ import {
   type LinkedCopyDestinationLike,
   type LinkedCopyParentLike,
 } from './linked-copy';
+import { loadPhysicalDestinationEndpoint } from './destination-endpoints';
 
 export type LinkedCopyParentLookup = (
   id: string
@@ -28,14 +29,41 @@ async function defaultParentLookup(id: string): Promise<LinkedCopyParentLike | n
       destinationPath: true,
     },
     with: {
-      destinationServer: { columns: { authType: true } },
+      destinationServer: { columns: { host: true, port: true, username: true, authType: true } },
+      destinationS3Profile: { columns: { endpoint: true, bucket: true } },
     },
   });
   if (!row) return null;
   return {
     ...row,
+    destinationServer: row.destinationServer
+      ? {
+          host: row.destinationServer.host,
+          port: row.destinationServer.port,
+          username: row.destinationServer.username,
+        }
+      : null,
+    destinationS3Profile: row.destinationS3Profile
+      ? {
+          endpoint: row.destinationS3Profile.endpoint,
+          bucket: row.destinationS3Profile.bucket,
+        }
+      : null,
     destinationServerAuthType: row.destinationServer?.authType ?? null,
   };
+}
+
+async function withPhysicalEndpoint<T extends LinkedCopyDestinationLike>(value: T): Promise<T> {
+  const kind = value.destinationKind || 'local';
+  if (kind !== 'server' && kind !== 's3') return value;
+  if (kind === 'server' && (value.destinationServer || !value.destinationServerId)) return value;
+  if (kind === 's3' && (value.destinationS3Profile || !value.destinationS3ProfileId)) return value;
+  const endpoint = await loadPhysicalDestinationEndpoint({
+    destinationKind: kind,
+    destinationServerId: value.destinationServerId,
+    destinationS3ProfileId: value.destinationS3ProfileId,
+  });
+  return { ...value, ...endpoint };
 }
 
 /**
@@ -54,10 +82,12 @@ export async function assertLinkedCopyRules(
       { path: ['copyOfConfigId'], message: 'A backup cannot copy itself' },
     ]);
   }
-  const parent = await lookup(parentId);
+  const parentRow = await lookup(parentId);
+  const parent = parentRow ? await withPhysicalEndpoint(parentRow) : null;
+  const copyWithEndpoint = await withPhysicalEndpoint(copy);
   const issues = linkedCopyRuleIssues({
     parent,
-    copy,
+    copy: copyWithEndpoint,
     // Creating a copy rejects an instance parent; an existing copy stays editable.
     creating: !copy.copyId,
   });

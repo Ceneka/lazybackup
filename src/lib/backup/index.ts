@@ -50,17 +50,29 @@ import {
   type RestoreArtifactStreamInput,
 } from '@/lib/backup/restore-input';
 import {
-  buildGitRemoteExtractCommand,
+  GIT_MIRROR_TEMP_PREFIX,
   createS3RestoreSink,
   restorePathStreamLocal,
   restorePathStreamRemote,
   restorePathStreamS3,
   scanPathRestoreArchive,
+  type PathRestoreScan,
 } from '@/lib/backup/path-stream-restore';
+import {
+  buildRemoteGitMirrorRestoreCommands,
+  commitLocalGitMirror,
+  gitMirrorRootName,
+  inspectLocalGitMirrorTarget,
+  remoteGitMirrorRefusal,
+  unchangedGitMirrorError,
+} from '@/lib/backup/git-mirror-restore';
 import { streamFileToCommandInput, streamFileToRemoteCommand } from '@/lib/ssh/stream-command';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import { extractTarGzArchive, type ExtractedArchive } from './tar-extract';
-import { guardEmptySource } from '@/lib/backup/empty-source-guard';
+import {
+  guardEmptySource,
+  type SourceSymlinkPolicy,
+} from '@/lib/backup/empty-source-guard';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
 import { landGitMirrorDedup } from '@/lib/backup/git-dedup-source';
@@ -1905,6 +1917,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
     // After the pre-backup commands (they may mount the source), before anything
     // touches the destination: an unexpectedly empty source fails the run.
+    // Plain tree copies skip rsync --safe-links symlinks; archives and Docker
+    // volumes keep every link; S3 tree uploads keep none.
+    const sourceSymlinkPolicy: SourceSymlinkPolicy =
+      sourceType === 'docker_volume' || useDedup || useEncryptedLand
+        ? 'all'
+        : destinationKind === 's3'
+          ? 'none'
+          : 'rsync-safe';
     const sourceLog = await guardEmptySource({
       configId: config.id,
       historyId,
@@ -1912,6 +1932,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       sourceKind,
       sourcePath: config.sourcePath,
       allowEmptySource: Boolean(config.allowEmptySource),
+      symlinkPolicy: sourceSymlinkPolicy,
       // A plain S3 → local copy downloads the whole prefix (no excludes).
       excludePatterns:
         sourceKind === 's3' && destinationKind === 'local' && !useDedup && !useEncryptedLand
@@ -2178,6 +2199,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             enableEncryption: true,
             archiveName: packed.archiveName,
             localPath: packed.localPath,
+            historyId,
             knownSourceSha256: packed.inspection.sha256,
             signal,
           });
@@ -2435,6 +2457,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
                 enableEncryption: true,
                 archiveName,
                 localPath: packedLocalPath,
+                historyId,
                 knownSourceSha256: packInspection.sha256,
                 signal,
               });
@@ -2706,6 +2729,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
                 enableEncryption: true,
                 archiveName,
                 localPath: packedLocalPath,
+                historyId,
                 knownSourceSha256: packInspection.sha256,
                 signal,
               });
@@ -3253,6 +3277,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           // With dedup the chunks are encrypted individually; the packed archive stays plain.
           enableEncryption: useEncryptedLand && !useDedup,
           excludePatterns,
+          historyId,
           signal,
         });
         encryptTmpPaths.push(packed.tmpDir);
@@ -4368,6 +4393,7 @@ async function executeLinkedCopyArchive(
         enableEncryption,
         archiveName,
         localPath: localArchivePath!,
+        historyId,
         signal,
       });
       tempPaths.push(...materialized.tmpPaths);
@@ -7057,66 +7083,89 @@ async function restoreGitRepoBackupUnlocked(
     // The mirror archive is extracted as root on this host or an SSH target.
     // Apply the same member checks as path restores before any extraction; a
     // stream input is checked over one complete pass, then read again.
+    let scan: PathRestoreScan;
     if (input.kind === 'file') {
-      await scanPathRestoreArchive(createReadStream(input.path), {
+      scan = await scanPathRestoreArchive(createReadStream(input.path), {
         allowExternalSymlinks: false,
         ignoreZeros: true,
         signal,
       });
     } else {
       livePhase('checking archive');
-      await scanPathRestoreArchive(input.open(signal), {
+      scan = await scanPathRestoreArchive(input.open(signal), {
         allowExternalSymlinks: false,
         ignoreZeros: true,
         signal,
       });
     }
+    const mirrorName = gitMirrorRootName(scan);
     signal?.throwIfAborted();
-    const partialMirror = (target: string, error: unknown) =>
-      new Error(
-        `Git mirror extraction into ${target} failed; it may hold a partially restored mirror: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      );
 
     if (host.kind === 'local') {
       const dest = assertRestorableLocalTarget(targetPath, {
         protectedPaths: [effective.destinationKind === 'local' ? effective.destinationPath : null],
       });
+      // Refuse a symlink / non-directory / non-bare mirror before writing.
+      await inspectLocalGitMirrorTarget(dest, mirrorName);
       livePhase('extracting Git mirror');
       liveLog(`Extracting Git mirror into ${dest}…`);
       await fs.mkdir(dest, { recursive: true });
+      const tempDir = await fs.mkdtemp(path.join(dest, GIT_MIRROR_TEMP_PREFIX));
+      let preserveTemp = false;
       try {
-        if (input.kind === 'file') {
-          await execFileAsync(
-            'tar',
-            ['-xzf', input.path, '-C', dest],
-            signal ? { signal } : undefined
-          );
-        } else {
-          await restoreTransportDeps.streamFileToCommandInput({
-            argv: ['tar', '-xzf', '-', '-C', dest],
-            inputStream: input.open(signal),
-            inputLabel: input.label,
-            signal,
-            label: 'tar extract',
-          });
+        try {
+          if (input.kind === 'file') {
+            await execFileAsync(
+              'tar',
+              ['-xzf', input.path, '-C', tempDir],
+              signal ? { signal } : undefined
+            );
+          } else {
+            await restoreTransportDeps.streamFileToCommandInput({
+              argv: ['tar', '-xzf', '-', '-C', tempDir],
+              inputStream: input.open(signal),
+              inputLabel: input.label,
+              signal,
+              label: 'tar extract',
+            });
+          }
+          signal?.throwIfAborted();
+        } catch (error) {
+          throw unchangedGitMirrorError(dest, error);
         }
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        throw partialMirror(dest, error);
+        let commit: { replacedExisting: boolean };
+        try {
+          commit = await commitLocalGitMirror({
+            tempDir,
+            mirrorPath: path.join(dest, mirrorName),
+            mirrorName,
+          });
+        } catch (error) {
+          preserveTemp = Boolean((error as { preserveTemp?: boolean }).preserveTemp);
+          throw error;
+        }
+        transferLines.push(
+          `Local Git restore: ${inputLabel} → ${dest}`,
+          input.kind === 'stream' ? 'Transfer: tar stream (no temporary archive)' : '',
+          commit.replacedExisting
+            ? `Replaced existing Git mirror at ${path.join(dest, mirrorName)}`
+            : ''
+        );
+      } finally {
+        if (!preserveTemp) await removeTree(tempDir);
       }
-      signal?.throwIfAborted();
-      transferLines.push(
-        `Local Git restore: ${inputLabel} → ${dest}`,
-        input.kind === 'stream' ? 'Transfer: tar stream (no temporary archive)' : ''
-      );
     } else if (host.kind === 'server') {
       const targetServer = await resolveRestoreTargetServerRow(host, endpoints.sourceServer);
       const serverConfig = normalizeServer(targetServer);
       const serverTargetPath = remoteTargetPath ?? targetPath;
+      const mirrorPath = `${serverTargetPath.replace(/\/+$/, '')}/${mirrorName}`;
+      const commands = buildRemoteGitMirrorRestoreCommands(serverTargetPath, mirrorName);
       let ssh: Awaited<ReturnType<typeof connectToServer>> | null = null;
       let cleanupIdentity: (() => Promise<void>) | undefined;
+      const commandFailed = (result: {
+        code: number | null;
+        signal?: NodeJS.Signals | null;
+      }) => Boolean(result.signal) || (result.code !== 0 && result.code !== null && result.code !== undefined);
       try {
         livePhase('connecting to target host');
         ssh = await connectToServer(
@@ -7127,35 +7176,99 @@ async function restoreGitRepoBackupUnlocked(
         const { path: keyPath, cleanup: cleanupKeyFile } =
           await writeTemporarySshIdentityFile(privateKey);
         cleanupIdentity = cleanupKeyFile;
-        await ensureRemoteDirectory(ssh, serverTargetPath);
-        signal?.throwIfAborted();
 
-        // The archive goes over SSH stdin straight into tar: nothing is
-        // written to the target server's /tmp.
-        livePhase('extracting Git mirror');
-        liveLog(`Streaming Git mirror to ${targetServer.name}…`);
-        let extracted: { stderr: string };
-        try {
-          extracted = await restoreTransportDeps.streamFileToRemoteCommand({
-            username: targetServer.username,
-            host: targetServer.host,
-            port: targetServer.port,
-            identityKeyPath: keyPath,
-            remoteCommand: buildGitRemoteExtractCommand(serverTargetPath),
-            ...restoreInputStreamOptions(input, signal),
-            signal,
-          });
-        } catch (error) {
-          if (signal?.aborted) throw error;
-          throw restoreRetargetHostError(targetServer.name, partialMirror(serverTargetPath, error));
+        // Validate the destination and create the temp dir inside it (never
+        // the target's /tmp) before any byte is streamed. Let prepare finish
+        // even if a cancel arrives so any temp dir it makes is cleaned below.
+        const prepared = await ssh.execCommand(commands.prepare);
+        if (commandFailed(prepared)) {
+          throw new Error(
+            `Failed to prepare the Git mirror restore target ${serverTargetPath}: ${
+              prepared.stderr || prepared.stdout || `exit ${prepared.code}`
+            }`
+          );
         }
-        signal?.throwIfAborted();
-        transferLines.push(
-          `Remote Git restore: ${inputLabel} → ${targetServer.host}:${serverTargetPath}`,
-          `Host: ${targetServer.name}`,
-          'Transfer: tar stream over SSH (no temporary archive on the target)',
-          extracted.stderr?.trim() ? `--- tar stderr ---\n${extracted.stderr.trim()}` : ''
-        );
+        const prepareOut = prepared.stdout || '';
+        const refusal = remoteGitMirrorRefusal(prepareOut, mirrorPath);
+        if (refusal) throw refusal;
+        const tmpMatch = /LB_TMP (.+)/.exec(prepareOut);
+        const tempDir = tmpMatch ? tmpMatch[1]!.trim() : null;
+        const tempBase = tempDir ? path.posix.basename(tempDir) : '';
+        const tempSuffix = tempBase.startsWith(GIT_MIRROR_TEMP_PREFIX)
+          ? tempBase.slice(GIT_MIRROR_TEMP_PREFIX.length)
+          : '';
+        if (!tempDir || !/^[A-Za-z0-9]{6}$/.test(tempSuffix)) {
+          throw new Error(
+            `Failed to create a temporary directory inside ${serverTargetPath}: ${
+              prepared.stderr || prepareOut
+            }`
+          );
+        }
+        let committed = false;
+        let preserveTemp = false;
+        try {
+          signal?.throwIfAborted();
+          // The archive goes over SSH stdin straight into tar in the temp dir:
+          // nothing is written to the target server's /tmp.
+          livePhase('extracting Git mirror');
+          liveLog(`Streaming Git mirror to ${targetServer.name}…`);
+          let extracted: { stderr: string };
+          try {
+            extracted = await restoreTransportDeps.streamFileToRemoteCommand({
+              username: targetServer.username,
+              host: targetServer.host,
+              port: targetServer.port,
+              identityKeyPath: keyPath,
+              remoteCommand: commands.extract(tempDir),
+              ...restoreInputStreamOptions(input, signal),
+              signal,
+            });
+            signal?.throwIfAborted();
+          } catch (error) {
+            throw restoreRetargetHostError(
+              targetServer.name,
+              unchangedGitMirrorError(serverTargetPath, error)
+            );
+          }
+          // The swap is a couple of renames; let it finish even if a cancel
+          // arrives right now instead of interrupting it halfway.
+          const commit = await ssh.execCommand(commands.commit(tempDir));
+          const commitOut = commit.stdout || '';
+          if (
+            commandFailed(commit) ||
+            /LB_COMMIT_(?:ROLLBACK_FAILED|ROLLED_BACK|MOVE_OLD_FAILED|FAILED)/.test(commitOut)
+          ) {
+            const detail = (commit.stderr || commitOut || `exit ${commit.code}`).trim();
+            if (commitOut.includes('LB_COMMIT_ROLLBACK_FAILED')) {
+              preserveTemp = true;
+              throw new Error(
+                `Failed to replace Git mirror at ${mirrorPath} and could not restore the previous mirror; it remains at ${tempDir}/previous: ${detail}`
+              );
+            }
+            if (commitOut.includes('LB_COMMIT_ROLLED_BACK')) {
+              throw new Error(
+                `Failed to replace Git mirror at ${mirrorPath}; the existing mirror was left unchanged: ${detail}`
+              );
+            }
+            throw new Error(
+              `Failed to commit Git mirror restore to ${mirrorPath}; the destination was left unchanged: ${detail}`
+            );
+          }
+          committed = true;
+          const replaced = commitOut.includes('LB_REPLACED');
+          transferLines.push(
+            `Remote Git restore: ${inputLabel} → ${targetServer.host}:${serverTargetPath}`,
+            `Host: ${targetServer.name}`,
+            'Transfer: tar stream over SSH (no temporary archive on the target)',
+            replaced ? `Replaced existing Git mirror at ${targetServer.host}:${mirrorPath}` : '',
+            extracted.stderr?.trim() ? `--- tar stderr ---\n${extracted.stderr.trim()}` : ''
+          );
+        } finally {
+          if (!committed && !preserveTemp) {
+            // Without the abort signal: cleanup must run after a cancel too.
+            await ssh.execCommand(commands.cleanup(tempDir)).catch(() => {});
+          }
+        }
       } finally {
         await cleanupIdentity?.();
         ssh?.dispose();

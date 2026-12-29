@@ -5,6 +5,8 @@ import {
   ownRunEntryNames,
   type DestinationRef,
 } from './version-folders';
+import { destinationRelativePath, type EndpointKind } from './destination';
+import { listDestinationScopes, scopeToDestinationRef } from './destination-endpoints';
 
 const CHUNK_STORE = '.lazybackup-chunks';
 const DIGITS = '[0-9]';
@@ -39,7 +41,49 @@ function isLazyBackupEntry(name: string): boolean {
  * backslash as an escape when the pattern also has a wildcard.
  */
 export function anchoredRsyncName(name: string): string {
-  return `/${/[*?[]/.test(name) ? name.replace(/[\\*?[]/g, '\\$&') : name}`;
+  const wildcard = RSYNC_WILDCARD.test(name);
+  return `/${escapeRsyncSegment(name, wildcard)}`;
+}
+
+const RSYNC_WILDCARD = /[*?[]/;
+
+function escapeRsyncSegment(segment: string, patternHasWildcard: boolean): string {
+  return patternHasWildcard ? segment.replace(/[\\*?[]/g, '\\$&') : segment;
+}
+
+function usablePathSegments(relativePath: string): string[] | null {
+  const segments = relativePath.split('/').filter(Boolean);
+  if (segments.length === 0) return null;
+  if (segments.some((segment) => !usableName(segment))) return null;
+  return segments;
+}
+
+/**
+ * Protect another backup's destination nested below this one: every ancestor
+ * directory is protected from deletion (`P /a/`), and the nested destination
+ * itself plus all its contents are protected (`P /a/db/***`), even when the
+ * source also has a folder with that path.
+ */
+export function nestedDestinationFilters(segments: readonly string[]): string[] {
+  if (segments.length === 0) return [];
+  const filters: string[] = [];
+  for (let depth = 1; depth < segments.length; depth += 1) {
+    const prefix = segments.slice(0, depth);
+    // No trailing wildcard on ancestor rules: a backslash is literal unless a
+    // wildcard character is present in the pattern itself.
+    const hasWildcard = prefix.some((segment) => RSYNC_WILDCARD.test(segment));
+    filters.push(
+      `P /${prefix
+        .map((segment) => escapeRsyncSegment(segment, hasWildcard))
+        .join('/')}/`
+    );
+  }
+  // `/***` is a wildcard, so every special character in every segment must be
+  // escaped for the subtree rule.
+  filters.push(
+    `P /${segments.map((segment) => escapeRsyncSegment(segment, true)).join('/')}/***`
+  );
+  return filters;
 }
 
 function usableName(name: string): boolean {
@@ -66,21 +110,42 @@ export function planMirrorProtection(options: {
   destinationNames: readonly string[];
   ownNames: ReadonlySet<string>;
   sourceHasBackupEntries: boolean;
+  /** Relative paths (from this destination root) of other configs' destinations inside it. */
+  nestedPaths?: readonly string[];
 }): MirrorProtection {
   const present = options.destinationNames.filter(usableName);
   const own = present.filter((name) => options.ownNames.has(name));
   const generic = options.sourceHasBackupEntries ? [] : present.filter(isLazyBackupEntry);
   const kept = [...new Set([...own, ...generic])].sort();
-  if (kept.length === 0) return { filters: [], log: '' };
+  const nested = [...new Set(options.nestedPaths ?? [])]
+    .map((path) => ({ path, segments: usablePathSegments(path) }))
+    .filter((entry): entry is { path: string; segments: string[] } => entry.segments !== null)
+    .sort((a, b) => a.path.localeCompare(b.path));
+  const nestedFilters = [
+    ...new Set(nested.flatMap((entry) => nestedDestinationFilters(entry.segments))),
+  ];
+  if (kept.length === 0 && nestedFilters.length === 0) return { filters: [], log: '' };
   const exact = own.filter((name) => generic.length === 0 || !isLazyBackupEntry(name));
-  const shown = kept.slice(0, 10).join(', ');
-  const more = kept.length > 10 ? `, and ${kept.length - 10} more` : '';
+  const parts: string[] = [];
+  if (kept.length > 0) {
+    const shown = kept.slice(0, 10).join(', ');
+    const more = kept.length > 10 ? `, and ${kept.length - 10} more` : '';
+    parts.push(`kept ${kept.length} older backup item(s) at the destination: ${shown}${more}`);
+  }
+  if (nested.length > 0) {
+    const shownNested = nested.slice(0, 10).map((entry) => `/${entry.path}`).join(', ');
+    const moreNested = nested.length > 10 ? `, and ${nested.length - 10} more` : '';
+    parts.push(
+      `kept ${nested.length} other backup destination(s) inside it: ${shownNested}${moreNested}`
+    );
+  }
   return {
     filters: [
+      ...nestedFilters,
       ...(generic.length > 0 ? GENERIC_RULES : []),
       ...exact.map((name) => `P ${anchoredRsyncName(name)}`),
     ],
-    log: `Mirror deletes: kept ${kept.length} older backup item(s) at the destination: ${shown}${more}. Delete them by hand when you no longer need them.`,
+    log: `Mirror deletes: ${parts.join('; ')}.${kept.length > 0 ? ' Delete them by hand when you no longer need them.' : ''}`,
   };
 }
 
@@ -102,14 +167,49 @@ export async function resolveMirrorProtection(options: {
   // Not being able to look is no reason to delete: the run fails instead.
   const destinationNames = await listNames(options.destination);
   if (destinationNames.length === 0) return { filters: [], log: '' };
-  const ownNames = await ownRunEntryNames(options.config, { exceptHistoryId: options.historyId });
+  const scopes = await listDestinationScopes();
+  const ownScope = scopes.find((scope) => scope.id === options.config.id);
+  const ownRef: DestinationRef & { id: string; destinationPath: string } = {
+    ...options.config,
+    destinationServer:
+      options.config.destinationServer ?? ownScope?.destinationServer ?? null,
+    destinationS3Profile:
+      options.config.destinationS3Profile ?? ownScope?.destinationS3Profile ?? null,
+  };
+  const ownNames = await ownRunEntryNames(ownRef, { exceptHistoryId: options.historyId });
+  const nestedPaths: string[] = [];
+  for (const scope of scopes) {
+    if (scope.id === options.config.id) continue;
+    const relative = destinationRelativePath(
+      {
+        ...ownRef,
+        destinationKind: (ownRef.destinationKind || 'local') as EndpointKind,
+        destinationPath: options.config.destinationPath,
+      },
+      scope
+    );
+    if (relative === null) continue;
+    if (relative === '') {
+      // Two backups already share this destination root: keep the other's
+      // own entries (version folders, archives, dedup store) too.
+      const otherNames = await ownRunEntryNames(scopeToDestinationRef(scope));
+      for (const name of otherNames) ownNames.add(name);
+    } else {
+      nestedPaths.push(relative);
+    }
+  }
   const needsSourceCheck = destinationNames.some(isLazyBackupEntry);
   const sourceHasBackupEntries = needsSourceCheck
     ? await listNames(options.source)
         .then((names) => names.some(isLazyBackupEntry))
         .catch(() => false)
     : false;
-  return planMirrorProtection({ destinationNames, ownNames, sourceHasBackupEntries });
+  return planMirrorProtection({
+    destinationNames,
+    ownNames,
+    sourceHasBackupEntries,
+    nestedPaths,
+  });
 }
 
 /**

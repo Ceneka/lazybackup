@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   destinationCompareKey,
   destinationEndpointKey,
+  destinationRelativePath,
   destinationsAreSame,
   destinationsNest,
   findExactConflictInList,
@@ -329,6 +330,149 @@ describe('S3 destination keys and conflicts', () => {
       findExactConflictInList(configs, 'backups/app', undefined, {
         destinationKind: 's3',
         destinationS3ProfileId: 'p2',
+      })
+    ).toBeNull();
+  });
+});
+
+
+describe('physical destination identity', () => {
+  test('S3 endpoint normalization ignores host case, trailing slash and default port', () => {
+    const base = destinationEndpointKey({
+      destinationKind: 's3',
+      destinationS3ProfileId: 'p1',
+      destinationS3Profile: { endpoint: 'https://MinIO.Example/backup/', bucket: 'bucket' },
+      destinationPath: 'shared/',
+    });
+    const equivalent = destinationEndpointKey({
+      destinationKind: 's3',
+      destinationS3ProfileId: 'p2',
+      destinationS3Profile: { endpoint: 'https://minio.example:443/backup', bucket: 'bucket' },
+      destinationPath: '/shared',
+    });
+    expect(base).toBe(equivalent);
+    const httpA = destinationEndpointKey({
+      destinationKind: 's3',
+      destinationS3ProfileId: 'p1',
+      destinationS3Profile: { endpoint: 'http://Host:80', bucket: 'bucket' },
+      destinationPath: 'shared',
+    });
+    const httpB = destinationEndpointKey({
+      destinationKind: 's3',
+      destinationS3ProfileId: 'p2',
+      destinationS3Profile: { endpoint: 'HTTP://host', bucket: 'bucket' },
+      destinationPath: 'shared',
+    });
+    expect(httpA).toBe(httpB);
+  });
+
+  test('two S3 profiles pointing at the same endpoint+bucket conflict even with different ids', () => {
+    const configs = [
+      {
+        id: '1',
+        name: 'S3 A',
+        destinationPath: 'shared',
+        destinationKind: 's3' as const,
+        destinationS3ProfileId: 'p1',
+        destinationS3Profile: { endpoint: 'http://minio.lan:9000/', bucket: 'bucket' },
+      },
+    ];
+    expect(
+      findExactConflictInList(configs, 'shared/', undefined, {
+        destinationKind: 's3',
+        destinationS3ProfileId: 'p2',
+        destinationS3Profile: { endpoint: 'http://minio.lan:9000', bucket: 'bucket' },
+      })
+    ).toEqual({ id: '1', name: 'S3 A' });
+    expect(
+      findExactConflictInList(configs, 'shared', undefined, {
+        destinationKind: 's3',
+        destinationS3ProfileId: 'p2',
+        destinationS3Profile: { endpoint: 'http://minio.lan:9000', bucket: 'other' },
+      })
+    ).toBeNull();
+    expect(
+      findExactConflictInList(configs, 'shared', undefined, {
+        destinationKind: 's3',
+        destinationS3ProfileId: 'p2',
+        destinationS3Profile: { endpoint: 'https://minio.lan:9000', bucket: 'bucket' },
+      })
+    ).toBeNull();
+  });
+
+  test('server identity uses host+port, and username only for relative or ~ paths', () => {
+    const configs = [
+      {
+        id: '1',
+        name: 'Remote',
+        destinationPath: '/srv/backups',
+        destinationKind: 'server' as const,
+        destinationServerId: 'srv-a',
+        destinationServer: { host: 'Host.LAN', port: 2222, username: 'alice' },
+      },
+    ];
+    expect(
+      findExactConflictInList(configs, '/srv/backups', undefined, {
+        destinationKind: 'server',
+        destinationServerId: 'srv-b',
+        destinationServer: { host: 'host.lan', port: 2222, username: 'bob' },
+      })
+    ).toEqual({ id: '1', name: 'Remote' });
+    expect(
+      findExactConflictInList(configs, '/srv/backups', undefined, {
+        destinationKind: 'server',
+        destinationServerId: 'srv-b',
+        destinationServer: { host: 'host.lan', port: 2200, username: 'bob' },
+      })
+    ).toBeNull();
+
+    const relative = [
+      {
+        id: '2',
+        name: 'Relative',
+        destinationPath: '~/backups',
+        destinationKind: 'server' as const,
+        destinationServerId: 'srv-a',
+        destinationServer: { host: 'host.lan', port: 22, username: 'alice' },
+      },
+    ];
+    expect(
+      findExactConflictInList(relative, '~/backups', undefined, {
+        destinationKind: 'server',
+        destinationServerId: 'srv-b',
+        destinationServer: { host: 'host.lan', port: 22, username: 'bob' },
+      })
+    ).toBeNull();
+    expect(
+      findExactConflictInList(relative, '~/backups', undefined, {
+        destinationKind: 'server',
+        destinationServerId: 'srv-b',
+        destinationServer: { host: 'HOST.LAN', port: 22, username: 'alice' },
+      })
+    ).toEqual({ id: '2', name: 'Relative' });
+  });
+
+  test('nesting works across equivalent endpoints and ignores other buckets', () => {
+    const parent = {
+      destinationKind: 's3' as const,
+      destinationS3ProfileId: 'p1',
+      destinationS3Profile: { endpoint: 'http://minio.lan:9000/', bucket: 'bucket' },
+      destinationPath: 'backups',
+    };
+    expect(
+      destinationRelativePath(parent, {
+        destinationKind: 's3',
+        destinationS3ProfileId: 'p2',
+        destinationS3Profile: { endpoint: 'http://minio.lan:9000', bucket: 'bucket' },
+        destinationPath: 'backups/db',
+      })
+    ).toBe('db');
+    expect(
+      destinationRelativePath(parent, {
+        destinationKind: 's3',
+        destinationS3ProfileId: 'p2',
+        destinationS3Profile: { endpoint: 'http://minio.lan:9000', bucket: 'other' },
+        destinationPath: 'backups/db',
       })
     ).toBeNull();
   });

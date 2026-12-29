@@ -119,9 +119,20 @@ const empty = {
  * no history is touched.
  */
 export async function previewRetention(
-  config: RetentionPreviewConfig,
+  inputConfig: RetentionPreviewConfig,
   options: RetentionPreviewOptions = {}
 ): Promise<RetentionPreview> {
+  const config: RetentionPreviewConfig = {
+    ...inputConfig,
+    destinationS3Profile:
+      inputConfig.destinationS3Profile ??
+      (inputConfig.destinationS3ProfileConfig
+        ? {
+            endpoint: inputConfig.destinationS3ProfileConfig.endpoint,
+            bucket: inputConfig.destinationS3ProfileConfig.bucket,
+          }
+        : null),
+  };
   const destinationKind = config.destinationKind || 'local';
   let timeZone = options.timeZone;
   if (!timeZone) {
@@ -172,15 +183,29 @@ export async function previewRetention(
   const finishVersions = async (
     candidates: ReadonlyArray<VersionDirCandidate>,
     /** The last version the friend holds, kept while newer ones only wait here. */
-    lastDelivered: string | null = null
+    lastDelivered: string | null = null,
+    peerFolderTimes?: ReadonlyMap<string, number>
   ): Promise<RetentionPreview> => {
     // Same incomplete/running folders the cleanup pass sets apart.
     const states =
       destinationKind === 'peer' ? null : await loadVersionFolderStates(config);
+    const foreign = states?.foreign ?? new Set<string>();
+    const foreignOmitted = candidates
+      .map((candidate) => (typeof candidate === 'string' ? candidate : candidate.name))
+      .filter((name) => foreign.has(name))
+      .sort()
+      .reverse();
+    if (foreignOmitted.length > 0) {
+      warnings.push(
+        `Skipped ${foreignOmitted.length} version folder(s) belonging to another backup on this destination: ${foreignOmitted.slice(0, 10).join(', ')}${foreignOmitted.length > 10 ? `, and ${foreignOmitted.length - 10} more` : ''}`
+      );
+    }
     const plan = planVersionRetention(candidates, versionRetention, {
       timeZone,
       leftoverNames: states?.leftovers.keys(),
       runningNames: states?.running,
+      folderTimes: states?.folderTimes ?? peerFolderTimes,
+      foreignNames: states?.foreign,
     });
     const waiting = lastDelivered != null && plan.delete.includes(lastDelivered);
     if (waiting) {
@@ -201,10 +226,26 @@ export async function previewRetention(
     };
   };
 
-  const finishFiles = async (files: FileCandidate[]): Promise<RetentionPreview> => {
+  const finishFiles = async (
+    files: FileCandidate[],
+    options: { skipForeign?: boolean } = {}
+  ): Promise<RetentionPreview> => {
+    const foreign = options.skipForeign
+      ? new Set<string>()
+      : (await loadVersionFolderStates(config)).foreign;
+    const ownFiles = files.filter((file) => !foreign.has(file.name));
+    const omittedForeign = files
+      .filter((file) => foreign.has(file.name))
+      .map((file) => file.name)
+      .sort();
+    if (omittedForeign.length > 0) {
+      warnings.push(
+        `Skipped ${omittedForeign.length} file(s) belonging to another backup on this destination: ${omittedForeign.slice(0, 10).join(', ')}${omittedForeign.length > 10 ? `, and ${omittedForeign.length - 10} more` : ''}`
+      );
+    }
     let sourceError = '';
     const plan = await planFileRetentionWithSource(
-      files,
+      ownFiles,
       fileRetention!,
       destinationKind === 'peer'
         ? undefined
@@ -212,7 +253,7 @@ export async function previewRetention(
             listSourceFileNames(config).catch((error: unknown) => {
               // A run deletes nothing when it cannot read the source either.
               sourceError = error instanceof Error ? error.message : String(error);
-              return new Set(files.map((file) => file.name));
+              return new Set(ownFiles.map((file) => file.name));
             })
     );
     if (sourceError) warnings.push(`Nothing would be deleted: ${sourceError}`);
@@ -319,10 +360,15 @@ export async function previewRetention(
         listPeerTopLevelArtifacts(objects, prefix).map((artifact) => ({
           name: artifact.name,
           mtimeMs: artifact.mtimeMs,
-        }))
+        })),
+        { skipForeign: true }
       );
     }
     const versions = groupPeerVersionCandidates(objects, prefix);
+    const folderTimes = new Map<string, number>();
+    for (const version of versions) {
+      if (version.writtenAtMs != null) folderTimes.set(version.name, version.writtenAtMs);
+    }
     let lastDelivered: string | null = null;
     if (config.destinationPeer.transport !== 'direct') {
       const { newestDeliveredObjectKey } = await import('@/lib/peer/last-delivered');
@@ -331,7 +377,8 @@ export async function previewRetention(
     }
     return finishVersions(
       versions.map((version) => ({ name: version.name, time: version.lastModifiedMs })),
-      lastDelivered
+      lastDelivered,
+      folderTimes
     );
   }
 

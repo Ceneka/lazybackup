@@ -49,6 +49,11 @@ export type VersionRetentionConfig = {
 
 export type VersionCandidate = {
   name: string;
+  /**
+   * Real instant the version folder was written (`history.start_time`), when
+   * known. Orders the version and supplies its GFS calendar in `timeZone`.
+   */
+  knownTime?: Date | number | string | null;
   /** Only used when `name` is not a version folder (history/mtime fallback). */
   time?: Date | number | string | null;
 };
@@ -194,14 +199,77 @@ function toValidDate(value: VersionCandidate['time']): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+/** Offset of `timeZone` from UTC at `instantMs` (positive east of Greenwich). */
+function timeZoneOffsetMs(instantMs: number, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(new Date(instantMs));
+  const get = (type: Intl.DateTimeFormatPartTypes) =>
+    Number(parts.find((part) => part.type === type)?.value);
+  const hour = get('hour') % 24;
+  const asUTC = Date.UTC(
+    get('year'),
+    get('month') - 1,
+    get('day'),
+    hour,
+    get('minute'),
+    get('second')
+  );
+  return asUTC - Math.floor(instantMs / 1000) * 1000;
+}
+
+/**
+ * Instant of a wall-clock version folder name (`YYYY-MM-DD_HH-mm-ss`) read in
+ * `timeZone`. Used for folders without a history row so they share one
+ * numeric scale with folders whose real `start_time` is known.
+ */
+function versionNameInstantMs(base: string, timeZone: string): number | null {
+  const utcGuess = Date.UTC(
+    Number(base.slice(0, 4)),
+    Number(base.slice(5, 7)) - 1,
+    Number(base.slice(8, 10)),
+    Number(base.slice(11, 13)),
+    Number(base.slice(14, 16)),
+    Number(base.slice(17, 19))
+  );
+  if (!Number.isFinite(utcGuess)) return null;
+  try {
+    const offset = timeZoneOffsetMs(utcGuess, timeZone);
+    const instant = utcGuess - offset;
+    const secondOffset = timeZoneOffsetMs(instant, timeZone);
+    const resolved = secondOffset === offset ? instant : utcGuess - secondOffset;
+    return Number.isFinite(resolved) ? resolved : null;
+  } catch {
+    // Invalid IANA zone: match formatVersionTimestamp's process-local fallback.
+    const local = new Date(
+      Number(base.slice(0, 4)),
+      Number(base.slice(5, 7)) - 1,
+      Number(base.slice(8, 10)),
+      Number(base.slice(11, 13)),
+      Number(base.slice(14, 16)),
+      Number(base.slice(17, 19))
+    );
+    const ms = local.getTime();
+    return Number.isNaN(ms) ? null : ms;
+  }
+}
+
 /**
  * Calendar bucket for a version.
  *
- * Version folder names are wall-clock stamps written where the backup ran, so
- * the name itself *is* the app-timezone calendar identity: a run at 00:10 on
- * Jan 2 belongs to Jan 2 even though it is still Jan 1 in UTC. The app timezone
- * is only needed for the fallback path (a candidate with a real `time` but no
- * parseable folder name).
+ * When the folder's real instant is known (`knownTime`), its day/week/month
+ * are that instant converted to the current app timezone. Without a row the
+ * folder name is a wall-clock stamp from where it was written: a run at 00:10
+ * on Jan 2 belongs to Jan 2 even though it is still Jan 1 in UTC. The app
+ * timezone is also needed for the fallback path (a candidate with a real
+ * `time` but no parseable folder name).
  */
 export function versionCalendar(
   version: VersionCandidate,
@@ -209,6 +277,10 @@ export function versionCalendar(
 ): VersionCalendar | null {
   const parsed = parseVersionDirName(version.name);
   if (parsed) {
+    const known = toValidDate(version.knownTime);
+    if (known) {
+      return calendarFromDayKey(dateKeyInTimeZone(known, timeZone));
+    }
     const base = parsed.base; // YYYY-MM-DD_HH-mm-ss
     const calendar = calendarFromParts(
       Number(base.slice(0, 4)),
@@ -220,7 +292,10 @@ export function versionCalendar(
 
   const time = toValidDate(version.time);
   if (!time) return null;
-  const dayKey = dateKeyInTimeZone(time, timeZone);
+  return calendarFromDayKey(dateKeyInTimeZone(time, timeZone));
+}
+
+function calendarFromDayKey(dayKey: string): VersionCalendar | null {
   const [year, month, day] = dayKey.split('-').map(Number);
   return calendarFromParts(year ?? NaN, month ?? NaN, day ?? NaN);
 }
@@ -229,17 +304,39 @@ function timeMs(version: VersionCandidate): number {
   return toValidDate(version.time)?.getTime() ?? 0;
 }
 
-/** Newest first: version folder names, then the candidate time for unknown names. */
-export function sortVersionCandidatesNewestFirst(
-  versions: ReadonlyArray<VersionCandidate>
-): VersionCandidate[] {
-  return [...versions].sort(compareNewestFirst);
+/**
+ * Numeric order key of a version candidate: the known `start_time` when the
+ * row exists, otherwise the folder name interpreted in the current app
+ * timezone. Unknown names fall back to their candidate `time`.
+ */
+function versionOrderMs(version: VersionCandidate, timeZone: string): number {
+  const parsed = parseVersionDirName(version.name);
+  if (parsed) {
+    const known = toValidDate(version.knownTime);
+    if (known) return known.getTime();
+    return versionNameInstantMs(parsed.base, timeZone) ?? 0;
+  }
+  return timeMs(version);
 }
 
-function compareNewestFirst(a: VersionCandidate, b: VersionCandidate): number {
+/** Newest first by real instant (known or name in `timeZone`), then by name. */
+export function sortVersionCandidatesNewestFirst(
+  versions: ReadonlyArray<VersionCandidate>,
+  timeZone: string = DEFAULT_TIMEZONE
+): VersionCandidate[] {
+  return [...versions].sort((a, b) => compareNewestFirst(a, b, timeZone));
+}
+
+function compareNewestFirst(
+  a: VersionCandidate,
+  b: VersionCandidate,
+  timeZone: string
+): number {
   const parsedA = parseVersionDirName(a.name);
   const parsedB = parseVersionDirName(b.name);
   if (parsedA && parsedB) {
+    const byInstant = versionOrderMs(b, timeZone) - versionOrderMs(a, timeZone);
+    if (byInstant !== 0) return byInstant;
     const byName = compareVersionDirNames(b.name, a.name);
     return byName !== 0 ? byName : timeMs(b) - timeMs(a);
   }
@@ -293,7 +390,7 @@ function computeGfsKeep(
   policy: GfsRetentionPolicy,
   timeZone: string
 ): { unique: VersionCandidate[]; reasons: Map<string, string[]> } {
-  const sorted = sortVersionCandidatesNewestFirst(versions);
+  const sorted = sortVersionCandidatesNewestFirst(versions, timeZone);
   const reasons = new Map<string, string[]>();
   if (sorted.length === 0) return { unique: [], reasons };
 

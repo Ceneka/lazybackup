@@ -478,6 +478,19 @@ export default function BackupDetailPage() {
         destinationS3ProfileId: backup.destinationS3ProfileId ?? null,
         destinationPeerId: backup.destinationPeerId ?? null,
         destinationPath: backup.destinationPath,
+        destinationServer: backup.destinationServer
+          ? {
+              host: backup.destinationServer.host,
+              port: backup.destinationServer.port,
+              username: backup.destinationServer.username,
+            }
+          : null,
+        destinationS3Profile: backup.destinationS3Profile
+          ? {
+              endpoint: backup.destinationS3Profile.endpoint,
+              bucket: backup.destinationS3Profile.bucket,
+            }
+          : null,
         destinationServerAuthType: backup.destinationServer?.authType ?? null,
       })
     : null

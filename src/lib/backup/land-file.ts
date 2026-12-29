@@ -176,17 +176,25 @@ export async function landLocalFileArtifact(options: {
     ? skipCtx.sourceSha256 || (skipCtx.encrypted ? undefined : artifactSha256)
     : undefined;
   const provenance = { sourceSha256, artifactUploadedAt: new Date() };
+  /** Set when encryption alone blocked reuse, for the upload log. */
+  let keyReuploadLog: string | null = null;
 
   async function reusable(artifactPath: string) {
     if (!skipCtx || !sourceSha256) return null;
-    const { findReusableArtifact } = await import('@/lib/backup/unchanged-skip');
-    return findReusableArtifact({
+    const { findReusableArtifactDecision, unchangedSkipReuploadLogLine } = await import(
+      '@/lib/backup/unchanged-skip'
+    );
+    const decision = await findReusableArtifactDecision({
       configId: skipCtx.configId,
       currentHistoryId: skipCtx.historyId,
       sourceSha256,
       artifactPath,
       versioned: Boolean(skipCtx.versioned),
     });
+    if (decision.reuploadReason) {
+      keyReuploadLog = unchangedSkipReuploadLogLine(decision.reuploadReason);
+    }
+    return decision.reusable;
   }
 
   async function skippedResult(
@@ -349,6 +357,7 @@ export async function landLocalFileArtifact(options: {
         `S3: ${artifactPath}`,
         `Size: ${uploaded.size} bytes`,
         verificationLine,
+        ...(keyReuploadLog ? [keyReuploadLog] : []),
       ].join('\n'),
       destSsh: options.destSsh ?? null,
       artifactSha256,
@@ -395,6 +404,7 @@ export async function landLocalFileArtifact(options: {
           uploaded.checksumVerified
             ? 'Verified: peer accepted the SHA-256 digest'
             : 'Peer does not support upload checksums; verified by size only',
+          ...(keyReuploadLog ? [keyReuploadLog] : []),
         ].join('\n'),
         destSsh: options.destSsh ?? null,
         artifactSha256,
@@ -437,6 +447,7 @@ export async function landLocalFileArtifact(options: {
         `Size: ${staged.size} bytes`,
         `SHA-256: ${staged.sha256}`,
         `Mailbox: staged locally — waiting for bro to pull and ACK (not yet stored on peer)`,
+        ...(keyReuploadLog ? [keyReuploadLog] : []),
       ].join('\n'),
       destSsh: options.destSsh ?? null,
     };

@@ -15,7 +15,12 @@ import {
   markPeerRunObjectsAcked,
 } from '@/lib/peer/run-objects';
 import { isCancelledFailure } from '@/lib/scheduler/retry-policy';
-import { buildRestoreSnapshot, type RestoreConfigSnapshot } from './restore-snapshot';
+import {
+  buildRestoreSnapshot,
+  parseRestoreSnapshot,
+  type RestoreConfigSnapshot,
+} from './restore-snapshot';
+import { withEncryptionRecipientsFingerprint } from './encryption-snapshot';
 import { capLogOutput } from './log-cap';
 import { isFailureNotificationDeferred } from './failure-notify-defer';
 import {
@@ -77,6 +82,24 @@ async function withDestinationS3Location(
   return { ...snapshot, destinationS3Location: `${profile.endpoint}|${profile.bucket}` };
 }
 
+async function buildStoredConfigSnapshot(
+  input: RestoreConfigSnapshot | string | undefined,
+  config: Parameters<typeof buildRestoreSnapshot>[0]
+): Promise<string> {
+  if (typeof input === 'string') {
+    const parsed = parseRestoreSnapshot(input);
+    if (!parsed) return input;
+    return JSON.stringify(
+      await withEncryptionRecipientsFingerprint(await withDestinationS3Location(parsed))
+    );
+  }
+  return JSON.stringify(
+    await withEncryptionRecipientsFingerprint(
+      await withDestinationS3Location(input ?? buildRestoreSnapshot(config))
+    )
+  );
+}
+
 /**
  * Create a new backup history entry for a started backup
  */
@@ -100,12 +123,7 @@ export async function createBackupHistoryEntry(
   // Freeze the restore-relevant config now: later edits must not redirect
   // restores of this run. Legacy rows keep configSnapshot null (live config).
   // Linked copies pass their own merged snapshot (parent source + copy dest).
-  const configSnapshot =
-    typeof options?.configSnapshot === 'string'
-      ? options.configSnapshot
-      : JSON.stringify(
-          await withDestinationS3Location(options?.configSnapshot ?? buildRestoreSnapshot(config))
-        );
+  const configSnapshot = await buildStoredConfigSnapshot(options?.configSnapshot, config);
 
   const newEntry = await db
     .insert(backupHistory)

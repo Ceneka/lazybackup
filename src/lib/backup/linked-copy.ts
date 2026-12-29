@@ -8,8 +8,10 @@
 
 import {
   destinationEndpointIdentity,
+  destinationEndpointsMatch,
   normalizeDestinationPathForCompare,
   pathsNest,
+  type DestinationEndpointOptions,
 } from './destination';
 import {
   buildRestoreSnapshot,
@@ -54,6 +56,9 @@ export type LinkedCopyParentLike = {
   destinationS3ProfileId?: string | null;
   destinationPeerId?: string | null;
   destinationPath: string;
+  /** Physical endpoint details when known (non-secret fields). */
+  destinationServer?: DestinationEndpointOptions['destinationServer'];
+  destinationS3Profile?: DestinationEndpointOptions['destinationS3Profile'];
   /** SSH auth mode of the destination server, when the parent lands there. */
   destinationServerAuthType?: string | null;
 };
@@ -64,6 +69,8 @@ export type LinkedCopyDestinationLike = {
   destinationS3ProfileId?: string | null;
   destinationPeerId?: string | null;
   destinationPath: string;
+  destinationServer?: DestinationEndpointOptions['destinationServer'];
+  destinationS3Profile?: DestinationEndpointOptions['destinationS3Profile'];
 };
 
 export type LinkedCopyIssue = { path: string[]; message: string };
@@ -168,15 +175,41 @@ function rulePath(value: LinkedCopyDestinationLike): string {
   });
 }
 
+function endpointFields(value: LinkedCopyParentLike | LinkedCopyDestinationLike) {
+  const kind = (value.destinationKind || 'local') as
+    | 'local'
+    | 'server'
+    | 's3'
+    | 'peer';
+  return {
+    destinationKind: kind,
+    destinationServerId: value.destinationServerId,
+    destinationS3ProfileId: value.destinationS3ProfileId,
+    destinationPeerId: value.destinationPeerId,
+    destinationPath: value.destinationPath,
+    destinationServer: value.destinationServer ?? null,
+    destinationS3Profile: value.destinationS3Profile ?? null,
+  };
+}
+
+function sameEndpoint(
+  a: LinkedCopyParentLike | LinkedCopyDestinationLike,
+  b: LinkedCopyDestinationLike
+): boolean {
+  const fieldsA = endpointFields(a);
+  const fieldsB = endpointFields(b);
+  return (
+    destinationEndpointIdentity(fieldsA) === destinationEndpointIdentity(fieldsB) ||
+    destinationEndpointsMatch(fieldsA, fieldsB)
+  );
+}
+
 /** True when the copy would land on exactly the parent's destination endpoint. */
 export function isSameDestination(
   parent: LinkedCopyParentLike | LinkedCopyDestinationLike,
   copy: LinkedCopyDestinationLike
 ): boolean {
-  return (
-    destinationEndpointIdentity(parent) === destinationEndpointIdentity(copy) &&
-    rulePath(parent) === rulePath(copy)
-  );
+  return sameEndpoint(parent, copy) && rulePath(parent) === rulePath(copy);
 }
 
 /**
@@ -188,7 +221,7 @@ export function isDestinationNested(
   parent: LinkedCopyParentLike | LinkedCopyDestinationLike,
   copy: LinkedCopyDestinationLike
 ): boolean {
-  if (destinationEndpointIdentity(parent) !== destinationEndpointIdentity(copy)) {
+  if (!sameEndpoint(parent, copy)) {
     return false;
   }
   return pathsNest(rulePath(parent), rulePath(copy));
@@ -311,8 +344,11 @@ export function buildLinkedCopySnapshot(options: {
 }): RestoreConfigSnapshot {
   const parentRestore = options.parentSnapshot ?? buildRestoreSnapshot(options.parentConfig);
   const copyRestore = buildRestoreSnapshot(options.copyConfig);
+  // The copy encrypts (or not) on its own: the parent's recipient fingerprint
+  // says nothing about the copy's artifact and must not carry over.
+  const { encryptionRecipientsHash: _parentRecipients, ...parentRestoreFields } = parentRestore;
   return {
-    ...parentRestore,
+    ...parentRestoreFields,
     capturedAt: (options.capturedAt ?? new Date()).toISOString(),
     destinationKind: copyRestore.destinationKind,
     destinationServerId: copyRestore.destinationServerId,

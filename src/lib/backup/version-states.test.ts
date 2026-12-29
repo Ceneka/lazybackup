@@ -143,7 +143,13 @@ async function addVersion(config: Config, name: string, status: Status | null) {
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path.join(dir, 'data.txt'), name);
   if (status) {
+    // A folder's real write instant matches its name when the zone did not
+    // change: 2026-01-02_02-00-00 was written at 2026-01-02T02:00:00Z.
+    const startedAt = new Date(
+      `${name.slice(0, 10)}T${name.slice(11, 13)}:${name.slice(14, 16)}:${name.slice(17, 19)}Z`
+    );
     await addRun(config, name, status, {
+      startTime: startedAt,
       versionPath: dir,
       artifactPath: status === 'success' ? dir : null,
     });
@@ -340,6 +346,50 @@ describe('S3 version retention with refused deletes', () => {
     });
   });
 
+  test('orders prefix versions by history start time after a timezone move west', async () => {
+    await db
+      .insert(s3Profiles)
+      .values({ id: 's3', name: 'S3', ...profile, allowPrivateEndpoint: undefined } as never)
+      .onConflictDoNothing();
+    const config = await makeConfig({
+      destinationKind: 's3',
+      destinationPath: 'site',
+      destinationS3ProfileId: 's3',
+      versionsToKeep: 2,
+    });
+    const versions = [
+      { name: '2026-12-13_02-30-00', start: '2026-12-13T02:30:00Z' },
+      { name: '2026-12-13_03-30-00', start: '2026-12-13T03:30:00Z' },
+      { name: '2026-12-12_20-30-00', start: '2026-12-13T04:30:00Z' },
+    ];
+    for (const version of versions) {
+      objects.add(`site/${version.name}/a.txt`);
+      const versionPath = `s3://bucket/site/${version.name}`;
+      await addRun(config, version.name, 'success', {
+        startTime: new Date(version.start),
+        versionPath,
+        artifactPath: versionPath,
+      });
+    }
+
+    const current = versions[2]!.name;
+    const preview = await previewRetention({ ...config, destinationS3ProfileConfig: profile });
+    expect(preview.items.filter((item) => item.keep).map((item) => item.name).sort()).toEqual(
+      [versions[1]!.name, current].sort()
+    );
+
+    await applyDestinationRetention({
+      config,
+      s3DestProfile: profile,
+      s3DestinationPrefix: `site/${current}`,
+      artifactPath: `s3://bucket/site/${current}`,
+      historyId: current,
+    });
+    expect([...objects].sort()).toEqual(
+      [`site/${versions[1]!.name}/a.txt`, `site/${current}/a.txt`].sort()
+    );
+  });
+
   test('age-based retention only reports the files S3 really deleted', async () => {
     const config = await makeConfig({
       destinationKind: 's3',
@@ -457,5 +507,168 @@ describe('history rows of another endpoint with the same path', () => {
     await markArtifactsRemoved(config.id, [artifactPath], 'gone', config);
     expect((await historyRow('nas-run')).artifactRemoved).toBe(false);
     expect((await historyRow('local-new')).artifactRemoved).toBe(true);
+  });
+});
+
+
+describe('version retention on a destination shared with another config', () => {
+  test('S3: foreign versions are neither counted nor deleted, and the preview matches', async () => {
+    await db
+      .insert(s3Profiles)
+      .values([
+        {
+          id: 'p1',
+          name: 'S3 A',
+          endpoint: profile.endpoint,
+          region: profile.region,
+          bucket: profile.bucket,
+          accessKeyId: 'a',
+          secretAccessKey: 'secret-a',
+          forcePathStyle: true,
+        },
+        {
+          id: 'p2',
+          name: 'S3 B',
+          endpoint: `${profile.endpoint}/`,
+          region: profile.region,
+          bucket: profile.bucket,
+          accessKeyId: 'b',
+          secretAccessKey: 'secret-b',
+          forcePathStyle: true,
+        },
+      ])
+      .onConflictDoNothing();
+    const configA = await makeConfig({
+      id: 'cfg-a',
+      name: 'A',
+      destinationKind: 's3',
+      destinationPath: 'shared',
+      destinationS3ProfileId: 'p1',
+      versionsToKeep: 1,
+    });
+    const configB = await makeConfig({
+      id: 'cfg-b',
+      name: 'B',
+      destinationKind: 's3',
+      destinationPath: 'shared',
+      destinationS3ProfileId: 'p2',
+      versionsToKeep: 2,
+    });
+    const a1 = '2026-01-01_00-00-00';
+    const a2 = '2026-01-05_00-00-00';
+    const b1 = '2026-01-02_00-00-00';
+    const b2 = '2026-01-03_00-00-00';
+    const b3 = '2026-01-04_00-00-00';
+    for (const name of [a1, b1, b2, b3]) objects.add(`shared/${name}/f.txt`);
+    objects.add(`shared/${a2}/dump.sql.gz`);
+
+    await addRun(configA, 'A1', 'success', {
+      versionPath: `s3://bucket/shared/${a1}`,
+      artifactPath: `s3://bucket/shared/${a1}`,
+    });
+    // Legacy row: no version_path, only artifact_path.
+    await addRun(configA, 'A2', 'success', {
+      artifactPath: `s3://bucket/shared/${a2}/dump.sql.gz`,
+    });
+    for (const [id, name] of [
+      ['B1', b1],
+      ['B2', b2],
+      ['B3', b3],
+    ] as const) {
+      await addRun(configB, id, 'success', {
+        versionPath: `s3://bucket/shared/${name}`,
+        artifactPath: `s3://bucket/shared/${name}`,
+      });
+    }
+
+    const preview = await previewRetention(
+      {
+        ...configB,
+        destinationS3Profile: { endpoint: `${profile.endpoint}/`, bucket: profile.bucket },
+        destinationS3ProfileConfig: profile,
+      },
+      { timeZone: 'UTC' }
+    );
+    expect(preview.items.map((item) => item.name)).toEqual([b3, b2, b1]);
+    expect(preview.deleteCount).toBe(1);
+    expect(preview.warnings.join(' ')).toContain('Skipped 2 version folder(s)');
+
+    const { fileRetentionLog } = await applyDestinationRetention({
+      config: configB,
+      s3DestProfile: profile,
+      s3DestinationPrefix: `shared/${b3}`,
+      artifactPath: `s3://bucket/shared/${b3}`,
+      historyId: 'B3',
+    });
+    expect(fileRetentionLog).toContain(
+      'Skipped 2 version folder(s) belonging to another backup on this destination'
+    );
+    expect(fileRetentionLog).toContain(a1);
+    expect(fileRetentionLog).toContain(a2);
+    expect([...objects].filter((key) => key.startsWith(`shared/${a1}/`))).toHaveLength(1);
+    expect([...objects].filter((key) => key.startsWith(`shared/${a2}/`))).toHaveLength(1);
+    expect([...objects].filter((key) => key.startsWith(`shared/${b1}/`))).toHaveLength(0);
+    expect([...objects].filter((key) => key.startsWith(`shared/${b2}/`))).toHaveLength(1);
+    expect([...objects].filter((key) => key.startsWith(`shared/${b3}/`))).toHaveLength(1);
+    expect(await historyRow('A1')).toMatchObject({ artifactRemoved: false });
+    expect(await historyRow('B1')).toMatchObject({ artifactRemoved: true });
+  });
+
+  test('local file retention skips archives of another config sharing the folder', async () => {
+    const shared = path.join(root, 'shared-files');
+    await fs.mkdir(shared, { recursive: true });
+    await fs.mkdir(path.join(root, 'src-b'), { recursive: true });
+    const old = new Date(Date.now() - 400 * 86_400_000);
+    const fresh = new Date();
+    for (const [name, time] of [
+      ['other.sql.gz', old],
+      ['own-old.sql.gz', new Date(old.getTime() + 1000)],
+      ['own-new.sql.gz', fresh],
+    ] as const) {
+      const file = path.join(shared, name);
+      await fs.writeFile(file, name);
+      await fs.utimes(file, time, time);
+    }
+    const configA = await makeConfig({
+      id: 'cfg-file-a',
+      name: 'A',
+      destinationPath: shared,
+      enableVersioning: false,
+      versionsToKeep: null,
+      enableFileRetention: false,
+    });
+    const configB = await makeConfig({
+      id: 'cfg-file-b',
+      name: 'B',
+      destinationPath: shared,
+      sourcePath: path.join(root, 'src-b'),
+      enableVersioning: false,
+      versionsToKeep: null,
+      enableFileRetention: true,
+      retentionMaxAge: 30,
+      retentionMaxAgeUnit: 'days',
+      retentionMinKeep: 1,
+      sourceType: 'database',
+    });
+    await addRun(configA, 'other-run', 'success', {
+      artifactPath: path.join(shared, 'other.sql.gz'),
+    });
+
+    const preview = await previewRetention(configB, { timeZone: 'UTC' });
+    expect(preview.items.map((item) => item.name).sort()).toEqual([
+      'own-new.sql.gz',
+      'own-old.sql.gz',
+    ]);
+    expect(preview.deleteCount).toBe(1);
+    expect(preview.warnings.join(' ')).toContain('Skipped 1 file(s)');
+    const { fileRetentionLog } = await applyDestinationRetention({
+      config: configB,
+      localDestination: shared,
+      artifactPath: path.join(shared, 'own-new.sql.gz'),
+    });
+    expect(await fs.readdir(shared)).toContain('other.sql.gz');
+    expect(await fs.readdir(shared)).toContain('own-new.sql.gz');
+    expect(await fs.readdir(shared)).not.toContain('own-old.sql.gz');
+    expect(fileRetentionLog).toContain('other.sql.gz');
   });
 });

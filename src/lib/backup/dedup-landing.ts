@@ -19,8 +19,8 @@ import type { SshSession } from '@/lib/ssh/session';
 import {
   getActiveAgeKey,
   requireDecryptIdentities,
-  requireEncryptRecipients,
 } from '@/lib/crypto/keys';
+import { resolveEncryptRecipientsForHistory } from '@/lib/backup/encryption-snapshot';
 import {
   chunkManifestName,
   createIndexCachedChunkStore,
@@ -189,7 +189,7 @@ export async function landDedupArtifact(options: {
     let encryption: { recipients: string[]; chunkKey: Buffer } | null = null;
     let decryptIdentities: string[] | undefined;
     if (effectiveEncrypt) {
-      const recipients = await requireEncryptRecipients();
+      const recipients = await resolveEncryptRecipientsForHistory(options.historyId);
       const active = await getActiveAgeKey();
       if (!active || !active.identity?.trim()) {
         throw new Error(

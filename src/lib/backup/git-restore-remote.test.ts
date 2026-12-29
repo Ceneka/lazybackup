@@ -42,13 +42,26 @@ mock.module('@/lib/db', () => ({
 const commands: string[] = [];
 const commandOptions: unknown[] = [];
 const pushedPaths: string[] = [];
+let prepareResponse: string | null = null;
+let commitResponse: { code: number; stdout: string; stderr: string } | null = null;
+let streamError: Error | null = null;
 
 const fakeSsh = {
   execCommand: async (command: string, options?: unknown) => {
     commands.push(command);
     commandOptions.push(options);
+    if (prepareResponse !== null) {
+      return { code: 0, stdout: prepareResponse, stderr: '' };
+    }
     if (command.includes('mktemp -d')) {
-      return { code: 0, stdout: '/tmp/lazybackup-git-TEST\n', stderr: '' };
+      return {
+        code: 0,
+        stdout: 'LB_TMP /srv/restore/.mirror.git.lazybackup-restore-AbC123\n',
+        stderr: '',
+      };
+    }
+    if (command.includes('LB_REPLACED')) {
+      return commitResponse ?? { code: 0, stdout: '', stderr: '' };
     }
     return { code: 0, stdout: '', stderr: '' };
   },
@@ -84,6 +97,7 @@ restoreTransportDeps.streamFileToRemoteCommand = async (options: {
   inputPath?: string;
   inputStream?: NodeJS.ReadableStream;
 }) => {
+  if (streamError) throw streamError;
   let bytes: Buffer;
   if (options.inputPath) {
     bytes = await fs.promises.readFile(options.inputPath);
@@ -139,6 +153,9 @@ function resetCalls() {
   commandOptions.length = 0;
   pushedPaths.length = 0;
   streamCalls.length = 0;
+  prepareResponse = null;
+  commitResponse = null;
+  streamError = null;
 }
 
 async function withStaging<T>(value: string | undefined, fn: () => Promise<T>): Promise<T> {
@@ -183,10 +200,14 @@ describe('remote Git restore', () => {
 
       expect(result.targetPath).toBe('/srv/restore');
       expect(pushedPaths).toEqual([]);
-      expect(commands.some((command) => command.includes('mktemp'))).toBe(false);
-      expect(commands.join('\n')).not.toContain('/tmp/lazybackup-git');
+      // The temp dir lives inside the destination, never on the target's /tmp.
+      expect(commands[0]).toContain("mktemp -d '/srv/restore'/'.mirror.git.lazybackup-restore-XXXXXX'");
+      expect(commands.join('\n')).not.toContain('/tmp/');
+      expect(commands).toHaveLength(2);
       expect(streamCalls).toHaveLength(1);
-      expect(streamCalls[0]!.remoteCommand).toContain("tar -xzf - -C '/srv/restore'");
+      expect(streamCalls[0]!.remoteCommand).toContain(
+        "tar -xzf - -C '/srv/restore/.mirror.git.lazybackup-restore-AbC123'"
+      );
       expect(streamCalls[0]!.inputPath).toBe(archive);
       expect(streamCalls[0]!.bytes.equals(await fs.promises.readFile(archive))).toBe(true);
       expect(result.log).toContain('Transfer: tar stream over SSH (no temporary archive on the target)');
@@ -231,9 +252,12 @@ describe('remote Git restore', () => {
             : 'Deduplicated restore: staging the archive'
         );
         expect(pushedPaths).toEqual([]);
-        expect(commands.some((command) => command.includes('mktemp'))).toBe(false);
+        expect(commands[0]).toContain("mktemp -d '/srv/restore'/'.mirror.git.lazybackup-restore-XXXXXX'");
+        expect(commands.join('\n')).not.toContain('/tmp/');
         expect(streamCalls).toHaveLength(1);
-        expect(streamCalls[0]!.remoteCommand).toContain("tar -xzf - -C '/srv/restore'");
+        expect(streamCalls[0]!.remoteCommand).toContain(
+          "tar -xzf - -C '/srv/restore/.mirror.git.lazybackup-restore-AbC123'"
+        );
         expect(Boolean(streamCalls[0]!.inputPath)).toBe(mode === 'stage');
         expect(
           gunzipSync(streamCalls[0]!.bytes).equals(
@@ -280,6 +304,147 @@ describe('remote Git restore', () => {
         await fs.promises.readFile(path.join(target, 'mirror.git', 'HEAD'), 'utf8')
       ).toBe('ref: refs/heads/main');
       expect(streamCalls).toEqual([]);
+    } finally {
+      await fs.promises.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('refuses a non-bare existing remote mirror before streaming', async () => {
+    resetCalls();
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lbtest-git-remote-refuse-'));
+    const archive = path.join(root, 'mirror.tar.gz');
+    await writeGitArchive(archive);
+    historyFixture = {
+      id: 'h-git-remote-refuse',
+      status: 'success',
+      artifactPath: archive,
+      backupConfig: {
+        sourceType: 'git_repo',
+        sourceKind: 'git',
+        sourcePath: 'git-mirror',
+        destinationKind: 'local',
+      },
+    };
+    prepareResponse = 'LB_MIRROR_NOT_BARE\n';
+    try {
+      await expect(
+        restoreGitRepoBackup('h-git-remote-refuse', {
+          confirm: true,
+          targetPath: '/srv/restore',
+          targetServerId: 's2',
+          allowRetarget: true,
+        })
+      ).rejects.toThrow(/does not look like a bare Git repository/);
+      expect(streamCalls).toEqual([]);
+      expect(commands).toHaveLength(1);
+    } finally {
+      await fs.promises.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('an extraction failure leaves the remote mirror unchanged and cleans the temp dir', async () => {
+    resetCalls();
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lbtest-git-remote-fail-'));
+    const archive = path.join(root, 'mirror.tar.gz');
+    await writeGitArchive(archive);
+    historyFixture = {
+      id: 'h-git-remote-fail',
+      status: 'success',
+      artifactPath: archive,
+      backupConfig: {
+        sourceType: 'git_repo',
+        sourceKind: 'git',
+        sourcePath: 'git-mirror',
+        destinationKind: 'local',
+      },
+    };
+    streamError = new Error('connection reset');
+    try {
+      let message = '';
+      try {
+        await restoreGitRepoBackup('h-git-remote-fail', {
+          confirm: true,
+          targetPath: '/srv/restore',
+          targetServerId: 's2',
+          allowRetarget: true,
+        });
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      }
+      expect(message).toContain('unchanged');
+      expect(message).not.toContain('partially restored');
+      expect(streamCalls).toEqual([]);
+      expect(commands).toHaveLength(2);
+      expect(commands[1]).toContain(
+        "rm -rf -- '/srv/restore/.mirror.git.lazybackup-restore-AbC123'"
+      );
+    } finally {
+      await fs.promises.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('a failed commit rollback keeps the previous mirror and reports unchanged', async () => {
+    resetCalls();
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lbtest-git-remote-rollback-'));
+    const archive = path.join(root, 'mirror.tar.gz');
+    await writeGitArchive(archive);
+    historyFixture = {
+      id: 'h-git-remote-rollback',
+      status: 'success',
+      artifactPath: archive,
+      backupConfig: {
+        sourceType: 'git_repo',
+        sourceKind: 'git',
+        sourcePath: 'git-mirror',
+        destinationKind: 'local',
+      },
+    };
+    commitResponse = { code: 5, stdout: 'LB_COMMIT_ROLLED_BACK\n', stderr: 'mv failed' };
+    try {
+      await expect(
+        restoreGitRepoBackup('h-git-remote-rollback', {
+          confirm: true,
+          targetPath: '/srv/restore',
+          targetServerId: 's2',
+          allowRetarget: true,
+        })
+      ).rejects.toThrow(/left unchanged/);
+      expect(commands).toHaveLength(3);
+      expect(commands[2]).toContain("rm -rf -- '/srv/restore/.mirror.git.lazybackup-restore-AbC123'");
+    } finally {
+      await fs.promises.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('logs one line when an existing remote mirror is replaced', async () => {
+    resetCalls();
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lbtest-git-remote-replace-'));
+    const archive = path.join(root, 'mirror.tar.gz');
+    await writeGitArchive(archive);
+    historyFixture = {
+      id: 'h-git-remote-replace',
+      status: 'success',
+      artifactPath: archive,
+      backupConfig: {
+        sourceType: 'git_repo',
+        sourceKind: 'git',
+        sourcePath: 'git-mirror',
+        destinationKind: 'local',
+      },
+    };
+    commitResponse = { code: 0, stdout: 'LB_REPLACED\n', stderr: '' };
+    try {
+      const result = await restoreGitRepoBackup('h-git-remote-replace', {
+        confirm: true,
+        targetPath: '/srv/restore',
+        targetServerId: 's2',
+        allowRetarget: true,
+      });
+      expect(
+        result.log
+          .split('\n')
+          .filter((line) => line.includes('Replaced existing Git mirror'))
+      ).toEqual(['Replaced existing Git mirror at dest.example:/srv/restore/mirror.git']);
     } finally {
       await fs.promises.rm(root, { recursive: true, force: true });
     }

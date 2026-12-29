@@ -45,6 +45,14 @@ export type VersionDirRetentionOptions = {
   leftoverNames?: Iterable<string>;
   /** Folders another run is still writing: not counted and never deleted. */
   runningNames?: Iterable<string>;
+  /**
+   * History `start_time` (epoch ms) per version folder name, when known. Used
+   * to order versions by real instant rather than by the wall-clock name.
+   */
+  folderTimes?: ReadonlyMap<string, number>;
+  /** Entries that belong to another backup config sharing this destination:
+   * never deleted and never counted in the keep quota. */
+  foreignNames?: Iterable<string>;
 };
 
 export const LEFTOVER_VERSION_REASON = 'incomplete: left by a failed or interrupted run';
@@ -72,8 +80,19 @@ export type VersionRetentionPlan = {
   leftovers: string[];
 };
 
-function asVersionCandidate(value: VersionDirCandidate): VersionCandidate {
-  return typeof value === 'string' ? { name: value } : value;
+function asVersionCandidate(
+  value: VersionDirCandidate,
+  folderTimes?: ReadonlyMap<string, number>
+): VersionCandidate {
+  if (typeof value === 'string') {
+    const knownTime = folderTimes?.get(value);
+    return knownTime != null ? { name: value, knownTime } : { name: value };
+  }
+  if (value.knownTime == null) {
+    const knownTime = folderTimes?.get(value.name);
+    if (knownTime != null) return { ...value, knownTime };
+  }
+  return value;
 }
 
 function calendarDay(version: VersionCandidate, timeZone: string): string | null {
@@ -99,9 +118,13 @@ export function planVersionRetention(
   const written = new Set(options.protectedNames ?? []);
   const running = new Set(options.runningNames ?? []);
   const leftover = new Set(options.leftoverNames ?? []);
+  const foreign = new Set(options.foreignNames ?? []);
   const complete: VersionCandidate[] = [];
-  const incomplete: VersionRetentionPlanItem[] = [];
-  for (const version of versions.map(asVersionCandidate)) {
+  const incomplete: Array<{ item: VersionRetentionPlanItem; candidate: VersionCandidate }> = [];
+  for (const version of versions.map((value) =>
+    asVersionCandidate(value, options.folderTimes)
+  )) {
+    if (foreign.has(version.name)) continue;
     if (parseVersionDirName(version.name) === null) continue;
     const isRunning = running.has(version.name);
     if (written.has(version.name) || (!isRunning && !leftover.has(version.name))) {
@@ -109,26 +132,37 @@ export function planVersionRetention(
       continue;
     }
     incomplete.push({
-      name: version.name,
-      date: calendarDay(version, timeZone),
-      keep: isRunning,
-      reasons: [isRunning ? RUNNING_VERSION_REASON : LEFTOVER_VERSION_REASON],
+      candidate: version,
+      item: {
+        name: version.name,
+        date: calendarDay(version, timeZone),
+        keep: isRunning,
+        reasons: [isRunning ? RUNNING_VERSION_REASON : LEFTOVER_VERSION_REASON],
+      },
     });
   }
 
   const plan = planCompleteVersions(complete, retention, options);
   if (incomplete.length === 0) return plan;
-  const items = [...plan.items, ...incomplete].sort((a, b) =>
-    compareVersionDirNames(b.name, a.name)
+  const itemByName = new Map<string, VersionRetentionPlanItem>(
+    plan.items.map((item) => [item.name, item])
   );
+  for (const entry of incomplete) itemByName.set(entry.item.name, entry.item);
+  const candidates = [
+    ...complete,
+    ...incomplete.map((entry) => entry.candidate),
+  ];
+  const items = sortVersionCandidatesNewestFirst(candidates, timeZone)
+    .map((candidate) => itemByName.get(candidate.name))
+    .filter((item): item is VersionRetentionPlanItem => item !== undefined);
   return {
     ...plan,
     items,
     keep: items.filter((item) => item.keep).map((item) => item.name),
     delete: items.filter((item) => !item.keep).map((item) => item.name),
     leftovers: incomplete
-      .filter((item) => !item.keep)
-      .map((item) => item.name)
+      .filter((entry) => !entry.item.keep)
+      .map((entry) => entry.item.name)
       .sort((a, b) => compareVersionDirNames(b, a)),
   };
 }
@@ -143,14 +177,14 @@ function planCompleteVersions(
 
   if (policy.mode === 'count') {
     return planCountRetention(
-      candidates.map((version) => version.name),
+      candidates,
       policy.versionsToKeep,
       options.protectedNames,
       timeZone
     );
   }
 
-  const sorted = sortVersionCandidatesNewestFirst(candidates);
+  const sorted = sortVersionCandidatesNewestFirst(candidates, timeZone);
   const kept = selectVersionsToKeepWithReasons(sorted, policy, timeZone);
   const protectedNames = new Set(options.protectedNames ?? []);
   const available = new Set(sorted.map((version) => version.name));
@@ -173,21 +207,22 @@ function planCompleteVersions(
 }
 
 function planCountRetention(
-  names: readonly string[],
+  candidates: readonly VersionCandidate[],
   versionsToKeep: number,
   protectedNames: Iterable<string> = [],
   timeZone: string = DEFAULT_TIMEZONE
 ): VersionRetentionPlan {
-  const sorted = names
-    .filter((name) => parseVersionDirName(name) !== null)
-    .sort(compareVersionDirNames)
-    .reverse();
+  const sorted = sortVersionCandidatesNewestFirst(
+    candidates.filter((candidate) => parseVersionDirName(candidate.name) !== null),
+    timeZone
+  );
+  const sortedNames = sorted.map((candidate) => candidate.name);
   const keepLimit = Math.max(0, versionsToKeep);
-  const newest = new Set(sorted.slice(0, keepLimit));
+  const newest = new Set(sortedNames.slice(0, keepLimit));
   const keep = new Set(newest);
   const protectedSet = new Set(protectedNames);
   for (const name of protectedSet) {
-    if (sorted.includes(name)) keep.add(name);
+    if (sortedNames.includes(name)) keep.add(name);
   }
   const reasonsFor = (name: string): string[] => {
     const reasons: string[] = [];
@@ -197,11 +232,11 @@ function planCountRetention(
     }
     return reasons;
   };
-  const items = sorted.map((name) => ({
-    name,
-    date: calendarDay({ name }, timeZone),
-    keep: keep.has(name),
-    reasons: reasonsFor(name),
+  const items = sorted.map((candidate) => ({
+    name: candidate.name,
+    date: calendarDay(candidate, timeZone),
+    keep: keep.has(candidate.name),
+    reasons: reasonsFor(candidate.name),
   }));
   return {
     mode: 'count',
@@ -254,7 +289,11 @@ export function selectVersionDirNamesToDelete(
   versionsToKeep: number,
   protectedNames: Iterable<string> = []
 ): string[] {
-  return planCountRetention(names, versionsToKeep, protectedNames).delete;
+  return planCountRetention(
+    names.map((name) => ({ name })),
+    versionsToKeep,
+    protectedNames
+  ).delete;
 }
 
 /**
@@ -334,6 +373,8 @@ export type VersionCleanupOptions = VersionDirRetentionOptions & {
 export type VersionCleanupResult = VersionRemovalResult & {
   /** Names of incomplete folders that were due for removal in this pass. */
   leftovers: string[];
+  /** Folders omitted because another backup config owns them. */
+  foreignOmitted: string[];
 };
 
 /**
@@ -350,15 +391,20 @@ export async function cleanupLocalVersionDirs(
   const listing = await listLocalVersionDirs(expandedBaseDir);
   if (!listing.exists) {
     console.log(`Directory does not exist, skipping cleanup: ${expandedBaseDir}`);
-    return { removed: [], failures: [], leftovers: [] };
+    return { removed: [], failures: [], leftovers: [], foreignOmitted: [] };
   }
 
   const sweepFailures = await sweepLocalDeletingVersions(expandedBaseDir);
+  const foreign = new Set(options.foreignNames ?? []);
+  const foreignOmitted = listing.names
+    .filter((name) => foreign.has(name))
+    .sort((a, b) => compareVersionDirNames(b, a));
   const plan = planVersionRetention(listing.names, retention, options);
   const result = await removeLocalVersionDirs(expandedBaseDir, plan.delete, options.onRetired);
   return {
     removed: result.removed,
     failures: [...sweepFailures, ...result.failures],
     leftovers: plan.leftovers,
+    foreignOmitted,
   };
 }

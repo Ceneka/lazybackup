@@ -176,7 +176,8 @@ export async function writeLocalPathArchive(options: {
 
   // Never hand over an empty archive while the source has files to back up.
   if (stats.contents === 0) {
-    const probe = await probeLocalSource(sourcePath, excludePatterns, signal);
+    // The archive keeps every symlink as a member, unsafe targets included.
+    const probe = await probeLocalSource(sourcePath, excludePatterns, signal, 'all');
     if (probe.state !== 'empty') {
       throw new Error(
         `The archive of ${sourcePath} ended up with no files although the source has some; nothing was stored`

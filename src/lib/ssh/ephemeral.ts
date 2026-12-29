@@ -532,7 +532,8 @@ export async function cleanupRemoteOldFiles(
   maxAge: number,
   unit: 'days' | 'months',
   minKeep: number,
-  listSourceNames?: SourceNamesLister
+  listSourceNames?: SourceNamesLister,
+  foreignNames?: ReadonlySet<string>
 ): Promise<FileCleanupResult> {
   const listing = await listRemoteArtifactFiles(ssh, destinationPath);
   if (!listing.ok) {
@@ -550,8 +551,17 @@ export async function cleanupRemoteOldFiles(
     );
   }
 
+  const files = foreignNames
+    ? listing.files.filter((file) => !foreignNames.has(file.name))
+    : listing.files;
+  const omittedForeign = foreignNames
+    ? listing.files
+        .filter((file) => foreignNames.has(file.name))
+        .map((file) => file.name)
+        .sort()
+    : [];
   const { delete: toDelete } = await planFileRetentionWithSource(
-    listing.files,
+    files,
     { maxAge, unit, minKeep },
     listSourceNames
   );
@@ -574,5 +584,7 @@ export async function cleanupRemoteOldFiles(
     }
   }
 
-  return { deleted, failures };
+  const result: FileCleanupResult = { deleted, failures };
+  if (foreignNames) result.omittedForeign = omittedForeign;
+  return result;
 }

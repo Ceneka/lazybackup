@@ -18,6 +18,11 @@ import { shellSingleQuote } from '@/lib/ssh/rsync';
 import { evaluateSourceTarExit } from '@/lib/backup/full-tar-dedup-path';
 import { busyboxTarExcludes } from './volume-excludes';
 import {
+  BUSYBOX_OWNER_ID_LIMIT,
+  buildDockerVolumeOwnerFixScript,
+  VolumeOwnerRecords,
+} from './volume-owners';
+import {
   buildVolumeStateCommand,
   LIST_VOLUME_SCRIPT,
   parseVolumeState,
@@ -255,6 +260,34 @@ export function buildRestoreDockerVolumeCommand(
   return `${REMOTE_STANDARD_PATH} sh -c ${shellSingleQuote(inner)}`;
 }
 
+/**
+ * Second alpine helper: applies exact owners (and setuid/setgid modes chown
+ * clears) for members BusyBox tar truncated, reading the host's record stream
+ * from stdin. The volume is mounted at /data and is the working directory.
+ */
+export function buildRestoreDockerVolumeOwnersCommand(volumeName: string): string {
+  assertValidDockerVolumeName(volumeName);
+  const inner = [
+    'docker run --rm -i -w /data',
+    `--mount ${shellSingleQuote(`type=volume,source=${volumeName},target=/data`)}`,
+    HELPER_IMAGE,
+    'sh -c',
+    shellSingleQuote(buildDockerVolumeOwnerFixScript()),
+  ].join(' ');
+  return `${REMOTE_STANDARD_PATH} sh -c ${shellSingleQuote(inner)}`;
+}
+
+function dockerVolumeOwnerFixError(volumeName: string, count: number, error: unknown): Error {
+  const detail = error instanceof Error ? error.message : String(error);
+  return new Error(
+    `The files were extracted into Docker volume ${volumeName}, but applying exact owners to ${count} restored member(s) with uid/gid above ${BUSYBOX_OWNER_ID_LIMIT} failed: ${detail}. The data is restored; their owners (and any setuid/setgid modes) were not applied.`
+  );
+}
+
+function dockerVolumeOwnerFixNote(count: number): string {
+  return `Applied exact uid/gid to ${count} restored member(s) with ids above ${BUSYBOX_OWNER_ID_LIMIT} (second helper pass).`;
+}
+
 export async function assertDockerAvailable(ssh: SshSession): Promise<void> {
   const result = await ssh.execCommand(`${REMOTE_STANDARD_PATH} docker info`);
   if (commandFailed(result)) {
@@ -459,13 +492,17 @@ export class DockerVolumeArchiveError extends Error {
 async function assertSafeDockerVolumeArchive(
   input: RestoreArtifactInput,
   signal?: AbortSignal
-): Promise<ArchiveNameGuard> {
+): Promise<{ names: ArchiveNameGuard; owners: VolumeOwnerRecords }> {
   signal?.throwIfAborted();
+  const owners = new VolumeOwnerRecords();
+  let names: ArchiveNameGuard;
   try {
-    const names = await scanVolumeArchive(input, signal);
+    names = await scanVolumeArchive(input, signal, {
+      onOwnerRecord: (record) => owners.add(record),
+    });
     signal?.throwIfAborted();
-    return names;
   } catch (error) {
+    await owners.dispose();
     if (signal?.aborted) throw error;
     throw new DockerVolumeArchiveError(
       `archive failed the safe-extract check: ${
@@ -473,6 +510,13 @@ async function assertSafeDockerVolumeArchive(
       }`
     );
   }
+  try {
+    await owners.finishWriting();
+  } catch (error) {
+    await owners.dispose();
+    throw error;
+  }
+  return { names, owners };
 }
 
 /**
@@ -556,40 +600,64 @@ export async function restoreDockerVolume(options: {
   assertValidDockerVolumeName(volumeName);
   // Always validate here (not in a caller) so no future caller can skip it.
   options.signal?.throwIfAborted();
-  const names = await assertSafeDockerVolumeArchive(input, options.signal);
-  options.signal?.throwIfAborted();
-  await assertDockerAvailable(ssh);
-  const notes = await checkVolumeBeforeRestore({
-    volumeName,
-    names,
-    runShell: (command) =>
-      ssh.execCommand(command, options.signal ? { signal: options.signal } : undefined),
-    listTo: (remoteCommand, outputStream) =>
-      streamRemoteCommandToStream({
+  const { names, owners } = await assertSafeDockerVolumeArchive(input, options.signal);
+  try {
+    options.signal?.throwIfAborted();
+    await assertDockerAvailable(ssh);
+    const notes = await checkVolumeBeforeRestore({
+      volumeName,
+      names,
+      runShell: (command) =>
+        ssh.execCommand(command, options.signal ? { signal: options.signal } : undefined),
+      listTo: (remoteCommand, outputStream) =>
+        streamRemoteCommandToStream({
+          ...target,
+          remoteCommand,
+          outputStream,
+          signal: options.signal,
+          spawnImpl: options.spawnImpl,
+        }),
+      onNote: options.onNote,
+      signal: options.signal,
+    });
+
+    let streamed: { stderr: string };
+    try {
+      streamed = await streamFileToRemoteCommand({
         ...target,
-        remoteCommand,
-        outputStream,
+        remoteCommand: buildRestoreDockerVolumeCommand(volumeName, {
+          preserveExistingMetadata: options.preserveExistingMetadata,
+          preserveDirs: options.preserveDirs,
+        }),
+        ...restoreInputStreamOptions(input, options.signal),
         signal: options.signal,
         spawnImpl: options.spawnImpl,
-      }),
-    onNote: options.onNote,
-    signal: options.signal,
-  });
-
-  try {
-    const streamed = await streamFileToRemoteCommand({
-      ...target,
-      remoteCommand: buildRestoreDockerVolumeCommand(volumeName, {
-        preserveExistingMetadata: options.preserveExistingMetadata,
-        preserveDirs: options.preserveDirs,
-      }),
-      ...restoreInputStreamOptions(input, options.signal),
-      signal: options.signal,
-      spawnImpl: options.spawnImpl,
-    });
+      });
+    } catch (error) {
+      throw volumeRestoreError(volumeName, error);
+    }
+    options.signal?.throwIfAborted();
+    if (owners.count > 0) {
+      try {
+        await streamFileToRemoteCommand({
+          ...target,
+          remoteCommand: buildRestoreDockerVolumeOwnersCommand(volumeName),
+          inputStream: owners.protocolStream(options.signal),
+          inputLabel: 'volume owner records',
+          signal: options.signal,
+          spawnImpl: options.spawnImpl,
+        });
+      } catch (error) {
+        if (options.signal?.aborted) throw error;
+        throw dockerVolumeOwnerFixError(volumeName, owners.count, error);
+      }
+      const note = dockerVolumeOwnerFixNote(owners.count);
+      notes.push(note);
+      options.onNote?.(note);
+    }
     return { stderr: streamed.stderr, notes };
-  } catch (error) {
-    throw volumeRestoreError(volumeName, error);
+  } finally {
+    await owners.dispose();
   }
 }
 
@@ -851,44 +919,68 @@ export async function restoreDockerVolumeLocal(
 ): Promise<RestoreDockerVolumeResult> {
   assertValidDockerVolumeName(volumeName);
   options?.signal?.throwIfAborted();
-  const names = await assertSafeDockerVolumeArchive(input, options?.signal);
-  options?.signal?.throwIfAborted();
-  const runShell = options?.runShell ?? execLocalSh;
-  await assertLocalDockerAvailable(runShell);
-  const notes = await checkVolumeBeforeRestore({
-    volumeName,
-    names,
-    runShell,
-    listTo: (command, outputStream) =>
-      streamCommandOutputToStream({
-        argv: ['sh', '-c', command],
-        outputStream,
+  const { names, owners } = await assertSafeDockerVolumeArchive(input, options?.signal);
+  try {
+    options?.signal?.throwIfAborted();
+    const runShell = options?.runShell ?? execLocalSh;
+    await assertLocalDockerAvailable(runShell);
+    const notes = await checkVolumeBeforeRestore({
+      volumeName,
+      names,
+      runShell,
+      listTo: (command, outputStream) =>
+        streamCommandOutputToStream({
+          argv: ['sh', '-c', command],
+          outputStream,
+          signal: options?.signal,
+          spawnImpl: options?.spawnImpl,
+          label: 'Docker volume listing',
+        }),
+      onNote: options?.onNote,
+      signal: options?.signal,
+    });
+
+    let streamed: { stderr: string };
+    try {
+      streamed = await streamFileToCommandInput({
+        argv: [
+          'sh',
+          '-c',
+          buildRestoreDockerVolumeCommand(volumeName, {
+            preserveExistingMetadata: options?.preserveExistingMetadata,
+            preserveDirs: options?.preserveDirs,
+          }),
+        ],
+        ...restoreInputStreamOptions(input, options?.signal),
         signal: options?.signal,
         spawnImpl: options?.spawnImpl,
-        label: 'Docker volume listing',
-      }),
-    onNote: options?.onNote,
-    signal: options?.signal,
-  });
-
-  try {
-    const streamed = await streamFileToCommandInput({
-      argv: [
-        'sh',
-        '-c',
-        buildRestoreDockerVolumeCommand(volumeName, {
-          preserveExistingMetadata: options?.preserveExistingMetadata,
-          preserveDirs: options?.preserveDirs,
-        }),
-      ],
-      ...restoreInputStreamOptions(input, options?.signal),
-      signal: options?.signal,
-      spawnImpl: options?.spawnImpl,
-      label: 'Docker volume restore',
-    });
+        label: 'Docker volume restore',
+      });
+    } catch (error) {
+      throw volumeRestoreError(volumeName, error);
+    }
+    options?.signal?.throwIfAborted();
+    if (owners.count > 0) {
+      try {
+        await streamFileToCommandInput({
+          argv: ['sh', '-c', buildRestoreDockerVolumeOwnersCommand(volumeName)],
+          inputStream: owners.protocolStream(options?.signal),
+          inputLabel: 'volume owner records',
+          signal: options?.signal,
+          spawnImpl: options?.spawnImpl,
+          label: 'Docker volume ownership fix',
+        });
+      } catch (error) {
+        if (options?.signal?.aborted) throw error;
+        throw dockerVolumeOwnerFixError(volumeName, owners.count, error);
+      }
+      const note = dockerVolumeOwnerFixNote(owners.count);
+      notes.push(note);
+      options?.onNote?.(note);
+    }
     return { stderr: streamed.stderr, notes };
-  } catch (error) {
-    throw volumeRestoreError(volumeName, error);
+  } finally {
+    await owners.dispose();
   }
 }
 

@@ -14,6 +14,11 @@ import {
 import type { RestoreArtifactInput } from '@/lib/backup/restore-input';
 import { shellSingleQuote } from '@/lib/ssh/rsync';
 import { tarMembers } from '@/lib/dedup/tar-reader';
+import {
+  needsOwnerFix,
+  resolveVolumeOwnerIds,
+  type VolumeOwnerRecord,
+} from './volume-owners';
 
 /** Longest member path / link target accepted (PATH_MAX is 4 KiB). */
 const MAX_MEMBER_PATH_BYTES = 64 * 1024;
@@ -31,6 +36,14 @@ const VOLUME_MEMBER_KINDS: Record<string, ArchiveNameKind> = {
   '6': 'other',
 };
 
+export type VolumeArchiveScanOptions = {
+  /**
+   * Called for every safe member whose effective uid or gid exceeds what
+   * BusyBox tar can extract (0xFFFFFF). Records arrive in archive order.
+   */
+  onOwnerRecord?: (record: VolumeOwnerRecord) => void | Promise<void>;
+};
+
 /**
  * Read one full pass of a volume archive and check every member in small,
  * bounded memory. A symlink may point anywhere: the container that uses the
@@ -39,7 +52,8 @@ const VOLUME_MEMBER_KINDS: Record<string, ArchiveNameKind> = {
  */
 export async function scanVolumeArchive(
   input: RestoreArtifactInput | Readable,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options: VolumeArchiveScanOptions = {}
 ): Promise<ArchiveNameGuard> {
   signal?.throwIfAborted();
   const source =
@@ -83,8 +97,19 @@ export async function scanVolumeArchive(
           );
         }
       }
+      const owner = resolveVolumeOwnerIds(header);
       if (name.length === 0) {
         if (kind !== 'dir') throw new Error('Unsafe tar member: the volume root is not a folder');
+        if (options.onOwnerRecord && needsOwnerFix(owner.uid, owner.gid)) {
+          signal?.throwIfAborted();
+          await options.onOwnerRecord({
+            uid: owner.uid,
+            gid: owner.gid,
+            mode: header.mode,
+            kind,
+            pathBytes: name,
+          });
+        }
         continue;
       }
       if (kind === 'hardlink') safeArchivePath(header.linkname, 'hardlink target');
@@ -95,6 +120,16 @@ export async function scanVolumeArchive(
         link: kind === 'hardlink' ? normalizeNameBytes(header.linknameBytes) : undefined,
         linkDisplay: header.linkname,
       });
+      if (options.onOwnerRecord && needsOwnerFix(owner.uid, owner.gid)) {
+        signal?.throwIfAborted();
+        await options.onOwnerRecord({
+          uid: owner.uid,
+          gid: owner.gid,
+          mode: header.mode,
+          kind,
+          pathBytes: name,
+        });
+      }
     }
     if (!sawMarker) throw new Error('archive has no end-of-archive marker (truncated?)');
     await reader.drain();

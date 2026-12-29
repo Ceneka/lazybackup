@@ -232,6 +232,80 @@ describe('linkedCopyRuleIssues', () => {
   });
 });
 
+describe('linked copy physical endpoint comparison', () => {
+  test('compares S3 endpoint+bucket instead of profile ids when known', () => {
+    const parent: LinkedCopyParentLike = {
+      ...baseParent,
+      destinationKind: 's3',
+      destinationS3ProfileId: 's3-1',
+      destinationS3Profile: { endpoint: 'http://minio.lan:9000/', bucket: 'bucket' },
+      destinationPath: 'web',
+    };
+    const samePhysical = {
+      destinationKind: 's3' as const,
+      destinationS3ProfileId: 's3-2',
+      destinationS3Profile: { endpoint: 'http://minio.lan:9000', bucket: 'bucket' },
+      destinationPath: 'web/',
+    };
+    expect(isSameDestination(parent, samePhysical)).toBe(true);
+    expect(
+      isDestinationNested(parent, { ...samePhysical, destinationPath: 'web/copy' })
+    ).toBe(true);
+    expect(
+      isSameDestination(parent, {
+        ...samePhysical,
+        destinationS3Profile: { endpoint: 'http://minio.lan:9000', bucket: 'other' },
+      })
+    ).toBe(false);
+    expect(
+      isDestinationNested(parent, {
+        ...samePhysical,
+        destinationPath: 'web/copy',
+        destinationS3Profile: { endpoint: 'http://other:9000', bucket: 'bucket' },
+      })
+    ).toBe(false);
+  });
+
+  test('compares server host+port (username only for relative paths) when known', () => {
+    const parent: LinkedCopyParentLike = {
+      ...baseParent,
+      destinationKind: 'server',
+      destinationServerId: 'srv-1',
+      destinationServer: { host: 'Host.LAN', port: 2222, username: 'alice' },
+      destinationPath: '/srv/web',
+    };
+    expect(
+      isSameDestination(parent, {
+        destinationKind: 'server',
+        destinationServerId: 'srv-2',
+        destinationServer: { host: 'host.lan', port: 2222, username: 'bob' },
+        destinationPath: '/srv/web/',
+      })
+    ).toBe(true);
+
+    const relativeParent: LinkedCopyParentLike = {
+      ...parent,
+      destinationPath: '~/web',
+    };
+    expect(
+      isSameDestination(relativeParent, {
+        destinationKind: 'server',
+        destinationServerId: 'srv-2',
+        destinationServer: { host: 'host.lan', port: 2222, username: 'bob' },
+        destinationPath: '~/web',
+      })
+    ).toBe(false);
+    expect(
+      isSameDestination(relativeParent, {
+        destinationKind: 'server',
+        destinationServerId: 'srv-2',
+        destinationServer: { host: 'host.lan', port: 2222, username: 'alice' },
+        destinationPath: '~/web',
+      })
+    ).toBe(true);
+  });
+});
+
 describe('linkedCopyParentIssue', () => {
   test('accepts a normal parent', () => {
     expect(linkedCopyParentIssue(baseParent)).toBeNull();
@@ -550,6 +624,25 @@ describe('buildLinkedCopySnapshot', () => {
       copyOfConfigId: 'cfg-meta',
     });
     expect(snapshot.preserveMetadata).toBe(true);
+  });
+
+  test('the parent recipient fingerprint never carries over to the copy', () => {
+    const parentSnapshot = {
+      ...buildRestoreSnapshot({
+        ...parentDatabaseConfig,
+        enableEncryption: true,
+      }),
+      encryptionRecipientsHash: 'a'.repeat(64),
+    };
+    const plainCopy = buildLinkedCopySnapshot({
+      parentSnapshot,
+      parentConfig: { ...parentDatabaseConfig, enableEncryption: true },
+      copyConfig: { ...copyDatabaseConfig, enableEncryption: false },
+      parentHistoryId: 'hist-9',
+      copyOfConfigId: 'cfg-9',
+    });
+    expect(plainCopy.enableEncryption).toBe(false);
+    expect(plainCopy.encryptionRecipientsHash).toBeUndefined();
   });
 
   test('peer copy destinations force encryption in the snapshot', () => {

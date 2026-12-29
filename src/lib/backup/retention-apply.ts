@@ -65,6 +65,8 @@ import { cleanupRemoteVersionDirs } from './remote-version-dirs';
 import { listLocalArtifactFiles } from './retention-list';
 import {
   cleanupLocalVersionDirs,
+  compareVersionDirNames,
+  parseVersionDirName,
   planVersionRetention,
   type VersionCleanupOptions,
   type VersionCleanupResult,
@@ -88,6 +90,7 @@ export type RetentionConfig = VersionRetentionConfig & SourceNamesConfig & {
   retentionMaxAgeUnit?: string | null;
   retentionMinKeep?: number | null;
   destinationServer?: ServerRow | null;
+  destinationS3Profile?: { endpoint: string; bucket: string } | null;
   destinationPeer?: PeerRow | null;
 };
 
@@ -121,10 +124,16 @@ async function cleanupS3VersionPrefixes(
     { ...options, protectedNames }
   );
 
+  const foreign = new Set(options.foreignNames ?? []);
+  const foreignOmitted = versions
+    .filter((version) => foreign.has(version.name) && parseVersionDirName(version.name) !== null)
+    .map((version) => version.name)
+    .sort((a, b) => compareVersionDirNames(b, a));
   const result: VersionCleanupResult = {
     removed: [],
     failures: [],
     leftovers: plan.leftovers,
+    foreignOmitted,
   };
   for (const name of plan.delete) {
     const version = byName.get(name);
@@ -156,7 +165,8 @@ async function cleanupOldFiles(
   maxAge: number,
   unit: RetentionAgeUnit,
   minKeep: number,
-  listSourceNames: SourceNamesLister
+  listSourceNames: SourceNamesLister,
+  foreignNames: ReadonlySet<string> = new Set()
 ): Promise<FileCleanupResult> {
   const expandedDir = expandLocalPath(destinationPath);
   const listing = await listLocalArtifactFiles(destinationPath);
@@ -165,13 +175,19 @@ async function cleanupOldFiles(
     return { deleted: [], failures: [] };
   }
 
+  const files = listing.files.filter((file) => !foreignNames.has(file.name));
+  const omittedForeign = listing.files
+    .filter((file) => foreignNames.has(file.name))
+    .map((file) => file.name)
+    .sort();
   const { delete: toDelete } = await planFileRetentionWithSource(
-    listing.files,
+    files,
     { maxAge, unit, minKeep },
     listSourceNames
   );
 
   const result: FileCleanupResult = { deleted: [], failures: [] };
+  if (omittedForeign.length > 0) result.omittedForeign = omittedForeign;
   for (const name of toDelete) {
     console.log(`Deleting old backup file (retention): ${name}`);
     try {
@@ -463,7 +479,15 @@ export async function applyDestinationRetention(options: {
   /** Current run history id (peer GC store context). */
   historyId?: string | null;
 }): Promise<RetentionResult> {
-  const { config } = options;
+  const rawConfig = options.config;
+  const config: RetentionConfig = {
+    ...rawConfig,
+    destinationS3Profile:
+      rawConfig.destinationS3Profile ??
+      (options.s3DestProfile
+        ? { endpoint: options.s3DestProfile.endpoint, bucket: options.s3DestProfile.bucket }
+        : null),
+  };
   const destinationKind = config.destinationKind || 'local';
   let destSsh = options.destSsh ?? null;
   let fileRetentionLog = '';
@@ -492,32 +516,42 @@ export async function applyDestinationRetention(options: {
     versionRetention.mode === 'gfs'
       ? ARTIFACT_REMOVED_BY_SMART_RETENTION
       : ARTIFACT_REMOVED_BY_VERSION_RETENTION;
-  // GFS calendar boundaries follow the app timezone (version folder names are
-  // wall-clock stamps); count mode does not need it.
-  const retentionTimeZone =
-    pruneVersions && versionRetention.mode === 'gfs' ? await getAppTimezone() : undefined;
+  // GFS calendar boundaries and the fallback order of folders without a
+  // history row follow the app timezone (names are wall-clock stamps).
+  const retentionTimeZone = pruneVersions ? await getAppTimezone() : undefined;
 
   const listSourceNames: SourceNamesLister = () => listSourceFileNames(config);
   const addLog = (...lines: string[]) => {
     fileRetentionLog = [fileRetentionLog, ...lines].filter(Boolean).join('\n');
   };
+  const fileRetentionActive =
+    !config.enableVersioning &&
+    Boolean(config.enableFileRetention && config.retentionMaxAge && config.retentionMinKeep);
+  const foreignNames = new Set<string>();
 
   try {
     // Bro retention only ever looks at successful runs, so it needs no states.
     const versionStates: VersionFolderStates | null =
-      pruneVersions && destinationKind !== 'peer'
+      (pruneVersions || fileRetentionActive) && destinationKind !== 'peer'
         ? await loadVersionFolderStates(config, { currentHistoryId: options.historyId })
         : null;
+    if (versionStates) for (const name of versionStates.foreign) foreignNames.add(name);
     const versionCleanupOptions: VersionCleanupOptions = {
       timeZone: retentionTimeZone,
       leftoverNames: versionStates?.leftovers.keys(),
       runningNames: versionStates?.running,
+      folderTimes: versionStates?.folderTimes,
+      foreignNames: versionStates?.foreign,
       onRetired: async (versionPath) => {
         await markArtifactsRemoved(config.id, [versionPath], versionRemovalReason, config);
         const historyIds = versionStates?.leftovers.get(path.posix.basename(versionPath));
         if (historyIds) await clearVersionPaths(historyIds);
       },
     };
+    const formatForeignOmitted = (names: readonly string[], what: string) =>
+      names.length > 0
+        ? `Skipped ${names.length} ${what} belonging to another backup on this destination: ${names.slice(0, 10).join(', ')}${names.length > 10 ? `, and ${names.length - 10} more` : ''}`
+        : '';
     const logVersionCleanup = (result: VersionCleanupResult) => {
       const removed = new Set(result.removed.map((entry) => path.posix.basename(entry)));
       const leftovers = result.leftovers.filter((name) => removed.has(name));
@@ -525,6 +559,7 @@ export async function applyDestinationRetention(options: {
         leftovers.length > 0
           ? `Removed ${leftovers.length} incomplete version folder(s) left by failed or interrupted runs: ${leftovers.join(', ')}`
           : '',
+        formatForeignOmitted(result.foreignOmitted, 'version folder(s)'),
         formatRetentionFailures(result.failures)
       );
     };
@@ -539,19 +574,16 @@ export async function applyDestinationRetention(options: {
           })
         );
       }
-      if (
-        !config.enableVersioning &&
-        config.enableFileRetention &&
-        config.retentionMaxAge &&
-        config.retentionMinKeep
-      ) {
-        const { deleted: deletedFiles, failures } = await cleanupOldFiles(
+      if (fileRetentionActive) {
+        const { omittedForeign, ...fileResult } = await cleanupOldFiles(
           config.destinationPath,
-          config.retentionMaxAge,
+          config.retentionMaxAge!,
           (config.retentionMaxAgeUnit || 'days') as RetentionAgeUnit,
-          config.retentionMinKeep,
-          listSourceNames
+          config.retentionMinKeep!,
+          listSourceNames,
+          foreignNames
         );
+        const { deleted: deletedFiles, failures } = fileResult;
         if (deletedFiles.length > 0) {
           const destinationDir = expandLocalPath(config.destinationPath);
           await markArtifactsRemoved(
@@ -561,7 +593,11 @@ export async function applyDestinationRetention(options: {
             config
           );
         }
-        addLog(buildFileRetentionLog(deletedFiles), formatRetentionFailures(failures));
+        addLog(
+          formatForeignOmitted(omittedForeign ?? [], 'file(s)'),
+          buildFileRetentionLog(deletedFiles),
+          formatRetentionFailures(failures)
+        );
       }
     } else if (destinationKind === 'server' && options.remoteDestination) {
       if (!destSsh) {
@@ -579,20 +615,17 @@ export async function applyDestinationRetention(options: {
           })
         );
       }
-      if (
-        !config.enableVersioning &&
-        config.enableFileRetention &&
-        config.retentionMaxAge &&
-        config.retentionMinKeep
-      ) {
-        const { deleted, failures } = await cleanupRemoteOldFiles(
+      if (fileRetentionActive) {
+        const { omittedForeign, ...fileResult } = await cleanupRemoteOldFiles(
           destSsh,
           config.destinationPath,
-          config.retentionMaxAge,
+          config.retentionMaxAge!,
           (config.retentionMaxAgeUnit || 'days') as RetentionAgeUnit,
-          config.retentionMinKeep,
-          listSourceNames
+          config.retentionMinKeep!,
+          listSourceNames,
+          foreignNames
         );
+        const { deleted, failures } = fileResult;
         if (deleted.length > 0) {
           const destinationDir = config.destinationPath.replace(/\/+$/, '');
           await markArtifactsRemoved(
@@ -602,7 +635,11 @@ export async function applyDestinationRetention(options: {
             config
           );
         }
-        addLog(buildFileRetentionLog(deleted), formatRetentionFailures(failures));
+        addLog(
+          formatForeignOmitted(omittedForeign ?? [], 'file(s)'),
+          buildFileRetentionLog(deleted),
+          formatRetentionFailures(failures)
+        );
       }
     } else if (destinationKind === 's3' && options.s3DestProfile) {
       const profile = options.s3DestProfile;
@@ -631,17 +668,13 @@ export async function applyDestinationRetention(options: {
         );
         logVersionCleanup(result);
       }
-      if (
-        !config.enableVersioning &&
-        config.enableFileRetention &&
-        config.retentionMaxAge &&
-        config.retentionMinKeep
-      ) {
-        const cleaned = await cleanupS3FileRetention(profile, basePrefix, {
-          maxAge: config.retentionMaxAge,
+      if (fileRetentionActive) {
+        const { omittedForeign, ...cleaned } = await cleanupS3FileRetention(profile, basePrefix, {
+          maxAge: config.retentionMaxAge!,
           unit: (config.retentionMaxAgeUnit || 'days') as 'days' | 'months',
-          minKeep: config.retentionMinKeep,
+          minKeep: config.retentionMinKeep!,
           listSourceNames,
+          foreignNames,
         });
         if (cleaned.deleted.length > 0) {
           await markArtifactsRemoved(
@@ -654,6 +687,7 @@ export async function applyDestinationRetention(options: {
           );
         }
         addLog(
+          formatForeignOmitted(omittedForeign ?? [], 'file(s)'),
           buildFileRetentionLog(cleaned.deleted),
           formatRetentionFailures(cleaned.failures)
         );

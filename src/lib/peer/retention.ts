@@ -97,9 +97,20 @@ export async function listPeerHistoryObjects(
     const parsed = parsePeerArtifactPath(row.artifactPath);
     if (!parsed || parsed.peerId !== peerId) continue;
     const mtimeMs = (row.endTime ?? row.startTime).getTime();
+    const startedAt = row.startTime.getTime();
     const prev = byKey.get(parsed.objectKey);
-    if (!prev || mtimeMs > prev.mtimeMs) {
-      byKey.set(parsed.objectKey, { key: parsed.objectKey, mtimeMs });
+    if (!prev) {
+      byKey.set(parsed.objectKey, {
+        key: parsed.objectKey,
+        mtimeMs,
+        writtenAtMs: Number.isFinite(startedAt) ? startedAt : null,
+      });
+      continue;
+    }
+    prev.mtimeMs = Math.max(prev.mtimeMs, mtimeMs);
+    if (Number.isFinite(startedAt)) {
+      prev.writtenAtMs =
+        prev.writtenAtMs == null ? startedAt : Math.min(prev.writtenAtMs, startedAt);
     }
   }
   return [...byKey.values()];
@@ -112,9 +123,22 @@ function mergeCandidates(
   const byKey = new Map(existing.map((obj) => [obj.key, obj]));
   for (const obj of extra || []) {
     const prev = byKey.get(obj.key);
-    if (!prev || obj.mtimeMs > prev.mtimeMs) {
+    if (!prev) {
       byKey.set(obj.key, obj);
+      continue;
     }
+    const writtenAt =
+      prev.writtenAtMs == null
+        ? obj.writtenAtMs
+        : obj.writtenAtMs == null
+          ? prev.writtenAtMs
+          : Math.min(prev.writtenAtMs, obj.writtenAtMs);
+    byKey.set(obj.key, {
+      ...prev,
+      ...obj,
+      mtimeMs: Math.max(prev.mtimeMs, obj.mtimeMs),
+      writtenAtMs: writtenAt,
+    });
   }
   return [...byKey.values()];
 }

@@ -69,6 +69,10 @@ const MAX_MEMBER_PATH_BYTES = 64 * 1024;
 export const SINGLE_FILE_MEMBER_NAME = 'file';
 /** Marker in sibling temp dir names (`.<base>.lazybackup-restore-XXXXXX`). */
 export const RESTORE_TEMP_MARKER = '.lazybackup-restore-';
+/** Prefix of the temp folder a Git mirror restore extracts into (inside the destination). */
+export const GIT_MIRROR_TEMP_PREFIX = `.mirror.git${RESTORE_TEMP_MARKER}`;
+/** Folder of that temp folder holding the replaced mirror until the swap ends. */
+export const GIT_MIRROR_PREVIOUS_DIR = '.previous';
 const MAX_WARNING_LINES = 20;
 
 type MemberKind = 'file' | 'dir' | 'symlink' | 'hardlink';
@@ -734,7 +738,12 @@ function siblingTempName(target: string): string {
   return `.${base.slice(0, 100)}${RESTORE_TEMP_MARKER}`;
 }
 
-/** Remove leftover sibling temp folders of a local target; symlinks and other names are kept. */
+/**
+ * Remove leftover temp folders of a killed restore for a local target:
+ * sibling dirs of a streamed path restore, and `.mirror.git.lazybackup-restore-*`
+ * dirs inside the destination of a Git mirror restore. Symlinks and other
+ * names are kept.
+ */
 export async function removeLocalRestoreTemps(target: string): Promise<number> {
   const parent = path.dirname(target);
   const prefix = siblingTempName(target);
@@ -746,6 +755,26 @@ export async function removeLocalRestoreTemps(target: string): Promise<number> {
     if (!entry.isDirectory() || !/^[A-Za-z0-9]{6}$/.test(suffix)) continue;
     await removeTree(path.join(parent, entry.name));
     removed += 1;
+  }
+  const targetStat = await fs.lstat(target).catch(() => null);
+  if (targetStat?.isDirectory()) {
+    const inside = await fs.readdir(target, { withFileTypes: true }).catch(() => []);
+    for (const entry of inside) {
+      const suffix = entry.name.startsWith(GIT_MIRROR_TEMP_PREFIX)
+        ? entry.name.slice(GIT_MIRROR_TEMP_PREFIX.length)
+        : '';
+      if (!entry.isDirectory() || !/^[A-Za-z0-9]{6}$/.test(suffix)) continue;
+      const temp = path.join(target, entry.name);
+      // Killed between the two renames: the old mirror only exists in here.
+      const previous = path.join(temp, GIT_MIRROR_PREVIOUS_DIR);
+      for (const name of await fs.readdir(previous).catch(() => [])) {
+        const original = path.join(target, name);
+        if (await fs.lstat(original).catch(() => null)) continue;
+        await fs.rename(path.join(previous, name), original);
+      }
+      await removeTree(temp);
+      removed += 1;
+    }
   }
   return removed;
 }
@@ -1312,7 +1341,7 @@ export async function restorePathStreamS3(options: {
   return { ...result, keys, firstKey: singleKey ?? prefix };
 }
 
-/** Remote extract for a Git mirror archive streamed over SSH stdin (no remote temp file). */
-export function buildGitRemoteExtractCommand(targetPath: string): string {
-  return `${REMOTE_STANDARD_PATH}; tar -xzf - -C ${remotePathShellWord(targetPath)}`;
+/** Remote extract for a Git mirror archive streamed over SSH stdin into a temp dir (no remote temp file). */
+export function buildGitRemoteExtractCommand(tempDir: string): string {
+  return `${REMOTE_STANDARD_PATH}; umask 000 && tar -xzf - -C ${remotePathShellWord(tempDir)}`;
 }

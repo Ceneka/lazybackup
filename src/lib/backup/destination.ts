@@ -1,4 +1,26 @@
+import {
+  s3PhysicalEndpointIdentity,
+  s3PhysicalIdentityFromLocation,
+  serverPhysicalEndpointIdentity,
+  type S3EndpointDetails,
+  type ServerEndpointDetails,
+} from './destination-identity';
+
 export type EndpointKind = 'local' | 'server' | 's3' | 'peer';
+
+export type DestinationEndpointOptions = {
+  destinationKind?: EndpointKind | null;
+  destinationServerId?: string | null;
+  destinationS3ProfileId?: string | null;
+  destinationPeerId?: string | null;
+  destinationPath?: string | null;
+  /** Physical endpoint details when known (DB relations or the form). */
+  destinationServer?: ServerEndpointDetails | null;
+  destinationS3Profile?: S3EndpointDetails | null;
+  destinationPeer?: { id?: string | null } | null;
+  /** S3 history snapshots: `<endpoint>|<bucket>` recorded when the run started. */
+  destinationS3Location?: string | null;
+};
 
 export type DestinationConfigRef = {
   id: string;
@@ -8,6 +30,10 @@ export type DestinationConfigRef = {
   destinationServerId?: string | null;
   destinationS3ProfileId?: string | null;
   destinationPeerId?: string | null;
+  destinationServer?: ServerEndpointDetails | null;
+  destinationS3Profile?: S3EndpointDetails | null;
+  destinationPeer?: { id?: string | null } | null;
+  destinationS3Location?: string | null;
 };
 
 export type DestinationConflict = {
@@ -86,18 +112,76 @@ export function collapsePathForCompare(value: string): string {
   return absolute ? `/${joined}`.replace(/\/+$/, '') || '/' : joined;
 }
 
-/** Endpoint identity without the path (server/s3 profile/peer/host-local). */
-export function destinationEndpointIdentity(options: {
-  destinationKind?: string | null;
-  destinationServerId?: string | null;
-  destinationS3ProfileId?: string | null;
-  destinationPeerId?: string | null;
-}): string {
+/** Physical endpoint identity when the endpoint details are known. */
+export function destinationPhysicalIdentity(
+  options: DestinationEndpointOptions
+): string | null {
   const kind = options.destinationKind || 'local';
-  if (kind === 'server') return `server:${options.destinationServerId || ''}`;
-  if (kind === 's3') return `s3:${options.destinationS3ProfileId || ''}`;
-  if (kind === 'peer') return `peer:${options.destinationPeerId || ''}`;
+  if (kind === 'server') {
+    return serverPhysicalEndpointIdentity(
+      options.destinationServer,
+      options.destinationPath ?? ''
+    );
+  }
+  if (kind === 's3') {
+    return (
+      s3PhysicalEndpointIdentity(options.destinationS3Profile) ??
+      s3PhysicalIdentityFromLocation(options.destinationS3Location)
+    );
+  }
+  return null;
+}
+
+/**
+ * Endpoint identity without the path (server/s3 profile/peer/host-local).
+ * Uses the physical endpoint identity when known, else falls back to the
+ * stored profile/server id (e.g. a browser that only has the ids).
+ */
+export function destinationEndpointIdentity(options: DestinationEndpointOptions): string {
+  const kind = options.destinationKind || 'local';
+  if (kind === 'server') {
+    return (
+      destinationPhysicalIdentity(options) ??
+      `server:${options.destinationServerId ?? options.destinationServer?.id ?? ''}`
+    );
+  }
+  if (kind === 's3') {
+    return (
+      destinationPhysicalIdentity(options) ??
+      `s3:${options.destinationS3ProfileId ?? options.destinationS3Profile?.id ?? ''}`
+    );
+  }
+  if (kind === 'peer') {
+    return `peer:${options.destinationPeerId ?? options.destinationPeer?.id ?? ''}`;
+  }
   return 'local';
+}
+
+/** True when both destination endpoints are the same storage (physical when known). */
+export function destinationEndpointsMatch(
+  a: DestinationEndpointOptions,
+  b: DestinationEndpointOptions
+): boolean {
+  const kindA = a.destinationKind || 'local';
+  const kindB = b.destinationKind || 'local';
+  if (kindA !== kindB) return false;
+  if (kindA === 'local') return true;
+  if (kindA === 'peer') {
+    const idA = a.destinationPeerId ?? a.destinationPeer?.id ?? '';
+    const idB = b.destinationPeerId ?? b.destinationPeer?.id ?? '';
+    return Boolean(idA) && idA === idB;
+  }
+  const physicalA = destinationPhysicalIdentity(a);
+  const physicalB = destinationPhysicalIdentity(b);
+  if (physicalA && physicalB) return physicalA === physicalB;
+  if (kindA === 's3') {
+    const idA = a.destinationS3ProfileId ?? a.destinationS3Profile?.id ?? '';
+    const idB = b.destinationS3ProfileId ?? b.destinationS3Profile?.id ?? '';
+    return Boolean(idA) && idA === idB;
+  }
+  const idA = a.destinationServerId ?? a.destinationServer?.id ?? '';
+  const idB = b.destinationServerId ?? b.destinationServer?.id ?? '';
+  return Boolean(idA) && idA === idB;
 }
 
 /** Destination path for comparison, with dot segments and duplicate slashes collapsed. */
@@ -193,15 +277,12 @@ export function destinationCompareKey(destinationPath: string): string {
 }
 
 /**
- * Unique key for a destination endpoint (local path, remote server+path, S3 profile+prefix, or peer+prefix).
+ * Unique key for a destination endpoint (local path, remote server+path, S3
+ * endpoint+bucket+prefix when known, or peer+prefix).
  */
-export function destinationEndpointKey(options: {
-  destinationKind?: EndpointKind | null;
-  destinationServerId?: string | null;
-  destinationS3ProfileId?: string | null;
-  destinationPeerId?: string | null;
-  destinationPath: string;
-}): string {
+export function destinationEndpointKey(
+  options: DestinationEndpointOptions & { destinationPath: string }
+): string {
   const kind = options.destinationKind || 'local';
   // Collapse `.`/`..`/duplicate slashes for every endpoint kind: the run-time
   // paths (path.resolve / POSIX semantics) treat those spellings as the same
@@ -210,19 +291,50 @@ export function destinationEndpointKey(options: {
     destinationKind: kind,
     destinationPath: options.destinationPath,
   });
-  if (kind === 'server') {
-    const serverId = options.destinationServerId || '';
-    return `server:${serverId}:${path}`;
+  const endpoint = destinationEndpointIdentity({
+    ...options,
+    destinationPath: options.destinationPath,
+  });
+  return `${endpoint}:${path}`;
+}
+
+function destinationRelativePathWithin(parent: string, child: string): string | null {
+  if (parent === child) return '';
+  if (!parent) {
+    // S3/peer bucket/prefix root: "" contains every prefix.
+    return child.startsWith('/') ? null : child || null;
   }
-  if (kind === 's3') {
-    const profileId = options.destinationS3ProfileId || '';
-    return `s3:${profileId}:${path}`;
+  if (parent === '/') {
+    if (!child.startsWith('/')) return null;
+    const rest = child.replace(/^\/+/, '');
+    return rest || null;
   }
-  if (kind === 'peer') {
-    const peerId = options.destinationPeerId || '';
-    return `peer:${peerId}:${path}`;
-  }
-  return `local:${path}`;
+  const prefix = parent.endsWith('/') ? parent : `${parent}/`;
+  if (!child.startsWith(prefix)) return null;
+  const rest = child.slice(prefix.length);
+  return rest || null;
+}
+
+/**
+ * Relative path below `parent` when `child` is the same destination (`''`) or
+ * nested inside it on the same physical endpoint; null otherwise.
+ */
+export function destinationRelativePath(
+  parent: DestinationEndpointOptions & { destinationPath: string },
+  child: DestinationEndpointOptions & { destinationPath: string }
+): string | null {
+  const parentKind = parent.destinationKind || 'local';
+  if ((child.destinationKind || 'local') !== parentKind) return null;
+  if (!destinationEndpointsMatch(parent, child)) return null;
+  const parentPath = normalizeDestinationPathForCompare({
+    destinationKind: parentKind,
+    destinationPath: parent.destinationPath,
+  });
+  const childPath = normalizeDestinationPathForCompare({
+    destinationKind: parentKind,
+    destinationPath: child.destinationPath,
+  });
+  return destinationRelativePathWithin(parentPath, childPath);
 }
 
 export function destinationsAreSame(a: string, b: string): boolean {
@@ -254,13 +366,7 @@ export function destinationsNest(a: string, b: string): boolean {
 
 function sameDestinationEndpoint(
   a: DestinationConfigRef,
-  b: {
-    destinationKind?: EndpointKind | null;
-    destinationServerId?: string | null;
-    destinationS3ProfileId?: string | null;
-    destinationPeerId?: string | null;
-    destinationPath: string;
-  }
+  b: DestinationEndpointOptions & { destinationPath: string }
 ): boolean {
   return (
     destinationEndpointKey({
@@ -269,6 +375,10 @@ function sameDestinationEndpoint(
       destinationS3ProfileId: a.destinationS3ProfileId,
       destinationPeerId: a.destinationPeerId,
       destinationPath: a.destinationPath,
+      destinationServer: a.destinationServer,
+      destinationS3Profile: a.destinationS3Profile,
+      destinationPeer: a.destinationPeer,
+      destinationS3Location: a.destinationS3Location,
     }) ===
     destinationEndpointKey({
       destinationKind: b.destinationKind,
@@ -276,6 +386,10 @@ function sameDestinationEndpoint(
       destinationS3ProfileId: b.destinationS3ProfileId,
       destinationPeerId: b.destinationPeerId,
       destinationPath: b.destinationPath,
+      destinationServer: b.destinationServer,
+      destinationS3Profile: b.destinationS3Profile,
+      destinationPeer: b.destinationPeer,
+      destinationS3Location: b.destinationS3Location,
     })
   );
 }
@@ -284,21 +398,20 @@ export function findExactConflictInList(
   configs: DestinationConfigRef[],
   destinationPath: string,
   excludeConfigId?: string,
-  options?: {
-    destinationKind?: EndpointKind | null;
-    destinationServerId?: string | null;
-    destinationS3ProfileId?: string | null;
-    destinationPeerId?: string | null;
-  }
+  options?: Omit<DestinationEndpointOptions, 'destinationPath'>
 ): DestinationConflict | null {
   if (!destinationPath.trim()) {
     return null;
   }
-  const target = {
+  const target: DestinationEndpointOptions & { destinationPath: string } = {
     destinationKind: options?.destinationKind || 'local',
     destinationServerId: options?.destinationServerId ?? null,
     destinationS3ProfileId: options?.destinationS3ProfileId ?? null,
     destinationPeerId: options?.destinationPeerId ?? null,
+    destinationServer: options?.destinationServer ?? null,
+    destinationS3Profile: options?.destinationS3Profile ?? null,
+    destinationPeer: options?.destinationPeer ?? null,
+    destinationS3Location: options?.destinationS3Location ?? null,
     destinationPath,
   };
   for (const config of configs) {
@@ -316,22 +429,26 @@ export function findNestedOverlapsInList(
   configs: DestinationConfigRef[],
   destinationPath: string,
   excludeConfigId?: string,
-  options?: {
-    destinationKind?: EndpointKind | null;
-    destinationServerId?: string | null;
-    destinationS3ProfileId?: string | null;
-    destinationPeerId?: string | null;
-  }
+  options?: Omit<DestinationEndpointOptions, 'destinationPath'>
 ): DestinationConflict[] {
   if (!destinationPath.trim()) {
     return [];
   }
   const targetKind = options?.destinationKind || 'local';
-  const targetServerId = options?.destinationServerId ?? null;
-  const targetS3Id = options?.destinationS3ProfileId ?? null;
-  const targetPeerId = options?.destinationPeerId ?? null;
+  const target: DestinationEndpointOptions & { destinationPath: string } = {
+    destinationKind: targetKind,
+    destinationServerId: options?.destinationServerId ?? null,
+    destinationS3ProfileId: options?.destinationS3ProfileId ?? null,
+    destinationPeerId: options?.destinationPeerId ?? null,
+    destinationServer: options?.destinationServer ?? null,
+    destinationS3Profile: options?.destinationS3Profile ?? null,
+    destinationPeer: options?.destinationPeer ?? null,
+    destinationS3Location: options?.destinationS3Location ?? null,
+    destinationPath,
+  };
 
-  // Nesting only applies to local destinations (or the same remote server / S3 profile / peer).
+  // Nesting only applies on the same physical endpoint (local host, remote
+  // server, S3 endpoint+bucket or peer).
   const overlaps: DestinationConflict[] = [];
   for (const config of configs) {
     if (excludeConfigId && config.id === excludeConfigId) {
@@ -341,28 +458,16 @@ export function findNestedOverlapsInList(
     if (configKind !== targetKind) {
       continue;
     }
+    if (!destinationEndpointsMatch(config, target)) {
+      continue;
+    }
     if (targetKind === 'server') {
-      if ((config.destinationServerId || null) !== targetServerId) {
-        continue;
-      }
       if (pathsNest(normalizeRemotePath(destinationPath), normalizeRemotePath(config.destinationPath))) {
         overlaps.push({ id: config.id, name: config.name });
       }
       continue;
     }
-    if (targetKind === 's3') {
-      if ((config.destinationS3ProfileId || null) !== targetS3Id) {
-        continue;
-      }
-      if (pathsNest(normalizeS3Prefix(destinationPath), normalizeS3Prefix(config.destinationPath))) {
-        overlaps.push({ id: config.id, name: config.name });
-      }
-      continue;
-    }
-    if (targetKind === 'peer') {
-      if ((config.destinationPeerId || null) !== targetPeerId) {
-        continue;
-      }
+    if (targetKind === 's3' || targetKind === 'peer') {
       if (pathsNest(normalizeS3Prefix(destinationPath), normalizeS3Prefix(config.destinationPath))) {
         overlaps.push({ id: config.id, name: config.name });
       }

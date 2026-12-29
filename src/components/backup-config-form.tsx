@@ -955,6 +955,7 @@ export function BackupConfigForm({
 
   const sourceServer = servers.find((s) => s.id === formData.serverId)
   const destServer = servers.find((s) => s.id === formData.destinationServerId)
+  const destS3Profile = s3Profiles.find((p) => p.id === formData.destinationS3ProfileId)
   const passwordOnlyTransferServers = jobTransfersThroughServer({
     sourceKind: formData.sourceKind,
     destinationKind: formData.destinationKind,
@@ -991,6 +992,12 @@ export function BackupConfigForm({
       destinationServerId: formData.destinationServerId || null,
       destinationS3ProfileId: formData.destinationS3ProfileId || null,
       destinationPeerId: formData.destinationPeerId || null,
+      destinationServer: destServer
+        ? { host: destServer.host, port: destServer.port, username: destServer.username }
+        : null,
+      destinationS3Profile: destS3Profile
+        ? { endpoint: destS3Profile.endpoint, bucket: destS3Profile.bucket }
+        : null,
     }
     const makeUnique = (base: string) => {
       let candidate = base
@@ -1043,6 +1050,8 @@ export function BackupConfigForm({
     formData.destinationServerId,
     formData.destinationS3ProfileId,
     formData.destinationPeerId,
+    destServer,
+    destS3Profile,
     sourceServer?.name,
     gitRepos,
     backupsQuery.data,
@@ -1063,6 +1072,12 @@ export function BackupConfigForm({
         destinationServerId: formData.destinationServerId || null,
         destinationS3ProfileId: formData.destinationS3ProfileId || null,
         destinationPeerId: formData.destinationPeerId || null,
+        destinationServer: destServer
+          ? { host: destServer.host, port: destServer.port, username: destServer.username }
+          : null,
+        destinationS3Profile: destS3Profile
+          ? { endpoint: destS3Profile.endpoint, bucket: destS3Profile.bucket }
+          : null,
       }
     )
   }, [
@@ -1072,6 +1087,8 @@ export function BackupConfigForm({
     formData.destinationServerId,
     formData.destinationS3ProfileId,
     formData.destinationPeerId,
+    destServer,
+    destS3Profile,
     excludeBackupId,
   ])
 
@@ -1088,6 +1105,12 @@ export function BackupConfigForm({
         destinationServerId: formData.destinationServerId || null,
         destinationS3ProfileId: formData.destinationS3ProfileId || null,
         destinationPeerId: formData.destinationPeerId || null,
+        destinationServer: destServer
+          ? { host: destServer.host, port: destServer.port, username: destServer.username }
+          : null,
+        destinationS3Profile: destS3Profile
+          ? { endpoint: destS3Profile.endpoint, bucket: destS3Profile.bucket }
+          : null,
       }
     )
   }, [
@@ -1097,6 +1120,8 @@ export function BackupConfigForm({
     formData.destinationServerId,
     formData.destinationS3ProfileId,
     formData.destinationPeerId,
+    destServer,
+    destS3Profile,
     excludeBackupId,
   ])
 

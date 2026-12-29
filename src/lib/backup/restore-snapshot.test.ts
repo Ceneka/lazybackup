@@ -77,6 +77,22 @@ describe('parseRestoreSnapshot', () => {
     expect(parseRestoreSnapshot({ version: 99 })).toBeNull();
     expect(parseRestoreSnapshot(null)).toBeNull();
   });
+
+  test('keeps the internal encryption recipient fingerprint without affecting restores', () => {
+    const hash = 'b'.repeat(64);
+    const snapshot = {
+      ...buildRestoreSnapshot({ ...baseConfig, enableEncryption: true }),
+      encryptionRecipientsHash: hash,
+    };
+    expect(parseRestoreSnapshot(JSON.stringify(snapshot))?.encryptionRecipientsHash).toBe(hash);
+    const effective = effectiveRestoreConfig(snapshot, {
+      ...baseConfig,
+      enableEncryption: true,
+    });
+    expect(effective.enableEncryption).toBe(true);
+    expect(effective.sourcePath).toBe('/srv/app');
+    expect('encryptionRecipientsHash' in effective).toBe(false);
+  });
 });
 
 describe('historyArtifactIsEncrypted (B8)', () => {
