@@ -4,8 +4,13 @@ import { and, eq, inArray } from 'drizzle-orm';
 import {
   collapsePathForCompare,
   destinationEndpointIdentity,
+  destinationEndpointsMatch,
+  destinationRelativePath,
   normalizeDestinationPathForCompare,
+  type DestinationEndpointOptions,
+  type EndpointKind,
 } from './destination';
+import { listDestinationScopes } from './destination-endpoints';
 import { parseRestoreSnapshot, type RestoreConfigSnapshot } from './restore-snapshot';
 import { parseVersionDirName } from './version-names';
 
@@ -15,29 +20,56 @@ export type DestinationRef = {
   destinationServerId?: string | null;
   destinationS3ProfileId?: string | null;
   destinationPeerId?: string | null;
-  destinationServer?: { id: string } | null;
-  destinationS3Profile?: { id: string } | null;
-  destinationPeer?: { id: string } | null;
+  destinationPath?: string | null;
+  /** Physical endpoint details when known (non-secret fields only). */
+  destinationServer?: {
+    id?: string | null;
+    host?: string | null;
+    port?: number | null;
+    username?: string | null;
+  } | null;
+  destinationS3Profile?: {
+    id?: string | null;
+    endpoint?: string | null;
+    bucket?: string | null;
+  } | null;
+  destinationPeer?: { id?: string | null } | null;
+  /** S3 history snapshots: `<endpoint>|<bucket>` recorded when the run started. */
+  destinationS3Location?: string | null;
 };
 
+function endpointOptions(ref: DestinationRef | RestoreConfigSnapshot): DestinationEndpointOptions {
+  const snapshot = 'version' in ref ? ref : null;
+  const destination = snapshot ? null : (ref as DestinationRef);
+  return {
+    destinationKind: (ref.destinationKind || 'local') as EndpointKind,
+    destinationServerId: ref.destinationServerId ?? destination?.destinationServer?.id ?? null,
+    destinationS3ProfileId:
+      ref.destinationS3ProfileId ?? destination?.destinationS3Profile?.id ?? null,
+    destinationPeerId: ref.destinationPeerId ?? destination?.destinationPeer?.id ?? null,
+    destinationPath: ref.destinationPath ?? null,
+    destinationServer: destination?.destinationServer ?? null,
+    destinationS3Profile: destination?.destinationS3Profile ?? null,
+    destinationPeer: destination?.destinationPeer ?? null,
+    destinationS3Location: ref.destinationS3Location ?? null,
+  };
+}
+
 export function destinationIdentityOf(ref: DestinationRef): string {
-  return destinationEndpointIdentity({
-    destinationKind: ref.destinationKind,
-    destinationServerId: ref.destinationServerId ?? ref.destinationServer?.id,
-    destinationS3ProfileId: ref.destinationS3ProfileId ?? ref.destinationS3Profile?.id,
-    destinationPeerId: ref.destinationPeerId ?? ref.destinationPeer?.id,
-  });
+  return destinationEndpointIdentity(endpointOptions(ref));
 }
 
 /**
- * Whether a run wrote to `identity`. Runs without a snapshot predate it: their
- * endpoint is unknown, so callers get the old path-only behaviour (`true`).
+ * Whether a run wrote to the same physical destination endpoint as `target`.
+ * Runs without a snapshot predate it: their endpoint is unknown, so callers
+ * get the old path-only behaviour (`true`).
  */
 export function snapshotMatchesDestination(
   snapshot: RestoreConfigSnapshot | null,
-  identity: string
+  target: DestinationRef | RestoreConfigSnapshot
 ): boolean {
-  return snapshot === null || destinationEndpointIdentity(snapshot) === identity;
+  if (snapshot === null) return true;
+  return destinationEndpointsMatch(endpointOptions(snapshot), endpointOptions(target));
 }
 
 /**
@@ -89,6 +121,8 @@ export type VersionFolderStates = {
    * unchanged-upload skip points at an older folder through `artifact_path`).
    */
   folderTimes: Map<string, number>;
+  /** Top-level entries belonging to another config on the same physical destination+base. */
+  foreign: Set<string>;
 };
 
 /**
@@ -113,16 +147,16 @@ export async function loadVersionFolderStates(
       configSnapshot: true,
     },
   });
-  const identity = destinationIdentityOf(config);
   const states: VersionFolderStates = {
     leftovers: new Map(),
     running: new Set(),
     folderTimes: new Map(),
+    foreign: new Set(),
   };
   for (const row of rows) {
     const snapshot = parseRestoreSnapshot(row.configSnapshot);
     // A deleted version says nothing about a newer folder that got the same name.
-    if (!row.artifactRemoved && snapshotMatchesDestination(snapshot, identity)) {
+    if (!row.artifactRemoved && snapshotMatchesDestination(snapshot, config)) {
       const startedAt = row.startTime?.getTime();
       if (startedAt != null && Number.isFinite(startedAt)) {
         const names = new Set<string>();
@@ -141,7 +175,7 @@ export async function loadVersionFolderStates(
     }
     if (row.id === options.currentHistoryId || !row.versionPath) continue;
     // Deleting needs proof: an unreadable snapshot is not enough here.
-    if (!snapshot || destinationEndpointIdentity(snapshot) !== identity) continue;
+    if (!snapshot || !snapshotMatchesDestination(snapshot, config)) continue;
     const name = entryNameUnderDestination(row.versionPath, config);
     if (!name) continue;
     if (row.status === 'running') states.running.add(name);
@@ -150,7 +184,57 @@ export async function loadVersionFolderStates(
     }
   }
   for (const name of states.running) states.leftovers.delete(name);
+  states.foreign = await loadForeignDestinationEntries(config);
   return states;
+}
+
+/**
+ * Top-level entry names under the same physical destination base that belong
+ * to other backup configs (their history rows' version folders or artifacts).
+ * Shared destination storage must never be deleted or counted as ours.
+ */
+async function loadForeignDestinationEntries(
+  config: DestinationRef & { id: string; destinationPath: string }
+): Promise<Set<string>> {
+  const foreign = new Set<string>();
+  const others = (await listDestinationScopes()).filter((scope) => scope.id !== config.id);
+  if (others.length === 0) return foreign;
+  const target = {
+    ...endpointOptions(config),
+    destinationPath: config.destinationPath,
+  } as DestinationEndpointOptions & { destinationPath: string };
+  const matching = others.filter((scope) => {
+    const candidate = {
+      ...endpointOptions(scope),
+      destinationPath: scope.destinationPath,
+    } as DestinationEndpointOptions & { destinationPath: string };
+    return destinationRelativePath(target, candidate) === '';
+  });
+  if (matching.length === 0) return foreign;
+  const rows = await db.query.backupHistory.findMany({
+    where: inArray(
+      backupHistory.configId,
+      matching.map((scope) => scope.id)
+    ),
+    columns: { configId: true, artifactPath: true, versionPath: true },
+  });
+  const byId = new Map(matching.map((scope) => [scope.id, scope]));
+  for (const row of rows) {
+    const scope = byId.get(row.configId);
+    if (!scope) continue;
+    // Older rows have no version_path: derive the folder from artifact_path.
+    const value = row.versionPath ?? row.artifactPath;
+    if (!value) continue;
+    const name = entryNameUnderDestination(value, {
+      destinationKind: scope.destinationKind,
+      destinationServerId: scope.destinationServerId,
+      destinationS3ProfileId: scope.destinationS3ProfileId,
+      destinationPeerId: scope.destinationPeerId,
+      destinationPath: scope.destinationPath,
+    });
+    if (name) foreign.add(name);
+  }
+  return foreign;
 }
 
 /** Names that must not be used as an rsync `--link-dest`. Never throws. */
@@ -180,12 +264,11 @@ export async function ownRunEntryNames(
     where: and(eq(backupHistory.configId, config.id), eq(backupHistory.artifactRemoved, false)),
     columns: { id: true, artifactPath: true, versionPath: true, configSnapshot: true },
   });
-  const identity = destinationIdentityOf(config);
   const names = new Set<string>();
   for (const row of rows) {
     if (row.id === options.exceptHistoryId) continue;
     const snapshot = parseRestoreSnapshot(row.configSnapshot);
-    if (!snapshotMatchesDestination(snapshot, identity)) continue;
+    if (!snapshotMatchesDestination(snapshot, config)) continue;
     for (const value of [row.artifactPath, row.versionPath]) {
       const name = value ? entryNameUnderDestination(value, config) : null;
       if (!name) continue;

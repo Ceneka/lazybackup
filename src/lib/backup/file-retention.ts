@@ -131,6 +131,8 @@ export type FileCleanupResult = {
   /** Names that were really deleted. */
   deleted: string[];
   failures: string[];
+  /** Files omitted because another backup config owns them. */
+  omittedForeign?: string[];
 };
 
 export type PeerObjectCandidate = {

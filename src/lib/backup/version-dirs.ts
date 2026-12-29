@@ -50,6 +50,9 @@ export type VersionDirRetentionOptions = {
    * to order versions by real instant rather than by the wall-clock name.
    */
   folderTimes?: ReadonlyMap<string, number>;
+  /** Entries that belong to another backup config sharing this destination:
+   * never deleted and never counted in the keep quota. */
+  foreignNames?: Iterable<string>;
 };
 
 export const LEFTOVER_VERSION_REASON = 'incomplete: left by a failed or interrupted run';
@@ -115,11 +118,13 @@ export function planVersionRetention(
   const written = new Set(options.protectedNames ?? []);
   const running = new Set(options.runningNames ?? []);
   const leftover = new Set(options.leftoverNames ?? []);
+  const foreign = new Set(options.foreignNames ?? []);
   const complete: VersionCandidate[] = [];
   const incomplete: Array<{ item: VersionRetentionPlanItem; candidate: VersionCandidate }> = [];
   for (const version of versions.map((value) =>
     asVersionCandidate(value, options.folderTimes)
   )) {
+    if (foreign.has(version.name)) continue;
     if (parseVersionDirName(version.name) === null) continue;
     const isRunning = running.has(version.name);
     if (written.has(version.name) || (!isRunning && !leftover.has(version.name))) {
@@ -368,6 +373,8 @@ export type VersionCleanupOptions = VersionDirRetentionOptions & {
 export type VersionCleanupResult = VersionRemovalResult & {
   /** Names of incomplete folders that were due for removal in this pass. */
   leftovers: string[];
+  /** Folders omitted because another backup config owns them. */
+  foreignOmitted: string[];
 };
 
 /**
@@ -384,15 +391,20 @@ export async function cleanupLocalVersionDirs(
   const listing = await listLocalVersionDirs(expandedBaseDir);
   if (!listing.exists) {
     console.log(`Directory does not exist, skipping cleanup: ${expandedBaseDir}`);
-    return { removed: [], failures: [], leftovers: [] };
+    return { removed: [], failures: [], leftovers: [], foreignOmitted: [] };
   }
 
   const sweepFailures = await sweepLocalDeletingVersions(expandedBaseDir);
+  const foreign = new Set(options.foreignNames ?? []);
+  const foreignOmitted = listing.names
+    .filter((name) => foreign.has(name))
+    .sort((a, b) => compareVersionDirNames(b, a));
   const plan = planVersionRetention(listing.names, retention, options);
   const result = await removeLocalVersionDirs(expandedBaseDir, plan.delete, options.onRetired);
   return {
     removed: result.removed,
     failures: [...sweepFailures, ...result.failures],
     leftovers: plan.leftovers,
+    foreignOmitted,
   };
 }

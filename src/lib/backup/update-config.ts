@@ -19,6 +19,7 @@ import {
 } from './config-errors';
 import { backupWithEndpoints } from './create-config';
 import { findExactDestinationConflict } from './destination-guard';
+import { normalizeDestinationPathForCompare } from './destination';
 import {
   assertSavableLocalDestination,
   localSourceChangeRequiresRemoteExec,
@@ -66,17 +67,36 @@ export async function updateBackupConfig(
   await assertBackupConfigReferences(candidate);
   await assertTransferServersHaveKeys(candidate);
 
-  const conflictingBackup = await findExactDestinationConflict(
-    candidate.destinationPath,
-    id,
-    {
-      destinationKind: candidate.destinationKind,
-      destinationServerId: candidate.destinationServerId,
-      destinationS3ProfileId: candidate.destinationS3ProfileId,
-      destinationPeerId: candidate.destinationPeerId,
-    }
-  );
-  if (conflictingBackup) throw new DestinationConflictError(conflictingBackup);
+  // A pre-existing overlap (two configs saved before destinations were
+  // compared by physical endpoint) must not block edits that leave the
+  // destination alone. Only a changed destination goes through the guard.
+  const destinationKind = candidate.destinationKind || 'local';
+  const destinationUnchanged =
+    (existing.destinationKind || 'local') === destinationKind &&
+    existing.destinationServerId === candidate.destinationServerId &&
+    existing.destinationS3ProfileId === candidate.destinationS3ProfileId &&
+    existing.destinationPeerId === candidate.destinationPeerId &&
+    normalizeDestinationPathForCompare({
+      destinationKind,
+      destinationPath: existing.destinationPath,
+    }) ===
+      normalizeDestinationPathForCompare({
+        destinationKind,
+        destinationPath: candidate.destinationPath,
+      });
+  if (!destinationUnchanged) {
+    const conflictingBackup = await findExactDestinationConflict(
+      candidate.destinationPath,
+      id,
+      {
+        destinationKind: candidate.destinationKind,
+        destinationServerId: candidate.destinationServerId,
+        destinationS3ProfileId: candidate.destinationS3ProfileId,
+        destinationPeerId: candidate.destinationPeerId,
+      }
+    );
+    if (conflictingBackup) throw new DestinationConflictError(conflictingBackup);
+  }
 
   stopBackup(id);
   await db

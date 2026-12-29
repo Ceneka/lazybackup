@@ -3,6 +3,7 @@ import { remotePathShellWord } from '@/lib/ssh/rsync';
 import type { SshSession } from '@/lib/ssh/session';
 import type { VersionRetentionInput } from './gfs-retention';
 import {
+  compareVersionDirNames,
   formatVersionDirName,
   parseVersionDirName,
   pickPreviousVersionName,
@@ -82,12 +83,17 @@ export async function cleanupRemoteVersionDirs(
   );
   const entries = (list.stdout || '').split('\n').map((name) => name.trim());
   const sweepFailures = await sweepRemoteDeletingVersions(ssh, baseDir, entries);
+  const foreign = new Set(options.foreignNames ?? []);
+  const foreignOmitted = entries
+    .filter((name) => foreign.has(name) && parseVersionDirName(name) !== null)
+    .sort((a, b) => compareVersionDirNames(b, a));
   const plan = planVersionRetention(entries, retention, options);
   const result = await removeRemoteVersionDirs(ssh, baseDir, plan.delete, options.onRetired);
   return {
     removed: result.removed,
     failures: [...sweepFailures, ...result.failures],
     leftovers: plan.leftovers,
+    foreignOmitted,
   };
 }
 

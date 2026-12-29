@@ -1226,10 +1226,20 @@ export async function cleanupS3FileRetention(
     unit: RetentionAgeUnit;
     minKeep: number;
     listSourceNames?: SourceNamesLister;
+    foreignNames?: ReadonlySet<string>;
   }
 ): Promise<FileCleanupResult> {
-  const artifacts = await listS3TopLevelArtifacts(profile, prefix);
-  const { listSourceNames, ...policy } = options;
+  const allArtifacts = await listS3TopLevelArtifacts(profile, prefix);
+  const { listSourceNames, foreignNames, ...policy } = options;
+  const artifacts = foreignNames
+    ? allArtifacts.filter((artifact) => !foreignNames.has(artifact.name))
+    : allArtifacts;
+  const omittedForeign = foreignNames
+    ? allArtifacts
+        .filter((artifact) => foreignNames.has(artifact.name))
+        .map((artifact) => artifact.name)
+        .sort()
+    : [];
   const plan = await planFileRetentionWithSource(
     artifacts.map((artifact) => ({
       name: artifact.name,
@@ -1245,10 +1255,12 @@ export async function cleanupS3FileRetention(
     doomed.map((artifact) => artifact.key)
   );
   const gone = new Set(result.deletedKeys);
-  return {
+  const cleanup: FileCleanupResult = {
     deleted: doomed.filter((artifact) => gone.has(artifact.key)).map((artifact) => artifact.name),
     failures: result.errors.length > 0 ? [describeS3DeleteErrors(result.errors)] : [],
   };
+  if (foreignNames) cleanup.omittedForeign = omittedForeign;
+  return cleanup;
 }
 
 /**

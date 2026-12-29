@@ -189,6 +189,8 @@ function BackupsPageContent() {
         destinationServerId: backup.destinationServerId,
         destinationS3ProfileId: backup.destinationS3ProfileId,
         destinationPeerId: backup.destinationPeerId,
+        destinationServer: backup.destinationServer ?? null,
+        destinationS3Profile: backup.destinationS3Profile ?? null,
         destinationPath: backup.destinationPath,
       })
       const list = byKey.get(key) ?? []

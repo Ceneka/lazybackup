@@ -42,6 +42,7 @@ const { comparePaths, findPathOverlap } = await import('./path-overlap');
 const { unwrapNestedServerTree } = await import('./path-source-kind');
 const { validateBackupConfig } = await import('./validate');
 const { executeBackup, restorePathBackup } = await import(`./index.ts?rules=${Date.now()}`);
+const { nestedDestinationFilters, planMirrorProtection } = await import('./mirror-protection');
 
 afterAll(async () => {
   mock.module('@/lib/db', () => realDbExports);
@@ -316,4 +317,150 @@ describe('trees stored one level too deep by scp -r', () => {
     await fs.utimes(path.join(dir, 'lazybackup-relay-BBBBBB'), 1000, 1000);
     await expect(unwrap(empty)).rejects.toThrow('cannot be told apart');
   });
+});
+
+describe('mirror protection of other backups inside the destination', () => {
+  test('nested destination filters protect every ancestor and the whole subtree', () => {
+    expect(nestedDestinationFilters(['db'])).toEqual(['P /db/***']);
+    expect(nestedDestinationFilters(['a', 'db'])).toEqual(['P /a/', 'P /a/db/***']);
+    expect(nestedDestinationFilters(['a', 'b', 'db'])).toEqual([
+      'P /a/',
+      'P /a/b/',
+      'P /a/b/db/***',
+    ]);
+    expect(nestedDestinationFilters(['a b', 'we*rd'])).toEqual([
+      'P /a b/',
+      'P /a b/we\\*rd/***',
+    ]);
+    const plan = planMirrorProtection({
+      destinationNames: ['a', 'stale.txt'],
+      ownNames: new Set(),
+      sourceHasBackupEntries: true,
+      nestedPaths: ['a/db'],
+    });
+    expect(plan.filters).toEqual(['P /a/', 'P /a/db/***']);
+    expect(plan.log).toContain(
+      'Mirror deletes: kept 1 other backup destination(s) inside it: /a/db'
+    );
+  });
+
+  withRsync(
+    'keeps a deeply nested other backup when the source has no ancestor folder, even with backup names in the source',
+    async () => {
+      const sourceA = path.join(dir, 'src-a');
+      const sourceB = path.join(dir, 'src-b');
+      await write('src-a/a.txt', 'A data');
+      await write('src-a/2026-01-01_00-00-00/in-source.txt', 'from source');
+      await write('src-b/keep.txt', 'B data');
+      const destParent = path.join(dir, 'dst');
+      const bCfg = config({
+        sourcePath: sourceB,
+        destinationPath: path.join(destParent, 'a', 'deep', 'db'),
+      });
+      expect((await run(bCfg)).status).toBe('success');
+      await fs.mkdir(destParent, { recursive: true });
+      await fs.writeFile(path.join(destParent, 'stale.txt'), 'stale');
+
+      const aCfg = config({
+        sourcePath: sourceA,
+        destinationPath: destParent,
+        deleteExtraneous: true,
+      });
+      const aRun = await run(aCfg);
+      expect(aRun.status).toBe('success');
+      expect(aRun.errorMessage).toBeNull();
+      expect(
+        await fs.readFile(path.join(destParent, 'a', 'deep', 'db', 'keep.txt'), 'utf8')
+      ).toBe('B data');
+      expect(await fs.readFile(path.join(destParent, 'a.txt'), 'utf8')).toBe('A data');
+      expect(
+        await fs.readFile(path.join(destParent, '2026-01-01_00-00-00', 'in-source.txt'), 'utf8')
+      ).toBe('from source');
+      await expect(fs.lstat(path.join(destParent, 'stale.txt'))).rejects.toThrow();
+      expect(aRun.logOutput).toContain('Mirror deletes: kept');
+      expect(aRun.logOutput).toContain('/a/deep/db');
+    }
+  );
+
+  withRsync(
+    'protects a nested other backup when the source also has the ancestor folder and the same nested folder',
+    async () => {
+      const sourceA = path.join(dir, 'src-a');
+      const sourceB = path.join(dir, 'src-b');
+      await write('src-b/keep.txt', 'B keep');
+      await write('src-a/nested/mine.txt', 'mine');
+      await write('src-a/nested/db/from-a.txt', 'from a');
+      const destParent = path.join(dir, 'dst');
+      const bCfg = config({
+        sourcePath: sourceB,
+        destinationPath: path.join(destParent, 'nested', 'db'),
+      });
+      expect((await run(bCfg)).status).toBe('success');
+      await fs.mkdir(path.join(destParent, 'nested'), { recursive: true });
+      await fs.writeFile(path.join(destParent, 'nested', 'old.txt'), 'old');
+      await fs.writeFile(path.join(destParent, 'root-stale.txt'), 'stale');
+
+      const aCfg = config({
+        sourcePath: sourceA,
+        destinationPath: destParent,
+        deleteExtraneous: true,
+      });
+      const aRun = await run(aCfg);
+      expect(aRun.status).toBe('success');
+      expect(aRun.errorMessage).toBeNull();
+      expect(
+        await fs.readFile(path.join(destParent, 'nested', 'db', 'keep.txt'), 'utf8')
+      ).toBe('B keep');
+      expect(
+        await fs.readFile(path.join(destParent, 'nested', 'db', 'from-a.txt'), 'utf8')
+      ).toBe('from a');
+      expect(await fs.readFile(path.join(destParent, 'nested', 'mine.txt'), 'utf8')).toBe(
+        'mine'
+      );
+      await expect(fs.lstat(path.join(destParent, 'nested', 'old.txt'))).rejects.toThrow();
+      await expect(fs.lstat(path.join(destParent, 'root-stale.txt'))).rejects.toThrow();
+      expect(aRun.logOutput).toContain('/nested/db');
+    }
+  );
+
+  withRsync(
+    'keeps the own entries of another config that shares the same destination root',
+    async () => {
+      await write('src-a/a.txt', 'A data');
+      const dest = path.join(dir, 'dst');
+      await fs.mkdir(dest, { recursive: true });
+      await fs.writeFile(path.join(dest, 'other.sql.gz'), 'other backup');
+      await fs.writeFile(path.join(dest, 'stale.txt'), 'stale');
+      await db.insert(backupConfigs).values({
+        id: 'legacy-other',
+        name: 'Other',
+        sourceKind: 'local',
+        sourceType: 'database',
+        sourcePath: 'db',
+        destinationKind: 'local',
+        destinationPath: dest,
+        schedule: '0 2 * * *',
+      });
+      await db.insert(backupHistory).values({
+        id: 'legacy-other-run',
+        configId: 'legacy-other',
+        startTime: new Date(),
+        status: 'success',
+        artifactPath: path.join(dest, 'other.sql.gz'),
+      });
+
+      const aCfg = config({
+        sourcePath: path.join(dir, 'src-a'),
+        destinationPath: dest,
+        deleteExtraneous: true,
+      });
+      const row = await run(aCfg);
+      expect(row.status).toBe('success');
+      expect(row.errorMessage).toBeNull();
+      expect(await fs.readFile(path.join(dest, 'other.sql.gz'), 'utf8')).toBe('other backup');
+      expect(await fs.readFile(path.join(dest, 'a.txt'), 'utf8')).toBe('A data');
+      await expect(fs.lstat(path.join(dest, 'stale.txt'))).rejects.toThrow();
+      expect(row.logOutput).toContain('Mirror deletes: kept 1 older backup item(s)');
+    }
+  );
 });

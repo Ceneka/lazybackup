@@ -4,7 +4,6 @@ import { and, eq, inArray, or } from 'drizzle-orm';
 import { removeArchiveIndex } from './archive-index';
 import { parseRestoreSnapshot } from './restore-snapshot';
 import {
-  destinationIdentityOf,
   snapshotMatchesDestination,
   type DestinationRef,
 } from './version-folders';
@@ -83,13 +82,12 @@ export async function markSupersededArtifacts(options: {
   const current = parseRestoreSnapshot(
     rows.find((row) => row.id === options.currentHistoryId)?.configSnapshot
   );
-  const identity = current ? destinationIdentityOf(current) : null;
   const ids = rows
     .filter((row) => row.id !== options.currentHistoryId)
     .filter(
       (row) =>
-        identity === null ||
-        snapshotMatchesDestination(parseRestoreSnapshot(row.configSnapshot), identity)
+        current === null ||
+        snapshotMatchesDestination(parseRestoreSnapshot(row.configSnapshot), current)
     )
     .map((row) => row.id);
   if (ids.length === 0) return 0;
@@ -125,12 +123,11 @@ export async function markArtifactsRemoved(
       where: eq(backupHistory.configId, configId),
       columns: { id: true, artifactPath: true, configSnapshot: true },
     });
-    const identity = destination ? destinationIdentityOf(destination) : null;
     const ids = selectHistoryIdsRemovedByPaths(
-      identity === null
+      destination === undefined
         ? rows
         : rows.filter((row) =>
-            snapshotMatchesDestination(parseRestoreSnapshot(row.configSnapshot), identity)
+            snapshotMatchesDestination(parseRestoreSnapshot(row.configSnapshot), destination)
           ),
       deletedPaths
     );

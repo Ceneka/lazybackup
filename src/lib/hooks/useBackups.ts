@@ -93,6 +93,8 @@ export interface Backup {
     id?: string
     name: string
     host?: string
+    port?: number
+    username?: string
     authType?: 'password' | 'key' | null
   } | null
   sourceS3Profile?: {

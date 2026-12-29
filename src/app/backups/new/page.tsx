@@ -144,6 +144,19 @@ function NewBackupForm() {
         destinationS3ProfileId: copyParent.destinationS3ProfileId ?? null,
         destinationPeerId: copyParent.destinationPeerId ?? null,
         destinationPath: copyParent.destinationPath,
+        destinationServer: copyParent.destinationServer
+          ? {
+              host: copyParent.destinationServer.host,
+              port: copyParent.destinationServer.port,
+              username: copyParent.destinationServer.username,
+            }
+          : null,
+        destinationS3Profile: copyParent.destinationS3Profile
+          ? {
+              endpoint: copyParent.destinationS3Profile.endpoint,
+              bucket: copyParent.destinationS3Profile.bucket,
+            }
+          : null,
         destinationServerAuthType: copyParent.destinationServer?.authType ?? null,
       })
     : null
