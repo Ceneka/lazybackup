@@ -132,6 +132,17 @@ describe('retention ordering by real start time', () => {
     );
   });
 
+  test('a folder that reuses the name of a deleted version keeps its own time', async () => {
+    const config = await makeConfig();
+    const name = '2026-12-13_02-30-00';
+    await addFolder(config, name, '2026-12-13T10:30:00Z');
+    await addFolder(config, name, '2026-12-13T02:30:00Z', {
+      values: { id: 'deleted-run', artifactRemoved: true, versionPath: null },
+    });
+    const { folderTimes } = await loadVersionFolderStates(config);
+    expect(folderTimes.get(name)).toBe(Date.parse('2026-12-13T10:30:00Z'));
+  });
+
   test('gfs: moving UTC -> America/Los_Angeles buckets by the real instant', async () => {
     const config = await makeConfig({
       versionRetentionMode: 'gfs',

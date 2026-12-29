@@ -109,6 +109,7 @@ export async function loadVersionFolderStates(
       versionPath: true,
       artifactPath: true,
       startTime: true,
+      artifactRemoved: true,
       configSnapshot: true,
     },
   });
@@ -120,7 +121,8 @@ export async function loadVersionFolderStates(
   };
   for (const row of rows) {
     const snapshot = parseRestoreSnapshot(row.configSnapshot);
-    if (snapshotMatchesDestination(snapshot, identity)) {
+    // A deleted version says nothing about a newer folder that got the same name.
+    if (!row.artifactRemoved && snapshotMatchesDestination(snapshot, identity)) {
       const startedAt = row.startTime?.getTime();
       if (startedAt != null && Number.isFinite(startedAt)) {
         const names = new Set<string>();
