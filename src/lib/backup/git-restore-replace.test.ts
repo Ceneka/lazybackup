@@ -341,6 +341,18 @@ describe('local Git mirror restore replaces safely', () => {
     expect((await fs.lstat(link)).isSymbolicLink()).toBe(true);
     expect(await fs.readdir(outside)).toEqual([]);
   });
+
+  test('cleanup after a kill between the two renames puts the old mirror back', async () => {
+    const target = makeTempDir('lbtest-git-temp-killed-');
+    const temp = path.join(target, `${GIT_MIRROR_TEMP_PREFIX}Ab12Cd`);
+    await fs.mkdir(path.join(temp, 'mirror.git'), { recursive: true });
+    await fs.mkdir(path.join(temp, '.previous', 'mirror.git'), { recursive: true });
+    await fs.writeFile(path.join(temp, '.previous', 'mirror.git', 'HEAD'), 'old');
+
+    expect(await removeLocalRestoreTemps(target)).toBe(1);
+    expect(await fs.readdir(target)).toEqual(['mirror.git']);
+    expect(await fs.readFile(path.join(target, 'mirror.git', 'HEAD'), 'utf8')).toBe('old');
+  });
 });
 
 function sh(command: string, input?: Buffer) {

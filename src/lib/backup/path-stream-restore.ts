@@ -71,6 +71,8 @@ export const SINGLE_FILE_MEMBER_NAME = 'file';
 export const RESTORE_TEMP_MARKER = '.lazybackup-restore-';
 /** Prefix of the temp folder a Git mirror restore extracts into (inside the destination). */
 export const GIT_MIRROR_TEMP_PREFIX = `.mirror.git${RESTORE_TEMP_MARKER}`;
+/** Folder of that temp folder holding the replaced mirror until the swap ends. */
+export const GIT_MIRROR_PREVIOUS_DIR = '.previous';
 const MAX_WARNING_LINES = 20;
 
 type MemberKind = 'file' | 'dir' | 'symlink' | 'hardlink';
@@ -762,7 +764,15 @@ export async function removeLocalRestoreTemps(target: string): Promise<number> {
         ? entry.name.slice(GIT_MIRROR_TEMP_PREFIX.length)
         : '';
       if (!entry.isDirectory() || !/^[A-Za-z0-9]{6}$/.test(suffix)) continue;
-      await removeTree(path.join(target, entry.name));
+      const temp = path.join(target, entry.name);
+      // Killed between the two renames: the old mirror only exists in here.
+      const previous = path.join(temp, GIT_MIRROR_PREVIOUS_DIR);
+      for (const name of await fs.readdir(previous).catch(() => [])) {
+        const original = path.join(target, name);
+        if (await fs.lstat(original).catch(() => null)) continue;
+        await fs.rename(path.join(previous, name), original);
+      }
+      await removeTree(temp);
       removed += 1;
     }
   }

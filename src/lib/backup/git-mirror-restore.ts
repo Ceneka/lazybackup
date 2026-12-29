@@ -14,6 +14,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import {
   buildGitRemoteExtractCommand,
+  GIT_MIRROR_PREVIOUS_DIR,
   GIT_MIRROR_TEMP_PREFIX,
   type PathRestoreScan,
 } from './path-stream-restore';
@@ -137,10 +138,12 @@ export async function commitLocalGitMirror(options: {
     if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
     throw error;
   });
-  const oldBackup = path.join(tempDir, '.previous-mirror');
+  // Under its own name, so a cleanup after a crash can put it back.
+  const oldBackup = path.join(tempDir, GIT_MIRROR_PREVIOUS_DIR, mirrorName);
   let movedOld = false;
   if (existing) {
     try {
+      await fs.mkdir(path.dirname(oldBackup));
       await fs.rename(mirrorPath, oldBackup);
       movedOld = true;
     } catch (error) {
@@ -199,7 +202,7 @@ export function buildRemoteGitMirrorRestoreCommands(
       `if [ -L "$m" ]; then echo LB_MIRROR_SYMLINK; exit 0; fi; ` +
       `if [ -e "$m" ]; then ` +
       `if [ ! -d "$m" ]; then echo LB_MIRROR_NOT_DIR; exit 0; fi; ` +
-      `if [ -n "$(ls -A "$m" 2>/dev/null)" ] && { [ ! -f "$m/HEAD" ] || [ ! -d "$m/objects" ] || [ ! -d "$m/refs" ]; }; then echo LB_MIRROR_NOT_BARE; exit 0; fi; ` +
+      `if { ! ls -A "$m" >/dev/null 2>&1 || [ -n "$(ls -A "$m")" ]; } && { [ ! -f "$m/HEAD" ] || [ ! -d "$m/objects" ] || [ ! -d "$m/refs" ]; }; then echo LB_MIRROR_NOT_BARE; exit 0; fi; ` +
       `fi; ` +
       `mkdir -p -- "$t" && d=$(mktemp -d ${tempTemplate}) && printf 'LB_TMP %s\\n' "$d"`,
     extract: (tempDir) => buildGitRemoteExtractCommand(tempDir),
