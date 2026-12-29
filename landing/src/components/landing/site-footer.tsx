@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { GITHUB_URL, LAZYBRO_RELEASE_URL, SITE_URL } from "./features-data";
+import { E2E_SUITE_URL, GITHUB_URL, LAZYBRO_RELEASE_URL, SITE_URL } from "./features-data";
 import { Logo } from "./logo";
 
 const footerLinks = [
@@ -14,6 +14,7 @@ const footerLinks = [
   { href: "/blog", label: "Blog" },
   { href: "/changelog", label: "Changelog" },
   { href: `${GITHUB_URL}#how-ai-is-used`, label: "How AI is used", external: true },
+  { href: E2E_SUITE_URL, label: "End-to-end tests", external: true },
   { href: `${GITHUB_URL}#readme`, label: "Docs", external: true },
 ] as const;
 
@@ -27,7 +28,7 @@ export function SiteFooter() {
             markClassName="h-7 w-7"
             wordmarkClassName="text-base text-slate-300"
           />
-          <p>© {new Date().getFullYear()} Ceneka. MIT licensed.</p>
+          <p>© {new Date().getFullYear()} Ceneka. MIT licensed, provided &ldquo;as is&rdquo;, without warranty.</p>
           <p className="text-xs text-slate-600">
             This site counts visits with Cloudflare Web Analytics, without
             cookies. The app has no telemetry.
