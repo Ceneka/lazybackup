@@ -143,7 +143,13 @@ async function addVersion(config: Config, name: string, status: Status | null) {
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path.join(dir, 'data.txt'), name);
   if (status) {
+    // A folder's real write instant matches its name when the zone did not
+    // change: 2026-01-02_02-00-00 was written at 2026-01-02T02:00:00Z.
+    const startedAt = new Date(
+      `${name.slice(0, 10)}T${name.slice(11, 13)}:${name.slice(14, 16)}:${name.slice(17, 19)}Z`
+    );
     await addRun(config, name, status, {
+      startTime: startedAt,
       versionPath: dir,
       artifactPath: status === 'success' ? dir : null,
     });
@@ -338,6 +344,50 @@ describe('S3 version retention with refused deletes', () => {
       artifactRemoved: true,
       artifactRemovedReason: ARTIFACT_REMOVED_BY_VERSION_RETENTION,
     });
+  });
+
+  test('orders prefix versions by history start time after a timezone move west', async () => {
+    await db
+      .insert(s3Profiles)
+      .values({ id: 's3', name: 'S3', ...profile, allowPrivateEndpoint: undefined } as never)
+      .onConflictDoNothing();
+    const config = await makeConfig({
+      destinationKind: 's3',
+      destinationPath: 'site',
+      destinationS3ProfileId: 's3',
+      versionsToKeep: 2,
+    });
+    const versions = [
+      { name: '2026-12-13_02-30-00', start: '2026-12-13T02:30:00Z' },
+      { name: '2026-12-13_03-30-00', start: '2026-12-13T03:30:00Z' },
+      { name: '2026-12-12_20-30-00', start: '2026-12-13T04:30:00Z' },
+    ];
+    for (const version of versions) {
+      objects.add(`site/${version.name}/a.txt`);
+      const versionPath = `s3://bucket/site/${version.name}`;
+      await addRun(config, version.name, 'success', {
+        startTime: new Date(version.start),
+        versionPath,
+        artifactPath: versionPath,
+      });
+    }
+
+    const current = versions[2]!.name;
+    const preview = await previewRetention({ ...config, destinationS3ProfileConfig: profile });
+    expect(preview.items.filter((item) => item.keep).map((item) => item.name).sort()).toEqual(
+      [versions[1]!.name, current].sort()
+    );
+
+    await applyDestinationRetention({
+      config,
+      s3DestProfile: profile,
+      s3DestinationPrefix: `site/${current}`,
+      artifactPath: `s3://bucket/site/${current}`,
+      historyId: current,
+    });
+    expect([...objects].sort()).toEqual(
+      [`site/${versions[1]!.name}/a.txt`, `site/${current}/a.txt`].sort()
+    );
   });
 
   test('age-based retention only reports the files S3 really deleted', async () => {

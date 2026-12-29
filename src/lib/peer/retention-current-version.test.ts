@@ -108,9 +108,10 @@ describe('peer version retention never deletes the current run', () => {
       extraObjects: [{ key: CURRENT, mtimeMs: Date.now() }],
     });
 
-    // Only an older future-dated version may be queued; the fresh artifact is
-    // never selected, and at least one older copy survives.
-    expect(cleaned.keys).toEqual([FUTURE_1]);
+    // The folder names are future-dated, but their real start times are older
+    // than the fresh run, so only those older copies may be queued and the
+    // fresh artifact is never selected.
+    expect(cleaned.keys.sort()).toEqual([FUTURE_1, FUTURE_2].sort());
     expect(cleaned.keys).not.toContain(CURRENT);
   });
 

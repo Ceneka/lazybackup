@@ -191,6 +191,27 @@ describe('selectPeerKeysForVersionRetention', () => {
       '2026-08-01_00-00-00/vol.tar.gz.age',
     ]);
   });
+
+  test('orders by the folder write instant after moving the timezone west', () => {
+    const objects = [
+      {
+        key: 'db/2026-12-13_02-30-00/app.sql.gz.age',
+        mtimeMs: Date.parse('2026-12-13T02:31:00Z'),
+        writtenAtMs: Date.parse('2026-12-13T02:30:00Z'),
+      },
+      {
+        // Newer real run, named in America/Los_Angeles (looks older by name).
+        key: 'db/2026-12-12_20-30-00/app.sql.gz.age',
+        mtimeMs: Date.parse('2026-12-13T04:31:00Z'),
+        writtenAtMs: Date.parse('2026-12-13T04:30:00Z'),
+      },
+    ];
+    expect(
+      selectPeerKeysForVersionRetention(objects, 'db', 1, {
+        timeZone: 'America/Los_Angeles',
+      })
+    ).toEqual(['db/2026-12-13_02-30-00/app.sql.gz.age']);
+  });
 });
 
 describe('relativeKeyUnderPrefix', () => {

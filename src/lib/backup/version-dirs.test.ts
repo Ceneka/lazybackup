@@ -129,6 +129,17 @@ describe('version dir names', () => {
       selectVersionDirNamesToDelete(names, 2, ['2026-08-07_23-15-04'])
     ).toEqual(['2026-08-07_23-15-02', '2026-08-07_23-15-01']);
   });
+
+  test('no-row names on a DST fall-back day keep their suffix order', () => {
+    const names = [
+      '2026-11-01_01-30-00',
+      '2026-11-01_02-30-00',
+      '2026-11-01_02-30-00-2',
+    ];
+    const plan = planVersionRetention(names, 1, { timeZone: 'America/New_York' });
+    expect(plan.keep).toEqual(['2026-11-01_02-30-00-2']);
+    expect(plan.delete).toEqual(['2026-11-01_02-30-00', '2026-11-01_01-30-00']);
+  });
 });
 
 describe('planVersionRetention', () => {

@@ -172,7 +172,8 @@ export async function previewRetention(
   const finishVersions = async (
     candidates: ReadonlyArray<VersionDirCandidate>,
     /** The last version the friend holds, kept while newer ones only wait here. */
-    lastDelivered: string | null = null
+    lastDelivered: string | null = null,
+    peerFolderTimes?: ReadonlyMap<string, number>
   ): Promise<RetentionPreview> => {
     // Same incomplete/running folders the cleanup pass sets apart.
     const states =
@@ -181,6 +182,7 @@ export async function previewRetention(
       timeZone,
       leftoverNames: states?.leftovers.keys(),
       runningNames: states?.running,
+      folderTimes: states?.folderTimes ?? peerFolderTimes,
     });
     const waiting = lastDelivered != null && plan.delete.includes(lastDelivered);
     if (waiting) {
@@ -323,6 +325,10 @@ export async function previewRetention(
       );
     }
     const versions = groupPeerVersionCandidates(objects, prefix);
+    const folderTimes = new Map<string, number>();
+    for (const version of versions) {
+      if (version.writtenAtMs != null) folderTimes.set(version.name, version.writtenAtMs);
+    }
     let lastDelivered: string | null = null;
     if (config.destinationPeer.transport !== 'direct') {
       const { newestDeliveredObjectKey } = await import('@/lib/peer/last-delivered');
@@ -331,7 +337,8 @@ export async function previewRetention(
     }
     return finishVersions(
       versions.map((version) => ({ name: version.name, time: version.lastModifiedMs })),
-      lastDelivered
+      lastDelivered,
+      folderTimes
     );
   }
 

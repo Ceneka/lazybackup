@@ -1,12 +1,13 @@
 import { db } from '@/lib/db';
 import { backupHistory } from '@/lib/db/schema';
-import { and, eq, inArray, isNotNull, ne } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import {
   collapsePathForCompare,
   destinationEndpointIdentity,
   normalizeDestinationPathForCompare,
 } from './destination';
 import { parseRestoreSnapshot, type RestoreConfigSnapshot } from './restore-snapshot';
+import { parseVersionDirName } from './version-names';
 
 /** The endpoint fields of a config (or of a run's snapshot). */
 export type DestinationRef = {
@@ -82,36 +83,69 @@ export type VersionFolderStates = {
   leftovers: Map<string, string[]>;
   /** Versions a run is still writing. */
   running: Set<string>;
+  /**
+   * Version name → earliest `start_time` (epoch ms) of a run referencing it.
+   * The run that wrote the folder is the oldest one referencing it (an
+   * unchanged-upload skip points at an older folder through `artifact_path`).
+   */
+  folderTimes: Map<string, number>;
 };
 
 /**
- * Which version folders of this destination are not complete versions. Only
- * folders recorded on a history row are ever listed here: a folder without a
- * row may be an old good version and keeps counting as one.
+ * Which version folders of this destination are not complete versions, plus
+ * the real write instant of every folder history knows about. Only folders
+ * recorded on a history row are ever listed as leftovers/running: a folder
+ * without a row may be an old good version and keeps counting as one.
  */
 export async function loadVersionFolderStates(
   config: DestinationRef & { id: string; destinationPath: string },
   options: { currentHistoryId?: string | null } = {}
 ): Promise<VersionFolderStates> {
   const rows = await db.query.backupHistory.findMany({
-    where: and(
-      eq(backupHistory.configId, config.id),
-      ne(backupHistory.status, 'success'),
-      isNotNull(backupHistory.versionPath)
-    ),
-    columns: { id: true, status: true, versionPath: true, configSnapshot: true },
+    where: eq(backupHistory.configId, config.id),
+    columns: {
+      id: true,
+      status: true,
+      versionPath: true,
+      artifactPath: true,
+      startTime: true,
+      configSnapshot: true,
+    },
   });
   const identity = destinationIdentityOf(config);
-  const states: VersionFolderStates = { leftovers: new Map(), running: new Set() };
+  const states: VersionFolderStates = {
+    leftovers: new Map(),
+    running: new Set(),
+    folderTimes: new Map(),
+  };
   for (const row of rows) {
-    if (row.id === options.currentHistoryId || !row.versionPath) continue;
     const snapshot = parseRestoreSnapshot(row.configSnapshot);
+    if (snapshotMatchesDestination(snapshot, identity)) {
+      const startedAt = row.startTime?.getTime();
+      if (startedAt != null && Number.isFinite(startedAt)) {
+        const names = new Set<string>();
+        for (const value of [row.versionPath, row.artifactPath]) {
+          if (!value) continue;
+          const name = entryNameUnderDestination(value, config);
+          if (name && parseVersionDirName(name) !== null) names.add(name);
+        }
+        for (const folderName of names) {
+          const previous = states.folderTimes.get(folderName);
+          if (previous === undefined || startedAt < previous) {
+            states.folderTimes.set(folderName, startedAt);
+          }
+        }
+      }
+    }
+    if (row.id === options.currentHistoryId || !row.versionPath) continue;
     // Deleting needs proof: an unreadable snapshot is not enough here.
     if (!snapshot || destinationEndpointIdentity(snapshot) !== identity) continue;
     const name = entryNameUnderDestination(row.versionPath, config);
     if (!name) continue;
     if (row.status === 'running') states.running.add(name);
-    else states.leftovers.set(name, [...(states.leftovers.get(name) ?? []), row.id]);
+    else if (row.status !== 'success') {
+      states.leftovers.set(name, [...(states.leftovers.get(name) ?? []), row.id]);
+    }
   }
   for (const name of states.running) states.leftovers.delete(name);
   return states;

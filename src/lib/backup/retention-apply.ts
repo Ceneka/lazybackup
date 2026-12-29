@@ -492,10 +492,9 @@ export async function applyDestinationRetention(options: {
     versionRetention.mode === 'gfs'
       ? ARTIFACT_REMOVED_BY_SMART_RETENTION
       : ARTIFACT_REMOVED_BY_VERSION_RETENTION;
-  // GFS calendar boundaries follow the app timezone (version folder names are
-  // wall-clock stamps); count mode does not need it.
-  const retentionTimeZone =
-    pruneVersions && versionRetention.mode === 'gfs' ? await getAppTimezone() : undefined;
+  // GFS calendar boundaries and the fallback order of folders without a
+  // history row follow the app timezone (names are wall-clock stamps).
+  const retentionTimeZone = pruneVersions ? await getAppTimezone() : undefined;
 
   const listSourceNames: SourceNamesLister = () => listSourceFileNames(config);
   const addLog = (...lines: string[]) => {
@@ -512,6 +511,7 @@ export async function applyDestinationRetention(options: {
       timeZone: retentionTimeZone,
       leftoverNames: versionStates?.leftovers.keys(),
       runningNames: versionStates?.running,
+      folderTimes: versionStates?.folderTimes,
       onRetired: async (versionPath) => {
         await markArtifactsRemoved(config.id, [versionPath], versionRemovalReason, config);
         const historyIds = versionStates?.leftovers.get(path.posix.basename(versionPath));

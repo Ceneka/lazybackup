@@ -136,6 +136,11 @@ export type FileCleanupResult = {
 export type PeerObjectCandidate = {
   key: string;
   mtimeMs: number;
+  /**
+   * Earliest `start_time` (epoch ms) among the runs referencing this object:
+   * the run that wrote it (a later unchanged-skip reuses the same key).
+   */
+  writtenAtMs?: number | null;
 };
 
 /** Timestamp version folder names: YYYY-MM-DD_HH-mm-ss (plus `-2`, `-3`, …). */
@@ -175,6 +180,8 @@ export type PeerVersionGroup = {
   name: string;
   keys: string[];
   lastModifiedMs: number;
+  /** Real write instant (history `start_time` ms) when known. */
+  writtenAtMs: number | null;
 };
 
 /** Timestamp version folders directly under a peer prefix. */
@@ -182,15 +189,28 @@ export function groupPeerVersionCandidates(
   objects: PeerObjectCandidate[],
   prefix: string
 ): PeerVersionGroup[] {
-  const byVersion = new Map<string, { keys: string[]; lastModifiedMs: number }>();
+  const byVersion = new Map<
+    string,
+    { keys: string[]; lastModifiedMs: number; writtenAtMs: number | null }
+  >();
   for (const obj of objects) {
     const rel = relativeKeyUnderPrefix(obj.key, prefix);
     if (rel == null || !rel.includes('/')) continue;
     const versionName = rel.slice(0, rel.indexOf('/'));
     if (!PEER_VERSION_DIR_RE.test(versionName)) continue;
-    const group = byVersion.get(versionName) ?? { keys: [], lastModifiedMs: 0 };
+    const group = byVersion.get(versionName) ?? {
+      keys: [],
+      lastModifiedMs: 0,
+      writtenAtMs: null,
+    };
     group.keys.push(obj.key);
     group.lastModifiedMs = Math.max(group.lastModifiedMs, obj.mtimeMs);
+    if (obj.writtenAtMs != null) {
+      group.writtenAtMs =
+        group.writtenAtMs == null
+          ? obj.writtenAtMs
+          : Math.min(group.writtenAtMs, obj.writtenAtMs);
+    }
     byVersion.set(versionName, group);
   }
 
@@ -198,6 +218,7 @@ export function groupPeerVersionCandidates(
     name,
     keys: group.keys,
     lastModifiedMs: group.lastModifiedMs,
+    writtenAtMs: group.writtenAtMs,
   }));
 }
 
@@ -239,6 +260,10 @@ export function selectPeerKeysForVersionRetention(
   const versions = groupPeerVersionCandidates(objects, prefix);
   if (versions.length === 0) return [];
 
+  const folderTimes = new Map<string, number>();
+  for (const version of versions) {
+    if (version.writtenAtMs != null) folderTimes.set(version.name, version.writtenAtMs);
+  }
   const toDelete = new Set(
     selectVersionDirNamesToDeleteByPolicy(
       versions.map((version) => ({
@@ -246,7 +271,11 @@ export function selectPeerKeysForVersionRetention(
         time: new Date(version.lastModifiedMs),
       })),
       retention,
-      { timeZone: options.timeZone, protectedNames: options.protectedVersions }
+      {
+        timeZone: options.timeZone,
+        protectedNames: options.protectedVersions,
+        folderTimes,
+      }
     )
   );
   return versions
