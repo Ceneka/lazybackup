@@ -28,6 +28,24 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   on servers that keep them outside the usual folders, such as NixOS. Before,
   folder backups from those servers used a slower method and Docker sources
   failed. Folders in the server's own `PATH` are now searched too.
+- **Backups sharing a destination** — two S3 profiles or two server entries for
+  the same place now count as the same destination, so a new backup cannot reuse
+  the folder of another one. If you already have two backups there, neither
+  deletes the versions of the other.
+- **Mirror deletes** — a folder backup with *Remove files at destination that were
+  deleted at source* no longer deletes another backup stored inside its destination.
+- **Sources with only outside links** — a folder where only links pointing
+  outside it are left now counts as empty: the run fails and alerts instead of
+  emptying the mirror.
+- **Timezone changes** — versions are ordered by when they really ran. Moving the
+  timezone west could make retention delete the newest ones.
+- **New recovery keys** — after a key change, unchanged encrypted backups on S3
+  and Bro Space are uploaded again, so the new key can open them. Before, that
+  took up to 7 days. The first run after this update uploads them once.
+- **Docker volume restore** — owners with a uid or gid above 16777215 are
+  restored correctly.
+- **Git restore** — restoring over an existing mirror replaces it whole instead
+  of mixing the branches of both. If the restore fails, the old mirror stays.
 
 ## [0.11.0] - 2026-12-28
 

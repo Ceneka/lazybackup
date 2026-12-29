@@ -17,6 +17,7 @@
 - Files that vanish while a live volume is packed are listed as warnings (first 20) and the run succeeds; any other `tar` error fails it.
 - Symlinks in a volume may point anywhere, including absolute paths: the container that uses the volume resolves them. A restore refuses an archive in which a member would be written *through* an archived symlink, or a hard link leaves the volume.
 - Before a restore writes anything it compares the archive with an existing volume. A path that is a folder on one side and not on the other (a symlink counts as "not a folder") stops the restore with the volume unchanged: remove the listed paths, or restore into a new volume. Running containers that use the volume are named in the restore log; stop them first.
+- Owners with a uid or gid above 16777215 (common on OpenShift or with Active Directory) are set in a second pass after extraction, because the helper's `tar` cuts them. If that pass fails, the restore fails and says that the data is there without its owners.
 - Live database volumes can be inconsistent if written during backup — prefer the **database** source type for logical dumps, or stop the service first via pre-backup commands when you need a consistent filesystem snapshot.
 
 ## Empty volumes

@@ -606,7 +606,9 @@ manifest). Verify needs a friend app that supports object checks (see
   as separate files). Git mirror restores in stream mode run the strict check
   over one pass, then `tar -xzf -` from a second pass; restores onto a server
   (both modes) stream the archive over SSH stdin into `tar -xzf -`, with no
-  archive written to the server's `/tmp`. A Bro Space restore still needs its
+  archive written to the server's `/tmp`. The mirror is extracted into a hidden
+  folder inside the destination and swapped in when complete, so an existing
+  mirror is replaced whole, or left unchanged on a failure. A Bro Space restore still needs its
   whole packs in a local temp store; only the rebuilt archive is no longer
   staged.
 - **Index cache (S3/SSH):** landing, chunk GC/repack and restore planning
