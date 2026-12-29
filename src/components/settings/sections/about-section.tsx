@@ -286,7 +286,9 @@ export function AboutSection() {
               </a>
             ))}
           </div>
-          <p className="border-t pt-4 text-xs text-muted-foreground">MIT licensed</p>
+          <p className="border-t pt-4 text-xs text-muted-foreground">
+            MIT licensed. Provided &ldquo;as is&rdquo;, without warranty of any kind.
+          </p>
         </CardContent>
       </Card>
     </div>

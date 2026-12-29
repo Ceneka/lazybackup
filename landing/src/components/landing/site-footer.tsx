@@ -28,7 +28,7 @@ export function SiteFooter() {
             markClassName="h-7 w-7"
             wordmarkClassName="text-base text-slate-300"
           />
-          <p>© {new Date().getFullYear()} Ceneka. MIT licensed.</p>
+          <p>© {new Date().getFullYear()} Ceneka. MIT licensed, provided &ldquo;as is&rdquo;, without warranty.</p>
           <p className="text-xs text-slate-600">
             This site counts visits with Cloudflare Web Analytics, without
             cookies. The app has no telemetry.

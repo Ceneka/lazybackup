@@ -131,3 +131,6 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md). Architecture notes for contributors an
 ## License
 
 MIT. See [LICENSE](./LICENSE).
+
+LazyBackup is free software, provided "as is", without warranty of any kind.
+Keep more than one copy of important data, and test your restores.
