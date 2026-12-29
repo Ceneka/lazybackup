@@ -26,22 +26,23 @@ export type ReleaseHighlights = {
 };
 
 export const lazybackupHighlights: ReleaseHighlights = {
-  version: "0.11.0",
-  label: "safer backups and restores",
+  version: "0.11.1",
+  label: "safer shared destinations",
   items: [
-    "Empty sources never replace good copies",
-    "Retention counts only complete versions",
-    "Failure alerts resent until they arrive",
-    "Recovered instances start paused",
-    "OpenAPI spec and wider MCP access",
+    "Backups never delete each other's versions",
+    "Retention survives timezone changes",
+    "Git restores replace the mirror whole",
+    "NixOS servers",
+    "Also on Docker Hub",
+    "Public end-to-end tests",
   ],
   summary:
-    "protection against empty sources, retention that counts only complete versions, failure alerts that are resent until they arrive, and recovered instances that start paused",
-  post: "/blog/lazybackup-0-11-0-data-safety",
+    "safer shared destinations, retention that survives timezone changes, Git restores that replace the mirror whole, and support for NixOS servers",
+  post: null,
 };
 
 export const lazybroHighlights: ReleaseHighlights = {
-  version: "0.11.0",
+  version: "0.11.1",
   label: "desktop app · back up your own folders",
   items: [
     "Desktop app with tray",

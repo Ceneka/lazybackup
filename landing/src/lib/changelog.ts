@@ -24,6 +24,40 @@ export const changelogEntries: readonly ChangelogEntry[] = [
     "sections": []
   },
   {
+    "id": "0-11-1",
+    "title": "0.11.1",
+    "date": "2026-12-29",
+    "sections": [
+      {
+        "heading": "Added",
+        "items": [
+          "Docker Hub — the image is also available as ceneka/lazybackup. It is an exact copy; ghcr.io/ceneka/lazybackup is still the main address."
+        ]
+      },
+      {
+        "heading": "Changed",
+        "items": [
+          "Unraid template — appdata is now mounted read-only at /source, so it can be backed up right after installing. SSH keys are optional, and there are new settings for a temp folder and for S3 storage on your LAN.",
+          "Public end-to-end tests — the test suite that backs up and restores against real servers, databases and S3 storage is now public, and it runs on every release.",
+          "Warranty notice — the README, the website and Settings → About now say that LazyBackup is provided \"as is\", without warranty, as its MIT license already did."
+        ]
+      },
+      {
+        "heading": "Fixed",
+        "items": [
+          "NixOS servers — LazyBackup now finds rsync, docker and database tools on servers that keep them outside the usual folders, such as NixOS. Before, folder backups from those servers used a slower method and Docker sources failed. Folders in the server's own PATH are now searched too.",
+          "Backups sharing a destination — two S3 profiles or two server entries for the same place now count as the same destination, so a new backup cannot reuse the folder of another one. If you already have two backups there, neither deletes the versions of the other.",
+          "Mirror deletes — a folder backup with *Remove files at destination that were deleted at source* no longer deletes another backup stored inside its destination.",
+          "Sources with only outside links — a folder where only links pointing outside it are left now counts as empty: the run fails and alerts instead of emptying the mirror.",
+          "Timezone changes — versions are ordered by when they really ran. Moving the timezone west could make retention delete the newest ones.",
+          "New recovery keys — after a key change, unchanged encrypted backups on S3 and Bro Space are uploaded again, so the new key can open them. Before, that took up to 7 days. The first run after this update uploads them once.",
+          "Docker volume restore — owners with a uid or gid above 16777215 are restored correctly.",
+          "Git restore — restoring over an existing mirror replaces it whole instead of mixing the branches of both. If the restore fails, the old mirror stays."
+        ]
+      }
+    ]
+  },
+  {
     "id": "0-11-0",
     "title": "0.11.0",
     "date": "2026-12-28",

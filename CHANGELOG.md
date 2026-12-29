@@ -11,6 +11,8 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-29
+
 ### Added
 
 - **Docker Hub** — the image is also available as `ceneka/lazybackup`. It is an
@@ -21,6 +23,12 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 - **Unraid template** — `appdata` is now mounted read-only at `/source`, so it
   can be backed up right after installing. SSH keys are optional, and there are
   new settings for a temp folder and for S3 storage on your LAN.
+- **Public end-to-end tests** — the [test suite](https://github.com/Ceneka/lb-test-suite)
+  that backs up and restores against real servers, databases and S3 storage is
+  now public, and it runs on every release.
+- **Warranty notice** — the README, the website and **Settings → About** now say
+  that LazyBackup is provided "as is", without warranty, as its MIT license
+  already did.
 
 ### Fixed
 
@@ -1351,7 +1359,7 @@ optional `remote_exec`.
    ignored) and opens a GitHub Release from that changelog section. Landing
    `/changelog` syncs on the next landing build.
 
-[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.11.1...HEAD
 [0.2.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.0
 [0.2.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.1
 [0.2.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.2
@@ -1377,3 +1385,4 @@ optional `remote_exec`.
 [0.9.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.9.1
 [0.10.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.10.0
 [0.11.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.11.0
+[0.11.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.11.1
