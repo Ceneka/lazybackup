@@ -1,6 +1,7 @@
 # LazyBackup
 
 [![CI](https://github.com/Ceneka/lazybackup/actions/workflows/ci.yml/badge.svg)](https://github.com/Ceneka/lazybackup/actions/workflows/ci.yml)
+[![E2E](https://github.com/Ceneka/lazybackup/actions/workflows/e2e.yml/badge.svg)](https://github.com/Ceneka/lazybackup/actions/workflows/e2e.yml)
 [![License: MIT](https://img.shields.io/github/license/Ceneka/lazybackup)](./LICENSE)
 [![GHCR](https://img.shields.io/badge/GHCR-ceneka%2Flazybackup-blue)](https://github.com/Ceneka/lazybackup/pkgs/container/lazybackup)
 [![Release](https://img.shields.io/github/v/release/Ceneka/lazybackup)](https://github.com/Ceneka/lazybackup/releases/latest)
@@ -117,7 +118,9 @@ Website: [lazy.zic.ar](https://lazy.zic.ar)
 
 Most of the recent code is written by AI, mainly Claude, under the maintainer's direction. Those commits carry a `Co-Authored-By` line. The maintainer decides what gets built, tests it, and is responsible for what ships.
 
-CI runs the test suite before a release image is published. There has been no independent security audit, so read the [hardening checklist](./SECURITY.md#hardening-checklist), and test a restore before you rely on any backup. That applies to every backup tool.
+CI runs the unit tests before a release image is published. Every release also runs the [end-to-end suite](https://github.com/Ceneka/lb-test-suite), which is public: it starts real LazyBackup instances with SSH servers, S3, Docker, databases and a browser, runs backups, and compares what comes back byte for byte. [See the runs](https://github.com/Ceneka/lazybackup/actions/workflows/e2e.yml).
+
+There has been no independent security audit, so read the [hardening checklist](./SECURITY.md#hardening-checklist), and test a restore before you rely on any backup. That applies to every backup tool.
 
 LazyBackup itself does not send your data to any AI service. The MCP server only does something if you create a token and connect an agent.
 

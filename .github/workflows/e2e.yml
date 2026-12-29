@@ -1,0 +1,22 @@
+name: E2E
+
+# Every v* release runs the public end-to-end suite against the tagged source:
+# https://github.com/Ceneka/lb-test-suite (nightly against main over there).
+# It reports next to the release and does not hold back publishing, which
+# ci.yml gates on the unit tests and the production image smoke test.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    uses: Ceneka/lb-test-suite/.github/workflows/e2e.yml@main
+    with:
+      lazybackup_ref: ${{ github.sha }}
+      scheduled_checks: true

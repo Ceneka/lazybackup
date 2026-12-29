@@ -730,6 +730,7 @@ export const detailedFeatures: readonly DetailedFeature[] = [
 ] as const;
 
 export const GITHUB_URL = "https://github.com/Ceneka/lazybackup";
+export const E2E_SUITE_URL = "https://github.com/Ceneka/lb-test-suite";
 export const SITE_URL = "https://lazy.zic.ar";
 export const XDA_REVIEW_URL =
   "https://www.xda-developers.com/tried-docker-backup-tool-and-it-solves-problem-been-ignoring-for-years/";
