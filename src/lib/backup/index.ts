@@ -60,7 +60,10 @@ import {
 import { streamFileToCommandInput, streamFileToRemoteCommand } from '@/lib/ssh/stream-command';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import { extractTarGzArchive, type ExtractedArchive } from './tar-extract';
-import { guardEmptySource } from '@/lib/backup/empty-source-guard';
+import {
+  guardEmptySource,
+  type SourceSymlinkPolicy,
+} from '@/lib/backup/empty-source-guard';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
 import { landGitMirrorDedup } from '@/lib/backup/git-dedup-source';
@@ -1905,6 +1908,14 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
     // After the pre-backup commands (they may mount the source), before anything
     // touches the destination: an unexpectedly empty source fails the run.
+    // Plain tree copies skip rsync --safe-links symlinks; archives and Docker
+    // volumes keep every link; S3 tree uploads keep none.
+    const sourceSymlinkPolicy: SourceSymlinkPolicy =
+      sourceType === 'docker_volume' || useDedup || useEncryptedLand
+        ? 'all'
+        : destinationKind === 's3'
+          ? 'none'
+          : 'rsync-safe';
     const sourceLog = await guardEmptySource({
       configId: config.id,
       historyId,
@@ -1912,6 +1923,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       sourceKind,
       sourcePath: config.sourcePath,
       allowEmptySource: Boolean(config.allowEmptySource),
+      symlinkPolicy: sourceSymlinkPolicy,
       // A plain S3 → local copy downloads the whole prefix (no excludes).
       excludePatterns:
         sourceKind === 's3' && destinationKind === 'local' && !useDedup && !useEncryptedLand

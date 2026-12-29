@@ -45,6 +45,7 @@ const { executeBackup, executeLinkedCopy } = (await import(
 const { isNonRetryableFailure } = await import('@/lib/scheduler/retry-policy');
 const { buildListDockerVolumeFilesCommand } = await import('@/lib/docker/volumes');
 import type { BackupConfigWithEndpoints } from './index';
+import type { SourceSymlinkPolicy } from './empty-source-guard';
 
 const {
   EMPTY_SOURCE_ERROR_PREFIX,
@@ -208,6 +209,48 @@ describe('empty source guard on real runs', () => {
     }
   });
 
+  test('a source reduced to rsync-unsafe symlinks fails and keeps the mirror', async () => {
+    await fs.writeFile(path.join(source, 'a.txt'), 'data');
+    const config = await makeConfig({ deleteExtraneous: true });
+    const good = await run(config);
+    expect(good.error).toBeNull();
+    expect(good.row.sourceHasFiles).toBe(true);
+    const before = await tree(dest);
+    await emptySource();
+    await fs.symlink('/etc/hosts', path.join(source, 'absolute'));
+    await fs.mkdir(path.join(source, 'nested'));
+    await fs.symlink('../../outside', path.join(source, 'nested', 'escape'));
+    const bad = await run(config);
+    expect(bad.error?.message).toStartWith(EMPTY_SOURCE_ERROR_PREFIX);
+    expect(bad.error?.message).toContain('2 symlinks point outside the source and are not copied');
+    expect(bad.row.status).toBe('failed');
+    expect(bad.row.sourceHasFiles).toBe(false);
+    expect(await tree(dest)).toEqual(before);
+  });
+
+  test('a safe relative symlink alone counts as content for a plain mirror', async () => {
+    await fs.symlink('inside-target', path.join(source, 'link'));
+    const config = await makeConfig({ deleteExtraneous: true });
+    const { error, row } = await run(config);
+    expect(error).toBeNull();
+    expect(row.sourceHasFiles).toBe(true);
+    expect(await fs.readlink(path.join(dest, 'link'))).toBe('inside-target');
+  });
+
+  for (const [label, overrides] of [
+    ['encrypted', { enableEncryption: true }],
+    ['dedup', { enableDedup: true }],
+  ] as Array<[string, Partial<BackupConfigWithEndpoints>]>) {
+    test(`${label}: an outside symlink is stored and counts as content`, async () => {
+      await fs.symlink('/etc/hosts', path.join(source, 'absolute'));
+      const config = await makeConfig(overrides);
+      const { error, row } = await run(config);
+      expect(error).toBeNull();
+      expect(row.sourceHasFiles).toBe(true);
+      expect((await tree(dest)).length).toBeGreaterThan(0);
+    });
+  }
+
   test('allowEmptySource lets the run go on', async () => {
     await fs.writeFile(path.join(source, 'a.txt'), 'data');
     const config = await makeConfig({ deleteExtraneous: true, allowEmptySource: true });
@@ -307,6 +350,32 @@ describe('empty source guard on real runs', () => {
     await addHistory(copy.id, { status: 'success', sourceHasFiles: true });
     await executeLinkedCopy(copy, await addHistory(copy.id), parentInput);
   });
+
+  test('a path linked copy with only skipped symlinks fails without touching its destination', async () => {
+    await fs.writeFile(path.join(source, 'a.txt'), 'data');
+    const parent = await makeConfig();
+    const parentRun = await run(parent);
+    expect(parentRun.error).toBeNull();
+    const copyDest = path.join(storage, `copy-symlink-${seq}`);
+    const copy = await makeConfig({
+      id: `copy-symlink-${seq}`,
+      sourcePath: 'linked-copy',
+      destinationPath: copyDest,
+      copyOfConfigId: parent.id,
+    });
+    await fs.rm(dest, { recursive: true });
+    await fs.mkdir(dest);
+    await fs.symlink('/etc/hosts', path.join(dest, 'absolute'));
+    const copyRun = await addHistory(copy.id);
+    await expect(
+      executeLinkedCopy(copy, copyRun, {
+        parentConfig: parent,
+        parentSnapshot: null,
+        parentRun: { id: parentRun.id, artifactPath: parentRun.row.artifactPath! },
+      })
+    ).rejects.toThrow(/Source is empty.*1 symlink points outside the source/);
+    expect(await tree(copyDest)).toEqual([]);
+  });
 });
 
 describe('configStoredFiles', () => {
@@ -341,8 +410,10 @@ describe('source probes', () => {
     };
   };
   const probes = {
-    local: (excludes: string[]) => probeLocalSource(source, excludes),
-    server: (excludes: string[]) => probeRemoteSource(sh, source, excludes),
+    local: (excludes: string[], policy?: SourceSymlinkPolicy) =>
+      probeLocalSource(source, excludes, undefined, policy),
+    server: (excludes: string[], policy?: SourceSymlinkPolicy) =>
+      probeRemoteSource(sh, source, excludes, undefined, policy),
   };
   for (const [kind, probe] of Object.entries(probes)) {
     test(`${kind}: files, folders, excludes and the folder's own name`, async () => {
@@ -355,8 +426,108 @@ describe('source probes', () => {
         expect([pattern, (await probe([pattern])).state]).toEqual([pattern, 'empty']);
       }
       expect((await probe([path.basename(source)])).state).toBe('files');
-      await fs.symlink('/nowhere', path.join(source, 'link'));
+      await fs.symlink('cache/deep/1.log', path.join(source, 'link'));
       expect((await probe(['cache'])).state).toBe('files');
+      await fs.rm(path.join(source, 'link'));
+      await fs.symlink('/nowhere', path.join(source, 'link'));
+      expect(await probe(['cache'])).toEqual({
+        state: 'empty',
+        skippedSymlinks: 1,
+        skippedSymlinkReason: 'outside-source',
+      });
+      expect((await probe(['cache'], 'all')).state).toBe('files');
+    });
+
+    test(`${kind}: safe, absolute, escaping and nested symlinks follow rsync --safe-links`, async () => {
+      // A relative target that stays inside the tree is content, even if dangling.
+      await fs.symlink('missing-target', path.join(source, 'safe'));
+      expect((await probe([])).state).toBe('files');
+      await fs.rm(path.join(source, 'safe'));
+
+      // An absolute target is skipped.
+      await fs.symlink('/etc/hosts', path.join(source, 'absolute'));
+      expect(await probe([])).toEqual({
+        state: 'empty',
+        skippedSymlinks: 1,
+        skippedSymlinkReason: 'outside-source',
+      });
+      await fs.rm(path.join(source, 'absolute'));
+
+      // Escaping with `..` from the root and from a nested folder.
+      await fs.symlink('../outside', path.join(source, 'escape'));
+      expect(await probe([])).toEqual({
+        state: 'empty',
+        skippedSymlinks: 1,
+        skippedSymlinkReason: 'outside-source',
+      });
+      await fs.mkdir(path.join(source, 'nested', 'deep'), { recursive: true });
+      await fs.symlink('../../outside', path.join(source, 'nested', 'escape'));
+      expect(await probe([])).toEqual({
+        state: 'empty',
+        skippedSymlinks: 2,
+        skippedSymlinkReason: 'outside-source',
+      });
+      // `../a` from nested/ stays inside the root; `../../a` from nested/deep stays inside.
+      await fs.symlink('../a', path.join(source, 'nested', 'safe'));
+      expect((await probe([])).state).toBe('files');
+      await fs.rm(path.join(source, 'nested', 'safe'));
+      await fs.symlink('../../a', path.join(source, 'nested', 'deep', 'safe'));
+      expect((await probe([])).state).toBe('files');
+      await fs.rm(path.join(source, 'nested', 'deep', 'safe'));
+      // One step too high from nested/deep escapes.
+      await fs.symlink('../../../a', path.join(source, 'nested', 'deep', 'escape'));
+      expect(await probe([])).toEqual({
+        state: 'empty',
+        skippedSymlinks: 3,
+        skippedSymlinkReason: 'outside-source',
+      });
+    });
+
+    test(`${kind}: symlinks mix with excludes like files`, async () => {
+      await fs.writeFile(path.join(source, 'skip.log'), '');
+      await fs.writeFile(path.join(source, 'keep.txt'), '');
+      await fs.symlink('/etc/hosts', path.join(source, 'absolute'));
+      await fs.symlink('keep.txt', path.join(source, 'good'));
+      expect((await probe(['*.log'])).state).toBe('files');
+      await fs.rm(path.join(source, 'keep.txt'));
+      expect((await probe(['*.log', 'good'])).state).toBe('empty');
+      await fs.rm(path.join(source, 'good'));
+      expect(await probe(['*.log'])).toEqual({
+        state: 'empty',
+        skippedSymlinks: 1,
+        skippedSymlinkReason: 'outside-source',
+      });
+      // An excluded unsafe symlink is not counted.
+      await fs.symlink('/etc/passwd', path.join(source, 'ignored-link'));
+      expect(await probe(['*.log', 'ignored-link'])).toEqual({
+        state: 'empty',
+        skippedSymlinks: 1,
+        skippedSymlinkReason: 'outside-source',
+      });
+    });
+
+    test(`${kind}: archive mode keeps every symlink; S3 tree mode stores none`, async () => {
+      await fs.symlink('/etc/hosts', path.join(source, 'absolute'));
+      await fs.symlink('../outside', path.join(source, 'escape'));
+      expect((await probe([], 'all')).state).toBe('files');
+      expect(await probe([], 'none')).toEqual({
+        state: 'empty',
+        skippedSymlinks: 2,
+        skippedSymlinkReason: 'not-stored',
+      });
+    });
+
+    test(`${kind}: weird symlink names and targets are handled`, async () => {
+      const weird = "-odd 'quoted'\nname";
+      await fs.symlink('target with\nnewline', path.join(source, weird));
+      expect((await probe([])).state).toBe('files');
+      await fs.rm(path.join(source, weird));
+      await fs.symlink('../../out\nside', path.join(source, weird));
+      expect(await probe([])).toEqual({
+        state: 'empty',
+        skippedSymlinks: 1,
+        skippedSymlinkReason: 'outside-source',
+      });
     });
 
     test(`${kind}: a symlinked root and a single file have files`, async () => {
@@ -386,10 +557,84 @@ describe('source probes', () => {
     });
   }
 
+  test.skipIf(process.getuid?.() === 0)('local: a readlink failure is unknown, never empty', async () => {
+    const locked = path.join(source, 'locked');
+    await fs.mkdir(locked);
+    await fs.symlink('/etc/hosts', path.join(locked, 'link'));
+    await fs.chmod(locked, 0o400);
+    try {
+      expect((await probeLocalSource(source, [])).state).toBe('unknown');
+    } finally {
+      await fs.chmod(locked, 0o700);
+    }
+  });
+
   test('server: too many excluded names is unknown, never empty', async () => {
     for (let i = 0; i < 20; i += 1) await fs.writeFile(path.join(source, `${i}.log`), '');
     expect((await probeRemoteSource(sh, source, ['*.log'], 40)).state).toBe('unknown');
     expect(buildRemoteSourceProbeCommand(source, [], 40)).toContain('head -c 40');
+    await fs.symlink('/etc/hosts', path.join(source, 'link'));
+    expect((await probeRemoteSource(sh, source, ['*.log'], 40)).state).toBe('unknown');
+  });
+
+  test('server: a failed readlink is unknown, never empty', async () => {
+    await fs.symlink('/etc/hosts', path.join(source, 'absolute'));
+    const fakeBin = path.join(root, `fake-readlink-${seq}`);
+    await fs.mkdir(fakeBin);
+    await fs.writeFile(path.join(fakeBin, 'readlink'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const execWithFake = async (command: string) => {
+      const result = spawnSync('sh', ['-c', command], {
+        maxBuffer: 64 * 1024 * 1024,
+        env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ''}` },
+      });
+      return {
+        code: result.status,
+        stdout: result.stdout.toString(),
+        stderr: result.stderr.toString(),
+      };
+    };
+    const probe = await probeRemoteSource(execWithFake, source, []);
+    expect(probe.state).toBe('unknown');
+  });
+
+  test('server: BusyBox find/readlink handle the probe command', async () => {
+    const busybox = spawnSync('sh', ['-c', 'command -v busybox'], { encoding: 'utf8' })
+      .stdout.trim();
+    if (!busybox) return;
+    const bin = path.join(root, `busybox-bin-${seq}`);
+    await fs.mkdir(bin, { recursive: true });
+    for (const applet of ['sh', 'find', 'readlink', 'head']) {
+      await fs.symlink(busybox, path.join(bin, applet)).catch(() => undefined);
+    }
+    const runBusybox = async (command: string) => {
+      const result = spawnSync(busybox, ['sh', '-c', command], {
+        maxBuffer: 64 * 1024 * 1024,
+        env: { ...process.env, PATH: bin },
+      });
+      return {
+        code: result.status,
+        stdout: result.stdout.toString(),
+        stderr: result.stderr.toString(),
+      };
+    };
+    await fs.writeFile(path.join(source, 'a.txt'), '');
+    await fs.symlink('a.txt', path.join(source, 'safe'));
+    expect((await probeRemoteSource(runBusybox, source, [])).state).toBe('files');
+    await fs.rm(path.join(source, 'a.txt'));
+    await fs.rm(path.join(source, 'safe'));
+    await fs.symlink('/etc/hosts', path.join(source, 'absolute'));
+    await fs.mkdir(path.join(source, 'nested'));
+    await fs.symlink('../../outside', path.join(source, 'nested', 'escape'));
+    expect(await probeRemoteSource(runBusybox, source, [])).toEqual({
+      state: 'empty',
+      skippedSymlinks: 2,
+      skippedSymlinkReason: 'outside-source',
+    });
+    await fs.symlink('a.txt', path.join(source, 'nested', 'safe'));
+    expect((await probeRemoteSource(runBusybox, source, [])).state).toBe('files');
+    expect(
+      (await probeRemoteSource(runBusybox, source, [], undefined, 'all')).state
+    ).toBe('files');
   });
 
   test('s3: skips folder markers and excluded keys, stops at the first page with a file', async () => {

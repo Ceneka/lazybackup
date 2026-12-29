@@ -21,6 +21,7 @@ import { backupHistory } from '@/lib/db/schema';
 import { createExcludeMatcher } from '@/lib/backup/exclude-patterns';
 import { expandLocalPath } from '@/lib/backup/local-paths';
 import { buildFindPruneExpression } from '@/lib/backup/incremental-path-source';
+import { isRsyncUnsafeSymlink } from '@/lib/backup/path-stream-restore';
 import { normalizeS3Prefix } from '@/lib/backup/destination';
 import { nextS3ContinuationToken, withS3Client } from '@/lib/s3';
 import type { S3ProfileConfig } from '@/lib/s3';
@@ -29,9 +30,23 @@ import { applicableVolumeExcludes } from '@/lib/docker/volume-excludes';
 import { remotePathShellWord } from '@/lib/ssh/rsync';
 import { streamCommandOutput } from '@/lib/ssh/stream-command';
 
+/**
+ * How a run counts symlinks in its source: plain rsync/tar tree copies skip
+ * links rsync `--safe-links` refuses, archives and Docker volumes keep every
+ * link, and S3 tree uploads store no links at all.
+ */
+export type SourceSymlinkPolicy = 'rsync-safe' | 'all' | 'none';
+
+export type SkippedSymlinkReason = 'outside-source' | 'not-stored';
+
 export type SourceProbe =
   | { state: 'files' }
-  | { state: 'empty' }
+  | {
+      state: 'empty';
+      /** Included symlinks this run will not store. */
+      skippedSymlinks?: number;
+      skippedSymlinkReason?: SkippedSymlinkReason;
+    }
   | { state: 'unknown'; reason: string };
 
 export type SourceProbeExec = (
@@ -44,6 +59,17 @@ export type SourceProbeExec = (
  */
 const MAX_PROBE_BYTES = 8 * 1024 * 1024;
 const FIND_OK = 'lazybackup-find-exit=0';
+const SYMLINK_MARKER = 'lazybackup-symlinks';
+const READLINK_FAILED = 'lazybackup-readlink-failed';
+
+function emptyProbe(
+  skippedSymlinks: number,
+  reason: SkippedSymlinkReason
+): SourceProbe {
+  return skippedSymlinks > 0
+    ? { state: 'empty', skippedSymlinks, skippedSymlinkReason: reason }
+    : { state: 'empty' };
+}
 
 /**
  * Runs recorded before `source_has_files` existed: an archive of an empty
@@ -61,7 +87,8 @@ function describeError(error: unknown): string {
 export async function probeLocalSource(
   sourcePath: string,
   excludePatterns: readonly string[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  symlinkPolicy: SourceSymlinkPolicy = 'rsync-safe'
 ): Promise<SourceProbe> {
   const root = path.resolve(sourcePath);
   const isExcluded = createExcludeMatcher(excludePatterns);
@@ -71,6 +98,7 @@ export async function probeLocalSource(
     return { state: 'unknown', reason: describeError(error) };
   }
   let unreadable: string | null = null;
+  let skippedSymlinks = 0;
   const pending = [''];
   while (pending.length > 0) {
     const relDir = pending.pop()!;
@@ -81,14 +109,38 @@ export async function probeLocalSource(
         const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
         if (isExcluded(rel, entry.isDirectory())) continue;
         if (entry.isDirectory()) pending.push(rel);
-        else if (entry.isFile() || entry.isSymbolicLink()) return { state: 'files' };
+        else if (entry.isFile()) return { state: 'files' };
+        else if (entry.isSymbolicLink()) {
+          if (symlinkPolicy === 'all') return { state: 'files' };
+          if (symlinkPolicy === 'none') {
+            skippedSymlinks += 1;
+            continue;
+          }
+          let target: string;
+          try {
+            target = await fs.readlink(path.join(root, rel));
+          } catch (error) {
+            signal?.throwIfAborted();
+            unreadable ??= describeError(error);
+            continue;
+          }
+          if (isRsyncUnsafeSymlink(target, rel)) {
+            skippedSymlinks += 1;
+            continue;
+          }
+          return { state: 'files' };
+        }
       }
     } catch (error) {
       signal?.throwIfAborted();
       unreadable ??= describeError(error);
     }
   }
-  return unreadable ? { state: 'unknown', reason: unreadable } : { state: 'empty' };
+  if (unreadable) return { state: 'unknown', reason: unreadable };
+  return emptyProbe(
+    skippedSymlinks,
+    symlinkPolicy === 'none' ? 'not-stored' : 'outside-source'
+  );
 }
 
 /** Shared tail: cap the names and report find's own exit status on stderr. */
@@ -115,20 +167,114 @@ function probeFromNames(
   return { state: 'unknown', reason: detail?.trim() || `exit code ${result.code ?? 'unknown'}` };
 }
 
-/** One command on the source server (GNU, BusyBox and BSD find all work). */
+/**
+ * One command on the source server (GNU, BusyBox and BSD find all work; no
+ * `-printf`). Regular files come first; then symlinks as NUL-terminated
+ * (name, target+newline) pairs. All paths from `find .` start with `./`, so
+ * the marker records cannot collide with a real name.
+ */
 export function buildRemoteSourceProbeCommand(
   remotePath: string,
   excludePatterns: readonly string[],
-  maxBytes = MAX_PROBE_BYTES
+  maxBytes = MAX_PROBE_BYTES,
+  symlinkPolicy: SourceSymlinkPolicy = 'rsync-safe'
 ): string {
   const word = remotePathShellWord(remotePath);
-  const find =
-    `LC_ALL=C find .${buildFindPruneExpression(excludePatterns)}` +
-    ' \\( -type f -o -type l \\) -print0';
-  // A single-file source always "has files"; `./` + NUL stands for it.
+  const prune = buildFindPruneExpression(excludePatterns);
+  if (symlinkPolicy === 'all') {
+    const find = `LC_ALL=C find .${prune} \\( -type f -o -type l \\) -print0`;
+    // A single-file source always "has files"; `./` + NUL stands for it.
+    return (
+      `if [ -f ${word} ]; then printf 'file\\0'; ` +
+      `else cd -- ${word} && ${cappedFind(find, maxBytes)}; fi`
+    );
+  }
+  const files = `LC_ALL=C find .${prune} -type f -print0`;
+  const links =
+    `LC_ALL=C find .${prune} -type l -exec sh -c '` +
+    'for l; do printf "%s\\0" "$l" || exit 1; ' +
+    `readlink "$l" || { printf "${READLINK_FAILED}\\n" >&2; exit 1; }; ` +
+    `printf "\\0" || exit 1; done' sh {} +`;
   return (
     `if [ -f ${word} ]; then printf 'file\\0'; ` +
-    `else cd -- ${word} && ${cappedFind(find, maxBytes)}; fi`
+    `else cd -- ${word} && { ${files}; f=$?; printf '${SYMLINK_MARKER}\\0'; ` +
+    `${links}; l=$?; printf 'lazybackup-find-exit=%s,%s\\n' "$f" "$l" >&2; } | head -c ${maxBytes}; fi`
+  );
+}
+
+function probeFromSymlinkListing(
+  result: { code: number | null; stdout: string; stderr: string },
+  isExcluded: (rel: string) => boolean,
+  maxBytes: number,
+  symlinkPolicy: Exclude<SourceSymlinkPolicy, 'all'>
+): SourceProbe {
+  const { stdout, stderr, code } = result;
+  const terminated = stdout.endsWith('\0');
+  const fields = stdout.split('\0');
+  // Drop the empty trailer after a NUL or the partial record a cut left behind.
+  fields.pop();
+  if (fields[0] === 'file' && !isExcluded('file')) return { state: 'files' };
+  let markerSeen = false;
+  let skippedSymlinks = 0;
+  for (let i = 0; i < fields.length; i += 1) {
+    const field = fields[i]!;
+    if (!markerSeen) {
+      if (field === SYMLINK_MARKER) {
+        markerSeen = true;
+        continue;
+      }
+      if (!field.startsWith('./')) {
+        return { state: 'unknown', reason: 'unexpected source probe output' };
+      }
+      if (!isExcluded(field.slice(2))) return { state: 'files' };
+      continue;
+    }
+    const linkPath = field;
+    const targetField = fields[i + 1];
+    if (targetField === undefined) {
+      return { state: 'unknown', reason: 'source probe output was cut short' };
+    }
+    i += 1;
+    if (!linkPath.startsWith('./') || !targetField.endsWith('\n')) {
+      return { state: 'unknown', reason: 'unexpected source probe output' };
+    }
+    const rel = linkPath.slice(2);
+    const target = targetField.slice(0, -1);
+    if (isExcluded(rel)) continue;
+    if (symlinkPolicy === 'none' || isRsyncUnsafeSymlink(target, rel)) {
+      skippedSymlinks += 1;
+      continue;
+    }
+    return { state: 'files' };
+  }
+  const detail = stderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line && !line.startsWith('lazybackup-'));
+  if (stderr.includes(READLINK_FAILED)) {
+    return { state: 'unknown', reason: detail || 'could not read a symbolic link target' };
+  }
+  if (Buffer.byteLength(stdout) >= maxBytes) {
+    return { state: 'unknown', reason: 'too many excluded files to check them all' };
+  }
+  if (!markerSeen) {
+    return {
+      state: 'unknown',
+      reason: detail || 'source probe output was cut short',
+    };
+  }
+  if (!terminated) return { state: 'unknown', reason: 'source probe output was cut short' };
+  const status = /lazybackup-find-exit=(\d+),(\d+)/.exec(stderr);
+  if (code !== 0 || !status || status[1] !== '0' || status[2] !== '0') {
+    const findStatus = status ? `find exited with status ${status[1]},${status[2]}` : '';
+    return {
+      state: 'unknown',
+      reason: detail || findStatus || `exit code ${code ?? 'unknown'}`,
+    };
+  }
+  return emptyProbe(
+    skippedSymlinks,
+    symlinkPolicy === 'none' ? 'not-stored' : 'outside-source'
   );
 }
 
@@ -136,11 +282,22 @@ export async function probeRemoteSource(
   exec: SourceProbeExec,
   remotePath: string,
   excludePatterns: readonly string[],
-  maxBytes = MAX_PROBE_BYTES
+  maxBytes = MAX_PROBE_BYTES,
+  symlinkPolicy: SourceSymlinkPolicy = 'rsync-safe'
 ): Promise<SourceProbe> {
-  const result = await exec(buildRemoteSourceProbeCommand(remotePath, excludePatterns, maxBytes));
+  const result = await exec(
+    buildRemoteSourceProbeCommand(remotePath, excludePatterns, maxBytes, symlinkPolicy)
+  );
   const isExcluded = createExcludeMatcher(excludePatterns);
-  return probeFromNames(result, (rel) => isExcluded(rel, false), maxBytes);
+  if (symlinkPolicy === 'all') {
+    return probeFromNames(result, (rel) => isExcluded(rel, false), maxBytes);
+  }
+  return probeFromSymlinkListing(
+    result,
+    (rel) => isExcluded(rel, false),
+    maxBytes,
+    symlinkPolicy
+  );
 }
 
 /** S3 prefix: folder markers are not files. */
@@ -265,6 +422,8 @@ export type EmptySourceGuardInput = {
   s3SourceProfile?: S3ProfileConfig | null;
   /** Linked copy: the parent run whose folder is being copied. */
   parentHistoryId?: string | null;
+  /** How symlinks are counted; defaults to rsync `--safe-links` tree copies. */
+  symlinkPolicy?: SourceSymlinkPolicy;
   /** Runs a command on the source server (`sourceKind=server`). */
   remoteExec: SourceProbeExec;
   signal?: AbortSignal;
@@ -272,6 +431,7 @@ export type EmptySourceGuardInput = {
 
 async function probeSource(input: EmptySourceGuardInput): Promise<SourceProbe> {
   const { sourceKind, sourcePath, excludePatterns, signal } = input;
+  const symlinkPolicy = input.symlinkPolicy ?? 'rsync-safe';
   if (input.sourceType === 'docker_volume') {
     const exec =
       sourceKind === 'server'
@@ -280,7 +440,12 @@ async function probeSource(input: EmptySourceGuardInput): Promise<SourceProbe> {
     return probeDockerVolume(exec, sourcePath, excludePatterns);
   }
   if (sourceKind === 'local') {
-    return probeLocalSource(expandLocalPath(sourcePath), excludePatterns, signal);
+    return probeLocalSource(
+      expandLocalPath(sourcePath),
+      excludePatterns,
+      signal,
+      symlinkPolicy
+    );
   }
   if (sourceKind === 's3') {
     if (!input.s3SourceProfile) return { state: 'unknown', reason: 'no S3 profile' };
@@ -288,13 +453,34 @@ async function probeSource(input: EmptySourceGuardInput): Promise<SourceProbe> {
       probeS3Source(client, input.s3SourceProfile!.bucket, sourcePath, excludePatterns, signal)
     );
   }
-  return probeRemoteSource(input.remoteExec, sourcePath, excludePatterns);
+  return probeRemoteSource(
+    input.remoteExec,
+    sourcePath,
+    excludePatterns,
+    MAX_PROBE_BYTES,
+    symlinkPolicy
+  );
+}
+
+function skippedSymlinksNote(input: {
+  skippedSymlinks?: number;
+  skippedSymlinkReason?: SkippedSymlinkReason;
+}): string {
+  const count = input.skippedSymlinks ?? 0;
+  if (count <= 0) return '';
+  const many = count !== 1;
+  if (input.skippedSymlinkReason === 'not-stored') {
+    return ` ${count} symlink${many ? 's' : ''} cannot be stored in this destination and ${many ? 'are' : 'is'} not copied.`;
+  }
+  return ` ${count} symlink${many ? 's' : ''} ${many ? 'point' : 'points'} outside the source and ${many ? 'are' : 'is'} not copied (rsync --safe-links).`;
 }
 
 export function emptySourceMessage(input: {
   sourceType: string;
   sourcePath: string;
   isLinkedCopy: boolean;
+  skippedSymlinks?: number;
+  skippedSymlinkReason?: SkippedSymlinkReason;
 }): string {
   const where =
     input.sourceType === 'docker_volume'
@@ -306,7 +492,7 @@ export function emptySourceMessage(input: {
       ? 'Check that this is the right volume and that its data is there.'
       : 'Check that the disk or share is mounted and that the exclude patterns do not match everything.';
   return (
-    `${EMPTY_SOURCE_ERROR_PREFIX}: no files to back up in ${where}, but an earlier run had some. ` +
+    `${EMPTY_SOURCE_ERROR_PREFIX}: no files to back up in ${where}, but an earlier run had some.${skippedSymlinksNote(input)} ` +
     `The destination was not changed. ${cause} ` +
     'If the source is meant to be empty, turn on "Allow empty source" (allowEmptySource) for this backup.'
   );
@@ -339,9 +525,9 @@ export async function guardEmptySource(input: EmptySourceGuardInput): Promise<st
     .catch((error: unknown) =>
       console.warn(`Could not record source_has_files: ${describeError(error)}`)
     );
-  if (hasFiles) return '';
+  if (probe.state === 'files') return '';
 
-  const warning = `WARNING: the source has no files to back up: ${input.sourcePath}`;
+  const warning = `WARNING: the source has no files to back up: ${input.sourcePath}${skippedSymlinksNote(probe)}`;
   if (input.allowEmptySource) return `${warning} (empty source is allowed for this backup)`;
 
   const parentHadFiles = input.parentHistoryId
@@ -351,7 +537,12 @@ export async function guardEmptySource(input: EmptySourceGuardInput): Promise<st
   const unexpected = parentHadFiles ?? (await configStoredFiles(input.configId));
   if (unexpected) {
     throw new Error(
-      emptySourceMessage({ ...input, isLinkedCopy: Boolean(input.parentHistoryId) })
+      emptySourceMessage({
+        ...input,
+        isLinkedCopy: Boolean(input.parentHistoryId),
+        skippedSymlinks: probe.skippedSymlinks,
+        skippedSymlinkReason: probe.skippedSymlinkReason,
+      })
     );
   }
   return `${warning}. Check that the disk or share is mounted.`;
