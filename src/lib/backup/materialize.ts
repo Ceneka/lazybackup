@@ -33,6 +33,8 @@ export async function materializeLocalArtifact(options: {
   sourceSsh?: SshSession | null;
   /** Hash the archive before encryption (unchanged-upload detection). */
   hashSource?: boolean;
+  /** Run history row whose snapshot records the recipients actually used. */
+  historyId?: string | null;
   /** Known SHA-256 of a local plaintext input (skips re-reading before encryption). */
   knownSourceSha256?: string;
   /** Abort the pull/encrypt (run cancelled). */
@@ -93,6 +95,7 @@ export async function materializeLocalArtifact(options: {
     localPath,
     archiveName: options.archiveName,
     signal: options.signal,
+    historyId: options.historyId,
     knownSourceSha256: sourceSha256 ?? knownSource,
   });
   if (encrypted.cleanupPath && encrypted.cleanupPath !== localPath) {

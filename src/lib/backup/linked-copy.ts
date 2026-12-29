@@ -311,8 +311,11 @@ export function buildLinkedCopySnapshot(options: {
 }): RestoreConfigSnapshot {
   const parentRestore = options.parentSnapshot ?? buildRestoreSnapshot(options.parentConfig);
   const copyRestore = buildRestoreSnapshot(options.copyConfig);
+  // The copy encrypts (or not) on its own: the parent's recipient fingerprint
+  // says nothing about the copy's artifact and must not carry over.
+  const { encryptionRecipientsHash: _parentRecipients, ...parentRestoreFields } = parentRestore;
   return {
-    ...parentRestore,
+    ...parentRestoreFields,
     capturedAt: (options.capturedAt ?? new Date()).toISOString(),
     destinationKind: copyRestore.destinationKind,
     destinationServerId: copyRestore.destinationServerId,

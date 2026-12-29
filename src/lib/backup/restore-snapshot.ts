@@ -61,6 +61,12 @@ export type RestoreConfigSnapshot = {
    * the unchanged-upload check reads it: editing a profile must force an upload.
    */
   destinationS3Location?: string | null;
+  /**
+   * SHA-256 of the sorted age recipients the run actually encrypted with
+   * (active key + recovery recipients). Absent when the run did not encrypt;
+   * only the unchanged-upload check reads it.
+   */
+  encryptionRecipientsHash?: string | null;
   /** Recorded for the history view only; restores are never bandwidth-limited. */
   bandwidthLimitKbps?: number | null;
   /**
@@ -160,6 +166,18 @@ function asStringOrNull(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
+/**
+ * Whether a run with this snapshot encrypts its artifact with the age vault:
+ * explicit `enableEncryption`, or Bro Space destinations (forced), except
+ * instance archives which are only passphrase-wrapped.
+ */
+export function snapshotEncryptsWithAge(
+  snapshot: Pick<RestoreConfigSnapshot, 'sourceType' | 'destinationKind' | 'enableEncryption'>
+): boolean {
+  if (snapshot.sourceType === 'lazybackup_instance') return false;
+  return Boolean(snapshot.enableEncryption) || snapshot.destinationKind === 'peer';
+}
+
 /** Parse a stored snapshot; unknown/old shapes fall back to the live config. */
 export function parseRestoreSnapshot(value: unknown): RestoreConfigSnapshot | null {
   let raw: unknown = value;
@@ -212,6 +230,9 @@ export function parseRestoreSnapshot(value: unknown): RestoreConfigSnapshot | nu
     ...(obj.sourceIsFile === true ? { sourceIsFile: true } : {}),
     ...(asStringOrNull(obj.destinationS3Location)
       ? { destinationS3Location: asStringOrNull(obj.destinationS3Location) }
+      : {}),
+    ...(asStringOrNull(obj.encryptionRecipientsHash)
+      ? { encryptionRecipientsHash: asStringOrNull(obj.encryptionRecipientsHash) }
       : {}),
     bandwidthLimitKbps:
       typeof obj.bandwidthLimitKbps === 'number' ? obj.bandwidthLimitKbps : null,

@@ -552,6 +552,25 @@ describe('buildLinkedCopySnapshot', () => {
     expect(snapshot.preserveMetadata).toBe(true);
   });
 
+  test('the parent recipient fingerprint never carries over to the copy', () => {
+    const parentSnapshot = {
+      ...buildRestoreSnapshot({
+        ...parentDatabaseConfig,
+        enableEncryption: true,
+      }),
+      encryptionRecipientsHash: 'a'.repeat(64),
+    };
+    const plainCopy = buildLinkedCopySnapshot({
+      parentSnapshot,
+      parentConfig: { ...parentDatabaseConfig, enableEncryption: true },
+      copyConfig: { ...copyDatabaseConfig, enableEncryption: false },
+      parentHistoryId: 'hist-9',
+      copyOfConfigId: 'cfg-9',
+    });
+    expect(plainCopy.enableEncryption).toBe(false);
+    expect(plainCopy.encryptionRecipientsHash).toBeUndefined();
+  });
+
   test('peer copy destinations force encryption in the snapshot', () => {
     const snapshot = buildLinkedCopySnapshot({
       parentSnapshot: null,

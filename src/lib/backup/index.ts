@@ -2190,6 +2190,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
             enableEncryption: true,
             archiveName: packed.archiveName,
             localPath: packed.localPath,
+            historyId,
             knownSourceSha256: packed.inspection.sha256,
             signal,
           });
@@ -2447,6 +2448,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
                 enableEncryption: true,
                 archiveName,
                 localPath: packedLocalPath,
+                historyId,
                 knownSourceSha256: packInspection.sha256,
                 signal,
               });
@@ -2718,6 +2720,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
                 enableEncryption: true,
                 archiveName,
                 localPath: packedLocalPath,
+                historyId,
                 knownSourceSha256: packInspection.sha256,
                 signal,
               });
@@ -3265,6 +3268,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           // With dedup the chunks are encrypted individually; the packed archive stays plain.
           enableEncryption: useEncryptedLand && !useDedup,
           excludePatterns,
+          historyId,
           signal,
         });
         encryptTmpPaths.push(packed.tmpDir);
@@ -4380,6 +4384,7 @@ async function executeLinkedCopyArchive(
         enableEncryption,
         archiveName,
         localPath: localArchivePath!,
+        historyId,
         signal,
       });
       tempPaths.push(...materialized.tmpPaths);

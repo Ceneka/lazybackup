@@ -5,7 +5,7 @@ import {
   ageEncryptedFileName,
   encryptLocalFile,
 } from '@/lib/crypto/files';
-import { requireEncryptRecipients } from '@/lib/crypto/keys';
+import { resolveEncryptRecipientsForHistory } from '@/lib/backup/encryption-snapshot';
 import type { ArchiveSelfTestResult } from '@/lib/backup/verify-artifact';
 import {
   createArtifactInspector,
@@ -22,6 +22,8 @@ export async function maybeEncryptLocalArtifact(options: {
   localPath: string;
   archiveName: string;
   signal?: AbortSignal;
+  /** Run history row whose snapshot records the recipients actually used. */
+  historyId?: string | null;
   /** Known SHA-256 of the plaintext (returned as `sourceSha256`, never re-read). */
   knownSourceSha256?: string;
 }): Promise<{
@@ -47,7 +49,7 @@ export async function maybeEncryptLocalArtifact(options: {
   }
 
   options.signal?.throwIfAborted();
-  const recipients = await requireEncryptRecipients();
+  const recipients = await resolveEncryptRecipientsForHistory(options.historyId);
   const encName = ageEncryptedFileName(options.archiveName);
   const encPath = path.join(path.dirname(options.localPath), encName);
   const encrypted = await encryptLocalFile(options.localPath, recipients, encPath, {
@@ -77,6 +79,8 @@ export async function packLocalPathArchive(options: {
   excludePatterns?: string[];
   /** Hash the tarball before encryption (unchanged-upload detection). */
   hashSource?: boolean;
+  /** Run history row whose snapshot records the recipients actually used. */
+  historyId?: string | null;
   signal?: AbortSignal;
 }): Promise<{
   localPath: string;
@@ -134,6 +138,7 @@ export async function packLocalPathArchive(options: {
       localPath: tarPath,
       archiveName: tarName,
       signal: options.signal,
+      historyId: options.historyId,
       knownSourceSha256: inspection.sha256,
     });
     if (!encrypted.artifactSha256) {
