@@ -347,7 +347,8 @@ describe('runMaintenancePass - history pruning safety', () => {
 
     expect(result.deletedHistoryRows).toBe(total);
     expect(await remainingIds(database)).toEqual([]);
-  });
+    // 620 single inserts take more than the default 5 s on a slow disk.
+  }, 30_000);
 
   test('reads the two maintenance settings from the settings table', async () => {
     const { database } = await makeDb();
