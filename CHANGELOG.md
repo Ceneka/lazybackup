@@ -11,6 +11,8 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-30
+
 ### Added
 
 - **Only some folders** — a folder backup can now store just the folders you
@@ -32,12 +34,6 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 - **Browse files from the backup page** — opens the latest run that still has
   its files, without looking for it in History.
 
-### Changed
-
-- **Deduplicate storage help** — now says that you can still browse, download
-  and restore single files in LazyBackup, and that only the destination disk
-  shows data blocks instead of your folders.
-
 ### Fixed
 
 - **Exclude patterns with `+`** — a deduplicated backup from a server failed
@@ -48,6 +44,12 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
   be opened.
 - **Browse files without `DATABASE_URL`** — the file list stayed at "Indexing
   archive…" forever on an instance that runs on the default database location.
+
+### Changed
+
+- **Deduplicate storage help** — now says that you can still browse, download
+  and restore single files in LazyBackup, and that only the destination disk
+  shows data blocks instead of your folders.
 
 ## [0.11.1] - 2026-12-29
 
@@ -1397,7 +1399,7 @@ optional `remote_exec`.
    ignored) and opens a GitHub Release from that changelog section. Landing
    `/changelog` syncs on the next landing build.
 
-[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/Ceneka/lazybackup/compare/v0.12.0...HEAD
 [0.2.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.0
 [0.2.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.1
 [0.2.2]: https://github.com/Ceneka/lazybackup/releases/tag/v0.2.2
@@ -1424,3 +1426,4 @@ optional `remote_exec`.
 [0.10.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.10.0
 [0.11.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.11.0
 [0.11.1]: https://github.com/Ceneka/lazybackup/releases/tag/v0.11.1
+[0.12.0]: https://github.com/Ceneka/lazybackup/releases/tag/v0.12.0

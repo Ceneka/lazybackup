@@ -26,23 +26,22 @@ export type ReleaseHighlights = {
 };
 
 export const lazybackupHighlights: ReleaseHighlights = {
-  version: "0.11.1",
-  label: "safer shared destinations",
+  version: "0.12.0",
+  label: "see your last 30 runs at a glance",
   items: [
-    "Backups never delete each other's versions",
-    "Retention survives timezone changes",
-    "Git restores replace the mirror whole",
-    "NixOS servers",
-    "Also on Docker Hub",
-    "Public end-to-end tests",
+    "Back up only the folders you choose",
+    "Last 30 runs as coloured bars",
+    "Group backups by source or destination",
+    "Compact list view",
+    "Warnings at the top of a run",
   ],
   summary:
-    "safer shared destinations, retention that survives timezone changes, Git restores that replace the mirror whole, and support for NixOS servers",
+    "backups of only the folders you choose, the last 30 runs of each backup at a glance, a backup list you can group, and clear notices for runs that finished with warnings",
   post: null,
 };
 
 export const lazybroHighlights: ReleaseHighlights = {
-  version: "0.11.1",
+  version: "0.12.0",
   label: "desktop app · back up your own folders",
   items: [
     "Desktop app with tray",
