@@ -73,6 +73,15 @@ import {
   guardEmptySource,
   type SourceSymlinkPolicy,
 } from '@/lib/backup/empty-source-guard';
+import {
+  composeSourceFilters,
+  hasIncludePathLines,
+  parseIncludePaths,
+} from '@/lib/backup/include-paths';
+import {
+  checkIncludePaths,
+  evaluateIncludePathsProbe,
+} from '@/lib/backup/include-paths-guard';
 import { materializeLocalArtifact, packLocalPathArchive } from '@/lib/backup/materialize';
 import { packGitMirror } from '@/lib/git/mirror';
 import { landGitMirrorDedup } from '@/lib/backup/git-dedup-source';
@@ -363,6 +372,8 @@ export type BackupConfigWithEndpoints = {
   destinationPath: string;
   schedule: string;
   excludePatterns?: string | null;
+  /** Only these paths under the source, one per line (path local/server). */
+  includePaths?: string | null;
   preBackupCommands?: string | null;
   /** Runs after a successful run; a failing hook never fails the backup. */
   postBackupCommands?: string | null;
@@ -1690,9 +1701,21 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     const destinationKind: 'local' | 'server' | 's3' | 'peer' =
       config.destinationKind || 'local';
     const sourceType = config.sourceType || 'path';
-    const excludePatterns = config.excludePatterns
+    const includePathsSupported =
+      sourceType === 'path' && (sourceKind === 'local' || sourceKind === 'server');
+    let includePaths: string[] = [];
+    if (hasIncludePathLines(config.includePaths)) {
+      if (!includePathsSupported) {
+        throw new Error(
+          'Selecting only some folders (includePaths) is only supported for folder backups from this host or a server'
+        );
+      }
+      includePaths = parseIncludePaths(config.includePaths, config.sourcePath);
+    }
+    const userExcludePatterns = config.excludePatterns
       ? config.excludePatterns.split('\n').filter(Boolean)
       : [];
+    const excludePatterns = composeSourceFilters(includePaths, userExcludePatterns);
     const timestamp = formatVersionTimestamp(new Date(), await getAppTimezone());
     // Optional per-backup cap (KiB/s). Restores never pass it, so they stay
     // unlimited; backups apply it to every network leg below.
@@ -1913,6 +1936,38 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       addOverlapExclude(excludePatterns, overlap.exclude);
       overlapLog = overlapExcludeLog(config.destinationPath, overlap.exclude);
       liveLog(overlapLog);
+    }
+
+    // After the pre-backup commands (they may mount the source), before anything
+    // touches the destination: every selected include path must exist. Missing
+    // paths fail (or only warn with allowEmptySource); an inconclusive probe
+    // warns and lets the transfer decide.
+    if (includePaths.length > 0) {
+      const includeResult = await checkIncludePaths({
+        sourceKind,
+        sourcePath: config.sourcePath,
+        includePaths,
+        remoteExec:
+          sourceKind === 'server'
+            ? async (command, stdin) => {
+                sourceSsh ??= await connectToServer(
+                  normalizeServer(config.server!),
+                  sshConnectOptions
+                );
+                return sourceSsh.execCommand(command, { signal, stdin });
+              }
+            : undefined,
+      });
+      signal.throwIfAborted();
+      const verdict = evaluateIncludePathsProbe(includeResult, {
+        allowEmptySource: Boolean(config.allowEmptySource),
+      });
+      if (verdict.error) throw new Error(verdict.error);
+      if (verdict.warning) {
+        const line = `WARNING: ${verdict.warning}`;
+        liveLog(line);
+        diskSpaceLog = [diskSpaceLog, line].filter(Boolean).join('\n');
+      }
     }
 
     // After the pre-backup commands (they may mount the source), before anything
@@ -4169,6 +4224,9 @@ async function executeLinkedCopyWithSignal(
       postBackupCommands: null,
       onFailureCommands: null,
       excludePatterns: olderParentRuns.patterns.length > 0 ? olderParentRuns.patterns.join('\n') : null,
+      // The copy re-lands the parent's destination tree; never re-apply the
+      // parent's source selection to it.
+      includePaths: null,
       deleteExtraneous: false,
       linkedCopy: linkInfo,
     };

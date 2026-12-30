@@ -987,6 +987,76 @@ describe('backupConfigSchema null round-trip', () => {
 });
 
 
+describe('includePaths', () => {
+  const base = {
+    name: 'x',
+    sourceKind: 'local',
+    sourceType: 'path',
+    sourcePath: '/srv/volumes',
+    destinationPath: '/backups/x',
+    schedule: '0 0 * * *',
+  };
+
+  test('normalizes and stores selected paths for local/server path backups', () => {
+    const parsed = backupConfigSchema.parse({
+      ...base,
+      includePaths: './public/\n/srv/volumes/a/b/\n\npublic/sub',
+    });
+    expect(parsed.includePaths).toBe('public\na/b');
+    expect(backupConfigSchema.parse({ ...base, includePaths: '  \n' }).includePaths).toBeNull();
+    expect(
+      backupConfigSchema.parse({
+        ...base,
+        sourceKind: 'server',
+        serverId: 'srv1',
+        includePaths: 'public',
+      }).includePaths
+    ).toBe('public');
+  });
+
+  test('rejects invalid paths on includePaths', () => {
+    for (const includePaths of ['/etc/passwd', '../x', 'a/../b', '.', '/srv/volumes']) {
+      const result = backupConfigSchema.safeParse({ ...base, includePaths });
+      expect(result.success, includePaths).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues.some((issue) => issue.path[0] === 'includePaths')).toBe(
+          true
+        );
+      }
+    }
+  });
+
+  test('rejects non-empty includePaths for S3 sources and clears it elsewhere/copies', () => {
+    const s3 = backupConfigSchema.safeParse({
+      ...base,
+      sourceKind: 's3',
+      sourceS3ProfileId: 's3p1',
+      includePaths: 'public',
+    });
+    expect(s3.success).toBe(false);
+    if (!s3.success) {
+      expect(s3.error.issues[0]?.message).toContain('not supported for S3 sources');
+    }
+    expect(
+      backupConfigSchema.parse({ ...base, sourceType: 'docker_volume', sourcePath: 'vol', includePaths: 'public' })
+        .includePaths
+    ).toBeNull();
+    expect(
+      backupConfigSchema.parse({
+        ...base,
+        sourceType: 'git_repo',
+        sourceKind: 'git',
+        sourceGitRepoId: 'repo1',
+        includePaths: 'public',
+      }).includePaths
+    ).toBeNull();
+    expect(
+      backupConfigSchema.parse({ ...base, copyOfConfigId: 'parent', includePaths: 'public' })
+        .includePaths
+    ).toBeNull();
+  });
+});
+
 describe('allowEmptySource', () => {
   const base = {
     name: 'x',

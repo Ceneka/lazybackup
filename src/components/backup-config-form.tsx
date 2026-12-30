@@ -135,6 +135,7 @@ type EndpointPanelProps = {
   onSourceTypeChange: (type: BackupFormData["sourceType"]) => void
   path: string
   onPathChange: (path: string) => void
+  pathExtra?: ReactNode
   volumesQuery: DockerListQuery
   fieldErrors: Record<string, string>
   idPrefix: "from" | "to"
@@ -312,6 +313,7 @@ function EndpointPanel({
   onSourceTypeChange,
   path,
   onPathChange,
+  pathExtra,
   volumesQuery,
   fieldErrors,
   idPrefix,
@@ -662,9 +664,57 @@ function EndpointPanel({
             aria-invalid={Boolean(fieldErrors[pathField])}
           />
           <FieldError message={fieldErrors[pathField]} />
+          {pathExtra}
         </div>
       ) : null}
     </fieldset>
+  )
+}
+
+function SourceIncludePathsField({
+  value,
+  onChange,
+  error,
+}: {
+  value: string
+  onChange: (value: string) => void
+  error?: string
+}) {
+  const [open, setOpen] = useState(() => Boolean(value.trim()))
+  const expanded = open || Boolean(value) || Boolean(error)
+  if (!expanded) {
+    return (
+      <div className="pt-0.5">
+        <button
+          type="button"
+          className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
+          onClick={() => setOpen(true)}
+        >
+          Only some folders…
+        </button>
+      </div>
+    )
+  }
+  return (
+    <div className="space-y-1.5 pt-1">
+      <label htmlFor="includePaths" className={labelClass}>
+        Only these folders
+      </label>
+      <textarea
+        id="includePaths"
+        className={textareaClassName}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        rows={2}
+        placeholder={"uploads\npublic"}
+        spellCheck={false}
+        aria-invalid={Boolean(error)}
+      />
+      <p className="text-xs text-muted-foreground">
+        One per line, relative to the source folder. Everything else in it is skipped.
+      </p>
+      <FieldError message={error} />
+    </div>
   )
 }
 
@@ -684,6 +734,7 @@ export function backupToFormData(backup: Backup): BackupFormData {
     destinationPath: backup.destinationPath,
     schedule: backup.schedule,
     excludePatterns: backup.excludePatterns || "",
+    includePaths: backup.includePaths || "",
     preBackupCommands: backup.preBackupCommands || "",
     postBackupCommands: backup.postBackupCommands || "",
     onFailureCommands: backup.onFailureCommands || "",
@@ -1283,6 +1334,8 @@ export function BackupConfigForm({
         return "db-port"
       case "excludePatterns":
         return "excludePatterns"
+      case "includePaths":
+        return "includePaths"
       case "preBackupCommands":
         return "preBackupCommands"
       case "postBackupCommands":
@@ -1348,6 +1401,7 @@ export function BackupConfigForm({
       dbUser: "Database user",
       dbPort: "Database port",
       excludePatterns: "Exclude patterns",
+      includePaths: "Only these folders",
       preBackupCommands: "Pre-backup commands",
       postBackupCommands: "Post-backup commands",
       onFailureCommands: "On-failure commands",
@@ -1398,6 +1452,7 @@ export function BackupConfigForm({
         next.serverId = nextKind === "server" ? prev.serverId : ""
         next.sourceS3ProfileId = nextKind === "s3" ? prev.sourceS3ProfileId : ""
         next.sourceGitRepoId = nextKind === "git" ? prev.sourceGitRepoId : ""
+        if (nextKind !== "local" && nextKind !== "server") next.includePaths = ""
         if (nextKind === "s3") {
           next.sourceType = "path"
           next.sourcePath = normalizePrefixPath(
@@ -1533,6 +1588,7 @@ export function BackupConfigForm({
         }
         if (nextType !== "path") {
           next.deleteExtraneous = false
+          next.includePaths = ""
         }
       }
       if (key === "dbEngine" && value === "sqlite") {
@@ -1967,6 +2023,16 @@ export function BackupConfigForm({
               onSourceTypeChange={(type) => updateField("sourceType", type)}
               path={formData.sourcePath}
               onPathChange={(p) => updateField("sourcePath", p)}
+              pathExtra={
+                formData.sourceType === "path" &&
+                (formData.sourceKind === "local" || formData.sourceKind === "server") ? (
+                  <SourceIncludePathsField
+                    value={formData.includePaths}
+                    onChange={(value) => updateField("includePaths", value)}
+                    error={fieldError("includePaths")}
+                  />
+                ) : undefined
+              }
               volumesQuery={activeVolumesQuery}
               fieldErrors={apiFieldErrors}
               idPrefix="from"
@@ -2875,9 +2941,9 @@ export function BackupConfigForm({
                 ) : (
                   <>
                     Stores only the blocks that changed between runs in{" "}
-                    <code>.lazybackup-chunks/</code>. Folder backups become a single{" "}
-                    <code>.tar.gz</code> archive, not a browsable mirror at the
-                    destination.
+                    <code>.lazybackup-chunks/</code>. You can still open, download and
+                    restore single files here with <strong>Browse files</strong>, but
+                    on the destination disk you will see data blocks, not your folders.
                   </>
                 )}
               </span>
@@ -2888,8 +2954,8 @@ export function BackupConfigForm({
               formData.destinationKind === "server") && (
               <p className="pl-6.5 text-xs text-muted-foreground">
                 For folders on local or SSH destinations the standard mirror
-                (hard-linked versions) is usually better: browsable and
-                deduplicated per file.
+                (hard-linked versions) is usually better: your folders stay as
+                normal files on the disk, and unchanged files are stored once.
               </p>
             )}
         </div>
@@ -3469,6 +3535,7 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     destinationPath: "",
     schedule: "0 2 * * *",
     excludePatterns: "",
+    includePaths: "",
     preBackupCommands: "",
     postBackupCommands: "",
     onFailureCommands: "",

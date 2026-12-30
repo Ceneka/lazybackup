@@ -247,6 +247,16 @@ describe('restoreBlockedReason', () => {
         artifactRemoved: true,
       })
     ).toBe('artifact removed by retention');
+    expect(
+      restoreBlockedReason({
+        status: 'success',
+        sourceType: 'path',
+        destinationKind: 'local',
+        artifactPath: '/backups/x',
+        artifactRemoved: true,
+        artifactRemovedReason: 'Replaced by a newer run',
+      })
+    ).toBe('This backup is no longer available: Replaced by a newer run');
   });
 });
 

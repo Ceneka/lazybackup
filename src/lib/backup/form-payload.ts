@@ -36,6 +36,7 @@ export type BackupFormData = {
   destinationPath: string
   schedule: string
   excludePatterns: string
+  includePaths: string
   preBackupCommands: string
   postBackupCommands: string
   onFailureCommands: string
@@ -80,6 +81,7 @@ export type BackupFormData = {
 
 export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string | null) {
   const excludePatterns = data.excludePatterns.trim()
+  const includePaths = data.includePaths.trim()
   const preBackupCommands = data.preBackupCommands.trim()
   const postBackupCommands = data.postBackupCommands.trim()
   const onFailureCommands = data.onFailureCommands.trim()
@@ -107,6 +109,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       destinationPath: data.destinationPath,
       schedule: LINKED_COPY_SCHEDULE,
       excludePatterns: null,
+      includePaths: null,
       preBackupCommands: null,
       postBackupCommands: null,
       onFailureCommands: null,
@@ -174,6 +177,11 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
         : data.sourceType === "database"
           ? undefined
           : excludePatterns || null,
+    includePaths:
+      data.sourceType === "path" &&
+      (data.sourceKind === "local" || data.sourceKind === "server")
+        ? includePaths || null
+        : null,
     preBackupCommands:
       data.sourceType === "lazybackup_instance"
         ? null

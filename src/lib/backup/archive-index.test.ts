@@ -474,3 +474,17 @@ describe('multi-GB offsets', () => {
     );
   });
 });
+
+test('an instance without a data dir keeps its index in one temp folder', () => {
+  const previous = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
+  try {
+    const first = resolveArchiveIndexPath('hist-tmp');
+    expect(first).toStartWith(path.join(os.tmpdir(), 'lazybackup-archive-index-'));
+    // The next poll has to find what the build wrote.
+    expect(resolveArchiveIndexPath('hist-tmp')).toBe(first);
+    expect(resolveArchiveIndexPath('hist-tmp', { root: null })).toBeNull();
+  } finally {
+    if (previous !== undefined) process.env.DATABASE_URL = previous;
+  }
+});

@@ -22,6 +22,7 @@ function makeExisting(overrides: Partial<BackupConfigRow> = {}): BackupConfigRow
     destinationPath: '/backups/test',
     schedule: '0 0 * * *',
     excludePatterns: '*.log',
+    includePaths: null,
     preBackupCommands: 'echo before',
     postBackupCommands: 'echo after',
     onFailureCommands: 'echo failed',
@@ -138,6 +139,23 @@ describe('buildBackupConfigUpdate explicit fields', () => {
     expect(patch.retentionMaxAge).toBeNull();
     expect(patch.retentionMaxAgeUnit).toBeNull();
     expect(patch.retentionMinKeep).toBeNull();
+  });
+
+  test('includePaths merges, normalizes, clears and is cleared on source type switch', () => {
+    const existing = makeExisting({ includePaths: 'public' });
+    expect(update(existing, { name: 'Renamed' }).update).not.toHaveProperty('includePaths');
+    expect(update(existing, { includePaths: null }).update.includePaths).toBeNull();
+    expect(update(existing, { includePaths: '/var/www/a//b/' }).update.includePaths).toBe('a/b');
+    expect(
+      update(existing, { sourceType: 'docker_volume', sourcePath: 'vol' }).update.includePaths
+    ).toBeNull();
+    expect(
+      update(existing, { sourceKind: 's3', sourceS3ProfileId: 's3p1', includePaths: null }).update
+        .includePaths
+    ).toBeNull();
+    expect(() =>
+      update(existing, { sourceKind: 's3', sourceS3ProfileId: 's3p1' })
+    ).toThrow();
   });
 
   test('bandwidth limit merges like other nullable numbers', () => {

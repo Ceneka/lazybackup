@@ -1,4 +1,5 @@
 import { db as appDb } from '@/lib/db';
+import { backfillRunWarnings } from '@/lib/db/backfill-run-warnings';
 import { applySqliteRuntimePragmas, type SqlRunner } from '@/lib/db/pragmas';
 import {
   maybeSnapshotBeforeMigration,
@@ -935,9 +936,16 @@ export async function runMigration(
         sql`ALTER TABLE backup_configs ADD COLUMN allow_empty_source INTEGER NOT NULL DEFAULT 0`
       );
     }
+    const includePathsInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    if (!includePathsInfo.rows.some((row: any) => row.name === 'include_paths')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN include_paths TEXT`);
+    }
     const sourceFilesInfo = await db.run(sql`PRAGMA table_info(backup_history)`);
     if (!sourceFilesInfo.rows.some((row: any) => row.name === 'source_has_files')) {
       await db.run(sql`ALTER TABLE backup_history ADD COLUMN source_has_files INTEGER`);
+    }
+    if (!sourceFilesInfo.rows.some((row: any) => row.name === 'has_warnings')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN has_warnings INTEGER`);
     }
 
     // Bro Space verify checks: the friend confirms/reads each live object from
@@ -971,6 +979,8 @@ export async function runMigration(
     `);
 
     await scrubDumpDataFromLogs(run);
+    // After the scrub: dump data is not a log line.
+    await backfillRunWarnings(run);
 
     // Record the version that completed this migration pass. A failed or
     // interrupted migration keeps the old marker, so the next boot snapshots

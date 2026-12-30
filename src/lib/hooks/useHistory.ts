@@ -1,5 +1,9 @@
 import { ApiError, readApiError } from "@/lib/api/client-error"
 import type { ArtifactDamage } from "@/lib/backup/artifact-damage"
+import {
+  canRestoreBackup,
+  restoreEligibilityFromHistory,
+} from "@/lib/backup/restore-eligibility"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
@@ -58,6 +62,8 @@ export type BackupHistory = {
   recoveredByHistoryId?: string | null
   /** Stored deduplicated data of this run is damaged (set by Verify/Repair). */
   artifactDamage?: ArtifactDamage | null
+  /** Successful run whose log holds something to look at. */
+  hasWarnings?: boolean | null
   /** Contract C5 — restore defaults captured from the run itself. */
   restoreDefaults?: {
     targetPath: string | null
@@ -149,6 +155,37 @@ export function useHistoryList(
       return active ? 15_000 : false
     },
   })
+}
+
+/**
+ * Newest successful run of a backup whose files are still stored. Later runs
+ * replace the files of earlier ones when the backup keeps no versions.
+ */
+export function useLatestAvailableRun(configId: string | null | undefined) {
+  const query = useQuery({
+    // Under ["history"], so run and delete events refresh it.
+    queryKey: ["history", "latestAvailable", configId],
+    queryFn: async () => {
+      const params = new URLSearchParams({
+        configId: configId!,
+        status: "success",
+        limit: "10",
+      })
+      const res = await fetch(`/api/history?${params.toString()}`)
+      if (!res.ok) {
+        const { message } = await readApiError(res)
+        throw new Error(message)
+      }
+      const data = (await res.json()) as { history?: BackupHistory[] }
+      return (
+        data.history?.find((run) =>
+          canRestoreBackup(restoreEligibilityFromHistory(run))
+        ) ?? null
+      )
+    },
+    enabled: Boolean(configId),
+  })
+  return query.data ?? null
 }
 
 // Get a single history entry by ID

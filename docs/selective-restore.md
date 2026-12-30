@@ -1,7 +1,8 @@
 # Browse files and selective restore
 
 History → open a successful **path** or **Docker volume** run → **Browse files**
-lets you inspect the backup without restoring it: navigate folders, search,
+(or **Browse files** on the backup page, which opens the latest run whose files
+are still stored) lets you inspect the backup without restoring it: navigate folders, search,
 download individual files (or a tar.gz of a selection) and restore only the
 selected files/folders. Database dumps, Git mirrors and LazyBackup instance
 archives are not browsable this way (download the archive or use the normal

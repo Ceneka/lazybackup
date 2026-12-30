@@ -5,6 +5,7 @@ import {
   formatPreBackupCommandLog,
   LOG_SECTION,
 } from '@/lib/backup/log-format';
+import { hasRunWarnings } from '@/lib/backup/run-warnings';
 import { resolveLocalBackupPath } from '@/lib/backup/destination';
 import { buildRestoreSnapshot } from '@/lib/backup/restore-snapshot';
 import { generateAgeKeyPair } from '@/lib/crypto/age';
@@ -1349,6 +1350,8 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
     transferredSize?: number;
     errorMessage?: string;
     withPreBackup?: boolean;
+    /** Appended to the log of a successful run. */
+    warning?: string;
     withRetention?: boolean;
     artifactPath?: string | null;
     artifactSize?: number | null;
@@ -1525,6 +1528,10 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
         errorMessage,
         withPreBackup: job.withPreBackup,
         withRetention: job.withRetention,
+        warning:
+          job.configId === backupIds.wordpress && (day === 4 || day === 17)
+            ? 'WARNING: 2 file(s) vanished from the source while the backup was reading it (not in this backup, or kept there as last copied):\n- wp-content/cache/page-81f2.html\n- wp-content/cache/page-c07a.html'
+            : undefined,
         artifactPath: status === 'success' ? artifactFor(job.kind, start) : null,
         ...(gitDedup
           ? {
@@ -1885,6 +1892,8 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       );
     }
 
+    if (row.warning && row.status === 'success') logOutput = `${logOutput}\n${row.warning}`;
+
     return {
       id,
       configId: row.configId,
@@ -1896,6 +1905,7 @@ export async function seedDemoData(): Promise<SeedDemoResult> {
       transferredSize: row.transferredSize ?? null,
       errorMessage: row.errorMessage ?? null,
       logOutput,
+      hasWarnings: row.status === 'success' ? hasRunWarnings(logOutput) : null,
       artifactPath: row.artifactPath ?? null,
       artifactSize: row.artifactSize ?? null,
       configSnapshot: row.configSnapshot ?? null,

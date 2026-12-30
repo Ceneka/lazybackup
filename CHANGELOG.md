@@ -11,6 +11,44 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Added
+
+- **Only some folders** — a folder backup can now store just the folders you
+  choose. Under the source, open **Only some folders…** and write one per line,
+  for example `files` and `public`; everything else is skipped, so there is no
+  need to exclude each neighbour. If one of them is missing, the run fails and
+  alerts before it touches the destination.
+- **Group the backup list** — the Backups page can group by source or by
+  destination and show compact rows instead of cards. Groups fold, and their
+  title still shows failed, running and overdue backups. Your browser remembers
+  the choice; nothing changes until you pick one.
+- **Run history at a glance** — every backup in the list shows one bar for each
+  of its last 30 runs: green for success, amber for success with warnings,
+  cancelled or fixed by a retry, red for failed, and blue for running or waiting
+  for a friend. Click a bar to open that run.
+- **Backups that finished with warnings** — the run page now shows them at the
+  top, for example files that changed while they were read or a cleanup that
+  failed. Runs already in History are marked too.
+- **Browse files from the backup page** — opens the latest run that still has
+  its files, without looking for it in History.
+
+### Changed
+
+- **Deduplicate storage help** — now says that you can still browse, download
+  and restore single files in LazyBackup, and that only the destination disk
+  shows data blocks instead of your folders.
+
+### Fixed
+
+- **Exclude patterns with `+`** — a deduplicated backup from a server failed
+  when a skipped folder could not be read by the backup user, because the
+  listing still entered it. Skipped folders are no longer read.
+- **Runs replaced by a newer one** — the run page said "artifact removed by
+  retention". It now gives the real reason and links to the latest run that can
+  be opened.
+- **Browse files without `DATABASE_URL`** — the file list stayed at "Indexing
+  archive…" forever on an instance that runs on the default database location.
+
 ## [0.11.1] - 2026-12-29
 
 ### Added

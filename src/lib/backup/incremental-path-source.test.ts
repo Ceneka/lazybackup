@@ -14,6 +14,7 @@ import {
   type ServerCommandRunner,
 } from './incremental-path-source';
 import type { PathSourceEntry } from './incremental-path-source';
+import { createExcludeMatcher } from './exclude-patterns';
 import { buildTarHeaderBlocks } from '@/lib/dedup/tar-writer';
 import { parseTarHeaderBlock } from '@/lib/dedup/tar-reader';
 
@@ -495,6 +496,48 @@ describe('server path source adapter', () => {
     expect(expr.match(/-path '\.\//g)?.length).toBe(2);
     expect(expr).toContain('-type d');
     expect(expr).toContain('-prune');
+  });
+
+  test('find pruning agrees with the matcher, also after + rules', async () => {
+    const root = await tempDir();
+    const files = [
+      'files/a', 'files/temp/b', 'files/sub/temp/c', 'public/css/d', 'public-bk/e',
+      'db/mysql/f', 'db/public/g', '.hidden/h', 'logs/i', 'top.txt', 'a/b/c/j', 'a/b/k', 'a/x/l',
+    ];
+    for (const file of files) {
+      await fs.mkdir(path.dirname(path.join(root, file)), { recursive: true });
+      await fs.writeFile(path.join(root, file), 'x');
+    }
+    const find = (patterns: string[]) => {
+      const command = `find . -mindepth 0${buildFindPruneExpression(patterns)} -printf '%P\\n'`;
+      const run = Bun.spawnSync(['sh', '-c', command], {
+        cwd: root,
+        env: { ...process.env, LC_ALL: 'C' },
+      });
+      expect(run.stderr.toString()).toBe('');
+      return run.stdout.toString().split('\n').filter(Boolean).sort();
+    };
+    const everything = find([]);
+    const isDir = (rel: string) => everything.some((other) => other.startsWith(`${rel}/`));
+    const cases: Array<{ patterns: string[]; notRead: string[] }> = [
+      { patterns: ['+ /files/', '+ /public/', '/*'], notRead: ['db/mysql', '.hidden/h', 'public-bk/e'] },
+      { patterns: ['+ /files', '+ /public', '/*', 'temp/'], notRead: ['db/mysql', 'files/temp/b'] },
+      { patterns: ['+ /a/', '+ /a/b', '/a/*', '/*'], notRead: ['a/x/l', 'files/a'] },
+      { patterns: ['temp/', '+ /files/', '/*'], notRead: ['files/temp/b', 'db/mysql'] },
+      { patterns: ['+ public', 'db/'], notRead: ['db/mysql'] },
+      { patterns: ['+ db/public', '/*'], notRead: [] },
+      { patterns: ['+ /files/**', '/*'], notRead: [] },
+      { patterns: ['/publi?*'], notRead: ['public/css', 'public-bk/e'] },
+      { patterns: ['/a/*/c'], notRead: [] },
+      { patterns: ['/logs/', '!', '/db/'], notRead: ['db/mysql'] },
+    ];
+    for (const { patterns, notRead } of cases) {
+      const excluded = createExcludeMatcher(patterns);
+      const keep = (list: string[]) => list.filter((rel) => !excluded(rel, isDir(rel)));
+      const pruned = find(patterns);
+      expect({ patterns, kept: keep(pruned) }).toEqual({ patterns, kept: keep(everything) });
+      for (const rel of notRead) expect(pruned).not.toContain(rel);
+    }
   });
 
   test('parses NUL-separated find listing with newlines, symlinks, nlink, sorting and excludes', async () => {

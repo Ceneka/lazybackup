@@ -200,7 +200,8 @@ export function restoreBlockedReason(
     return 'This run has no stored artifact path.';
   }
   if (input.artifactRemoved) {
-    return 'artifact removed by retention';
+    const reason = input.artifactRemovedReason?.trim();
+    return reason ? `This backup is no longer available: ${reason}` : 'artifact removed by retention';
   }
   return null;
 }

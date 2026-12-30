@@ -71,12 +71,12 @@ export const backupOperations: ApiOperation[] = [
     tag: 'Backups',
     summary: 'List backup configurations',
     description:
-      'All From→To configs with endpoints, latest run, next scheduled run, overdue flag, validation result and linked copy summaries. Secrets are redacted. `overdue` is true when no run succeeded since the schedule expected one (2 h grace), or when the current run has been going for longer than the schedule interval plus 2 h and at least 24 h. A `running` `latestRun` also has `live`: the run is executing in this process now.',
+      'All From→To configs with endpoints, latest run, next scheduled run, overdue flag, validation result and linked copy summaries. Secrets are redacted. `overdue` is true when no run succeeded since the schedule expected one (2 h grace), or when the current run has been going for longer than the schedule interval plus 2 h and at least 24 h. A `running` `latestRun` also has `live`: the run is executing in this process now. `recentRuns` holds the last 30 runs, newest first, as `{ id, outcome, startTime }`; `outcome` is `success`, `warning` (stored, but the log holds something to look at), `failed`, `damaged` (a check found damaged stored data), `recovered` (failed, then a retry worked), `cancelled`, `running` or `waiting` (not yet received by the Bro Space friend).',
     access: 'read',
     responses: {
       200: {
         description:
-          'Array of backup configs plus `scheduleLabel`, `timezone`, `nextRun`, `nextRunFormatted`, `latestRun`, `overdue`, `parentName`, `copies`, `lastValidation`',
+          'Array of backup configs plus `scheduleLabel`, `timezone`, `nextRun`, `nextRunFormatted`, `latestRun`, `recentRuns`, `overdue`, `parentName`, `copies`, `lastValidation`',
         example: [
           {
             id: 'cfg_1',
@@ -101,6 +101,9 @@ export const backupOperations: ApiOperation[] = [
               startTime: '2026-01-01T02:00:00.000Z',
               endTime: '2026-01-01T02:00:12.000Z',
             },
+            recentRuns: [
+              { id: 'hist_1', outcome: 'success', startTime: '2026-01-01T02:00:00.000Z' },
+            ],
             overdue: false,
             copies: [],
           },
@@ -517,7 +520,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'History',
     summary: 'List backup history',
     description:
-      'Newest runs first without `logOutput`, with delivery state, retry lifecycle and artifact damage. `running` rows have `live`: the run is executing in this process now. ' +
+      'Newest runs first without `logOutput`, with delivery state, retry lifecycle, artifact damage and `hasWarnings` (a successful run whose log holds a warning). `running` rows have `live`: the run is executing in this process now. ' +
       historyListQuerySchemaNote,
     access: 'read',
     query: historyListQuery,
@@ -561,7 +564,7 @@ export const backupOperations: ApiOperation[] = [
     responses: {
       200: {
         description:
-          'Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files to back up; null when unknown or not a path/volume run), retry fields and `backupConfig`',
+          'Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files to back up; null when unknown or not a path/volume run), `hasWarnings` (a successful run whose log holds a warning; null on failed or running rows), retry fields and `backupConfig`',
         example: {
           id: 'hist_1',
           configId: 'cfg_1',
@@ -572,6 +575,7 @@ export const backupOperations: ApiOperation[] = [
           logOutput: 'Path backup completed successfully',
           artifactDamage: null,
           sourceHasFiles: true,
+          hasWarnings: false,
           deliveryState: 'local',
           deliveryError: null,
           deliveryProgress: null,

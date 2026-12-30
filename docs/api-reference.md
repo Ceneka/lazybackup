@@ -952,7 +952,7 @@ curl -sS -X POST "$LB_URL/api/recovery" \
 
 ### `GET /api/backups` — List backup configurations
 
-All From→To configs with endpoints, latest run, next scheduled run, overdue flag, validation result and linked copy summaries. Secrets are redacted. `overdue` is true when no run succeeded since the schedule expected one (2 h grace), or when the current run has been going for longer than the schedule interval plus 2 h and at least 24 h. A `running` `latestRun` also has `live`: the run is executing in this process now.
+All From→To configs with endpoints, latest run, next scheduled run, overdue flag, validation result and linked copy summaries. Secrets are redacted. `overdue` is true when no run succeeded since the schedule expected one (2 h grace), or when the current run has been going for longer than the schedule interval plus 2 h and at least 24 h. A `running` `latestRun` also has `live`: the run is executing in this process now. `recentRuns` holds the last 30 runs, newest first, as `{ id, outcome, startTime }`; `outcome` is `success`, `warning` (stored, but the log holds something to look at), `failed`, `damaged` (a check found damaged stored data), `recovered` (failed, then a retry worked), `cancelled`, `running` or `waiting` (not yet received by the Bro Space friend).
 
 **Access:** `read` · **MCP:** `list_backups`
 
@@ -965,7 +965,7 @@ curl -sS "$LB_URL/api/backups" \
 
 **Responses**
 
-- **200** — Array of backup configs plus `scheduleLabel`, `timezone`, `nextRun`, `nextRunFormatted`, `latestRun`, `overdue`, `parentName`, `copies`, `lastValidation`
+- **200** — Array of backup configs plus `scheduleLabel`, `timezone`, `nextRun`, `nextRunFormatted`, `latestRun`, `recentRuns`, `overdue`, `parentName`, `copies`, `lastValidation`
 - **401** — Missing or invalid credentials
 
 Example response (200):
@@ -995,6 +995,13 @@ Example response (200):
       "startTime": "2026-01-01T02:00:00.000Z",
       "endTime": "2026-01-01T02:00:12.000Z"
     },
+    "recentRuns": [
+      {
+        "id": "hist_1",
+        "outcome": "success",
+        "startTime": "2026-01-01T02:00:00.000Z"
+      }
+    ],
     "overdue": false,
     "copies": []
   }
@@ -1025,6 +1032,7 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `destinationPath` | string | yes | Folder or prefix; must not be used by another backup. Local paths must be under `BACKUP_STORAGE_PATH` |
 | `schedule` | string | no | 5-field cron in the app timezone; required unless `copyOfConfigId` is set |
 | `excludePatterns` | string \| null | no | rsync-style patterns, one per line; `path` sources only |
+| `includePaths` | string \| null | no | Only these paths under the source folder, one per line (relative, literal names, max 200). Folder `path` backups from this host or a server only; not S3 |
 | `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
 | `onFailureCommands` | string \| null | no | Shell commands run when a run fails. Tokens need `remote_exec` |
@@ -1250,6 +1258,7 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `destinationPath` | string | no | Folder or prefix; must not be used by another backup. Local paths must be under `BACKUP_STORAGE_PATH` |
 | `schedule` | string | no | 5-field cron in the app timezone; required unless `copyOfConfigId` is set |
 | `excludePatterns` | string \| null | no | rsync-style patterns, one per line; `path` sources only |
+| `includePaths` | string \| null | no | Only these paths under the source folder, one per line (relative, literal names, max 200). Folder `path` backups from this host or a server only; not S3 |
 | `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
 | `onFailureCommands` | string \| null | no | Shell commands run when a run fails. Tokens need `remote_exec` |
@@ -1716,7 +1725,7 @@ curl -sS -X POST "$LB_URL/api/verifications/<id>/cancel" \
 
 ### `GET /api/history` — List backup history
 
-Newest runs first without `logOutput`, with delivery state, retry lifecycle and artifact damage. `running` rows have `live`: the run is executing in this process now. Query parameters are parsed by hand; the schemas document their types and bounds.
+Newest runs first without `logOutput`, with delivery state, retry lifecycle, artifact damage and `hasWarnings` (a successful run whose log holds a warning). `running` rows have `live`: the run is executing in this process now. Query parameters are parsed by hand; the schemas document their types and bounds.
 
 **Access:** `read` · **MCP:** `list_history`
 
@@ -1828,7 +1837,7 @@ curl -sS "$LB_URL/api/history/<id>" \
 
 **Responses**
 
-- **200** — Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files to back up; null when unknown or not a path/volume run), retry fields and `backupConfig`
+- **200** — Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files to back up; null when unknown or not a path/volume run), `hasWarnings` (a successful run whose log holds a warning; null on failed or running rows), retry fields and `backupConfig`
 - **401** — Missing or invalid credentials
 - **404** — Backup history entry not found
 
@@ -1845,6 +1854,7 @@ Example response (200):
   "logOutput": "Path backup completed successfully",
   "artifactDamage": null,
   "sourceHasFiles": true,
+  "hasWarnings": false,
   "deliveryState": "local",
   "deliveryError": null,
   "deliveryProgress": null,

@@ -24,6 +24,7 @@ import { createHash, randomBytes } from 'crypto';
 import type { Dirent } from 'fs';
 import { createReadStream } from 'fs';
 import fs from 'fs/promises';
+import os from 'os';
 import path from 'path';
 import { createGunzip, gzipSync } from 'zlib';
 import { z } from 'zod';
@@ -123,10 +124,29 @@ function assertArchiveIndexHistoryId(historyId: string): string {
   return historyId;
 }
 
+type ArchiveIndexGlobal = typeof globalThis & { __lazybackupArchiveIndexTempRoot?: string };
+
+/**
+ * Cache root, or a private temp folder when the instance has no data dir
+ * (`DATABASE_URL` unset or not a file). An index has to live somewhere: without
+ * one, Browse files would build it again on every poll and never finish. The
+ * startup temp sweep removes folders of earlier processes.
+ */
+function archiveIndexRoot(options: RawSizesCacheOptions = {}): string | null {
+  const root = resolveArchiveIndexCacheRoot(options);
+  if (root || options.root === null) return root;
+  const g = globalThis as ArchiveIndexGlobal;
+  g.__lazybackupArchiveIndexTempRoot ??= path.join(
+    os.tmpdir(),
+    `lazybackup-archive-index-${randomBytes(8).toString('hex')}`
+  );
+  return g.__lazybackupArchiveIndexTempRoot;
+}
+
 export function resolveArchiveIndexDir(
   options: RawSizesCacheOptions = {}
 ): string | null {
-  const root = resolveArchiveIndexCacheRoot(options);
+  const root = archiveIndexRoot(options);
   return root ? path.join(root, 'indexes') : null;
 }
 
@@ -1055,7 +1075,7 @@ export async function removeArchiveIndex(
 export async function removeAllArchiveIndexes(
   options: RawSizesCacheOptions = {}
 ): Promise<number> {
-  const root = resolveArchiveIndexCacheRoot(options);
+  const root = archiveIndexRoot(options);
   if (!root) return 0;
   let removed = 0;
   const dirs = [path.join(root, 'indexes'), path.join(root, 'raws')];
@@ -1115,7 +1135,7 @@ export async function enforceArchiveIndexCacheCap(
     now?: Date;
   } = {}
 ): Promise<number> {
-  const root = resolveArchiveIndexCacheRoot(options);
+  const root = archiveIndexRoot(options);
   if (!root) return 0;
   const maxBytes = options.maxBytes ?? ARCHIVE_INDEX_CACHE_MAX_BYTES;
   const keep = new Set(options.keepPaths ?? []);
@@ -1150,7 +1170,7 @@ export async function sweepArchiveIndexCache(options: {
   now?: Date;
   maxBytes?: number;
 }): Promise<number> {
-  const root = resolveArchiveIndexCacheRoot({ root: options.cacheRoot });
+  const root = archiveIndexRoot({ root: options.cacheRoot });
   if (!root) return 0;
   const now = options.now ?? new Date();
   let removed = 0;

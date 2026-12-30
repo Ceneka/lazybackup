@@ -17,6 +17,7 @@ function makeFormData(overrides: Partial<BackupFormData> = {}): BackupFormData {
     destinationPath: '/tmp/dst',
     schedule: '0 2 * * *',
     excludePatterns: '',
+    includePaths: '',
     preBackupCommands: '',
     postBackupCommands: '',
     onFailureCommands: '',
@@ -222,6 +223,44 @@ describe('formDataToPayload excludePatterns', () => {
     expect(
       formDataToPayload(makeFormData({ sourceType: 'git_repo', excludePatterns: value }))
         .excludePatterns
+    ).toBeNull();
+  });
+});
+
+describe('formDataToPayload includePaths', () => {
+  test('empty becomes null so the PUT clears the stored value', () => {
+    const payload = formDataToPayload(makeFormData({ includePaths: '' }));
+    expect(payload.includePaths).toBeNull();
+    expect(JSON.stringify(payload)).toContain('"includePaths":null');
+    expect(formDataToPayload(makeFormData({ includePaths: '  \n ' })).includePaths).toBeNull();
+  });
+
+  test('trims surrounding whitespace and keeps inner newlines', () => {
+    const payload = formDataToPayload(
+      makeFormData({ includePaths: '  public\n./a/b/  ' })
+    );
+    expect(payload.includePaths).toBe('public\n./a/b/');
+  });
+
+  test('is null for S3, non-path source types and linked copies', () => {
+    const value = 'public';
+    expect(
+      formDataToPayload(
+        makeFormData({ sourceKind: 's3', sourceS3ProfileId: 's3p1', includePaths: value })
+      ).includePaths
+    ).toBeNull();
+    expect(
+      formDataToPayload(
+        makeFormData({ sourceType: 'database', includePaths: value })
+      ).includePaths
+    ).toBeNull();
+    expect(
+      formDataToPayload(
+        makeFormData({ sourceType: 'lazybackup_instance', includePaths: value })
+      ).includePaths
+    ).toBeNull();
+    expect(
+      formDataToPayload(makeFormData({ includePaths: value }), 'parent-1').includePaths
     ).toBeNull();
   });
 });

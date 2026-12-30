@@ -125,6 +125,7 @@ export const backupConfigs = sqliteTable('backup_configs', {
   destinationPath: text('destination_path').notNull(),
   schedule: text('schedule').notNull(), // Cron expression
   excludePatterns: text('exclude_patterns'), // one pattern per line
+  includePaths: text('include_paths'), // only these paths under the source, one per line
   preBackupCommands: text('pre_backup_commands'), // Commands to run before backup starts
   /** Commands to run after a successful run (never fail the backup) */
   postBackupCommands: text('post_backup_commands'),
@@ -291,6 +292,11 @@ export const backupHistory = sqliteTable('backup_history', {
    * types, legacy rows and when it could not be checked (empty-source guard).
    */
   sourceHasFiles: integer('source_has_files', { mode: 'boolean' }),
+  /**
+   * Successful runs: the log holds a line that needs attention
+   * (`lib/backup/run-warnings.ts`). Null on failed and running rows.
+   */
+  hasWarnings: integer('has_warnings', { mode: 'boolean' }),
 });
 
 /**

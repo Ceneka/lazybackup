@@ -68,6 +68,7 @@ function fakeExport() {
         destinationPath: '/backups/box/db',
         schedule: '0 2 * * *',
         excludePatterns: '["tmp"]',
+        includePaths: 'public\nprivate',
         bandwidthLimitKbps: 2048,
         enableEncryption: true,
         enableDedup: true,
@@ -157,6 +158,7 @@ describe('buildConfigExport', () => {
       bandwidthLimitKbps: 2048,
       enableDedup: true,
       preserveMetadata: true,
+      includePaths: 'public\nprivate',
       copyOfConfigId: null,
     })
   })
