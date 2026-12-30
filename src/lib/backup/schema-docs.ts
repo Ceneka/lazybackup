@@ -24,6 +24,8 @@ export const BACKUP_FIELD_DOCS = {
   schedule:
     '5-field cron in the app timezone; required unless `copyOfConfigId` is set',
   excludePatterns: 'rsync-style patterns, one per line; `path` sources only',
+  includePaths:
+    'Only these paths under the source folder, one per line (relative, literal names, max 200). Folder `path` backups from this host or a server only; not S3',
   preBackupCommands:
     'Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec`',
   postBackupCommands:

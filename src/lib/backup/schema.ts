@@ -19,6 +19,11 @@ import {
   preserveMetadataCombinationIssue,
 } from './preserve-metadata';
 import { describeFields } from './schema-docs';
+import {
+  hasIncludePathLines,
+  normalizeIncludePathsValue,
+  parseIncludePaths,
+} from './include-paths';
 import { z } from 'zod';
 
 /** Database name: alphanumeric start, then alnum / _ $ - */
@@ -73,6 +78,8 @@ const backupConfigFields = {
   // GET returns null for unset fields; the form sends null when a field is
   // cleared. null = clear explicitly, undefined = field omitted (keep stored).
   excludePatterns: z.string().nullable().optional(),
+  /** Only these paths under the source folder, one per line (path local/server). */
+  includePaths: z.string().nullable().optional(),
   preBackupCommands: z.string().nullable().optional(),
   /** Run after a successful run; a non-zero exit is logged, never fails the run. */
   postBackupCommands: z.string().nullable().optional(),
@@ -297,6 +304,31 @@ export const backupConfigSchema = backupConfigObjectSchema
           code: z.ZodIssueCode.custom,
           message: 'S3 sources only support filesystem path (object prefix) backups',
           path: ['sourceType'],
+        });
+      }
+      if (hasIncludePathLines(data.includePaths)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'Selecting only some folders (includePaths) is not supported for S3 sources; only folder backups from this host or a server can use it',
+          path: ['includePaths'],
+        });
+      }
+    }
+
+    if (
+      !isCopy &&
+      data.sourceType === 'path' &&
+      (data.sourceKind === 'local' || data.sourceKind === 'server') &&
+      data.includePaths != null
+    ) {
+      try {
+        parseIncludePaths(data.includePaths, data.sourcePath);
+      } catch (error) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: error instanceof Error ? error.message : 'Invalid include paths',
+          path: ['includePaths'],
         });
       }
     }
@@ -619,6 +651,7 @@ export const backupConfigSchema = backupConfigObjectSchema
         postBackupCommands: null,
         onFailureCommands: null,
         excludePatterns: null,
+        includePaths: null,
       };
     }
     return {
@@ -693,6 +726,18 @@ export const backupConfigSchema = backupConfigObjectSchema
           ? undefined
           : null
         : data.excludePatterns,
+      includePaths:
+        data.sourceType === 'path' &&
+        (data.sourceKind === 'local' || data.sourceKind === 'server')
+          ? (() => {
+              try {
+                return normalizeIncludePathsValue(data.includePaths, data.sourcePath);
+              } catch {
+                // Invalid input already reported by superRefine.
+                return null;
+              }
+            })()
+          : null,
     };
   });
 

@@ -15,6 +15,12 @@ import {
   REMOTE_SOURCE_MISSING_EXIT,
 } from '@/lib/backup/remote-path-probe';
 import { findPathOverlap, overlapExcludeLog } from '@/lib/backup/path-overlap';
+import { hasIncludePathLines, parseIncludePaths } from '@/lib/backup/include-paths';
+import {
+  checkIncludePaths,
+  evaluateIncludePathsProbe,
+  type IncludePathsRemoteExec,
+} from '@/lib/backup/include-paths-guard';
 import {
   connectionFromConfig,
   testDatabaseConnectionLocal,
@@ -134,6 +140,54 @@ function push(
   message: string
 ) {
   checks.push({ id, label, status, message });
+}
+
+async function validateIncludePaths(
+  config: BackupConfigWithEndpoints,
+  sourceKind: 'local' | 'server',
+  checks: ValidateCheck[],
+  remoteExec?: IncludePathsRemoteExec
+): Promise<void> {
+  if (config.sourceType && config.sourceType !== 'path') return;
+  if (!hasIncludePathLines(config.includePaths)) return;
+  let paths: string[];
+  try {
+    paths = parseIncludePaths(config.includePaths, config.sourcePath);
+  } catch (error) {
+    push(
+      checks,
+      'include-paths',
+      'Only these folders',
+      'fail',
+      error instanceof Error ? error.message : 'Invalid include paths'
+    );
+    return;
+  }
+  if (paths.length === 0) return;
+  const result = await checkIncludePaths({
+    sourceKind,
+    sourcePath: config.sourcePath,
+    includePaths: paths,
+    remoteExec,
+  });
+  const verdict = evaluateIncludePathsProbe(result, {
+    allowEmptySource: Boolean(config.allowEmptySource),
+  });
+  if (verdict.error) {
+    push(checks, 'include-paths', 'Only these folders', 'fail', verdict.error);
+  } else if (verdict.warning) {
+    push(checks, 'include-paths', 'Only these folders', 'warn', verdict.warning);
+  } else {
+    const shown = paths.slice(0, 10).join(', ');
+    const rest = paths.length - 10;
+    push(
+      checks,
+      'include-paths',
+      'Only these folders',
+      'pass',
+      `All selected paths exist: ${shown}${rest > 0 ? ` and ${rest} more` : ''}`
+    );
+  }
 }
 
 /** Injectable seams for tests (no SSH/probes against real hosts). */
@@ -619,9 +673,11 @@ export async function validateBackupConfig(
 
   if (sourceKind === 'local' && sourceType === 'path') {
     const sourcePath = expandLocalPath(config.sourcePath);
+    let sourceReadable = false;
     try {
       await fs.access(sourcePath);
       sourceIsFile = (await fs.stat(sourcePath)).isFile();
+      sourceReadable = true;
       push(
         checks,
         'source-path',
@@ -631,6 +687,9 @@ export async function validateBackupConfig(
       );
     } catch {
       push(checks, 'source-path', 'Source path', 'fail', `Not accessible: ${sourcePath}`);
+    }
+    if (sourceReadable) {
+      await validateIncludePaths(config, 'local', checks);
     }
   }
 
@@ -783,6 +842,14 @@ export async function validateBackupConfig(
               'pass',
               `Readable by ${sshUser}${sourceIsFile ? ' (single file)' : ''}: ${config.sourcePath}`
             );
+            await validateIncludePaths(config, 'server', checks, async (command, stdin) => {
+              const result = await ssh.execCommand(command, { stdin });
+              return {
+                code: result.code,
+                stdout: result.stdout ?? '',
+                stderr: result.stderr ?? '',
+              };
+            });
           } else if (probe.code === REMOTE_SOURCE_MISSING_EXIT) {
             push(
               checks,

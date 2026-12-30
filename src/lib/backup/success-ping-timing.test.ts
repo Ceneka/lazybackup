@@ -69,7 +69,8 @@ describe('success ping timing for peer deliveries', () => {
         retry_attempt INTEGER,
         recovered_by_history_id TEXT,
         artifact_damage TEXT,
-        source_has_files INTEGER
+        source_has_files INTEGER,
+        has_warnings INTEGER
       )
     `);
     await client.execute(`

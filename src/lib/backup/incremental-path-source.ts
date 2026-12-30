@@ -16,6 +16,7 @@ import {
   createExcludeMatcher,
   parseExcludeRules,
   type ExcludeMatcher,
+  type ExcludeRule,
 } from '@/lib/backup/exclude-patterns';
 import { remotePathShellWord, shellSingleQuote } from '@/lib/ssh/rsync';
 import {
@@ -659,31 +660,62 @@ function shellWordForFindTest(value: string): string {
 }
 
 /**
- * Translate exclude patterns that have an exact GNU find pruning equivalent:
- * slash-free basename patterns (`-name`, including `*`/`?` globs) and anchored
- * literal paths (`-path './a/b'`). Everything else stays filtered locally, and
- * so do patterns that a `+ pattern` rule may override.
+ * `find` test for the directories a rule matches, or null when there is no
+ * exact equivalent: slash-free basename patterns (`-name`, `*`/`?` globs
+ * included) and anchored paths with globs in the last name only.
+ */
+function findTestForRule(rule: ExcludeRule): string | null {
+  let pattern = rule.pattern;
+  // Only directories are pruned, and `dir/***` matches the directory too.
+  if (pattern.endsWith('/***')) pattern = pattern.slice(0, -4);
+  if (!rule.anchored) pattern = pattern.replace(/^(?:\*\*\/)+/, '');
+  if (!pattern || pattern.includes('**') || /[\\[\]\r\n]/.test(pattern)) return null;
+  const text = byteStringToUtf8(pattern);
+  if (!rule.anchored) {
+    // -name uses fnmatch on the basename, same as slash-free rsync patterns.
+    return pattern.includes('/') ? null : `-name ${shellWordForFindTest(text)}`;
+  }
+  const test = `-path ${shellWordForFindTest(`./${text}`)}`;
+  if (!/[*?]/.test(pattern)) return test;
+  const parent = text.slice(0, text.lastIndexOf('/') + 1);
+  if (/[*?]/.test(parent)) return null;
+  // find's globs cross `/` and rsync's do not: stay at the depth of the pattern.
+  return `${test} ! -path ${shellWordForFindTest(`./${parent}*/*`)}`;
+}
+
+/**
+ * Translate exclude patterns into a GNU find `-prune`, so excluded folders are
+ * not even read (they may be large, or closed to the backup user). Patterns
+ * without an exact equivalent stay filtered locally. The first matching rule
+ * wins, so an exclude never prunes what an earlier `+ pattern` keeps; after a
+ * `+` that cannot be translated nothing else is pruned.
  */
 export function buildFindPruneExpression(excludePatterns: readonly string[]): string {
-  const tests = new Set<string>();
+  const kept: string[] = [];
+  const groups: Array<{ kept: number; tests: Set<string> }> = [];
   for (const rule of parseExcludeRules(excludePatterns)) {
-    if (rule.include) break;
-    let pattern = rule.pattern;
-    // Only directories are pruned, and `dir/***` matches the directory too.
-    if (pattern.endsWith('/***')) pattern = pattern.slice(0, -4);
-    if (!rule.anchored) pattern = pattern.replace(/^(?:\*\*\/)+/, '');
-    if (!pattern || pattern.includes('**') || /[\\[\]\r\n]/.test(pattern)) continue;
-    const word = shellWordForFindTest(byteStringToUtf8(pattern));
-    if (rule.anchored) {
-      if (/[*?]/.test(pattern)) continue;
-      tests.add(`-path ${shellWordForFindTest(`./${byteStringToUtf8(pattern)}`)}`);
-    } else if (!pattern.includes('/')) {
-      // -name uses fnmatch on the basename, same as slash-free rsync patterns.
-      tests.add(`-name ${word}`);
+    const test = findTestForRule(rule);
+    if (rule.include) {
+      if (!test) break;
+      kept.push(test);
+      continue;
     }
+    if (!test) continue;
+    let group = groups.at(-1);
+    if (!group || group.kept !== kept.length) {
+      group = { kept: kept.length, tests: new Set() };
+      groups.push(group);
+    }
+    group.tests.add(test);
   }
-  if (tests.size === 0) return '';
-  const joined = [...tests].join(' -o ');
+  if (groups.length === 0) return '';
+  const joined = groups
+    .map((group) => {
+      const tests = [...group.tests].join(' -o ');
+      if (group.kept === 0) return tests;
+      return `\\( ${tests} \\) ! \\( ${kept.slice(0, group.kept).join(' -o ')} \\)`;
+    })
+    .join(' -o ');
   return ` \\( -type d ! -path . \\( ${joined} \\) -prune \\) -o`;
 }
 

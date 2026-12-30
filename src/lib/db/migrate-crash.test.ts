@@ -113,6 +113,10 @@ async function expectComplete(dbPath: string): Promise<void> {
     );
     expect(Number(left.rows[0]!.c)).toBe(0);
     expect((await client.execute('PRAGMA foreign_key_check')).rows).toHaveLength(0);
+    const configColumns = (
+      await client.execute('PRAGMA table_info(backup_configs)')
+    ).rows.map((row) => row.name);
+    expect(configColumns).toContain('include_paths');
     expect((await client.execute('PRAGMA integrity_check')).rows[0]!.integrity_check).toBe('ok');
   } finally {
     client.close();

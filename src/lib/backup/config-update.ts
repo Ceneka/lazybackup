@@ -57,6 +57,7 @@ const SOURCE_CLEANUP_KEYS = [
   'serverId',
   'sourceS3ProfileId',
   'sourceGitRepoId',
+  'includePaths',
 ] as const;
 
 const DATABASE_CLEANUP_KEYS = [

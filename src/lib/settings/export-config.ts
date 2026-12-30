@@ -85,6 +85,7 @@ export type ExportBackupRow = {
   destinationPath: string
   schedule: string
   excludePatterns?: string | null
+  includePaths?: string | null
   /** Shell commands (exported as plain config text; they are not secrets by key). */
   preBackupCommands?: string | null
   postBackupCommands?: string | null
@@ -195,6 +196,7 @@ export type ConfigExportSnapshot = {
     destinationPath: string
     schedule: string
     excludePatterns: string | null
+    includePaths: string | null
     preBackupCommands: string | null
     postBackupCommands: string | null
     onFailureCommands: string | null
@@ -372,6 +374,7 @@ function exportBackup(row: ExportBackupRow) {
     destinationPath: row.destinationPath,
     schedule: row.schedule,
     excludePatterns: row.excludePatterns ?? null,
+    includePaths: row.includePaths ?? null,
     preBackupCommands: row.preBackupCommands ?? null,
     postBackupCommands: row.postBackupCommands ?? null,
     onFailureCommands: row.onFailureCommands ?? null,

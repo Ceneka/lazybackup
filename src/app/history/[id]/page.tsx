@@ -58,6 +58,7 @@ import {
   peerIdForHistoryRow,
 } from "@/lib/backup/delivery-state"
 import { parseBackupSkippedSymlinks, splitBackupLog } from "@/lib/backup/log-format"
+import { listRunWarnings } from "@/lib/backup/run-warnings"
 import { historyArtifactIsEncrypted } from "@/lib/backup/restore-snapshot"
 import {
   canRestoreBackup,
@@ -66,7 +67,7 @@ import {
 } from "@/lib/backup/restore-eligibility"
 import { copyToClipboard } from "@/lib/clipboard"
 import { formatCount, formatDuration } from "@/lib/format/duration"
-import { useDeleteHistory, useHistoryDetail } from "@/lib/hooks/useHistory"
+import { useDeleteHistory, useHistoryDetail, useLatestAvailableRun } from "@/lib/hooks/useHistory"
 import { useLiveRunLog } from "@/lib/hooks/useLiveRunLog"
 import { usePeers } from "@/lib/hooks/usePeers"
 import { useCancelRestore, useRestoreRuns } from "@/lib/hooks/useRestores"
@@ -309,6 +310,9 @@ export default function HistoryDetailPage() {
   const eligibility = query.data ? restoreEligibilityFromHistory(query.data) : null
   const canRestore = eligibility ? canRestoreBackup(eligibility) : false
   const restoreBlockReason = eligibility ? restoreBlockedReason(eligibility) : null
+  const latestAvailableRun = useLatestAvailableRun(
+    query.data?.artifactRemoved ? query.data.configId : null
+  )
 
   const restoreSourceType =
     eligibility?.sourceType || query.data?.backupConfig?.sourceType || "path"
@@ -396,6 +400,12 @@ export default function HistoryDetailPage() {
       ? formatCount(entry.fileCount)
       : (stats?.filesLabel ?? "—")
   const skippedSymlinks = parseBackupSkippedSymlinks(entry?.logOutput).count
+  const warnings = entry?.hasWarnings ? listRunWarnings(entry.logOutput) : null
+  // The skipped links have their own notice.
+  const warningLines = (warnings?.lines ?? [])
+    .filter((line) => !(skippedSymlinks > 0 && line.includes("symlink(s)")))
+    .map((line) => line.replace(/^warning: /i, "").replace(/:$/, ""))
+  const moreWarnings = warnings ? warnings.total - warnings.lines.length : 0
   const hasRunSections =
     isRunning ||
     Boolean(entry?.logOutput) ||
@@ -458,6 +468,22 @@ export default function HistoryDetailPage() {
                   The run log lists them. Links to an absolute path or outside
                   the backed-up folder are left out, and S3 cannot store links
                   at all.
+                </AlertDescription>
+              </Alert>
+            ) : null}
+            {warningLines.length > 0 ? (
+              <Alert variant="warning">
+                <AlertTitle>This backup finished with warnings</AlertTitle>
+                <AlertDescription className="min-w-0">
+                  <ul className="min-w-0 space-y-1 break-words">
+                    {warningLines.map((line, index) => (
+                      <li key={index}>{line}</li>
+                    ))}
+                  </ul>
+                  {moreWarnings > 0 ? (
+                    <p>…and {formatCount(moreWarnings)} more.</p>
+                  ) : null}
+                  <p>The run log has the details.</p>
                 </AlertDescription>
               </Alert>
             ) : null}
@@ -745,6 +771,16 @@ export default function HistoryDetailPage() {
                         <p className="col-span-2 text-sm text-muted-foreground">
                           {restoreBlockReason}
                         </p>
+                      )}
+
+                      {query.data?.artifactRemoved && latestAvailableRun && (
+                        <DetailActionLink
+                          href={`/history/${latestAvailableRun.id}`}
+                          className="col-span-2"
+                        >
+                          <FolderOpenIcon />
+                          Open latest available run
+                        </DetailActionLink>
                       )}
 
                       <DetailActionsDivider />

@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
+import type { RecentRun } from "@/lib/backup/recent-runs"
 import type { LatestRunSummary } from "@/lib/backup/run-status"
 
 export type ValidateCheck = {
@@ -45,6 +46,7 @@ export interface Backup {
   /** List endpoint only: enabled schedule missed its last expected run (+2h grace). */
   overdue?: boolean
   excludePatterns?: string | null
+  includePaths?: string | null
   preBackupCommands?: string | null
   postBackupCommands?: string | null
   onFailureCommands?: string | null
@@ -125,6 +127,8 @@ export interface Backup {
   lastValidation?: LastValidation | null
   /** Newest history row (status, timing, short error) for list/detail health. */
   latestRun?: LatestRunSummary | null
+  /** List only: outcome of the last 30 runs, newest first. */
+  recentRuns?: RecentRun[]
 }
 
 export interface BackupCopySummary {

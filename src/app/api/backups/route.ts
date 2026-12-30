@@ -14,7 +14,11 @@ import {
 import { LinkedCopyValidationError } from '@/lib/backup/linked-copy';
 import { TransferKeyRequiredError } from '@/lib/backup/transfer-keys';
 import { attachLastValidation } from '@/lib/backup/validate';
-import { listLastSuccessEndByConfig, listLatestRunsByConfig } from '@/lib/backup/latest-run';
+import {
+  listLastSuccessEndByConfig,
+  listLatestRunsByConfig,
+  listRecentRunsByConfig,
+} from '@/lib/backup/latest-run';
 import { buildUpcomingEntry } from '@/lib/cron/next';
 import { isBackupOverdue } from '@/lib/cron/overdue';
 import { db } from '@/lib/db';
@@ -40,9 +44,10 @@ export async function GET() {
       getAppTimezone(),
     ]);
     const configIds = configs.map((c) => c.id);
-    const [latestRuns, lastSuccessEnds] = await Promise.all([
+    const [latestRuns, lastSuccessEnds, recentRuns] = await Promise.all([
       listLatestRunsByConfig(configIds),
       listLastSuccessEndByConfig(configIds),
+      listRecentRunsByConfig(configIds),
     ]);
     const now = new Date();
 
@@ -78,6 +83,7 @@ export async function GET() {
           nextRun: c.enabled && !isCopy ? upcoming.nextRun : null,
           nextRunFormatted: c.enabled && !isCopy ? upcoming.nextRunFormatted : null,
           latestRun,
+          recentRuns: recentRuns.get(c.id) ?? [],
           overdue,
           parentName: c.copyOfConfigId
             ? nameById.get(c.copyOfConfigId) ?? null

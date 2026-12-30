@@ -239,6 +239,7 @@ describe('restore test config schema', () => {
       destinationPath: '/backups/db',
       schedule: '0 2 * * *',
       excludePatterns: '',
+      includePaths: '',
       preBackupCommands: '',
       postBackupCommands: '',
       onFailureCommands: '',

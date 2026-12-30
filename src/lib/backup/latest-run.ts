@@ -1,6 +1,7 @@
 import { db } from '@/lib/db'
 import { backupHistory } from '@/lib/db/schema'
-import { and, desc, eq, inArray, isNotNull, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm'
+import { RECENT_RUNS_LIMIT, recentRunOutcome, type RecentRun } from './recent-runs'
 import { isRunActive } from './run-control'
 import {
   toLatestRunSummary,
@@ -78,6 +79,61 @@ export async function listLatestRunsByConfig(
 
   for (const row of rows) {
     runs.set(row.configId, summarize(row))
+  }
+  return runs
+}
+
+/**
+ * Outcome of the newest runs per config, newest first. Ranks on the
+ * (config_id, start_time) index first: reading the other columns of every row
+ * would walk past all the stored logs.
+ */
+export async function listRecentRunsByConfig(
+  configIds: readonly string[],
+  limit: number = RECENT_RUNS_LIMIT,
+  database: Pick<typeof db, 'select' | '$with' | 'with'> = db
+): Promise<Map<string, RecentRun[]>> {
+  const runs = new Map<string, RecentRun[]>()
+  if (configIds.length === 0) return runs
+
+  const ranked = database.$with('ranked_recent_runs').as(
+    database
+      .select({
+        rowId: sql<number>`${backupHistory}.rowid`.as('row_id'),
+        rank: sql<number>`row_number() over (
+          partition by ${backupHistory.configId}
+          order by ${backupHistory.startTime} desc
+        )`.as('rank'),
+      })
+      .from(backupHistory)
+      .where(inArray(backupHistory.configId, [...configIds]))
+  )
+  const rows = await database
+    .with(ranked)
+    .select({
+      id: backupHistory.id,
+      configId: backupHistory.configId,
+      status: backupHistory.status,
+      startTime: backupHistory.startTime,
+      errorMessage: backupHistory.errorMessage,
+      retryState: backupHistory.retryState,
+      mailboxPending: backupHistory.mailboxPending,
+      damaged: isNotNull(backupHistory.artifactDamage),
+      hasWarnings: backupHistory.hasWarnings,
+    })
+    .from(ranked)
+    .innerJoin(backupHistory, sql`${backupHistory}.rowid = ${ranked.rowId}`)
+    .where(lte(ranked.rank, limit))
+    .orderBy(desc(backupHistory.startTime))
+
+  for (const row of rows) {
+    const list = runs.get(row.configId) ?? []
+    list.push({
+      id: row.id,
+      outcome: recentRunOutcome({ ...row, damaged: Boolean(row.damaged) }),
+      startTime: row.startTime.toISOString(),
+    })
+    runs.set(row.configId, list)
   }
   return runs
 }

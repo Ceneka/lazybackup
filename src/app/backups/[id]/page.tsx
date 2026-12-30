@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/detail-actions"
 import { LoadingButton } from "@/components/ui/loading-button"
 import { CancelRunButton } from "@/components/history-cancel-button"
+import { HistoryFilesDialog } from "@/components/history-files-dialog"
 import { QueryState } from "@/components/ui/query-state"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
 import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
@@ -57,7 +58,7 @@ import {
 } from "@/lib/backup/linked-copy"
 import { formatCronExpression, formatInTimezone } from "@/lib/cron/format"
 import { formatDuration } from "@/lib/format/duration"
-import { useHistoryList } from "@/lib/hooks/useHistory"
+import { useHistoryList, useLatestAvailableRun } from "@/lib/hooks/useHistory"
 import { usePeers } from "@/lib/hooks/usePeers"
 import { useRestoreRuns } from "@/lib/hooks/useRestores"
 import {
@@ -95,6 +96,7 @@ import {
   CopyIcon,
   FileIcon,
   FolderIcon,
+  FolderOpenIcon,
   GitBranchIcon,
   HardDriveIcon,
   HistoryIcon,
@@ -409,6 +411,7 @@ export default function BackupDetailPage() {
     { configId: backupId },
     { limit: 1, offset: 0 }
   )
+  const latestAvailableRun = useLatestAvailableRun(backupId)
   const lastRestoreQuery = useRestoreRuns({ configId: backupId, limit: 1 })
   const lastRestore = lastRestoreQuery.data?.restores?.[0]
   const latestRun = latestHistoryQuery.data?.history?.[0] as
@@ -608,6 +611,9 @@ export default function BackupDetailPage() {
       : storage?.topLevel ?? []
 
   const excludePatterns = excludePatternList(backup?.excludePatterns ?? "")
+  const includePaths = (backup?.includePaths ?? "")
+    .split(/\r?\n/)
+    .filter(Boolean)
   const notFound = query.error instanceof BackupNotFoundError
 
   return (
@@ -910,10 +916,25 @@ export default function BackupDetailPage() {
                       </DetailField>
                     </DetailFields>
                     {excludePatterns.length > 0 ||
+                    includePaths.length > 0 ||
                     backup.preBackupCommands ||
                     backup.postBackupCommands ||
                     backup.onFailureCommands ? (
                       <DetailFields className="border-t pt-4">
+                        {includePaths.length > 0 ? (
+                          <DetailField label="Only these folders" wide>
+                            <ul className="mt-1 flex flex-wrap gap-1.5">
+                              {includePaths.map((path, index) => (
+                                <li
+                                  key={`${path}-${index}`}
+                                  className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs [overflow-wrap:anywhere]"
+                                >
+                                  {path}
+                                </li>
+                              ))}
+                            </ul>
+                          </DetailField>
+                        ) : null}
                         {excludePatterns.length > 0 ? (
                           <DetailField label="Exclude patterns" wide>
                             <ul className="mt-1 flex flex-wrap gap-1.5">
@@ -980,6 +1001,18 @@ export default function BackupDetailPage() {
                     <ShieldCheckIcon />
                     Validate
                   </LoadingButton>
+
+                  {latestAvailableRun ? (
+                    <HistoryFilesDialog entry={latestAvailableRun}>
+                      <DetailActionButton
+                        type="button"
+                        title="Files of the latest available run"
+                      >
+                        <FolderOpenIcon />
+                        Browse files
+                      </DetailActionButton>
+                    </HistoryFilesDialog>
+                  ) : null}
 
                   {(backup.enableDedup || storage?.dedup) &&
                   isDedupVerifyDestinationSupported(backup.destinationKind) ? (

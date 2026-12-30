@@ -141,6 +141,40 @@ describe('validateBackupConfig', () => {
     ).toBe(true);
   });
 
+  test('checks selected folders (includePaths) on local sources', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-validate-include-'));
+    const prev = process.env.BACKUP_STORAGE_PATH;
+    process.env.BACKUP_STORAGE_PATH = tmp;
+    try {
+      const src = path.join(tmp, 'src');
+      await fs.mkdir(path.join(src, 'public'), { recursive: true });
+      const dest = path.join(tmp, 'dest');
+      const missing = await validateBackupConfig(
+        baseConfig({ sourcePath: src, destinationPath: dest, includePaths: 'public\nrenamed' })
+      );
+      const failed = missing.checks.find((c) => c.id === 'include-paths');
+      expect(failed?.status).toBe('fail');
+      expect(failed?.message).toContain('not found in the source: renamed');
+      const ok = await validateBackupConfig(
+        baseConfig({ sourcePath: src, destinationPath: dest, includePaths: 'public' })
+      );
+      expect(ok.checks.find((c) => c.id === 'include-paths')?.status).toBe('pass');
+      const allowed = await validateBackupConfig(
+        baseConfig({
+          sourcePath: src,
+          destinationPath: dest,
+          includePaths: 'renamed',
+          allowEmptySource: true,
+        })
+      );
+      expect(allowed.checks.find((c) => c.id === 'include-paths')?.status).toBe('warn');
+    } finally {
+      if (prev === undefined) delete process.env.BACKUP_STORAGE_PATH;
+      else process.env.BACKUP_STORAGE_PATH = prev;
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   test('fails when enableDedup is combined with a LazyBackup instance source', async () => {
     const result = await validateBackupConfig(
       baseConfig({

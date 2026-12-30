@@ -22,6 +22,7 @@ import {
 } from './restore-snapshot';
 import { withEncryptionRecipientsFingerprint } from './encryption-snapshot';
 import { capLogOutput } from './log-cap';
+import { hasRunWarnings } from './run-warnings';
 import { isFailureNotificationDeferred } from './failure-notify-defer';
 import {
   exhaustOlderRetryFailures,
@@ -206,6 +207,8 @@ export async function updateBackupHistorySuccess(
       totalSize,
       transferredSize,
       logOutput: capLogOutput(logOutput),
+      // From the whole log: the stored one may be cut.
+      hasWarnings: hasRunWarnings(logOutput),
       // A fresh success is not a delivery failure; drop any stale reason.
       deliveryError: null,
       ...(artifactPath !== undefined ? { artifactPath } : {}),
