@@ -509,13 +509,19 @@ describe('server path source adapter', () => {
       await fs.writeFile(path.join(root, file), 'x');
     }
     const find = (patterns: string[]) => {
-      const command = `find . -mindepth 0${buildFindPruneExpression(patterns)} -printf '%P\\n'`;
+      // -print, not -printf: the tests also run on Alpine, whose find lacks it.
+      const command = `find . -mindepth 0${buildFindPruneExpression(patterns)} -print`;
       const run = Bun.spawnSync(['sh', '-c', command], {
         cwd: root,
         env: { ...process.env, LC_ALL: 'C' },
       });
       expect(run.stderr.toString()).toBe('');
-      return run.stdout.toString().split('\n').filter(Boolean).sort();
+      return run.stdout
+        .toString()
+        .split('\n')
+        .filter((line) => line.startsWith('./'))
+        .map((line) => line.slice(2))
+        .sort();
     };
     const everything = find([]);
     const isDir = (rel: string) => everything.some((other) => other.startsWith(`${rel}/`));
