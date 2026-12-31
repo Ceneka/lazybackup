@@ -136,6 +136,11 @@ export async function loadRecoveryPause(
     .update(backupHistory)
     .set({ versionPath: null })
     .where(orm.eq(backupHistory.status, 'running'));
+  // Containers stopped at that moment were the original's to start again.
+  await db
+    .update(backupHistory)
+    .set({ stoppedContainers: null })
+    .where(orm.isNotNull(backupHistory.stoppedContainers));
   await db.delete(settings).where(orm.eq(settings.key, INSTANCE_SNAPSHOT_KEY));
   await fs.rm(recoveredFile, { force: true });
   return pause;

@@ -88,6 +88,23 @@ describe('resumeStoppedContainersAtStartup', () => {
     expect(logs.some((line) => line.includes('app'))).toBe(true);
   });
 
+  test('forgets a container that no longer exists', async () => {
+    const updates: Array<string | null> = [];
+    const result = await resumeStoppedContainersAtStartup({
+      listRows: async () => [{ id: 'h3', stoppedContainers: state('local') }],
+      updateRow: async (_id, value) => {
+        updates.push(value);
+      },
+      localRunner: () => ({
+        run: async () => ({ code: 1, stdout: '', stderr: 'Error: No such container: aaa' }),
+      }),
+      delay: async () => {},
+      log: () => {},
+    });
+    expect(result.remaining).toBe(0);
+    expect(updates).toEqual([null]);
+  });
+
   test('leaves malformed rows untouched', async () => {
     const updates: Array<{ id: string; value: string | null }> = [];
     const logs: string[] = [];

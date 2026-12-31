@@ -4,6 +4,8 @@ import {
   createLocalDockerRunner,
   createSshDockerRunner,
   DOCKER_START_TIMEOUT_MS,
+  isContainerHeld,
+  isMissingContainerDetail,
   type DockerCommandRunner,
   type PersistedStoppedContainers,
   type StoppedContainerRef,
@@ -16,6 +18,8 @@ import { eq, isNotNull } from 'drizzle-orm';
 
 export const STARTUP_START_RETRIES = 3;
 export const STARTUP_START_RETRY_DELAY_MS = 2_000;
+/** Containers that did not start (host unreachable) are tried again this often. */
+export const STOPPED_CONTAINERS_RETRY_INTERVAL_MS = 5 * 60_000;
 
 type ServerRunnerHandle = {
   run: DockerCommandRunner;
@@ -131,6 +135,8 @@ async function startRowsForOneHistory(
           : await deps.serverRunner(state.serverId!);
       const stillStopped: StoppedContainerRef[] = [];
       for (const container of remaining) {
+        // A newer backup keeps it stopped and starts it when it is done.
+        if (isContainerHeld(container.id)) continue;
         try {
           const result = await handle.run(
             `${REMOTE_STANDARD_PATH} docker start ${shellSingleQuote(container.id)}`,
@@ -139,12 +145,18 @@ async function startRowsForOneHistory(
           if (result.code === 0) {
             started += 1;
           } else {
-            stillStopped.push(container);
-            lastError = (
+            const detail = (
               result.stderr ||
               result.stdout ||
               `docker start exited ${result.code ?? 'unknown'}`
             ).trim();
+            // Recreated or removed since: nothing left to start.
+            if (isMissingContainerDetail(detail)) {
+              deps.log(`Container ${container.name} no longer exists on ${state.hostLabel}.`);
+              continue;
+            }
+            stillStopped.push(container);
+            lastError = detail;
           }
         } catch (error) {
           stillStopped.push(container);
@@ -223,4 +235,29 @@ export async function resumeStoppedContainersAtStartup(
     }
   }
   return { rows: rows.length, started, remaining };
+}
+
+const TIMER_KEY = '__lazybackupStoppedContainersTimer';
+
+/** Start leftovers now and keep trying while a host is unreachable. */
+export function startStoppedContainersRecovery(
+  resume: () => Promise<unknown> = () => resumeStoppedContainersAtStartup()
+): void {
+  const holder = globalThis as unknown as Record<string, NodeJS.Timeout | undefined>;
+  if (holder[TIMER_KEY]) clearInterval(holder[TIMER_KEY]);
+  let busy = false;
+  const tick = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      await resume();
+    } catch (error) {
+      console.error('❌ Failed to restart stopped containers:', error);
+    } finally {
+      busy = false;
+    }
+  };
+  holder[TIMER_KEY] = setInterval(() => void tick(), STOPPED_CONTAINERS_RETRY_INTERVAL_MS);
+  holder[TIMER_KEY]?.unref?.();
+  void tick();
 }

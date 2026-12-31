@@ -9,6 +9,7 @@ import {
   createLocalDockerRunner,
   createSshDockerRunner,
   resolveStopContainers,
+  withContainerHostLock,
   type ContainerStartFailure,
   type ContainerStopSession,
   type DockerCommandRunner,
@@ -88,6 +89,7 @@ export async function beginContainerStopsForRun(
     }
     const ssh = options.sourceSsh ?? (await options.connectSourceSsh());
     const serverId = config.serverId ?? server.id;
+    const createRunner = stopContainersRunDeps.createServerRunner ?? createSshDockerRunner;
     host = {
       hostKey: `server:${String(server.host).toLowerCase()}:${server.port}`,
       hostLabel: `server ${server.name} (${server.host})`,
@@ -97,51 +99,58 @@ export async function beginContainerStopsForRun(
         host: server.host,
         port: server.port,
       },
-      run: (stopContainersRunDeps.createServerRunner ?? createSshDockerRunner)(ssh),
+      run: createRunner(ssh),
+      // Without the run's signal: a cancelled run must still start them again.
+      reconnect: async () => {
+        const fresh = await connectSourceForStop(config);
+        return { run: createRunner(fresh), dispose: () => fresh.dispose() };
+      },
       isLocal: false,
       ownIdentity: null,
     };
   }
 
-  const resolved = await (stopContainersRunDeps.resolve ?? resolveStopContainers)({
-    host,
-    config: {
-      sourceType,
-      sourcePath: config.sourcePath,
-      stopContainers,
-      stopVolumeContainers,
-    },
-  });
-  if (resolved.length === 0) {
-    if (stopVolumeContainers) {
-      options.onLog(
-        `No running containers use volume ${config.sourcePath}; nothing to stop.`
-      );
-    }
-    return null;
-  }
-
-  const persistRefs = async (refs: StoppedContainerRef[]) => {
-    await options.persist({
-      hostKind: host.hostRef.kind,
-      ...(host.hostRef.kind === 'server' ? { serverId: host.hostRef.serverId } : {}),
-      hostLabel: host.hostLabel,
-      containers: refs,
+  return withContainerHostLock(host.hostKey, async () => {
+    const resolved = await (stopContainersRunDeps.resolve ?? resolveStopContainers)({
+      host,
+      config: {
+        sourceType,
+        sourcePath: config.sourcePath,
+        stopContainers,
+        stopVolumeContainers,
+      },
     });
-  };
-  const clear = async () => {
-    await options.persist(null);
-  };
+    if (resolved.length === 0) {
+      if (stopVolumeContainers) {
+        options.onLog(
+          `No running containers use volume ${config.sourcePath}; nothing to stop.`
+        );
+      }
+      return null;
+    }
 
-  return acquireContainerStops({
-    host,
-    containers: resolved,
-    deps: {
-      ...(stopContainersRunDeps.acquireDeps ?? {}),
-      persist: persistRefs,
-      clear,
-      onLog: options.onLog,
-    },
+    const persistRefs = async (refs: StoppedContainerRef[]) => {
+      await options.persist({
+        hostKind: host.hostRef.kind,
+        ...(host.hostRef.kind === 'server' ? { serverId: host.hostRef.serverId } : {}),
+        hostLabel: host.hostLabel,
+        containers: refs,
+      });
+    };
+    const clear = async () => {
+      await options.persist(null);
+    };
+
+    return acquireContainerStops({
+      host,
+      containers: resolved,
+      deps: {
+        ...(stopContainersRunDeps.acquireDeps ?? {}),
+        persist: persistRefs,
+        clear,
+        onLog: options.onLog,
+      },
+    });
   });
 }
 
@@ -150,7 +159,7 @@ export async function releaseContainerStops(
 ): Promise<ContainerStartFailure | null> {
   if (!session) return null;
   try {
-    return await session.release();
+    return await withContainerHostLock(session.host.hostKey, () => session.release());
   } catch (error) {
     return {
       hostLabel: session.host.hostLabel,

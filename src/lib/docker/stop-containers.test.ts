@@ -6,6 +6,7 @@ import {
   parseDockerInspect,
   resolveStopContainers,
   resetContainerHoldRegistryForTests,
+  withContainerHostLock,
   type DockerCommandResult,
   type DockerCommandRunner,
   type DockerHostContext,
@@ -334,6 +335,86 @@ describe('acquireContainerStops', () => {
     expect(docker.containers.get('app')!.running).toBe(true);
   });
 
+  test('a stop that times out still starts the container again', async () => {
+    resetContainerHoldRegistryForTests();
+    const docker = fakeDocker([container({ name: 'app' })]);
+    const run: DockerCommandRunner = async (command, options) => {
+      const result = await docker.run(command, options);
+      // Docker finishes the stop although the client gave up waiting.
+      if (command.includes('docker stop')) return { code: 1, stdout: '', stderr: 'timed out' };
+      return result;
+    };
+    const containers = await resolveStopContainers({
+      host: host(run),
+      config: { sourceType: 'path', stopContainers: ['app'] },
+    });
+    await expect(
+      acquireContainerStops({ host: host(run), containers, deps: { retryDelay: async () => {} } })
+    ).rejects.toThrow('Failed to stop container "app"');
+    expect(docker.containers.get('app')!.running).toBe(true);
+  });
+
+  test('waits for the container\'s own stop grace period', async () => {
+    resetContainerHoldRegistryForTests();
+    const docker = fakeDocker([container({ name: 'db' })]);
+    let timeoutMs: number | undefined;
+    const run: DockerCommandRunner = (command, options) => {
+      if (command.includes('docker stop')) timeoutMs = options?.timeoutMs;
+      return docker.run(command, options);
+    };
+    const [info] = await resolveStopContainers({
+      host: host(run),
+      config: { sourceType: 'path', stopContainers: ['db'] },
+    });
+    const session = await acquireContainerStops({
+      host: host(run),
+      containers: [{ ...info, stopGraceSeconds: 300 }],
+    });
+    expect(timeoutMs).toBe(360_000);
+    await session.release();
+  });
+
+  test('starts again over a new connection when the old one dropped', async () => {
+    resetContainerHoldRegistryForTests();
+    const docker = fakeDocker([container({ name: 'app' })]);
+    let dropped = false;
+    let disposed = 0;
+    const dockerHost: DockerHostContext = {
+      ...host((command, options) =>
+        dropped
+          ? Promise.resolve({ code: 255, stdout: '', stderr: 'mux_client: Broken pipe' })
+          : docker.run(command, options)
+      ),
+      reconnect: async () => ({ run: docker.run, dispose: () => void (disposed += 1) }),
+    };
+    const containers = await resolveStopContainers({
+      host: dockerHost,
+      config: { sourceType: 'path', stopContainers: ['app'] },
+    });
+    const session = await acquireContainerStops({
+      host: dockerHost,
+      containers,
+      deps: { retryDelay: async () => {} },
+    });
+    dropped = true;
+    expect(await session.release()).toBeNull();
+    expect(docker.containers.get('app')!.running).toBe(true);
+    expect(disposed).toBe(1);
+  });
+
+  test('stop and start passes on one host never overlap, also after an error', async () => {
+    const events: string[] = [];
+    const pass = (name: string, fail = false) =>
+      withContainerHostLock('h', async () => {
+        events.push(`${name}+`);
+        await Bun.sleep(5);
+        events.push(`${name}-`);
+        if (fail) throw new Error('x');
+      });
+    await Promise.allSettled([pass('a', true), pass('b'), pass('c')]);
+    expect(events).toEqual(['a+', 'a-', 'b+', 'b-', 'c+', 'c-']);
+  });
+
   test('a held container is not shared across physical Docker hosts', async () => {
     resetContainerHoldRegistryForTests();
     const a = fakeDocker([container({ name: 'app' })]);
@@ -393,7 +474,8 @@ describe('acquireContainerStops', () => {
     expect((caught as ContainerStopError).cleanupFailure).toBeNull();
     expect(persisted[0].map((ref) => ref.name)).toEqual(['newer', 'middle', 'older']);
     expect(docker.stopCalls).toEqual(['newer', 'middle']);
-    expect(docker.startCalls).toEqual(['newer']);
+    // The failed one too: Docker may have stopped it anyway.
+    expect(docker.startCalls).toEqual(['middle', 'newer']);
     expect(cleared).toBe(true);
     expect(docker.containers.get('newer')!.running).toBe(true);
 

@@ -23,11 +23,14 @@ export type DockerCommandRunner = (
 ) => Promise<DockerCommandResult>;
 
 export const DOCKER_INSPECT_TIMEOUT_MS = 30_000;
+/** Added to the container's own stop grace period. */
 export const DOCKER_STOP_TIMEOUT_MS = 60_000;
+export const DOCKER_DEFAULT_STOP_GRACE_S = 10;
 export const DOCKER_START_TIMEOUT_MS = 30_000;
 /** Initial start attempt + 3 retries. */
 export const DOCKER_START_RETRIES = 3;
-export const DOCKER_START_RETRY_DELAY_MS = 250;
+/** Wait before each retry; long enough to outlive a short network drop. */
+export const DOCKER_START_RETRY_DELAYS_MS = [2_000, 10_000, 30_000];
 
 export function createLocalDockerRunner(): DockerCommandRunner {
   return (command, options) =>
@@ -85,6 +88,8 @@ export type DockerContainerInfo = {
   autoRemove: boolean;
   hostname: string;
   volumes: string[];
+  /** The container's own stop grace period in seconds (Docker default 10). */
+  stopGraceSeconds?: number;
 };
 
 type RawInspect = {
@@ -92,7 +97,7 @@ type RawInspect = {
   Name?: string;
   State?: { Running?: boolean; Paused?: boolean; StartedAt?: string };
   HostConfig?: { AutoRemove?: boolean };
-  Config?: { Image?: string; Hostname?: string };
+  Config?: { Image?: string; Hostname?: string; StopTimeout?: number };
   Mounts?: Array<{ Type?: string; Name?: string }>;
 };
 
@@ -133,6 +138,7 @@ export function parseDockerInspect(stdout: string): DockerContainerInfo[] {
       autoRemove: Boolean(item.HostConfig?.AutoRemove),
       hostname: String(item.Config?.Hostname ?? ''),
       volumes,
+      stopGraceSeconds: item.Config?.StopTimeout ?? DOCKER_DEFAULT_STOP_GRACE_S,
     });
   }
   return out;
@@ -158,7 +164,7 @@ async function runCommandSafely(
   }
 }
 
-function isMissingContainerDetail(detail: string): boolean {
+export function isMissingContainerDetail(detail: string): boolean {
   return /no such (object|container)|no such container|not found/i.test(detail);
 }
 
@@ -280,6 +286,8 @@ export type DockerHostContext = {
   hostLabel: string;
   hostRef: DockerHostRef;
   run: DockerCommandRunner;
+  /** Open a new connection when `run` stopped working (a dropped SSH session). */
+  reconnect?: () => Promise<{ run: DockerCommandRunner; dispose: () => void }>;
   isLocal: boolean;
   ownIdentity?: OwnContainerIdentity | null;
 };
@@ -333,6 +341,37 @@ function globalHoldRegistry(): HoldRegistry {
 
 function holdKey(hostKey: string, containerId: string): string {
   return `${hostKey}\u0000${containerId}`;
+}
+
+const HOST_LOCKS_KEY = '__lazybackupStopContainerLocks';
+
+/**
+ * One stop or start pass at a time per Docker host. Without it a backup could
+ * read a source while another one is still stopping, or already starting, the
+ * same container.
+ */
+export async function withContainerHostLock<T>(
+  hostKey: string,
+  task: () => Promise<T>
+): Promise<T> {
+  const holder = globalThis as unknown as Record<string, Map<string, Promise<unknown>> | undefined>;
+  const locks = (holder[HOST_LOCKS_KEY] ??= new Map());
+  const previous = locks.get(hostKey) ?? Promise.resolve();
+  const current = previous.then(task, task);
+  const tail = current.catch(() => {});
+  locks.set(hostKey, tail);
+  try {
+    return await current;
+  } finally {
+    if (locks.get(hostKey) === tail) locks.delete(hostKey);
+  }
+}
+
+/** A backup of this process keeps the container stopped right now. */
+export function isContainerHeld(containerId: string): boolean {
+  return [...globalHoldRegistry().values()].some(
+    (entry) => entry.containerId === containerId
+  );
 }
 
 export function resetContainerHoldRegistryForTests(): void {
@@ -484,29 +523,52 @@ function defaultRetryDelay(ms: number): Promise<void> {
   });
 }
 
-async function startContainerWithRetries(options: {
-  run: DockerCommandRunner;
-  containerId: string;
+/** Starts containers, reconnecting to the host when a start fails. */
+function createContainerStarter(options: {
+  host: DockerHostContext;
   timeoutMs: number;
   retries: number;
   delay: (ms: number) => Promise<void>;
-  retryDelayMs: number;
-}): Promise<{ ok: boolean; error?: string }> {
-  let lastError = '';
-  const attempts = Math.max(1, options.retries + 1);
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    const result = await runCommandSafely(
-      options.run,
-      `${REMOTE_STANDARD_PATH} docker start ${shellSingleQuote(options.containerId)}`,
-      options.timeoutMs
-    );
-    if (result.code === 0) return { ok: true };
-    lastError = failureDetail(result, `docker start exited ${result.code ?? 'unknown'}`);
-    if (attempt < attempts && options.retryDelayMs > 0) {
-      await options.delay(options.retryDelayMs);
+  retryDelayMs?: number;
+}) {
+  let run = options.host.run;
+  let disposeRun: (() => void) | null = null;
+  const reconnect = async () => {
+    if (!options.host.reconnect) return;
+    try {
+      const next = await options.host.reconnect();
+      disposeRun?.();
+      run = next.run;
+      disposeRun = next.dispose;
+    } catch {
+      // The next attempt reports the failure through the old connection.
     }
-  }
-  return { ok: false, error: lastError };
+  };
+  return {
+    dispose: () => disposeRun?.(),
+    start: async (containerId: string): Promise<{ ok: boolean; error?: string }> => {
+      let lastError = '';
+      const attempts = Math.max(1, options.retries + 1);
+      for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        const result = await runCommandSafely(
+          run,
+          `${REMOTE_STANDARD_PATH} docker start ${shellSingleQuote(containerId)}`,
+          options.timeoutMs
+        );
+        if (result.code === 0) return { ok: true };
+        lastError = failureDetail(result, `docker start exited ${result.code ?? 'unknown'}`);
+        if (attempt === attempts || isMissingContainerDetail(lastError)) break;
+        const wait =
+          options.retryDelayMs ??
+          DOCKER_START_RETRY_DELAYS_MS[
+            Math.min(attempt, DOCKER_START_RETRY_DELAYS_MS.length) - 1
+          ];
+        if (wait > 0) await options.delay(wait);
+        await reconnect();
+      }
+      return { ok: false, error: lastError };
+    },
+  };
 }
 
 /**
@@ -524,9 +586,15 @@ export async function acquireContainerStops(options: {
   const log = deps.onLog ?? (() => {});
   const delay = deps.retryDelay ?? defaultRetryDelay;
   const retries = deps.startRetries ?? DOCKER_START_RETRIES;
-  const retryDelayMs = deps.startRetryDelayMs ?? DOCKER_START_RETRY_DELAY_MS;
   const startTimeoutMs = deps.startTimeoutMs ?? DOCKER_START_TIMEOUT_MS;
-  const stopTimeoutMs = deps.stopTimeoutMs ?? DOCKER_STOP_TIMEOUT_MS;
+  const newStarter = () =>
+    createContainerStarter({
+      host: options.host,
+      timeoutMs: startTimeoutMs,
+      retries,
+      delay,
+      retryDelayMs: deps.startRetryDelayMs,
+    });
   const containers = [...options.containers];
   const refs = containers.map((container) => ({
     id: container.id,
@@ -596,9 +664,13 @@ export async function acquireContainerStops(options: {
     const result = await runCommandSafely(
       options.host.run,
       `${REMOTE_STANDARD_PATH} docker stop ${shellSingleQuote(container.id)}`,
-      stopTimeoutMs
+      deps.stopTimeoutMs ??
+        DOCKER_STOP_TIMEOUT_MS +
+          Math.max(0, container.stopGraceSeconds ?? DOCKER_DEFAULT_STOP_GRACE_S) * 1000
     );
     if (result.code !== 0) {
+      // Docker may still finish a stop that timed out here: always start it again.
+      item.entry.stopped = true;
       stopFailure = {
         container,
         detail: failureDetail(result, `docker stop exited ${result.code ?? 'unknown'}`),
@@ -612,6 +684,7 @@ export async function acquireContainerStops(options: {
   if (stopFailure) {
     // Restart whatever this run stopped (oldest started first), releasing the
     // holds of every container acquired above; never leave a hold behind.
+    const starter = newStarter();
     const failedToStart: string[] = [];
     let firstStartError = '';
     for (const item of [...acquired].reverse()) {
@@ -621,14 +694,7 @@ export async function acquireContainerStops(options: {
       registry.delete(entry.key);
       if (!entry.stopped) continue;
       log(`Starting container ${entry.containerName}…`);
-      const started = await startContainerWithRetries({
-        run: options.host.run,
-        containerId: entry.containerId,
-        timeoutMs: startTimeoutMs,
-        retries,
-        delay,
-        retryDelayMs,
-      });
+      const started = await starter.start(entry.containerId);
       if (started.ok) {
         log(`Started container ${entry.containerName}.`);
       } else {
@@ -637,6 +703,7 @@ export async function acquireContainerStops(options: {
         log(`WARNING: Could not start container ${entry.containerName}: ${started.error ?? 'docker start failed'}`);
       }
     }
+    starter.dispose();
     const cleanupFailure: ContainerStartFailure | null =
       failedToStart.length > 0
         ? {
@@ -681,16 +748,10 @@ export async function acquireContainerStops(options: {
         if (entry.stopped) toStart.push(entry);
       }
 
+      const starter = newStarter();
       for (const entry of toStart) {
         log(`Starting container ${entry.containerName}…`);
-        const started = await startContainerWithRetries({
-          run: options.host.run,
-          containerId: entry.containerId,
-          timeoutMs: startTimeoutMs,
-          retries,
-          delay,
-          retryDelayMs,
-        });
+        const started = await starter.start(entry.containerId);
         if (started.ok) {
           log(`Started container ${entry.containerName}.`);
         } else {
@@ -703,6 +764,8 @@ export async function acquireContainerStops(options: {
           );
         }
       }
+
+      starter.dispose();
 
       if (failed.length > 0) {
         try {
