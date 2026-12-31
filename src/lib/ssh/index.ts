@@ -70,6 +70,12 @@ export async function checkRemoteHasRsync(ssh: SshSession): Promise<boolean> {
   return remoteCommandFound(r2);
 }
 
+/** Whether the sqlite3 CLI exists on the remote host (consistent SQLite dumps). */
+export async function checkRemoteHasSqlite3(ssh: SshSession): Promise<boolean> {
+  const result = await ssh.execCommand(`${REMOTE_STANDARD_PATH} command -v sqlite3`);
+  return remoteCommandFound(result);
+}
+
 /**
  * Whether the OpenSSH `scp` client exists on **this** machine (the app host).
  * Used only as a **fallback** when {@link checkRemoteHasRsync} is false.
@@ -129,6 +135,7 @@ export async function testServerBackupCapabilities(server: Server): Promise<{
   rsyncAvailable: boolean;
   scpAvailable: boolean;
   dockerAvailable: boolean;
+  sqliteAvailable: boolean;
   message?: string;
 }> {
   try {
@@ -137,7 +144,10 @@ export async function testServerBackupCapabilities(server: Server): Promise<{
 
     const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(ssh);
     const { checkRemoteDockerAvailable } = await import('../docker/volumes');
-    const dockerAvailable = await checkRemoteDockerAvailable(ssh);
+    const [dockerAvailable, sqliteAvailable] = await Promise.all([
+      checkRemoteDockerAvailable(ssh),
+      checkRemoteHasSqlite3(ssh),
+    ]);
 
     ssh.dispose();
 
@@ -157,12 +167,19 @@ export async function testServerBackupCapabilities(server: Server): Promise<{
     } else {
       message += ' Docker was not detected (volume backups unavailable).';
     }
+    if (sqliteAvailable) {
+      message += ' sqlite3 is available for SQLite database backups.';
+    } else {
+      message +=
+        ' sqlite3 was not found (SQLite backups need sqlite3 or python3 on the remote host).';
+    }
 
     return {
       success: true,
       rsyncAvailable,
       scpAvailable,
       dockerAvailable,
+      sqliteAvailable,
       message,
     };
   } catch (error) {
@@ -172,6 +189,7 @@ export async function testServerBackupCapabilities(server: Server): Promise<{
       rsyncAvailable: false,
       scpAvailable: false,
       dockerAvailable: false,
+      sqliteAvailable: false,
       message: error instanceof Error ? error.message : 'Unknown error',
     };
   }

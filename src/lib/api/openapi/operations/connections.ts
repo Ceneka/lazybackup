@@ -170,7 +170,7 @@ export const connectionOperations: ApiOperation[] = [
     tag: 'Servers',
     summary: 'Test server credentials without saving',
     description:
-      'Ad-hoc probe: checks SSH connectivity and rsync/scp capability from form data. Denied for `read_only` tokens because the target is caller-supplied.',
+      'Ad-hoc probe: checks SSH connectivity plus rsync/scp, Docker and sqlite3 availability from form data. Denied for `read_only` tokens because the target is caller-supplied.',
     access: 'write',
     body: serverProbeDocsSchema,
     responses: {
@@ -186,7 +186,7 @@ export const connectionOperations: ApiOperation[] = [
     tag: 'Servers',
     summary: 'Test a stored server',
     description:
-      'SSH connectivity and rsync/scp capability check using the stored server credentials. Allowed for `read_only` tokens.',
+      'SSH connectivity and rsync/scp, Docker and sqlite3 capability check using the stored server credentials. Allowed for `read_only` tokens.',
     access: 'read',
     params: { id: 'Server id' },
     responses: {

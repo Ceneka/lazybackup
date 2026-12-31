@@ -2226,7 +2226,7 @@ curl -sS -X POST "$LB_URL/api/servers" \
 
 ### `POST /api/servers/test` — Test server credentials without saving
 
-Ad-hoc probe: checks SSH connectivity and rsync/scp capability from form data. Denied for `read_only` tokens because the target is caller-supplied.
+Ad-hoc probe: checks SSH connectivity plus rsync/scp, Docker and sqlite3 availability from form data. Denied for `read_only` tokens because the target is caller-supplied.
 
 **Access:** `write` · **MCP:** none — Ad-hoc probe with caller-supplied target/credentials; save the stored resource and test it by id instead (test_server).
 
@@ -2497,7 +2497,7 @@ curl -sS -X POST "$LB_URL/api/servers/<id>/exec" \
 
 ### `GET /api/servers/{id}/test` — Test a stored server
 
-SSH connectivity and rsync/scp capability check using the stored server credentials. Allowed for `read_only` tokens.
+SSH connectivity and rsync/scp, Docker and sqlite3 capability check using the stored server credentials. Allowed for `read_only` tokens.
 
 **Access:** `read` · **MCP:** `test_server`
 

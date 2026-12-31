@@ -415,6 +415,42 @@ function runShellWithInput(
   };
 }
 
+/**
+ * Run a generated SQLite script with extra tools hidden from `command -v`.
+ * The script prepends the standard system PATH (for minimal SSH sessions), so
+ * shadowing `command` is the only way to emulate a server without sqlite3 or
+ * python3 deterministically on hosts that do have them installed.
+ */
+function runSqliteScript(
+  script: string,
+  hidden: string[],
+  tmpDir: string,
+  prefix = ''
+): { status: number | null; stdout: Buffer; stderr: string } {
+  const hiddenPattern = hidden.map((tool) => `-v:${tool}`).join('|');
+  const wrapped = `${prefix}
+command() {
+  case "$1:$2" in
+    ${hiddenPattern}) return 1 ;;
+    -v:*) return 0 ;;
+    *) return 127 ;;
+  esac
+}
+${script}
+`;
+  const result = spawnSync('sh', ['-c', wrapped], {
+    env: { ...process.env, TMPDIR: tmpDir },
+  });
+  return {
+    status: result.status,
+    stdout: result.stdout,
+    stderr: result.stderr.toString(),
+  };
+}
+
+const hasPython3Sqlite =
+  spawnSync('python3', ['-c', 'import sqlite3']).status === 0;
+
 describe('sqlite snapshot without the sqlite3 CLI', () => {
   test('VACUUM INTO statement escapes single quotes', () => {
     expect(buildSqliteVacuumIntoStatement("/tmp/it's.db")).toBe(
@@ -475,6 +511,212 @@ describe('sqlite snapshot without the sqlite3 CLI', () => {
       } finally {
         db.close();
       }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasPython3Sqlite)(
+    'generated shell script uses python3 for a WAL database without sqlite3',
+    async () => {
+      const { Database } = await import('bun:sqlite');
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-sqlite-pyw-'));
+      const dbPath = path.join(dir, 'app.db');
+      try {
+        const db = new Database(dbPath, { create: true });
+        try {
+          db.run('PRAGMA journal_mode = WAL');
+          db.run('PRAGMA wal_autocheckpoint = 0');
+          db.run('CREATE TABLE t (x INTEGER)');
+          db.run('INSERT INTO t VALUES (41), (42)');
+          // Keep the writer open: the rows are only in the -wal file.
+          expect((await fs.stat(`${dbPath}-wal`)).size).toBeGreaterThan(0);
+          const result = runSqliteScript(
+            buildPackSqliteStreamCommand(dbPath),
+            ['sqlite3'],
+            dir
+          );
+          expect(result.status).toBe(0);
+          expect(result.stderr).toContain('Database objects at backup: tables=1');
+          expect(result.stderr).not.toContain('no tables');
+          const restored = path.join(dir, 'restored.db');
+          await fs.writeFile(restored, gunzipSync(result.stdout));
+          const check = new Database(restored, { readonly: true });
+          const row = check.query('SELECT SUM(x) AS s FROM t').get() as { s: number };
+          check.close();
+          expect(row.s).toBe(83);
+        } finally {
+          db.close();
+        }
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  test.skipIf(!hasPython3Sqlite)(
+    'generated shell script warns when the python3 snapshot has no tables',
+    async () => {
+      const { Database } = await import('bun:sqlite');
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-sqlite-pynt-'));
+      const dbPath = path.join(dir, 'empty.db');
+      try {
+        const db = new Database(dbPath, { create: true });
+        db.run('PRAGMA user_version = 1');
+        db.close();
+        const result = runSqliteScript(
+          buildPackSqliteStreamCommand(dbPath),
+          ['sqlite3'],
+          dir
+        );
+        expect(result.status).toBe(0);
+        expect(result.stderr).toContain(
+          'Database objects at backup: tables=0 views=0 routines=0 triggers=0 events=0'
+        );
+        expect(result.stderr).toContain(
+          'WARNING: the SQLite database has no tables; this backup holds no data.'
+        );
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  test('generated shell script fails on a WAL database without sqlite3 or python3 and writes no archive', async () => {
+    const { Database } = await import('bun:sqlite');
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-sqlite-nowal-'));
+    const dbPath = path.join(dir, 'app.db');
+    const archive = path.join(dir, 'app.sqlite.gz');
+    try {
+      const db = new Database(dbPath, { create: true });
+      try {
+        db.run('PRAGMA journal_mode = WAL');
+        db.run('PRAGMA wal_autocheckpoint = 0');
+        db.run('CREATE TABLE t (x INTEGER)');
+        db.run('INSERT INTO t VALUES (1)');
+        expect((await fs.stat(`${dbPath}-wal`)).size).toBeGreaterThan(0);
+        const result = runSqliteScript(
+          buildPackSqliteCommand(dbPath, archive),
+          ['sqlite3', 'python3'],
+          dir
+        );
+        expect(result.status).not.toBe(0);
+        expect(result.stdout.length).toBe(0);
+        expect(await fs.stat(archive).catch(() => null)).toBeNull();
+        expect(result.stderr).toContain(`${dbPath}-wal`);
+        expect(result.stderr).toMatch(/plain copy of .* would lose it/);
+        expect(result.stderr).toMatch(/Install sqlite3 or python3/);
+      } finally {
+        db.close();
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('generated shell script refuses a non-empty rollback journal without sqlite3 or python3', async () => {
+    const { Database } = await import('bun:sqlite');
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-sqlite-journal-'));
+    const dbPath = path.join(dir, 'app.db');
+    const journal = `${dbPath}-journal`;
+    try {
+      const db = new Database(dbPath, { create: true });
+      db.run('CREATE TABLE t (x INTEGER)');
+      db.run('INSERT INTO t VALUES (1)');
+      db.close();
+      await fs.writeFile(journal, 'pending journal data');
+      const result = runSqliteScript(
+        buildPackSqliteStreamCommand(dbPath),
+        ['sqlite3', 'python3'],
+        dir
+      );
+      expect(result.status).not.toBe(0);
+      expect(result.stdout.length).toBe(0);
+      expect(result.stderr).toContain(journal);
+      expect(result.stderr).toMatch(/Install sqlite3 or python3/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('generated shell script keeps the warned cp fallback for a quiet database', async () => {
+    const { Database } = await import('bun:sqlite');
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-sqlite-cp-'));
+    const dbPath = path.join(dir, 'app.db');
+    try {
+      const db = new Database(dbPath, { create: true });
+      db.run('CREATE TABLE t (x INTEGER)');
+      db.run('INSERT INTO t VALUES (9)');
+      db.close();
+      const result = runSqliteScript(
+        buildPackSqliteStreamCommand(dbPath),
+        ['sqlite3', 'python3'],
+        dir
+      );
+      expect(result.status).toBe(0);
+      expect(result.stderr).toContain('falling back to cp');
+      const restored = path.join(dir, 'restored.db');
+      await fs.writeFile(restored, gunzipSync(result.stdout));
+      const check = new Database(restored, { readonly: true });
+      const row = check.query('SELECT x FROM t').get() as { x: number };
+      check.close();
+      expect(row.x).toBe(9);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('generated shell script fails the cp fallback when the database changes during the copy', async () => {
+    const { Database } = await import('bun:sqlite');
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-sqlite-cprace-'));
+    const dbPath = path.join(dir, 'app.db');
+    const archive = path.join(dir, 'app.sqlite.gz');
+    const realCp = spawnSync('sh', ['-c', 'command -v cp'], { encoding: 'utf8' })
+      .stdout.trim();
+    try {
+      const db = new Database(dbPath, { create: true });
+      db.run('CREATE TABLE t (x INTEGER)');
+      db.run('INSERT INTO t VALUES (1)');
+      db.close();
+      const mutateAfterCopy = `cp() {\n  ${JSON.stringify(realCp)} "$@" || return $?\n  printf x >> ${JSON.stringify(dbPath)}\n}\n`;
+      const result = runSqliteScript(
+        buildPackSqliteCommand(dbPath, archive),
+        ['sqlite3', 'python3'],
+        dir,
+        mutateAfterCopy
+      );
+      expect(result.status).not.toBe(0);
+      expect(await fs.stat(archive).catch(() => null)).toBeNull();
+      expect(result.stderr).toMatch(/changed while it was being copied/);
+      expect(result.stderr).toMatch(/Install sqlite3 or python3/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('generated shell script fails the cp fallback when a WAL appears during the copy', async () => {
+    const { Database } = await import('bun:sqlite');
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-sqlite-cpwal-'));
+    const dbPath = path.join(dir, 'app.db');
+    const archive = path.join(dir, 'app.sqlite.gz');
+    const realCp = spawnSync('sh', ['-c', 'command -v cp'], { encoding: 'utf8' })
+      .stdout.trim();
+    try {
+      const db = new Database(dbPath, { create: true });
+      db.run('CREATE TABLE t (x INTEGER)');
+      db.run('INSERT INTO t VALUES (1)');
+      db.close();
+      const writeWalAfterCopy = `cp() {\n  ${JSON.stringify(realCp)} "$@" || return $?\n  printf wal > ${JSON.stringify(`${dbPath}-wal`)}\n}\n`;
+      const result = runSqliteScript(
+        buildPackSqliteCommand(dbPath, archive),
+        ['sqlite3', 'python3'],
+        dir,
+        writeWalAfterCopy
+      );
+      expect(result.status).not.toBe(0);
+      expect(await fs.stat(archive).catch(() => null)).toBeNull();
+      expect(result.stderr).toMatch(/WAL or journal file appeared/);
+      expect(result.stderr).toMatch(/Install sqlite3 or python3/);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

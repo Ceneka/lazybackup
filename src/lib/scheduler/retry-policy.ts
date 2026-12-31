@@ -86,6 +86,8 @@ const NON_RETRYABLE_PATTERNS: RegExp[] = [
   // Local destination rules (local-paths).
   /local destination must be under BACKUP_STORAGE_PATH/i,
   /local destination path traversal is not allowed/i,
+  // SQLite WAL/journal backup without sqlite3 or python3 on the source.
+  /Install sqlite3 or python3/i,
   // Config shape errors that only an edit can fix.
   /normalized destination path/i,
   /requires? an archive passphrase/i,
