@@ -26,8 +26,9 @@ export async function POST(request: NextRequest) {
     const data = databaseConnectionTestSchema.parse(body);
     const conn = await resolveDatabaseProbeConnection(body, data);
 
+    const testOptions = { connectionOnly: data.connectionOnly === true };
     if (data.sourceKind === 'local') {
-      const result = await testDatabaseConnectionLocal(conn);
+      const result = await testDatabaseConnectionLocal(conn, testOptions);
       return NextResponse.json({ success: true, result: result.stdout });
     }
 
@@ -41,7 +42,7 @@ export async function POST(request: NextRequest) {
     });
 
     try {
-      const result = await testDatabaseConnectionRemote(ssh, conn);
+      const result = await testDatabaseConnectionRemote(ssh, conn, testOptions);
       return NextResponse.json({ success: true, result: result.stdout });
     } finally {
       ssh.dispose();

@@ -15,6 +15,10 @@ export type RestoreTargetSummary = {
   path: string | null;
   /** Target database name of a database restore. */
   database: string | null;
+  /** Database connection overrides chosen for a database restore (never the password). */
+  databaseHost?: string | null;
+  databasePort?: number | null;
+  databaseUser?: string | null;
   /** Target volume name of a Docker volume restore. */
   volume: string | null;
   /** The request left the run's original target (or asked `allowRetarget`). */
@@ -26,6 +30,11 @@ export type RestoreTargetSummary = {
 export type RestoreTargetRequestFields = {
   targetPath?: string | null;
   databaseName?: string | null;
+  databaseTarget?: {
+    host?: string | null;
+    port?: number | null;
+    user?: string | null;
+  } | null;
   volumeName?: string | null;
   targetServerId?: string | null;
   includePaths?: readonly string[] | null;
@@ -91,11 +100,22 @@ export function buildRestoreTargetSummary(input: {
         ? trimmed(input.request.targetPath)
         : null;
 
+  const dbTarget = sourceType === 'database' ? input.request.databaseTarget : null;
+  const databaseHost = trimmed(dbTarget?.host);
+  const databaseUser = trimmed(dbTarget?.user);
+  const databasePort =
+    typeof dbTarget?.port === 'number' && Number.isInteger(dbTarget.port)
+      ? dbTarget.port
+      : null;
+
   return {
     hostKind: host.hostKind,
     serverId: host.serverId,
     path,
     database,
+    ...(databaseHost ? { databaseHost } : {}),
+    ...(databasePort != null ? { databasePort } : {}),
+    ...(databaseUser ? { databaseUser } : {}),
     volume,
     retargeted: input.retargeted,
     ...(input.request.includePaths
@@ -106,9 +126,32 @@ export function buildRestoreTargetSummary(input: {
 
 /** Human label for the concrete target, without the host qualifier. */
 export function restoreTargetLabel(
-  target: Pick<RestoreTargetSummary, 'path' | 'database' | 'volume' | 'hostKind'>
+  target: Pick<
+    RestoreTargetSummary,
+    | 'path'
+    | 'database'
+    | 'databaseHost'
+    | 'databasePort'
+    | 'databaseUser'
+    | 'volume'
+    | 'hostKind'
+  >
 ): string {
-  if (target.database) return `database ${target.database}`;
+  if (target.database) {
+    const hostPort = target.databaseHost
+      ? target.databasePort != null
+        ? `${target.databaseHost}:${target.databasePort}`
+        : target.databaseHost
+      : target.databasePort != null
+        ? `port ${target.databasePort}`
+        : '';
+    if (hostPort && target.databaseUser) {
+      return `database ${target.database} on ${target.databaseUser}@${hostPort}`;
+    }
+    if (hostPort) return `database ${target.database} on ${hostPort}`;
+    if (target.databaseUser) return `database ${target.database} as ${target.databaseUser}`;
+    return `database ${target.database}`;
+  }
   if (target.volume) return `volume ${target.volume}`;
   if (target.path) return target.path;
   return target.hostKind === 's3' ? 'S3 prefix' : 'the original target';
@@ -149,11 +192,18 @@ export function parseRestoreTargetSummary(
     obj.hostKind === 'server' || obj.hostKind === 's3' ? obj.hostKind : 'local';
   const stringOrNull = (candidate: unknown): string | null =>
     typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
+  const databaseHost = stringOrNull(obj.databaseHost);
+  const databaseUser = stringOrNull(obj.databaseUser);
   return {
     hostKind,
     serverId: stringOrNull(obj.serverId),
     path: stringOrNull(obj.path),
     database: stringOrNull(obj.database),
+    ...(databaseHost ? { databaseHost } : {}),
+    ...(typeof obj.databasePort === 'number' && Number.isSafeInteger(obj.databasePort)
+      ? { databasePort: obj.databasePort }
+      : {}),
+    ...(databaseUser ? { databaseUser } : {}),
     volume: stringOrNull(obj.volume),
     retargeted: obj.retargeted === true,
     ...(typeof obj.selectionCount === 'number' && Number.isSafeInteger(obj.selectionCount)

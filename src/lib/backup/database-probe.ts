@@ -66,17 +66,33 @@ export async function resolveDatabaseProbeConnection(
     // Only reuse the secret against the exact saved target. Otherwise any
     // caller allowed to run tests could point the stored password at a host
     // they control.
+    // Default host, port and client compare equal to their omitted form.
     const norm = (v: unknown) =>
       v === null || v === undefined ? '' : String(v).trim();
+    const engine = norm(data.dbEngine).toLowerCase();
+    const defaultPort =
+      engine === 'postgres'
+        ? 5432
+        : engine === 'mysql' || engine === 'mariadb'
+          ? 3306
+          : null;
+    const normPort = (value: unknown) => {
+      const text = norm(value);
+      if (!text) return defaultPort;
+      const parsed = Number(text);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : text;
+    };
+    const normHost = (value: unknown) => norm(value) || '127.0.0.1';
+    const normClient = (value: unknown) => norm(value) || 'native';
     const targetUnchanged =
       norm(data.sourceKind) === norm(stored.sourceKind) &&
       (data.sourceKind !== 'server' ||
         norm(data.serverId) === norm(stored.serverId)) &&
       norm(data.dbEngine) === norm(stored.dbEngine) &&
-      norm(data.dbClient) === norm(stored.dbClient) &&
+      normClient(data.dbClient) === normClient(stored.dbClient) &&
       norm(data.dbContainer) === norm(stored.dbContainer) &&
-      norm(data.dbHost) === norm(stored.dbHost) &&
-      norm(data.dbPort) === norm(stored.dbPort) &&
+      normHost(data.dbHost) === normHost(stored.dbHost) &&
+      normPort(data.dbPort) === normPort(stored.dbPort) &&
       norm(data.dbUser) === norm(stored.dbUser);
     if (!targetUnchanged) {
       throw new DatabaseProbeHttpError(

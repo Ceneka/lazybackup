@@ -5,7 +5,7 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { pipeline } from 'stream/promises';
-import { createGzip } from 'zlib';
+import { createGzip, gzipSync } from 'zlib';
 import { pack } from 'tar-stream';
 import {
   PeerRecallPendingError,
@@ -486,6 +486,78 @@ describe('restoreDatabaseBackup guards', () => {
     await expect(
       restoreDatabaseBackup('h-engine-2', { confirm: true })
     ).rejects.toThrow(/cannot be restored with the live database settings/i);
+  });
+
+  test('applies databaseTarget/createDatabase, logs creation and never the password', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lazybackup-db-target-'));
+    const previousPath = process.env.PATH;
+    try {
+      const artifact = path.join(dir, 'app.sql.gz');
+      await fs.writeFile(
+        artifact,
+        gzipSync("CREATE TABLE t (v text);\nINSERT INTO t VALUES ('x');\n")
+      );
+      const callsLog = path.join(dir, 'calls.log');
+      const loadedFile = path.join(dir, 'loaded.sql');
+      const script = `#!/bin/sh
+case "$*" in
+  *" -c "*) printf '%s\\n' "$*" >> '${callsLog}'; exit 0;;
+esac
+cat > '${loadedFile}'
+`;
+      await fs.writeFile(path.join(dir, 'psql'), script, { mode: 0o755 });
+      process.env.PATH = `${dir}${path.delimiter}${previousPath ?? ''}`;
+      historyFixture = {
+        id: 'h-db-target',
+        status: 'success',
+        artifactPath: artifact,
+        configSnapshot: null,
+        backupConfig: {
+          sourceType: 'database',
+          sourceKind: 'local',
+          sourcePath: 'app',
+          dbEngine: 'postgres',
+          dbClient: 'native',
+          dbHost: '127.0.0.1',
+          dbPort: 5432,
+          dbUser: 'app',
+          dbPassword: 'old-saved-password',
+          destinationKind: 'local',
+          destinationPath: path.join(dir, 'backups'),
+        },
+      };
+      const options = {
+        confirm: true,
+        databaseName: 'app',
+        createDatabase: true,
+        databaseTarget: {
+          host: 'db2',
+          port: 5433,
+          user: 'newuser',
+          password: 'new-target-password',
+        },
+      };
+      await expect(
+        restoreDatabaseBackup('h-db-target', options)
+      ).rejects.toThrow(/allowRetarget/i);
+
+      const result = await restoreDatabaseBackup('h-db-target', {
+        ...options,
+        allowRetarget: true,
+      });
+      expect(result.database).toBe('app');
+      expect(result.log).toContain('Connection: newuser@db2:5433 (native)');
+      expect(result.log).toContain('Created database "app" on the target.');
+      expect(result.log).not.toContain('new-target-password');
+      expect(result.log).not.toContain('old-saved-password');
+      expect(await fs.readFile(callsLog, 'utf8')).toContain(
+        'CREATE DATABASE "app"'
+      );
+      expect(await fs.readFile(loadedFile, 'utf8')).toContain('CREATE TABLE t');
+    } finally {
+      process.env.PATH = previousPath;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

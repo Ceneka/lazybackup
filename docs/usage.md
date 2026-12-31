@@ -63,8 +63,11 @@ A backup you have not restored is only a hope. Prove it:
 2. **Restore by hand.** Open a successful run in **History** and click
    **Restore path / Restore DB / Restore volume / Restore Git**. Choose the
    original target or another host, and restore in place or to a fresh copy.
-   Path restores default to a new `<sourcePath>-restore-<timestamp>` folder;
-   in-place restores (and database, volume and Git restores) require confirming
+   Path restores default to a new `<sourcePath>-restore-<timestamp>` folder and
+   database restores to a new `<name>_restore_<yyyymmdd>` database, created if
+   missing. On a rebuilt database server, open **Connection on the target** and
+   type the new login; roles and grants are not in the dump, so create the user
+   first. In-place restores (and volume and Git restores) require confirming
    the target. Artifacts on S3, Bro Space or an SSH destination with key auth are
    pulled here first; password-only SSH destinations cannot pull. Every attempt
    is recorded on the run page under **Restores from this run**, with a live log

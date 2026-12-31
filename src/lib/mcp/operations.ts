@@ -1,6 +1,10 @@
 import { detectRunningInContainer } from '@/lib/backup/container-env'
 import { getAllowedLocalStorageRoots } from '@/lib/backup/local-paths'
 import { restoreRequestIsRetarget } from '@/lib/backup/restore-target'
+import {
+  validateRestoreDatabaseOptions,
+  type RestoreDatabaseTarget,
+} from '@/lib/backup/database-restore-target'
 import { effectiveRestoreConfig, parseRestoreSnapshot } from '@/lib/backup/restore-snapshot'
 import { buildRestoreTargetSummary } from '@/lib/backup/restore-target-summary'
 import {
@@ -522,6 +526,8 @@ export async function restoreHistoryOp(
   opts: {
     volumeName?: string
     databaseName?: string
+    databaseTarget?: RestoreDatabaseTarget
+    createDatabase?: boolean
     targetPath?: string
     targetServerId?: string
     includePaths?: string[]
@@ -553,14 +559,31 @@ export async function restoreHistoryOp(
       historyEntry.backupConfig ?? { sourcePath: '', destinationPath: '' }
     )
     const sourceType = effective.sourceType
+    const dbTarget = validateRestoreDatabaseOptions({
+      sourceType,
+      engine: effective.dbEngine ?? historyEntry.backupConfig?.dbEngine,
+      target: opts.databaseTarget,
+      createDatabase: opts.createDatabase,
+      defaults: {
+        dbClient: effective.dbClient ?? historyEntry.backupConfig?.dbClient,
+        dbContainer: effective.dbContainer ?? historyEntry.backupConfig?.dbContainer,
+        dbUser: effective.dbUser ?? historyEntry.backupConfig?.dbUser,
+      },
+    })
     const allowRetarget = Boolean(
-      opts.databaseName || opts.volumeName || opts.targetPath || opts.targetServerId
+      opts.databaseName ||
+        opts.volumeName ||
+        opts.targetPath ||
+        opts.targetServerId ||
+        opts.databaseTarget ||
+        opts.createDatabase
     )
     const retargeted = restoreRequestIsRetarget(
       {
         targetPath: opts.targetPath,
         targetServerId: opts.targetServerId,
         databaseName: opts.databaseName,
+        databaseTarget: dbTarget,
         volumeName: opts.volumeName,
       },
       effective
@@ -596,6 +619,7 @@ export async function restoreHistoryOp(
         targetPath: opts.targetPath,
         targetServerId: opts.targetServerId,
         databaseName: opts.databaseName,
+        databaseTarget: dbTarget,
         volumeName: opts.volumeName,
         includePaths,
       },
@@ -635,6 +659,8 @@ export async function restoreHistoryOp(
             const restored = await restoreDatabaseBackup(id, {
               ...restoreOptions,
               databaseName: opts.databaseName,
+              databaseTarget: dbTarget,
+              createDatabase: opts.createDatabase,
             })
             return { body: { database: restored.database }, log: restored.log }
           }

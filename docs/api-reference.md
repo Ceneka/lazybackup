@@ -1237,6 +1237,7 @@ Ad-hoc database list via the native client or `docker exec`, with the same conne
 | `sourcePath` | string | yes |  |
 | `useStoredPassword` | boolean | no |  |
 | `backupId` | string | no |  |
+| `connectionOnly` | boolean | no |  |
 
 **Example**
 
@@ -1258,7 +1259,7 @@ curl -sS -X POST "$LB_URL/api/backups/database/list" \
 
 ### `POST /api/backups/database/test` — Test a database connection without saving
 
-Ad-hoc database probe via native client or `docker exec`. `useStoredPassword: true` reuses the password stored on `backupId` only against the same saved target. Denied for `read_only` tokens.
+Ad-hoc database probe via native client or `docker exec`. `useStoredPassword: true` reuses the password stored on `backupId` only against the same saved target. `connectionOnly: true` tests connectivity/credentials without selecting the target database (Postgres uses `postgres`/`template1`, MySQL/MariaDB select none), so a database that does not exist yet still passes. Denied for `read_only` tokens.
 
 **Access:** `write` · **MCP:** `test_database`
 
@@ -1278,6 +1279,7 @@ Ad-hoc database probe via native client or `docker exec`. `useStoredPassword: tr
 | `sourcePath` | string | yes |  |
 | `useStoredPassword` | boolean | no |  |
 | `backupId` | string | no |  |
+| `connectionOnly` | boolean | no |  |
 
 **Example**
 
@@ -2291,7 +2293,7 @@ curl -sS "$LB_URL/api/history/<id>/files/download?path=<path>1&path=<path>2" \
 
 ### `POST /api/history/{id}/restore` — Restore a backup run
 
-Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.
+Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. Database restores (Postgres/MySQL/MariaDB) accept `databaseTarget` `{ client?, container?, host?, port?, user?, password? }` for another target server or credentials (omitted fields use the run’s settings; leave `password` out to use the saved one; changing host/client/container/user is a retarget) and `createDatabase: true` to create the target database if missing after the whole dump passed verification (never dropped on failure; roles/grants are not in the dump). `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.
 
 **Access:** `write` · **MCP:** `restore_history`
 
@@ -2310,6 +2312,8 @@ Restores a path, Docker volume, database or Git run. Requires `confirm: true`. B
 | `allowRetarget` | boolean | no |  |
 | `volumeName` | string | no |  |
 | `databaseName` | string | no |  |
+| `databaseTarget` | object | no |  |
+| `createDatabase` | boolean | no |  |
 | `targetPath` | string | no |  |
 | `targetServerId` | string \| null | no |  |
 | `includePaths` | string[] | no |  |
