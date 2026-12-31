@@ -324,7 +324,7 @@ export function registerLazyBackupTools(
     {
       title: 'Storage summary',
       description:
-        'Local backup storage totals and free space (cached), plus allowedLocalRoots and inContainer (whether local paths are inside a LazyBackup container).',
+        'Local backup storage totals and free space (cached), plus allowedLocalRoots (the folders a local destinationPath must be under) and inContainer (whether local paths are inside the LazyBackup container).',
       inputSchema: z.object({}),
     },
     async () => ops.getStorageOp(c)

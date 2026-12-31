@@ -1,10 +1,9 @@
 import { describe, expect, test } from 'bun:test';
+import { detectRunningInContainer, isPathOnMountedVolume } from './container-env';
 import {
   CONTAINER_LOCAL_SOURCE_HINT,
-  detectRunningInContainer,
-  isPathOnMountedVolume,
   localSourceNotAccessibleMessage,
-} from './container-env';
+} from './container-env-text';
 
 describe('detectRunningInContainer', () => {
   test('checks Docker and Podman marker files', async () => {

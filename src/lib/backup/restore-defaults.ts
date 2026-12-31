@@ -10,7 +10,7 @@
  */
 
 import { format } from 'date-fns';
-import { CONTAINER_RESTORE_TARGET_WARNING } from './container-env';
+import { CONTAINER_RESTORE_TARGET_WARNING } from './container-env-text';
 
 export type RestoreTargetMode = 'new-location' | 'in-place';
 

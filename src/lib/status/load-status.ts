@@ -440,11 +440,13 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     (c) => c.sourceType !== 'lazybackup_instance'
   )
   const enabledNonInstanceIds = enabledNonInstanceConfigs.map((c) => c.id)
-  const localDestinationPaths = [
+  const localPaths = [
     ...new Set(
       enabledAllConfigs
-        .filter((c) => c.destinationKind === 'local')
-        .map((c) => c.destinationPath)
+        .flatMap((c) => [
+          ...(c.destinationKind === 'local' ? [c.destinationPath] : []),
+          ...(c.sourceKind === 'local' && c.sourceType === 'path' ? [c.sourcePath] : []),
+        ])
     ),
   ]
   const [
@@ -459,7 +461,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     listLatestFinishedRuns(enabledAllConfigs.map((c) => c.id)),
     listRestoreProvenConfigIds(enabledNonInstanceIds, restoreCutoff),
     Promise.all(
-      localDestinationPaths.map(
+      localPaths.map(
         async (destinationPath) =>
           [destinationPath, await probeLocalDestinationIsThisHost(destinationPath)] as const
       )

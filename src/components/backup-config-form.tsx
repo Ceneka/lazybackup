@@ -20,7 +20,7 @@ import { ApiError } from "@/lib/api/client-error"
 import {
   CONTAINER_LOCAL_DESTINATION_WARNING,
   CONTAINER_LOCAL_SOURCE_HINT,
-} from "@/lib/backup/container-env"
+} from "@/lib/backup/container-env-text"
 import { formatBandwidthLimitInput } from "@/lib/backup/bandwidth"
 import { preserveMetadataCombinationIssue } from "@/lib/backup/preserve-metadata"
 import { useBackups, type Backup } from "@/lib/hooks/useBackups"

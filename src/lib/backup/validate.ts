@@ -31,10 +31,8 @@ import {
   assertLocalDockerAvailable,
   listLocalDockerVolumes,
 } from '@/lib/docker/volumes';
-import {
-  detectRunningInContainer,
-  localSourceNotAccessibleMessage,
-} from '@/lib/backup/container-env';
+import { detectRunningInContainer } from '@/lib/backup/container-env';
+import { localSourceNotAccessibleMessage } from '@/lib/backup/container-env-text';
 import { connectToServer, testServerBackupCapabilities } from '@/lib/ssh';
 import {
   probeLocalRsyncCapabilities,

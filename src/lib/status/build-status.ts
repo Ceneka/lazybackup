@@ -524,7 +524,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       checks.push({
         id: 'restore-untested',
         severity: 'warn',
-        title: 'Backups have never been restore-tested',
+        title: `No backup was restore-tested in the last ${RESTORE_STALE_DAYS} days`,
         detail: `None of the ${total} enabled backups was restored or passed a restore test in the last ${RESTORE_STALE_DAYS} days. A backup you never restored is only a guess. Unproven: ${formatNameList(unproven)}. Restore a recent run to a scratch path or enable a scheduled restore test.${peerNote}`,
         href: '/history',
         linkLabel: 'Pick a run to restore',

@@ -224,10 +224,8 @@ import {
   assertRestorableLocalTarget,
   assertRestorableRemoteTarget,
 } from '@/lib/backup/local-paths';
-import {
-  detectRunningInContainer,
-  localSourceNotAccessibleMessage,
-} from '@/lib/backup/container-env';
+import { detectRunningInContainer } from '@/lib/backup/container-env';
+import { localSourceNotAccessibleMessage } from '@/lib/backup/container-env-text';
 import {
   INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
   instanceBackupNeedsPassphrase,

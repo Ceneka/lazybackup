@@ -28,6 +28,8 @@ export type StatusLocationConfig = {
   retentionMaxAge?: number | null
   retentionMinKeep?: number | null
   deleteExtraneous?: boolean | null
+  enableDedup?: boolean | null
+  enableEncryption?: boolean | null
 }
 
 /** True when every run lands in its own archive instead of overwriting one. */
@@ -38,13 +40,22 @@ function archivesAccumulatePerRun(config: StatusLocationConfig): boolean {
 }
 
 /**
- * Whether a backup keeps more than the newest restore point. Versioning is the
- * only thing that preserves older copies for trees and fixed-name archives:
- * file retention only deletes old top-level files, and those trees/archives are
- * overwritten under the same name each run.
+ * Whether a backup keeps more than the newest restore point. Without
+ * versioning, trees and fixed-name archives are overwritten by every run. The
+ * exception is a plain folder copy with file retention: that mode exists for
+ * folders of dated dumps, where older files stay as older restore points.
  */
 export function keepsMultipleRestorePoints(config: StatusLocationConfig): boolean {
   if (config.enableVersioning) return true
+  if (
+    config.enableFileRetention &&
+    !config.copyOfConfigId &&
+    config.sourceType === 'path' &&
+    !config.enableDedup &&
+    !config.enableEncryption
+  ) {
+    return true
+  }
   return archivesAccumulatePerRun(config)
 }
 
@@ -101,9 +112,15 @@ export type ServerByHostId = ReadonlyMap<
 
 function sourceMachineIdentity(
   config: StatusLocationConfig,
-  serversById: ServerByHostId
+  serversById: ServerByHostId,
+  localPathIsThisHost: (path: string) => boolean
 ): string | null {
-  if (config.sourceKind === 'local') return 'local'
+  if (config.sourceKind === 'local') {
+    // A folder mounted from a NAS is not this machine's data.
+    return config.sourceType !== 'path' || localPathIsThisHost(config.sourcePath)
+      ? 'local'
+      : null
+  }
   if (config.sourceKind === 'server') {
     const server = config.serverId ? serversById.get(config.serverId) : null
     return serverHostIdentity(server)
@@ -114,10 +131,10 @@ function sourceMachineIdentity(
 function destinationMachineIdentity(
   config: StatusLocationConfig,
   serversById: ServerByHostId,
-  localDestinationIsThisHost: (path: string) => boolean
+  localPathIsThisHost: (path: string) => boolean
 ): string | null {
   if (config.destinationKind === 'local') {
-    return localDestinationIsThisHost(config.destinationPath) ? 'local' : 'local-other'
+    return localPathIsThisHost(config.destinationPath) ? 'local' : 'local-other'
   }
   if (config.destinationKind === 'server') {
     const server = config.destinationServerId
@@ -142,7 +159,7 @@ function destinationMachineIdentity(
 export function collectSameMachineCopyParents(
   configs: readonly StatusLocationConfig[],
   serversById: ServerByHostId,
-  localDestinationIsThisHost: (path: string) => boolean
+  localPathIsThisHost: (path: string) => boolean
 ): Array<{ id: string; name: string }> {
   const copiesByParent = new Map<string, StatusLocationConfig[]>()
   for (const config of configs) {
@@ -156,9 +173,9 @@ export function collectSameMachineCopyParents(
   for (const config of configs) {
     if (!config.enabled || config.copyOfConfigId) continue
     if (config.sourceType === 'lazybackup_instance') continue
-    const source = sourceMachineIdentity(config, serversById)
+    const source = sourceMachineIdentity(config, serversById, localPathIsThisHost)
     if (!source) continue
-    const destination = destinationMachineIdentity(config, serversById, localDestinationIsThisHost)
+    const destination = destinationMachineIdentity(config, serversById, localPathIsThisHost)
     if (destination === 'local-other' || destination !== source) continue
 
     const copies = copiesByParent.get(config.id) ?? []
@@ -166,7 +183,7 @@ export function collectSameMachineCopyParents(
       const copyDestination = destinationMachineIdentity(
         copy,
         serversById,
-        localDestinationIsThisHost
+        localPathIsThisHost
       )
       return copyDestination !== null && copyDestination !== source
     })
@@ -179,7 +196,7 @@ export function collectSameMachineCopyParents(
 /** Every enabled instance backup lands on this host's local disk. */
 export function allEnabledInstanceBackupsOnThisHost(
   configs: readonly StatusLocationConfig[],
-  localDestinationIsThisHost: (path: string) => boolean
+  localPathIsThisHost: (path: string) => boolean
 ): boolean {
   const enabled = configs.filter(
     (config) => config.enabled && config.sourceType === 'lazybackup_instance'
@@ -188,6 +205,6 @@ export function allEnabledInstanceBackupsOnThisHost(
   return enabled.every(
     (config) =>
       config.destinationKind === 'local' &&
-      localDestinationIsThisHost(config.destinationPath)
+      localPathIsThisHost(config.destinationPath)
   )
 }

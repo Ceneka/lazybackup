@@ -53,8 +53,16 @@ describe('keepsMultipleRestorePoints', () => {
     ).toBe(true)
   })
 
-  test('file retention does not keep trees or fixed-name archives', () => {
-    for (const sourceType of ['path', 'docker_volume', 'database', 'git_repo']) {
+  test('a plain folder of dated dumps with file retention keeps older points', () => {
+    const dumps = config({ enableFileRetention: true })
+    expect(keepsMultipleRestorePoints(dumps)).toBe(true)
+    // Archives of a folder reuse one name, so only the newest survives.
+    expect(keepsMultipleRestorePoints({ ...dumps, enableDedup: true })).toBe(false)
+    expect(keepsMultipleRestorePoints({ ...dumps, enableEncryption: true })).toBe(false)
+  })
+
+  test('file retention does not keep fixed-name archives', () => {
+    for (const sourceType of ['docker_volume', 'database', 'git_repo']) {
       expect(
         keepsMultipleRestorePoints(
           config({
@@ -157,6 +165,16 @@ describe('collectSameMachineCopyParents', () => {
     expect(
       collectSameMachineCopyParents(
         [config({ id: 'nfs', destinationPath: '/mnt/nfs/backup' })],
+        servers,
+        localSameHost
+      )
+    ).toEqual([])
+  })
+
+  test('a folder mounted from another machine is not a same-machine copy', () => {
+    expect(
+      collectSameMachineCopyParents(
+        [config({ id: 'nas', sourcePath: '/mnt/nfs/photos' })],
         servers,
         localSameHost
       )
