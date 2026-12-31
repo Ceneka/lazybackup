@@ -1184,14 +1184,22 @@ export function BackupConfigForm({
     !isCopyMode &&
     (formData.sourceKind === "local" || formData.sourceKind === "server") &&
     (formData.sourceType === "path" || formData.sourceType === "docker_volume")
+  // Asked for by the user: most folders have nothing to do with Docker, and
+  // listing means an SSH session (and an error on a host without Docker).
+  const stopContainersHost = `${formData.sourceKind}:${formData.serverId ?? ""}`
+  const [stopContainersListedFor, setStopContainersListedFor] = useState<string | null>(null)
+  const showStopContainersList =
+    formData.stopContainers.length > 0 || stopContainersListedFor === stopContainersHost
   const stopServerPathContainersQuery = useServerDockerContainers(
     formData.serverId,
     showStopContainers &&
+      showStopContainersList &&
       formData.sourceType === "path" &&
       formData.sourceKind === "server"
   )
   const stopLocalPathContainersQuery = useLocalDockerContainers(
     showStopContainers &&
+      showStopContainersList &&
       formData.sourceType === "path" &&
       formData.sourceKind === "local"
   )
@@ -3307,7 +3315,13 @@ export function BackupConfigForm({
           sourceType={formData.sourceType === "docker_volume" ? "docker_volume" : "path"}
           stopContainers={formData.stopContainers}
           stopVolumeContainers={formData.stopVolumeContainers}
-          onStopContainersChange={(next) => updateField("stopContainers", next)}
+          onStopContainersChange={(next) => {
+            // Keep the list open after the last one is unchecked.
+            setStopContainersListedFor(stopContainersHost)
+            updateField("stopContainers", next)
+          }}
+          showContainers={showStopContainersList}
+          onShowContainers={() => setStopContainersListedFor(stopContainersHost)}
           onStopVolumeContainersChange={(next) =>
             updateField("stopVolumeContainers", next)
           }

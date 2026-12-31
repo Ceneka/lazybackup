@@ -1,6 +1,7 @@
 "use client"
 
 import { Alert, AlertDescription } from "@/components/ui/alert"
+import { Button } from "@/components/ui/button"
 import { databaseVolumeHint } from "@/lib/docker/database-image"
 import type { VolumeContainerInfo } from "@/lib/hooks/useServers"
 
@@ -12,6 +13,9 @@ export type StopContainersSectionProps = {
   stopVolumeContainers: boolean
   onStopContainersChange: (next: string[]) => void
   onStopVolumeContainersChange: (next: boolean) => void
+  /** The running containers are only listed once the user asks for them. */
+  showContainers: boolean
+  onShowContainers: () => void
   containers: string[]
   containersLoading?: boolean
   containersError?: string | null
@@ -28,6 +32,8 @@ export function StopContainersSection({
   stopVolumeContainers,
   onStopContainersChange,
   onStopVolumeContainersChange,
+  showContainers,
+  onShowContainers,
   containers,
   containersLoading,
   containersError,
@@ -113,7 +119,11 @@ export function StopContainersSection({
           copy finishes, even if the backup fails or is cancelled.
         </p>
       </div>
-      {containersLoading ? (
+      {!showContainers ? (
+        <Button type="button" variant="outline" size="sm" onClick={onShowContainers}>
+          Choose containers
+        </Button>
+      ) : containersLoading ? (
         <p className="text-xs text-muted-foreground">Looking for running containers…</p>
       ) : containersError ? (
         <details className="text-xs text-muted-foreground">
