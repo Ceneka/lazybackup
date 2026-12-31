@@ -3069,7 +3069,8 @@ export function BackupConfigForm({
 
         {(isCopyMode ||
           formData.sourceType === "path" ||
-          formData.sourceType === "docker_volume") && (
+          formData.sourceType === "docker_volume" ||
+          formData.sourceType === "database") && (
           <div className="flex items-start">
             <input
               id="allowEmptySource"
@@ -3079,11 +3080,11 @@ export function BackupConfigForm({
               onChange={(e) => updateField("allowEmptySource", e.target.checked)}
             />
             <label htmlFor="allowEmptySource" className="ml-2.5 block min-w-0 text-sm font-medium">
-              Allow empty source
+              {formData.sourceType === "database" ? "Allow empty database" : "Allow empty source"}
               <span className="block mt-0.5 text-xs font-normal text-muted-foreground">
-                If the source has no files but earlier runs did, the run fails and keeps
-                your backups as they are. This usually means a disk is not mounted. Turn
-                this on only if the source can really be empty.
+                {formData.sourceType === "database"
+                  ? "If the database has no tables but earlier runs did, the run fails and keeps your backups as they are. This usually means the wrong or an empty database. Turn this on only if the database can really be empty."
+                  : "If the source has no files but earlier runs did, the run fails and keeps your backups as they are. This usually means a disk is not mounted. Turn this on only if the source can really be empty."}
               </span>
             </label>
           </div>

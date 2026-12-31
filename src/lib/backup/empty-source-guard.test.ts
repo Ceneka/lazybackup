@@ -46,11 +46,15 @@ const { isNonRetryableFailure } = await import('@/lib/scheduler/retry-policy');
 const { buildListDockerVolumeFilesCommand } = await import('@/lib/docker/volumes');
 import type { BackupConfigWithEndpoints } from './index';
 import type { SourceSymlinkPolicy } from './empty-source-guard';
+import { buildRestoreSnapshot } from './restore-snapshot';
+import { formatObjectCounts } from '@/lib/database/object-counts';
 
 const {
   EMPTY_SOURCE_ERROR_PREFIX,
   buildRemoteSourceProbeCommand,
   configStoredFiles,
+  databaseObjectCountsAreEmpty,
+  guardEmptyDatabase,
   guardEmptySource,
   probeDockerVolume,
   probeLocalSource,
@@ -705,4 +709,257 @@ describe('source probes', () => {
     ).toContain('could not check whether the source has files: find: not found');
     expect(await guardEmptySource({ ...base, sourceType: 'database' })).toBe('');
   });
+});
+
+describe('database empty guard', () => {
+  const emptyCounts = { tables: 0, views: 0, routines: 0, triggers: 0, events: 0 };
+
+  function databaseSnapshot(overrides: Partial<BackupConfigWithEndpoints> = {}) {
+    return buildRestoreSnapshot({
+      sourceKind: 'local',
+      destinationKind: 'local',
+      sourceType: 'database',
+      sourcePath: 'shop',
+      destinationPath: dest,
+      dbEngine: 'postgres',
+      dbClient: 'native',
+      dbHost: '127.0.0.1',
+      dbPort: 5432,
+      dbUser: 'backup',
+      ...overrides,
+    });
+  }
+
+  async function makeDatabaseConfig(
+    overrides: Partial<BackupConfigWithEndpoints> = {}
+  ): Promise<BackupConfigWithEndpoints> {
+    const config: BackupConfigWithEndpoints = {
+      id: `dbcfg-${seq}-${overrides.id ?? 'sqlite'}`,
+      name: `Database ${seq}`,
+      sourceKind: 'local',
+      destinationKind: 'local',
+      sourceType: 'database',
+      sourcePath: path.join(root, `sqlite-${seq}.db`),
+      destinationPath: path.join(storage, `db-dest-${seq}`),
+      schedule: '0 0 * * *',
+      enabled: true,
+      enableVersioning: false,
+      dbEngine: 'sqlite',
+      dbClient: 'native',
+      dbUser: 'sqlite',
+      server: null,
+      destinationServer: null,
+      sourceS3Profile: null,
+      destinationS3Profile: null,
+      ...overrides,
+    };
+    await db.insert(backupConfigs).values({
+      id: config.id,
+      name: config.name,
+      sourceKind: config.sourceKind,
+      sourceType: 'database',
+      sourcePath: config.sourcePath,
+      destinationPath: config.destinationPath,
+      schedule: config.schedule,
+      dbEngine: config.dbEngine,
+      dbClient: config.dbClient,
+      dbUser: config.dbUser,
+      allowEmptySource: Boolean(config.allowEmptySource),
+      enableDedup: Boolean(config.enableDedup),
+      enableEncryption: Boolean(config.enableEncryption),
+      enableVersioning: Boolean(config.enableVersioning),
+    });
+    return config;
+  }
+
+  async function sqlite(dbPath: string, sql?: string) {
+    const { Database } = await import('bun:sqlite');
+    await fs.mkdir(path.dirname(dbPath), { recursive: true });
+    const handle = new Database(dbPath, { create: true });
+    if (sql) handle.run(sql);
+    handle.close();
+  }
+
+  test('counts are empty only when tables, views, routines, triggers and events are all zero', () => {
+    expect(databaseObjectCountsAreEmpty(emptyCounts)).toBe(true);
+    expect(databaseObjectCountsAreEmpty({ ...emptyCounts, views: 1 })).toBe(false);
+    expect(databaseObjectCountsAreEmpty({ ...emptyCounts, triggers: 1 })).toBe(false);
+  });
+
+  test('records source_has_files and fails only for a previously non-empty same database', async () => {
+    const config = await makeConfig();
+    const current = databaseSnapshot();
+    await addHistory(config.id, {
+      status: 'success',
+      sourceHasFiles: true,
+      configSnapshot: JSON.stringify(current),
+    });
+    const input = {
+      configId: config.id,
+      historyId: await addHistory(config.id),
+      databaseName: 'shop',
+      counts: emptyCounts,
+      allowEmptySource: false,
+      currentSnapshot: current,
+    };
+    await expect(guardEmptyDatabase(input)).rejects.toThrow(
+      /Source is empty: database shop has no tables, but earlier backups of it had some/
+    );
+    const failedRow = await db.query.backupHistory.findFirst({
+      where: eq(backupHistory.id, input.historyId),
+    });
+    expect(failedRow?.sourceHasFiles).toBe(false);
+
+    // A changed database name/host/engine must not trigger the guard from the old database.
+    for (const other of [
+      databaseSnapshot({ sourcePath: 'other' }),
+      databaseSnapshot({ dbEngine: 'mysql' }),
+      databaseSnapshot({ dbHost: '10.0.0.5' }),
+    ]) {
+      const next = { ...input, historyId: await addHistory(config.id), currentSnapshot: other };
+      expect(await guardEmptyDatabase(next)).toContain('has no tables');
+    }
+
+    // Opt-out allows an empty database and still records it.
+    const allowed = { ...input, historyId: await addHistory(config.id), allowEmptySource: true };
+    expect(await guardEmptyDatabase(allowed)).toContain('empty source is allowed');
+    const allowedRow = await db.query.backupHistory.findFirst({
+      where: eq(backupHistory.id, allowed.historyId),
+    });
+    expect(allowedRow?.sourceHasFiles).toBe(false);
+
+    // A views-only database is not empty; source_has_files still reports tables=false.
+    const viewsOnly = {
+      ...input,
+      historyId: await addHistory(config.id),
+      counts: { ...emptyCounts, views: 1 },
+    };
+    expect(await guardEmptyDatabase(viewsOnly)).toBe('');
+    const viewsRow = await db.query.backupHistory.findFirst({
+      where: eq(backupHistory.id, viewsOnly.historyId),
+    });
+    expect(viewsRow?.sourceHasFiles).toBe(false);
+  });
+
+  test('uses the old run log for legacy rows and warns only when nothing is known', async () => {
+    const config = await makeConfig();
+    const current = databaseSnapshot();
+    const base = {
+      configId: config.id,
+      databaseName: 'shop',
+      counts: emptyCounts,
+      allowEmptySource: false,
+      currentSnapshot: current,
+    };
+    // Legacy success with a log line showing tables, no source_has_files column value.
+    const legacy = await addHistory(config.id, {
+      status: 'success',
+      logOutput: `notes\n${formatObjectCounts({ ...emptyCounts, tables: 3 })}\n`,
+      configSnapshot: JSON.stringify(current),
+    });
+    expect(legacy).toBeTruthy();
+    await expect(
+      guardEmptyDatabase({ ...base, historyId: await addHistory(config.id) })
+    ).rejects.toThrow(/Source is empty/);
+
+    // Another database's legacy row does not match the current snapshot.
+    const fresh = await makeConfig({ id: `db-legacy-other-${seq}` });
+    const otherSnapshot = databaseSnapshot({ sourcePath: 'other' });
+    await addHistory(fresh.id, {
+      status: 'success',
+      logOutput: `${formatObjectCounts({ ...emptyCounts, tables: 2 })}`,
+      configSnapshot: JSON.stringify(otherSnapshot),
+    });
+    expect(
+      await guardEmptyDatabase({
+        ...base,
+        configId: fresh.id,
+        historyId: await addHistory(fresh.id),
+      })
+    ).toContain('has no tables');
+
+    // Unknown earlier state (no row, or a row with neither value nor log): warn only.
+    const blank = await makeConfig({ id: `db-legacy-blank-${seq}` });
+    expect(
+      await guardEmptyDatabase({
+        ...base,
+        configId: blank.id,
+        historyId: await addHistory(blank.id),
+      })
+    ).toContain('has no tables');
+    await addHistory(blank.id, { status: 'success', configSnapshot: JSON.stringify(current) });
+    expect(
+      await guardEmptyDatabase({
+        ...base,
+        configId: blank.id,
+        historyId: await addHistory(blank.id),
+      })
+    ).toContain('has no tables');
+  });
+
+  test('sqlite streamed dedup: an emptied database fails before a manifest is written', async () => {
+    const previous = process.env.DEDUP_ARCHIVE_STAGING;
+    process.env.DEDUP_ARCHIVE_STAGING = 'stream';
+    try {
+      const config = await makeDatabaseConfig({
+        id: `stream-${seq}`,
+        enableDedup: true,
+        destinationPath: path.join(storage, `db-stream-${seq}`),
+      });
+      await sqlite(config.sourcePath, 'CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);');
+      const good = await run(config);
+      expect(good.error).toBeNull();
+      expect(good.row.logOutput).toContain('Deduplicated landing: streaming');
+      const before = await tree(config.destinationPath);
+
+      await sqlite(config.sourcePath, 'DROP TABLE t;');
+      const bad = await run(config);
+      expect(bad.error?.message).toStartWith('Source is empty: database ');
+      expect(bad.row.sourceHasFiles).toBe(false);
+      expect(await tree(config.destinationPath)).toEqual(before);
+    } finally {
+      if (previous === undefined) delete process.env.DEDUP_ARCHIVE_STAGING;
+      else process.env.DEDUP_ARCHIVE_STAGING = previous;
+    }
+  });
+
+  for (const dedup of [false, true] as const) {
+    test(`sqlite (${dedup ? 'dedup' : 'direct'}): an emptied database fails and keeps the good dump`, async () => {
+      const config = await makeDatabaseConfig({
+        enableDedup: dedup,
+        destinationPath: path.join(storage, `db-${dedup ? 'dedup' : 'direct'}-${seq}`),
+      });
+      await sqlite(config.sourcePath, 'CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);');
+      const good = await run(config);
+      expect(good.error).toBeNull();
+      expect(good.row.sourceHasFiles).toBe(true);
+      const before = await tree(config.destinationPath);
+      expect(before.length).toBeGreaterThan(0);
+      const goodArtifact = (await db.query.backupHistory.findFirst({
+        where: eq(backupHistory.id, good.id),
+      }))!;
+      expect(goodArtifact.logOutput).toContain('Database objects at backup: tables=1');
+
+      await sqlite(config.sourcePath, 'DROP TABLE t;');
+      const bad = await run(config);
+      expect(bad.error?.message).toStartWith(
+        'Source is empty: database '
+      );
+      expect(bad.error?.message).toContain('has no tables, but earlier backups of it had some');
+      expect(bad.row.sourceHasFiles).toBe(false);
+      expect(await tree(config.destinationPath)).toEqual(before);
+
+      const allowed = await makeDatabaseConfig({
+        id: `allowed-${seq}`,
+        sourcePath: config.sourcePath,
+        destinationPath: config.destinationPath,
+        enableDedup: dedup,
+        allowEmptySource: true,
+      });
+      const ok = await run(allowed);
+      expect(ok.error).toBeNull();
+      expect(ok.row.sourceHasFiles).toBe(false);
+      expect(ok.row.logOutput).toContain('has no tables');
+    });
+  }
 });

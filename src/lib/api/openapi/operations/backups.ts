@@ -564,7 +564,7 @@ export const backupOperations: ApiOperation[] = [
     responses: {
       200: {
         description:
-          'Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files to back up; null when unknown or not a path/volume run), `hasWarnings` (a successful run whose log holds a warning; null on failed or running rows), retry fields and `backupConfig`',
+          'Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files/tables to back up; null when unknown or not a path/volume/database run), `hasWarnings` (a successful run whose log holds a warning; null on failed or running rows), retry fields and `backupConfig`',
         example: {
           id: 'hist_1',
           configId: 'cfg_1',

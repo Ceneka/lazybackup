@@ -70,6 +70,7 @@ import { streamFileToCommandInput, streamFileToRemoteCommand } from '@/lib/ssh/s
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import { extractTarGzArchive, type ExtractedArchive } from './tar-extract';
 import {
+  guardEmptyDatabase,
   guardEmptySource,
   type SourceSymlinkPolicy,
 } from '@/lib/backup/empty-source-guard';
@@ -100,6 +101,7 @@ import {
   type DumpOptions,
 } from '@/lib/database';
 import { probeDatabaseDump } from '@/lib/database/dump-probe';
+import { parseObjectCounts } from '@/lib/database/object-counts';
 import {
   cleanupLocalDockerTmpDir,
   DockerVolumeArchiveError,
@@ -231,6 +233,7 @@ import { assertCanStartBackup, beginRestore, withBackupStartLock } from './concu
 import { assertTransferServersHaveKeys } from './assert-transfer-keys';
 import { resolveRestoreHost, type ResolvedRestoreHost } from './restore-target';
 import {
+  buildRestoreSnapshot,
   effectiveRestoreConfig,
   parseRestoreSnapshot,
   resolveDbRestoreConnection,
@@ -1640,6 +1643,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   let cleanupIdentity: (() => Promise<void>) | undefined;
   let cleanupDestIdentity: (() => Promise<void>) | undefined;
   let preBackupLog = '';
+  /** Database probe run before the destination is prepared (reused by the dump branch). */
+  let databaseProbe: Awaited<ReturnType<typeof probeDatabaseDump>> | null = null;
   /** Current artifact path (function scope so a failed run can pass LB_ARTIFACT). */
   let artifactPath = '';
   let localDbTmpDir: string | null = null;
@@ -2006,6 +2011,34 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       diskSpaceLog = [diskSpaceLog, sourceLog].filter(Boolean).join('\n');
     }
 
+    // Databases: count objects before the destination is prepared, so an
+    // unexpectedly empty database fails without touching it. SQLite counts
+    // are only known inside its dump script and are checked before landing.
+    if (sourceType === 'database') {
+      if (sourceKind === 'server') {
+        sourceSsh ??= await connectToServer(normalizeServer(config.server!), sshConnectOptions);
+      }
+      databaseProbe = await probeDatabaseDump({
+        conn: connectionFromConfig(config),
+        ssh: sourceKind === 'server' ? sourceSsh : null,
+        signal,
+      });
+      if (databaseProbe.counts) {
+        const guardLog = await guardEmptyDatabase({
+          configId: config.id,
+          historyId,
+          databaseName: config.sourcePath,
+          counts: databaseProbe.counts,
+          allowEmptySource: Boolean(config.allowEmptySource),
+          currentSnapshot: buildRestoreSnapshot(config),
+        });
+        if (guardLog && !databaseProbe.warnings.some((line) => line.includes('has no tables'))) {
+          liveLog(guardLog);
+          diskSpaceLog = [diskSpaceLog, guardLog].filter(Boolean).join('\n');
+        }
+      }
+    }
+
     signal.throwIfAborted();
     livePhase('preparing destination');
     liveLog('Preparing destination…');
@@ -2315,6 +2348,21 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const dbConn = connectionFromConfig(config);
       const archiveName = archiveFileNameForDatabase(dbConn.database, dbConn.engine);
       console.log(`Dumping database: ${dbConn.engine}/${dbConn.database}`);
+      // SQLite object counts are printed by the dump script/snapshot itself;
+      // check them before the archive is accepted (manifest or rename).
+      const checkSqliteObjectCounts = async (stderr: string): Promise<string> => {
+        if (dbConn.engine !== 'sqlite') return '';
+        const counts = parseObjectCounts(stderr);
+        if (!counts) return '';
+        return guardEmptyDatabase({
+          configId: config.id,
+          historyId,
+          databaseName: config.sourcePath,
+          counts,
+          allowEmptySource: Boolean(config.allowEmptySource),
+          currentSnapshot: buildRestoreSnapshot(config),
+        });
+      };
 
       // Deduplicated runs stream the dump straight into the chunk store unless
       // the temp dir clearly has room to stage it (faster dump, shorter source
@@ -2375,13 +2423,15 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
         // Decide the dump flags and find out what the dump will leave out
         // (events, hidden triggers/routines…): one WARNING each, never a failure.
-        const probe = await probeDatabaseDump({
-          conn: dbConn,
-          ssh: remoteTarget ? sourceSsh : null,
-          signal,
-        });
+        const probe =
+          databaseProbe ??
+          (await probeDatabaseDump({
+            conn: dbConn,
+            ssh: remoteTarget ? sourceSsh : null,
+            signal,
+          }));
         dumpOptions = probe.dumpOptions;
-        dumpWarnings = probe.warnings;
+        dumpWarnings = [...probe.warnings];
         for (const warning of probe.warnings) liveLog(warning);
 
         const dedupLandOptions = {
@@ -2407,9 +2457,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           signal.throwIfAborted();
           const sourceSession = sourceSsh;
           const streamed = await landStreamedDedupArchive({
-            produce: (sink, produceSignal) =>
-              remoteTarget
-                ? streamDatabaseDumpRemote({
+            produce: async (sink, produceSignal) => {
+              const produced = remoteTarget
+                ? await streamDatabaseDumpRemote({
                     ssh: sourceSession!,
                     conn: dbConn,
                     sink,
@@ -2419,12 +2469,19 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
                     bandwidthLimitKbps,
                     signal: produceSignal,
                   })
-                : streamDatabaseDumpLocal(dbConn, {
+                : await streamDatabaseDumpLocal(dbConn, {
                     sink,
                     archiveName,
                     ...dumpOptions,
                     signal: produceSignal,
-                  }),
+                  });
+              const guardLog = await checkSqliteObjectCounts(produced.stderr);
+              if (guardLog && !produced.stderr.includes('has no tables')) {
+                dumpWarnings.push(guardLog);
+                liveLog(guardLog);
+              }
+              return produced;
+            },
             land: (stream) => landDedupArtifact({ ...dedupLandOptions, stream }),
           });
           packInspection = streamed.produced.inspection;
@@ -2484,6 +2541,12 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           // never appears under the final name.
           const dbSelfTest = packInspection.selfTest;
           selfTestLine = dbSelfTest ? formatArchiveSelfTest(dbSelfTest) : '';
+          signal.throwIfAborted();
+          const dbGuardLog = await checkSqliteObjectCounts(packStderr);
+          if (dbGuardLog && !packStderr.includes('has no tables')) {
+            dumpWarnings.push(dbGuardLog);
+            liveLog(dbGuardLog);
+          }
           signal.throwIfAborted();
 
           if (useDedup) {

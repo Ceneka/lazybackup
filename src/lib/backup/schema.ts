@@ -111,7 +111,7 @@ const backupConfigFields = {
    * files and numeric ids (-H -A -X -S --numeric-ids). Copies inherit it.
    */
   preserveMetadata: z.boolean(),
-  /** Opt out of the empty-source guard (path and Docker volume backups, and copies). */
+  /** Opt out of the empty-source guard (path, Docker volume and database backups, and copies). */
   allowEmptySource: z.boolean(),
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null/omitted = unlimited */
   bandwidthLimitKbps: z
@@ -707,7 +707,9 @@ export const backupConfigSchema = backupConfigObjectSchema
       deleteExtraneous,
       preserveMetadata: Boolean(data.preserveMetadata),
       allowEmptySource:
-        (data.sourceType === 'path' || data.sourceType === 'docker_volume') &&
+        (data.sourceType === 'path' ||
+          data.sourceType === 'docker_volume' ||
+          data.sourceType === 'database') &&
         Boolean(data.allowEmptySource),
       instanceBackupPassphrase: isInstance
         ? data.instanceBackupPassphrase ?? null
