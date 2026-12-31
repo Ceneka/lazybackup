@@ -22,6 +22,7 @@ describe('hasRunWarnings', () => {
     'Retention failed for 4 more item(s)',
     'Low disk space: /tmp has 1.0 GB free, below 2.0 GB',
     'Chunk GC warning: skipped on the last 3 runs',
+    'WARNING: Containers not started on this host: app (docker start failed)',
   ])('%s', (line) => {
     expect(hasRunWarnings(log(`sending incremental file list\n${line}\ntotal size is 1`))).toBe(true);
   });

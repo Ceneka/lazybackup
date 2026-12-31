@@ -227,6 +227,16 @@ import {
 import { detectRunningInContainer } from '@/lib/backup/container-env';
 import { localSourceNotAccessibleMessage } from '@/lib/backup/container-env-text';
 import {
+  ContainerStopError,
+  type ContainerStartFailure,
+  type PersistedStoppedContainers,
+} from '@/lib/docker/stop-containers';
+import {
+  beginContainerStopsForRun,
+  connectSourceForStop,
+  releaseContainerStops,
+} from '@/lib/backup/stop-containers-run';
+import {
   INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
   instanceBackupNeedsPassphrase,
 } from '@/lib/backup/instance-passphrase';
@@ -401,6 +411,10 @@ export type BackupConfigWithEndpoints = {
   preserveMetadata?: boolean | null;
   /** Run even when the source is unexpectedly empty (empty-source guard). */
   allowEmptySource?: boolean | null;
+  /** Container names stopped while a path/docker_volume source is copied. */
+  stopContainers?: string[] | null;
+  /** Docker volumes only: stop every running container that uses the volume. */
+  stopVolumeContainers?: boolean | null;
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null = unlimited. */
   bandwidthLimitKbps?: number | null;
   /** Optional wall-clock limit in minutes; null/undefined = no limit. */
@@ -1652,6 +1666,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   let preBackupLog = '';
   /** Pre-backup commands started, so a cancelled run has something to undo (see the catch block). */
   let preBackupStarted = false;
+  /** Containers stopped for this run; released as soon as the source was read. */
+  let containerStopSession: Awaited<ReturnType<typeof beginContainerStopsForRun>> = null;
+  const containerLogs: string[] = [];
+  let containerStartFailure: ContainerStartFailure | null = null;
   /** Database probe run before the destination is prepared (reused by the dump branch). */
   let databaseProbe: Awaited<ReturnType<typeof probeDatabaseDump>> | null = null;
   /** Current artifact path (function scope so a failed run can pass LB_ARTIFACT). */
@@ -1692,6 +1710,35 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     }
   };
   const livePhase = (phase: string) => setLivePhase('backup', historyId, phase, config.id);
+  const containerLog = (line: string) => {
+    if (!line) return;
+    containerLogs.push(line);
+    liveLog(line);
+  };
+  const persistStoppedContainers = async (
+    state: PersistedStoppedContainers | null
+  ): Promise<void> => {
+    await db
+      .update(backupHistory)
+      .set({
+        stoppedContainers: state ? JSON.stringify(state) : null,
+      })
+      .where(eq(backupHistory.id, historyId));
+  };
+  const sendContainersNotStartedAlert = (failure: ContainerStartFailure) => {
+    void import('@/lib/notify/failure-webhook')
+      .then(({ notifyContainersNotStarted }) =>
+        notifyContainersNotStarted({
+          historyId,
+          host: failure.hostLabel,
+          containers: failure.containers,
+          errorMessage: `Containers not started on ${failure.hostLabel}: ${failure.containers.join(', ')} (${failure.error})`,
+          configId: config.id,
+          backupName: config.name,
+        })
+      )
+      .catch((error) => console.error('Containers-not-started alert error:', error));
+  };
   /** Lines emitted when a transient SSH connection failure was retried. */
   const sshConnectLog: string[] = [];
   const onSshConnectRetry = (message: string) => {
@@ -1924,6 +1971,24 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         throw new Error(formatPreBackupFailureError(preBackup.failures));
       }
     }
+
+    // Stop configured containers (and the running users of a Docker volume)
+    // after pre-backup commands, before anything reads the source.
+    containerStopSession = await beginContainerStopsForRun({
+      config,
+      historyId,
+      sourceSsh,
+      connectSourceSsh: async () => {
+        sourceSsh ??= await connectSourceForStop(config, {
+          signal,
+          onRetry: onSshConnectRetry,
+        });
+        return sourceSsh;
+      },
+      persist: persistStoppedContainers,
+      onLog: containerLog,
+    });
+    signal.throwIfAborted();
 
     // In a container, "this host" is the LazyBackup container. A missing
     // local source usually means a host folder that was never mounted.
@@ -3813,6 +3878,15 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       throw new Error(`Unsupported transfer direction: ${sourceKind} → ${destinationKind}`);
     }
 
+    // Transfer completed; the source has been read (and streamed to the
+    // destination). Start stopped containers again before retention and
+    // post-backup commands run.
+    if (containerStopSession) {
+      const session = containerStopSession;
+      containerStopSession = null;
+      containerStartFailure = await releaseContainerStops(session);
+    }
+
     // Transfer completed; from here on a failure (retention, stats) must not
     // delete the artifact that was just written.
     landed = true;
@@ -3939,6 +4013,13 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         ? 'Running post-backup commands…'
         : 'Finalizing backup…'
     );
+    if (containerStartFailure) {
+      const warning = `WARNING: Containers not started on ${containerStartFailure.hostLabel}: ${containerStartFailure.containers.join(', ')} (${containerStartFailure.error})`;
+      if (!containerLogs.includes(warning)) {
+        containerLogs.push(warning);
+        liveLog(warning);
+      }
+    }
     const postBackupLog = await runConfiguredLifecycleHook({
       config,
       kind: 'postBackup',
@@ -3954,7 +4035,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       ...parsedOutput,
       logOutput: combineBackupLog(
         [linkedCopyLogHeader, preBackupLog].filter(Boolean).join('\n\n'),
-        [bandwidthLog, diskSpaceLog, sshConnectLog.join('\n'), overlapLog, backupResult.stdout]
+        [bandwidthLog, diskSpaceLog, sshConnectLog.join('\n'), overlapLog, containerLogs.join('\n'), backupResult.stdout]
           .filter(Boolean)
           .join('\n'),
         transferLogMethod(usedMethod),
@@ -3969,6 +4050,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       transferModeReason,
       ...landProvenance,
     });
+
+    if (containerStartFailure) {
+      sendContainersNotStartedAlert(containerStartFailure);
+    }
 
     // Linked copies run after a successful parent, one at a time. Fire and
     // forget: the parent's history is already written and a failing copy must
@@ -3993,6 +4078,19 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     }
   } catch (error) {
     console.error(`Backup failed: ${error}`);
+    if (containerStopSession) {
+      const session = containerStopSession;
+      containerStopSession = null;
+      const releaseFailure = await releaseContainerStops(session);
+      if (releaseFailure) containerStartFailure = releaseFailure;
+    }
+    if (
+      !containerStartFailure &&
+      error instanceof ContainerStopError &&
+      error.cleanupFailure
+    ) {
+      containerStartFailure = error.cleanupFailure;
+    }
     const cleanupLog = landed ? '' : await runFailedVersionCleanup(failedVersionCleanup);
     if (localDbTmpDir) {
       await cleanupLocalDbTmpDir(localDbTmpDir).catch(() => {});
@@ -4004,10 +4102,17 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     // says "signal SIGTERM". Store the meaningful reason instead, and keep the
     // interrupted stage's stderr in the log.
     const cancellation = cancellationErrorFromSignal(signal);
-    const failureMessage =
+    const baseFailureMessage =
       cancellation?.message ?? (error instanceof Error ? error.message : 'Unknown error');
+    const containerFailureText = containerStartFailure
+      ? `Containers not started on ${containerStartFailure.hostLabel}: ${containerStartFailure.containers.join(', ')} (${containerStartFailure.error})`
+      : '';
+    const failureMessage =
+      containerFailureText && !baseFailureMessage.includes(containerFailureText)
+        ? `${baseFailureMessage}; ${containerFailureText}`
+        : baseFailureMessage;
     const interruptDetail =
-      cancellation && error instanceof Error && error.message !== failureMessage
+      cancellation && error instanceof Error && error.message !== baseFailureMessage
         ? `--- interrupted ---\n${error.message}`
         : '';
     // Keep the transfer mode in the failure log too (the tail is what survives
@@ -4041,6 +4146,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       bandwidthLog,
       sshConnectLog.join('\n'),
       transferLog,
+      containerLogs.join('\n'),
       cancellation?.message ?? '',
       interruptDetail,
       cleanupLog,
@@ -4059,6 +4165,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       // limit is a real failure and still notifies.
       notify: cancellation?.reason !== 'user',
     });
+    if (containerStartFailure) {
+      sendContainersNotStartedAlert(containerStartFailure);
+    }
     if (config.destinationKind === 'peer' && config.enableDedup) {
       try {
         const { cleanupPeerRunObjectsForHistory } = await import(
@@ -4323,6 +4432,8 @@ async function executeLinkedCopyWithSignal(
       // parent's source selection to it.
       includePaths: null,
       deleteExtraneous: false,
+      stopContainers: null,
+      stopVolumeContainers: false,
       linkedCopy: linkInfo,
     };
     await executeBackup(transferConfig, historyId);

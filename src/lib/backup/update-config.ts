@@ -1,7 +1,9 @@
 import type { AuthPermissionView } from '@/lib/auth/permissions';
 import {
   assertCanBackUpLocalSource,
+  assertCanRetargetContainerStops,
   assertCanRetargetLifecycleCommands,
+  assertCanSetContainerStops,
   assertCanSetLifecycleCommands,
   assertCanSetRestoreTestImage,
 } from '@/lib/auth/permissions';
@@ -55,6 +57,17 @@ export async function updateBackupConfig(
   await assertParentCanKeepCopies({ id, destinationKind: candidate.destinationKind });
 
   assertCanSetLifecycleCommands(auth, input, existing);
+  assertCanSetContainerStops(
+    auth,
+    {
+      stopContainers: candidate.stopContainers,
+      stopVolumeContainers: candidate.stopVolumeContainers,
+    },
+    {
+      stopContainers: existing.stopContainers,
+      stopVolumeContainers: existing.stopVolumeContainers,
+    }
+  );
   assertCanSetRestoreTestImage(auth, input.restoreTestImage, existing.restoreTestImage);
   assertCanBackUpLocalSource(
     auth,
@@ -64,6 +77,15 @@ export async function updateBackupConfig(
     candidate.sourceKind !== existing.sourceKind ||
     candidate.serverId !== existing.serverId;
   assertCanRetargetLifecycleCommands(auth, input, existing, sourceEndpointChanged);
+  assertCanRetargetContainerStops(
+    auth,
+    {
+      stopContainers: candidate.stopContainers,
+      stopVolumeContainers: candidate.stopVolumeContainers,
+    },
+    {},
+    sourceEndpointChanged
+  );
   await assertBackupConfigReferences(candidate);
   await assertTransferServersHaveKeys(candidate);
 

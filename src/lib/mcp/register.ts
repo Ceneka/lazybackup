@@ -13,7 +13,8 @@ Versioned destinations: versionRetentionMode=count keeps the newest versionsToKe
 SSH key required on every server endpoint used in a transfer.
 preserveMetadata=true (default false) adds rsync -H -A -X -S --numeric-ids on plain path backups between local/SSH server endpoints (hard links, ACLs, xattrs, sparse files, numeric ids); rejected with enableDedup, enableEncryption, S3/Bro destinations or non-path backups; linked copies inherit their parent's value.
 A path, docker_volume or database run whose source has no files/tables fails without touching the destination when an earlier successful run of the same source had some (usually an unmounted disk or an empty database). Fix the source first; set allowEmptySource=true (default false) only when the user confirms the source is meant to be empty.
-includePaths (sourceType=path on local/server only, newline-separated relative paths, literal names, max 200) copies only those files/folders under the source; absolute paths inside sourcePath are stored relative; excludePatterns still apply inside them. Missing paths fail the run before the destination is touched (allowEmptySource only warns). Not supported for S3 sources; linked copies ignore it.`
+includePaths (sourceType=path on local/server only, newline-separated relative paths, literal names, max 200) copies only those files/folders under the source; absolute paths inside sourcePath are stored relative; excludePatterns still apply inside them. Missing paths fail the run before the destination is touched (allowEmptySource only warns). Not supported for S3 sources; linked copies ignore it.
+stopContainers (string array, path/docker_volume on local/server) stops those Docker containers while the source is copied and starts them again (newest started first stopped, reverse order started), even on failure/cancel. stopVolumeContainers=true (docker_volume only) stops every running container using the volume. Missing container names fail before stopping anything; AutoRemove containers and the LazyBackup container are refused. Setting/changing them requires remote_exec.`
 
 const DISCOVER_FIRST = `Never invent server names, volume names, container names, or IDs.
 Always resolve with find_server / list_servers / list_docker_volumes / list_docker_containers first.
@@ -556,7 +557,7 @@ ${DISCOVER_FIRST}
 Required: name, sourceKind, destinationKind, sourceType, sourcePath, destinationPath, schedule (5-field cron).
 When sourceKind=server set serverId from find_server; for docker_volume use list_docker_volumes; for database use get_container_db_hints + test_database.
 Linked copy ("also copy to…"): pass copyOfConfigId (parent backup id) plus name, destination fields, destinationPath, enableEncryption and retention; source fields and schedule are ignored. The parent must not be a copy or a Bro Space peer; its destination must differ from the copy's.
-Setting or changing preBackupCommands, postBackupCommands or onFailureCommands requires remote_exec (prefer exec_command for one-off shell).`,
+Setting or changing preBackupCommands, postBackupCommands or onFailureCommands requires remote_exec (prefer exec_command for one-off shell). Setting or changing stopContainers / stopVolumeContainers needs remote_exec too.`,
         inputSchema: z.object({
           config: z
             .record(z.string(), z.unknown())
@@ -572,7 +573,7 @@ Setting or changing preBackupCommands, postBackupCommands or onFailureCommands r
         title: 'Update backup',
         description: `Partially update a backup configuration by id: omitted fields keep their stored values, explicit null clears/resets (blank secrets keep the stored secret). ${BACKUP_GUIDE}
 Call get_backup_schema for the full JSON Schema of the config body.
-copyOfConfigId cannot be changed after creation (a copy's source comes from its parent). Setting or changing preBackupCommands, postBackupCommands or onFailureCommands requires remote_exec.`,
+copyOfConfigId cannot be changed after creation (a copy's source comes from its parent). Setting or changing preBackupCommands, postBackupCommands, onFailureCommands, stopContainers or stopVolumeContainers requires remote_exec.`,
         inputSchema: z.object({
           id: z.string(),
           config: z.record(z.string(), z.unknown()),

@@ -1,6 +1,7 @@
 import type { AuthPermissionView } from '@/lib/auth/permissions';
 import {
   assertCanBackUpLocalSource,
+  assertCanSetContainerStops,
   assertCanSetLifecycleCommands,
   assertCanSetRestoreTestImage,
 } from '@/lib/auth/permissions';
@@ -38,6 +39,10 @@ export async function createBackupConfig(body: unknown, auth: AuthPermissionView
   await assertLinkedCopyRules(validatedData);
   await assertBackupConfigReferences(validatedData);
   assertCanSetLifecycleCommands(auth, validatedData);
+  assertCanSetContainerStops(auth, {
+    stopContainers: validatedData.stopContainers,
+    stopVolumeContainers: validatedData.stopVolumeContainers,
+  });
   assertCanSetRestoreTestImage(auth, validatedData.restoreTestImage);
   assertCanBackUpLocalSource(auth, localSourceRequiresRemoteExec(validatedData));
   await assertTransferServersHaveKeys(validatedData);

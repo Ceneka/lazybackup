@@ -443,7 +443,7 @@ export async function listHistoryOp(
   ).catch(() => new Map<string, string[]>())
 
   return jsonResult(
-    rows.map(({ versionPath: _versionPath, ...row }) => ({
+    rows.map(({ versionPath: _versionPath, stoppedContainers: _stoppedContainers, ...row }) => ({
       ...row,
       artifactDamage: artifactDamageForRow(row),
       deliveryState: deliveryStateForHistoryRow({

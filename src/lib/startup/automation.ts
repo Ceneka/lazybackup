@@ -33,6 +33,16 @@ export async function startAutomation(): Promise<void> {
   );
   startRestoreTestContainerCleanup();
 
+  // Crash safety: a killed run may leave containers stopped. Start them again
+  // in the background (retries unreachable hosts). Not under recovery pause:
+  // this runs from startAutomation, which is skipped while paused.
+  const { resumeStoppedContainersAtStartup } = await import(
+    '@/lib/backup/stopped-containers-startup'
+  );
+  void resumeStoppedContainersAtStartup().catch((error) => {
+    console.error('❌ Failed to restart stopped containers:', error);
+  });
+
   // A crash can leave plaintext archives in os.tmpdir() and aborted local
   // landings as `.partial` files. Sweep them before any run starts.
   const { processStartMs, sweepStaleAppTemps } = await import('@/lib/maintenance/temp-sweep');

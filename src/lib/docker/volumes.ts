@@ -683,7 +683,10 @@ export type DockerShellRunner = (command: string) => Promise<{
   code: number;
 }>;
 
-export async function execLocalSh(command: string): Promise<{
+export async function execLocalSh(
+  command: string,
+  options?: { timeoutMs?: number }
+): Promise<{
   stdout: string;
   stderr: string;
   code: number;
@@ -691,14 +694,23 @@ export async function execLocalSh(command: string): Promise<{
   try {
     const { stdout, stderr } = await execFileAsync('sh', ['-c', command], {
       maxBuffer: 20 * 1024 * 1024,
+      ...(options?.timeoutMs ? { timeout: options.timeoutMs } : {}),
     });
     return { stdout: String(stdout), stderr: String(stderr), code: 0 };
   } catch (err: unknown) {
-    const e = err as { stdout?: string; stderr?: string; message?: string; code?: number };
+    const e = err as {
+      stdout?: string;
+      stderr?: string;
+      message?: string;
+      code?: number | string | null;
+      killed?: boolean;
+    };
+    const stderr = String(e.stderr || e.message || 'command failed');
+    const detail = e.killed ? `timed out: ${stderr}` : stderr;
     return {
       stdout: String(e.stdout || ''),
-      stderr: String(e.stderr || e.message || 'command failed'),
-      code: typeof e.code === 'number' ? e.code : 1,
+      stderr: detail,
+      code: typeof e.code === 'number' && e.code !== 0 ? e.code : 1,
     };
   }
 }

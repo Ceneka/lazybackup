@@ -118,7 +118,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'Backups',
     summary: 'Create a backup configuration',
     description:
-      'From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `local|server|s3|peer`; `sourceType` is `path|docker_volume|database|lazybackup_instance|git_repo`. A linked copy passes `copyOfConfigId` and only destination/retention fields. Token callers need `remote_exec` for lifecycle commands, a local source outside `BACKUP_STORAGE_PATH`, or a non-empty `restoreTestImage`.',
+      'From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `local|server|s3|peer`; `sourceType` is `path|docker_volume|database|lazybackup_instance|git_repo`. A linked copy passes `copyOfConfigId` and only destination/retention fields. `stopContainers` / `stopVolumeContainers` stop Docker containers while a local/server path or volume is copied and start them again afterwards. Token callers need `remote_exec` for lifecycle commands, container stops, a local source outside `BACKUP_STORAGE_PATH`, or a non-empty `restoreTestImage`.',
     access: 'write',
     body: backupConfigSchema,
     example: {

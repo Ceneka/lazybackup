@@ -5,7 +5,7 @@
 Under **Settings → Notifications**, configure a failure webhook:
 
 - **Method** — `GET`, `POST`, or `PUT`
-- **URL / headers / body** — support `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{restoreId}}`, `{{restoreTarget}}`, `{{errorMessage}}`, `{{endedAt}}`, `{{retryAttempts}}`, `{{title}}` — `Backup failed`, `Backup overdue`, `Backup verification found problems`, `Backup restore test failed`, `Restore failed` or `LazyBackup failed to start`)
+- **URL / headers / body** — support `{{tags}}` (`{{event}}`, `{{backupName}}`, `{{configId}}`, `{{historyId}}`, `{{restoreId}}`, `{{restoreTarget}}`, `{{errorMessage}}`, `{{endedAt}}`, `{{retryAttempts}}`, `{{title}}` — `Backup failed`, `Backup overdue`, `Backup verification found problems`, `Backup restore test failed`, `Containers not started after backup`, `Restore failed` or `LazyBackup failed to start`)
 - **Presets** — Default JSON, Discord, Telegram, Gotify, Uptime Kuma (push), ntfy, Slack
 
 Empty body (POST/PUT) sends the built-in JSON:
@@ -21,13 +21,13 @@ Empty body (POST/PUT) sends the built-in JSON:
 }
 ```
 
-`restore.failed` payloads add `restoreId` and `restoreTarget`; `backup.overdue` has `historyId` (last run or `""`), and `backup.verify_failed` uses `historyId` for the verification run id.
+`restore.failed` payloads add `restoreId` and `restoreTarget`; `backup.overdue` has `historyId` (last run or `""`), and `backup.verify_failed` uses `historyId` for the verification run id. `backup.containers_not_started` is sent when containers stopped for a backup could not be started again after 3 retries; the payload adds `host` and `containers` and `errorMessage` names both. A successful run stays successful with a `WARNING: Containers not started on …` line in its log; a failed run appends the message to its error.
 
 HTTPS is required (`http://` only for localhost/LAN). With `ALLOW_LAN_WEBHOOKS=true` (the default), plain LAN hostnames such as `http://ntfy:80`, `http://homeassistant:8123/hook` or `http://nas.lan/…` are accepted and checked after DNS: a private/CGNAT answer is allowed, a public one is refused. Set `ALLOW_LAN_WEBHOOKS=false` to require public HTTPS. Empty URL disables notifications. Use **Send test notification** to verify.
 
 **Scheduled retries defer alerts:** when a scheduled/catch-up/retry run fails and automatic retries are still available, the run record stays `failed` with a "retrying" warning and no webhook fires yet. The alert is sent once retries are exhausted, the error is not retryable, the config is disabled, or a retry can no longer be queued; `{{retryAttempts}}` reports how many retries ran. A later successful run (automatic retry or manual) marks the failed attempt **Recovered by retry** and sends no failure webhook. Retry chains survive a restart: if LazyBackup restarts while a retry is pending, startup re-arms future retries and queues overdue/pending ones shortly after boot through the same run queue with a small per-backup stagger; chains whose failure ended more than 24 hours ago (or whose config was disabled/deleted, a newer run already started, retries were exhausted, or the error is no longer retryable) resolve as exhausted and send one failure webhook per chain with `{{retryAttempts}}` unless another run already resolved the row. Manual runs, linked copies and restores notify immediately as before; operator cancels stay silent and time-limit cancels still notify immediately.
 
-**Alerts that could not be sent are sent again.** An outage often breaks the backup and the webhook together, so failure alerts (`backup.failed`, `restore.failed`, `backup.verify_failed`, `backup.restore_test_failed`) are stored until the endpoint accepts them. The 10-minute checker resends them after 10, 20 and 40 minutes and then hourly, also after a restart. An alert is dropped, with a line in the container log, after 3 days or 80 attempts; the newest 200 are kept.
+**Alerts that could not be sent are sent again.** An outage often breaks the backup and the webhook together, so failure alerts (`backup.failed`, `restore.failed`, `backup.verify_failed`, `backup.restore_test_failed`, `backup.containers_not_started`) are stored until the endpoint accepts them. The 10-minute checker resends them after 10, 20 and 40 minutes and then hourly, also after a restart. An alert is dropped, with a line in the container log, after 3 days or 80 attempts; the newest 200 are kept.
 
 **Interrupted runs alert too.** A run that was in progress when LazyBackup stopped is marked failed at the next start. A scheduled run is then retried like any other failed scheduled run (the attempt number is kept, so a backup that crashes the process stops at the configured number of retries) and alerts if the retries run out; a manual run or linked copy sends `backup.failed` right away.
 

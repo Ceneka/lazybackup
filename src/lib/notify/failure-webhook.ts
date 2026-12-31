@@ -25,6 +25,7 @@ export type BackupWebhookEvent =
   | 'backup.overdue'
   | 'backup.verify_failed'
   | 'backup.restore_test_failed'
+  | 'backup.containers_not_started'
   | 'restore.failed'
   | 'instance.startup_failed';
 
@@ -41,6 +42,9 @@ export type BackupFailedPayload = {
   restoreId?: string;
   /** restore.failed only: human description of the restore target. */
   restoreTarget?: string;
+  /** backup.containers_not_started: Docker host and container names left stopped. */
+  host?: string;
+  containers?: string[];
 };
 
 export type FailureWebhookConfig = {
@@ -147,6 +151,30 @@ export function buildRestoreTestFailedPayload(input: {
   };
 }
 
+export function buildContainersNotStartedPayload(input: {
+  historyId: string;
+  host: string;
+  containers: string[];
+  errorMessage?: string;
+  configId?: string | null;
+  backupName?: string | null;
+  endedAt?: Date;
+}): BackupFailedPayload {
+  const errorMessage =
+    input.errorMessage ??
+    `Containers not started on ${input.host}: ${input.containers.join(', ')}`;
+  return {
+    event: 'backup.containers_not_started',
+    backupName: input.backupName ?? null,
+    configId: input.configId ?? null,
+    historyId: input.historyId,
+    errorMessage,
+    endedAt: (input.endedAt ?? new Date()).toISOString(),
+    host: input.host,
+    containers: input.containers,
+  };
+}
+
 export function buildRestoreFailedPayload(input: {
   restoreId?: string | null;
   historyId?: string | null;
@@ -204,6 +232,8 @@ export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKe
           ? 'Backup verification found problems'
           : payload.event === 'backup.restore_test_failed'
             ? 'Backup restore test failed'
+          : payload.event === 'backup.containers_not_started'
+            ? 'Containers not started after backup'
           : payload.event === 'restore.failed'
             ? 'Restore failed'
           : payload.event === 'instance.startup_failed'
@@ -436,6 +466,57 @@ export async function loadFailureWebhookConfig(): Promise<FailureWebhookConfig |
 /**
  * Look up settings + history context and fire the failure webhook (fire-and-forget safe).
  */
+/**
+ * Fire the failure webhook for containers left stopped after a run
+ * (`event: 'backup.containers_not_started'`). Never throws.
+ */
+export async function notifyContainersNotStarted(input: {
+  historyId: string;
+  host: string;
+  containers: string[];
+  errorMessage?: string;
+  configId?: string | null;
+  backupName?: string | null;
+}): Promise<void> {
+  try {
+    const config = await loadFailureWebhookConfig();
+    if (!config) return;
+    const { db } = await import('@/lib/db');
+    const { backupHistory } = await import('@/lib/db/schema');
+    const { eq } = await import('drizzle-orm');
+    let configId = input.configId ?? null;
+    let backupName = input.backupName ?? null;
+    if (!configId || !backupName) {
+      const history = await db.query.backupHistory.findFirst({
+        where: eq(backupHistory.id, input.historyId),
+        columns: { configId: true },
+        with: { backupConfig: { columns: { name: true } } },
+      });
+      configId = configId ?? history?.configId ?? null;
+      backupName = backupName ?? history?.backupConfig?.name ?? null;
+    }
+    const payload = buildContainersNotStartedPayload({
+      historyId: input.historyId,
+      host: input.host,
+      containers: input.containers,
+      errorMessage:
+        input.errorMessage ??
+        `Containers not started on ${input.host}: ${input.containers.join(', ')}`,
+      configId,
+      backupName,
+    });
+    const { sendAlertReliably } = await import('./alert-outbox');
+    const result = await sendAlertReliably(config, payload);
+    if (!result.ok) {
+      console.error(
+        `Containers-not-started webhook failed, will be sent again later: ${result.error}`
+      );
+    }
+  } catch (error) {
+    console.error('Containers-not-started webhook notify error:', error);
+  }
+}
+
 export async function notifyBackupFailure(input: {
   historyId: string;
   errorMessage: string;
