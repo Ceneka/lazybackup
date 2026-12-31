@@ -84,7 +84,7 @@ const backupConfigFields = {
   preBackupCommands: z.string().nullable().optional(),
   /** Run after a successful run; a non-zero exit is logged, never fails the run. */
   postBackupCommands: z.string().nullable().optional(),
-  /** Run when a run fails (skipped for an operator cancel, runs on a time limit). */
+  /** Run when a run fails or times out; on a user cancel only if pre-backup commands started. */
   onFailureCommands: z.string().nullable().optional(),
   dbEngine: dbEngineSchema.nullable().optional(),
   dbClient: dbClientSchema.nullable().optional(),

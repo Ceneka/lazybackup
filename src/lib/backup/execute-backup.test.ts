@@ -629,7 +629,7 @@ describe('executeBackup', () => {
     expect(options?.logOutput).toContain('On-failure command failed (exit 4): exit 4');
   });
 
-  test('a user cancel skips on-failure commands but a time limit runs them', async () => {
+  test('a user cancel without pre-backup commands skips on-failure commands but a time limit runs them', async () => {
     const userMarker = path.join(tmpRoot, 'user-cancel-hook.txt');
     const timeoutMarker = path.join(tmpRoot, 'timeout-hook.txt');
 
@@ -666,6 +666,77 @@ describe('executeBackup', () => {
       timeoutHandle.finish();
     }
     expect(await fs.stat(timeoutMarker).then(() => true).catch(() => false)).toBe(true);
+  });
+
+  test('a user cancel before pre-backup commands start still skips on-failure commands', async () => {
+    const preMarker = path.join(tmpRoot, 'pre-never-started.txt');
+    const hookMarker = path.join(tmpRoot, 'hook-never-started.txt');
+    const config = baseLocalConfig({
+      sourcePath: path.join(tmpRoot, 'cancel-pre-src'),
+      destinationPath: path.join(tmpRoot, 'cancel-pre-dest'),
+      preBackupCommands: `touch ${JSON.stringify(preMarker)}`,
+      onFailureCommands: `touch ${JSON.stringify(hookMarker)}`,
+    });
+    const handle = acquireRunControl('hist-cancel-before-pre');
+    try {
+      expect(cancelRun('hist-cancel-before-pre')).toBe(true);
+      await expect(executeBackup(config, 'hist-cancel-before-pre')).rejects.toThrow(
+        'Cancelled by user'
+      );
+    } finally {
+      handle.finish();
+    }
+    expect(await fs.stat(preMarker).then(() => true).catch(() => false)).toBe(false);
+    expect(await fs.stat(hookMarker).then(() => true).catch(() => false)).toBe(false);
+    const options = updateFailure.mock.calls.at(-1)?.[2];
+    expect(options?.logOutput ?? '').not.toContain('On-Failure Commands');
+  });
+
+  test('a user cancel during pre-backup commands runs on-failure with LB_STATUS=cancelled', async () => {
+    const preMarker = path.join(tmpRoot, 'pre-running.txt');
+    const hookMarker = path.join(tmpRoot, 'hook-cancelled.txt');
+    const config = baseLocalConfig({
+      sourcePath: path.join(tmpRoot, 'cancel-pre-running-src'),
+      destinationPath: path.join(tmpRoot, 'cancel-pre-running-dest'),
+      preBackupCommands: `touch ${JSON.stringify(preMarker)}\nsleep 5`,
+      onFailureCommands: `printf '%s|%s' "$LB_STATUS" "$LB_ERROR" > ${JSON.stringify(hookMarker)}`,
+    });
+    const handle = acquireRunControl('hist-cancel-during-pre');
+    const running = executeBackup(config, 'hist-cancel-during-pre');
+    let started = false;
+    for (let i = 0; i < 100; i += 1) {
+      started = await fs.access(preMarker).then(() => true, () => false);
+      if (started) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(started).toBe(true);
+    try {
+      expect(cancelRun('hist-cancel-during-pre')).toBe(true);
+      await expect(running).rejects.toThrow('Cancelled by user');
+    } finally {
+      handle.finish();
+    }
+    expect(await fs.readFile(hookMarker, 'utf8')).toBe('cancelled|');
+    const options = updateFailure.mock.calls.at(-1)?.[2];
+    expect(options?.notify).toBe(false);
+    expect(options?.logOutput).toContain('On-Failure Commands');
+  });
+
+  test('a failing pre-backup command still reaches on-failure commands with LB_STATUS=failed', async () => {
+    const hookMarker = path.join(tmpRoot, 'hook-pre-failed.txt');
+    const config = baseLocalConfig({
+      sourcePath: path.join(tmpRoot, 'pre-fail-src'),
+      destinationPath: path.join(tmpRoot, 'pre-fail-dest'),
+      preBackupCommands: 'exit 3',
+      onFailureCommands: `printf '%s' "$LB_STATUS" > ${JSON.stringify(hookMarker)}`,
+    });
+    await expect(executeBackup(config, 'hist-pre-failed')).rejects.toThrow(
+      /Pre-backup command failed/
+    );
+    expect(await fs.readFile(hookMarker, 'utf8')).toBe('failed');
+    const options = updateFailure.mock.calls.at(-1)?.[2];
+    expect(options?.notify).toBe(true);
+    expect(options?.logOutput).toContain('On-Failure Commands');
   });
 
   test('lifecycle hooks skip copies, S3, Git and instance sources', () => {

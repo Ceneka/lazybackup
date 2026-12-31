@@ -31,6 +31,17 @@ describe('buildLifecycleEnvPrefix', () => {
     expect(prefix).toContain("LB_ERROR=''");
   });
 
+  test('exports LB_STATUS=cancelled with an empty LB_ERROR on a cancel', () => {
+    const prefix = buildLifecycleEnvPrefix({
+      backupId: 'cfg-1',
+      historyId: 'hist-1',
+      status: 'cancelled',
+      errorMessage: 'Cancelled by user',
+    });
+    expect(prefix).toContain("LB_STATUS='cancelled'");
+    expect(prefix).toContain("LB_ERROR=''");
+  });
+
   test('collapses a failure message to one line and caps LB_ERROR', () => {
     const error = `line one\nline two\r\n${'x'.repeat(600)}`;
     const prefix = buildLifecycleEnvPrefix({

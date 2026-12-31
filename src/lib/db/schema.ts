@@ -129,7 +129,7 @@ export const backupConfigs = sqliteTable('backup_configs', {
   preBackupCommands: text('pre_backup_commands'), // Commands to run before backup starts
   /** Commands to run after a successful run (never fail the backup) */
   postBackupCommands: text('post_backup_commands'),
-  /** Commands to run when a run fails (skipped for a user cancel) */
+  /** Commands to run when a run fails; on user cancel only if pre-backup commands started */
   onFailureCommands: text('on_failure_commands'),
   /** Database dump settings when sourceType === 'database' */
   dbEngine: text('db_engine', { enum: ['postgres', 'mysql', 'mariadb', 'sqlite'] }),

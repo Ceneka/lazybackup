@@ -380,7 +380,7 @@ export type BackupConfigWithEndpoints = {
   preBackupCommands?: string | null;
   /** Runs after a successful run; a failing hook never fails the backup. */
   postBackupCommands?: string | null;
-  /** Runs when a run fails (not on an operator cancel; yes on a time limit). */
+  /** Runs on failure/time limit; on an operator cancel only when pre-backup commands had started. */
   onFailureCommands?: string | null;
   dbEngine?: 'postgres' | 'mysql' | 'mariadb' | 'sqlite' | null;
   dbClient?: 'native' | 'docker' | null;
@@ -1643,6 +1643,8 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   let cleanupIdentity: (() => Promise<void>) | undefined;
   let cleanupDestIdentity: (() => Promise<void>) | undefined;
   let preBackupLog = '';
+  /** Pre-backup commands started, so a cancelled run has something to undo (see the catch block). */
+  let preBackupStarted = false;
   /** Database probe run before the destination is prepared (reused by the dump branch). */
   let databaseProbe: Awaited<ReturnType<typeof probeDatabaseDump>> | null = null;
   /** Current artifact path (function scope so a failed run can pass LB_ARTIFACT). */
@@ -1882,6 +1884,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       config.preBackupCommands.trim() &&
       shouldRunPreBackupCommands(sourceKind, sourceType)
     ) {
+      signal.throwIfAborted();
       let executePreBackupCommand: (command: string) => Promise<PreBackupCommandResult>;
 
       if (sourceKind === 'server' && config.server) {
@@ -1903,6 +1906,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         };
       }
 
+      preBackupStarted = true;
       const preBackup = await runPreBackupCommands(
         config.preBackupCommands,
         executePreBackupCommand,
@@ -3986,22 +3990,25 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     const transferLog = transferMode
       ? transferModeSummary(transferMode, transferModeReason ?? undefined)
       : '';
-    // On-failure commands add context to the failed row. An operator cancel is
-    // deliberate and skips them; a time limit still runs them. Never throws,
-    // and its short budget cannot delay the failure write/webhook.
-    const onFailureLog =
-      cancellation?.reason === 'user'
-        ? ''
-        : await runConfiguredLifecycleHook({
-            config,
-            kind: 'onFailure',
-            historyId,
-            status: 'failed',
-            artifactPath: landed ? artifactPath : '',
-            errorMessage: failureMessage,
-            sourceSsh,
-            connectOptions: { onRetry: onSshConnectRetry },
-          });
+    // On-failure commands undo pre-backup work. An operator cancel runs them
+    // only when this run really started its pre-backup commands (with
+    // LB_STATUS=cancelled), on a fresh session and without the aborted run
+    // signal; a time limit or failure runs them as before. Never throws, and
+    // its short budget cannot delay the failure write/webhook.
+    const userCancelled = cancellation?.reason === 'user';
+    const runOnFailure = !userCancelled || preBackupStarted;
+    const onFailureLog = !runOnFailure
+      ? ''
+      : await runConfiguredLifecycleHook({
+          config,
+          kind: 'onFailure',
+          historyId,
+          status: userCancelled ? 'cancelled' : 'failed',
+          artifactPath: landed ? artifactPath : '',
+          errorMessage: failureMessage,
+          sourceSsh: userCancelled ? null : sourceSsh,
+          connectOptions: { onRetry: onSshConnectRetry },
+        });
     const failureLog = [
       linkedCopyLogHeader,
       preBackupLog,

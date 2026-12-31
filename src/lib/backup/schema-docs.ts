@@ -30,7 +30,8 @@ export const BACKUP_FIELD_DOCS = {
     'Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec`',
   postBackupCommands:
     'Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec`',
-  onFailureCommands: 'Shell commands run when a run fails. Tokens need `remote_exec`',
+  onFailureCommands:
+    'Shell commands run when a run fails or hits its time limit, and on a user cancel when pre-backup commands had started (`LB_STATUS=cancelled`). Tokens need `remote_exec`',
   dbEngine: 'Database engine, when `sourceType` is `database`',
   dbClient:
     'Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker`',

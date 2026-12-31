@@ -611,7 +611,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'History',
     summary: 'Cancel a running backup',
     description:
-      'Aborts a backup active in this process. The run ends failed with `Cancelled by user`, fires no failure webhook, and a cancelled linked copy is not started. Bodyless.',
+      'Aborts a backup active in this process. The run ends failed with `Cancelled by user`, fires no failure webhook, and a cancelled linked copy is not started. On-failure commands run with `LB_STATUS=cancelled` when the run had already started its pre-backup commands. Bodyless.',
     access: 'write',
     params: { id: 'History entry id' },
     responses: {

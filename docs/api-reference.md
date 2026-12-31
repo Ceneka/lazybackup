@@ -1035,7 +1035,7 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `includePaths` | string \| null | no | Only these paths under the source folder, one per line (relative, literal names, max 200). Folder `path` backups from this host or a server only; not S3 |
 | `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
-| `onFailureCommands` | string \| null | no | Shell commands run when a run fails. Tokens need `remote_exec` |
+| `onFailureCommands` | string \| null | no | Shell commands run when a run fails or hits its time limit, and on a user cancel when pre-backup commands had started (`LB_STATUS=cancelled`). Tokens need `remote_exec` |
 | `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
 | `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker` · enum: `native`, `docker` |
 | `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker`. In the UI, picking a container replaces connection fields you have not edited |
@@ -1261,7 +1261,7 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `includePaths` | string \| null | no | Only these paths under the source folder, one per line (relative, literal names, max 200). Folder `path` backups from this host or a server only; not S3 |
 | `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
-| `onFailureCommands` | string \| null | no | Shell commands run when a run fails. Tokens need `remote_exec` |
+| `onFailureCommands` | string \| null | no | Shell commands run when a run fails or hits its time limit, and on a user cancel when pre-backup commands had started (`LB_STATUS=cancelled`). Tokens need `remote_exec` |
 | `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
 | `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker` · enum: `native`, `docker` |
 | `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker`. In the UI, picking a container replaces connection fields you have not edited |
@@ -1896,7 +1896,7 @@ curl -sS -X DELETE "$LB_URL/api/history/<id>" \
 
 ### `POST /api/history/{id}/cancel` — Cancel a running backup
 
-Aborts a backup active in this process. The run ends failed with `Cancelled by user`, fires no failure webhook, and a cancelled linked copy is not started. Bodyless.
+Aborts a backup active in this process. The run ends failed with `Cancelled by user`, fires no failure webhook, and a cancelled linked copy is not started. On-failure commands run with `LB_STATUS=cancelled` when the run had already started its pre-backup commands. Bodyless.
 
 **Access:** `write` · **MCP:** `cancel_run`
 

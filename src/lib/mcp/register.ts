@@ -611,7 +611,7 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
       {
         title: 'Cancel running backup',
         description:
-          'Stop a running backup or linked copy. It ends failed with "Cancelled by user" and does not fire the failure webhook. Use get_history/list_history to find a running historyId.',
+          'Stop a running backup or linked copy. It ends failed with "Cancelled by user" and does not fire the failure webhook; on-failure commands run with LB_STATUS=cancelled only if the run had started its pre-backup commands. Use get_history/list_history to find a running historyId.',
         inputSchema: z.object({
           id: z.string().describe('History entry id of the running run'),
         }),

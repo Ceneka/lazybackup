@@ -13,7 +13,7 @@ import { formatPreBackupCommandLog } from './log-format';
  * and on-failure only adds context to a run that already failed.
  */
 
-export type LifecycleCommandStatus = 'success' | 'failed';
+export type LifecycleCommandStatus = 'success' | 'failed' | 'cancelled';
 
 export type LifecycleCommandLabel = 'post-backup' | 'on-failure';
 

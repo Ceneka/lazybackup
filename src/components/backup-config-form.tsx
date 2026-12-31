@@ -2843,8 +2843,10 @@ export function BackupConfigForm({
               aria-invalid={Boolean(fieldError("onFailureCommands"))}
             />
             <p className="text-xs text-muted-foreground">
-              Runs on the same host when a run fails or hits its time limit, but not
-              when you cancel it from History. Output goes to the failed run&apos;s log.
+              Runs on the same host when a run fails or hits its time limit. If you cancel
+              a run, they still run with <code>LB_STATUS=cancelled</code> when the
+              pre-backup commands had already started (to undo them). Output goes to the
+              failed run&apos;s log.
             </p>
             <FieldError message={fieldError("onFailureCommands")} />
           </div>
@@ -2854,8 +2856,8 @@ export function BackupConfigForm({
           <p className="text-xs text-muted-foreground">
             Post-backup and on-failure commands get{" "}
             <code>LB_BACKUP_ID LB_BACKUP_NAME LB_HISTORY_ID LB_ARTIFACT</code>,{" "}
-            <code>LB_STATUS</code> (success or failed) and <code>LB_ERROR</code> (empty,
-            or a one-line failure).
+            <code>LB_STATUS</code> (success, failed or cancelled) and <code>LB_ERROR</code>{" "}
+            (empty, or a one-line failure).
           </p>
         )}
       </FormSection>
