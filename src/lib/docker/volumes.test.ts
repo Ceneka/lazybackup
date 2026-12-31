@@ -241,6 +241,13 @@ describe('localDockerFailureMessage', () => {
         'docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?.'
       )
     ).toContain('-v /var/run/docker.sock:/var/run/docker.sock');
+    // Wording of Docker 28 and later.
+    for (const detail of [
+      'failed to connect to the docker API at tcp://dind:2375: lookup dind: no such host',
+      'permission denied while trying to connect to the docker API at unix:///var/run/docker.sock',
+    ]) {
+      expect(localDockerFailureMessage(detail)).toContain('mount the host Docker socket');
+    }
     expect(localDockerFailureMessage('/bin/sh: 1: docker: not found')).toContain(
       'The Docker CLI is not installed'
     );

@@ -449,9 +449,12 @@ export async function selectRestoreTestDockerHost(options: {
   if (local) return { host: local, reason: null };
   return {
     host: null,
-    reason:
-      localUnavailable ??
+    reason: [
       'No Docker engine is available on the source server or on this host, so the restore test cannot run here.',
+      localUnavailable,
+    ]
+      .filter(Boolean)
+      .join(' '),
   };
 }
 

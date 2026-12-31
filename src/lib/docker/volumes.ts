@@ -738,7 +738,7 @@ const DOCKER_SOCKET_PERMISSION_HINT =
   'Docker reported permission denied on the socket; the LazyBackup process must be allowed to use it. The official image runs as root, so check a non-root --user, rootless Docker, or the socket permissions.';
 
 const DOCKER_DAEMON_UNAVAILABLE_RE =
-  /Cannot connect to the Docker daemon|Is the docker daemon running|error during connect|dial unix .*docker\.sock: connect|permission denied while trying to connect to the Docker daemon socket/i;
+  /(?:cannot|failed to) connect to the docker (?:daemon|API)|Is the docker daemon running|error during connect|dial unix .*docker\.sock: connect|permission denied while trying to connect to the docker (?:daemon socket|API)/i;
 
 /** One clear local Docker failure message for UI, Validate, dumps and tests. */
 export function formatLocalDockerUnavailable(detail: string): string {
