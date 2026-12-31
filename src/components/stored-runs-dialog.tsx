@@ -174,8 +174,7 @@ export function StoredRunsButton({
                   <CheckCircle2Icon />
                   <AlertTitle>Nothing new in storage</AlertTitle>
                   <AlertDescription>
-                    Every complete backup found at this destination already has a history
-                    row.
+                    History already shows every backup found here.
                   </AlertDescription>
                 </Alert>
               ) : (
