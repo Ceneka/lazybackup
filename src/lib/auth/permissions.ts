@@ -365,6 +365,77 @@ export class RemoteExecPermissionError extends Error {
   }
 }
 
+export type StopContainerPermissionValues = {
+  stopContainers?: string[] | null
+  stopVolumeContainers?: boolean | null
+}
+
+function activeStopContainerNames(value: string[] | null | undefined): string {
+  if (!Array.isArray(value)) return '[]'
+  const names = [...new Set(value.map((name) => name.trim()).filter(Boolean))].sort()
+  return names.length ? JSON.stringify(names) : '[]'
+}
+
+export function stopContainersChangeRequiresRemoteExec(
+  incoming: StopContainerPermissionValues,
+  existing?: StopContainerPermissionValues
+): boolean {
+  const nextContainers = activeStopContainerNames(incoming.stopContainers)
+  const nextVolume = incoming.stopVolumeContainers === true
+  const prevContainers = activeStopContainerNames(existing?.stopContainers)
+  const prevVolume = existing?.stopVolumeContainers === true
+  const containersChanged =
+    nextContainers !== '[]' && nextContainers !== prevContainers
+  const volumeChanged = nextVolume && !prevVolume
+  return containersChanged || volumeChanged
+}
+
+/** Stopping containers is remote execution (same gate as backup commands). */
+export function assertCanSetContainerStops(
+  auth: AuthPermissionView,
+  incoming: StopContainerPermissionValues,
+  existing?: StopContainerPermissionValues
+): void {
+  if (!stopContainersChangeRequiresRemoteExec(incoming, existing)) return
+  if (!authAllowsRemoteExec(auth)) {
+    throw new RemoteExecPermissionError(
+      'API tokens need the remote_exec permission to stop containers during a backup. Create a token with “Allow remote command execution” (or use a browser session).'
+    )
+  }
+}
+
+/**
+ * Moving a backup that stops containers to another source host runs docker
+ * stop/start there; treat it like moving shell commands.
+ */
+export function assertCanRetargetContainerStops(
+  auth: AuthPermissionView,
+  incoming: StopContainerPermissionValues,
+  existing: StopContainerPermissionValues,
+  sourceEndpointChanged: boolean
+): void {
+  if (!sourceEndpointChanged) return
+  const effective: StopContainerPermissionValues = {
+    stopContainers:
+      incoming.stopContainers === undefined
+        ? existing.stopContainers
+        : incoming.stopContainers,
+    stopVolumeContainers:
+      incoming.stopVolumeContainers === undefined
+        ? existing.stopVolumeContainers
+        : incoming.stopVolumeContainers,
+  }
+  const active =
+    activeStopContainerNames(effective.stopContainers) !== '[]' ||
+    effective.stopVolumeContainers === true
+  if (!active) return
+  if (!authAllowsRemoteExec(auth)) {
+    throw new RemoteExecPermissionError(
+      'API token lacks remote_exec permission. Moving a backup that stops containers to another source host would stop and start containers on the new host.'
+    )
+  }
+}
+
 export const RESTORE_TEST_IMAGE_DENIED =
   'API tokens need the remote_exec permission to set a restore test image. The image runs containers on this host or the source server. Create a token with “Allow remote command execution” (or use a browser session).'
 

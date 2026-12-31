@@ -313,11 +313,18 @@ export const connectionOperations: ApiOperation[] = [
     path: '/api/servers/{id}/docker/containers',
     tag: 'Docker',
     summary: 'List Docker containers on a server',
-    description: 'Lists running containers on a configured SSH server.',
+    description:
+      'Lists running containers on a configured SSH server. With `volume`, also returns `volumeContainers`: running containers using that volume with their image and detected database engine (`postgres|mysql|mariadb|mongo|null`).',
     access: 'read',
     params: { id: 'Server id' },
+    query: {
+      volume: {
+        description: 'Volume name to list its running containers and database image kind',
+        schema: z.string(),
+      },
+    },
     responses: {
-      200: { description: '`{ containers }`' },
+      200: { description: '`{ containers }` or, with `volume`, `{ containers, volumeContainers }`' },
       400: { description: 'Docker unavailable or SSH error' },
       404: { description: 'Server not found' },
     },
@@ -360,10 +367,17 @@ export const connectionOperations: ApiOperation[] = [
     path: '/api/docker/containers',
     tag: 'Docker',
     summary: 'List Docker containers on this host',
-    description: 'Lists running containers from the local Docker socket.',
+    description:
+      'Lists running containers from the local Docker socket. With `volume`, also returns `volumeContainers`: running containers using that volume with their image and detected database engine (`postgres|mysql|mariadb|mongo|null`).',
     access: 'read',
+    query: {
+      volume: {
+        description: 'Volume name to list its running containers and database image kind',
+        schema: z.string(),
+      },
+    },
     responses: {
-      200: { description: '`{ containers }`' },
+      200: { description: '`{ containers }` or, with `volume`, `{ containers, volumeContainers }`' },
       400: { description: 'Docker unavailable (`code` included)' },
       500: { description: 'Not in Node.js runtime' },
     },

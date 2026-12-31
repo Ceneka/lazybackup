@@ -1109,7 +1109,7 @@ Example response (200):
 
 ### `POST /api/backups` — Create a backup configuration
 
-From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `local|server|s3|peer`; `sourceType` is `path|docker_volume|database|lazybackup_instance|git_repo`. A linked copy passes `copyOfConfigId` and only destination/retention fields. Token callers need `remote_exec` for lifecycle commands, a local source outside `BACKUP_STORAGE_PATH`, or a non-empty `restoreTestImage`.
+From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `local|server|s3|peer`; `sourceType` is `path|docker_volume|database|lazybackup_instance|git_repo`. A linked copy passes `copyOfConfigId` and only destination/retention fields. `stopContainers` / `stopVolumeContainers` stop Docker containers while a local/server path or volume is copied and start them again afterwards. Token callers need `remote_exec` for lifecycle commands, container stops, a local source outside `BACKUP_STORAGE_PATH`, or a non-empty `restoreTestImage`.
 
 **Access:** `write` · **MCP:** `create_backup`
 
@@ -1135,6 +1135,8 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
 | `onFailureCommands` | string \| null | no | Shell commands run when a run fails or hits its time limit, and on a user cancel when pre-backup commands had started (`LB_STATUS=cancelled`). Tokens need `remote_exec` |
+| `stopContainers` | string[] \| null | no | Container names stopped while a path or Docker volume backup is copied, then started again (max 200; local/server sources only). Tokens need `remote_exec` · default: `null` |
+| `stopVolumeContainers` | boolean | no | Docker volumes only: stop every running container that uses the volume during the backup, then start those again. Tokens need `remote_exec` · default: `false` |
 | `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
 | `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker` · enum: `native`, `docker` |
 | `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker`. In the UI, picking a container replaces connection fields you have not edited |
@@ -1442,6 +1444,8 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
 | `onFailureCommands` | string \| null | no | Shell commands run when a run fails or hits its time limit, and on a user cancel when pre-backup commands had started (`LB_STATUS=cancelled`). Tokens need `remote_exec` |
+| `stopContainers` | string[] \| null | no | Container names stopped while a path or Docker volume backup is copied, then started again (max 200; local/server sources only). Tokens need `remote_exec` |
+| `stopVolumeContainers` | boolean \| null | no | Docker volumes only: stop every running container that uses the volume during the backup, then start those again. Tokens need `remote_exec` |
 | `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
 | `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker` · enum: `native`, `docker` |
 | `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker`. In the UI, picking a container replaces connection fields you have not edited |
@@ -2827,9 +2831,15 @@ curl -sS -X POST "$LB_URL/api/servers/<id>/test" \
 
 ### `GET /api/docker/containers` — List Docker containers on this host
 
-Lists running containers from the local Docker socket.
+Lists running containers from the local Docker socket. With `volume`, also returns `volumeContainers`: running containers using that volume with their image and detected database engine (`postgres|mysql|mariadb|mongo|null`).
 
 **Access:** `read` · **MCP:** `list_docker_containers`
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `volume` | query | string | no | Volume name to list its running containers and database image kind |
 
 **Example**
 
@@ -2840,7 +2850,7 @@ curl -sS "$LB_URL/api/docker/containers" \
 
 **Responses**
 
-- **200** — `{ containers }`
+- **200** — `{ containers }` or, with `volume`, `{ containers, volumeContainers }`
 - **400** — Docker unavailable (`code` included)
 - **401** — Missing or invalid credentials
 - **500** — Not in Node.js runtime
@@ -2893,7 +2903,7 @@ curl -sS "$LB_URL/api/docker/volumes" \
 
 ### `GET /api/servers/{id}/docker/containers` — List Docker containers on a server
 
-Lists running containers on a configured SSH server.
+Lists running containers on a configured SSH server. With `volume`, also returns `volumeContainers`: running containers using that volume with their image and detected database engine (`postgres|mysql|mariadb|mongo|null`).
 
 **Access:** `read` · **MCP:** `list_docker_containers`
 
@@ -2902,6 +2912,7 @@ Lists running containers on a configured SSH server.
 | Name | In | Type | Required | Description |
 |------|----|------|----------|-------------|
 | `id` | path | string | yes | Server id |
+| `volume` | query | string | no | Volume name to list its running containers and database image kind |
 
 **Example**
 
@@ -2912,7 +2923,7 @@ curl -sS "$LB_URL/api/servers/<id>/docker/containers" \
 
 **Responses**
 
-- **200** — `{ containers }`
+- **200** — `{ containers }` or, with `volume`, `{ containers, volumeContainers }`
 - **400** — Docker unavailable or SSH error
 - **401** — Missing or invalid credentials
 - **404** — Server not found

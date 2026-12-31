@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { detectRunningInContainer, isPathOnMountedVolume } from './container-env';
+import {
+  detectOwnContainerIdentity,
+  detectRunningInContainer,
+  isOwnContainer,
+  isPathOnMountedVolume,
+} from './container-env';
 import {
   CONTAINER_LOCAL_SOURCE_HINT,
   localSourceNotAccessibleMessage,
@@ -12,6 +17,41 @@ describe('detectRunningInContainer', () => {
       true
     );
     expect(await detectRunningInContainer(async () => false)).toBe(false);
+  });
+});
+
+describe('detectOwnContainerIdentity', () => {
+  test('is null outside a container and reads hostname + cgroup id inside', async () => {
+    expect(
+      await detectOwnContainerIdentity({
+        fileExists: async () => false,
+        hostname: () => 'host',
+      })
+    ).toBeNull();
+    const identity = await detectOwnContainerIdentity({
+      fileExists: async (p) => p === '/.dockerenv',
+      hostname: () => 'abc123def456',
+      readFile: async (p) =>
+        p === '/proc/self/cgroup'
+          ? '0::/docker/abc123def4567890abc123def4567890abc123def4567890abc123def4567890'
+          : '',
+    });
+    expect(identity?.hostname).toBe('abc123def456');
+    expect(identity?.ids).toContain('abc123def456');
+    expect(identity?.ids).toContain(
+      'abc123def4567890abc123def4567890abc123def4567890abc123def4567890'
+    );
+  });
+
+  test('matches a container by id prefix or configured hostname', () => {
+    const own = {
+      hostname: 'abc123def456',
+      ids: ['abc123def456', 'abc123def4567890'],
+    };
+    expect(isOwnContainer({ id: 'abc123def4567890', hostname: 'random' }, own)).toBe(true);
+    expect(isOwnContainer({ id: 'other', hostname: 'abc123def456' }, own)).toBe(true);
+    expect(isOwnContainer({ id: 'other', hostname: 'something' }, own)).toBe(false);
+    expect(isOwnContainer({ id: 'abc123def4567890' }, null)).toBe(false);
   });
 });
 

@@ -4,6 +4,7 @@ export const FAILURE_EVENT_TYPES = [
   'backup.overdue',
   'backup.verify_failed',
   'backup.restore_test_failed',
+  'backup.containers_not_started',
   'restore.failed',
   'instance.startup_failed',
 ] as const
@@ -23,6 +24,7 @@ export const NOTIFICATION_EVENT_LABELS: Record<NotificationEventType, string> = 
   'backup.overdue': 'Backup overdue',
   'backup.verify_failed': 'Backup verification found problems',
   'backup.restore_test_failed': 'Backup restore test failed',
+  'backup.containers_not_started': 'Containers were not started again',
   'restore.failed': 'Restore failed',
   'instance.startup_failed': 'LazyBackup failed to start',
   'backup.warning': 'Backup finished with warnings',

@@ -47,6 +47,7 @@ const NOT_NULL_DEFAULTS = {
   deleteExtraneous: false,
   preserveMetadata: false,
   allowEmptySource: false,
+  stopVolumeContainers: false,
   enableVersioning: false,
   enableFileRetention: false,
 } as const satisfies Partial<Record<keyof BackupConfigRow, boolean | string>>;
@@ -59,6 +60,8 @@ const SOURCE_CLEANUP_KEYS = [
   'sourceS3ProfileId',
   'sourceGitRepoId',
   'includePaths',
+  'stopContainers',
+  'stopVolumeContainers',
 ] as const;
 
 const DATABASE_CLEANUP_KEYS = [

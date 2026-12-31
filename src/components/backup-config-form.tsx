@@ -30,9 +30,12 @@ import {
   Server,
   useLocalDockerContainers,
   useLocalDockerVolumes,
+  useLocalVolumeContainers,
   useServerDockerContainers,
   useServerDockerVolumes,
+  useServerVolumeContainers,
 } from "@/lib/hooks/useServers"
+import { StopContainersSection } from "@/components/stop-containers-section"
 import { useS3Profiles, type S3Profile } from "@/lib/hooks/useS3Profiles"
 import { useEncryption } from "@/lib/hooks/useEncryption"
 import { PeerPresence } from "@/components/peer/peer-presence"
@@ -853,6 +856,10 @@ export function backupToFormData(backup: Backup): BackupFormData {
     deleteExtraneous: Boolean(backup.deleteExtraneous),
     preserveMetadata: Boolean(backup.preserveMetadata),
     allowEmptySource: Boolean(backup.allowEmptySource),
+    stopContainers: Array.isArray(backup.stopContainers)
+      ? backup.stopContainers
+      : [],
+    stopVolumeContainers: Boolean(backup.stopVolumeContainers),
     bandwidthLimitMbps: formatBandwidthLimitInput(backup.bandwidthLimitKbps),
     runTimeoutMinutes:
       backup.runTimeoutMinutes != null ? String(backup.runTimeoutMinutes) : "",
@@ -1172,6 +1179,43 @@ export function BackupConfigForm({
   const containersErrorCode = (
     activeContainersQuery.error as (Error & { code?: string }) | null
   )?.code
+
+  const showStopContainers =
+    !isCopyMode &&
+    (formData.sourceKind === "local" || formData.sourceKind === "server") &&
+    (formData.sourceType === "path" || formData.sourceType === "docker_volume")
+  const stopServerPathContainersQuery = useServerDockerContainers(
+    formData.serverId,
+    showStopContainers &&
+      formData.sourceType === "path" &&
+      formData.sourceKind === "server"
+  )
+  const stopLocalPathContainersQuery = useLocalDockerContainers(
+    showStopContainers &&
+      formData.sourceType === "path" &&
+      formData.sourceKind === "local"
+  )
+  const stopPathContainersQuery =
+    formData.sourceKind === "local"
+      ? stopLocalPathContainersQuery
+      : stopServerPathContainersQuery
+  const stopServerVolumeContainersQuery = useServerVolumeContainers(
+    formData.serverId,
+    formData.sourcePath,
+    showStopContainers &&
+      formData.sourceType === "docker_volume" &&
+      formData.sourceKind === "server"
+  )
+  const stopLocalVolumeContainersQuery = useLocalVolumeContainers(
+    formData.sourcePath,
+    showStopContainers &&
+      formData.sourceType === "docker_volume" &&
+      formData.sourceKind === "local"
+  )
+  const stopVolumeContainersQuery =
+    formData.sourceKind === "local"
+      ? stopLocalVolumeContainersQuery
+      : stopServerVolumeContainersQuery
 
   const sourceServer = servers.find((s) => s.id === formData.serverId)
   const destServer = servers.find((s) => s.id === formData.destinationServerId)
@@ -1579,6 +1623,8 @@ export function BackupConfigForm({
         return "db-port"
       case "excludePatterns":
         return "excludePatterns"
+      case "stopContainers":
+        return "stop-containers"
       case "includePaths":
         return "includePaths"
       case "preBackupCommands":
@@ -1850,6 +1896,10 @@ export function BackupConfigForm({
           next.deleteExtraneous = false
           next.includePaths = ""
         }
+        if (nextType !== "docker_volume") next.stopVolumeContainers = false
+        if (nextType !== "path" || prev.sourceType !== "path") {
+          next.stopContainers = []
+        }
       }
       if (key === "dbEngine" && value === "sqlite") {
         next.dbClient = "native"
@@ -1869,6 +1919,20 @@ export function BackupConfigForm({
       ) {
         next.sourcePath = ""
         sourcePathMemory.current.docker_volume = ""
+      }
+      if (key === "serverId" && value !== prev.serverId) {
+        next.stopContainers = []
+      }
+      if (key === "sourceKind" && value !== prev.sourceKind) {
+        if (value !== "local" && value !== "server") {
+          next.stopContainers = []
+          next.stopVolumeContainers = false
+        } else if (
+          (prev.sourceKind === "local" || prev.sourceKind === "server") &&
+          value !== prev.sourceKind
+        ) {
+          next.stopContainers = []
+        }
       }
       if (
         key === "name" &&
@@ -3238,6 +3302,33 @@ export function BackupConfigForm({
       </FormSection>
       )}
 
+      {showStopContainers && (
+        <StopContainersSection
+          sourceType={formData.sourceType === "docker_volume" ? "docker_volume" : "path"}
+          stopContainers={formData.stopContainers}
+          stopVolumeContainers={formData.stopVolumeContainers}
+          onStopContainersChange={(next) => updateField("stopContainers", next)}
+          onStopVolumeContainersChange={(next) =>
+            updateField("stopVolumeContainers", next)
+          }
+          containers={stopPathContainersQuery.data ?? []}
+          containersLoading={stopPathContainersQuery.isLoading}
+          containersError={
+            stopPathContainersQuery.error instanceof Error
+              ? stopPathContainersQuery.error.message
+              : null
+          }
+          volumeContainers={stopVolumeContainersQuery.data ?? []}
+          volumeContainersLoading={stopVolumeContainersQuery.isLoading}
+          volumeContainersError={
+            stopVolumeContainersQuery.error instanceof Error
+              ? stopVolumeContainersQuery.error.message
+              : null
+          }
+          volumeName={formData.sourcePath}
+        />
+      )}
+
       {formData.sourceType === "lazybackup_instance" && (
       <FormSection title="Archive protection">
           <div className="space-y-2">
@@ -3974,6 +4065,8 @@ export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
     deleteExtraneous: false,
     preserveMetadata: false,
     allowEmptySource: false,
+    stopContainers: [],
+    stopVolumeContainers: false,
     bandwidthLimitMbps: formatBandwidthLimitInput(parent.bandwidthLimitKbps),
     runTimeoutMinutes:
       parent.runTimeoutMinutes != null ? String(parent.runTimeoutMinutes) : "",
@@ -4031,6 +4124,8 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     deleteExtraneous: false,
     preserveMetadata: false,
     allowEmptySource: false,
+    stopContainers: [],
+    stopVolumeContainers: false,
     bandwidthLimitMbps: "",
     runTimeoutMinutes: "",
     restoreTestIntervalDays: "",

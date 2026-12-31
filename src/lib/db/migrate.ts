@@ -1005,6 +1005,22 @@ export async function runMigration(
         ON peer_checks(verify_run_id, status)
     `);
 
+    // --- stop containers during the backup: configured names + crash record ---
+    const stopContainersInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    if (!stopContainersInfo.rows.some((row: any) => row.name === 'stop_containers')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN stop_containers TEXT`);
+    }
+    const stopVolumeInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    if (!stopVolumeInfo.rows.some((row: any) => row.name === 'stop_volume_containers')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN stop_volume_containers INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+    const stoppedContainersInfo = await db.run(sql`PRAGMA table_info(backup_history)`);
+    if (!stoppedContainersInfo.rows.some((row: any) => row.name === 'stopped_containers')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN stopped_containers TEXT`);
+    }
+
     await scrubDumpDataFromLogs(run);
     // After the scrub: dump data is not a log line.
     await backfillRunWarnings(run);

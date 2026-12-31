@@ -1,13 +1,17 @@
 import { db } from '@/lib/db';
 import { servers } from '@/lib/db/schema';
 import { listDockerContainers } from '@/lib/docker/containers';
+import {
+  createSshDockerRunner,
+  listRunningContainersUsingVolume,
+} from '@/lib/docker/stop-containers';
 import { connectToServer } from '@/lib/ssh';
 import { eq } from 'drizzle-orm';
 import { NextRequest, NextResponse } from 'next/server';
 
 // GET /api/servers/[id]/docker/containers — list running container names
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
@@ -28,10 +32,17 @@ export async function GET(
       return NextResponse.json({ error: 'Server not found' }, { status: 404 });
     }
 
+    const volume = request.nextUrl.searchParams.get('volume')?.trim() || '';
     const ssh = await connectToServer(server);
     try {
       const containers = await listDockerContainers(ssh);
-      return NextResponse.json({ containers });
+      if (!volume) return NextResponse.json({ containers });
+      const volumeContainers = await listRunningContainersUsingVolume(
+        createSshDockerRunner(ssh),
+        volume,
+        `server ${server.name}`
+      );
+      return NextResponse.json({ containers, volumeContainers });
     } finally {
       ssh.dispose();
     }

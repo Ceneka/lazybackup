@@ -50,6 +50,9 @@ export type BackupFailedPayload = {
   restoreId?: string;
   /** restore.failed only: human description of the restore target. */
   restoreTarget?: string;
+  /** backup.containers_not_started: Docker host and container names left stopped. */
+  host?: string;
+  containers?: string[];
 } & NotificationContextFields;
 
 /** Copy the context fields that are explicitly set (undefined stays omitted). */
@@ -203,6 +206,30 @@ export function buildRestoreTestFailedPayload(input: {
   };
 }
 
+export function buildContainersNotStartedPayload(input: {
+  historyId: string;
+  host: string;
+  containers: string[];
+  errorMessage?: string;
+  configId?: string | null;
+  backupName?: string | null;
+  endedAt?: Date;
+}): BackupFailedPayload {
+  const errorMessage =
+    input.errorMessage ??
+    `Containers not started on ${input.host}: ${input.containers.join(', ')}`;
+  return {
+    event: 'backup.containers_not_started',
+    backupName: input.backupName ?? null,
+    configId: input.configId ?? null,
+    historyId: input.historyId,
+    errorMessage,
+    endedAt: (input.endedAt ?? new Date()).toISOString(),
+    host: input.host,
+    containers: input.containers,
+  };
+}
+
 export function buildRestoreFailedPayload(input: {
   restoreId?: string | null;
   historyId?: string | null;
@@ -268,6 +295,8 @@ export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKe
           ? 'Backup verification found problems'
           : payload.event === 'backup.restore_test_failed'
             ? 'Backup restore test failed'
+          : payload.event === 'backup.containers_not_started'
+            ? 'Containers not started after backup'
           : payload.event === 'restore.failed'
             ? 'Restore failed'
           : payload.event === 'instance.startup_failed'
@@ -521,6 +550,47 @@ export async function loadFailureWebhookConfig(): Promise<FailureWebhookConfig |
     headersRaw: map[FAILURE_WEBHOOK_HEADERS_KEY] ?? '',
     bodyTemplate: map[FAILURE_WEBHOOK_BODY_KEY] ?? '',
   };
+}
+
+/** Alert about containers left stopped after a run. Never throws. */
+export async function notifyContainersNotStarted(input: {
+  historyId: string;
+  host: string;
+  containers: string[];
+  errorMessage?: string;
+  configId?: string | null;
+  backupName?: string | null;
+}): Promise<void> {
+  try {
+    const { loadBackupNoticeContext } = await import('@/lib/notify/context');
+    const info = await loadBackupNoticeContext({
+      historyId: input.historyId,
+      configId: input.configId,
+    });
+    const payload: BackupFailedPayload = {
+      ...buildContainersNotStartedPayload({
+        ...input,
+        configId: input.configId ?? info?.configId ?? null,
+        backupName: input.backupName ?? info?.backupName ?? null,
+      }),
+      ...(info
+        ? {
+            serverName: info.serverName,
+            source: info.source,
+            destination: info.destination,
+          }
+        : {}),
+    };
+    const { dispatchNotificationEvent } = await import('./dispatcher');
+    const result = await dispatchNotificationEvent(payload);
+    if (result.configured && !result.ok) {
+      console.error(
+        `Containers-not-started alert failed, will be sent again later: ${result.error ?? 'unknown error'}`
+      );
+    }
+  } catch (error) {
+    console.error('Containers-not-started notify error:', error);
+  }
 }
 
 /**

@@ -35,6 +35,8 @@ function makeFormData(overrides: Partial<BackupFormData> = {}): BackupFormData {
     deleteExtraneous: false,
     preserveMetadata: false,
     allowEmptySource: false,
+    stopContainers: [],
+    stopVolumeContainers: false,
     bandwidthLimitMbps: '',
     runTimeoutMinutes: '',
     restoreTestIntervalDays: '',
@@ -443,6 +445,55 @@ describe('formDataToPayload Bro (peer) destinations', () => {
   });
 });
 
+
+describe('formDataToPayload stop containers', () => {
+  test('sends trimmed names for local/server path and volume, drops unsupported', () => {
+    expect(
+      formDataToPayload(
+        makeFormData({
+          sourceKind: 'server',
+          serverId: 'srv1',
+          stopContainers: [' app ', 'app', 'db'],
+        })
+      ).stopContainers
+    ).toEqual(['app', 'db']);
+
+    const volume = formDataToPayload(
+      makeFormData({
+        sourceType: 'docker_volume',
+        sourcePath: 'appdata',
+        stopVolumeContainers: true,
+      })
+    );
+    expect(volume.stopVolumeContainers).toBe(true);
+    expect(volume.stopContainers).toBeNull();
+
+    const database = formDataToPayload(
+      makeFormData({
+        sourceType: 'database',
+        sourcePath: 'appdb',
+        stopContainers: ['app'],
+        stopVolumeContainers: true,
+      })
+    );
+    expect(database.stopContainers).toBeNull();
+    expect(database.stopVolumeContainers).toBe(false);
+  });
+
+  test('clears both fields for linked copies', () => {
+    const payload = formDataToPayload(
+      makeFormData({
+        sourceType: 'docker_volume',
+        sourcePath: 'appdata',
+        stopContainers: ['app'],
+        stopVolumeContainers: true,
+      }),
+      'parent-cfg'
+    );
+    expect(payload.stopContainers).toBeNull();
+    expect(payload.stopVolumeContainers).toBe(false);
+  });
+});
 
 describe('formDataToPayload allowEmptySource', () => {
   test('is sent for path, volume, database and copy, and dropped for other types', () => {

@@ -4,6 +4,7 @@ import {
   applyWebhookUrlTemplate,
   buildBackupFailedPayload,
   buildBackupOverduePayload,
+  buildContainersNotStartedPayload,
   buildRestoreFailedPayload,
   notifyRestoreFailure,
   parseWebhookHeaders,
@@ -355,6 +356,27 @@ describe('postFailureWebhook', () => {
   });
 });
 
+
+describe('backup.containers_not_started webhook payload', () => {
+  test('names the host and containers in the payload and tags', () => {
+    const payload = buildContainersNotStartedPayload({
+      historyId: 'h-1',
+      configId: 'cfg-1',
+      backupName: 'Daily',
+      host: 'server box',
+      containers: ['app', 'db'],
+      endedAt: new Date('2026-12-22T10:00:00.000Z'),
+    });
+    expect(payload.event).toBe('backup.containers_not_started');
+    expect(payload.host).toBe('server box');
+    expect(payload.containers).toEqual(['app', 'db']);
+    expect(payload.errorMessage).toBe('Containers not started on server box: app, db');
+    const tags = payloadToTags(payload);
+    expect(tags.event).toBe('backup.containers_not_started');
+    expect(tags.title).toBe('Containers not started after backup');
+    expect(tags.errorMessage).toContain('server box');
+  });
+});
 
 describe('restore.failed webhook payload', () => {
   test('builds a restore payload with restore id and target tags', () => {

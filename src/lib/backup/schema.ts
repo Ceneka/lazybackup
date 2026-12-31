@@ -40,6 +40,23 @@ export const dbEngineSchema = z.enum(['postgres', 'mysql', 'mariadb', 'sqlite'])
 export const dbClientSchema = z.enum(['native', 'docker']);
 export const endpointKindSchema = z.enum(['local', 'server', 's3', 'peer']);
 
+/** Trim, drop blanks and dedupe container names (null when none remain). */
+export function normalizeStopContainerNames(
+  values: string[] | null | undefined
+): string[] | null {
+  const names = [
+    ...new Set((values ?? []).map((name) => name.trim()).filter(Boolean)),
+  ];
+  return names.length ? names : null;
+}
+
+function containerStopsSupported(sourceKind: string, sourceType: string): boolean {
+  return (
+    (sourceKind === 'local' || sourceKind === 'server') &&
+    (sourceType === 'path' || sourceType === 'docker_volume')
+  );
+}
+
 export const CRON_VALIDATION_MESSAGE =
   'Invalid cron expression — use 5 fields (minute hour day month weekday)';
 
@@ -92,6 +109,10 @@ const backupConfigFields = {
   postBackupCommands: z.string().nullable().optional(),
   /** Run when a run fails or times out; on a user cancel only if pre-backup commands started. */
   onFailureCommands: z.string().nullable().optional(),
+  /** Container names stopped while a path/docker_volume source is copied (max 200). */
+  stopContainers: z.array(z.string().max(256)).max(200).nullable().optional(),
+  /** Docker volumes only: stop every running container that uses the volume. */
+  stopVolumeContainers: z.boolean(),
   dbEngine: dbEngineSchema.nullable().optional(),
   dbClient: dbClientSchema.nullable().optional(),
   dbContainer: z.string().nullable().optional(),
@@ -288,6 +309,8 @@ const backupConfigObjectSchema = z.object(describeFields({
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
   preserveMetadata: backupConfigFields.preserveMetadata.default(false),
   allowEmptySource: backupConfigFields.allowEmptySource.default(false),
+  stopContainers: backupConfigFields.stopContainers.default(null),
+  stopVolumeContainers: backupConfigFields.stopVolumeContainers.default(false),
   bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
   runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
   restoreTestIntervalDays: backupConfigFields.restoreTestIntervalDays.default(null),
@@ -492,6 +515,24 @@ export const backupConfigSchema = backupConfigObjectSchema
           'Invalid Docker volume name. Names must start with a letter or digit and contain only letters, digits, underscore, period, or hyphen.',
         path: ['sourcePath'],
       });
+    }
+
+    if (
+      !isCopy &&
+      containerStopsSupported(data.sourceKind, data.sourceType) &&
+      data.stopContainers != null
+    ) {
+      const invalid = data.stopContainers.find((name) => {
+        const trimmed = name.trim();
+        return trimmed !== '' && !DOCKER_VOLUME_NAME_RE.test(trimmed);
+      });
+      if (invalid !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Invalid Docker container name "${invalid.trim()}". Names must start with a letter or digit and contain only letters, digits, underscore, period, or hyphen.`,
+          path: ['stopContainers'],
+        });
+      }
     }
 
     if (!isCopy && data.sourceType === 'lazybackup_instance') {
@@ -702,6 +743,8 @@ export const backupConfigSchema = backupConfigObjectSchema
         enableVersioning,
         deleteExtraneous: false,
         preserveMetadata: false,
+        stopContainers: null,
+        stopVolumeContainers: false,
         instanceBackupPassphrase: null,
         dbEngine: null,
         dbClient: null,
@@ -747,6 +790,13 @@ export const backupConfigSchema = backupConfigObjectSchema
       deleteExtraneous,
       preserveMetadata: Boolean(data.preserveMetadata),
       allowEmptySource: supportsAllowEmptySource && Boolean(data.allowEmptySource),
+      stopContainers: containerStopsSupported(data.sourceKind, data.sourceType)
+        ? normalizeStopContainerNames(data.stopContainers)
+        : null,
+      stopVolumeContainers:
+        containerStopsSupported(data.sourceKind, data.sourceType) &&
+        data.sourceType === 'docker_volume' &&
+        Boolean(data.stopVolumeContainers),
       instanceBackupPassphrase: isInstance
         ? data.instanceBackupPassphrase ?? null
         : null,
@@ -818,6 +868,7 @@ export const backupConfigUpdateSchema = z
     deleteExtraneous: z.boolean().nullable(),
     preserveMetadata: z.boolean().nullable(),
     allowEmptySource: z.boolean().nullable(),
+    stopVolumeContainers: z.boolean().nullable(),
     enableVersioning: z.boolean().nullable(),
     enableFileRetention: z.boolean().nullable(),
   }))

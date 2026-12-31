@@ -161,6 +161,10 @@ export const backupConfigs = sqliteTable('backup_configs', {
   bandwidthLimitKbps: integer('bandwidth_limit_kbps'),
   /** Optional wall-clock limit in minutes; NULL = no limit. Aborts a hung run. */
   runTimeoutMinutes: integer('run_timeout_minutes'),
+  /** Container names stopped during a path/docker_volume run (JSON string array). */
+  stopContainers: text('stop_containers', { mode: 'json' }).$type<string[] | null>(),
+  /** Docker volumes only: stop every running container that uses the volume. */
+  stopVolumeContainers: integer('stop_volume_containers', { mode: 'boolean' }).notNull().default(false),
   /** Scheduled restore test interval in days (NULL/0 = off; 1–365). */
   restoreTestIntervalDays: integer('restore_test_interval_days'),
   /** Optional Docker image used for restore-test database containers. */
@@ -219,6 +223,12 @@ export const backupHistory = sqliteTable('backup_history', {
    * gone. Null for non-versioned, Bro and older runs. Internal: not in the API.
    */
   versionPath: text('version_path'),
+  /**
+   * Containers stopped by this run (JSON), persisted before stopping and
+   * cleared once they were started again. Startup restarts leftovers. Internal:
+   * not in the API/MCP.
+   */
+  stoppedContainers: text('stopped_containers'),
   /**
    * SHA-256 hex of the landed ciphertext (age blob, archive, or dump).
    * Used to detect peer store substitution on restore/recall.
