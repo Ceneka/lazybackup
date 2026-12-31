@@ -166,6 +166,16 @@ function fileMetadataMatches(
   );
 }
 
+/**
+ * GNU find prints the numeric id when an owner has no name, while GNU tar
+ * leaves the header name empty for the same owner. A real numeric user name
+ * also appears as that number in both, so compare those two forms only.
+ */
+function ownerNameMatches(listed: string, actual: string, id: number): boolean {
+  const numeric = String(id);
+  return (listed === numeric ? '' : listed) === (actual === numeric ? '' : actual);
+}
+
 function fetchedMetadataMatches(
   listed: PathSourceEntry,
   actual: PathSourceEntry
@@ -175,8 +185,8 @@ function fetchedMetadataMatches(
     listed.mode !== actual.mode ||
     listed.uid !== actual.uid ||
     listed.gid !== actual.gid ||
-    listed.uname !== actual.uname ||
-    listed.gname !== actual.gname
+    !ownerNameMatches(listed.uname, actual.uname, listed.uid) ||
+    !ownerNameMatches(listed.gname, actual.gname, listed.gid)
   ) {
     return false;
   }

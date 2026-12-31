@@ -993,6 +993,80 @@ describe('incremental producer fetch completion and error policy', () => {
     expect(calls).toHaveLength(1);
   });
 
+  test('files with an unnamed uid/gid are catalogued from find + tar headers and reused next run', async () => {
+    const cases = [
+      { uid: 424242, gid: 434343 },
+      { uid: 3000000, gid: 4000000 },
+    ];
+    for (const { uid, gid } of cases) {
+      const dir = await tempDir();
+      const store = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });
+      const catalogDir = path.join(dir, 'catalog');
+      const src = path.join(dir, 'src');
+      await fs.mkdir(src, { recursive: true });
+      await fs.writeFile(path.join(src, 'owned.txt'), 'owned by an unknown uid');
+      const tarResult = Bun.spawnSync(
+        [
+          'tar',
+          '-cf',
+          '-',
+          '--format=gnu',
+          '--no-recursion',
+          '--hard-dereference',
+          `--owner=${uid}`,
+          `--group=${gid}`,
+          'owned.txt',
+        ],
+        { cwd: src, stdout: 'pipe', stderr: 'pipe' }
+      );
+      expect(tarResult.exitCode).toBe(0);
+      const tarBytes = Buffer.from(tarResult.stdout);
+      const listing = await tarListingFromBytes(tarBytes);
+      const entry = listing.entries[0]!;
+      expect(entry.uid).toBe(uid);
+      expect(entry.gid).toBe(gid);
+      // GNU tar leaves the names empty; find prints the numeric fallback.
+      expect(entry.uname).toBe('');
+      expect(entry.gname).toBe('');
+      entry.uname = String(uid);
+      entry.gname = String(gid);
+      entry.ctime = '1700000001.0';
+      entry.ino = '77';
+      const calls: string[] = [];
+      const adapter = serverFetchAdapter(
+        listing,
+        { code: 0, stdout: tarBytes, stderr: '' },
+        calls
+      );
+      const first = await runIncremental({
+        store,
+        adapter,
+        listing,
+        catalogDir,
+        encryption: null,
+      });
+      expect(first.landed.log).not.toContain('changed while being read');
+      expect(first.landed.log).toMatch(/1 files fetched \(/);
+      const catalog = await readDedupCatalog('cfg-inc', { catalogDir });
+      expect(catalog.status).toBe('ok');
+      if (catalog.status === 'ok') {
+        expect(Object.keys(catalog.catalog.files)).toEqual(['owned.txt']);
+      }
+      calls.length = 0;
+      const second = await runIncremental({
+        store,
+        adapter,
+        listing,
+        catalogDir,
+        encryption: null,
+      });
+      expect(calls).toHaveLength(0);
+      expect(second.landed.log).toContain('0 files fetched');
+      expect(second.landed.log).toContain('1 reused from catalog');
+      expect(second.landed.log.toLowerCase()).not.toContain('warning');
+    }
+  });
+
   test('catalog source identity and exclude changes reset the catalog; hardlinks and listing vanishes are logged', async () => {
     const dir = await tempDir();
     const store = createLocalChunkStore({ baseDir: path.join(dir, 'dest') });
