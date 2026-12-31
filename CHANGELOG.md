@@ -13,6 +13,15 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ### Changed
 
+- **The Compose file is private by default** — it now publishes the port on
+  `127.0.0.1` only and mounts `./lazybackup-ssh` instead of your whole
+  `~/.ssh`. **If you copy the new file over your old one**, set
+  `BIND_ADDRESS=0.0.0.0` to keep access from your network and
+  `SSH_KEYS_PATH=~/.ssh` to keep using those keys. Your current file keeps
+  working as it is.
+- **Database restores go to a new database by default** — named
+  `<name>_restore_<date>`. Restoring over the original is still there, with its
+  confirmation.
 - **New backups keep 7 versions** — each run used to replace the last copy
   unless you turned versions on, so a file deleted or damaged by mistake was
   lost after the next run. New backups now keep the last 7 versions. Backups
@@ -37,6 +46,36 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ### Added
 
+- **Create many backups at once** — pick several Docker volumes, or list the
+  databases of a server and pick several, and get one backup for each. The list
+  shows which ones already have a backup. API: `POST /api/backups/bulk`,
+  `POST /api/backups/database/list`; MCP: `create_backups`, `list_databases`.
+- **Stop containers during a backup** — LazyBackup stops the containers you
+  choose, or every container that uses the volume, copies the data and starts
+  them again, also when the run fails, is cancelled or LazyBackup itself
+  crashes. If a container does not start, you get an alert. The form also warns
+  when a volume belongs to a running database.
+- **Recover a lost LazyBackup without a friend** — on a new installation,
+  `/recover` restores your instance backup from an uploaded file, S3 storage or
+  an SSH server. A **Recovery sheet** on the instance backup lists what you will
+  need, without secrets.
+- **Find backups in storage** — a backup's page can look for copies that History
+  does not know, for example after a recovery, and import them so you can browse
+  and restore them. Local, SSH and S3 destinations.
+- **Restore a database on another server** — type the new host, user and
+  password, test the connection, and let LazyBackup create the database if it is
+  missing.
+- **Better alerts** — alerts name the server, the source and the destination,
+  and link to the run. Add more channels, including **email**, choose the events
+  for each one, and get alerts for runs that finished with warnings. A backup
+  can have its own success ping, and pings are tried again when they fail. The
+  test button shows the real error.
+- **Lost password** — `docker exec -it lazybackup bun reset-password.js` removes
+  it. New guides: troubleshooting, moving to another host, going back to an
+  older version, and leaving LazyBackup.
+- **Storage on your local network** — a checkbox on the S3 profile, instead of
+  an environment variable, for MinIO or a NAS at a private address.
+- **Run again** on failed runs, and the run log is open by default.
 - **Docker on this host works with the official image** — the image now includes
   the Docker command. Mount `/var/run/docker.sock` to back up volumes and
   database containers of the same machine, or keep using the machine as a
@@ -53,6 +92,13 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ### Fixed
 
+- **Old commands came back** — commands, excludes and "allow empty source" of a
+  backup stayed hidden after you changed its source type, and ran again when you
+  changed it back. They are now cleared.
+- **Wrong error when a database cannot be reached** — a restore said the
+  connection was lost while committing. It now says that nothing was changed, and
+  what to run when the user or the database is missing.
+- **Clearer encryption messages** when there is no encryption key yet.
 - **Database recipe** — picking a container replaced the server but kept the
   example user and database, so the first backup could save the empty
   `postgres` database. It now uses the values of the container you pick.
