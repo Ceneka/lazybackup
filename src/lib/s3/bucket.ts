@@ -58,6 +58,7 @@ export type S3ProfileWriteIssue = {
 export function validateS3ProfileForWrite(profile: {
   bucket?: string;
   endpoint?: string;
+  allowPrivateEndpoint?: boolean | null;
 }): S3ProfileWriteIssue[] {
   const issues: S3ProfileWriteIssue[] = [];
 
@@ -73,7 +74,9 @@ export function validateS3ProfileForWrite(profile: {
 
   if (profile.endpoint !== undefined) {
     try {
-      assertS3EndpointHostSync(profile.endpoint);
+      assertS3EndpointHostSync(profile.endpoint, {
+        allowPrivate: profile.allowPrivateEndpoint === true,
+      });
     } catch (error) {
       issues.push({
         path: ['endpoint'],

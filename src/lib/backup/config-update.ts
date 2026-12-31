@@ -5,6 +5,7 @@ import {
   type BackupConfigValues,
   type ParsedBackupConfigUpdate,
 } from './schema';
+import { SOURCE_OPTIONAL_FIELDS } from './source-support';
 
 export type BackupConfigRow = typeof backupConfigs.$inferSelect;
 
@@ -128,6 +129,9 @@ export function buildBackupConfigUpdate(
 
   if (sourceTypeTouched || sourceKindTouched) {
     for (const key of SOURCE_CLEANUP_KEYS) update[key] = normalized[key];
+    for (const field of SOURCE_OPTIONAL_FIELDS) {
+      if (!field.applies(candidate)) update[field.key] = normalized[field.key];
+    }
   }
 
   if (sourceTypeTouched) {

@@ -2717,7 +2717,7 @@ curl -sS "$LB_URL/api/s3-profiles" \
 
 **Responses**
 
-- **200** — Array of `{ id, name, endpoint, region, bucket, accessKeyId, forcePathStyle, hasSecretAccessKey, createdAt, updatedAt }`
+- **200** — Array of `{ id, name, endpoint, region, bucket, accessKeyId, forcePathStyle, allowPrivateEndpoint, hasSecretAccessKey, createdAt, updatedAt }`
 - **401** — Missing or invalid credentials
 
 Example response (200):
@@ -2732,6 +2732,7 @@ Example response (200):
     "bucket": "backups",
     "accessKeyId": "mini…",
     "forcePathStyle": true,
+    "allowPrivateEndpoint": true,
     "hasSecretAccessKey": true
   }
 ]
@@ -2739,7 +2740,7 @@ Example response (200):
 
 ### `POST /api/s3-profiles` — Create an S3 profile
 
-Validates bucket/endpoint rules (private/loopback endpoints need `ALLOW_PRIVATE_S3_ENDPOINTS=true` on save/test) and stores the profile.
+Validates bucket/endpoint rules and stores the profile. Private (LAN) endpoints need `allowPrivateEndpoint: true` (with a `remote_exec` token for Bearer callers) or `ALLOW_PRIVATE_S3_ENDPOINTS=true`; loopback, link-local and metadata addresses stay refused with the checkbox alone.
 
 **Access:** `write` · **MCP:** `create_s3_profile`
 
@@ -2754,6 +2755,7 @@ Validates bucket/endpoint rules (private/loopback endpoints need `ALLOW_PRIVATE_
 | `accessKeyId` | string | yes |  |
 | `secretAccessKey` | string | yes |  |
 | `forcePathStyle` | boolean | no | default: `true` |
+| `allowPrivateEndpoint` | boolean | no | default: `false` |
 
 **Example**
 
@@ -2761,19 +2763,19 @@ Validates bucket/endpoint rules (private/loopback endpoints need `ALLOW_PRIVATE_
 curl -sS -X POST "$LB_URL/api/s3-profiles" \
   -H "Authorization: Bearer $LB_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"name":"minio","endpoint":"https://minio.lan","region":"us-east-1","bucket":"backups","accessKeyId":"minioadmin","secretAccessKey":"minioadmin-secret","forcePathStyle":true}'
+  -d '{"name":"minio","endpoint":"http://192.168.1.20:9000","region":"us-east-1","bucket":"backups","accessKeyId":"minioadmin","secretAccessKey":"minioadmin-secret","forcePathStyle":true,"allowPrivateEndpoint":true}'
 ```
 
 **Responses**
 
 - **201** — Redacted profile row
-- **400** — Validation error, invalid bucket/endpoint or loopback endpoint
+- **400** — Validation error, invalid bucket/endpoint or blocked address
 - **401** — Missing or invalid credentials
-- **403** — Token permissions or step-up refused the request
+- **403** — Bearer token without `remote_exec` tried to set `allowPrivateEndpoint`
 
 ### `POST /api/s3-profiles/test` — Test S3 credentials without saving
 
-Ad-hoc probe with caller-supplied endpoint/credentials. Denied for `read_only` tokens.
+Ad-hoc probe with caller-supplied endpoint/credentials. Denied for `read_only` tokens; `allowPrivateEndpoint: true` needs `remote_exec` for Bearer callers.
 
 **Access:** `write` · **MCP:** none — Ad-hoc probe with caller-supplied target/credentials; save the stored resource and test it by id instead (test_s3_profile).
 
@@ -2788,6 +2790,7 @@ Ad-hoc probe with caller-supplied endpoint/credentials. Denied for `read_only` t
 | `accessKeyId` | string | yes |  |
 | `secretAccessKey` | string | yes |  |
 | `forcePathStyle` | boolean | no | default: `true` |
+| `allowPrivateEndpoint` | boolean | no | default: `false` |
 
 **Example**
 
@@ -2803,7 +2806,7 @@ curl -sS -X POST "$LB_URL/api/s3-profiles/test" \
 - **200** — `{ success: true, message: "S3 connection OK" }`
 - **400** — Validation error or connection failed
 - **401** — Missing or invalid credentials
-- **403** — Token permissions or step-up refused the request
+- **403** — Bearer token without `remote_exec` tried to enable `allowPrivateEndpoint`
 
 ### `GET /api/s3-profiles/{id}` — Get an S3 profile
 
@@ -2832,7 +2835,7 @@ curl -sS "$LB_URL/api/s3-profiles/<id>" \
 
 ### `PUT /api/s3-profiles/{id}` — Update an S3 profile (partial merge)
 
-Partial update: omitted keys keep the stored value; an omitted or blank `secretAccessKey` keeps the stored secret. Invalidates cached S3 clients.
+Partial update: omitted keys keep the stored value; an omitted or blank `secretAccessKey` keeps the stored secret. Setting `allowPrivateEndpoint: true` on a public profile needs a `remote_exec` Bearer token. Invalidates cached S3 clients.
 
 **Access:** `write` · **MCP:** `update_s3_profile`
 
@@ -2853,6 +2856,7 @@ Partial update: omitted keys keep the stored value; an omitted or blank `secretA
 | `accessKeyId` | string | no |  |
 | `secretAccessKey` | string | no |  |
 | `forcePathStyle` | boolean | no |  |
+| `allowPrivateEndpoint` | boolean | no |  |
 
 **Example**
 
@@ -2868,7 +2872,7 @@ curl -sS -X PUT "$LB_URL/api/s3-profiles/<id>" \
 - **200** — Updated redacted profile row
 - **400** — Validation error or invalid bucket/endpoint
 - **401** — Missing or invalid credentials
-- **403** — Token permissions or step-up refused the request
+- **403** — Bearer token without `remote_exec` tried to enable `allowPrivateEndpoint`
 - **404** — S3 profile not found
 
 ### `DELETE /api/s3-profiles/{id}` — Delete an S3 profile

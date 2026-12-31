@@ -95,6 +95,32 @@ export function authAllowsRemoteExec(auth: AuthPermissionView): boolean {
   return authHasPermission(auth, 'remote_exec')
 }
 
+export const S3_PRIVATE_ENDPOINT_DENIED =
+  'API tokens need the remote_exec permission to allow an S3 storage on the local network. It makes LazyBackup send requests to private addresses. Create a token with “Allow remote command execution” (or use a browser session).'
+
+/**
+ * Turning on "This storage is on my local network" opens HTTP requests into the
+ * LAN, so Bearer callers need remote_exec. Already-enabled profiles can still be
+ * edited (and turning it off is always allowed).
+ */
+export function s3PrivateEndpointChangeRequiresRemoteExec(
+  incoming: boolean | null | undefined,
+  existing?: boolean | null
+): boolean {
+  return incoming === true && existing !== true
+}
+
+export function assertCanAllowPrivateS3Endpoint(
+  auth: AuthPermissionView,
+  incoming: boolean | null | undefined,
+  existing?: boolean | null
+): void {
+  if (!s3PrivateEndpointChangeRequiresRemoteExec(incoming, existing)) return
+  if (!authAllowsRemoteExec(auth)) {
+    throw new RemoteExecPermissionError(S3_PRIVATE_ENDPOINT_DENIED)
+  }
+}
+
 export const AUTHORIZE_KEYS_DENIED =
   'API token lacks authorize_keys permission. Create a token with “Allow authorizing SSH keys” in Settings → API & MCP (remote_exec also allows it).'
 

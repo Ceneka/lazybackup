@@ -436,6 +436,7 @@ function toS3ProfileConfig(row: S3ProfileRow): S3ProfileConfig {
     accessKeyId: row.accessKeyId,
     secretAccessKey: row.secretAccessKey,
     forcePathStyle: row.forcePathStyle,
+    allowPrivateEndpoint: row.allowPrivateEndpoint,
   };
 }
 

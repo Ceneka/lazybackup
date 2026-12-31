@@ -1,5 +1,6 @@
 import { redactS3ForAudience } from '@/lib/api/redact';
 import { resolveAuth } from '@/lib/auth';
+import { RemoteExecPermissionError } from '@/lib/auth/permissions';
 import {
   deleteS3Profile,
   getS3ProfileDetail,
@@ -19,11 +20,15 @@ function fieldError(issues: Array<{ path: string[]; message: string }>) {
   );
 }
 
-async function audience(request: NextRequest) {
-  const auth = await resolveAuth(
+async function requestAuth(request: NextRequest) {
+  return resolveAuth(
     request.headers.get('cookie'),
     request.headers.get('authorization')
   );
+}
+
+async function audience(request: NextRequest) {
+  const auth = await requestAuth(request);
   return auth.via;
 }
 
@@ -56,16 +61,22 @@ export async function PUT(
 ) {
   try {
     const { id } = await params;
-    const via = await audience(request);
+    const auth = await requestAuth(request);
     const body = await request.json();
-    const updated = await updateS3Profile(id, body);
+    const updated = await updateS3Profile(id, body, auth);
     return NextResponse.json(
       updated
-        ? redactS3ForAudience(updated as unknown as Record<string, unknown>, via)
+        ? redactS3ForAudience(
+            updated as unknown as Record<string, unknown>,
+            auth.via
+          )
         : updated
     );
   } catch (error) {
     console.error('Failed to update S3 profile:', error);
+    if (error instanceof RemoteExecPermissionError) {
+      return NextResponse.json({ error: error.message }, { status: 403 });
+    }
     if (error instanceof S3ProfileNotFoundError) {
       return NextResponse.json({ error: 'S3 profile not found' }, { status: 404 });
     }

@@ -45,6 +45,11 @@ export function SshKeysSection() {
   const [newKeyContent, setNewKeyContent] = useState("")
   const [keyContentError, setKeyContentError] = useState<string | null>(null)
   const [addFormOpen, setAddFormOpen] = useState(false)
+  const [shownInstall, setShownInstall] = useState<{
+    id: string
+    command: string
+  } | null>(null)
+  const [loadingInstallId, setLoadingInstallId] = useState<string | null>(null)
 
   const [localDefaultSshKeyPath, setLocalDefaultSshKeyPath] = useState("")
   const [localSshKeepAliveInterval, setLocalSshKeepAliveInterval] =
@@ -143,6 +148,24 @@ export function SshKeysSection() {
     }
   }
 
+  const toggleInstallCommand = async (id: string) => {
+    if (shownInstall?.id === id) {
+      setShownInstall(null)
+      return
+    }
+    setLoadingInstallId(id)
+    try {
+      const { installCommand } = await fetchSSHKeyInstallCommand(id)
+      setShownInstall({ id, command: installCommand })
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Failed to load install command"
+      )
+    } finally {
+      setLoadingInstallId(null)
+    }
+  }
+
   const handleAddSystemKey = async (systemKey: {
     name: string
     privateKeyPath: string
@@ -214,10 +237,8 @@ export function SshKeysSection() {
                   .join(", ")
 
                 return (
-                  <div
-                    key={key.id}
-                    className="flex items-start justify-between gap-2 py-3 first:pt-0 last:pb-0"
-                  >
+                  <div key={key.id} className="py-3 first:pt-0 last:pb-0">
+                  <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <p className="break-words text-sm font-medium">{key.name}</p>
@@ -290,12 +311,23 @@ export function SshKeysSection() {
                       {hasMaterial && (
                         <Button
                           variant="ghost"
-                          size="icon"
-                          title="Copy install command"
-                          aria-label={`Copy install command for ${key.name}`}
-                          onClick={() => handleCopyInstallCommand(key.id)}
+                          size="sm"
+                          title={
+                            shownInstall?.id === key.id
+                              ? "Hide install command"
+                              : "Show install command"
+                          }
+                          aria-label={`Show install command for ${key.name}`}
+                          aria-expanded={shownInstall?.id === key.id}
+                          disabled={loadingInstallId === key.id}
+                          onClick={() => void toggleInstallCommand(key.id)}
                         >
                           <ClipboardIcon className="h-4 w-4" />
+                          {loadingInstallId === key.id
+                            ? "Loading…"
+                            : shownInstall?.id === key.id
+                              ? "Hide command"
+                              : "Install command"}
                         </Button>
                       )}
                       {inUse ? (
@@ -331,6 +363,32 @@ export function SshKeysSection() {
                         </DeleteConfirmationDialog>
                       )}
                     </div>
+                  </div>
+                  {shownInstall?.id === key.id ? (
+                    <div className="mt-2 space-y-1.5">
+                      <textarea
+                        readOnly
+                        rows={2}
+                        spellCheck={false}
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        value={shownInstall.command}
+                        onFocus={(e) => e.currentTarget.select()}
+                        onClick={(e) => e.currentTarget.select()}
+                        aria-label={`Install command for ${key.name}`}
+                        className="w-full resize-none rounded-md border bg-background p-2 font-mono text-xs leading-relaxed select-all"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void handleCopyInstallCommand(key.id)}
+                      >
+                        <ClipboardIcon className="h-3.5 w-3.5" />
+                        Copy
+                      </Button>
+                    </div>
+                  ) : null}
                   </div>
                 )
               })}

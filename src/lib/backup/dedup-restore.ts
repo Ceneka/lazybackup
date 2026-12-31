@@ -771,6 +771,7 @@ function s3ProfileFromRow(row: S3ProfileRow): S3ProfileConfig {
     accessKeyId: row.accessKeyId,
     secretAccessKey: row.secretAccessKey,
     forcePathStyle: row.forcePathStyle ?? true,
+    allowPrivateEndpoint: row.allowPrivateEndpoint ?? false,
   };
 }
 

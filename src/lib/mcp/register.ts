@@ -810,7 +810,7 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
       {
         title: 'Create S3 profile',
         description:
-          'Create an S3-compatible storage profile. Private/loopback endpoints are refused unless ALLOW_PRIVATE_S3_ENDPOINTS=true. Never call test_s3_profile with caller-invented credentials; use this then test_s3_profile by id. The secret is never returned.',
+          'Create an S3-compatible storage profile. Private (LAN) endpoints need allowPrivateEndpoint=true (set with a remote_exec token) or ALLOW_PRIVATE_S3_ENDPOINTS=true; loopback, link-local and metadata addresses stay refused. Never call test_s3_profile with caller-invented credentials; use this then test_s3_profile by id. The secret is never returned.',
         inputSchema: z.object({
           name: z.string(),
           endpoint: z.string(),
@@ -819,6 +819,7 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
           accessKeyId: z.string(),
           secretAccessKey: z.string(),
           forcePathStyle: z.boolean().optional(),
+          allowPrivateEndpoint: z.boolean().optional(),
         }),
       },
       async (args) => ops.createS3ProfileOp(c, args)
@@ -829,7 +830,7 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
       {
         title: 'Update S3 profile',
         description:
-          'Partially update an S3 profile by id: omitted fields keep stored values, blank/omitted secretAccessKey keeps the stored secret. Incoming endpoint/bucket are validated (private endpoints refused unless allowed); old stored values do not block unrelated edits.',
+          'Partially update an S3 profile by id: omitted fields keep stored values, blank/omitted secretAccessKey keeps the stored secret. Incoming endpoint/bucket are validated (private endpoints need allowPrivateEndpoint=true or ALLOW_PRIVATE_S3_ENDPOINTS=true; setting allowPrivateEndpoint needs remote_exec); old stored values do not block unrelated edits.',
         inputSchema: z.object({
           id: z.string(),
           name: z.string().optional(),
@@ -839,6 +840,7 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
           accessKeyId: z.string().optional(),
           secretAccessKey: z.string().optional(),
           forcePathStyle: z.boolean().optional(),
+          allowPrivateEndpoint: z.boolean().optional(),
         }),
       },
       async ({ id, ...rest }) => ops.updateS3ProfileOp(c, id, rest)

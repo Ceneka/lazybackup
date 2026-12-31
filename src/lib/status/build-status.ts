@@ -223,7 +223,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       severity: 'critical',
       title: 'Encrypted backups need an age key',
       detail:
-        'Some backups encrypt or use Bro Space, but no active age key is configured.',
+        'Some backups encrypt or use Bro Space, but no active age key is configured. Create an encryption key first in Settings → Encryption.',
       href: '/settings?tab=encryption',
     })
   } else if (s.encryption.configured) {

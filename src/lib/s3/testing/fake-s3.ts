@@ -138,6 +138,12 @@ export function startFakeS3(bucket = 'test-bucket'): FakeS3 {
     },
   });
 
+  // The fake listens on loopback, like a local MinIO. Loopback is only allowed
+  // by the global env switch, not by the per-profile local-network checkbox.
+  const previousAllowPrivate = process.env.ALLOW_PRIVATE_S3_ENDPOINTS;
+  const changedAllowPrivate = previousAllowPrivate !== 'true';
+  if (changedAllowPrivate) process.env.ALLOW_PRIVATE_S3_ENDPOINTS = 'true';
+
   const fake: FakeS3 = {
     objects,
     requests: [],
@@ -149,10 +155,14 @@ export function startFakeS3(bucket = 'test-bucket'): FakeS3 {
       accessKeyId: 'a',
       secretAccessKey: 'b',
       forcePathStyle: true,
-      allowPrivateEndpoint: true,
+      allowPrivateEndpoint: false,
     },
     stop: async () => {
       await server.stop(true);
+      if (changedAllowPrivate) {
+        if (previousAllowPrivate === undefined) delete process.env.ALLOW_PRIVATE_S3_ENDPOINTS;
+        else process.env.ALLOW_PRIVATE_S3_ENDPOINTS = previousAllowPrivate;
+      }
     },
   };
   return fake;

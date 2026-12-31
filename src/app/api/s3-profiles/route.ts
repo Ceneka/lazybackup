@@ -1,5 +1,6 @@
 import { redactS3ForAudience } from '@/lib/api/redact';
 import { resolveAuth } from '@/lib/auth';
+import { RemoteExecPermissionError } from '@/lib/auth/permissions';
 import {
   createS3Profile,
   listS3Profiles,
@@ -16,11 +17,15 @@ function fieldError(issues: Array<{ path: string[]; message: string }>) {
   );
 }
 
-async function audience(request: NextRequest) {
-  const auth = await resolveAuth(
+async function requestAuth(request: NextRequest) {
+  return resolveAuth(
     request.headers.get('cookie'),
     request.headers.get('authorization')
   );
+}
+
+async function audience(request: NextRequest) {
+  const auth = await requestAuth(request);
   return auth.via;
 }
 
@@ -43,15 +48,18 @@ export async function GET(request: NextRequest) {
 // POST /api/s3-profiles
 export async function POST(request: NextRequest) {
   try {
-    const via = await audience(request);
+    const auth = await requestAuth(request);
     const body = await request.json();
-    const newProfile = await createS3Profile(body);
+    const newProfile = await createS3Profile(body, auth);
     return NextResponse.json(
-      redactS3ForAudience(newProfile as unknown as Record<string, unknown>, via),
+      redactS3ForAudience(newProfile as unknown as Record<string, unknown>, auth.via),
       { status: 201 }
     );
   } catch (error) {
     console.error('Failed to create S3 profile:', error);
+    if (error instanceof RemoteExecPermissionError) {
+      return NextResponse.json({ error: error.message }, { status: 403 });
+    }
     if (error instanceof S3ProfileValidationError) {
       return fieldError(error.issues);
     }

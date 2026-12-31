@@ -107,6 +107,30 @@ describe('validateS3ProfileForWrite endpoints', () => {
     expect(issuesFor('https://abc.r2.cloudflarestorage.com')).toEqual([]);
   });
 
+  test('allowPrivateEndpoint allows LAN addresses but not loopback or link-local', () => {
+    expect(
+      validateS3ProfileForWrite({
+        bucket: 'my-bucket',
+        endpoint: 'http://192.168.1.20:9000',
+        allowPrivateEndpoint: true,
+      })
+    ).toEqual([]);
+    const loopback = validateS3ProfileForWrite({
+      bucket: 'my-bucket',
+      endpoint: 'http://127.0.0.1:9000',
+      allowPrivateEndpoint: true,
+    });
+    expect(loopback).toHaveLength(1);
+    expect(loopback[0]!.message).toMatch(/loopback/i);
+    const linkLocal = validateS3ProfileForWrite({
+      bucket: 'my-bucket',
+      endpoint: 'http://169.254.1.1:9000',
+      allowPrivateEndpoint: true,
+    });
+    expect(linkLocal).toHaveLength(1);
+    expect(linkLocal[0]!.message).toMatch(/link-local/i);
+  });
+
   test('ALLOW_PRIVATE_S3_ENDPOINTS=true opts into LAN MinIO', () => {
     expect(issuesFor('http://127.0.0.1:9000')).toHaveLength(1);
     process.env.ALLOW_PRIVATE_S3_ENDPOINTS = 'true';

@@ -134,6 +134,9 @@ export default function S3ProfilePage() {
               <DetailField label="Path-style URLs">
                 {query.data.forcePathStyle !== false ? "On" : "Off"}
               </DetailField>
+              <DetailField label="Local network">
+                {query.data.allowPrivateEndpoint ? "Allowed" : "Off"}
+              </DetailField>
             </DetailFields>
           }
           actions={

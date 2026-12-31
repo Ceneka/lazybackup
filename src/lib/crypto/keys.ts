@@ -4,6 +4,7 @@ import { db } from '@/lib/db';
 import { ageKeys, ageRecoveryRecipients } from '@/lib/db/schema';
 import { AgeKeyNeededError, backupsNeedingKeys } from '@/lib/crypto/keys-in-use';
 import { assertAgeRecipient, generateAgeKeyPair, type AgeKeyPair } from '@/lib/crypto/age';
+import { missingEncryptionKeyMessage } from '@/lib/crypto/encryption-key-message';
 
 export type AgeKeyStatus = 'active' | 'retired' | 'compromised';
 
@@ -119,9 +120,7 @@ export async function getEncryptionKeyStatus(): Promise<EncryptionKeyStatus> {
 export async function requireEncryptRecipients(): Promise<string[]> {
   const active = await getActiveAgeKey();
   if (!active) {
-    throw new Error(
-      'Encryption is enabled but no age key is configured. Generate a key in Settings → Encryption.'
-    );
+    throw new Error(missingEncryptionKeyMessage());
   }
   const recovery = await listRecoveryRecipients();
   return [active.recipient, ...recovery.map((r) => r.recipient)];

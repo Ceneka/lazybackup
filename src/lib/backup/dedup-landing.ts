@@ -21,6 +21,7 @@ import {
   requireDecryptIdentities,
 } from '@/lib/crypto/keys';
 import { resolveEncryptRecipientsForHistory } from '@/lib/backup/encryption-snapshot';
+import { missingEncryptionKeyMessage } from '@/lib/crypto/encryption-key-message';
 import {
   chunkManifestName,
   createIndexCachedChunkStore,
@@ -192,9 +193,7 @@ export async function landDedupArtifact(options: {
       const recipients = await resolveEncryptRecipientsForHistory(options.historyId);
       const active = await getActiveAgeKey();
       if (!active || !active.identity?.trim()) {
-        throw new Error(
-          'Encryption is enabled but no age key is configured. Generate a key in Settings → Encryption.'
-        );
+        throw new Error(missingEncryptionKeyMessage());
       }
       encryption = {
         recipients,

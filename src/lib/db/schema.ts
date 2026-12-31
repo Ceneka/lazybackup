@@ -57,6 +57,8 @@ export const s3Profiles = sqliteTable('s3_profiles', {
   accessKeyId: text('access_key_id').notNull(),
   secretAccessKey: text('secret_access_key').notNull(),
   forcePathStyle: integer('force_path_style', { mode: 'boolean' }).notNull().default(true),
+  /** Per-profile opt-in for private (LAN) endpoints; loopback/link-local stay blocked. */
+  allowPrivateEndpoint: integer('allow_private_endpoint', { mode: 'boolean' }).notNull().default(false),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });

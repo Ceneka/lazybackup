@@ -14,6 +14,8 @@ export interface S3Profile {
   secretAccessKey?: string
   hasSecretAccessKey?: boolean
   forcePathStyle: boolean
+  /** Per-profile opt-in for private (LAN) endpoints; loopback/link-local stay blocked. */
+  allowPrivateEndpoint: boolean
   createdAt: string
   updatedAt: string
   usedByBackups?: Array<{
@@ -31,6 +33,7 @@ export type S3ProfileInput = {
   accessKeyId: string
   secretAccessKey: string
   forcePathStyle: boolean
+  allowPrivateEndpoint: boolean
 }
 
 export const s3ProfileKeys = {

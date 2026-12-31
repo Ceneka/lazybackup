@@ -322,6 +322,8 @@ describe('S3 tree selection download modes', () => {
         return new Response('not found', { status: 404 });
       },
     });
+    const previousAllowPrivate = process.env.ALLOW_PRIVATE_S3_ENDPOINTS;
+    process.env.ALLOW_PRIVATE_S3_ENDPOINTS = 'true';
     try {
       const base = await tempDir();
       const dest = path.join(base, 'stage');
@@ -354,6 +356,8 @@ describe('S3 tree selection download modes', () => {
       await expect(fs.stat(path.join(dest, 'other.txt'))).rejects.toThrow();
     } finally {
       server.stop(true);
+      if (previousAllowPrivate === undefined) delete process.env.ALLOW_PRIVATE_S3_ENDPOINTS;
+      else process.env.ALLOW_PRIVATE_S3_ENDPOINTS = previousAllowPrivate;
     }
   });
 });

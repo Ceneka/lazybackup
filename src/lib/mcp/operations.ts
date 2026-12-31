@@ -1005,7 +1005,7 @@ export async function createS3ProfileOp(ctx: McpOpsContext, input: unknown) {
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'create_s3_profile', undefined, async () => {
-    const created = await createS3Profile(input)
+    const created = await createS3Profile(input, mcpAuthView(ctx))
     return jsonResult({
       created: redactS3ForMcp(created as unknown as Record<string, unknown>),
     })
@@ -1018,7 +1018,7 @@ export async function updateS3ProfileOp(ctx: McpOpsContext, id: string, input: u
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'update_s3_profile', id, async () => {
-    const updated = await updateS3Profile(id, input)
+    const updated = await updateS3Profile(id, input, mcpAuthView(ctx))
     return jsonResult({
       updated: updated
         ? redactS3ForMcp(updated as unknown as Record<string, unknown>)

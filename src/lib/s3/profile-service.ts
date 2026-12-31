@@ -1,5 +1,7 @@
 import { db } from '@/lib/db';
 import { backupConfigs, s3Profiles } from '@/lib/db/schema';
+import type { AuthPermissionView } from '@/lib/auth/permissions';
+import { assertCanAllowPrivateS3Endpoint } from '@/lib/auth/permissions';
 import { invalidateS3ClientProfile, testS3Connection } from '@/lib/s3';
 import {
   validateS3ProfileForWrite,
@@ -90,8 +92,9 @@ export async function getS3ProfileDetail(id: string) {
   };
 }
 
-export async function createS3Profile(input: unknown) {
+export async function createS3Profile(input: unknown, auth: AuthPermissionView) {
   const validatedData = s3ProfileSchema.parse(input);
+  assertCanAllowPrivateS3Endpoint(auth, validatedData.allowPrivateEndpoint, false);
   const writeIssues = validateS3ProfileForWrite(validatedData);
   if (writeIssues.length > 0) throw new S3ProfileValidationError(writeIssues);
 
@@ -105,21 +108,30 @@ export async function createS3Profile(input: unknown) {
   return newProfile;
 }
 
-export async function updateS3Profile(id: string, input: unknown) {
+export async function updateS3Profile(id: string, input: unknown, auth: AuthPermissionView) {
   const parsed = s3ProfileUpdateSchema.parse(input);
+
+  const existing = await db.query.s3Profiles.findFirst({
+    where: eq(s3Profiles.id, id),
+  });
+  if (!existing) throw new S3ProfileNotFoundError(id);
+
+  assertCanAllowPrivateS3Endpoint(
+    auth,
+    parsed.allowPrivateEndpoint,
+    existing.allowPrivateEndpoint
+  );
+  const allowPrivateEndpoint =
+    parsed.allowPrivateEndpoint ?? existing.allowPrivateEndpoint ?? false;
 
   // Validate the incoming values only: an old invalid bucket/endpoint must not
   // block unrelated edits (or fixing it one field at a time).
   const writeIssues = validateS3ProfileForWrite({
     ...(parsed.bucket !== undefined ? { bucket: parsed.bucket } : {}),
     ...(parsed.endpoint !== undefined ? { endpoint: parsed.endpoint } : {}),
+    allowPrivateEndpoint,
   });
   if (writeIssues.length > 0) throw new S3ProfileValidationError(writeIssues);
-
-  const existing = await db.query.s3Profiles.findFirst({
-    where: eq(s3Profiles.id, id),
-  });
-  if (!existing) throw new S3ProfileNotFoundError(id);
 
   const secretAccessKey =
     parsed.secretAccessKey && parsed.secretAccessKey.trim()
@@ -136,6 +148,7 @@ export async function updateS3Profile(id: string, input: unknown) {
     ...(parsed.forcePathStyle !== undefined
       ? { forcePathStyle: parsed.forcePathStyle }
       : {}),
+    allowPrivateEndpoint,
     secretAccessKey,
   });
 
@@ -149,6 +162,7 @@ export async function updateS3Profile(id: string, input: unknown) {
       accessKeyId: normalized.accessKeyId,
       secretAccessKey: normalized.secretAccessKey ?? existing.secretAccessKey,
       forcePathStyle: normalized.forcePathStyle ?? existing.forcePathStyle ?? true,
+      allowPrivateEndpoint,
       updatedAt: new Date(),
     })
     .where(eq(s3Profiles.id, id));
@@ -199,5 +213,12 @@ export async function testStoredS3Profile(id: string) {
   });
   if (!profile) throw new S3ProfileNotFoundError(id);
   await testS3Connection(profile);
+  return { success: true, message: 'S3 connection OK' };
+}
+
+export async function testAdHocS3Profile(input: unknown, auth: AuthPermissionView) {
+  const validatedData = s3ProfileSchema.parse(input);
+  assertCanAllowPrivateS3Endpoint(auth, validatedData.allowPrivateEndpoint, false);
+  await testS3Connection(validatedData);
   return { success: true, message: 'S3 connection OK' };
 }
