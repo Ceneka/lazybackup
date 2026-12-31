@@ -35,6 +35,7 @@ import {
   probeMysqlEventsRemote,
   restoreDatabaseLocal,
   snapshotSqliteLocal,
+  testDatabaseConnectionLocal,
   type DatabaseConnection,
   passwordFileContents,
 } from './index';
@@ -1113,6 +1114,45 @@ describe('packDatabaseDumpRemote streams over ssh', () => {
       expect(remoteCommand).toContain('gzip -c "$tmp"');
       expect(remoteCommand).not.toMatch(/gzip -c "\$tmp"\s*>/);
     } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('local docker client errors', () => {
+  test('docker exec dump explains how to reach the host Docker socket', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-docker-socket-'));
+    const previousDockerHost = process.env.DOCKER_HOST;
+    try {
+      process.env.DOCKER_HOST = `unix://${path.join(dir, 'missing.sock')}`;
+      const conn: DatabaseConnection = {
+        engine: 'postgres',
+        client: 'docker',
+        container: 'app-db',
+        host: '127.0.0.1',
+        port: 5432,
+        user: 'app',
+        password: 'secret',
+        database: 'app',
+      };
+      const expectDockerHint = (message: string) => {
+        expect(
+          message.includes('-v /var/run/docker.sock:/var/run/docker.sock') ||
+            message.includes('The Docker CLI is not installed')
+        ).toBe(true);
+      };
+      const dumpError = await packDatabaseDumpLocal(conn, {
+        outputPath: path.join(dir, 'app.sql.gz'),
+      }).catch((err: unknown) => err);
+      expect((dumpError as Error).message).toContain('Failed to dump database app');
+      expectDockerHint((dumpError as Error).message);
+      expect((dumpError as Error).message).not.toContain('secret');
+
+      const testError = await testDatabaseConnectionLocal(conn).catch((err: unknown) => err);
+      expectDockerHint((testError as Error).message);
+    } finally {
+      if (previousDockerHost === undefined) delete process.env.DOCKER_HOST;
+      else process.env.DOCKER_HOST = previousDockerHost;
       await fs.rm(dir, { recursive: true, force: true });
     }
   });

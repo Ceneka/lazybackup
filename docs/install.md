@@ -6,7 +6,7 @@
 - SSH access to your servers.
 - **SSH key authentication** on each server endpoint used in a backup transfer (rsync/scp run from the LazyBackup host and need a key). Password auth still works for **Test connection** and other SSH control operations (list volumes/containers, etc.); a password server can switch to a generated key in one click with **Switch to SSH key** on its page.
 - `rsync`, `openssh-client`, and `git` on the host running LazyBackup (Git repository sources clone a bare mirror on this host).
-- **Not in the official image:** the Docker CLI and `pg_dump`/`mysqldump`. Local Docker-volume packing and local database dumps need an SSH server source, or a custom image with those tools. The image ships `rsync`, `ssh`, `git`, `curl` and SQLite.
+- **In the official image:** the Docker CLI, `rsync`, `ssh`, `git`, `curl` and SQLite. **Not included:** `pg_dump`/`mysqldump` — for databases in containers use the Docker client (`docker exec`), or add a server that has the clients. Docker on this host also needs its socket mounted (optional, root-equivalent) or an SSH server source.
 
 ## Docker (recommended)
 
@@ -31,10 +31,19 @@ SSH keys can be generated in the app (Connections → Servers, or Settings → S
 keys you already have, mount a **dedicated** folder read-only, for example
 `-v ./lazybackup-ssh:/root/.ssh:ro`, rather than your whole `~/.ssh`.
 
-**Same machine as your database or Docker volumes?** The image has no Docker CLI and no
-`pg_dump`/`mysqldump`. Add the host as an SSH server — its LAN IP or the Docker bridge address
-(`172.17.0.1`), not `localhost`, which is the container itself — and choose that server as the
-source.
+**Same machine as your database or Docker volumes?** The image includes the Docker CLI but no
+`pg_dump`/`mysqldump`. Pick one:
+1. **Mount the Docker socket (simplest).** Add `-v /var/run/docker.sock:/var/run/docker.sock` to
+   the `docker run` command (or uncomment it in `docker-compose.yml`). The socket gives control of
+   the whole host (root-equivalent), so only do this on an instance protected by an app password
+   and not reachable from the internet.
+2. **Add the host as an SSH server (no socket).** Use its LAN IP or the Docker bridge address
+   (`172.17.0.1`) — or `host.docker.internal` with `extra_hosts: ["host.docker.internal:host-gateway"]`
+   — not `localhost`, which is the container itself — and choose that server as the source. The SSH
+   user needs Docker access for volumes and `docker exec` dumps.
+
+For PostgreSQL/MySQL/MariaDB in containers, pick the Docker client (`docker exec`): it uses the
+container's own client tools, which works with either option.
 
 The image is multi-arch (`linux/amd64` and `linux/arm64`). `:latest` moves on every `v*` release;
 pin a release tag (`ghcr.io/ceneka/lazybackup:vX.Y.Z`, see the
@@ -71,7 +80,7 @@ Before the instance is reachable from anything you do not trust, go through the
 
 ## Install catalogs
 
-- **Unraid** — Community Applications XML: [`deploy/unraid/lazybackup.xml`](../deploy/unraid/lazybackup.xml) (`ghcr.io/ceneka/lazybackup:latest`, port 3000). It mounts `/mnt/user/appdata` read-only at `/source`, so pick **This host** and a folder such as `/source/nextcloud` as the source; backups land in `/backups` (`/mnt/user/backups/lazybackup`). To restore in place, change that mount to Read/Write. For Docker volumes and container databases, add the Unraid server itself over SSH ([why](./docker-volumes.md)).
+- **Unraid** — Community Applications XML: [`deploy/unraid/lazybackup.xml`](../deploy/unraid/lazybackup.xml) (`ghcr.io/ceneka/lazybackup:latest`, port 3000). It mounts `/mnt/user/appdata` read-only at `/source`, so pick **This host** and a folder such as `/source/nextcloud` as the source; backups land in `/backups` (`/mnt/user/backups/lazybackup`). To restore in place, change that mount to Read/Write. For Docker volumes and container databases, either mount `/var/run/docker.sock` in the container (root-equivalent; use `docker exec` for container databases) or add the Unraid server itself over SSH ([why](./docker-volumes.md)).
 - **TrueNAS SCALE** — Compose: [`deploy/truenas/compose.yml`](../deploy/truenas/compose.yml) (same mounts as the root `docker-compose.yml`).
 
 ## Manual install

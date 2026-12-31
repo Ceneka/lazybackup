@@ -638,7 +638,7 @@ function EndpointPanel({
               </AlertTitle>
               <AlertDescription>
                 {volumesErrorCode === "docker_cli_missing"
-                  ? "LazyBackup needs the Docker CLI to list local volumes, and the official image ships without it. Back up a path instead, add this host as a Server over SSH, or run the image with the Docker CLI and /var/run/docker.sock."
+                  ? "LazyBackup needs the Docker CLI to list local volumes, and this environment does not have it. Install the Docker CLI, or add this host as a Server over SSH."
                   : volumesQuery.error instanceof Error
                     ? volumesQuery.error.message
                     : "Failed to load Docker volumes"}
@@ -2445,7 +2445,7 @@ export function BackupConfigForm({
                         </AlertTitle>
                         <AlertDescription>
                           {containersErrorCode === "docker_cli_missing"
-                            ? "LazyBackup needs the Docker CLI to list local containers, and the official image ships without it. Use the native client instead, add this host as a Server over SSH, or run the image with the Docker CLI and /var/run/docker.sock."
+                            ? "LazyBackup needs the Docker CLI to list local containers, and this environment does not have it. Install the Docker CLI, or add this host as a Server over SSH."
                             : activeContainersQuery.error instanceof Error
                               ? activeContainersQuery.error.message
                               : "Failed to load Docker containers"}

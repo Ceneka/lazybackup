@@ -28,7 +28,7 @@ import {
 } from '@/lib/database';
 import { testS3Connection, type S3ProfileConfig } from '@/lib/s3';
 import {
-  checkLocalDockerAvailable,
+  assertLocalDockerAvailable,
   listLocalDockerVolumes,
 } from '@/lib/docker/volumes';
 import { connectToServer, testServerBackupCapabilities } from '@/lib/ssh';
@@ -694,15 +694,15 @@ export async function validateBackupConfig(
   }
 
   if (sourceKind === 'local' && sourceType === 'docker_volume') {
-    const dockerOk = await checkLocalDockerAvailable();
-    if (!dockerOk) {
-      push(
-        checks,
-        'source-docker',
-        'Docker on this host',
-        'fail',
-        'Docker was not detected on this host (daemon, socket mount, or permissions)'
-      );
+    let dockerError: string | null = null;
+    try {
+      await assertLocalDockerAvailable();
+    } catch (error) {
+      dockerError =
+        error instanceof Error ? error.message : 'Docker is not available on this host.';
+    }
+    if (dockerError) {
+      push(checks, 'source-docker', 'Docker on this host', 'fail', dockerError);
     } else {
       push(checks, 'source-docker', 'Docker on this host', 'pass', 'Docker is available');
       try {

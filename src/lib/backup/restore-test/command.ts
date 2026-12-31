@@ -15,6 +15,7 @@ import { shellSingleQuote } from '@/lib/ssh/rsync';
 import { eq } from 'drizzle-orm';
 import { nanoid } from 'nanoid';
 import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
+import { formatLocalDockerUnavailable } from '@/lib/docker/volumes';
 
 type ServerRow = typeof servers.$inferSelect;
 
@@ -313,7 +314,12 @@ export async function cleanupRestoreTestContainers(
 
 /** Local Docker host, or null when Docker is not available here. */
 export async function openLocalDockerHost(
-  options: { log?: (line: string) => void; signal?: AbortSignal; exec?: ShellExec } = {}
+  options: {
+    log?: (line: string) => void;
+    signal?: AbortSignal;
+    exec?: ShellExec;
+    onUnavailable?: (message: string) => void;
+  } = {}
 ): Promise<RestoreTestDockerHost | null> {
   const exec = options.exec ?? execLocalShell;
   const info = await exec(`${REMOTE_STANDARD_PATH} docker info`, {
@@ -321,11 +327,11 @@ export async function openLocalDockerHost(
     timeoutMs: 20_000,
   });
   if (info.code !== 0) {
-    options.log?.(
-      `Docker is not available on this host: ${
-        (info.stderr || info.stdout || 'docker info failed').trim().split('\n')[0]
-      }`
+    const message = formatLocalDockerUnavailable(
+      info.stderr || info.stdout || 'docker info failed'
     );
+    options.log?.(message);
+    options.onUnavailable?.(message);
     return null;
   }
   return {
@@ -432,14 +438,19 @@ export async function selectRestoreTestDockerHost(options: {
     });
     if (remote) return { host: remote, reason: null };
   }
+  let localUnavailable: string | null = null;
   const local = await openLocalDockerHost({
     signal: options.signal,
     log: options.log,
+    onUnavailable: (message) => {
+      localUnavailable = message;
+    },
   });
   if (local) return { host: local, reason: null };
   return {
     host: null,
     reason:
+      localUnavailable ??
       'No Docker engine is available on the source server or on this host, so the restore test cannot run here.',
   };
 }

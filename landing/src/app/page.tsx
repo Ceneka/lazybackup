@@ -362,7 +362,7 @@ export default function Home() {
               <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-3">
                 <p className="font-medium text-slate-200">Database or volumes on the same box?</p>
                 <p className="mt-1">
-                  The image ships without the Docker CLI and{" "}
+                  The image includes the Docker CLI but not{" "}
                   <code className="rounded bg-white/5 px-1 py-0.5 font-mono text-slate-300">
                     pg_dump
                   </code>
@@ -370,12 +370,17 @@ export default function Home() {
                   <code className="rounded bg-white/5 px-1 py-0.5 font-mono text-slate-300">
                     mysqldump
                   </code>
-                  . Add the host itself as an SSH server (its LAN IP or{" "}
+                  . For containers here, mount{" "}
+                  <code className="rounded bg-white/5 px-1 py-0.5 font-mono text-slate-300">
+                    /var/run/docker.sock
+                  </code>{" "}
+                  (gives control of the whole host — only with a password and
+                  not exposed) and use <code>docker exec</code>, or add this
+                  host as an SSH server (its LAN IP or{" "}
                   <code className="rounded bg-white/5 px-1 py-0.5 font-mono text-slate-300">
                     172.17.0.1
                   </code>
-                  , not localhost, which is the container) and back up from
-                  there.
+                  , not localhost).
                 </p>
               </div>
             </div>

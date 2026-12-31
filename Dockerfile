@@ -87,8 +87,9 @@ ENV HOSTNAME=0.0.0.0
 
 # rsync/scp on the app host; sqlite3 gives database dumps a consistent
 # `.backup` snapshot (without it, SQLite falls back to copying a live file);
-# curl for compose healthcheck
-RUN apk add --no-cache openssh-client rsync curl git sqlite
+# curl for compose healthcheck; docker-cli talks to an optional mounted
+# /var/run/docker.sock (no daemon or plugins; the socket is not mounted)
+RUN apk add --no-cache openssh-client rsync curl git sqlite docker-cli
 
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static

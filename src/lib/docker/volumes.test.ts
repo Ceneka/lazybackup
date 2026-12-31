@@ -15,6 +15,7 @@ import {
   isDockerCliMissing,
   isValidDockerVolumeName,
   listLocalDockerVolumes,
+  localDockerFailureMessage,
 } from './volumes';
 
 describe('isValidDockerVolumeName', () => {
@@ -187,14 +188,13 @@ describe('assertLocalDockerAvailable', () => {
     expect((error as Error).message).toContain(
       'The Docker CLI is not installed in this environment'
     );
-    expect((error as Error).message).toContain(
-      'Add this host as a Server over SSH instead, or run LazyBackup natively with Docker installed.'
-    );
+    expect((error as Error).message).toContain('add this host as a Server over SSH');
+    expect((error as Error).message).not.toContain('official image');
   });
 
-  test('reports an unreachable daemon separately', async () => {
+  test('reports an unreachable daemon with the socket mount and SSH options', async () => {
     const detail =
-      'Cannot connect to the Docker daemon at unix:///var/run/docker.sock';
+      'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?';
     const error = await assertLocalDockerAvailable(async () => ({
       stdout: '',
       stderr: detail,
@@ -203,14 +203,51 @@ describe('assertLocalDockerAvailable', () => {
 
     expect(error).toBeInstanceOf(DockerUnavailableError);
     expect((error as DockerUnavailableError).code).toBe('docker_unreachable');
-    expect((error as Error).message).toContain('Docker is not reachable on this host');
-    expect((error as Error).message).toContain(detail);
+    const message = (error as Error).message;
+    expect(message).toContain('Docker is not available on this host.');
+    expect(message).toContain('-v /var/run/docker.sock:/var/run/docker.sock');
+    expect(message).toContain('- /var/run/docker.sock:/var/run/docker.sock');
+    expect(message).toContain('control of the whole host');
+    expect(message).toContain('password');
+    expect(message).toContain('add this machine as a Server over SSH');
+    expect(message).toContain(detail);
+  });
+
+  test('explains a permission-denied socket', async () => {
+    const detail =
+      'permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock';
+    const error = await assertLocalDockerAvailable(async () => ({
+      stdout: '',
+      stderr: detail,
+      code: 1,
+    })).catch((err: unknown) => err);
+
+    expect((error as DockerUnavailableError).code).toBe('docker_unreachable');
+    expect((error as Error).message).toContain('permission denied on the socket');
+    expect((error as Error).message).toContain('official image runs as root');
   });
 
   test('resolves when docker info succeeds', async () => {
     await expect(
       assertLocalDockerAvailable(async () => ({ stdout: '', stderr: '', code: 0 }))
     ).resolves.toBeUndefined();
+  });
+});
+
+describe('localDockerFailureMessage', () => {
+  test('translates socket connection errors only', () => {
+    expect(
+      localDockerFailureMessage(
+        'docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?.'
+      )
+    ).toContain('-v /var/run/docker.sock:/var/run/docker.sock');
+    expect(localDockerFailureMessage('/bin/sh: 1: docker: not found')).toContain(
+      'The Docker CLI is not installed'
+    );
+    expect(
+      localDockerFailureMessage('Error response from daemon: No such container: app')
+    ).toBeNull();
+    expect(localDockerFailureMessage('docker exec requires a running container')).toBeNull();
   });
 });
 

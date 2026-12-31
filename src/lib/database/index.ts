@@ -8,7 +8,7 @@ import {
   type SshCommandTarget,
   type StreamSpawn,
 } from '@/lib/ssh/stream-command';
-import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
+import { DOCKER_VOLUME_NAME_RE, localDockerFailureMessage } from '@/lib/docker/volumes';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import {
   restoreInputStreamOptions,
@@ -70,6 +70,11 @@ export function assertValidDatabaseName(name: string): void {
   if (!DB_NAME_RE.test(name)) {
     throw new Error(`Invalid database name: ${name}. Names must match ${DB_NAME_RE}`);
   }
+}
+
+function localDatabaseFailure(conn: DatabaseConnection, message: string): string {
+  if (conn.client !== 'docker') return message;
+  return localDockerFailureMessage(message) ?? message;
 }
 
 export function assertValidSqlitePath(dbPath: string): void {
@@ -1755,10 +1760,9 @@ export async function packDatabaseDumpLocal(
       await fs.rm(archivePath, { force: true }).catch(() => {});
     }
     if (error instanceof ArchiveSelfTestError) throw error;
+    const message = error instanceof Error ? error.message : 'Command failed';
     throw new Error(
-      `Failed to dump database ${conn.database}: ${
-        error instanceof Error ? error.message : 'Command failed'
-      }`
+      `Failed to dump database ${conn.database}: ${localDatabaseFailure(conn, message)}`
     );
   }
 }
@@ -1951,10 +1955,9 @@ export async function streamDatabaseDumpLocal(
     return { bytes: streamed.bytes, stdout: '', stderr: streamed.stderr, inspection };
   } catch (error) {
     if (error instanceof ArchiveSelfTestError) throw error;
+    const message = error instanceof Error ? error.message : 'Command failed';
     throw new Error(
-      `Failed to dump database ${conn.database}: ${
-        error instanceof Error ? error.message : 'Command failed'
-      }`
+      `Failed to dump database ${conn.database}: ${localDatabaseFailure(conn, message)}`
     );
   }
 }
@@ -2104,10 +2107,9 @@ export async function restoreDatabaseLocal(
     return { stdout: '', stderr: loaded.stderr };
   } catch (error) {
     signal?.throwIfAborted();
+    const message = error instanceof Error ? error.message : 'Command failed';
     throw new Error(
-      `Failed to restore database ${conn.database}: ${
-        error instanceof Error ? error.message : 'Command failed'
-      }`
+      `Failed to restore database ${conn.database}: ${localDatabaseFailure(conn, message)}`
     );
   }
 }
@@ -2258,7 +2260,10 @@ export async function testDatabaseConnectionLocal(
     result = await runArgv(testClientArgv(conn), localPasswordEnv(conn));
   }
   if (result.code !== 0) {
-    throw new Error(`Database connection failed: ${(result.stderr || result.stdout).trim()}`);
+    const detail = (result.stderr || result.stdout).trim();
+    throw new Error(
+      `Database connection failed: ${localDatabaseFailure(conn, detail)}`
+    );
   }
   return { ok: true, stdout: result.stdout.trim() };
 }
