@@ -2535,7 +2535,7 @@ curl -sS -X POST "$LB_URL/api/servers/test" \
 
 **Responses**
 
-- **200** — Capability probe result plus `authType`
+- **200** — Capability probe result (`rsyncAvailable`, `scpAvailable`, `dockerAvailable`, `sqliteAvailable`, `restrictedShell`, `success`, `message`) plus `authType`
 - **400** — Missing required fields
 - **401** — Missing or invalid credentials
 - **403** — Token permissions or step-up refused the request
@@ -2796,7 +2796,7 @@ curl -sS "$LB_URL/api/servers/<id>/test" \
 
 **Responses**
 
-- **200** — Capability probe result plus `authType`
+- **200** — Capability probe result (`rsyncAvailable`, `scpAvailable`, `dockerAvailable`, `sqliteAvailable`, `restrictedShell`, `success`, `message`) plus `authType`
 - **401** — Missing or invalid credentials
 - **404** — Server not found
 - **500** — Probe failed or not in Node.js runtime
@@ -2822,7 +2822,7 @@ curl -sS -X POST "$LB_URL/api/servers/<id>/test" \
 
 **Responses**
 
-- **200** — Capability probe result plus `authType`
+- **200** — Capability probe result (`rsyncAvailable`, `scpAvailable`, `dockerAvailable`, `sqliteAvailable`, `restrictedShell`, `success`, `message`) plus `authType`
 - **401** — Missing or invalid credentials
 - **404** — Server not found
 - **500** — Probe failed or not in Node.js runtime

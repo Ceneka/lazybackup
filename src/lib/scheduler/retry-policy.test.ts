@@ -107,6 +107,7 @@ describe('decideScheduledRetry', () => {
     const messages = [
       'Server "prod" is password-only; path transfers need an SSH key',
       'Server "prod" uses password login. Backups that move files over SSH need key authentication — open the server in Connections and use "Switch to SSH key".',
+      'This server gives SSH access without a full shell (for example Hetzner Storage Box or rsync.net). LazyBackup cannot use it directly yet. Mount it on a machine (SSHFS or SMB) and use the mounted folder instead.',
       'Restore onto the target needs SSH key authentication',
       'Create an encryption key first (Settings → Encryption). Friend destinations always encrypt.',
       'Create an encryption key first (Settings → Encryption).',

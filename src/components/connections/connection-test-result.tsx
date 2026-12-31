@@ -1,6 +1,7 @@
 "use client"
 
 import { Button } from "@/components/ui/button"
+import { RestrictedShellHelp } from "@/components/restricted-shell-help"
 import { copyToClipboard } from "@/lib/clipboard"
 import { cn } from "@/lib/utils"
 import {
@@ -129,6 +130,7 @@ export function ConnectionTestResultPanel({
             {message ? (
               <p className="text-muted-foreground [overflow-wrap:anywhere]">{message}</p>
             ) : null}
+            <RestrictedShellHelp message={result.message} />
             {details}
             {copyText || onRetry ? (
               <div className="flex flex-wrap items-center gap-2 pt-2">

@@ -6,6 +6,7 @@ import { CancelRunButton } from "@/components/history-cancel-button"
 import { ArtifactDamageAlert } from "@/components/artifact-damage-badge"
 import { HistoryRetryBadge } from "@/components/history-retry-badge"
 import { LiveLogPanel } from "@/components/live-log-panel"
+import { RestrictedShellHelp } from "@/components/restricted-shell-help"
 import {
   HistoryRestoreButton,
   type HistoryRestoreResult,
@@ -492,6 +493,7 @@ export default function HistoryDetailPage() {
                   <span className="block max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">
                     {query.data.errorMessage}
                   </span>
+                  <RestrictedShellHelp message={query.data.errorMessage} />
                   <p className="mt-2 text-xs">
                     <a
                       href="https://github.com/Ceneka/lazybackup/blob/main/docs/troubleshooting.md#a-run-failed"

@@ -24,6 +24,7 @@ import { CancelRunButton } from "@/components/history-cancel-button"
 import { HistoryFilesDialog } from "@/components/history-files-dialog"
 import { QueryState } from "@/components/ui/query-state"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
+import { RestrictedShellHelp } from "@/components/restricted-shell-help"
 import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
 import type { ArtifactDamage } from "@/lib/backup/artifact-damage"
 import { ArtifactDamageBadge } from "@/components/artifact-damage-badge"
@@ -1219,6 +1220,7 @@ export default function BackupDetailPage() {
                             <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                               {check.message}
                             </p>
+                            <RestrictedShellHelp message={check.message} />
                           </div>
                         </li>
                       ))}
