@@ -45,6 +45,10 @@ keys you already have, mount a **dedicated** folder read-only, for example
 For PostgreSQL/MySQL/MariaDB in containers, pick the Docker client (`docker exec`): it uses the
 container's own client tools, which works with either option.
 
+**Back up a folder of this machine?** Mount it read-only and use the path inside the container: add
+`-v /srv/data:/source/data:ro` to the `docker run` command (or a `volumes:` entry in
+`docker-compose.yml`) and pick `/source/data` as the source.
+
 The image is multi-arch (`linux/amd64` and `linux/arm64`). `:latest` moves on every `v*` release;
 pin a release tag (`ghcr.io/ceneka/lazybackup:vX.Y.Z`, see the
 [latest release](https://github.com/Ceneka/lazybackup/releases/latest)) if you prefer reproducible upgrades.

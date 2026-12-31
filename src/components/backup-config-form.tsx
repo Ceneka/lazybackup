@@ -17,6 +17,10 @@ import {
   type EndpointKind,
 } from "@/lib/backup/destination"
 import { ApiError } from "@/lib/api/client-error"
+import {
+  CONTAINER_LOCAL_DESTINATION_WARNING,
+  CONTAINER_LOCAL_SOURCE_HINT,
+} from "@/lib/backup/container-env"
 import { formatBandwidthLimitInput } from "@/lib/backup/bandwidth"
 import { preserveMetadataCombinationIssue } from "@/lib/backup/preserve-metadata"
 import { useBackups, type Backup } from "@/lib/hooks/useBackups"
@@ -157,6 +161,8 @@ type EndpointPanelProps = {
   volumesQuery: DockerListQuery
   fieldErrors: Record<string, string>
   idPrefix: "from" | "to"
+  inContainer?: boolean
+  containerDestinationWarning?: boolean
 }
 
 function FieldError({ id, message }: { id?: string; message?: string }) {
@@ -335,6 +341,8 @@ function EndpointPanel({
   volumesQuery,
   fieldErrors,
   idPrefix,
+  inContainer = false,
+  containerDestinationWarning = false,
 }: EndpointPanelProps) {
   const pathField = isSource ? "sourcePath" : "destinationPath"
   const volumesErrorCode = (volumesQuery.error as (Error & { code?: string }) | null)
@@ -682,6 +690,16 @@ function EndpointPanel({
             aria-invalid={Boolean(fieldErrors[pathField])}
           />
           <FieldError message={fieldErrors[pathField]} />
+          {kind === "local" && isSource && inContainer ? (
+            <p className="text-xs text-muted-foreground">
+              {CONTAINER_LOCAL_SOURCE_HINT}
+            </p>
+          ) : null}
+          {kind === "local" && !isSource && containerDestinationWarning ? (
+            <p className="text-xs text-muted-foreground">
+              {CONTAINER_LOCAL_DESTINATION_WARNING}
+            </p>
+          ) : null}
           {pathExtra}
         </div>
       ) : null}
@@ -965,12 +983,14 @@ export function BackupConfigForm({
         storageRoot: string
         allowedRoots?: string[]
         allowArbitraryLocalPaths?: boolean
+        inContainer?: boolean
       }>
     },
   })
   const storageRoot = storageRootQuery.data?.storageRoot || getSuggestStorageRoot()
   const allowedStorageRoots = storageRootQuery.data?.allowedRoots || [storageRoot]
   const storageRootLoaded = Boolean(storageRootQuery.data)
+  const inContainer = Boolean(storageRootQuery.data?.inContainer)
   const scheduleTimeZone = useMemo(() => {
     const raw = settingsQuery.settings.timezone?.trim() || DEFAULT_TIMEZONE
     return isValidTimezone(raw) ? raw : DEFAULT_TIMEZONE
@@ -1262,13 +1282,15 @@ export function BackupConfigForm({
     ? backupsQuery.data?.find((backup) => backup.id === destinationConflict.id)?.destinationPath
     : undefined
 
-  const localDestinationOutsideRoot = Boolean(
+  const localDestinationOutsideStorageRoot = Boolean(
     formData.destinationKind === "local" &&
       formData.destinationPath.trim() &&
       storageRootLoaded &&
-      !storageRootQuery.data?.allowArbitraryLocalPaths &&
       !isLocalPathInsideStorageRoots(formData.destinationPath, allowedStorageRoots)
   )
+  const localDestinationOutsideRoot =
+    localDestinationOutsideStorageRoot &&
+    !storageRootQuery.data?.allowArbitraryLocalPaths
 
   const instanceDestinationNeedsPassphrase =
     formData.sourceType === "lazybackup_instance" &&
@@ -2084,6 +2106,7 @@ export function BackupConfigForm({
               volumesQuery={activeVolumesQuery}
               fieldErrors={apiFieldErrors}
               idPrefix="from"
+              inContainer={inContainer}
             />
           )}
 
@@ -2127,6 +2150,10 @@ export function BackupConfigForm({
             volumesQuery={activeVolumesQuery}
             fieldErrors={apiFieldErrors}
             idPrefix="to"
+            inContainer={inContainer}
+            containerDestinationWarning={
+              inContainer && localDestinationOutsideStorageRoot
+            }
           />
         </div>
 

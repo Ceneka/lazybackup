@@ -225,6 +225,10 @@ import {
   assertRestorableRemoteTarget,
 } from '@/lib/backup/local-paths';
 import {
+  detectRunningInContainer,
+  localSourceNotAccessibleMessage,
+} from '@/lib/backup/container-env';
+import {
   INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
   instanceBackupNeedsPassphrase,
 } from '@/lib/backup/instance-passphrase';
@@ -1637,6 +1641,11 @@ function diskPreflightOptions() {
   };
 }
 
+/** Container-detection seam for executeBackup tests. */
+export const containerPathDeps: {
+  detectContainer?: () => Promise<boolean>;
+} = {};
+
 export async function executeBackup(config: BackupConfigWithEndpoints, historyId: string): Promise<void> {
   let sourceSsh: Awaited<ReturnType<typeof connectToServer>> | null = null;
   let destSsh: Awaited<ReturnType<typeof connectToServer>> | null = null;
@@ -1915,6 +1924,24 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       preBackupLog = preBackup.log;
       if (preBackup.failures.length > 0) {
         throw new Error(formatPreBackupFailureError(preBackup.failures));
+      }
+    }
+
+    // In a container, "this host" is the LazyBackup container. A missing
+    // local source usually means a host folder that was never mounted.
+    if (sourceKind === 'local' && sourceType === 'path') {
+      const localSource = expandLocalPath(config.sourcePath);
+      const accessible = await fs.access(localSource).then(
+        () => true,
+        () => false
+      );
+      if (!accessible) {
+        const inContainer = await (
+          containerPathDeps.detectContainer ?? detectRunningInContainer
+        )().catch(() => false);
+        if (inContainer) {
+          throw new Error(localSourceNotAccessibleMessage(localSource, true));
+        }
       }
     }
 

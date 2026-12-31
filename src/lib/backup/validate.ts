@@ -31,6 +31,10 @@ import {
   assertLocalDockerAvailable,
   listLocalDockerVolumes,
 } from '@/lib/docker/volumes';
+import {
+  detectRunningInContainer,
+  localSourceNotAccessibleMessage,
+} from '@/lib/backup/container-env';
 import { connectToServer, testServerBackupCapabilities } from '@/lib/ssh';
 import {
   probeLocalRsyncCapabilities,
@@ -195,12 +199,15 @@ export type ValidateBackupDeps = {
   testServerBackupCapabilities: typeof testServerBackupCapabilities;
   connectToServer: typeof connectToServer;
   probeSourceCanReachDest: typeof probeSourceCanReachDest;
+  /** Test seam: whether LazyBackup runs inside a container. */
+  detectContainer?: () => Promise<boolean>;
 };
 
 const defaultValidateDeps: ValidateBackupDeps = {
   testServerBackupCapabilities,
   connectToServer,
   probeSourceCanReachDest,
+  detectContainer: detectRunningInContainer,
 };
 
 /**
@@ -686,7 +693,16 @@ export async function validateBackupConfig(
         `Readable${sourceIsFile ? ' (single file)' : ''}: ${sourcePath}`
       );
     } catch {
-      push(checks, 'source-path', 'Source path', 'fail', `Not accessible: ${sourcePath}`);
+      const inContainer = await (deps.detectContainer ?? detectRunningInContainer)().catch(
+        () => false
+      );
+      push(
+        checks,
+        'source-path',
+        'Source path',
+        'fail',
+        localSourceNotAccessibleMessage(sourcePath, inContainer)
+      );
     }
     if (sourceReadable) {
       await validateIncludePaths(config, 'local', checks);

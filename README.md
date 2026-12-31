@@ -72,6 +72,8 @@ docker run -d \
 
 For PostgreSQL/MySQL/MariaDB in containers, choose the Docker client (`docker exec`); it uses the container's own client tools.
 
+**Back up a folder of this machine?** Mount it read-only and use the path inside the container: add `-v /srv/data:/source/data:ro` to the `docker run` command and pick `/source/data` as the source.
+
 SSH keys can be generated in the app (Connections → Servers). To reuse existing keys, mount a dedicated folder read-only (`-v ./lazybackup-ssh:/root/.ssh:ro`), not your whole `~/.ssh`.
 
 Docker Compose, Unraid, TrueNAS and installing from source are covered in the [install guide](./docs/install.md).

@@ -311,13 +311,20 @@ export const backupOperations: ApiOperation[] = [
     method: 'GET',
     path: '/api/backups/storage-root',
     tag: 'Backups',
-    summary: 'Local storage root and allowed local paths',
+    summary: 'Local storage root, allowed local paths and container info',
     description:
-      'Effective `BACKUP_STORAGE_PATH` root and allowed local roots for destination suggestions and out-of-root warnings.',
+      'Effective `BACKUP_STORAGE_PATH` root, allowed local roots and `inContainer` (Docker/Podman marker files) for local-path hints. With `path`, also reports `pathOnMountedVolume`: whether the target (or its nearest existing parent) has a different `st_dev` from `/` inside a container; null when not in a container or unknown.',
     access: 'read',
+    query: {
+      path: {
+        description: 'Optional local path to check for a mounted volume inside a container',
+        schema: z.string(),
+      },
+    },
     responses: {
       200: {
-        description: '`{ storageRoot, allowedRoots, allowArbitraryLocalPaths }`',
+        description:
+          '`{ storageRoot, allowedRoots, allowArbitraryLocalPaths, inContainer, pathOnMountedVolume? }`',
       },
     },
     mcp: { tool: 'get_storage' },

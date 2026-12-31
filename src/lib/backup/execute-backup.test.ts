@@ -51,9 +51,13 @@ mock.module('./history', () => ({
   updateBackupHistoryFailure: updateFailure,
 }));
 
-const { executeBackup, shouldRunLifecycleCommands, lifecycleHookSkipReason, diskPreflightDeps } = await import(
-  `./index.ts?real=${Date.now()}`
-);
+const {
+  executeBackup,
+  shouldRunLifecycleCommands,
+  lifecycleHookSkipReason,
+  diskPreflightDeps,
+  containerPathDeps,
+} = await import(`./index.ts?real=${Date.now()}`);
 import type { BackupConfigWithEndpoints } from './index';
 import {
   acquireRunControl,
@@ -369,6 +373,22 @@ describe('executeBackup', () => {
     });
     await expect(executeBackup(config, 'hist-path')).rejects.toThrow(/BACKUP_STORAGE_PATH/);
     expect(updateFailure).toHaveBeenCalled();
+  });
+
+  test('a missing local source in a container explains the container path', async () => {
+    containerPathDeps.detectContainer = async () => true;
+    try {
+      const config = baseLocalConfig({
+        sourcePath: path.join(tmpRoot, 'not-mounted'),
+        destinationPath: path.join(tmpRoot, 'dest'),
+      });
+      await expect(executeBackup(config, 'hist-container-missing')).rejects.toThrow(
+        /inside the LazyBackup container/
+      );
+      expect(updateFailure).toHaveBeenCalled();
+    } finally {
+      delete containerPathDeps.detectContainer;
+    }
   });
 
   test('peer destination fails fast when the peer is revoked', async () => {

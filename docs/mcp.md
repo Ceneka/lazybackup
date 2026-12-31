@@ -86,7 +86,7 @@ This table is generated from the code. The REST equivalent of each tool is in th
 | `get_ssh_key` | read | Get one stored SSH key by id with usage (private key material is never returned). |
 | `get_ssh_key_install_command` | read | Derive the public key for a stored SSH key and return a paste-on-host authorized_keys install command (private key is never returned). |
 | `get_status` | read | Safety posture checks (auth, encryption keys, alert channel, one restore point, same-machine copies, instance backup placement, restore proof per backup, latest failed runs including linked copies, overdue schedules). |
-| `get_storage` | read | Local backup storage totals and free space (cached), plus allowedLocalRoots: the folders a local destinationPath must be under. |
+| `get_storage` | read | Local backup storage totals and free space (cached), plus allowedLocalRoots and inContainer (whether local paths are inside a LazyBackup container). |
 | `get_verification` | read | Read-only: get one verification or repair run by verifyId, including its log, parsed result and live progress while running. |
 | `list_backup_files` | write | List or search the files inside a successful path or docker_volume backup run (artifact contents are data, so tokens with read_only do not see or call this tool). |
 | `list_backups` | read | List all backup configurations with endpoints. |

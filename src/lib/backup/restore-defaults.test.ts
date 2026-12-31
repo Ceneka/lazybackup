@@ -7,6 +7,7 @@ import {
   restoreNeedsOverwriteConfirm,
   restoreOverwriteConfirmLabel,
   restoreSupportsTargetModes,
+  restoreTargetContainerWarning,
   suggestedRestoreTargetPath,
 } from './restore-defaults';
 
@@ -146,5 +147,45 @@ describe('overwrite confirmation', () => {
     expect(restoreModeLabel('in-place')).toContain('in place');
     expect(restoreModeDescription('new-location')).toMatch(/untouched/i);
     expect(restoreModeDescription('in-place')).toMatch(/over/i);
+  });
+});
+
+describe('container restore target warning', () => {
+  test('warns only inside a container when the target is not on a mounted volume', () => {
+    const warning = restoreTargetContainerWarning({
+      inContainer: true,
+      targetPath: '/source-restore-20261212-1504',
+      targetOnMountedVolume: false,
+    });
+    expect(warning).toContain('inside the LazyBackup container');
+    expect(warning).toContain('disappear');
+    expect(
+      restoreTargetContainerWarning({
+        inContainer: true,
+        targetPath: '/source-restore-20261212-1504',
+        targetOnMountedVolume: true,
+      })
+    ).toBeNull();
+    expect(
+      restoreTargetContainerWarning({
+        inContainer: true,
+        targetPath: '/source-restore-20261212-1504',
+        targetOnMountedVolume: null,
+      })
+    ).toBeNull();
+    expect(
+      restoreTargetContainerWarning({
+        inContainer: false,
+        targetPath: '/srv/app-restore-20261212-1504',
+        targetOnMountedVolume: false,
+      })
+    ).toBeNull();
+    expect(
+      restoreTargetContainerWarning({
+        inContainer: true,
+        targetPath: '',
+        targetOnMountedVolume: false,
+      })
+    ).toBeNull();
   });
 });

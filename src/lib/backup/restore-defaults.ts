@@ -10,6 +10,7 @@
  */
 
 import { format } from 'date-fns';
+import { CONTAINER_RESTORE_TARGET_WARNING } from './container-env';
 
 export type RestoreTargetMode = 'new-location' | 'in-place';
 
@@ -127,4 +128,19 @@ export function restoreModeDescription(mode: RestoreTargetMode): string {
   return mode === 'new-location'
     ? 'Leaves the original untouched — restores into a fresh copy next to it.'
     : 'Writes over the original location; only use this when you mean to replace it.';
+}
+
+/**
+ * Warning for a local restore target that is not on a mounted volume inside a
+ * container: the files would live in the container layer and vanish when the
+ * container is recreated. Non-blocking; null when there is nothing to warn.
+ */
+export function restoreTargetContainerWarning(input: {
+  inContainer: boolean;
+  targetPath: string;
+  targetOnMountedVolume: boolean | null | undefined;
+}): string | null {
+  if (!input.inContainer || !input.targetPath.trim()) return null;
+  if (input.targetOnMountedVolume !== false) return null;
+  return CONTAINER_RESTORE_TARGET_WARNING;
 }

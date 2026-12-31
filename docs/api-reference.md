@@ -1156,11 +1156,17 @@ curl -sS -X POST "$LB_URL/api/backups/start" \
 - **409** — Already running / restore active (`historyId` included)
 - **500** — Failed to start backup
 
-### `GET /api/backups/storage-root` — Local storage root and allowed local paths
+### `GET /api/backups/storage-root` — Local storage root, allowed local paths and container info
 
-Effective `BACKUP_STORAGE_PATH` root and allowed local roots for destination suggestions and out-of-root warnings.
+Effective `BACKUP_STORAGE_PATH` root, allowed local roots and `inContainer` (Docker/Podman marker files) for local-path hints. With `path`, also reports `pathOnMountedVolume`: whether the target (or its nearest existing parent) has a different `st_dev` from `/` inside a container; null when not in a container or unknown.
 
 **Access:** `read` · **MCP:** `get_storage`
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `path` | query | string | no | Optional local path to check for a mounted volume inside a container |
 
 **Example**
 
@@ -1171,7 +1177,7 @@ curl -sS "$LB_URL/api/backups/storage-root" \
 
 **Responses**
 
-- **200** — `{ storageRoot, allowedRoots, allowArbitraryLocalPaths }`
+- **200** — `{ storageRoot, allowedRoots, allowArbitraryLocalPaths, inContainer, pathOnMountedVolume? }`
 - **401** — Missing or invalid credentials
 
 ### `GET /api/backups/{id}` — Get a backup configuration
