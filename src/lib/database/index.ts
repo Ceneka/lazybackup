@@ -1009,12 +1009,12 @@ function buildPackSqliteScript(dbPath: string, redirect: string): string {
     `    echo ${shellSingleQuote(
       'WARNING: sqlite3 and python3 are not installed on the source host; falling back to cp of the live SQLite file. The backup can be inconsistent if the database is being written. Install sqlite3 for a consistent snapshot.'
     )} >&2`,
-    `    before=$(stat -c '%s %Y' "$db" 2>/dev/null || stat -f '%z %m' "$db" 2>/dev/null) || before=`,
+    `    before=$(stat -c '%s %y %z' "$db" 2>/dev/null || stat -f '%z %Fm %Fc' "$db" 2>/dev/null) || before=`,
     '    if [ -z "$before" ]; then',
     '      echo "SQLite snapshot failed: cannot read the size and mtime of $db to verify a copy; install sqlite3 or python3 on that server." >&2',
     '      false',
     '    elif cp "$db" "$tmp"; then',
-    `      after=$(stat -c '%s %Y' "$db" 2>/dev/null || stat -f '%z %m' "$db" 2>/dev/null) || after=`,
+    `      after=$(stat -c '%s %y %z' "$db" 2>/dev/null || stat -f '%z %Fm %Fc' "$db" 2>/dev/null) || after=`,
     '      if [ "$before" != "$after" ]; then',
     '        echo "SQLite snapshot failed: $db changed while it was being copied; a plain copy would be inconsistent. Install sqlite3 or python3 on that server for a consistent snapshot." >&2',
     '        false',
