@@ -7,8 +7,15 @@ let stored: Row | null = null;
 const inserted: Row[] = [];
 const updated: Row[] = [];
 
+type AuthView = {
+  authorized: boolean;
+  via: 'session' | 'bearer' | 'unlocked' | 'none';
+  apiToken?: { permissions: string[] };
+};
+let currentAuth: AuthView = { authorized: true, via: 'session' };
+
 mock.module('@/lib/auth', () => ({
-  resolveAuth: async () => ({ authorized: true, via: 'session' }),
+  resolveAuth: async () => currentAuth,
 }));
 
 mock.module('@/lib/db', () => ({
@@ -36,6 +43,7 @@ mock.module('@/lib/db', () => ({
 
 const { POST } = await import('@/app/api/s3-profiles/route');
 const { PUT } = await import('@/app/api/s3-profiles/[id]/route');
+const { POST: testPost } = await import('@/app/api/s3-profiles/test/route');
 
 const validBody = {
   name: 'Backups',
@@ -57,6 +65,7 @@ function storedProfile(overrides: Row = {}): Row {
     accessKeyId: 'AKIAOLD',
     secretAccessKey: 'old-secret',
     forcePathStyle: true,
+    allowPrivateEndpoint: false,
     createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,
@@ -89,6 +98,7 @@ beforeEach(() => {
   inserted.length = 0;
   updated.length = 0;
   stored = storedProfile();
+  currentAuth = { authorized: true, via: 'session' };
   delete process.env.ALLOW_PRIVATE_S3_ENDPOINTS;
 });
 
@@ -164,6 +174,91 @@ describe('POST /api/s3-profiles write validation', () => {
     expect(response.status).toBe(201);
     expect(inserted).toHaveLength(1);
   });
+
+  test('the checkbox allows a private LAN endpoint and saves the flag', async () => {
+    const response = await POST(
+      post({
+        ...validBody,
+        endpoint: 'http://192.168.1.20:9000',
+        allowPrivateEndpoint: true,
+      })
+    );
+
+    expect(response.status).toBe(201);
+    expect(inserted).toHaveLength(1);
+    expect(inserted[0]).toMatchObject({ allowPrivateEndpoint: true });
+  });
+
+  test('the checkbox does not allow loopback or metadata endpoints', async () => {
+    for (const endpoint of ['http://127.0.0.1:9000', 'http://169.254.169.254']) {
+      const response = await POST(
+        post({ ...validBody, endpoint, allowPrivateEndpoint: true })
+      );
+      expect(response.status).toBe(400);
+    }
+    expect(inserted).toHaveLength(0);
+  });
+
+  test('a private endpoint without the checkbox points to it', async () => {
+    const response = await POST(
+      post({ ...validBody, endpoint: 'http://192.168.1.20:9000' })
+    );
+
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as {
+      details: Array<{ message: string }>;
+    };
+    expect(body.details[0]!.message).toContain('This storage is on my local network');
+  });
+
+  test('a Bearer token without remote_exec cannot set allowPrivateEndpoint', async () => {
+    currentAuth = {
+      authorized: true,
+      via: 'bearer',
+      apiToken: { permissions: [] },
+    };
+    const response = await POST(
+      post({ ...validBody, allowPrivateEndpoint: true })
+    );
+
+    expect(response.status).toBe(403);
+    expect(inserted).toHaveLength(0);
+  });
+
+  test('a Bearer token with remote_exec may set allowPrivateEndpoint', async () => {
+    currentAuth = {
+      authorized: true,
+      via: 'bearer',
+      apiToken: { permissions: ['remote_exec'] },
+    };
+    const response = await POST(
+      post({
+        ...validBody,
+        endpoint: 'http://192.168.1.20:9000',
+        allowPrivateEndpoint: true,
+      })
+    );
+
+    expect(response.status).toBe(201);
+    expect(inserted).toHaveLength(1);
+  });
+
+  test('the ad-hoc S3 test also needs remote_exec when enabling the checkbox', async () => {
+    currentAuth = {
+      authorized: true,
+      via: 'bearer',
+      apiToken: { permissions: [] },
+    };
+    const response = await testPost(
+      post({
+        ...validBody,
+        endpoint: 'http://192.168.1.20:9000',
+        allowPrivateEndpoint: true,
+      })
+    );
+
+    expect(response.status).toBe(403);
+  });
 });
 
 describe('PUT /api/s3-profiles/[id] write validation', () => {
@@ -222,5 +317,41 @@ describe('PUT /api/s3-profiles/[id] write validation', () => {
     const body = (await response.json()) as Row;
     expect(body.secretAccessKey).toBeUndefined();
     expect(body.hasSecretAccessKey).toBe(true);
+  });
+
+  test('a Bearer token without remote_exec cannot turn on the local-network checkbox', async () => {
+    currentAuth = {
+      authorized: true,
+      via: 'bearer',
+      apiToken: { permissions: [] },
+    };
+    const response = await PUT(
+      put({
+        ...validBody,
+        endpoint: 'http://192.168.1.20:9000',
+        allowPrivateEndpoint: true,
+      }),
+      params()
+    );
+
+    expect(response.status).toBe(403);
+    expect(updated).toHaveLength(0);
+  });
+
+  test('the same Bearer token can still edit an already allowed profile', async () => {
+    stored = storedProfile({
+      endpoint: 'http://192.168.1.20:9000',
+      allowPrivateEndpoint: true,
+    });
+    currentAuth = {
+      authorized: true,
+      via: 'bearer',
+      apiToken: { permissions: [] },
+    };
+    const response = await PUT(put({ name: 'Renamed' }), params());
+
+    expect(response.status).toBe(200);
+    expect(updated).toHaveLength(1);
+    expect(updated[0]).toMatchObject({ name: 'Renamed', allowPrivateEndpoint: true });
   });
 });

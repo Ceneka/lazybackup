@@ -57,6 +57,7 @@ export type ExportS3Row = {
   region: string
   bucket: string
   forcePathStyle: boolean
+  allowPrivateEndpoint?: boolean | null
   accessKeyId?: string | null
   secretAccessKey?: string | null
 }
@@ -172,6 +173,7 @@ export type ConfigExportSnapshot = {
     region: string
     bucket: string
     forcePathStyle: boolean
+    allowPrivateEndpoint: boolean
   }>
   gitRepos: Array<{
     id: string
@@ -344,6 +346,7 @@ function exportS3(row: ExportS3Row) {
     region: row.region,
     bucket: row.bucket,
     forcePathStyle: Boolean(row.forcePathStyle),
+    allowPrivateEndpoint: Boolean(row.allowPrivateEndpoint),
   }
 }
 

@@ -8,6 +8,8 @@ import { backupConfigs, backupHistory, s3Profiles } from '@/lib/db/schema';
 import { buildRestoreSnapshot } from './restore-snapshot';
 
 process.env.NEXT_RUNTIME = 'nodejs';
+const previousAllowPrivate = process.env.ALLOW_PRIVATE_S3_ENDPOINTS;
+process.env.ALLOW_PRIVATE_S3_ENDPOINTS = 'true';
 
 const testDb = await useMigratedTestDb(mock);
 const { db } = testDb;
@@ -97,6 +99,8 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
+  if (previousAllowPrivate === undefined) delete process.env.ALLOW_PRIVATE_S3_ENDPOINTS;
+  else process.env.ALLOW_PRIVATE_S3_ENDPOINTS = previousAllowPrivate;
   s3.stop(true);
   await testDb.close();
 });

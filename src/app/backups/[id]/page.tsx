@@ -56,6 +56,10 @@ import {
   linkedCopyParentIssue,
   linkedCopyParentIssueTitle,
 } from "@/lib/backup/linked-copy"
+import {
+  sourceSupportsCommands,
+  sourceSupportsExcludePatterns,
+} from "@/lib/backup/source-support"
 import { formatCronExpression, formatInTimezone } from "@/lib/cron/format"
 import { formatDuration } from "@/lib/format/duration"
 import { useHistoryList, useLatestAvailableRun } from "@/lib/hooks/useHistory"
@@ -610,7 +614,13 @@ export default function BackupDetailPage() {
       ? storage.versioning.versions
       : storage?.topLevel ?? []
 
-  const excludePatterns = excludePatternList(backup?.excludePatterns ?? "")
+  const showSourceCommands = backup ? sourceSupportsCommands(backup) : false
+  const showSourceExcludePatterns = backup
+    ? sourceSupportsExcludePatterns(backup)
+    : false
+  const excludePatterns = showSourceExcludePatterns
+    ? excludePatternList(backup?.excludePatterns ?? "")
+    : []
   const includePaths = (backup?.includePaths ?? "")
     .split(/\r?\n/)
     .filter(Boolean)
@@ -917,9 +927,10 @@ export default function BackupDetailPage() {
                     </DetailFields>
                     {excludePatterns.length > 0 ||
                     includePaths.length > 0 ||
-                    backup.preBackupCommands ||
-                    backup.postBackupCommands ||
-                    backup.onFailureCommands ? (
+                    (showSourceCommands &&
+                      (backup.preBackupCommands ||
+                        backup.postBackupCommands ||
+                        backup.onFailureCommands)) ? (
                       <DetailFields className="border-t pt-4">
                         {includePaths.length > 0 ? (
                           <DetailField label="Only these folders" wide>
@@ -949,19 +960,19 @@ export default function BackupDetailPage() {
                             </ul>
                           </DetailField>
                         ) : null}
-                        {backup.preBackupCommands ? (
+                        {showSourceCommands && backup.preBackupCommands ? (
                           <CommandsField
                             label="Pre-backup commands"
                             value={backup.preBackupCommands}
                           />
                         ) : null}
-                        {backup.postBackupCommands ? (
+                        {showSourceCommands && backup.postBackupCommands ? (
                           <CommandsField
                             label="Post-backup commands"
                             value={backup.postBackupCommands}
                           />
                         ) : null}
-                        {backup.onFailureCommands ? (
+                        {showSourceCommands && backup.onFailureCommands ? (
                           <CommandsField
                             label="On-failure commands"
                             value={backup.onFailureCommands}

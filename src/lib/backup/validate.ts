@@ -27,6 +27,7 @@ import {
   testDatabaseConnectionRemote,
 } from '@/lib/database';
 import { testS3Connection, type S3ProfileConfig } from '@/lib/s3';
+import { missingEncryptionKeyMessage } from '@/lib/crypto/encryption-key-message';
 import {
   assertLocalDockerAvailable,
   listLocalDockerVolumes,
@@ -113,6 +114,7 @@ function toS3ProfileConfig(row: {
   accessKeyId: string;
   secretAccessKey: string;
   forcePathStyle: boolean | null;
+  allowPrivateEndpoint?: boolean | null;
 }): S3ProfileConfig {
   return {
     endpoint: row.endpoint,
@@ -121,6 +123,7 @@ function toS3ProfileConfig(row: {
     accessKeyId: row.accessKeyId,
     secretAccessKey: row.secretAccessKey,
     forcePathStyle: row.forcePathStyle ?? true,
+    allowPrivateEndpoint: row.allowPrivateEndpoint ?? false,
   };
 }
 
@@ -470,7 +473,7 @@ async function validateLinkedCopyConfig(
       enc.configured ? 'pass' : 'fail',
       enc.configured
         ? 'age key configured'
-        : 'Generate an age key in Settings → Encryption'
+        : missingEncryptionKeyMessage({ peerDestination: destinationKind === 'peer' })
     );
   }
 
@@ -557,7 +560,7 @@ export async function validateBackupConfig(
           'config-encryption',
           'Encryption key',
           'fail',
-          'Generate an age key in Settings → Encryption'
+          missingEncryptionKeyMessage({ peerDestination: destinationKind === 'peer' })
         );
       } else {
         push(checks, 'config-encryption', 'Encryption key', 'pass', 'age key configured');

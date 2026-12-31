@@ -17,6 +17,8 @@ describe('classifyIpAddress', () => {
     expect(classifyIpAddress('fd00:ec2::254')).toBe('metadata');
     expect(classifyIpAddress('::ffff:a9fe:a9fe')).toBe('metadata');
     expect(classifyIpAddress('169.254.1.1')).toBe('link-local');
+    expect(classifyIpAddress('fe80::1')).toBe('link-local');
+    expect(classifyIpAddress('febf::1')).toBe('link-local');
   });
 
   test('private ranges', () => {
@@ -53,12 +55,47 @@ describe('assertS3EndpointHostSync', () => {
     );
   });
 
-  test('blocks loopback MinIO unless allowPrivate', () => {
+  test('blocks loopback MinIO even with the profile checkbox', () => {
     expect(() => assertS3EndpointHostSync('http://127.0.0.1:9000')).toThrow(/private|loopback/i);
     expect(() => assertS3EndpointHostSync('http://[::1]:9000')).toThrow(/private|loopback/i);
     expect(() =>
       assertS3EndpointHostSync('http://127.0.0.1:9000', { allowPrivate: true })
+    ).toThrow(/loopback/i);
+    expect(() =>
+      assertS3EndpointHostSync('http://[::1]:9000', { allowPrivate: true })
+    ).toThrow(/loopback/i);
+  });
+
+  test('the profile checkbox allows private LAN addresses but not link-local', () => {
+    expect(() =>
+      assertS3EndpointHostSync('http://192.168.1.20:9000', { allowPrivate: true })
     ).not.toThrow();
+    expect(() =>
+      assertS3EndpointHostSync('http://10.1.2.3:9000', { allowPrivate: true })
+    ).not.toThrow();
+    expect(() =>
+      assertS3EndpointHostSync('http://169.254.1.1:9000', { allowPrivate: true })
+    ).toThrow(/link-local/i);
+    expect(() =>
+      assertS3EndpointHostSync('http://[fe80::1]:9000', { allowPrivate: true })
+    ).toThrow(/link-local/i);
+    expect(() =>
+      assertS3EndpointHostSync('http://169.254.169.254/', { allowPrivate: true })
+    ).toThrow(/metadata/i);
+  });
+
+  test('ALLOW_PRIVATE_S3_ENDPOINTS=true keeps its wider behaviour', () => {
+    const previous = process.env.ALLOW_PRIVATE_S3_ENDPOINTS;
+    process.env.ALLOW_PRIVATE_S3_ENDPOINTS = 'true';
+    try {
+      expect(() => assertS3EndpointHostSync('http://127.0.0.1:9000')).not.toThrow();
+      expect(() => assertS3EndpointHostSync('http://[::1]:9000')).not.toThrow();
+      expect(() => assertS3EndpointHostSync('http://169.254.1.1:9000')).not.toThrow();
+      expect(() => assertS3EndpointHostSync('http://169.254.169.254/')).toThrow(/metadata/i);
+    } finally {
+      if (previous === undefined) delete process.env.ALLOW_PRIVATE_S3_ENDPOINTS;
+      else process.env.ALLOW_PRIVATE_S3_ENDPOINTS = previous;
+    }
   });
 
   test('blocks the IPv6 unspecified address (reaches loopback on Linux)', () => {
@@ -75,10 +112,18 @@ describe('assertS3EndpointHostSync', () => {
   });
 
   test('assertAddressAllowed respects env-equivalent policy', () => {
-    expect(() => assertAddressAllowed('192.168.0.5')).toThrow();
+    expect(() => assertAddressAllowed('192.168.0.5')).toThrow(
+      /This storage is on my local network/
+    );
     expect(() => assertAddressAllowed('192.168.0.5', { allowPrivate: true })).not.toThrow();
+    expect(() => assertAddressAllowed('169.254.1.1', { allowPrivate: true })).toThrow(
+      /link-local/i
+    );
     expect(() => assertAddressAllowed('169.254.169.254', { allowPrivate: true })).toThrow(
       /metadata/i
+    );
+    expect(() => assertAddressAllowed('127.0.0.1', { allowPrivate: true })).toThrow(
+      /loopback/i
     );
   });
 });

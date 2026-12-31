@@ -39,6 +39,11 @@ import { PeerPresence } from "@/components/peer/peer-presence"
 import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
 import { friendPossessive } from "@/lib/peer/friend-copy"
 import {
+  CREATE_ENCRYPTION_KEY_FIRST,
+  FRIEND_ENCRYPTION_NOTE,
+  missingEncryptionKeyMessage,
+} from "@/lib/crypto/encryption-key-message"
+import {
   AlertTriangleIcon,
   ArrowLeftRightIcon,
   ArrowRightIcon,
@@ -1813,7 +1818,7 @@ export function BackupConfigForm({
       return
     }
     if (formData.destinationKind === "peer" && peerNeedsEncryptionKey) {
-      toast.error("Encryption is required for friend backups. Set up a key first.")
+      toast.error(missingEncryptionKeyMessage({ peerDestination: true }))
       return
     }
     if (instancePassphraseMissing) {
@@ -1990,6 +1995,16 @@ export function BackupConfigForm({
           <AlertTitle>Could not save backup</AlertTitle>
           <AlertDescription>
             <p className="[overflow-wrap:anywhere]">{apiError}</p>
+            {apiError.includes(CREATE_ENCRYPTION_KEY_FIRST) && (
+              <p className="mt-1 text-xs">
+                <Link
+                  href="/settings?tab=encryption"
+                  className="underline underline-offset-2"
+                >
+                  Settings → Encryption
+                </Link>
+              </p>
+            )}
             {Object.keys(apiFieldErrors).length > 0 && (
               <ul className="mt-1 list-disc pl-4 text-xs">
                 {Object.entries(apiFieldErrors).map(([field, message]) => (
@@ -2241,7 +2256,7 @@ export function BackupConfigForm({
             <AlertTitle>Encryption key required</AlertTitle>
             <AlertDescription>
               <p>
-                Encryption is required for friend backups. Set up a key first.{" "}
+                {CREATE_ENCRYPTION_KEY_FIRST}. {FRIEND_ENCRYPTION_NOTE}{" "}
                 <Link
                   href="/settings?tab=encryption"
                   className="underline underline-offset-2"
@@ -2997,11 +3012,12 @@ export function BackupConfigForm({
           </div>
           {encryptionNeedsKey && (
             <p className="pl-6.5 text-xs text-destructive" role="alert">
-              No active age key is configured, so this backup will fail at run time.{" "}
+              {CREATE_ENCRYPTION_KEY_FIRST}.{" "}
               <Link href="/settings?tab=encryption" className="underline underline-offset-2">
-                Create or import a key in Settings → Encryption
+                Settings → Encryption
               </Link>
               .
+              {formData.destinationKind === "peer" ? ` ${FRIEND_ENCRYPTION_NOTE}` : null}
             </p>
           )}
         </div>

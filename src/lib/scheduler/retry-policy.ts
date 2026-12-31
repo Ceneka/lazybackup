@@ -81,7 +81,7 @@ const NON_RETRYABLE_PATTERNS: RegExp[] = [
   /needs an SSH key/i,
   /needs SSH key/i,
   // Missing age key / forced encryption with no vault key.
-  /create an encryption key/i,
+  /create an encryption key first/i,
   /encryption is required for this backup/i,
   // Local destination rules (local-paths).
   /local destination must be under BACKUP_STORAGE_PATH/i,

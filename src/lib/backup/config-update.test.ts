@@ -423,6 +423,99 @@ describe('buildBackupConfigUpdate type changes', () => {
   });
 });
 
+describe('buildBackupConfigUpdate source leftovers', () => {
+  function existingWithLeftovers() {
+    return makeExisting({
+      excludePatterns: '*.log',
+      preBackupCommands: 'echo before',
+      postBackupCommands: 'echo after',
+      onFailureCommands: 'echo failed',
+      allowEmptySource: true,
+    });
+  }
+
+  test('an unrelated edit keeps stored commands, excludes and allowEmptySource', () => {
+    const { update: patch } = update(existingWithLeftovers(), { name: 'Renamed' });
+    expect(patch).not.toHaveProperty('preBackupCommands');
+    expect(patch).not.toHaveProperty('postBackupCommands');
+    expect(patch).not.toHaveProperty('onFailureCommands');
+    expect(patch).not.toHaveProperty('excludePatterns');
+    expect(patch).not.toHaveProperty('allowEmptySource');
+  });
+
+  test('switching to an S3 source clears commands but keeps path-only fields', () => {
+    const { update: patch } = update(existingWithLeftovers(), {
+      sourceKind: 's3',
+      sourceS3ProfileId: 's3p1',
+      sourcePath: 'prefix/data',
+    });
+    expect(patch.preBackupCommands).toBeNull();
+    expect(patch.postBackupCommands).toBeNull();
+    expect(patch.onFailureCommands).toBeNull();
+    expect(patch).not.toHaveProperty('excludePatterns');
+    expect(patch).not.toHaveProperty('allowEmptySource');
+  });
+
+  test('switching to database clears exclude patterns but keeps commands and allowEmptySource', () => {
+    const { candidate, update: patch } = update(existingWithLeftovers(), {
+      sourceKind: 'local',
+      serverId: null,
+      sourceType: 'database',
+      sourcePath: 'appdb',
+      dbEngine: 'postgres',
+      dbClient: 'native',
+      dbUser: 'app',
+    });
+    expect(patch.excludePatterns).toBeNull();
+    expect(patch).not.toHaveProperty('preBackupCommands');
+    expect(patch).not.toHaveProperty('postBackupCommands');
+    expect(patch).not.toHaveProperty('onFailureCommands');
+    expect(patch).not.toHaveProperty('allowEmptySource');
+    expect(candidate.allowEmptySource).toBe(true);
+  });
+
+  test('switching to an instance source clears every leftover', () => {
+    const { update: patch } = update(existingWithLeftovers(), {
+      sourceKind: 'local',
+      serverId: null,
+      sourceType: 'lazybackup_instance',
+      sourcePath: 'lazybackup-instance',
+    });
+    expect(patch.preBackupCommands).toBeNull();
+    expect(patch.postBackupCommands).toBeNull();
+    expect(patch.onFailureCommands).toBeNull();
+    expect(patch.excludePatterns).toBeNull();
+    expect(patch.allowEmptySource).toBe(false);
+  });
+
+  test('switching to Git clears every leftover', () => {
+    const { update: patch } = update(existingWithLeftovers(), {
+      sourceKind: 'git',
+      sourceGitRepoId: 'git1',
+      sourceType: 'git_repo',
+      sourcePath: 'git-mirror',
+    });
+    expect(patch.preBackupCommands).toBeNull();
+    expect(patch.postBackupCommands).toBeNull();
+    expect(patch.onFailureCommands).toBeNull();
+    expect(patch.excludePatterns).toBeNull();
+    expect(patch.allowEmptySource).toBe(false);
+  });
+
+  test('switching to a Docker volume keeps commands and excludes', () => {
+    const { candidate, update: patch } = update(existingWithLeftovers(), {
+      sourceType: 'docker_volume',
+      sourcePath: 'appdata',
+    });
+    expect(patch).not.toHaveProperty('preBackupCommands');
+    expect(patch).not.toHaveProperty('postBackupCommands');
+    expect(patch).not.toHaveProperty('onFailureCommands');
+    expect(patch).not.toHaveProperty('excludePatterns');
+    expect(patch).not.toHaveProperty('allowEmptySource');
+    expect(candidate.allowEmptySource).toBe(true);
+  });
+});
+
 describe('buildBackupConfigUpdate smart retention', () => {
   test('omitted retention fields keep the stored mode and slots', () => {
     const existing = makeExisting({

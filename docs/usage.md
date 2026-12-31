@@ -18,7 +18,8 @@ that reach you. Every option is listed in the [feature reference](./features.md)
      to check rsync (and Docker). A server used in a transfer needs key auth;
      password-only servers can switch with **Switch to SSH key**.
    - **Connections → S3**: endpoint, region, bucket and keys — see
-     [S3-compatible storage](./s3.md).
+     [S3-compatible storage](./s3.md). For storage at home
+     (MinIO, a NAS), tick **This storage is on my local network**.
    - **Connections → Git**: remote URL and an SSH key for private remotes.
 4. **Create a backup** under **Backups → New**. Pick **From** and **To** (this
    host, a server, S3 or a Bro Space friend; Git as source), then what to back

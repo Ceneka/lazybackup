@@ -27,6 +27,7 @@ const s3ProfileUpdateDocsSchema = z.object({
   accessKeyId: z.string().trim().min(1, 'Access key is required').optional(),
   secretAccessKey: z.string().optional(),
   forcePathStyle: z.boolean().optional(),
+  allowPrivateEndpoint: z.boolean().optional(),
 })
 
 // Docs-only: `PUT /api/git-repos/{id}` is a partial merge. `gitRepoSchema` in
@@ -397,7 +398,7 @@ export const connectionOperations: ApiOperation[] = [
     responses: {
       200: {
         description:
-          'Array of `{ id, name, endpoint, region, bucket, accessKeyId, forcePathStyle, hasSecretAccessKey, createdAt, updatedAt }`',
+          'Array of `{ id, name, endpoint, region, bucket, accessKeyId, forcePathStyle, allowPrivateEndpoint, hasSecretAccessKey, createdAt, updatedAt }`',
         example: [
           {
             id: 's3_1',
@@ -407,6 +408,7 @@ export const connectionOperations: ApiOperation[] = [
             bucket: 'backups',
             accessKeyId: 'mini…',
             forcePathStyle: true,
+            allowPrivateEndpoint: true,
             hasSecretAccessKey: true,
           },
         ],
@@ -420,21 +422,23 @@ export const connectionOperations: ApiOperation[] = [
     tag: 'S3',
     summary: 'Create an S3 profile',
     description:
-      'Validates bucket/endpoint rules (private/loopback endpoints need `ALLOW_PRIVATE_S3_ENDPOINTS=true` on save/test) and stores the profile.',
+      'Validates bucket/endpoint rules and stores the profile. Private (LAN) endpoints need `allowPrivateEndpoint: true` (with a `remote_exec` token for Bearer callers) or `ALLOW_PRIVATE_S3_ENDPOINTS=true`; loopback, link-local and metadata addresses stay refused with the checkbox alone.',
     access: 'write',
     body: s3ProfileSchema,
     example: {
       name: 'minio',
-      endpoint: 'https://minio.lan',
+      endpoint: 'http://192.168.1.20:9000',
       region: 'us-east-1',
       bucket: 'backups',
       accessKeyId: 'minioadmin',
       secretAccessKey: 'minioadmin-secret',
       forcePathStyle: true,
+      allowPrivateEndpoint: true,
     },
     responses: {
       201: { description: 'Redacted profile row' },
-      400: { description: 'Validation error, invalid bucket/endpoint or loopback endpoint' },
+      400: { description: 'Validation error, invalid bucket/endpoint or blocked address' },
+      403: { description: 'Bearer token without `remote_exec` tried to set `allowPrivateEndpoint`' },
     },
     mcp: { tool: 'create_s3_profile' },
   },
@@ -459,7 +463,7 @@ export const connectionOperations: ApiOperation[] = [
     tag: 'S3',
     summary: 'Update an S3 profile (partial merge)',
     description:
-      'Partial update: omitted keys keep the stored value; an omitted or blank `secretAccessKey` keeps the stored secret. Invalidates cached S3 clients.',
+      'Partial update: omitted keys keep the stored value; an omitted or blank `secretAccessKey` keeps the stored secret. Setting `allowPrivateEndpoint: true` on a public profile needs a `remote_exec` Bearer token. Invalidates cached S3 clients.',
     access: 'write',
     params: { id: 'S3 profile id' },
     body: s3ProfileUpdateDocsSchema,
@@ -467,6 +471,7 @@ export const connectionOperations: ApiOperation[] = [
     responses: {
       200: { description: 'Updated redacted profile row' },
       400: { description: 'Validation error or invalid bucket/endpoint' },
+      403: { description: 'Bearer token without `remote_exec` tried to enable `allowPrivateEndpoint`' },
       404: { description: 'S3 profile not found' },
     },
     mcp: { tool: 'update_s3_profile' },
@@ -492,12 +497,13 @@ export const connectionOperations: ApiOperation[] = [
     tag: 'S3',
     summary: 'Test S3 credentials without saving',
     description:
-      'Ad-hoc probe with caller-supplied endpoint/credentials. Denied for `read_only` tokens.',
+      'Ad-hoc probe with caller-supplied endpoint/credentials. Denied for `read_only` tokens; `allowPrivateEndpoint: true` needs `remote_exec` for Bearer callers.',
     access: 'write',
     body: s3ProfileSchema,
     responses: {
       200: { description: '`{ success: true, message: "S3 connection OK" }`' },
       400: { description: 'Validation error or connection failed' },
+      403: { description: 'Bearer token without `remote_exec` tried to enable `allowPrivateEndpoint`' },
     },
     mcp: { none: AD_HOC_PROBE_NONE('test_s3_profile') },
   },

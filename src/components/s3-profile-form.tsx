@@ -57,7 +57,8 @@ function connectionFieldsDiffer(initial: S3ProfileInput, current: S3ProfileInput
     a.region !== b.region ||
     a.bucket !== b.bucket ||
     a.accessKeyId !== b.accessKeyId ||
-    a.forcePathStyle !== b.forcePathStyle
+    a.forcePathStyle !== b.forcePathStyle ||
+    a.allowPrivateEndpoint !== b.allowPrivateEndpoint
   )
 }
 
@@ -302,6 +303,21 @@ export function S3ProfileForm({
             onChange={(e) => updateField("forcePathStyle", e.target.checked)}
           />
           Force path-style URLs (recommended for MinIO; leave off for Cloudflare R2)
+        </label>
+        <label className="flex items-start gap-2.5 text-sm">
+          <input
+            type="checkbox"
+            className="mt-0.5 size-4 shrink-0 accent-primary"
+            checked={formData.allowPrivateEndpoint}
+            onChange={(e) => updateField("allowPrivateEndpoint", e.target.checked)}
+          />
+          <span>
+            This storage is on my local network
+            <span className="mt-0.5 block text-xs text-muted-foreground">
+              Allows a private address such as 192.168.1.10 or 10.0.0.5. Loopback
+              (127.0.0.1) and link-local addresses stay blocked.
+            </span>
+          </span>
         </label>
       </div>
 

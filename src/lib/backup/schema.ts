@@ -16,6 +16,11 @@ import { isValidRestoreTestImage } from './restore-test/image';
 import { defaultEnableDedup } from './dedup-default';
 import { defaultEnableVersioning } from './versioning-default';
 import {
+  sourceSupportsAllowEmptySource,
+  sourceSupportsCommands,
+  sourceSupportsExcludePatterns,
+} from './source-support';
+import {
   PRESERVE_METADATA_COPY_ISSUE,
   preserveMetadataCombinationIssue,
 } from './preserve-metadata';
@@ -604,6 +609,14 @@ export const backupConfigSchema = backupConfigObjectSchema
     const isInstance = data.sourceType === 'lazybackup_instance';
     const isGit = data.sourceType === 'git_repo' || data.sourceKind === 'git';
     const isPeer = data.destinationKind === 'peer';
+    const sourceIdentity = {
+      sourceKind: data.sourceKind,
+      sourceType: data.sourceType,
+      copyOfConfigId: data.copyOfConfigId,
+    };
+    const supportsCommands = sourceSupportsCommands(sourceIdentity);
+    const supportsExcludePatterns = sourceSupportsExcludePatterns(sourceIdentity);
+    const supportsAllowEmptySource = sourceSupportsAllowEmptySource(sourceIdentity);
     // Instance archives are protected by their passphrase wrap, not the age vault.
     const enableEncryption = isInstance
       ? false
@@ -706,11 +719,7 @@ export const backupConfigSchema = backupConfigObjectSchema
       enableVersioning,
       deleteExtraneous,
       preserveMetadata: Boolean(data.preserveMetadata),
-      allowEmptySource:
-        (data.sourceType === 'path' ||
-          data.sourceType === 'docker_volume' ||
-          data.sourceType === 'database') &&
-        Boolean(data.allowEmptySource),
+      allowEmptySource: supportsAllowEmptySource && Boolean(data.allowEmptySource),
       instanceBackupPassphrase: isInstance
         ? data.instanceBackupPassphrase ?? null
         : null,
@@ -732,26 +741,26 @@ export const backupConfigSchema = backupConfigObjectSchema
       // Keep undefined (keep stored on update) distinct from null (clear). A
       // concrete value on a source type that cannot use it becomes a clear so
       // a type switch never leaves a stale command/pattern behind.
-      preBackupCommands: isInstance || isGit
-        ? data.preBackupCommands === undefined
+      preBackupCommands: supportsCommands
+        ? data.preBackupCommands
+        : data.preBackupCommands === undefined
           ? undefined
-          : null
-        : data.preBackupCommands,
-      postBackupCommands: isInstance || isGit
-        ? data.postBackupCommands === undefined
+          : null,
+      postBackupCommands: supportsCommands
+        ? data.postBackupCommands
+        : data.postBackupCommands === undefined
           ? undefined
-          : null
-        : data.postBackupCommands,
-      onFailureCommands: isInstance || isGit
-        ? data.onFailureCommands === undefined
+          : null,
+      onFailureCommands: supportsCommands
+        ? data.onFailureCommands
+        : data.onFailureCommands === undefined
           ? undefined
-          : null
-        : data.onFailureCommands,
-      excludePatterns: isInstance || isDatabase || isGit
-        ? data.excludePatterns === undefined
+          : null,
+      excludePatterns: supportsExcludePatterns
+        ? data.excludePatterns
+        : data.excludePatterns === undefined
           ? undefined
-          : null
-        : data.excludePatterns,
+          : null,
       includePaths:
         data.sourceType === 'path' &&
         (data.sourceKind === 'local' || data.sourceKind === 'server')

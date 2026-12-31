@@ -90,6 +90,7 @@ export default function EditS3ProfilePage() {
               accessKeyId: profileQuery.data.accessKeyId,
               secretAccessKey: "",
               forcePathStyle: profileQuery.data.forcePathStyle !== false,
+              allowPrivateEndpoint: profileQuery.data.allowPrivateEndpoint === true,
             }}
             submitting={submitting}
             submitLabel="Save changes"

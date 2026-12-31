@@ -338,10 +338,17 @@ export async function runMigration(
         access_key_id TEXT NOT NULL,
         secret_access_key TEXT NOT NULL,
         force_path_style INTEGER NOT NULL DEFAULT 1,
+        allow_private_endpoint INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL DEFAULT (unixepoch()),
         updated_at INTEGER NOT NULL DEFAULT (unixepoch())
       );
     `);
+    const s3ProfileInfo = await db.run(sql`PRAGMA table_info(s3_profiles)`);
+    if (!s3ProfileInfo.rows.some((row: any) => row.name === 'allow_private_endpoint')) {
+      await db.run(
+        sql`ALTER TABLE s3_profiles ADD COLUMN allow_private_endpoint INTEGER NOT NULL DEFAULT 0`
+      );
+    }
 
     const backupConfigsS3 = await db.run(sql`PRAGMA table_info(backup_configs)`);
     const backupColsS3 = backupConfigsS3.rows.map((row: any) => row.name);
