@@ -29,6 +29,7 @@ import type { ArtifactDamage } from "@/lib/backup/artifact-damage"
 import { ArtifactDamageBadge } from "@/components/artifact-damage-badge"
 import { DedupVerifyButton } from "@/components/dedup-verify-dialog"
 import { RestoreTestButton } from "@/components/restore-test-dialog"
+import { StoredRunsButton } from "@/components/stored-runs-dialog"
 import { isDedupVerifyDestinationSupported } from "@/lib/dedup-verify-view"
 import {
   deliveryErrorFor,
@@ -1039,6 +1040,10 @@ export default function BackupDetailPage() {
                       intervalDays={backup.restoreTestIntervalDays ?? null}
                       image={backup.restoreTestImage ?? null}
                     />
+                  ) : null}
+
+                  {!isLinkedCopy && destinationKindOf(backup) !== "peer" ? (
+                    <StoredRunsButton backupId={backup.id} />
                   ) : null}
 
                   <DetailActionLink href={`/backups/${backup.id}/edit`}>

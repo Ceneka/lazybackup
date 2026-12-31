@@ -89,6 +89,7 @@ This table is generated from the code. The REST equivalent of each tool is in th
 | `get_status` | read | Safety posture checks (auth, encryption keys, alert channel, one restore point, same-machine copies, instance backup placement, restore proof per backup, latest failed runs including linked copies, overdue schedules). |
 | `get_storage` | read | Local backup storage totals and free space (cached), plus allowedLocalRoots (the folders a local destinationPath must be under) and inContainer (whether local paths are inside the LazyBackup container). |
 | `get_verification` | read | Read-only: get one verification or repair run by verifyId, including its log, parsed result and live progress while running. |
+| `import_stored_runs` | write | Write tool: import backups found by scan_stored_runs as successful history rows. |
 | `list_backup_files` | write | List or search the files inside a successful path or docker_volume backup run (artifact contents are data, so tokens with read_only do not see or call this tool). |
 | `list_backups` | read | List all backup configurations with endpoints. |
 | `list_databases` | write | List databases on the server (PostgreSQL, MySQL or MariaDB) via native client or docker exec without saving a backup. |
@@ -108,6 +109,7 @@ This table is generated from the code. The REST equivalent of each tool is in th
 | `resume_schedules` | write | Start schedules, retries, verification and retention on an instance recovered from a backup (get_status shows the schedules-paused check). |
 | `run_backup` | write | Start a backup run immediately. |
 | `run_maintenance` | write | Run one history-maintenance pass now (retention pruning, log trim, orphan cache cleanup; same as POST /api/settings/maintenance). |
+| `scan_stored_runs` | read | Read-only: scan only this backup's destination for backups that have no history row (archives with a final name, valid dedup manifests, S3 trees with their file list, plain local/SSH tree versions marked as possibly i… |
 | `test_database` | write | Run SELECT 1 via native client or docker exec without saving a backup. |
 | `test_git_repo` | read | Probe git ls-remote of an already-stored Git repository by id. |
 | `test_restore` | write | Restore a backup run into a disposable target and check that it actually loads (database dumps load into a temporary container, archives extract to a temp dir, Git mirrors run git fsck, path trees are sampled and coun… |

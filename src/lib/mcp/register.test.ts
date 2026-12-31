@@ -27,6 +27,7 @@ const READ_TOOLS = [
   'get_backup',
   'validate_backup',
   'preview_retention',
+  'scan_stored_runs',
   'verify_backup',
   'get_verification',
   'list_history',
@@ -55,6 +56,7 @@ const READ_TOOLS = [
 ] as const
 
 const WRITE_TOOLS = [
+  'import_stored_runs',
   'test_database',
   'list_databases',
   'list_backup_files',
