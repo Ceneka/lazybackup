@@ -367,6 +367,8 @@ describe('executeBackup', () => {
   });
 
   test('rejects local destination outside BACKUP_STORAGE_PATH', async () => {
+    // The source must exist: inside a container a missing one fails first.
+    await fs.mkdir(path.join(tmpRoot, 'src'), { recursive: true });
     const config = baseLocalConfig({
       sourcePath: path.join(tmpRoot, 'src'),
       destinationPath: '/etc/cron.d',
