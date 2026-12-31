@@ -1,17 +1,26 @@
 "use client"
 
 import { format } from "date-fns"
-import { CheckCircle2Icon, CircleIcon, LoaderIcon } from "lucide-react"
+import {
+  CloudIcon,
+  LoaderIcon,
+  ServerIcon,
+  UploadIcon,
+  UsersIcon,
+} from "lucide-react"
 import Link from "next/link"
-import { useState } from "react"
+import { useEffect, useState } from "react"
 
 import { PageHeader, PageLayout } from "@/components/page-layout"
-import { Badge } from "@/components/ui/badge"
+import { S3StoragePanel, SshServerPanel } from "@/components/recovery/storage-panels"
+import { UploadArchivePanel } from "@/components/recovery/upload-panel"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { LoadingButton } from "@/components/ui/loading-button"
+import { Progress } from "@/components/ui/progress"
 import { QueryState } from "@/components/ui/query-state"
 import { Textarea } from "@/components/ui/textarea"
 import { formatBytesShort } from "@/lib/bro/format"
@@ -19,33 +28,72 @@ import {
   useRecoveryActions,
   useRecoveryState,
   type RecoveryCandidate,
+  type RecoveryFetchJob,
   type RecoveryState,
 } from "@/lib/hooks/useRecovery"
-import { cn } from "@/lib/utils"
 
-type StepId = 1 | 2 | 3 | 4 | 5
+type SourceKind = "upload" | "s3" | "ssh" | "friend"
 
-const STEP_TITLES: Record<StepId, string> = {
-  1: "Paste your recovery kit",
-  2: "Wait for your friend's app",
-  3: "Choose a backup and download it",
-  4: "Enter the archive passphrase",
-  5: "Restart to finish",
-}
+function SourceChooser({ onChoose }: { onChoose: (source: SourceKind) => void }) {
+  const options: Array<{
+    id: SourceKind
+    title: string
+    description: string
+    icon: React.ReactNode
+  }> = [
+    {
+      id: "upload",
+      title: "Upload an archive",
+      description: "You have the .tar.gz or .tar.gz.age file on this computer.",
+      icon: <UploadIcon className="size-5 text-muted-foreground" />,
+    },
+    {
+      id: "s3",
+      title: "From S3 storage",
+      description: "The archive is in an S3-compatible bucket (MinIO, R2, B2, AWS).",
+      icon: <CloudIcon className="size-5 text-muted-foreground" />,
+    },
+    {
+      id: "ssh",
+      title: "From a server (SSH)",
+      description: "The archive is on a server you can reach over SSH.",
+      icon: <ServerIcon className="size-5 text-muted-foreground" />,
+    },
+    {
+      id: "friend",
+      title: "From a friend",
+      description: "A Bro Space friend stores the archive and you have the recovery kit.",
+      icon: <UsersIcon className="size-5 text-muted-foreground" />,
+    },
+  ]
 
-/** Which step the page is on, derived from the server state alone. */
-function currentStep(state: RecoveryState): StepId {
-  if (state.staged) return 5
-  if (!state.peer) return 1
-  if (state.fetchJob?.status === "ready") return 4
-  if (!state.inventory?.reportedAt) return 2
-  return 3
-}
-
-function StepBadge({ step, active, done }: { step: StepId; active: boolean; done: boolean }) {
-  if (done) return <CheckCircle2Icon className="size-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-  if (active) return <CircleIcon className="size-5 shrink-0 text-primary" />
-  return <CircleIcon className="size-5 shrink-0 text-muted-foreground/50" aria-label={`Step ${step}`} />
+  return (
+    <div className="space-y-4">
+      <div className="text-center space-y-2">
+        <h2 className="text-base font-semibold">Where is your backup?</h2>
+        <p className="text-sm text-muted-foreground max-w-lg mx-auto">
+          Recovery runs only on a fresh LazyBackup install (no backups, at most one friend).
+          Nothing changes until you restart after the archive is checked.
+        </p>
+      </div>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        {options.map((option) => (
+          <button
+            key={option.id}
+            type="button"
+            onClick={() => onChoose(option.id)}
+            className="flex flex-col gap-2 rounded-lg border bg-card p-4 text-left shadow-xs transition-colors hover:bg-accent/40 hover:border-foreground/20"
+          >
+            <span className="flex items-center gap-2 text-sm font-semibold">
+              {option.icon}
+              {option.title}
+            </span>
+            <span className="text-sm text-muted-foreground">{option.description}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  )
 }
 
 function KitStep({ busy, onImport }: { busy: boolean; onImport: (kit: string) => void }) {
@@ -128,28 +176,7 @@ function ChooseStep({
   onFetch: (objectKey: string) => void
   onRequest: () => void
 }) {
-  const job = state.fetchJob
   const friend = state.peer?.name || "your friend"
-  const fetching = job?.status === "requesting" || job?.status === "waiting"
-
-  if (fetching) {
-    const message =
-      job?.friendStatus === "uploading"
-        ? `${friend}'s app is sending the archive…`
-        : `Waiting for ${friend}'s app to send the archive. This can take a while if it is offline.`
-    return (
-      <div className="space-y-2">
-        <p className="flex items-center gap-2 text-sm">
-          <LoaderIcon className="size-4 shrink-0 animate-spin" />
-          {message}
-        </p>
-        <p className="text-xs text-muted-foreground">
-          Archive: <code className="break-all">{job?.objectKey.split("/").pop()}</code>
-        </p>
-      </div>
-    )
-  }
-
   if (state.candidates.length === 0) {
     return (
       <div className="space-y-3">
@@ -163,19 +190,30 @@ function ChooseStep({
       </div>
     )
   }
-
   return (
-    <div className="space-y-3">
-      {job?.status === "failed" ? (
-        <p role="alert" className="text-sm text-destructive">
-          The last download failed: {job.error}
-        </p>
-      ) : null}
+    <CandidateRows candidates={state.candidates} busy={busy} onFetch={onFetch} />
+  )
+}
+
+function CandidateRows({
+  candidates,
+  busy,
+  onFetch,
+}: {
+  candidates: RecoveryCandidate[]
+  busy: boolean
+  onFetch: (objectKey: string) => void
+}) {
+  return (
+    <div className="space-y-2">
+      <p className="text-xs text-muted-foreground">Newest first. Pick the newest complete archive.</p>
       <ul className="divide-y rounded-md border">
-        {state.candidates.map((candidate: RecoveryCandidate) => (
+        {candidates.map((candidate) => (
           <li key={candidate.objectKey} className="flex items-center justify-between gap-3 p-3">
             <div className="min-w-0">
-              <p className="truncate font-mono text-xs" title={candidate.objectKey}>{candidate.objectKey}</p>
+              <p className="truncate font-mono text-xs" title={candidate.objectKey}>
+                {candidate.objectKey}
+              </p>
               <p className="text-xs text-muted-foreground">
                 {candidate.modifiedAt ? format(new Date(candidate.modifiedAt), "PPp") : "Unknown date"}
                 {" · "}
@@ -198,37 +236,208 @@ function ChooseStep({
   )
 }
 
-function PassphraseStep({ busy, onStage }: { busy: boolean; onStage: (passphrase: string) => void }) {
-  const [passphrase, setPassphrase] = useState("")
+function FriendSource({ state }: { state: RecoveryState }) {
+  const actions = useRecoveryActions()
+  if (!state.peer) {
+    return <KitStep busy={actions.importKit.isPending} onImport={(kit) => actions.importKit.mutate(kit)} />
+  }
+  if (!state.inventory?.reportedAt) {
+    return (
+      <WaitStep
+        state={state}
+        busy={actions.requestInventory.isPending}
+        onRequest={() => actions.requestInventory.mutate()}
+      />
+    )
+  }
   return (
-    <div className="space-y-3">
-      <p className="text-sm text-muted-foreground">
-        Enter the archive passphrase you set on the instance backup. It is needed to open the
-        archive; it is not stored anywhere.
-      </p>
-      <div className="space-y-2">
-        <Label htmlFor="archive-passphrase">Archive passphrase</Label>
-        <Input
-          id="archive-passphrase"
-          type="password"
-          autoComplete="off"
-          value={passphrase}
-          onChange={(event) => setPassphrase(event.target.value)}
-        />
-      </div>
-      <LoadingButton
-        type="button"
-        isLoading={busy}
-        disabled={!passphrase}
-        onClick={() => onStage(passphrase)}
-      >
-        Open archive
-      </LoadingButton>
-    </div>
+    <ChooseStep
+      state={state}
+      busy={actions.fetchArchive.isPending}
+      onFetch={(key) => actions.fetchArchive.mutate(key)}
+      onRequest={() => actions.requestInventory.mutate()}
+    />
+  )
+}
+
+function TransferStep({
+  job,
+  state,
+  cancelling,
+  onCancel,
+}: {
+  job: RecoveryFetchJob
+  state: RecoveryState
+  cancelling: boolean
+  onCancel: () => void
+}) {
+  const friend = state.peer?.name || "your friend"
+  const filename = job.objectKey.split("/").pop() || job.objectKey
+  if (job.source === "friend") {
+    const message =
+      job.friendStatus === "uploading"
+        ? `${friend}'s app is sending the archive…`
+        : `Waiting for ${friend}'s app to send the archive. This can take a while if it is offline.`
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Download the archive</CardTitle>
+          <CardDescription>Keep this page open while waiting.</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="flex items-center gap-2 text-sm">
+            <LoaderIcon className="size-4 shrink-0 animate-spin" />
+            {message}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            Archive: <code className="break-all">{filename}</code>
+          </p>
+          <Button type="button" variant="outline" disabled={cancelling} onClick={onCancel}>
+            Cancel
+          </Button>
+        </CardContent>
+      </Card>
+    )
+  }
+
+  const total = job.totalBytes ?? 0
+  const percent = total > 0 ? Math.min(100, Math.round((job.bytesDownloaded / total) * 100)) : undefined
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Download the archive</CardTitle>
+        <CardDescription>
+          The archive is streamed to this server. Keep this page open.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <p className="truncate font-mono text-xs" title={job.objectKey}>
+          {filename}
+        </p>
+        <Progress value={percent} aria-label="Download progress" />
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span>
+            Downloaded {formatBytesShort(job.bytesDownloaded)}
+            {total > 0 ? ` of ${formatBytesShort(total)}` : ""}
+            {percent !== undefined ? ` (${percent}%)` : ""}
+          </span>
+          <Button type="button" variant="outline" size="sm" disabled={cancelling} onClick={onCancel}>
+            Cancel download
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+function ArchiveStep({
+  job,
+  state,
+  busy,
+  discarding,
+  stageError,
+  onStage,
+  onDiscard,
+}: {
+  job: RecoveryFetchJob
+  state: RecoveryState
+  busy: boolean
+  discarding: boolean
+  stageError: string | null
+  onStage: (passphrase: string | undefined) => void
+  onDiscard: () => void
+}) {
+  const [passphrase, setPassphrase] = useState("")
+  const filename = job.objectKey.split("/").pop() || job.objectKey
+  const fromFriend = job.source === "friend"
+  const fromLabel = fromFriend
+    ? state.peer?.name || "your friend"
+    : job.source === "s3"
+      ? "S3 storage"
+      : job.source === "ssh"
+        ? "the SSH server"
+        : "the uploaded file"
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Open the archive</CardTitle>
+        <CardDescription>
+          <code className="break-all">{filename}</code> from {fromLabel} is ready
+          {job.sizeBytes ? ` (${formatBytesShort(job.sizeBytes)})` : ""}.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {job.encrypted ? (
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              Enter the archive passphrase you set on the instance backup. It is needed to
+              open the archive; it is not stored anywhere.
+            </p>
+            <div className="space-y-2">
+              <Label htmlFor="archive-passphrase">Archive passphrase</Label>
+              <Input
+                id="archive-passphrase"
+                type="password"
+                autoComplete="off"
+                value={passphrase}
+                onChange={(event) => setPassphrase(event.target.value)}
+              />
+            </div>
+            <LoadingButton
+              type="button"
+              isLoading={busy}
+              disabled={!passphrase || discarding}
+              onClick={() => onStage(passphrase)}
+            >
+              Open archive
+            </LoadingButton>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              This archive is not passphrase-wrapped. LazyBackup will check it and prepare
+              the database inside it.
+            </p>
+            <LoadingButton
+              type="button"
+              isLoading={busy}
+              disabled={discarding}
+              onClick={() => onStage(undefined)}
+            >
+              Open archive
+            </LoadingButton>
+          </div>
+        )}
+
+        {stageError ? (
+          <Alert variant="destructive">
+            <AlertDescription>{stageError}</AlertDescription>
+          </Alert>
+        ) : null}
+
+        <div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={busy || discarding}
+            onClick={onDiscard}
+          >
+            Choose another archive
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
   )
 }
 
 function DoneStep({ state }: { state: RecoveryState }) {
+  const marker = state.staged
+  let from = state.peer?.name || "your friend"
+  if (marker?.source === "upload") from = marker.objectKey;
+  else if (marker?.source === "s3") from = `S3 storage (${marker.objectKey})`;
+  else if (marker?.source === "ssh") from = `the SSH server (${marker.objectKey})`;
   return (
     <div className="space-y-3">
       <p className="text-sm">
@@ -239,9 +448,9 @@ function DoneStep({ state }: { state: RecoveryState }) {
         <li>Log in with your old app password afterwards.</li>
         <li>Check your backups and friends in Settings → Bro Space.</li>
       </ol>
-      {state.staged ? (
+      {marker ? (
         <p className="text-xs text-muted-foreground">
-          Staged {format(new Date(state.staged.stagedAt), "PPp")} from {state.peer?.name || "your friend"}.
+          Staged {format(new Date(marker.stagedAt), "PPp")} from {from}.
           Your previous database is kept next to the data file as <code>*.pre-restore-*</code>.
         </p>
       ) : null}
@@ -251,8 +460,14 @@ function DoneStep({ state }: { state: RecoveryState }) {
 
 function RecoverContent({ state }: { state: RecoveryState }) {
   const actions = useRecoveryActions()
-  const step = currentStep(state)
+  const [view, setView] = useState<SourceKind | null>(state.peer ? "friend" : null)
   const blocked = state.hasBackupConfigs || (!state.fresh && !state.peer)
+  const jobId = state.fetchJob?.id ?? null
+  // A failed passphrase belongs to one archive; drop it when the archive changes.
+  useEffect(() => {
+    actions.stage.reset()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobId])
 
   if (blocked) {
     return (
@@ -273,53 +488,92 @@ function RecoverContent({ state }: { state: RecoveryState }) {
     )
   }
 
-  const bodies: Record<StepId, React.ReactNode> = {
-    1: (
-      <KitStep busy={actions.importKit.isPending} onImport={(kit) => actions.importKit.mutate(kit)} />
-    ),
-    2: (
-      <WaitStep
-        state={state}
-        busy={actions.requestInventory.isPending}
-        onRequest={() => actions.requestInventory.mutate()}
-      />
-    ),
-    3: (
-      <ChooseStep
-        state={state}
-        busy={actions.fetchArchive.isPending}
-        onFetch={(key) => actions.fetchArchive.mutate(key)}
-        onRequest={() => actions.requestInventory.mutate()}
-      />
-    ),
-    4: (
-      <PassphraseStep busy={actions.stage.isPending} onStage={(p) => actions.stage.mutate(p)} />
-    ),
-    5: <DoneStep state={state} />,
+  if (state.staged) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Restart to finish</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <DoneStep state={state} />
+        </CardContent>
+      </Card>
+    )
   }
 
-  const steps: StepId[] = [1, 2, 3, 4, 5]
+  const job = state.fetchJob
+  const active =
+    job && (job.status === "requesting" || job.status === "waiting" || job.status === "downloading")
+  const ready = job?.status === "ready"
+
+  const heading: Record<SourceKind, string> = {
+    upload: "Upload an archive",
+    s3: "From S3 storage",
+    ssh: "From a server (SSH)",
+    friend: "From a friend",
+  }
+
   return (
-    <ol className="space-y-3">
-      {steps.map((id) => {
-        const active = id === step
-        const done = id < step
-        return (
-          <li key={id}>
-            <Card className={cn(!active && "opacity-80")}>
-              <CardHeader className="flex flex-row items-center gap-3 space-y-0">
-                <StepBadge step={id} active={active} done={done} />
-                <CardTitle className="min-w-0 flex-1 text-base leading-snug">
-                  {id}. {STEP_TITLES[id]}
-                </CardTitle>
-                {done ? <Badge variant="success">Done</Badge> : null}
-              </CardHeader>
-              {active ? <CardContent>{bodies[id]}</CardContent> : null}
-            </Card>
-          </li>
-        )
-      })}
-    </ol>
+    <div className="space-y-3">
+      {active && job ? (
+        <TransferStep
+          job={job}
+          state={state}
+          cancelling={actions.cancel.isPending}
+          onCancel={() => actions.cancel.mutate()}
+        />
+      ) : null}
+      {ready && job ? (
+        <ArchiveStep
+          key={job.id}
+          job={job}
+          state={state}
+          busy={actions.stage.isPending}
+          discarding={actions.discard.isPending}
+          stageError={actions.stage.error instanceof Error ? actions.stage.error.message : null}
+          onStage={(passphrase) => actions.stage.mutate(passphrase)}
+          onDiscard={() => actions.discard.mutate()}
+        />
+      ) : null}
+
+      {!active && job?.status === "failed" && job.error ? (
+        <Alert variant="destructive">
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span>{job.error}</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={actions.discard.isPending}
+              onClick={() => actions.discard.mutate()}
+            >
+              Dismiss
+            </Button>
+          </AlertDescription>
+        </Alert>
+      ) : null}
+
+      <div className={active || ready ? "hidden" : undefined}>
+        {view === null ? (
+          <SourceChooser onChoose={setView} />
+        ) : (
+          <Card>
+            <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0">
+              <CardTitle className="text-base leading-snug">{heading[view]}</CardTitle>
+              <Button type="button" variant="ghost" size="sm" onClick={() => setView(null)}>
+                Other ways
+              </Button>
+            </CardHeader>
+            <CardContent>
+              {view === "upload" ? <UploadArchivePanel /> : null}
+              {view === "s3" ? <S3StoragePanel /> : null}
+              {view === "ssh" ? <SshServerPanel /> : null}
+              {view === "friend" ? <FriendSource state={state} /> : null}
+            </CardContent>
+          </Card>
+        )}
+      </div>
+    </div>
   )
 }
 
@@ -328,8 +582,8 @@ export default function RecoverPage() {
   return (
     <PageLayout>
       <PageHeader
-        title="Recover from a friend"
-        description="Rebuild a lost LazyBackup instance from the encrypted instance backup your Bro Space friend keeps for you."
+        title="Recover from a backup"
+        description="Rebuild a lost LazyBackup instance from an encrypted instance backup: upload the file, read it from S3 or an SSH server, or use a Bro Space friend's copy."
       />
       <QueryState query={state} dataLabel="recovery status">
         {state.data ? <RecoverContent state={state.data} /> : null}

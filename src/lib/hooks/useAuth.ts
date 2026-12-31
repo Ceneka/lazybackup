@@ -8,6 +8,8 @@ export type AuthStatus = {
   hasPassword?: boolean
   hasPasskeys?: boolean
   passkeyCount?: number
+  /** True on a fresh install when /recover can be used. */
+  recoveryAvailable?: boolean
 }
 
 export const authStatusKey = ['auth', 'status'] as const

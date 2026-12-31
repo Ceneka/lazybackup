@@ -309,6 +309,23 @@ export const backupOperations: ApiOperation[] = [
   },
   {
     method: 'GET',
+    path: '/api/backups/{id}/recovery-sheet',
+    tag: 'Backups',
+    summary: 'Recovery sheet for an instance backup',
+    description:
+      'Browser session only. Plain-text download (`text/plain`, attachment) listing where the instance archive is stored, what is needed to recover (archive passphrase, storage keys, old app password), non-default environment settings and the recovery steps. Contains no secrets. Only for `lazybackup_instance` backups.',
+    access: 'session',
+    params: { id: 'Backup config id' },
+    responses: {
+      200: { description: 'Recovery sheet text as an attachment', contentType: 'text/plain' },
+      400: { description: 'Backup is not a LazyBackup instance backup' },
+      401: { description: 'Session required' },
+      404: { description: 'Backup configuration not found' },
+    },
+    mcp: { none: 'Plain-text operator checklist for the browser download button; use the backup config and docs instead.' },
+  },
+  {
+    method: 'GET',
     path: '/api/backups/storage-root',
     tag: 'Backups',
     summary: 'Local storage root, allowed local paths and container info',

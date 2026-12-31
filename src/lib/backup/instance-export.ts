@@ -14,6 +14,7 @@ import { db } from '@/lib/db';
 import { SQLITE_BUSY_TIMEOUT_MS } from '@/lib/db/pragmas';
 import { resolveSqliteFilePath } from '@/lib/db/sqlite-path';
 import { INSTANCE_SNAPSHOT_KEY } from '@/lib/recovery/pause';
+import { INSTANCE_ARCHIVE_SCHEMA_VERSION } from '@/lib/recovery/archive';
 import type { ArchiveSelfTestResult } from '@/lib/backup/verify-artifact';
 import {
   createArtifactInspector,
@@ -144,6 +145,7 @@ export async function packLazybackupInstance(options?: {
 
     const manifest = {
       format: 'lazybackup-instance-v1',
+      schemaVersion: INSTANCE_ARCHIVE_SCHEMA_VERSION,
       createdAt: new Date().toISOString(),
       includes: ['data.db', 'age-vault.json', 'ssh-keys.json'],
       note: 'Restore manually: stop LazyBackup, replace SQLite, import age keys, restart. Passphrase-wrapped archives use age -d.',

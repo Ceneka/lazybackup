@@ -74,6 +74,7 @@ export const API_METHOD_ALLOW: Record<string, readonly string[]> = {
   '/api/peers/suggested-quota': ['GET', 'HEAD'],
   '/api/peers/tailscale': ['GET', 'HEAD', 'POST'],
   '/api/recovery': ['GET', 'HEAD', 'POST'],
+  '/api/recovery/upload': ['POST'],
   '/api/restores': ['GET', 'HEAD'],
   '/api/s3-profiles': ['GET', 'HEAD', 'POST'],
   '/api/s3-profiles/test': ['POST'],

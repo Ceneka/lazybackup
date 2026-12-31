@@ -138,11 +138,12 @@ export async function middleware(request: NextRequest) {
 
 export const config = {
   runtime: 'nodejs',
-  // Peer store/agent routes stream large request bodies and must not be
-  // body-cloned by Node middleware (10 MiB default limit + async finalize).
-  // Next reads this statically at build time: keep it a string literal and in
-  // sync with MIDDLEWARE_MATCHER in src/lib/peer/body-routes.ts (tested).
+  // Peer store/agent routes and the recovery upload stream large request
+  // bodies and must not be body-cloned by Node middleware (10 MiB default
+  // limit + async finalize). Next reads this statically at build time: keep
+  // it a string literal and in sync with MIDDLEWARE_MATCHER in
+  // src/lib/peer/body-routes.ts (tested).
   matcher: [
-    '/((?!_next/static|_next/image|favicon.ico|api/peers/store$|api/peers/store/|api/peers/agent/).*)',
+    '/((?!_next/static|_next/image|favicon.ico|api/peers/store$|api/peers/store/|api/peers/agent/|api/recovery/upload$|api/recovery/upload/).*)',
   ],
 }

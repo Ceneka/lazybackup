@@ -1,6 +1,10 @@
 import { afterAll, describe, expect, mock, test } from 'bun:test';
 import { NextRequest } from 'next/server';
 
+// The route checks recovery counts on an unauthenticated request; keep that
+// query off the working-directory SQLite file.
+process.env.DATABASE_URL = 'file::memory:';
+
 // Preload the real barrels so the mocks keep every other export intact; other
 // test files share the module registry in Bun.
 const realAuth = await import(`../../../../lib/auth/index.ts?seed=${Date.now()}`);
@@ -64,6 +68,7 @@ describe('GET /api/auth/status passkeyCount', () => {
       hasPassword: true,
       hasPasskeys: true,
       passkeyCount: 2,
+      recoveryAvailable: false,
     });
     expect(refreshedCookie).toBe(true);
   });
@@ -100,8 +105,9 @@ describe('GET /api/auth/status passkeyCount', () => {
     refreshedCookie = false;
 
     const response = await GET(request());
+    const body = (await response.json()) as Record<string, unknown>;
 
-    expect(await response.json()).toEqual({
+    expect(body).toMatchObject({
       authEnabled: true,
       authSetupCompleted: true,
       authenticated: false,
@@ -109,6 +115,7 @@ describe('GET /api/auth/status passkeyCount', () => {
       hasPasskeys: true,
       passkeyCount: 1,
     });
+    expect(typeof body.recoveryAvailable).toBe('boolean');
     expect(refreshedCookie).toBe(false);
   });
 });

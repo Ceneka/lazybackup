@@ -39,6 +39,25 @@ async function buildEncryptedArchive(
   return encPath;
 }
 
+/** Plain (not passphrase-wrapped) instance archive, as a local destination stores it. */
+async function buildPlainArchive(
+  root: string,
+  options: { manifest?: unknown } = {}
+): Promise<string> {
+  const bundle = path.join(root, 'bundle');
+  await fs.mkdir(bundle, { recursive: true });
+  await fs.writeFile(path.join(bundle, 'data.db'), SQLITE_BYTES);
+  await fs.writeFile(path.join(bundle, 'age-vault.json'), '{"keys":[]}');
+  await fs.writeFile(path.join(bundle, 'ssh-keys.json'), '[]');
+  await fs.writeFile(
+    path.join(bundle, 'manifest.json'),
+    JSON.stringify(options.manifest ?? { format: 'lazybackup-instance-v1', schemaVersion: 1 })
+  );
+  const tarPath = path.join(root, 'lazybackup-instance-plain.tar.gz');
+  await execFileAsync('tar', ['-czf', tarPath, '-C', bundle, '.']);
+  return tarPath;
+}
+
 async function sandbox() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-stage-restore-'));
   return { root, dbPath: path.join(root, 'live', 'data.db'), workDir: path.join(root, 'live', 'recovery-tmp') };
@@ -142,6 +161,80 @@ describe('stageInstanceRestoreFromArchive', () => {
           objectKey: 'k',
         })
       ).rejects.toThrow('valid LazyBackup database');
+      await expect(fs.access(pendingRestorePaths(dbPath).pending)).rejects.toThrow();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('stages a plain .tar.gz archive without a passphrase', async () => {
+    const { root, dbPath, workDir } = await sandbox();
+    try {
+      await fs.mkdir(path.dirname(dbPath), { recursive: true });
+      await fs.writeFile(dbPath, 'live-db');
+      const archivePath = await buildPlainArchive(root);
+
+      const marker = await stageInstanceRestoreFromArchive({
+        encryptedArchivePath: archivePath,
+        passphrase: '',
+        dbPath,
+        workDir,
+        fromPeerId: '',
+        objectKey: 'lazybackup-instance-plain.tar.gz',
+        source: 'upload',
+      });
+      expect(marker.source).toBe('upload');
+      const { pending } = pendingRestorePaths(dbPath);
+      expect(Buffer.compare(await fs.readFile(pending), SQLITE_BYTES)).toBe(0);
+      // The source archive is not deleted or modified.
+      await fs.access(archivePath);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('rejects an archive from a newer schema with advice and stages nothing', async () => {
+    const { root, dbPath, workDir } = await sandbox();
+    try {
+      await fs.mkdir(path.dirname(dbPath), { recursive: true });
+      const archivePath = await buildPlainArchive(root, {
+        manifest: { format: 'lazybackup-instance-v1', schemaVersion: 999 },
+      });
+      const error = await stageInstanceRestoreFromArchive({
+        encryptedArchivePath: archivePath,
+        passphrase: '',
+        dbPath,
+        workDir,
+        fromPeerId: '',
+        objectKey: 'lazybackup-instance-newer.tar.gz',
+      }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(RecoveryError);
+      expect((error as Error).message).toContain('newer LazyBackup version');
+      expect((error as Error).message).toContain('Update LazyBackup');
+      await expect(fs.access(pendingRestorePaths(dbPath).marker)).rejects.toThrow();
+      await expect(fs.access(pendingRestorePaths(dbPath).pending)).rejects.toThrow();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('a damaged archive gives a clear message and stages nothing', async () => {
+    const { root, dbPath, workDir } = await sandbox();
+    try {
+      await fs.mkdir(path.dirname(dbPath), { recursive: true });
+      const broken = path.join(root, 'lazybackup-instance-broken.tar.gz');
+      await fs.writeFile(broken, 'this is not a gzip tar archive');
+      const error = await stageInstanceRestoreFromArchive({
+        encryptedArchivePath: broken,
+        passphrase: '',
+        dbPath,
+        workDir,
+        fromPeerId: '',
+        objectKey: 'lazybackup-instance-broken.tar.gz',
+      }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(RecoveryError);
+      expect((error as Error).message).toContain('damaged');
+      expect((error as Error).message).toContain('Download it again');
       await expect(fs.access(pendingRestorePaths(dbPath).pending)).rejects.toThrow();
     } finally {
       await fs.rm(root, { recursive: true, force: true });

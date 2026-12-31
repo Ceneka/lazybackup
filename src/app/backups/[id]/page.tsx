@@ -94,6 +94,7 @@ import {
   ClockIcon,
   CloudIcon,
   CopyIcon,
+  DownloadIcon,
   FileIcon,
   FolderIcon,
   FolderOpenIcon,
@@ -1001,6 +1002,18 @@ export default function BackupDetailPage() {
                     <ShieldCheckIcon />
                     Validate
                   </LoadingButton>
+
+                  {isInstanceBackup ? (
+                    <a
+                      href={`/api/backups/${backup.id}/recovery-sheet`}
+                      download
+                      title="Download a plain-text checklist of what you need to recover this instance (no secrets)"
+                      className={detailActionSecondaryClassName}
+                    >
+                      <DownloadIcon />
+                      Recovery sheet
+                    </a>
+                  ) : null}
 
                   {latestAvailableRun ? (
                     <HistoryFilesDialog entry={latestAvailableRun}>
