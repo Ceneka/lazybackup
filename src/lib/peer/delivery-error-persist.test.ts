@@ -35,6 +35,7 @@ await client.execute(`
     start_time INTEGER NOT NULL,
     status TEXT NOT NULL,
     version_path TEXT,
+    stopped_containers TEXT,
     artifact_path TEXT,
     delivery_error TEXT,
     mailbox_pending INTEGER NOT NULL DEFAULT 0,

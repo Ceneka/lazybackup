@@ -30,6 +30,7 @@ await client.execute(`
     error_message TEXT,
     log_output TEXT,
     version_path TEXT,
+    stopped_containers TEXT,
     artifact_path TEXT,
     artifact_sha256 TEXT,
     source_sha256 TEXT,

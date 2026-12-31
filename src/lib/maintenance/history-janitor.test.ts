@@ -38,6 +38,7 @@ async function makeDb(): Promise<TestDb> {
       status TEXT NOT NULL,
       log_output TEXT,
       version_path TEXT,
+      stopped_containers TEXT,
       artifact_path TEXT,
       mailbox_pending INTEGER NOT NULL DEFAULT 0,
       artifact_removed INTEGER NOT NULL DEFAULT 0,

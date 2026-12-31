@@ -47,6 +47,7 @@ beforeAll(async () => {
       transferred_size INTEGER,
       artifact_size INTEGER,
       version_path TEXT,
+      stopped_containers TEXT,
       artifact_path TEXT
     );
   `);
