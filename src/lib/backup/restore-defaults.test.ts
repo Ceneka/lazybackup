@@ -5,9 +5,11 @@ import {
   restoreModeDescription,
   restoreModeLabel,
   restoreNeedsOverwriteConfirm,
+  restoreNeedsRetargetConfirm,
   restoreOverwriteConfirmLabel,
   restoreSupportsTargetModes,
   restoreTargetContainerWarning,
+  suggestedRestoreDatabaseName,
   suggestedRestoreTargetPath,
 } from './restore-defaults';
 
@@ -19,8 +21,10 @@ describe('restore target mode defaults', () => {
     expect(restoreSupportsTargetModes('path')).toBe(true);
   });
 
-  test('database, volume and Git keep their target (no mode choice)', () => {
-    for (const sourceType of ['database', 'docker_volume', 'git_repo']) {
+  test('database backups default to a new database; volume and Git keep their target', () => {
+    expect(defaultRestoreTargetMode('database')).toBe('new-location');
+    expect(restoreSupportsTargetModes('database')).toBe(true);
+    for (const sourceType of ['docker_volume', 'git_repo']) {
       expect(defaultRestoreTargetMode(sourceType)).toBe('in-place');
       expect(restoreSupportsTargetModes(sourceType)).toBe(false);
     }
@@ -35,6 +39,11 @@ describe('restore target mode defaults', () => {
       '/srv/app-restore-20261212-1504'
     );
     expect(suggestedRestoreTargetPath('', at)).toBe('/restore-20261212-1504');
+  });
+
+  test('suggests <name>_restore_<yyyymmdd> for a new database', () => {
+    expect(suggestedRestoreDatabaseName('app', at)).toBe('app_restore_20261212');
+    expect(suggestedRestoreDatabaseName('', at)).toBe('restore_20261212');
   });
 
   test('initial target follows the selected mode', () => {
@@ -54,6 +63,14 @@ describe('restore target mode defaults', () => {
         now: at,
       })
     ).toBe('/srv/app');
+    expect(
+      initialRestoreTarget({
+        sourceType: 'database',
+        mode: 'new-location',
+        originalTarget: 'app',
+        now: at,
+      })
+    ).toBe('app_restore_20261212');
     expect(
       initialRestoreTarget({
         sourceType: 'database',
@@ -104,8 +121,32 @@ describe('overwrite confirmation', () => {
     ).toBe(true);
   });
 
-  test('database, volume and Git always require it', () => {
-    for (const sourceType of ['database', 'docker_volume', 'git_repo']) {
+  test('database restore needs it only for the original database; volume and Git always', () => {
+    expect(
+      restoreNeedsOverwriteConfirm({
+        sourceType: 'database',
+        mode: 'new-location',
+        targetName: 'prod_restore_20261212',
+        originalTarget: 'prod',
+      })
+    ).toBe(false);
+    expect(
+      restoreNeedsOverwriteConfirm({
+        sourceType: 'database',
+        mode: 'new-location',
+        targetName: 'prod',
+        originalTarget: 'prod',
+      })
+    ).toBe(true);
+    expect(
+      restoreNeedsOverwriteConfirm({
+        sourceType: 'database',
+        mode: 'in-place',
+        targetName: 'prod',
+        originalTarget: 'prod',
+      })
+    ).toBe(true);
+    for (const sourceType of ['docker_volume', 'git_repo']) {
       expect(
         restoreNeedsOverwriteConfirm({
           sourceType,
@@ -147,6 +188,71 @@ describe('overwrite confirmation', () => {
     expect(restoreModeLabel('in-place')).toContain('in place');
     expect(restoreModeDescription('new-location')).toMatch(/untouched/i);
     expect(restoreModeDescription('in-place')).toMatch(/over/i);
+    expect(restoreModeLabel('new-location', 'database')).toBe(
+      'Restore into a new database'
+    );
+    expect(restoreModeLabel('in-place', 'database')).toContain('original database');
+    expect(restoreModeDescription('new-location', 'database')).toMatch(/new database/i);
+  });
+});
+
+describe('retarget confirmation', () => {
+  const base = {
+    sourceType: 'path' as const,
+    hostChanged: false,
+    nameChanged: true,
+    mode: 'new-location' as const,
+    targetName: '/srv/app-restore-20261212-1504',
+    suggestedTarget: '/srv/app-restore-20261212-1504',
+  };
+
+  test('generated new folder or database on the same host needs no checkbox', () => {
+    expect(restoreNeedsRetargetConfirm(base)).toBe(false);
+    expect(
+      restoreNeedsRetargetConfirm({
+        ...base,
+        sourceType: 'database',
+        targetName: 'app_restore_20261212',
+        suggestedTarget: 'app_restore_20261212',
+      })
+    ).toBe(false);
+  });
+
+  test('in-place, a typed path or another host keeps it', () => {
+    expect(
+      restoreNeedsRetargetConfirm({
+        ...base,
+        mode: 'in-place',
+        targetName: '/srv/app',
+        nameChanged: false,
+      })
+    ).toBe(false);
+    expect(
+      restoreNeedsRetargetConfirm({
+        ...base,
+        mode: 'in-place',
+        targetName: '/srv/other',
+      })
+    ).toBe(true);
+    expect(
+      restoreNeedsRetargetConfirm({
+        ...base,
+        targetName: '/srv/typed',
+      })
+    ).toBe(true);
+    expect(
+      restoreNeedsRetargetConfirm({
+        ...base,
+        hostChanged: true,
+      })
+    ).toBe(true);
+    expect(
+      restoreNeedsRetargetConfirm({
+        ...base,
+        sourceType: 'database',
+        connectionChanged: true,
+      })
+    ).toBe(true);
   });
 });
 

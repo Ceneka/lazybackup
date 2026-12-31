@@ -255,6 +255,15 @@ job: it answers `202 { restoreId, status: "running" }`. Pass `?wait=1` (or `wait
 to await the job and get the previous synchronous response (`200 { success, ..., log, restoreId }`,
 or the usual error/202 recall responses). A synchronous wait request is still cancellable.
 
+Database restores (Postgres/MySQL/MariaDB) accept `databaseTarget: { client?, container?, host?, port?, user?, password? }`
+to restore with another connection on the target (omitted fields use the run's settings; an empty/omitted
+password uses the saved one; changing host/client/container/user is a retarget) and `createDatabase: true`
+to create the target database if missing after the dump passed its checks (never dropped on failure; the
+log says it was created). Both are rejected with `400` for other source types and SQLite. Roles and grants
+are not in the dump. `target_summary` records the chosen host/port/user but never the password.
+`POST /api/backups/database/test` with `connectionOnly: true` tests connectivity/credentials without
+requiring the target database to exist (`postgres`/`template1` on Postgres, no database on MySQL/MariaDB).
+
 `GET /api/restores?configId=&historyId=&limit=` lists attempts newest first without the log.
 `GET /api/restores/:id` returns one attempt including its capped `logOutput`; while it is `running`
 with a live buffer, `logOutput` is the live text and `liveLog: true` (plus `livePhase`). If a Bro

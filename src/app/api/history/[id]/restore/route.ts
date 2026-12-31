@@ -7,6 +7,7 @@ import {
   restoreHistorySchema,
 } from '@/lib/backup/history-schema';
 import { httpStatusForRestoreError } from '@/lib/backup/restore-errors';
+import { validateRestoreDatabaseOptions } from '@/lib/backup/database-restore-target';
 import { buildRestoreTargetSummary } from '@/lib/backup/restore-target-summary';
 import { normalizeSelectionPaths } from '@/lib/backup/archive-content';
 import {
@@ -154,8 +155,17 @@ export async function POST(
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const { volumeName, databaseName, targetPath, allowRetarget, targetServerId, includePaths, acceptChangedArtifact } =
-      restoreHistorySchema.parse(body);
+    const {
+      volumeName,
+      databaseName,
+      databaseTarget,
+      createDatabase,
+      targetPath,
+      allowRetarget,
+      targetServerId,
+      includePaths,
+      acceptChangedArtifact,
+    } = restoreHistorySchema.parse(body);
     if (acceptChangedArtifact && includePaths) {
       return NextResponse.json({ error: CHANGED_ARTIFACT_NEEDS_WHOLE }, { status: 400 });
     }
@@ -199,11 +209,29 @@ export async function POST(
     const sourceType = effective.sourceType;
     const sourceKind = effective.sourceKind;
     const dbEngine = effective.dbEngine ?? historyEntry.backupConfig?.dbEngine;
+    const dbTarget = validateRestoreDatabaseOptions({
+      sourceType,
+      engine: dbEngine,
+      target: databaseTarget,
+      createDatabase,
+      defaults: {
+        dbClient: effective.dbClient ?? historyEntry.backupConfig?.dbClient,
+        dbContainer: effective.dbContainer ?? historyEntry.backupConfig?.dbContainer,
+        dbUser: effective.dbUser ?? historyEntry.backupConfig?.dbUser,
+      },
+    });
 
     // A plain write token may only restore the run's original target; changing
     // path/host/database/volume (or asking for allowRetarget) is remote_exec.
     const retargeted = restoreRequestIsRetarget(
-      { targetPath, targetServerId, databaseName, volumeName, allowRetarget },
+      {
+        targetPath,
+        targetServerId,
+        databaseName,
+        databaseTarget: dbTarget,
+        volumeName,
+        allowRetarget,
+      },
       effective
     );
     assertCanRetargetRestore(auth, retargeted);
@@ -299,6 +327,7 @@ export async function POST(
         targetPath,
         targetServerId,
         databaseName,
+        databaseTarget: dbTarget,
         volumeName,
         includePaths: normalizedIncludePaths,
       },
@@ -337,6 +366,8 @@ export async function POST(
             const restored = await restoreDatabaseBackup(id, {
               ...restoreOptions,
               databaseName,
+              databaseTarget: dbTarget,
+              createDatabase,
             });
             return { body: { database: restored.database }, log: restored.log };
           }

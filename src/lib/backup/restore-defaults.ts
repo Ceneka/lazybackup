@@ -18,19 +18,23 @@ export type RestoreSourceTypeLike = string | null | undefined;
 
 export const RESTORE_NEW_LOCATION_LABEL = 'Restore to a new location';
 export const RESTORE_IN_PLACE_LABEL = 'Restore in place (overwrite the original)';
+export const RESTORE_NEW_DATABASE_LABEL = 'Restore into a new database';
+export const RESTORE_ORIGINAL_DATABASE_LABEL =
+  'Restore into the original database (overwrite it)';
 
 /**
- * Only path restores offer the two-way choice. Database/volume restores keep
- * their original target by default (and always require the overwrite
- * confirmation); Git restores always need a typed directory.
+ * Path and database restores offer the two-way choice. Database restores
+ * default to a new `<name>_restore_<yyyymmdd>` database; volume/Git restores
+ * keep their target (and always require the overwrite confirmation).
  */
 export function restoreSupportsTargetModes(
   sourceType: RestoreSourceTypeLike
 ): boolean {
-  return (sourceType ?? 'path') === 'path';
+  const type = sourceType ?? 'path';
+  return type === 'path' || type === 'database';
 }
 
-/** Path restores default to a scratch copy; every other type keeps its target. */
+/** Path and database restores default to a scratch target; others keep theirs. */
 export function defaultRestoreTargetMode(
   sourceType: RestoreSourceTypeLike
 ): RestoreTargetMode {
@@ -51,6 +55,16 @@ export function suggestedRestoreTargetPath(
   return `${trimmed}-restore-${stamp}`;
 }
 
+/** Suggested new-database target: `<name>_restore_<YYYYMMDD>`. */
+export function suggestedRestoreDatabaseName(
+  name: string,
+  now: Date
+): string {
+  const trimmed = (name || '').trim();
+  const stamp = format(now, 'yyyyMMdd');
+  return trimmed ? `${trimmed}_restore_${stamp}` : `restore_${stamp}`;
+}
+
 /** Initial value of the target field for the selected mode. */
 export function initialRestoreTarget(input: {
   sourceType: RestoreSourceTypeLike;
@@ -64,15 +78,18 @@ export function initialRestoreTarget(input: {
   if (sourceType === 'git_repo') return '';
   const original = (input.originalTarget ?? '').trim();
   if (input.mode === 'in-place' || !original) return original;
+  if (sourceType === 'database') {
+    return suggestedRestoreDatabaseName(original, input.now);
+  }
   return suggestedRestoreTargetPath(original, input.now);
 }
 
 /**
  * Whether the overwrite confirmation must be ticked.
  *
- * Database/volume/Git restores always overwrite something. A path restore
- * needs it when restoring in place, or when a "new location" was edited back
- * to the original path (no retarget flag then, so this is the only guard).
+ * Volume and Git restores always overwrite something. A path or database
+ * restore needs it in place, or when the target was edited back to the
+ * original name/path (no retarget flag then, so this is the only guard).
  */
 export function restoreNeedsOverwriteConfirm(input: {
   sourceType: RestoreSourceTypeLike;
@@ -81,11 +98,38 @@ export function restoreNeedsOverwriteConfirm(input: {
   originalTarget: string | null | undefined;
 }): boolean {
   const sourceType = input.sourceType ?? 'path';
-  if (sourceType !== 'path') return true;
+  if (sourceType === 'docker_volume' || sourceType === 'git_repo') return true;
   if (input.mode === 'in-place') return true;
   const target = (input.targetName ?? '').trim();
   const original = (input.originalTarget ?? '').trim();
   return Boolean(target && original && target === original);
+}
+
+/**
+ * Whether the retarget confirmation checkbox is needed. Generated new
+ * locations/names on the same host are the safe default (no scary checkbox);
+ * in-place restores, user-typed targets and another host keep it.
+ */
+export function restoreNeedsRetargetConfirm(input: {
+  sourceType: RestoreSourceTypeLike;
+  hostChanged: boolean;
+  connectionChanged?: boolean;
+  nameChanged: boolean;
+  mode: RestoreTargetMode;
+  targetName: string | null | undefined;
+  suggestedTarget: string | null | undefined;
+}): boolean {
+  if (input.hostChanged || input.connectionChanged) return true;
+  if (!input.nameChanged) return false;
+  const sourceType = input.sourceType ?? 'path';
+  const target = (input.targetName ?? '').trim();
+  const suggested = (input.suggestedTarget ?? '').trim();
+  const generatedNew =
+    input.mode === 'new-location' &&
+    (sourceType === 'path' || sourceType === 'database') &&
+    Boolean(suggested) &&
+    target === suggested;
+  return !generatedNew;
 }
 
 /** Confirmation copy that names the exact target being overwritten. */
@@ -120,11 +164,27 @@ export function restoreOverwriteConfirmLabel(input: {
 }
 
 /** Radio label for a mode (kept here so the copy is consistent and testable). */
-export function restoreModeLabel(mode: RestoreTargetMode): string {
+export function restoreModeLabel(
+  mode: RestoreTargetMode,
+  sourceType?: RestoreSourceTypeLike
+): string {
+  if (sourceType === 'database') {
+    return mode === 'new-location'
+      ? RESTORE_NEW_DATABASE_LABEL
+      : RESTORE_ORIGINAL_DATABASE_LABEL;
+  }
   return mode === 'new-location' ? RESTORE_NEW_LOCATION_LABEL : RESTORE_IN_PLACE_LABEL;
 }
 
-export function restoreModeDescription(mode: RestoreTargetMode): string {
+export function restoreModeDescription(
+  mode: RestoreTargetMode,
+  sourceType?: RestoreSourceTypeLike
+): string {
+  if (sourceType === 'database') {
+    return mode === 'new-location'
+      ? 'Creates a new database; the original stays untouched.'
+      : 'Writes over the original database; only use this when you mean to replace it.';
+  }
   return mode === 'new-location'
     ? 'Leaves the original untouched — restores into a fresh copy next to it.'
     : 'Writes over the original location; only use this when you mean to replace it.';

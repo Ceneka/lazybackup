@@ -691,13 +691,35 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
       {
         title: 'Restore history',
         description:
-          'Restore a successful path, database, docker_volume, or git_repo backup. Requires confirm=true. Optional targetPath, volumeName, databaseName, or targetServerId overrides (retarget). Waits by default; pass wait=false to start the async restore and follow it with GET /api/restores/:id or cancel_restore.',
+          'Restore a successful path, database, docker_volume, or git_repo backup. Requires confirm=true. Optional targetPath, volumeName, databaseName, or targetServerId overrides (retarget). Database restores (Postgres/MySQL/MariaDB) also accept databaseTarget { client?, container?, host?, port?, user?, password? } to use other connection settings on the target (leave password out to use the saved one) and createDatabase=true to create the database if missing after the dump passed its checks. Waits by default; pass wait=false to start the async restore and follow it with GET /api/restores/:id or cancel_restore.',
         inputSchema: z.object({
           id: z.string().describe('History entry id'),
           confirm: z.boolean(),
           targetPath: z.string().optional(),
           volumeName: z.string().optional(),
           databaseName: z.string().optional(),
+          databaseTarget: z
+            .object({
+              client: z.enum(['native', 'docker']).optional(),
+              container: z.string().optional(),
+              host: z.string().optional(),
+              port: z.number().int().min(1).max(65535).optional(),
+              user: z.string().optional(),
+              password: z
+                .string()
+                .optional()
+                .describe('Omit or leave empty to use the saved password'),
+            })
+            .optional()
+            .describe(
+              'Connection on the target for a database restore; omitted fields use the run’s settings'
+            ),
+          createDatabase: z
+            .boolean()
+            .optional()
+            .describe(
+              'Create the target database if it does not exist (Postgres/MySQL/MariaDB; after the dump is verified)'
+            ),
           targetServerId: z
             .string()
             .optional()
@@ -724,11 +746,25 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
             ),
         }),
       },
-      async ({ id, confirm, targetPath, volumeName, databaseName, targetServerId, includePaths, acceptChangedArtifact, wait }) =>
+      async ({
+        id,
+        confirm,
+        targetPath,
+        volumeName,
+        databaseName,
+        databaseTarget,
+        createDatabase,
+        targetServerId,
+        includePaths,
+        acceptChangedArtifact,
+        wait,
+      }) =>
         ops.restoreHistoryOp(c, id, confirm, {
           targetPath,
           volumeName,
           databaseName,
+          databaseTarget,
+          createDatabase,
           targetServerId,
           includePaths,
           acceptChangedArtifact,

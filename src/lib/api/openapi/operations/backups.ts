@@ -354,7 +354,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'Backups',
     summary: 'Test a database connection without saving',
     description:
-      'Ad-hoc database probe via native client or `docker exec`. `useStoredPassword: true` reuses the password stored on `backupId` only against the same saved target. Denied for `read_only` tokens.',
+      'Ad-hoc database probe via native client or `docker exec`. `useStoredPassword: true` reuses the password stored on `backupId` only against the same saved target. `connectionOnly: true` tests connectivity/credentials without selecting the target database (Postgres uses `postgres`/`template1`, MySQL/MariaDB select none), so a database that does not exist yet still passes. Denied for `read_only` tokens.',
     access: 'write',
     body: databaseConnectionTestSchema,
     example: {
@@ -721,7 +721,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'Restore',
     summary: 'Restore a backup run',
     description:
-      'Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.',
+      'Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. Database restores (Postgres/MySQL/MariaDB) accept `databaseTarget` `{ client?, container?, host?, port?, user?, password? }` for another target server or credentials (omitted fields use the run’s settings; leave `password` out to use the saved one; changing host/client/container/user is a retarget) and `createDatabase: true` to create the target database if missing after the whole dump passed verification (never dropped on failure; roles/grants are not in the dump). `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.',
     access: 'write',
     params: { id: 'History entry id' },
     query: {

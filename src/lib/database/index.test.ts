@@ -4,11 +4,13 @@ import { execFile, execFileSync, spawnSync } from 'child_process';
 import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
-import { PassThrough } from 'stream';
+import { PassThrough, Readable } from 'stream';
+import type { RestoreArtifactInput } from '@/lib/backup/restore-input';
 import { promisify } from 'util';
 import { gunzipSync, gzipSync } from 'zlib';
 import {
   archiveFileNameForDatabase,
+  buildClientQueryCommand,
   buildDatabaseTestCommand,
   buildDumpArgv,
   buildDumpArgs,
@@ -1348,5 +1350,101 @@ describe('MySQL/MariaDB events probe', () => {
     expect(probe.warning).toContain('GRANT EVENT ON `shop`.*');
     expect(probe.warning).toContain('Access denied for user');
     expect(fake.commands.some((c) => c.startsWith('rm -rf'))).toBe(true);
+  });
+});
+
+describe('database target overrides and connection-only probes', () => {
+  test('query and test commands can target the maintenance database or none', () => {
+    const pg = buildClientQueryCommand(basePostgres, 'SELECT 1', {
+      connectDatabase: 'postgres',
+    });
+    expect(pg).toContain("-d 'postgres'");
+    expect(pg).not.toContain("-d 'appdb'");
+
+    const mysqlNoDb = buildClientQueryCommand(baseMysql, 'SELECT 1', {
+      connectDatabase: null,
+    });
+    expect(mysqlNoDb).not.toContain("'shop'");
+    expect(buildDatabaseTestCommand(baseMysql, { connectDatabase: null })).not.toContain(
+      "'shop'"
+    );
+    expect(
+      buildDatabaseTestCommand(basePostgres, { connectDatabase: 'template1' })
+    ).toContain("-d 'template1'");
+  });
+
+  test('connectionOnly probes postgres then template1 and succeeds', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-pg-connection-only-'));
+    const previousPath = process.env.PATH;
+    try {
+      const logFile = path.join(dir, 'args.log');
+      const script = `#!/bin/sh
+printf '%s\\n' "$*" >> '${logFile}'
+case "$*" in
+  *"-d template1"*) echo 1; exit 0;;
+  *) echo 'psql: error: connection to server failed: FATAL: database "postgres" does not exist' >&2; exit 2;;
+esac
+`;
+      await fs.writeFile(path.join(dir, 'psql'), script, { mode: 0o755 });
+      process.env.PATH = `${dir}${path.delimiter}${previousPath ?? ''}`;
+      const result = await testDatabaseConnectionLocal(
+        { ...basePostgres, database: 'missingdb' },
+        { connectionOnly: true }
+      );
+      expect(result.stdout).toBe('1');
+      const logged = await fs.readFile(logFile, 'utf8');
+      expect(logged).toContain('-d postgres');
+      expect(logged).toContain('-d template1');
+      expect(logged).not.toContain('missingdb');
+    } finally {
+      process.env.PATH = previousPath;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('restoreDatabaseLocal creates the database when asked and keeps a bad load out', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbtest-pg-create-restore-'));
+    const previousPath = process.env.PATH;
+    try {
+      const logFile = path.join(dir, 'calls.log');
+      const loadedFile = path.join(dir, 'loaded.sql');
+      const script = `#!/bin/sh
+case "$*" in
+  *" -c "*) printf '%s\\n' "$*" >> '${logFile}'; exit 0;;
+esac
+cat > '${loadedFile}'
+`;
+      await fs.writeFile(path.join(dir, 'psql'), script, { mode: 0o755 });
+      process.env.PATH = `${dir}${path.delimiter}${previousPath ?? ''}`;
+      const conn: DatabaseConnection = {
+        engine: 'postgres',
+        client: 'native',
+        host: '127.0.0.1',
+        port: 5432,
+        user: 'newuser',
+        password: 'newpass',
+        database: 'newdb',
+      };
+      const input = {
+        kind: 'stream' as const,
+        label: 'newdb.sql.gz',
+        rawSize: null,
+        size: null,
+        open: () => Readable.from([gzipSync('CREATE TABLE t (v text);\n')]),
+      } as RestoreArtifactInput;
+      const result = await restoreDatabaseLocal(
+        conn,
+        input,
+        { createDatabase: true }
+      );
+      expect(result.notes).toContain('Created database "newdb" on the target.');
+      const calls = await fs.readFile(logFile, 'utf8');
+      expect(calls).toContain('CREATE DATABASE "newdb"');
+      expect(calls).not.toContain('newpass');
+      expect(await fs.readFile(loadedFile, 'utf8')).toContain('CREATE TABLE t');
+    } finally {
+      process.env.PATH = previousPath;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 });

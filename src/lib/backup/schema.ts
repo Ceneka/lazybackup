@@ -813,6 +813,12 @@ export const databaseConnectionTestSchema = z
     /** Test with the database password stored on backup `backupId` (same target only). */
     useStoredPassword: z.boolean().optional(),
     backupId: z.string().optional(),
+    /**
+     * Probe the server/credentials only, without selecting the target database
+     * (Postgres uses postgres/template1, MySQL/MariaDB selects none), so a
+     * database that does not exist yet still passes.
+     */
+    connectionOnly: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
     if (data.sourceKind === 'server' && (!data.serverId || !data.serverId.trim())) {

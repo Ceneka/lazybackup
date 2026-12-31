@@ -7,12 +7,12 @@ import {
   restoreDefaultsFromSnapshot,
 } from '@/lib/backup/restore-snapshot';
 import { db } from '@/lib/db';
-import { backupHistory } from '@/lib/db/schema';
+import { backupConfigs, backupHistory } from '@/lib/db/schema';
 import { getLiveLogSnapshot } from '@/lib/events/run-live-log';
 import { logWindow, type LogWindowOptions } from '@/lib/backup/log-window';
 import { deliveryStateForHistoryRow, parsePeerArtifactPath } from '@/lib/peer/delivery-state';
 import { getPeerRunObjectStats, listPeerRunObjectKeysByHistory } from '@/lib/peer/run-objects';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 
 export async function loadHistoryDetail(
   id: string,
@@ -30,6 +30,23 @@ export async function loadHistoryDetail(
   const restoreDefaults = historyEntry.backupConfig
     ? restoreDefaultsFromSnapshot(snapshot, historyEntry.backupConfig)
     : null;
+  // The restore dialog hints that an empty password uses the saved one, and a
+  // copy run's saved password lives on the parent config.
+  if (restoreDefaults?.databaseConnection) {
+    const ids = [historyEntry.configId, snapshot?.copyOfConfigId].filter(
+      (value): value is string => Boolean(value)
+    );
+    const rows = ids.length
+      ? await db
+          .select({ dbPassword: backupConfigs.dbPassword })
+          .from(backupConfigs)
+          .where(inArray(backupConfigs.id, ids))
+          .catch(() => [])
+      : [];
+    restoreDefaults.databaseConnection.hasSavedPassword = rows.some((row) =>
+      Boolean(row.dbPassword)
+    );
+  }
   const trackedByHistory = parsePeerArtifactPath(historyEntry.artifactPath)
     ? await listPeerRunObjectKeysByHistory([historyEntry.id]).catch(
         () => new Map<string, string[]>()

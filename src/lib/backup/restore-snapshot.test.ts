@@ -195,10 +195,22 @@ describe('restoreDefaultsFromSnapshot (contract C5)', () => {
       sourceType: 'database',
       sourcePath: 'appdb',
       dbEngine: 'postgres',
+      dbClient: 'docker',
+      dbContainer: 'pg',
+      dbHost: 'db.internal',
+      dbPort: 5433,
+      dbUser: 'app',
     });
-    expect(restoreDefaultsFromSnapshot(dbSnapshot, baseConfig)?.databaseName).toBe(
-      'appdb'
-    );
+    const dbDefaults = restoreDefaultsFromSnapshot(dbSnapshot, baseConfig);
+    expect(dbDefaults?.databaseName).toBe('appdb');
+    expect(dbDefaults?.databaseConnection).toEqual({
+      engine: 'postgres',
+      client: 'docker',
+      container: 'pg',
+      host: 'db.internal',
+      port: 5433,
+      user: 'app',
+    });
 
     const volumeSnapshot = buildRestoreSnapshot({
       ...baseConfig,

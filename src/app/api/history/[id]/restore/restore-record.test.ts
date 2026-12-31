@@ -26,6 +26,7 @@ const stub = {
   targetPath: '/srv/app-restore-20261212-1504',
   log: 'restored 3 files',
   error: 'permission denied',
+  lastDatabaseOptions: undefined as Record<string, unknown> | undefined,
 };
 
 type StubRestoreOptions = {
@@ -65,8 +66,12 @@ mock.module('@/lib/backup', () => {
   return {
     restorePathBackup: run,
     restoreGitRepoBackup: run,
-    restoreDatabaseBackup: async (_id: string, options?: StubRestoreOptions) => {
+    restoreDatabaseBackup: async (
+      _id: string,
+      options?: StubRestoreOptions & Record<string, unknown>
+    ) => {
       await runStub(options);
+      stub.lastDatabaseOptions = options as Record<string, unknown>;
       return { database: 'app', log: stub.log };
     },
     restoreDockerVolumeBackup: async (_id: string, options?: StubRestoreOptions) => {
@@ -183,10 +188,37 @@ beforeAll(async () => {
       artifactPath: '/backups/app',
     },
   ]);
+  await testDb.insert(backupConfigs).values({
+    id: 'cfg-db',
+    name: 'DB',
+    sourceKind: 'local',
+    sourceType: 'database',
+    sourcePath: 'app',
+    dbEngine: 'postgres',
+    dbClient: 'native',
+    dbHost: '127.0.0.1',
+    dbPort: 5432,
+    dbUser: 'app',
+    dbPassword: 'old-password',
+    destinationKind: 'local',
+    destinationPath: '/backups/db',
+    schedule: '0 3 * * *',
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  await testDb.insert(backupHistory).values({
+    id: 'h-mcp-db',
+    configId: 'cfg-db',
+    status: 'success',
+    startTime: new Date(),
+    endTime: new Date(),
+    artifactPath: '/backups/db/app.sql.gz',
+  });
 });
 
 beforeEach(async () => {
   stub.mode = 'success';
+  stub.lastDatabaseOptions = undefined;
   resetPendingRestoreResultsForTests();
   resetLiveLogForTests();
   await client.execute('DELETE FROM restore_runs');
@@ -502,5 +534,47 @@ describe('MCP restore_history records the attempt', () => {
         current.length === 1 && current[0]?.status === 'failed'
     );
     expect(rows[0]?.error_message).toBe('Cancelled by user');
+  });
+
+  test('forwards databaseTarget/createDatabase and keeps the password out of the summary', async () => {
+    const ctx = { canRemoteExec: true, canWrite: true, via: 'session' as const };
+    const result = await restoreHistoryOp(ctx, 'h-mcp-db', true, {
+      databaseTarget: { host: 'db2', port: 5433, user: 'newuser', password: 'secret' },
+      createDatabase: true,
+    });
+    const body = JSON.parse(result.content[0]?.text ?? '{}') as {
+      success?: boolean;
+      isError?: boolean;
+    };
+    expect(body.isError).toBeUndefined();
+    expect(body.success).toBe(true);
+    expect(stub.lastDatabaseOptions?.createDatabase).toBe(true);
+    expect(stub.lastDatabaseOptions?.databaseTarget).toEqual({
+      host: 'db2',
+      port: 5433,
+      user: 'newuser',
+      password: 'secret',
+    });
+    const rows = await restoreRows();
+    expect(rows).toHaveLength(1);
+    const summary = String(rows[0]?.target_summary ?? '');
+    expect(summary).toContain('"databaseHost":"db2"');
+    expect(summary).toContain('"databaseUser":"newuser"');
+    expect(summary).not.toContain('secret');
+  });
+
+  test('rejects databaseTarget/createDatabase for non-database runs', async () => {
+    const ctx = { canRemoteExec: true, canWrite: true, via: 'session' as const };
+    for (const options of [
+      { databaseTarget: { host: 'db2' } },
+      { createDatabase: true },
+    ]) {
+      const result = await restoreHistoryOp(ctx, 'h-mcp', true, options);
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text ?? '').toContain(
+        'only supported for database restores'
+      );
+    }
+    expect(await restoreRows()).toHaveLength(0);
   });
 });

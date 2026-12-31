@@ -218,10 +218,22 @@ describe('MySQL restore', () => {
     ).rejects.toThrow(/database shop on the target is PARTIALLY RESTORED/);
   });
 
-  test('a refused login says the target was not changed', async () => {
+  test('a refused login says nothing was changed and how to create the user', async () => {
     await expect(
       load('SELECT 1;\n', { fail: 'ERROR 1045 (28000): Access denied' })
-    ).rejects.toThrow(/The target database was not changed\.$/);
+    ).rejects.toThrow(
+      /Could not connect\. Nothing was changed\..*CREATE USER 'user'.*Roles and grants are not part of the dump/s
+    );
+  });
+
+  test('a missing database says nothing was changed and how to create it', async () => {
+    await expect(
+      load('SELECT 1;\n', {
+        fail: "ERROR 1049 (42000): Unknown database 'shop'",
+      })
+    ).rejects.toThrow(
+      /Could not connect\. Nothing was changed\..*CREATE DATABASE `shop`;.*Create the database if it does not exist/s
+    );
   });
 
   test('a row larger than max_allowed_packet is refused before the load', async () => {
@@ -273,5 +285,338 @@ describe('MySQL restore', () => {
     await waitFor(() => !isAlive(pid), 'the client to stop');
     expect(await read('queries')).toContain('KILL 42');
     expect(lines.join('\n')).toContain('PARTIALLY RESTORED');
+  });
+});
+
+describe('database creation and connection failures', () => {
+  const input = (sql: string): RestoreArtifactInput =>
+    ({
+      kind: 'stream',
+      label: 'x',
+      rawSize: null,
+      size: null,
+      open: () => Readable.from([gzipSync(sql)]),
+    }) as RestoreArtifactInput;
+
+  const consume = async (stream: Readable) => {
+    for await (const _chunk of stream) {
+      // drain
+    }
+  };
+
+  test('Postgres creates a missing database through postgres after pass 1', async () => {
+    const calls: Array<{ sql: string; database?: string | null }> = [];
+    const result = await loadSqlDump({
+      conn: { engine: 'postgres', database: 'app' },
+      input: input('CREATE TABLE t (v text);\nINSERT INTO t VALUES (\'x\');\n'),
+      compress: false,
+      createDatabase: true,
+      query: async (sql, _signal, database) => {
+        calls.push({ sql, database });
+        if (sql.startsWith('SELECT 1 FROM pg_database')) {
+          return { stdout: '', stderr: '', code: 0 };
+        }
+        if (sql === 'CREATE DATABASE "app"') {
+          return { stdout: '', stderr: '', code: 0 };
+        }
+        return { stdout: '', stderr: `unexpected query: ${sql}`, code: 1 };
+      },
+      load: async (stream) => {
+        await consume(stream);
+        return { stderr: '' };
+      },
+    });
+    expect(result.notes).toContain('Created database "app" on the target.');
+    expect(calls).toContainEqual({
+      sql: 'CREATE DATABASE "app"',
+      database: 'postgres',
+    });
+    expect(calls[0]?.database).toBe('postgres');
+  });
+
+  test('Postgres falls back to template1 when postgres is not available', async () => {
+    const calls: Array<{ sql: string; database?: string | null }> = [];
+    const result = await loadSqlDump({
+      conn: { engine: 'postgres', database: 'app' },
+      input: input('SELECT 1;\n'),
+      compress: false,
+      createDatabase: true,
+      query: async (sql, _signal, database) => {
+        calls.push({ sql, database });
+        if (database === 'postgres') {
+          return {
+            stdout: '',
+            stderr:
+              'psql: error: connection to server at "127.0.0.1", port 5432 failed: FATAL:  database "postgres" does not exist',
+            code: 1,
+          };
+        }
+        if (sql.startsWith('SELECT 1 FROM pg_database')) {
+          return { stdout: '', stderr: '', code: 0 };
+        }
+        if (sql === 'CREATE DATABASE "app"') {
+          return { stdout: '', stderr: '', code: 0 };
+        }
+        return { stdout: '', stderr: `unexpected query: ${sql}`, code: 1 };
+      },
+      load: async (stream) => {
+        await consume(stream);
+        return { stderr: '' };
+      },
+    });
+    expect(result.notes?.[0]).toContain('Created database');
+    expect(calls).toContainEqual({
+      sql: 'CREATE DATABASE "app"',
+      database: 'template1',
+    });
+  });
+
+  test('Postgres notes an existing database and runs no CREATE', async () => {
+    const calls: string[] = [];
+    const result = await loadSqlDump({
+      conn: { engine: 'postgres', database: 'app' },
+      input: input('SELECT 1;\n'),
+      compress: false,
+      createDatabase: true,
+      query: async (sql) => {
+        calls.push(sql);
+        return { stdout: '1\n', stderr: '', code: 0 };
+      },
+      load: async (stream) => {
+        await consume(stream);
+        return { stderr: '' };
+      },
+    });
+    expect(calls).toEqual(["SELECT 1 FROM pg_database WHERE datname = 'app'"]);
+    expect(result.notes?.[0]).toContain('already exists');
+  });
+
+  test('Postgres reports missing CREATE permission clearly and changes nothing', async () => {
+    await expect(
+      loadSqlDump({
+        conn: { engine: 'postgres', database: 'app' },
+        input: input('SELECT 1;\n'),
+        compress: false,
+        createDatabase: true,
+        query: async (sql) => {
+          if (sql.startsWith('SELECT 1 FROM pg_database')) {
+            return { stdout: '', stderr: '', code: 0 };
+          }
+          return {
+            stdout: '',
+            stderr:
+              'psql: error: ERROR:  permission denied to create database',
+            code: 1,
+          };
+        },
+        load: async (stream) => {
+          await consume(stream);
+          return { stderr: '' };
+        },
+      })
+    ).rejects.toThrow(/cannot create databases.*Nothing was changed/s);
+  });
+
+  test('a bad dump creates nothing', async () => {
+    let queries = 0;
+    await expect(
+      loadSqlDump({
+        conn: { engine: 'postgres', database: 'app' },
+        input: input('COPY public.t (id) FROM stdin;\n1\n'),
+        compress: false,
+        createDatabase: true,
+        query: async () => {
+          queries += 1;
+          return { stdout: '', stderr: '', code: 0 };
+        },
+        load: async (stream) => {
+          await consume(stream);
+          return { stderr: '' };
+        },
+      })
+    ).rejects.toThrow(/middle of a table/);
+    expect(queries).toBe(0);
+  });
+
+  test('a MySQL empty dump creates nothing', async () => {
+    let queries = 0;
+    await expect(
+      loadSqlDump({
+        conn: { engine: 'mysql', database: 'shop' },
+        input: input(''),
+        compress: false,
+        createDatabase: true,
+        query: async (sql) => {
+          queries += 1;
+          return { stdout: '8.0.40\t67108864', stderr: '', code: 0 };
+        },
+        load: async (stream) => {
+          await consume(stream);
+          return { stderr: '' };
+        },
+      })
+    ).rejects.toThrow(/the dump is empty/);
+    expect(queries).toBe(0);
+  });
+
+  test('a corrupt gzip creates nothing', async () => {
+    let queries = 0;
+    await expect(
+      loadSqlDump({
+        conn: { engine: 'postgres', database: 'app' },
+        input: {
+          kind: 'stream',
+          label: 'bad.sql.gz',
+          rawSize: null,
+          size: null,
+          open: () => Readable.from([Buffer.from('not a gzip stream')]),
+        } as RestoreArtifactInput,
+        compress: false,
+        createDatabase: true,
+        query: async () => {
+          queries += 1;
+          return { stdout: '', stderr: '', code: 0 };
+        },
+        load: async (stream) => {
+          await consume(stream);
+          return { stderr: '' };
+        },
+      })
+    ).rejects.toThrow(/gzip integrity check/);
+    expect(queries).toBe(0);
+  });
+
+  test('a failure after creation says the database was created and kept', async () => {
+    await expect(
+      loadSqlDump({
+        conn: { engine: 'postgres', database: 'app' },
+        input: input('SELECT 1;\n'),
+        compress: false,
+        createDatabase: true,
+        query: async (sql) => {
+          if (sql.startsWith('SELECT 1 FROM pg_database')) {
+            return { stdout: '', stderr: '', code: 0 };
+          }
+          return { stdout: '', stderr: '', code: 0 };
+        },
+        load: async () => {
+          throw new Error('psql: ERROR:  syntax error at or near "bogus"');
+        },
+      })
+    ).rejects.toThrow(
+      /PostgreSQL rolled the restore back.*The database "app" was created by this restore and was not dropped/s
+    );
+  });
+
+  test('Postgres connection failures say nothing was changed and how to fix it', async () => {
+    const common = {
+      input: input('SELECT 1;\n'),
+      compress: false as const,
+      query: async () => ({ stdout: '', stderr: '', code: 1 }),
+    };
+    await expect(
+      loadSqlDump({
+        ...common,
+        conn: { engine: 'postgres', database: 'app' },
+        load: async () => {
+          throw new Error(
+            'psql: error: connection to server at "127.0.0.1", port 5432 failed: FATAL:  role "ghost" does not exist'
+          );
+        },
+      })
+    ).rejects.toThrow(
+      /Could not connect\. Nothing was changed\..*CREATE ROLE "ghost".*Roles and grants are not part of the dump/s
+    );
+    await expect(
+      loadSqlDump({
+        ...common,
+        conn: { engine: 'postgres', database: 'app' },
+        load: async () => {
+          throw new Error(
+            'psql: error: connection to server at "127.0.0.1", port 5432 failed: FATAL:  database "app" does not exist'
+          );
+        },
+      })
+    ).rejects.toThrow(
+      /Could not connect\. Nothing was changed\..*CREATE DATABASE "app".*Create the database if it does not exist/s
+    );
+  });
+
+  test('a lost connection during commit keeps the ambiguous-commit message', async () => {
+    const error = await loadSqlDump({
+      conn: { engine: 'postgres', database: 'app' },
+      input: input('SELECT 1;\n'),
+      compress: false,
+      query: async () => ({ stdout: '0', stderr: '', code: 0 }),
+      load: async (stream) => {
+        await consume(stream);
+        throw new Error('connection to server was lost unexpectedly');
+      },
+    }).catch((caught: unknown) => caught as Error);
+    expect(error.message).toContain(
+      'The connection was lost while the restore was being committed'
+    );
+    expect(error.message).not.toContain('Could not connect');
+  });
+
+  test('MySQL/MariaDB creates a missing database with quoted identifier', async () => {
+    const calls: Array<{ sql: string; database?: string | null }> = [];
+    const result = await loadSqlDump({
+      conn: { engine: 'mariadb', database: 'shop-2$' },
+      input: input('CREATE TABLE `t` (`v` text);\n'),
+      compress: false,
+      createDatabase: true,
+      query: async (sql, _signal, database) => {
+        calls.push({ sql, database });
+        if (sql.startsWith('SELECT VERSION()')) {
+          return { stdout: '11.4.2-MariaDB\t67108864', stderr: '', code: 0 };
+        }
+        if (sql.startsWith('SELECT 1 FROM INFORMATION_SCHEMA')) {
+          return { stdout: '', stderr: '', code: 0 };
+        }
+        if (sql === 'CREATE DATABASE IF NOT EXISTS `shop-2$`') {
+          return { stdout: '', stderr: '', code: 0 };
+        }
+        return { stdout: '', stderr: `unexpected query: ${sql}`, code: 1 };
+      },
+      load: async (stream) => {
+        await consume(stream);
+        return { stderr: '' };
+      },
+    });
+    expect(result.notes?.[0]).toBe('Created database `shop-2$` on the target.');
+    expect(calls).toContainEqual({
+      sql: 'CREATE DATABASE IF NOT EXISTS `shop-2$`',
+      database: null,
+    });
+  });
+
+  test('MySQL/MariaDB reports missing CREATE permission clearly', async () => {
+    await expect(
+      loadSqlDump({
+        conn: { engine: 'mysql', database: 'shop' },
+        input: input('SELECT 1;\n'),
+        compress: false,
+        createDatabase: true,
+        query: async (sql) => {
+          if (sql.startsWith('SELECT VERSION()')) {
+            return { stdout: '8.0.40\t67108864', stderr: '', code: 0 };
+          }
+          if (sql.startsWith('SELECT 1 FROM INFORMATION_SCHEMA')) {
+            return { stdout: '', stderr: '', code: 0 };
+          }
+          return {
+            stdout: '',
+            stderr:
+              "ERROR 1044 (42000): Access denied for user 'app'@'%' to database 'shop'",
+            code: 1,
+          };
+        },
+        load: async (stream) => {
+          await consume(stream);
+          return { stderr: '' };
+        },
+      })
+    ).rejects.toThrow(/cannot create databases.*Nothing was changed/s);
   });
 });

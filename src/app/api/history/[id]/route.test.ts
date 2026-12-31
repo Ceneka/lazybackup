@@ -3,6 +3,7 @@ import { NextRequest } from 'next/server';
 
 type Row = Record<string, unknown> | null;
 let historyFixture: Row = null;
+let passwordRows: Array<{ dbPassword?: string | null }> = [];
 
 mock.module('@/lib/db', () => ({
   db: {
@@ -11,6 +12,11 @@ mock.module('@/lib/db', () => ({
         findFirst: async () => historyFixture,
       },
     },
+    select: () => ({
+      from: () => ({
+        where: async () => passwordRows,
+      }),
+    }),
   },
 }));
 
@@ -30,6 +36,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   historyFixture = null;
+  passwordRows = [];
 });
 
 describe('GET /api/history/[id] restoreDefaults (contract C5)', () => {
@@ -123,5 +130,59 @@ describe('GET /api/history/[id] restoreDefaults (contract C5)', () => {
     });
     const body = (await response.json()) as { restoreDefaults: unknown };
     expect(body.restoreDefaults).toBeNull();
+  });
+
+  test('database defaults include the target connection and whether a password is saved', async () => {
+    const snapshot = buildRestoreSnapshot({
+      sourceKind: 'server',
+      serverId: 'srv-1',
+      sourceType: 'database',
+      sourcePath: 'app',
+      dbEngine: 'postgres',
+      dbClient: 'docker',
+      dbContainer: 'pg',
+      dbHost: 'db.internal',
+      dbPort: 5433,
+      dbUser: 'app',
+      destinationKind: 'local',
+      destinationPath: '/backups/app',
+    });
+    historyFixture = {
+      id: 'h-db',
+      configId: 'cfg-db',
+      status: 'success',
+      artifactPath: '/backups/app/app.sql.gz',
+      configSnapshot: JSON.stringify(snapshot),
+      backupConfig: {
+        id: 'cfg-db',
+        name: 'DB',
+        sourceKind: 'server',
+        serverId: 'srv-1',
+        sourceType: 'database',
+        sourcePath: 'app',
+        dbEngine: 'postgres',
+        destinationKind: 'local',
+        destinationPath: '/backups/app',
+      },
+    };
+    passwordRows = [{ dbPassword: 'saved-secret' }];
+    const response = await GET(request('h-db'), {
+      params: Promise.resolve({ id: 'h-db' }),
+    });
+    const body = (await response.json()) as {
+      restoreDefaults: {
+        databaseConnection?: Record<string, unknown>;
+      } | null;
+    };
+    expect(body.restoreDefaults?.databaseConnection).toEqual({
+      engine: 'postgres',
+      client: 'docker',
+      container: 'pg',
+      host: 'db.internal',
+      port: 5433,
+      user: 'app',
+      hasSavedPassword: true,
+    });
+    expect(JSON.stringify(body)).not.toContain('saved-secret');
   });
 });

@@ -235,6 +235,11 @@ import { assertCanStartBackup, beginRestore, withBackupStartLock } from './concu
 import { assertTransferServersHaveKeys } from './assert-transfer-keys';
 import { resolveRestoreHost, type ResolvedRestoreHost } from './restore-target';
 import {
+  databaseTargetIsRetarget,
+  resolveRestoreDatabaseConnection,
+  type RestoreDatabaseTarget,
+} from './database-restore-target';
+import {
   buildRestoreSnapshot,
   effectiveRestoreConfig,
   parseRestoreSnapshot,
@@ -6010,6 +6015,10 @@ export type RestoreTargetOptions = {
   allowRetarget?: boolean;
   volumeName?: string;
   databaseName?: string;
+  /** Database connection on the target (Postgres/MySQL/MariaDB only). */
+  databaseTarget?: RestoreDatabaseTarget;
+  /** Create the target database if it does not exist (after pass 1 verified the dump). */
+  createDatabase?: boolean;
   /** Absolute or ~ path on local / remote source for path restores */
   targetPath?: string;
   /** Selective restore: relative paths (files or folders) to restore instead of the whole backup. */
@@ -6455,6 +6464,26 @@ async function restoreDatabaseBackupUnlocked(
         : assertRestorableRemoteTarget(targetDatabase)
       : targetDatabase;
 
+  const connection = resolveDbRestoreConnection({
+    effective,
+    config,
+    parent: parentConfig,
+  });
+  if (
+    databaseTargetIsRetarget(restoreOpts.databaseTarget, connection) &&
+    !restoreOpts.allowRetarget
+  ) {
+    throw restoreRequestError(
+      'Refusing to restore to a different database connection: pass allowRetarget=true (and confirm=true)',
+      'target-refused'
+    );
+  }
+  const resolvedConnection = resolveRestoreDatabaseConnection({
+    connection,
+    target: restoreOpts.databaseTarget,
+    createDatabase: restoreOpts.createDatabase,
+  });
+
   const endpoints = await loadRestoreEndpointRows(config, effective);
   let resolvedArtifact: ResolvedRestoreArtifactInput | null = null;
 
@@ -6486,26 +6515,31 @@ async function restoreDatabaseBackupUnlocked(
     if (resolvedArtifact.modeLog) liveLog(resolvedArtifact.modeLog);
     signal?.throwIfAborted();
 
-    const connection = resolveDbRestoreConnection({
-      effective,
-      config,
-      parent: parentConfig,
-    });
     const dbConn = connectionFromConfig({
       ...config,
-      dbEngine: connection.dbEngine as typeof config.dbEngine,
+      dbEngine: resolvedConnection.dbEngine as typeof config.dbEngine,
       // Restore into the database the dump came from, not wherever the live
       // config points now.
-      dbHost: connection.dbHost as typeof config.dbHost,
-      dbPort: connection.dbPort as typeof config.dbPort,
-      dbUser: connection.dbUser as typeof config.dbUser,
-      dbClient: connection.dbClient as typeof config.dbClient,
-      dbContainer: connection.dbContainer as typeof config.dbContainer,
-      dbPassword: connection.dbPassword,
+      dbHost: resolvedConnection.dbHost as typeof config.dbHost,
+      dbPort: resolvedConnection.dbPort as typeof config.dbPort,
+      dbUser: resolvedConnection.dbUser as typeof config.dbUser,
+      dbClient: resolvedConnection.dbClient as typeof config.dbClient,
+      dbContainer: resolvedConnection.dbContainer as typeof config.dbContainer,
+      dbPassword: resolvedConnection.dbPassword,
       // SQLite "databases" are filesystem paths: a restore writes over a file.
       // sqliteTarget already applied the local/remote target guard.
       sourcePath: sqliteTarget,
     });
+    const connectionLine =
+      dbConn.engine === 'sqlite'
+        ? ''
+        : `Connection: ${dbConn.user}@${dbConn.host || '127.0.0.1'}:${
+            dbConn.port ?? (dbConn.engine === 'postgres' ? 5432 : 3306)
+          } (${dbConn.client}${
+            dbConn.client === 'docker' && dbConn.container
+              ? `, container ${dbConn.container}`
+              : ''
+          })`;
 
     if (host.kind === 'local') {
       livePhase('loading database');
@@ -6513,6 +6547,7 @@ async function restoreDatabaseBackupUnlocked(
       const restored = await restoreDatabaseLocal(dbConn, restoreInput, {
         signal,
         onLog: liveLog,
+        createDatabase: restoreOpts.createDatabase,
       });
       signal?.throwIfAborted();
       const log = [
@@ -6521,8 +6556,10 @@ async function restoreDatabaseBackupUnlocked(
         `Engine: ${dbConn.engine}`,
         `Database: ${dbConn.database}`,
         `Client: ${dbConn.client}`,
+        connectionLine,
         `Artifact: ${historyEntry.artifactPath}`,
         artifactLogLine,
+        ...(restored.notes ?? []),
         restored.stdout?.trim() ? `--- restore stdout ---\n${restored.stdout.trim()}` : '',
         restored.stderr?.trim() ? `--- restore stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',
@@ -6566,6 +6603,7 @@ async function restoreDatabaseBackupUnlocked(
           },
           signal,
           onLog: liveLog,
+          createDatabase: restoreOpts.createDatabase,
         });
       } catch (error) {
         if (host.retargeted) {
@@ -6581,9 +6619,11 @@ async function restoreDatabaseBackupUnlocked(
         `Engine: ${dbConn.engine}`,
         `Database: ${dbConn.database}`,
         `Client: ${dbConn.client}`,
+        connectionLine,
         `Host: ${targetServer.name} (${targetServer.host})`,
         `Artifact: ${historyEntry.artifactPath}`,
         artifactLogLine,
+        ...(restored.notes ?? []),
         'Transfer: streamed over SSH (no temp archive on the host)',
         restored.stderr?.trim() ? `--- restore stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',

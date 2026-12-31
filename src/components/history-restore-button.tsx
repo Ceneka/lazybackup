@@ -37,11 +37,25 @@ import {
   restoreModeDescription,
   restoreModeLabel,
   restoreNeedsOverwriteConfirm,
+  restoreNeedsRetargetConfirm,
   restoreOverwriteConfirmLabel,
   restoreSupportsTargetModes,
   restoreTargetContainerWarning,
   type RestoreTargetMode,
 } from "@/lib/backup/restore-defaults"
+import { DatabaseRestoreFields } from "@/components/database-restore-fields"
+import {
+  databaseDefaultsFromEntry,
+  databaseTargetFromForm,
+  defaultCreateDatabase,
+  databaseConnectionFormIssue,
+  initialDatabaseConnectionForm,
+  type DatabaseConnectionFormValues,
+} from "@/lib/backup/database-restore-form"
+import {
+  databaseTargetIsRetarget,
+  type RestoreDatabaseTarget,
+} from "@/lib/backup/database-restore-target"
 import { isChangedArtifactMessage } from "@/lib/backup/changed-artifact-text"
 import {
   deliveryErrorFor,
@@ -98,8 +112,18 @@ export type HistoryRestoreEntry = {
     databaseName: string | null
     volumeName: string | null
     configChangedSinceRun: boolean
+    databaseConnection?: {
+      engine: string | null
+      client: string | null
+      container: string | null
+      host: string | null
+      port: number | null
+      user: string | null
+      hasSavedPassword?: boolean
+    } | null
   } | null
   backupConfig?: {
+    id?: string | null
     name?: string | null
     sourceType?:
       | "path"
@@ -122,7 +146,13 @@ export type HistoryRestoreEntry = {
       lastSeenAt?: string | null
     } | null
     dbEngine?: string | null
-    server?: { id?: string | null; name: string } | null
+    dbClient?: string | null
+    dbContainer?: string | null
+    dbHost?: string | null
+    dbPort?: number | null
+    dbUser?: string | null
+    hasDbPassword?: boolean
+    server?: { id?: string | null; name: string; authType?: string | null } | null
     destinationServer?: { id?: string | null; name: string; authType?: string | null } | null
     sourceS3Profile?: { name: string } | null
     destinationS3Profile?: { name: string } | null
@@ -154,6 +184,8 @@ type RestoreRequestPayload = {
   allowRetarget: boolean
   targetServerId?: string
   databaseName?: string
+  databaseTarget?: RestoreDatabaseTarget
+  createDatabase?: boolean
   targetPath?: string
   volumeName?: string
   includePaths?: string[]
@@ -223,6 +255,10 @@ export function HistoryRestoreButton({
       : isPath
         ? entry.restoreDefaults?.targetPath || entry.backupConfig?.sourcePath || ""
         : entry.restoreDefaults?.volumeName || entry.backupConfig?.sourcePath || ""
+  const dbDefaults = databaseDefaultsFromEntry(entry)
+  const dbEngine = dbDefaults.engine ?? entry.backupConfig?.dbEngine ?? "postgres"
+  const showDbConnection = isDatabase && dbEngine !== "sqlite"
+  const [stamp, setStamp] = useState(() => new Date())
   const [targetMode, setTargetMode] = useState<RestoreTargetMode>(() =>
     defaultRestoreTargetMode(entry.backupConfig?.sourceType)
   )
@@ -231,9 +267,16 @@ export function HistoryRestoreButton({
       sourceType: entry.backupConfig?.sourceType,
       mode: defaultRestoreTargetMode(entry.backupConfig?.sourceType),
       originalTarget,
-      now: new Date(),
+      now: stamp,
     })
   )
+  const [dbForm, setDbForm] = useState<DatabaseConnectionFormValues>(() =>
+    initialDatabaseConnectionForm(dbDefaults)
+  )
+  const [connectionExpanded, setConnectionExpanded] = useState(false)
+  const [createDatabaseChoice, setCreateDatabaseChoice] = useState<
+    boolean | null
+  >(null)
   const [waitingForBro, setWaitingForBro] = useState(false)
   const [recallStartedAt, setRecallStartedAt] = useState<number | null>(null)
   const [elapsedMs, setElapsedMs] = useState(0)
@@ -258,6 +301,11 @@ export function HistoryRestoreButton({
       : originalServerId || LOCAL_HOST_VALUE
   const [targetHost, setTargetHost] = useState(defaultHostValue)
   const [containerTargetCheckPath, setContainerTargetCheckPath] = useState("")
+
+  // Folded for an unchanged target; open as soon as another host is chosen.
+  useEffect(() => {
+    setConnectionExpanded(targetHost !== defaultHostValue)
+  }, [targetHost, defaultHostValue])
 
   const peerId = peerIdForHistoryRow({
     artifactPath: entry.artifactPath,
@@ -303,18 +351,23 @@ export function HistoryRestoreButton({
 
   // Contract C5: prefill from the run itself (not today's live config), and
   // pick the safe default: paths get a fresh `<source>-restore-<stamp>` copy,
-  // database/volume keep their original target behind an explicit confirmation.
+  // databases get `<name>_restore_<yyyymmdd>`, volumes keep their original.
   useEffect(() => {
+    const now = new Date()
     const mode = defaultRestoreTargetMode(sourceType)
+    setStamp(now)
     setTargetMode(mode)
     setTargetName(
       initialRestoreTarget({
         sourceType,
         mode,
         originalTarget,
-        now: new Date(),
+        now,
       })
     )
+    setDbForm(initialDatabaseConnectionForm(databaseDefaultsFromEntry(entry)))
+    setConnectionExpanded(false)
+    setCreateDatabaseChoice(null)
     setOverwriteAcknowledged(false)
   }, [entry.id, sourceType, originalTarget])
 
@@ -370,6 +423,9 @@ export function HistoryRestoreButton({
     defaultsAppliedFor.current = entry.id
     if (showHostPicker) {
       setTargetHost(defaults.targetServerId || LOCAL_HOST_VALUE)
+    }
+    if (defaults.databaseConnection) {
+      setDbForm(initialDatabaseConnectionForm(defaults.databaseConnection))
     }
   }, [entry.id, entry.restoreDefaults, showHostPicker])
 
@@ -511,15 +567,55 @@ export function HistoryRestoreButton({
     cancelRestoreMutation.mutate(activeRestoreId)
   }
 
-  const configuredTarget = entry.backupConfig?.sourcePath || ""
+  const configuredTarget = isDatabase
+    ? originalTarget || entry.backupConfig?.sourcePath || ""
+    : entry.backupConfig?.sourcePath || ""
   const requestedTarget = targetName.trim()
   const nameChanged = Boolean(
     requestedTarget && configuredTarget && requestedTarget !== configuredTarget
   )
-  const retargeting = hostChanged || nameChanged
-  const needsRetargetAck = retargeting && !retargetAcknowledged
-  // Explicit choice: new location vs overwriting the original. Database,
-  // volume and Git restores always require the confirmation.
+  const dbFormIssue = showDbConnection ? databaseConnectionFormIssue(dbForm) : null
+  const dbTarget =
+    showDbConnection && !dbFormIssue
+      ? databaseTargetFromForm({ form: dbForm, defaults: dbDefaults })
+      : undefined
+  const dbConnectionRetarget =
+    showDbConnection &&
+    Boolean(dbTarget) &&
+    databaseTargetIsRetarget(dbTarget, {
+      dbClient: dbDefaults.client,
+      dbContainer: dbDefaults.container,
+      dbHost: dbDefaults.host,
+      dbUser: dbDefaults.user,
+    })
+  const suggestedTarget = initialRestoreTarget({
+    sourceType,
+    mode: "new-location",
+    originalTarget,
+    now: stamp,
+  })
+  const createDatabaseEffective = showDbConnection
+    ? (createDatabaseChoice ??
+      defaultCreateDatabase({
+        targetName: requestedTarget,
+        originalTarget,
+        hostChanged,
+      }))
+    : false
+  const retargetForRequest =
+    hostChanged || nameChanged || dbConnectionRetarget
+  const retargetRequired = restoreNeedsRetargetConfirm({
+    sourceType,
+    hostChanged,
+    connectionChanged: dbConnectionRetarget,
+    nameChanged,
+    mode: targetMode,
+    targetName: requestedTarget,
+    suggestedTarget,
+  })
+  const needsRetargetAck = retargetRequired && !retargetAcknowledged
+  // Explicit choice: new location/new database vs overwriting the original.
+  // Volume and Git restores always require the overwrite confirmation.
   const supportsTargetModes = restoreSupportsTargetModes(sourceType)
   const needsOverwriteAck = restoreNeedsOverwriteConfirm({
     sourceType,
@@ -556,26 +652,33 @@ export function HistoryRestoreButton({
       : `volume ${requestedTarget || "…"}`
 
   const retargetReason =
-    hostChanged && nameChanged
+    hostChanged && (nameChanged || dbConnectionRetarget)
       ? "a different host and target"
       : hostChanged
         ? "a different host"
-        : "a different target"
+        : dbConnectionRetarget && !nameChanged
+          ? "a different database connection"
+          : "a different target"
 
   const resetForm = () => {
     stopPolling()
     payloadRef.current = null
+    const now = new Date()
     const mode = defaultRestoreTargetMode(sourceType)
+    setStamp(now)
     setTargetMode(mode)
     setTargetName(
       initialRestoreTarget({
         sourceType,
         mode,
         originalTarget,
-        now: new Date(),
+        now,
       })
     )
     setTargetHost(defaultHostValue)
+    setDbForm(initialDatabaseConnectionForm(databaseDefaultsFromEntry(entry)))
+    setConnectionExpanded(false)
+    setCreateDatabaseChoice(null)
     setRetargetAcknowledged(false)
     setOverwriteAcknowledged(false)
     setChangedAccepted(false)
@@ -588,13 +691,15 @@ export function HistoryRestoreButton({
 
   const handleModeChange = (mode: RestoreTargetMode) => {
     if (mode === targetMode) return
+    const now = new Date()
+    setStamp(now)
     setTargetMode(mode)
     setTargetName(
       initialRestoreTarget({
         sourceType,
         mode,
         originalTarget,
-        now: new Date(),
+        now,
       })
     )
     setOverwriteAcknowledged(false)
@@ -608,7 +713,8 @@ export function HistoryRestoreButton({
       activeRestoreId ||
       needsRetargetAck ||
       overwriteAckMissing ||
-      changedAckMissing
+      changedAckMissing ||
+      Boolean(dbFormIssue)
     ) {
       return
     }
@@ -618,12 +724,20 @@ export function HistoryRestoreButton({
     setActiveRestoreId(null)
     const payload: RestoreRequestPayload = {
       id: entry.id,
-      allowRetarget: retargeting,
+      allowRetarget: retargetForRequest,
       targetServerId: selectedServerId || undefined,
       ...(selectedPaths ? { includePaths: selectedPaths } : {}),
       ...(changedAccepted ? { acceptChangedArtifact: true } : {}),
       ...(isDatabase
-        ? { databaseName: requestedTarget || undefined }
+        ? {
+            databaseName: requestedTarget || undefined,
+            ...(showDbConnection && dbTarget
+              ? { databaseTarget: dbTarget }
+              : {}),
+            ...(showDbConnection
+              ? { createDatabase: createDatabaseEffective }
+              : {}),
+          }
         : isPath || isGit
           ? { targetPath: requestedTarget || undefined }
           : { volumeName: requestedTarget || undefined }),
@@ -754,7 +868,7 @@ export function HistoryRestoreButton({
             {isPeerRun
               ? `This backup is stored on ${friendName}'s computer. We'll ask their app for it, then restore it here. Existing files at the target may be overwritten.`
               : isDatabase
-                ? "This loads the .sql.gz dump into the target database using the backup’s connection settings. Existing objects may be overwritten or conflict depending on the dump contents. Credentials on a new host may not match — restore will fail clearly rather than using the original box."
+                ? "Loads the .sql.gz dump into the target database. Choose a new database to keep the original untouched, or use the original. For a rebuilt server, set the connection on the target. Existing objects may be overwritten or conflict depending on the dump contents. Database roles and grants are not in the dump."
                 : isPath
                   ? selectedPaths
                     ? "This restores only the selected files/folders, keeping their relative paths under the target path. Files at the target that are not selected are not deleted."
@@ -977,10 +1091,10 @@ export function HistoryRestoreButton({
                     />
                     <span className="min-w-0 space-y-0.5">
                       <span className="block font-medium">
-                        {restoreModeLabel(mode)}
+                        {restoreModeLabel(mode, sourceType)}
                       </span>
                       <span className="block text-xs text-muted-foreground">
-                        {restoreModeDescription(mode)}
+                        {restoreModeDescription(mode, sourceType)}
                       </span>
                       {mode === "in-place" && originalTarget ? (
                         <span className="block break-all font-mono text-xs text-amber-800 dark:text-amber-300">
@@ -1068,7 +1182,9 @@ export function HistoryRestoreButton({
                 className="text-xs text-muted-foreground"
               >
                 {isDatabase
-                  ? "The dump is loaded into this database name on the selected host."
+                  ? targetMode === "in-place"
+                    ? "The dump is loaded into the original database name on the selected host."
+                    : "The dump is loaded into this database; the original stays untouched."
                   : isGit
                     ? "The bare mirror archive is unpacked into this directory."
                     : targetMode === "in-place"
@@ -1083,9 +1199,37 @@ export function HistoryRestoreButton({
                 </Alert>
               ) : null}
             </div>
+
+            {showDbConnection ? (
+              <DatabaseRestoreFields
+                entryId={entry.id}
+                engine={dbEngine}
+                targetHost={targetHost}
+                databaseName={requestedTarget}
+                hasSavedPassword={
+                  entry.restoreDefaults?.databaseConnection
+                    ? entry.restoreDefaults.databaseConnection.hasSavedPassword !==
+                      false
+                    : entry.backupConfig?.hasDbPassword !== false
+                }
+                backupId={entry.backupConfig?.id}
+                form={dbForm}
+                onFormChange={setDbForm}
+                expanded={connectionExpanded}
+                onExpandedChange={setConnectionExpanded}
+                disabled={
+                  waitingForBro ||
+                  Boolean(restoredTarget) ||
+                  Boolean(activeRestoreId)
+                }
+                showCreateDatabase
+                createDatabase={createDatabaseEffective}
+                onCreateDatabaseChange={setCreateDatabaseChoice}
+              />
+            ) : null}
           </div>
 
-          {retargeting ? (
+          {retargetRequired ? (
             <label className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-900 dark:text-amber-200">
               <input
                 type="checkbox"
@@ -1112,7 +1256,7 @@ export function HistoryRestoreButton({
             </label>
           ) : null}
 
-          <AlertDialogFooter>
+          <AlertDialogFooter className="sticky bottom-0 z-10 -mx-4 -mb-4 border-t bg-background px-4 py-3 sm:-mx-6 sm:-mb-6 sm:px-6">
             <AlertDialogCancel type="button">
               {waitingForBro || timedOut
                 ? "Close"
@@ -1152,7 +1296,8 @@ export function HistoryRestoreButton({
                   waitingForBro ||
                   needsRetargetAck ||
                   overwriteAckMissing ||
-                  changedAckMissing
+                  changedAckMissing ||
+                  Boolean(dbFormIssue)
                 }
               >
                 {actionLabel}

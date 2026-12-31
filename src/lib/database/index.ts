@@ -497,12 +497,15 @@ export function buildRestoreClientArgs(conn: DatabaseConnection): string {
 }
 
 /** SELECT 1 probe via client CLI. */
-export function buildTestClientArgs(conn: DatabaseConnection): string {
-  assertValidDatabaseName(conn.database);
+export function buildTestClientArgs(
+  conn: DatabaseConnection,
+  options?: TestQueryOptions
+): string {
+  const connect = resolveTestDatabase(conn, options);
   const host = effectiveHost(conn);
   const port = resolveDbPort(conn);
   const user = conn.user;
-  const db = conn.database;
+  const db = connect ?? conn.database;
 
   if (conn.engine === 'postgres') {
     return [
@@ -523,7 +526,7 @@ export function buildTestClientArgs(conn: DatabaseConnection): string {
     `-u ${shellSingleQuote(user)}`,
     `-N -e`,
     shellSingleQuote('SELECT 1'),
-    shellSingleQuote(db),
+    ...(connect !== null ? [shellSingleQuote(connect)] : []),
   ].join(' ');
 }
 
@@ -772,20 +775,22 @@ export function buildRestoreDatabaseStreamCommand(
 export function buildClientQueryCommand(
   conn: DatabaseConnection,
   sql: string,
-  options?: { passwordFile?: string }
+  options?: { passwordFile?: string; connectDatabase?: string | null }
 ): string {
-  assertValidDatabaseName(conn.database);
+  const connectDatabase = resolveTestDatabase(conn, options);
   const connect = [
     `-h ${shellSingleQuote(effectiveHost(conn))}`,
     conn.engine === 'postgres' ? `-p ${resolveDbPort(conn)}` : `-P ${resolveDbPort(conn)}`,
     conn.engine === 'postgres'
-      ? `-U ${shellSingleQuote(conn.user)} -d ${shellSingleQuote(conn.database)}`
+      ? `-U ${shellSingleQuote(conn.user)} -d ${shellSingleQuote(connectDatabase ?? conn.database)}`
       : `-u ${shellSingleQuote(conn.user)}`,
   ].join(' ');
   const args =
     conn.engine === 'postgres'
       ? `${connect} -X -q -tA -v ON_ERROR_STOP=1 -c ${shellSingleQuote(sql)}`
-      : `${connect} -N -B -e ${shellSingleQuote(sql)} ${shellSingleQuote(conn.database)}`;
+      : `${connect} -N -B -e ${shellSingleQuote(sql)}${
+          connectDatabase !== null ? ` ${shellSingleQuote(connectDatabase)}` : ''
+        }`;
   return buildClientInvocation(conn, clientBinary(conn.engine), args, options?.passwordFile);
 }
 
@@ -812,7 +817,19 @@ function buildClientInvocation(
     : `${binary} --defaults-extra-file=${shellSingleQuote(passwordFile)} ${args}`;
 }
 
-export type DatabaseCommandResult = { stdout: string; stderr: string; code: number };
+export type TestQueryOptions = { connectDatabase?: string | null };
+
+function resolveTestDatabase(
+  conn: DatabaseConnection,
+  options?: TestQueryOptions
+): string | null {
+  const connect =
+    options?.connectDatabase === undefined ? conn.database : options.connectDatabase;
+  if (connect !== null) assertValidDatabaseName(connect);
+  return connect;
+}
+
+type DatabaseCommandResult = { stdout: string; stderr: string; code: number };
 
 /** Runs a command built for `conn` next to its client, with a password file. */
 export type DatabaseCommandRunner = (
@@ -845,13 +862,12 @@ export function remoteDatabaseRunner(
 
 export function buildDatabaseTestCommand(
   conn: DatabaseConnection,
-  options?: { passwordFile?: string }
+  options?: { passwordFile?: string; connectDatabase?: string | null }
 ): string {
   if (conn.engine === 'sqlite') {
     return buildSqliteTestCommand(conn.database);
   }
-  assertValidDatabaseName(conn.database);
-  let testArgs = buildTestClientArgs(conn);
+  let testArgs = buildTestClientArgs(conn, options);
   const passwordFile = options?.passwordFile;
 
   if (conn.client === 'docker') {
@@ -1582,8 +1598,11 @@ async function withRemotePasswordFile<T>(
   });
 }
 
-function testClientArgv(conn: DatabaseConnection): string[] {
-  assertValidDatabaseName(conn.database);
+function testClientArgv(
+  conn: DatabaseConnection,
+  options?: TestQueryOptions
+): string[] {
+  const connectDatabase = resolveTestDatabase(conn, options);
   const host = effectiveHost(conn);
   const port = resolveDbPort(conn);
   if (conn.engine === 'postgres') {
@@ -1596,7 +1615,7 @@ function testClientArgv(conn: DatabaseConnection): string[] {
       '-U',
       conn.user,
       '-d',
-      conn.database,
+      connectDatabase ?? conn.database,
       '-tAc',
       'SELECT 1',
     ];
@@ -1612,7 +1631,7 @@ function testClientArgv(conn: DatabaseConnection): string[] {
     '-N',
     '-e',
     'SELECT 1',
-    conn.database,
+    ...(connectDatabase !== null ? [connectDatabase] : []),
   ];
 }
 
@@ -2065,6 +2084,8 @@ type DatabaseRestoreOptions = {
   spawnImpl?: StreamSpawn;
   /** What state the target is in after a failed or cancelled load. */
   onLog?: (line: string) => void;
+  /** Create the target database if missing, after pass 1 verified the dump. */
+  createDatabase?: boolean;
 };
 
 /**
@@ -2075,7 +2096,7 @@ export async function restoreDatabaseLocal(
   conn: DatabaseConnection,
   input: RestoreArtifactInput,
   options?: DatabaseRestoreOptions
-): Promise<{ stdout: string; stderr: string }> {
+): Promise<{ stdout: string; stderr: string; notes?: string[] }> {
   const signal = options?.signal;
   signal?.throwIfAborted();
   const spawnImpl = options?.spawnImpl ?? spawnGroupForStream;
@@ -2091,8 +2112,16 @@ export async function restoreDatabaseLocal(
         compress: false,
         signal,
         onLog: options?.onLog,
-        query: (sql, querySignal) =>
-          run((file) => buildClientQueryCommand(conn, sql, { passwordFile: file }), querySignal),
+        createDatabase: options?.createDatabase,
+        query: (sql, querySignal, database) =>
+          run(
+            (file) =>
+              buildClientQueryCommand(conn, sql, {
+                passwordFile: file,
+                connectDatabase: database,
+              }),
+            querySignal
+          ),
         load: (sql, label) =>
           streamFileToCommandInput({
             argv: ['/bin/sh', '-c', buildRestoreDatabaseLoadCommand(conn, { passwordFile })],
@@ -2104,7 +2133,7 @@ export async function restoreDatabaseLocal(
           }),
       })
     );
-    return { stdout: '', stderr: loaded.stderr };
+    return { stdout: '', stderr: loaded.stderr, notes: loaded.notes };
   } catch (error) {
     signal?.throwIfAborted();
     const message = error instanceof Error ? error.message : 'Command failed';
@@ -2195,7 +2224,7 @@ export async function restoreDatabaseRemote(
     input: RestoreArtifactInput;
     target: SshCommandTarget;
   }
-): Promise<{ stderr: string }> {
+): Promise<{ stderr: string; notes?: string[] }> {
   const { ssh, conn, input, target, signal } = options;
   try {
     signal?.throwIfAborted();
@@ -2215,14 +2244,22 @@ export async function restoreDatabaseRemote(
       return { stderr: streamed.stderr };
     }
     const run = remoteDatabaseRunner(ssh, conn);
-    return await loadSqlDump({
+    const loaded = await loadSqlDump({
       conn: { engine: conn.engine as LoadConnection['engine'], database: conn.database },
       input,
       compress: true,
       signal,
       onLog: options.onLog,
-      query: (sql, querySignal) =>
-        run((file) => buildClientQueryCommand(conn, sql, { passwordFile: file }), querySignal),
+      createDatabase: options.createDatabase,
+      query: (sql, querySignal, database) =>
+        run(
+          (file) =>
+            buildClientQueryCommand(conn, sql, {
+              passwordFile: file,
+              connectDatabase: database,
+            }),
+          querySignal
+        ),
       load: (sql, label) =>
         withRemotePasswordFile(ssh, conn, (passwordFile) =>
           streamFileToRemoteCommand({
@@ -2235,6 +2272,7 @@ export async function restoreDatabaseRemote(
           })
         ),
     });
+    return { stderr: loaded.stderr, notes: loaded.notes };
   } catch (error) {
     throw new Error(
       `Failed to restore database ${conn.database}: ${
@@ -2244,8 +2282,18 @@ export async function restoreDatabaseRemote(
   }
 }
 
-export async function testDatabaseConnectionLocal(
-  conn: DatabaseConnection
+type TestConnectionOptions = {
+  /**
+   * Probe the server/credentials only: Postgres uses the postgres/template1
+   * maintenance database, MySQL/MariaDB selects none, so a missing target
+   * database does not fail the connection test.
+   */
+  connectionOnly?: boolean;
+};
+
+async function testDatabaseConnectionLocalWith(
+  conn: DatabaseConnection,
+  options?: TestQueryOptions
 ): Promise<{ ok: true; stdout: string }> {
   let result: { stdout: string; stderr: string; code: number };
   if (conn.engine === 'sqlite') {
@@ -2253,9 +2301,11 @@ export async function testDatabaseConnectionLocal(
     result = await runArgv(['/bin/sh', '-c', cmd], { ...process.env });
   } else if (conn.client === 'docker') {
     result = await withLocalPasswordFile(conn, async (passwordFile) => {
-      const cmd = buildDatabaseTestCommand(conn, { passwordFile });
+      const cmd = buildDatabaseTestCommand(conn, { passwordFile, ...options });
       return runArgv(['/bin/sh', '-c', cmd], { ...process.env });
     });
+  } else if (options?.connectDatabase !== undefined) {
+    result = await runArgv(testClientArgv(conn, options), localPasswordEnv(conn));
   } else {
     result = await runArgv(testClientArgv(conn), localPasswordEnv(conn));
   }
@@ -2268,21 +2318,73 @@ export async function testDatabaseConnectionLocal(
   return { ok: true, stdout: result.stdout.trim() };
 }
 
-export async function testDatabaseConnectionRemote(
+export async function testDatabaseConnectionLocal(
+  conn: DatabaseConnection,
+  options?: TestConnectionOptions
+): Promise<{ ok: true; stdout: string }> {
+  if (conn.engine !== 'sqlite' && options?.connectionOnly) {
+    if (conn.engine === 'postgres') {
+      let firstError: unknown = null;
+      for (const database of ['postgres', 'template1']) {
+        try {
+          return await testDatabaseConnectionLocalWith(conn, {
+            connectDatabase: database,
+          });
+        } catch (error) {
+          firstError ??= error;
+          const message = error instanceof Error ? error.message : String(error);
+          if (!/database "postgres"/i.test(message)) throw error;
+        }
+      }
+      throw firstError ?? new Error('Database connection failed');
+    }
+    return testDatabaseConnectionLocalWith(conn, { connectDatabase: null });
+  }
+  return testDatabaseConnectionLocalWith(conn);
+}
+
+async function testDatabaseConnectionRemoteWith(
   ssh: SshSession,
-  conn: DatabaseConnection
+  conn: DatabaseConnection,
+  options?: TestQueryOptions
 ): Promise<{ ok: true; stdout: string }> {
   const result =
     conn.engine === 'sqlite'
       ? await ssh.execCommand(buildDatabaseTestCommand(conn))
       : await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
-          const cmd = buildDatabaseTestCommand(conn, { passwordFile });
+          const cmd = buildDatabaseTestCommand(conn, { passwordFile, ...options });
           return ssh.execCommand(cmd);
         });
   if (isFailedExit(result)) {
     throw new Error(`Database connection failed: ${(result.stderr || result.stdout).trim()}`);
   }
   return { ok: true, stdout: (result.stdout || '').trim() };
+}
+
+export async function testDatabaseConnectionRemote(
+  ssh: SshSession,
+  conn: DatabaseConnection,
+  options?: TestConnectionOptions
+): Promise<{ ok: true; stdout: string }> {
+  if (conn.engine !== 'sqlite' && options?.connectionOnly) {
+    if (conn.engine === 'postgres') {
+      let firstError: unknown = null;
+      for (const database of ['postgres', 'template1']) {
+        try {
+          return await testDatabaseConnectionRemoteWith(ssh, conn, {
+            connectDatabase: database,
+          });
+        } catch (error) {
+          firstError ??= error;
+          const message = error instanceof Error ? error.message : String(error);
+          if (!/database "postgres"/i.test(message)) throw error;
+        }
+      }
+      throw firstError ?? new Error('Database connection failed');
+    }
+    return testDatabaseConnectionRemoteWith(ssh, conn, { connectDatabase: null });
+  }
+  return testDatabaseConnectionRemoteWith(ssh, conn);
 }
 
 export async function cleanupLocalDbTmpDir(tmpDir: string): Promise<void> {
