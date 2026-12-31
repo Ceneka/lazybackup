@@ -78,15 +78,21 @@ export async function receiveRecoveryUpload(
   }
 
   const reader = options.body.getReader();
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  options.signal?.addEventListener('abort', onAbort, { once: true });
   let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
   let total = 0;
   let nextSpaceCheck = SPACE_CHECK_CHUNK_BYTES;
   try {
+    options.signal?.throwIfAborted();
     handle = await fs.open(options.localPath, 'wx', 0o600);
     for (;;) {
       options.signal?.throwIfAborted();
       const { done, value } = await reader.read();
       if (done) break;
+      options.signal?.throwIfAborted();
       if (!value || value.byteLength === 0) continue;
       if (declared != null && total + value.byteLength > declared) {
         throw new RecoveryError('The upload is larger than announced. Try again.', 400);
@@ -107,6 +113,7 @@ export async function receiveRecoveryUpload(
         );
       }
     }
+    options.signal?.throwIfAborted();
   } catch (error) {
     try {
       await reader.cancel();
@@ -125,6 +132,8 @@ export async function receiveRecoveryUpload(
     if (error instanceof RecoveryError) throw error;
     if (options.signal?.aborted) throw new RecoveryError('Upload cancelled.', 400);
     throw error;
+  } finally {
+    options.signal?.removeEventListener('abort', onAbort);
   }
   await handle?.close();
   if (total === 0) {

@@ -96,6 +96,33 @@ describe('receiveRecoveryUpload', () => {
     }
   });
 
+  test('stops promptly when aborted while waiting for the next body chunk', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-upload-'));
+    try {
+      const localPath = path.join(dir, 'slow.tar.gz');
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1, 2, 3]));
+        },
+      });
+      const abort = new AbortController();
+      setTimeout(() => abort.abort(), 20);
+      const error = await receiveRecoveryUpload({
+        body,
+        localPath,
+        directory: dir,
+        contentLength: null,
+        signal: abort.signal,
+        statfn: statfsFree(100 * 1024 * 1024),
+      }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(RecoveryError);
+      expect((error as Error).message).toContain('cancelled');
+      await expect(fs.access(localPath)).rejects.toThrow();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }, 5_000);
+
   test('refuses an empty upload and removes the file', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-upload-'));
     try {
