@@ -26,6 +26,8 @@ that reach you. Every option is listed in the [feature reference](./features.md)
    up: a folder, Docker volume, database, Git repository or LazyBackup itself.
    The default local destination is `/backups/<server>/<name>`. Set a cron
    schedule (or leave the default) and adjust what you need:
+   - **Several at once**: for Docker volumes and PostgreSQL/MySQL/MariaDB, use
+     **Select several** or **List databases** to create one backup per item.
    - **Versions** are on by default for new backups (keep the newest 7); switch
      to count or daily/weekly/monthly retention, or turn them off (one restore
      point, replaced each run). **Preview** shows what would be kept or deleted.
@@ -77,10 +79,10 @@ A backup you have not restored is only a hope. Prove it:
    damage. See [Deduplicated storage](./dedup.md).
 5. **Back up LazyBackup itself.** Create a backup with the source type
    **LazyBackup instance** (SQLite, age vault and SSH key rows; passphrase
-   required for non-local destinations). Keep the passphrase elsewhere. Recover
-   it by hand with [Restore an instance by hand](./install.md#restore-an-instance-by-hand),
-   or from a Bro Space friend's copy with a `lbrk1.` recovery kit and `/recover`
-   on a fresh install.
+   required for non-local destinations). Keep the passphrase elsewhere. Download the
+   **Recovery sheet** from its page: it lists what you need, without secrets. On
+   a fresh install, `/recover` restores it from an uploaded file, S3, an SSH
+   server or a Bro Space friend; see [Install](./install.md).
 
 ## 3. Alerts
 

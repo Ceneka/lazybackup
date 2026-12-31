@@ -2,6 +2,9 @@ import { getPeerInventory } from '@/lib/peer/inventory';
 
 /** Instance meta-backups are named lazybackup-instance-<ts>.tar.gz.age (possibly under a prefix). */
 export const INSTANCE_ARCHIVE_KEY_PATTERN = /(^|\/)lazybackup-instance-[^/]+\.tar\.gz\.age$/;
+/** S3/SSH storage can hold plain (local destination) or passphrase-wrapped archives. */
+export const REMOTE_INSTANCE_ARCHIVE_PATTERN =
+  /(^|\/)lazybackup-instance-[^/]+\.tar\.gz(?:\.age)?$/;
 
 export type InventoryObject = { key: string; size: number; mtime: string | number | Date };
 
@@ -21,10 +24,12 @@ function toMillis(value: InventoryObject['mtime']): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-/** Newest first. Pure so it can be tested without the inventory store. */
-export function filterRecoveryCandidates(objects: InventoryObject[]): RecoveryCandidate[] {
+function filterCandidatesByPattern(
+  objects: InventoryObject[],
+  pattern: RegExp
+): RecoveryCandidate[] {
   return objects
-    .filter((object) => INSTANCE_ARCHIVE_KEY_PATTERN.test(object.key))
+    .filter((object) => pattern.test(object.key))
     .map((object) => ({
       millis: toMillis(object.mtime),
       candidate: {
@@ -35,6 +40,20 @@ export function filterRecoveryCandidates(objects: InventoryObject[]): RecoveryCa
     }))
     .sort((a, b) => b.millis - a.millis)
     .map((entry) => entry.candidate);
+}
+
+/** Newest first. Pure so it can be tested without the inventory store. */
+export function filterRecoveryCandidates(objects: InventoryObject[]): RecoveryCandidate[] {
+  return filterCandidatesByPattern(objects, INSTANCE_ARCHIVE_KEY_PATTERN);
+}
+
+/** Instance archives found directly in S3/SSH storage (plain or passphrase-wrapped). */
+export function filterRemoteRecoveryCandidates(objects: InventoryObject[]): RecoveryCandidate[] {
+  return filterCandidatesByPattern(objects, REMOTE_INSTANCE_ARCHIVE_PATTERN);
+}
+
+export function isRemoteInstanceArchiveKey(key: string): boolean {
+  return REMOTE_INSTANCE_ARCHIVE_PATTERN.test(key);
 }
 
 export type RecoveryInventorySummary = {

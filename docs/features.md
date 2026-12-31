@@ -25,7 +25,7 @@ Full feature reference. For the overview, see the [README](../README.md) or [laz
 - **Encryption** — Age vault (active / retired / compromised keys), recovery recipients, passphrase-wrapped export (Settings → Encryption); works with local, server, and S3 destinations. Bro Space destinations are always age-encrypted, except LazyBackup instance archives, which are only passphrase-wrapped
 - **Bro Space** — Share encrypted backup space with a friend (Settings → Bro Space). Invite them to install **LazyBro**, or pair with another LazyBackup. Deduplicated backups on Bro Space can be verified and repaired too: the friend's app checks its own disk (update it for object checks); the hash it reports detects disk failures and lost objects, not a lying friend.
 - **MCP / API tokens** — Let Cursor, Claude, or other agents manage backups via Streamable HTTP MCP at `/mcp` (Settings → API & MCP)
-- **Instance backup** — Back up LazyBackup itself (SQLite + age vault + SSH key rows) as a schedulable job; the archive passphrase is required at save time for any non-local destination (and for a local destination outside `BACKUP_STORAGE_PATH`). A copy on this host dies with this machine, so prefer S3 or another server and keep the passphrase elsewhere. Recover it [by hand](./install.md#restore-an-instance-by-hand) from a downloaded archive, or on a **fresh install** rebuilt from a Bro Space friend's copy with the `lbrk1.` recovery kit on `/recover` (see below).
+- **Instance backup** — Back up LazyBackup itself (SQLite + age vault + SSH key rows) as a schedulable job; the archive passphrase is required at save time for any non-local destination (and for a local destination outside `BACKUP_STORAGE_PATH`). A copy on this host dies with this machine, so prefer S3 or another server and keep the passphrase elsewhere. The backup's page offers a plain-text **Recovery sheet** download (where the archive is, what you need, non-default environment settings, steps; no secrets). Recover it on a **fresh install** on `/recover` from an uploaded archive, S3 storage, an SSH server or a Bro Space friend's copy with the `lbrk1.` recovery kit (see below), or [by hand](./install.md#restore-an-instance-by-hand).
 
 Everyday operations:
 
@@ -346,6 +346,10 @@ pause switch, but **no source and no cron of its own**.
 - Copies are skipped by the cron scheduler, the startup catch-up planner and
   the overdue badge: their work follows the parent's schedule.
 
+
+## Recover from an instance backup
+
+`/recover` rebuilds a lost LazyBackup instance on a fresh install from an instance backup: **Upload an archive** (`.tar.gz` or `.tar.gz.age`, streamed to disk with a free-space check), **From S3 storage** (connection fields typed in memory, not saved; tick **This storage is on my local network** for LAN endpoints; lists `lazybackup-instance-*.tar.gz[.age]` below the prefix, newest first, download with progress and Cancel), **From a server (SSH)** (password or key, same listing/download) or **From a friend** (Bro Space recovery kit). The instance backup's page offers a plain-text **Recovery sheet** download with where the archive is, what you need (passphrase, storage keys, old app password), non-default environment settings and the steps, without secrets.
 
 ## Recover from a friend (instance recovery kit)
 

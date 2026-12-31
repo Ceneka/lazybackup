@@ -174,7 +174,7 @@ export function BroSpaceSettingsPanel() {
                   <p className="text-sm text-muted-foreground">
                     Restoring a lost LazyBackup?{" "}
                     <Link href="/recover" className="underline underline-offset-4">
-                      Recover from a friend
+                      Recover from a backup
                     </Link>
                   </p>
                 ) : null}

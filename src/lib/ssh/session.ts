@@ -18,10 +18,11 @@
  */
 import { spawn } from 'child_process';
 import { randomBytes } from 'crypto';
-import { constants as fsConstants, createReadStream } from 'fs';
+import { constants as fsConstants, createReadStream, createWriteStream } from 'fs';
 import { promises as fs } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
+import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import type { Readable, Writable } from 'stream';
 import {
@@ -591,6 +592,115 @@ export class SshSession {
   /** Run a shell command on the server; a non-zero exit is returned, not thrown. */
   async execCommand(command: string, options?: SshExecOptions): Promise<SshCommandResult> {
     return this.runRemoteCommand(command, options);
+  }
+
+  /**
+   * Stream a remote file into `localPath` (0600) over this control connection.
+   * On failure or abort the partial local file is removed.
+   */
+  async downloadFile(
+    remotePath: string,
+    localPath: string,
+    options: { signal?: AbortSignal; onProgress?: (bytes: number) => void } = {}
+  ): Promise<{ size: number }> {
+    if (!this.active) {
+      throw new Error('Not connected to server');
+    }
+    if (!remotePath.trim()) {
+      throw new Error('Remote path is required');
+    }
+    await fs.mkdir(path.dirname(localPath), { recursive: true });
+    const command = `cat -- ${remotePathShellWord(remotePath)}`;
+    const argv = [
+      'ssh',
+      ...this.baseOptions(),
+      ...connectionOptions(this.controlPath, false),
+      '--',
+      this.target,
+      command,
+    ];
+    let child: SshChildProcess;
+    try {
+      child = this.spawnImpl('ssh', argv.slice(1), {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: this.env,
+        signal: options.signal,
+      });
+    } catch (error) {
+      throw new Error(`SSH download failed: ${errorMessage(error)}`);
+    }
+    const stderr = collector(1024 * 1024);
+    child.stderr?.on('data', (chunk: unknown) => stderr.onChunk(chunk));
+    let spawnError: Error | null = null;
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
+    let exited = false;
+    const exit = new Promise<void>((resolve) => {
+      const settle = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (exited) return;
+        exitCode = code;
+        exitSignal = signal;
+        exited = true;
+        resolve();
+      };
+      child.once('error', (error) => {
+        spawnError = error;
+        exited = true;
+        resolve();
+      });
+      child.once('exit', settle);
+      child.once('close', settle);
+    });
+    if (!child.stdout) {
+      try {
+        child.kill();
+      } catch {
+        // Already gone.
+      }
+      await fs.rm(localPath, { force: true }).catch(() => undefined);
+      throw new Error('SSH download failed: the spawned process has no stdout stream');
+    }
+    let bytes = 0;
+    const progress = new Transform({
+      transform(chunk: Buffer | string, _encoding, callback) {
+        bytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength;
+        options.onProgress?.(bytes);
+        callback(null, chunk);
+      },
+    });
+    const out = createWriteStream(localPath, { mode: 0o600 });
+    const running = options.signal
+      ? pipeline(child.stdout, progress, out, { signal: options.signal })
+      : pipeline(child.stdout, progress, out);
+    const done = running.then(
+      () => null,
+      (error: unknown) => error
+    );
+    await exit;
+    const streamError = await done;
+    if (spawnError) {
+      await fs.rm(localPath, { force: true }).catch(() => undefined);
+      throw new Error(`SSH download failed: ${errorMessage(spawnError)}`);
+    }
+    if (streamError) {
+      try {
+        child.kill();
+      } catch {
+        // Already gone.
+      }
+      await fs.rm(localPath, { force: true }).catch(() => undefined);
+      if (options.signal?.aborted) throw new Error('Download cancelled.');
+      throw new Error(`SSH download failed: ${errorMessage(streamError)}`);
+    }
+    if (exitCode !== 0) {
+      await fs.rm(localPath, { force: true }).catch(() => undefined);
+      const detail = stderr.value();
+      const status =
+        exitCode !== null ? ` (exit ${exitCode})` : ` (signal ${exitSignal ?? 'unknown'})`;
+      throw new Error(`SSH download failed${detail ? `: ${detail}` : status}`);
+    }
+    await fs.chmod(localPath, 0o600).catch(() => undefined);
+    return { size: bytes };
   }
 
   /**

@@ -7,7 +7,7 @@ import { RecoveryError } from './errors';
 import { pendingRestorePaths, type PendingRestoreMarker } from './apply-pending';
 import { stageInstanceRestoreFromArchive } from './stage';
 import { getRecoveryFetchJob, type RecoveryFetchJob } from './fetch';
-import { isFreshFromCounts, readInstanceCounts } from './fresh';
+import { canRecoverFromCounts, isFreshFromCounts, readInstanceCounts } from './fresh';
 import { loadRecoveryInventory, type RecoveryCandidate, type RecoveryInventorySummary } from './candidates';
 import { instanceDbPath, recoveryWorkDir } from './paths';
 
@@ -37,24 +37,49 @@ export async function readStagedRestore(dbPath: string = instanceDbPath()): Prom
   }
 }
 
+/** Upload/S3/SSH archives may be staged on a fresh install (one friend at most, no backups). */
+export async function requireRecoveryFreshForArchive(): Promise<void> {
+  const counts = await readInstanceCounts();
+  if (!canRecoverFromCounts(counts)) {
+    throw new RecoveryError(
+      'This instance already has backups. Recovery only runs on a fresh install.',
+      409
+    );
+  }
+}
+
 /**
- * Decrypt the fetched archive with the passphrase and stage it. The live
+ * Decrypt the ready archive with the passphrase and stage it. The live
  * database is untouched until the app restarts.
  */
-export async function stageInstanceRestore(passphrase: string): Promise<PendingRestoreMarker> {
+export async function stageInstanceRestore(passphrase?: string): Promise<PendingRestoreMarker> {
   const dbPath = instanceDbPath();
   const job = getRecoveryFetchJob();
   if (!job || job.status !== 'ready' || !job.localPath) {
-    throw new RecoveryError('Fetch an archive from your friend first.', 409);
+    throw new RecoveryError(
+      job?.status === 'failed' && job.error
+        ? job.error
+        : 'Choose or download an archive first.',
+      409
+    );
   }
-  await requireRecoveryPeer();
+  if (job.source === 'friend') {
+    await requireRecoveryPeer();
+  } else {
+    await requireRecoveryFreshForArchive();
+  }
+  if (job.encrypted && !passphrase?.trim()) {
+    throw new RecoveryError('Enter the archive passphrase to open this archive.', 400);
+  }
   return stageInstanceRestoreFromArchive({
     encryptedArchivePath: job.localPath,
-    passphrase,
+    passphrase: passphrase ?? '',
     dbPath,
     workDir: recoveryWorkDir(dbPath),
-    fromPeerId: job.peerId,
+    source: job.source === 'friend' ? 'peer' : job.source,
+    fromPeerId: job.peerId ?? '',
     objectKey: job.objectKey,
+    encrypted: job.encrypted,
   });
 }
 

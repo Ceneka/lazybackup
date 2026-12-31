@@ -53,6 +53,7 @@ Curl examples assume `export LB_URL=http://localhost:3000` plus `LB_TOKEN` (API 
 |--------|------|--------|----------|
 | `GET` | `/api/recovery` | session | — |
 | `POST` | `/api/recovery` | session | — |
+| `POST` | `/api/recovery/upload` | session | — |
 
 ### Backups
 
@@ -68,6 +69,7 @@ Curl examples assume `export LB_URL=http://localhost:3000` plus `LB_TOKEN` (API 
 | `GET` | `/api/backups/{id}` | read | `get_backup` |
 | `PUT` | `/api/backups/{id}` | write | `update_backup` |
 | `DELETE` | `/api/backups/{id}` | write | `delete_backup` |
+| `GET` | `/api/backups/{id}/recovery-sheet` | session | — |
 | `GET` | `/api/backups/{id}/retention-preview` | read | `preview_retention` |
 | `POST` | `/api/backups/{id}/run` | write | `run_backup` |
 | `GET` | `/api/backups/{id}/storage` | read | `get_backup_storage` |
@@ -394,7 +396,7 @@ curl -sS "$LB_URL/api/auth/status"
 
 **Responses**
 
-- **200** — { authEnabled, authSetupCompleted, authenticated, hasPassword, hasPasskeys, passkeyCount }
+- **200** — { authEnabled, authSetupCompleted, authenticated, hasPassword, hasPasskeys, passkeyCount, recoveryAvailable }
 
 Example response (200):
 
@@ -405,7 +407,8 @@ Example response (200):
   "authenticated": false,
   "hasPassword": true,
   "hasPasskeys": true,
-  "passkeyCount": 1
+  "passkeyCount": 1,
+  "recoveryAvailable": false
 }
 ```
 
@@ -881,7 +884,7 @@ curl -sS -X POST "$LB_URL/api/encryption" \
 
 ### `GET /api/recovery` — Recovery state
 
-Browser session only. Shows whether this is a fresh instance, the paired friend, inventory candidates and any staged restore.
+Browser session only. Shows whether this is a fresh instance, the paired friend, inventory candidates, any running/ready archive transfer (upload, S3, SSH or friend, with progress) and any staged restore.
 
 **Access:** `session` · **MCP:** none — Disaster recovery is a browser-session flow (`/recover`).
 
@@ -894,13 +897,13 @@ curl -sS "$LB_URL/api/recovery" \
 
 **Responses**
 
-- **200** — `{ fresh, hasBackupConfigs, peer, inventory, candidates, fetchJob, staged }` (`Cache-Control: no-store`)
+- **200** — `{ fresh, hasBackupConfigs, peer, inventory, candidates, fetchJob, staged }` (`Cache-Control: no-store`); `fetchJob` includes `source`, `status` (`requesting|waiting|downloading|ready|failed`), `bytesDownloaded`, `totalBytes`, `encrypted` and `friendStatus`
 - **400** — Recovery error
 - **401** — Session required
 
 ### `POST /api/recovery` — Run a recovery action
 
-Browser session only. Discriminated by `action`: import a recovery kit, request the friend inventory, fetch an instance archive, or stage it for the next restart.
+Browser session only. Discriminated by `action`: import a recovery kit, request the friend inventory, fetch an instance archive from the friend, list archives in S3/SSH storage (`listS3`, `listSsh` with connection fields typed in memory and never saved), start a background download (`downloadS3`, `downloadSsh`), cancel the active transfer (`cancel`), discard a ready/failed archive (`discard`) or stage the ready archive for the next restart (`stage`; passphrase is required only for `.age` archives). Archive actions need a fresh install (no backup configs, at most one friend).
 
 **Access:** `session` · **MCP:** none — Disaster recovery is a browser-session flow (`/recover`).
 
@@ -934,7 +937,57 @@ Browser session only. Discriminated by `action`: import a recovery kit, request 
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
 | `action` | string | yes |  |
-| `passphrase` | string | yes | max 1024 chars |
+| `connection` | object | yes |  |
+
+
+**Option 5: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+| `connection` | object | yes |  |
+
+
+**Option 6: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+| `connection` | object | yes |  |
+| `objectKey` | string | yes | max 2048 chars |
+| `sizeBytes` | integer | no | 0–9007199254740991 |
+
+
+**Option 7: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+| `connection` | object | yes |  |
+| `objectKey` | string | yes | max 2048 chars |
+| `sizeBytes` | integer | no | 0–9007199254740991 |
+
+
+**Option 8: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+
+
+**Option 9: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+
+
+**Option 10: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+| `passphrase` | string | no | max 1024 chars |
 
 
 **Example**
@@ -948,9 +1001,44 @@ curl -sS -X POST "$LB_URL/api/recovery" \
 
 **Responses**
 
-- **200** — Action result (no-store)
+- **200** — Action result (no-store): `{ imported }`, `{ requested }`, `{ job }`, `{ candidates }`, `{ cancelled }`, `{ discarded }` or `{ staged }`
 - **400** — Validation error or recovery error
 - **401** — Session required
+- **409** — Not a fresh install, or another transfer/stage is not available
+
+### `POST /api/recovery/upload` — Upload an instance archive
+
+Browser session only (excluded from the auth middleware so large bodies stream). Raw archive body in `POST ?name=<file>.tar.gz[.age]`, `Content-Type: application/octet-stream`, same-origin. Streams to the recovery temp dir after a free-space check, never buffered; creates the ready recovery job. Needs a fresh install. Refuses files that are not `.tar.gz` or `.tar.gz.age`.
+
+**Access:** `session` · **MCP:** none — Disaster recovery is a browser-session flow (`/recover`).
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `name` | query | string | yes | Archive file name (must end in `.tar.gz` or `.tar.gz.age`) |
+
+**Body:** raw `application/octet-stream` (required)
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/recovery/upload?name=<name>" \
+  -b "lb_session=$LB_SESSION" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @file.bin
+```
+
+**Responses**
+
+- **200** — `{ job }` (the ready archive; no-store)
+- **400** — Invalid name or empty/incomplete upload
+- **401** — Session required
+- **403** — Cross-site request blocked
+- **409** — Not a fresh install, or another transfer is running
+- **413** — Archive larger than announced
+- **415** — Content-Type must be application/octet-stream
+- **507** — Not enough free disk space on this host
 
 ## Backups
 
@@ -1418,6 +1506,32 @@ curl -sS -X DELETE "$LB_URL/api/backups/<id>" \
 - **401** — Missing or invalid credentials
 - **403** — Token permissions or step-up refused the request
 - **500** — Failed to delete backup configuration
+
+### `GET /api/backups/{id}/recovery-sheet` — Recovery sheet for an instance backup
+
+Browser session only. Plain-text download (`text/plain`, attachment) listing where the instance archive is stored, what is needed to recover (archive passphrase, storage keys, old app password), non-default environment settings and the recovery steps. Contains no secrets. Only for `lazybackup_instance` backups.
+
+**Access:** `session` · **MCP:** none — Plain-text operator checklist for the browser download button; use the backup config and docs instead.
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Backup config id |
+
+**Example**
+
+```bash
+curl -sS "$LB_URL/api/backups/<id>/recovery-sheet" \
+  -b "lb_session=$LB_SESSION"
+```
+
+**Responses**
+
+- **200** — Recovery sheet text as an attachment (`text/plain`)
+- **400** — Backup is not a LazyBackup instance backup
+- **401** — Session required
+- **404** — Backup configuration not found
 
 ### `GET /api/backups/{id}/retention-preview` — Preview retention keep/delete split
 

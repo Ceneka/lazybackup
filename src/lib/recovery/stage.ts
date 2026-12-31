@@ -13,6 +13,7 @@ import {
   syncDirectory,
   writeFileDurably,
   type PendingRestoreMarker,
+  type RecoveryArchiveSource,
 } from './apply-pending';
 
 const SIDECAR_SUFFIXES = ['-wal', '-shm'] as const;
@@ -42,23 +43,37 @@ export async function stageInstanceRestoreFromArchive(options: {
   workDir: string;
   fromPeerId: string;
   objectKey: string;
+  source?: RecoveryArchiveSource;
+  /** Defaults to the `.age` suffix of the archive path. */
+  encrypted?: boolean;
   now?: Date;
 }): Promise<PendingRestoreMarker> {
   await fs.mkdir(options.workDir, { recursive: true, mode: 0o700 });
   const work = await fs.mkdtemp(path.join(options.workDir, 'stage-'));
   try {
-    const tarPath = path.join(work, 'archive.tar.gz');
-    await decryptInstanceArchive(options.encryptedArchivePath, tarPath, options.passphrase);
+    const encrypted =
+      options.encrypted ?? options.encryptedArchivePath.toLowerCase().endsWith('.age');
+    let tarPath: string;
+    if (encrypted) {
+      tarPath = path.join(work, 'archive.tar.gz');
+      await decryptInstanceArchive(options.encryptedArchivePath, tarPath, options.passphrase);
+    } else {
+      tarPath = options.encryptedArchivePath;
+    }
     await assertSafeInstanceArchive(tarPath);
 
     const extractDir = path.join(work, 'extract');
     await extractInstanceArchive(tarPath, extractDir);
-    await fs.rm(tarPath, { force: true });
+    if (encrypted) {
+      await fs.rm(tarPath, { force: true });
+    }
 
     await readInstanceManifest(extractDir);
     const dataDb = path.join(extractDir, 'data.db');
     await fs.access(dataDb).catch(() => {
-      throw new RecoveryError('The archive does not contain a database.');
+      throw new RecoveryError(
+        'The archive does not contain a database. Download it again or choose another archive.'
+      );
     });
     await assertSqliteFile(dataDb);
 
@@ -83,6 +98,7 @@ export async function stageInstanceRestoreFromArchive(options: {
       stagedAt,
       fromPeerId: options.fromPeerId,
       objectKey: options.objectKey,
+      ...(options.source ? { source: options.source } : {}),
     };
     await syncDirectory(path.dirname(options.dbPath));
     await writeFileDurably(markerPath, JSON.stringify(marker, null, 2));
