@@ -98,6 +98,10 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 - **Wrong error when a database cannot be reached** — a restore said the
   connection was lost while committing. It now says that nothing was changed, and
   what to run when the user or the database is missing.
+- **Honest message for Hetzner Storage Box and rsync.net** — they give SSH
+  without a full shell, which LazyBackup cannot use directly yet. It now says so
+  and explains how to use them through a mounted folder, instead of asking you
+  to install rsync.
 - **Clearer encryption messages** when there is no encryption key yet.
 - **Database recipe** — picking a container replaced the server but kept the
   example user and database, so the first backup could save the empty
