@@ -175,7 +175,7 @@ export const connectionOperations: ApiOperation[] = [
     access: 'write',
     body: serverProbeDocsSchema,
     responses: {
-      200: { description: 'Capability probe result plus `authType`' },
+      200: { description: 'Capability probe result (`rsyncAvailable`, `scpAvailable`, `dockerAvailable`, `sqliteAvailable`, `restrictedShell`, `success`, `message`) plus `authType`' },
       400: { description: 'Missing required fields' },
       500: { description: 'Probe failed or not in Node.js runtime' },
     },
@@ -191,7 +191,7 @@ export const connectionOperations: ApiOperation[] = [
     access: 'read',
     params: { id: 'Server id' },
     responses: {
-      200: { description: 'Capability probe result plus `authType`' },
+      200: { description: 'Capability probe result (`rsyncAvailable`, `scpAvailable`, `dockerAvailable`, `sqliteAvailable`, `restrictedShell`, `success`, `message`) plus `authType`' },
       404: { description: 'Server not found' },
       500: { description: 'Probe failed or not in Node.js runtime' },
     },
@@ -207,7 +207,7 @@ export const connectionOperations: ApiOperation[] = [
     access: 'read',
     params: { id: 'Server id' },
     responses: {
-      200: { description: 'Capability probe result plus `authType`' },
+      200: { description: 'Capability probe result (`rsyncAvailable`, `scpAvailable`, `dockerAvailable`, `sqliteAvailable`, `restrictedShell`, `success`, `message`) plus `authType`' },
       404: { description: 'Server not found' },
       500: { description: 'Probe failed or not in Node.js runtime' },
     },

@@ -185,6 +185,7 @@ import {
   sshCliArgv,
 } from '@/lib/ssh/rsync';
 import { localRsyncOperand } from '@/lib/ssh/remote-operand';
+import { assertNotRestrictedShell } from '@/lib/ssh/restricted-shell';
 import { transferWarnings } from '@/lib/ssh/rsync-output';
 import { SSH_TRANSFER_LOG_LINE, pushFileOverSsh } from '@/lib/ssh/push-file';
 import { checkRemoteHasTar, pullTreeOverSsh, pushTreeOverSsh } from './ssh-tar-transfer';
@@ -736,7 +737,9 @@ export async function pullPathFromServer(options: {
   /** Abort the transfer (run cancelled). */
   signal?: AbortSignal;
 } & PathCopyMode): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' | 'ssh' }> {
-  const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
+  const { rsyncAvailable, scpAvailable, restrictedShell } =
+    await getBackupTransportCapabilities(options.ssh);
+  assertNotRestrictedShell(restrictedShell);
   const serverLabel = `source server ${
     options.server.name?.trim() || options.server.host
   }`;
@@ -891,7 +894,9 @@ async function pullServerDestinationArtifact(options: {
     }
 
     const localPath = path.join(tempDir, path.basename(options.artifactPath) || 'artifact');
-    const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(ssh);
+    const { rsyncAvailable, scpAvailable, restrictedShell } =
+      await getBackupTransportCapabilities(ssh);
+    assertNotRestrictedShell(restrictedShell);
     await pullFileFromRemote({
       remotePath: options.artifactPath,
       localPath,
@@ -967,7 +972,9 @@ export async function pushPathToServer(options: {
   /** Abort the transfer (run cancelled). */
   signal?: AbortSignal;
 } & PathCopyMode): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'ssh' }> {
-  const { rsyncAvailable } = await getBackupTransportCapabilities(options.ssh);
+  const { rsyncAvailable, restrictedShell } =
+    await getBackupTransportCapabilities(options.ssh);
+  assertNotRestrictedShell(restrictedShell);
   const serverLabel = `destination server ${
     options.server.name?.trim() || options.server.host
   }`;
@@ -1857,6 +1864,15 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       destinationServer: config.destinationServer,
     });
 
+    // Fail before pre-backup commands, guards and destination work when the
+    // SSH account has no real shell. The capability probe is cached on this
+    // session, so a healthy rsync server later reuses the same answer.
+    if (sourceKind === 'server' && config.server) {
+      sourceSsh ??= await connectToServer(normalizeServer(config.server), sshConnectOptions);
+      const { restrictedShell } = await getBackupTransportCapabilities(sourceSsh);
+      assertNotRestrictedShell(restrictedShell);
+    }
+
     const isPeerDestination = destinationKind === 'peer';
     // Instance archives are protected by their passphrase wrap; never age-vault encrypted.
     const enableEncryption =
@@ -1948,7 +1964,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let executePreBackupCommand: (command: string) => Promise<PreBackupCommandResult>;
 
       if (sourceKind === 'server' && config.server) {
-        sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
+        sourceSsh ??= await connectToServer(normalizeServer(config.server), sshConnectOptions);
         console.log(`Running pre-backup commands for ${config.name}`);
         const ssh = sourceSsh;
         executePreBackupCommand = async (command) => {
@@ -5644,7 +5660,8 @@ async function assertRemoteTreeRsyncMetadata(
   preserveMetadata: boolean
 ): Promise<void> {
   if (!preserveMetadata) return;
-  const { rsyncAvailable } = await getBackupTransportCapabilities(ssh);
+  const { rsyncAvailable, restrictedShell } = await getBackupTransportCapabilities(ssh);
+  assertNotRestrictedShell(restrictedShell);
   if (!rsyncAvailable) throw rsyncMetadataMissingRsyncError(label);
   await assertLocalRsyncMetadataSupport();
   await assertRemoteRsyncMetadataSupport(ssh, label);
@@ -7141,6 +7158,12 @@ async function restorePathBackupUnlocked(
           signal?.throwIfAborted();
           livePhase('restoring path');
           liveLog(`Restoring path to ${targetServer.name}:${serverTargetPath}…`);
+          let restoreRsyncAvailable = false;
+          if (singleFile) {
+            const caps = await getBackupTransportCapabilities(ssh);
+            assertNotRestrictedShell(caps.restrictedShell);
+            restoreRsyncAvailable = caps.rsyncAvailable;
+          }
           const push = singleFile
             ? await restoreSingleFileToServer({
                 ssh,
@@ -7150,7 +7173,7 @@ async function restorePathBackupUnlocked(
                 file: treePath,
                 target: serverTargetPath,
                 keyPath,
-                rsyncAvailable: (await getBackupTransportCapabilities(ssh)).rsyncAvailable,
+                rsyncAvailable: restoreRsyncAvailable,
                 signal,
                 preserveMetadata,
               })

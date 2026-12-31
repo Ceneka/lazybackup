@@ -9,6 +9,7 @@ import {
   writeTemporarySshIdentityFile,
   type Server,
 } from '@/lib/ssh';
+import { assertNotRestrictedShell } from '@/lib/ssh/restricted-shell';
 import type { SshSession } from '@/lib/ssh/session';
 import { sha256File } from '@/lib/peer/digest';
 
@@ -62,9 +63,9 @@ export async function materializeLocalArtifact(options: {
     const privateKey = await resolvePrivateKeyForServer(options.sourceServer);
     const { path: keyPath, cleanup } = await writeTemporarySshIdentityFile(privateKey);
     cleanupIdentity = cleanup;
-    const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(
-      options.sourceSsh
-    );
+    const { rsyncAvailable, scpAvailable, restrictedShell } =
+      await getBackupTransportCapabilities(options.sourceSsh);
+    assertNotRestrictedShell(restrictedShell);
     localPath = path.join(
       os.tmpdir(),
       `lazybackup-mat-${Date.now()}-${path.basename(options.archiveName)}`

@@ -22,6 +22,10 @@ let execStarted: Promise<void> = Promise.resolve();
 
 const fakeSsh = {
   execCommand: async (command: string, options?: { signal?: AbortSignal }) => {
+    // The run's early capability probe gets an immediate healthy answer.
+    if (command.includes('command -v rsync')) {
+      return { code: 0, signal: null, stdout: '/usr/bin/rsync\n', stderr: '' };
+    }
     execCalls.push({ command, signal: options?.signal });
     resolveExecStarted?.();
     return await new Promise<never>((_resolve, reject) => {

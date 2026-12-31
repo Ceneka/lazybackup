@@ -35,6 +35,7 @@ Common messages, taken from the run log:
 | `Docker volume "…" was not found on … Backups are not created for missing volumes.` | Check the volume name with `docker volume ls` on the source host, or that this host's Docker socket is mounted. |
 | `"…" uses password login. Backups that move files over SSH need key authentication — open the server in Connections and use "Switch to SSH key".` | Open the server in **Connections** and click **Switch to SSH key** (password auth still works for Test connection and listing). |
 | `SSH authentication failed for …` / `SSH connection to … was refused` / `timed out` / `Could not resolve SSH host …` | Wrong user, password or key; wrong port or host; the server is down or a firewall blocks it. Test the connection in Connections → Servers. |
+| `This server gives SSH access without a full shell (for example Hetzner Storage Box or rsync.net). …` | The account has no real shell, so it cannot be used as a Server yet. Mount it on a machine and use the mounted folder as a local path ([Storage Box and rsync.net](#hetzner-storage-box-and-rsyncnet)). |
 | `SSH host key mismatch for …` | The server's host key changed (reinstall or new machine). If the change is legitimate, remove that host's line from the known_hosts file next to `data.db` (`ssh_known_hosts`, or the path in `LAZYBACKUP_KNOWN_HOSTS`) and test again. |
 | `rsync is not available on …` / `git is not installed on this host` / `The Docker CLI is not installed in this environment` | Install the missing tool on that host. The official image already includes `rsync`, `ssh`, `git` and the Docker CLI. |
 | `Docker is not available on this host.` | The image has the Docker CLI but no socket. Mount `/var/run/docker.sock` (root-equivalent; see the warning on the backup form) or add this host as a Server over SSH and use that server instead. |
@@ -55,6 +56,57 @@ Failed restores have their own log: the restore dialog shows it live, and the
 run page lists every attempt under **Restores from this run**. A restore that
 cannot run here says whether the target was left unchanged or may be partially
 modified.
+
+## Hetzner Storage Box and rsync.net
+
+Hetzner Storage Box (SSH on port 23) and rsync.net offer SSH keys, rsync and
+SFTP, but **no full shell**: pipes, redirects and variables are rejected, and
+only a fixed list of commands is available. LazyBackup's Server endpoints run
+shell commands to probe rsync, create and list folders, land archives, keep
+versions and clean up, so they cannot back up to or restore from a Storage Box
+or rsync.net account directly yet. Test connection and Validate say so with the
+message above; it is not a missing rsync and not a wrong port. The same applies
+to encrypted folders, deduplicated storage and server sources. SMB or WebDAV
+shares with no SSH at all are not LazyBackup Server entries either.
+
+**Workaround: mount the storage on the LazyBackup host and use it as a local
+folder.** The steps below are the usual SSHFS setup; they were **not tested
+against a real Hetzner Storage Box or rsync.net account**.
+
+1. Mount it on the machine that runs LazyBackup (FUSE/`sshfs` is not in the
+   official image, so mount it on the host):
+
+   ```bash
+   mkdir -p /mnt/storagebox
+   sshfs -p 23 u123456@u123456.your-storagebox.de:/home /mnt/storagebox
+   # rsync.net: sshfs user@user.rsync.net: /mnt/storagebox
+   ```
+
+2. Pass the mount into the container as a volume (for example under
+   `BACKUP_STORAGE_PATH`), then use that path as a **local** destination or
+   source in LazyBackup (for example `/backups/storagebox/my-app`):
+
+   ```yaml
+   services:
+     lazybackup:
+       volumes:
+         - /mnt/storagebox:/backups/storagebox
+   ```
+
+   For a manual install outside the container, use a path under
+   `BACKUP_STORAGE_PATH` or set `ALLOW_ARBITRARY_LOCAL_PATHS=true`.
+
+3. An unmounted folder looks like an ordinary empty local folder: backups would
+   be written to the local disk instead of the storage. Add a pre-backup command
+   that refuses to run when the mount is missing:
+
+   ```bash
+   mountpoint -q /backups/storagebox || { echo "Storage Box is not mounted"; exit 1; }
+   ```
+
+The mount must be readable and writable by the LazyBackup container. Host mounts
+are not covered by LazyBackup's own Server tests: mount them first, then use
+**Validate** on the backup and run a small test backup.
 
 ## Lost password
 

@@ -28,11 +28,26 @@ const { db } = testDb;
 type FakeSession = { closed: boolean; id: number };
 const sessions: FakeSession[] = [];
 let connectError: string | null = null;
+const restrictedHosts = new Set<string>();
 const realSsh = { ...sshModule };
 mock.module('@/lib/ssh', () => ({
   ...realSsh,
-  connectToServer: async () => {
+  connectToServer: async (server?: { host?: string }) => {
     if (connectError) throw new Error(connectError);
+    if (server?.host && restrictedHosts.has(server.host)) {
+      const session = {
+        id: sessions.length,
+        closed: false,
+        async execCommand(command: string) {
+          return { code: 127, signal: null, stdout: '', stderr: `Command not found: ${command}` };
+        },
+        dispose() {
+          session.closed = true;
+        },
+      };
+      sessions.push(session);
+      return session;
+    }
     const session = {
       id: sessions.length,
       closed: false,
@@ -81,6 +96,7 @@ beforeEach(async () => {
   await fs.mkdir(source);
   sessions.length = 0;
   connectError = null;
+  restrictedHosts.clear();
   await db.delete(backupHistory);
   await db.delete(backupConfigs);
   await db.delete(servers);
@@ -278,6 +294,49 @@ describe('mirror deletes after versioning or dedup was switched off', () => {
       );
     }
     expect(seen).toEqual({ direct: rules, relay: rules });
+  });
+});
+
+describe('restricted SSH servers (no full shell)', () => {
+  async function addRestrictedServer(id: string, host: string) {
+    await db.insert(servers).values({
+      id,
+      name: id,
+      host,
+      port: 23,
+      username: 'u',
+      authType: 'key',
+    });
+    restrictedHosts.add(host);
+  }
+
+  test('stops a run before writing when the destination has no shell', async () => {
+    await fs.writeFile(path.join(source, 'a.txt'), 'hello');
+    await addRestrictedServer('storagebox', 'restricted-dest.test');
+    await saveConfig({
+      destinationKind: 'server',
+      destinationServerId: 'storagebox',
+      destinationPath: '/home/backups/site',
+      enableVersioning: true,
+    });
+    const failed = await run();
+    expect(failed.status).toBe('failed');
+    expect(failed.errorMessage).toContain('gives SSH access without a full shell');
+    expect(failed.errorMessage).toContain('Mount it on a machine');
+    expect(sessions.every((session) => session.closed)).toBe(true);
+  });
+
+  test('stops a run before reading when the source has no shell', async () => {
+    await addRestrictedServer('rsyncnet', 'restricted-src.test');
+    await saveConfig({
+      sourceKind: 'server',
+      serverId: 'rsyncnet',
+      sourcePath: '/home/data',
+    });
+    const failed = await run();
+    expect(failed.status).toBe('failed');
+    expect(failed.errorMessage).toContain('gives SSH access without a full shell');
+    expect(sessions.every((session) => session.closed)).toBe(true);
   });
 });
 

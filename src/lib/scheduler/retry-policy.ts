@@ -80,6 +80,8 @@ const NON_RETRYABLE_PATTERNS: RegExp[] = [
   /need key authentication/i,
   /needs an SSH key/i,
   /needs SSH key/i,
+  // SSH storage without a real shell (Storage Box, rsync.net).
+  /gives SSH access without a full shell/i,
   // Missing age key / forced encryption with no vault key.
   /create an encryption key first/i,
   /encryption is required for this backup/i,
