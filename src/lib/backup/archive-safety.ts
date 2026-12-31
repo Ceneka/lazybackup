@@ -10,7 +10,17 @@ export type TarMember = {
   type: string;
   name: string;
   linkTarget?: string;
+  /** Declared data size in bytes (0 when the header has none). */
+  size?: number;
 };
+
+/** The archive's declared contents exceed the caller's size budget. */
+export class TarContentLimitError extends Error {
+  constructor() {
+    super('Unsafe tar archive: content larger than allowed');
+    this.name = 'TarContentLimitError';
+  }
+}
 
 export function safeArchivePath(raw: string, label: string): string {
   // A backslash is an ordinary character in a POSIX file name.
@@ -45,13 +55,14 @@ function tarMemberType(type: Header['type']): string {
  */
 export async function readTarGzMembers(
   archivePath: string,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; maxTotalBytes?: number }
 ): Promise<TarMember[]> {
   const signal = options?.signal;
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const members: TarMember[] = [];
     let metadataBytes = 0;
+    let contentBytes = 0;
     let settled = false;
     const source = createReadStream(archivePath);
     const gunzip = createGunzip();
@@ -69,6 +80,7 @@ export async function readTarGzMembers(
       gunzip.destroy();
       parser.destroy();
       reject(error instanceof Error ? error : new Error(String(error)));
+
     };
     onAbort = () => {
       fail(signal?.reason ?? new Error('Aborted'));
@@ -80,19 +92,26 @@ export async function readTarGzMembers(
     parser.on('error', fail);
     parser.on('entry', (header, stream, next) => {
       if (settled) return;
+      const size = typeof header.size === 'number' && header.size > 0 ? header.size : 0;
       const member: TarMember = {
         type: tarMemberType(header.type),
         name: header.name,
         linkTarget: header.linkname ?? undefined,
+        size,
       };
       members.push(member);
       metadataBytes += Buffer.byteLength(member.name);
       if (member.linkTarget) metadataBytes += Buffer.byteLength(member.linkTarget);
+      contentBytes += size;
       if (
+        (options?.maxTotalBytes != null && contentBytes > options.maxTotalBytes) ||
         members.length > MAX_ARCHIVE_MEMBERS ||
         metadataBytes > MAX_MEMBER_METADATA_BYTES
       ) {
-        const error = new Error('Unsafe tar archive: member metadata limit exceeded');
+        const error =
+          options?.maxTotalBytes != null && contentBytes > options.maxTotalBytes
+            ? new TarContentLimitError()
+            : new Error('Unsafe tar archive: member metadata limit exceeded');
         stream.destroy(error);
         next(error);
         fail(error);
@@ -106,6 +125,9 @@ export async function readTarGzMembers(
       if (settled) return;
       settled = true;
       cleanup();
+      source.destroy();
+      gunzip.destroy();
+      parser.destroy();
       resolve(members);
     });
 

@@ -2,7 +2,12 @@ import { execFile } from 'child_process';
 import fs from 'fs/promises';
 import path from 'path';
 import { promisify } from 'util';
-import { readTarGzMembers, type TarMember } from '@/lib/backup/archive-safety';
+import { createClient } from '@libsql/client';
+import {
+  readTarGzMembers,
+  TarContentLimitError,
+  type TarMember,
+} from '@/lib/backup/archive-safety';
 import { decryptFileWithPassphrase } from '@/lib/crypto/age';
 import { RecoveryError } from './errors';
 
@@ -31,19 +36,36 @@ const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'utf8');
  * Reject archives that could write outside the extraction directory or carry
  * links. Listing happens before any extraction.
  */
-export async function assertSafeInstanceArchive(archivePath: string): Promise<string[]> {
+export type InstanceArchiveInspection = {
+  members: string[];
+  /** Sum of declared member data sizes; extraction + staging need twice this. */
+  totalBytes: number;
+};
+
+export async function inspectInstanceArchive(
+  archivePath: string,
+  options: { maxTotalBytes?: number } = {}
+): Promise<InstanceArchiveInspection> {
   // Read raw tar headers instead of `tar -t`: BusyBox tar (the Alpine image)
   // prints "../x" as "x", which would hide a traversal attempt from this check.
   let entries: TarMember[];
   try {
-    entries = await readTarGzMembers(archivePath);
-  } catch {
+    entries = await readTarGzMembers(archivePath, { maxTotalBytes: options.maxTotalBytes });
+  } catch (error) {
+    if (error instanceof TarContentLimitError) {
+      throw new RecoveryError(
+        'Not enough free disk space on this host to extract this archive. Free some space and try again.',
+        507
+      );
+    }
     throw new RecoveryError(
       'The file is damaged or not a readable .tar.gz archive. Download it again or choose another file.'
     );
   }
 
   const members: string[] = [];
+  const seen = new Set<string>();
+  let totalBytes = 0;
   for (const entry of entries) {
     const raw = entry.name;
     const type = entry.type;
@@ -68,9 +90,24 @@ export async function assertSafeInstanceArchive(archivePath: string): Promise<st
     if (!INSTANCE_ARCHIVE_MEMBERS.has(name)) {
       throw new RecoveryError(`Unexpected file in archive: ${name}`);
     }
+    if (seen.has(name)) {
+      throw new RecoveryError(
+        `The archive contains duplicate entries (${name}); refusing to extract.`
+      );
+    }
+    seen.add(name);
     members.push(name);
+    totalBytes += entry.size ?? 0;
   }
-  return members;
+  return { members, totalBytes };
+}
+
+export async function assertSafeInstanceArchive(archivePath: string): Promise<string[]> {
+  return (await inspectInstanceArchive(archivePath)).members;
+}
+
+function sqliteFileUrl(filePath: string): string {
+  return `file:${path.resolve(filePath).split('/').map(encodeURIComponent).join('/')}`;
 }
 
 /** Decrypt the passphrase-wrapped archive into `outPath` (owner-only). */
@@ -152,6 +189,33 @@ export async function assertSqliteFile(filePath: string): Promise<void> {
     }
   } finally {
     await handle.close();
+  }
+}
+
+/** Open the extracted database (and sidecars) and run SQLite integrity_check. */
+export async function assertSqliteIntegrity(filePath: string): Promise<void> {
+  let client: ReturnType<typeof createClient> | null = null;
+  try {
+    client = createClient({ url: sqliteFileUrl(filePath) });
+    const result = await client.execute('PRAGMA integrity_check');
+    const values = result.rows.map((row) => String(Object.values(row)[0] ?? ''));
+    if (values.length === 0 || values[0]?.toLowerCase() !== 'ok') {
+      const detail = values.slice(0, 3).join('; ') || 'integrity check failed';
+      throw new RecoveryError(
+        `The database inside the archive is damaged (${detail}). Download it again or choose another archive.`
+      );
+    }
+  } catch (error) {
+    if (error instanceof RecoveryError) throw error;
+    throw new RecoveryError(
+      'The database inside the archive is damaged or not a valid LazyBackup database. Download it again or choose another archive.'
+    );
+  } finally {
+    try {
+      client?.close();
+    } catch {
+      // ignore close errors on a damaged file
+    }
   }
 }
 

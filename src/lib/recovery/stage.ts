@@ -1,11 +1,13 @@
 import fs from 'fs/promises';
 import path from 'path';
+import { diskSpaceInfo, type DiskStatfsFn } from '@/lib/maintenance/disk-space';
 import { RecoveryError } from './errors';
 import {
-  assertSafeInstanceArchive,
   assertSqliteFile,
+  assertSqliteIntegrity,
   decryptInstanceArchive,
   extractInstanceArchive,
+  inspectInstanceArchive,
   readInstanceManifest,
 } from './archive';
 import {
@@ -17,6 +19,8 @@ import {
 } from './apply-pending';
 
 const SIDECAR_SUFFIXES = ['-wal', '-shm'] as const;
+/** Room for recovery-tmp scratch while the archive is extracted and staged. */
+const STAGE_SPACE_HEADROOM_BYTES = 1024 * 1024;
 
 /** Owner-only copy, on disk before the marker that commits the stage. */
 async function copyDurably(from: string, to: string): Promise<void> {
@@ -47,6 +51,8 @@ export async function stageInstanceRestoreFromArchive(options: {
   /** Defaults to the `.age` suffix of the archive path. */
   encrypted?: boolean;
   now?: Date;
+  /** Test seam for the free-space check before extraction. */
+  statfn?: DiskStatfsFn;
 }): Promise<PendingRestoreMarker> {
   await fs.mkdir(options.workDir, { recursive: true, mode: 0o700 });
   const work = await fs.mkdtemp(path.join(options.workDir, 'stage-'));
@@ -60,7 +66,11 @@ export async function stageInstanceRestoreFromArchive(options: {
     } else {
       tarPath = options.encryptedArchivePath;
     }
-    await assertSafeInstanceArchive(tarPath);
+    const space = await diskSpaceInfo(work, options.statfn);
+    const maxTotalBytes = space
+      ? Math.max(0, Math.floor((space.freeBytes - STAGE_SPACE_HEADROOM_BYTES) / 2))
+      : undefined;
+    await inspectInstanceArchive(tarPath, { maxTotalBytes });
 
     const extractDir = path.join(work, 'extract');
     await extractInstanceArchive(tarPath, extractDir);
@@ -76,6 +86,11 @@ export async function stageInstanceRestoreFromArchive(options: {
       );
     });
     await assertSqliteFile(dataDb);
+    await fs.chmod(dataDb, 0o600).catch(() => undefined);
+    for (const suffix of SIDECAR_SUFFIXES) {
+      await fs.chmod(path.join(extractDir, `data.db${suffix}`), 0o600).catch(() => undefined);
+    }
+    await assertSqliteIntegrity(dataDb);
 
     const { marker: markerPath, pending } = pendingRestorePaths(options.dbPath);
 
