@@ -13,7 +13,8 @@ Versioned destinations: versionRetentionMode=count keeps the newest versionsToKe
 SSH key required on every server endpoint used in a transfer.
 preserveMetadata=true (default false) adds rsync -H -A -X -S --numeric-ids on plain path backups between local/SSH server endpoints (hard links, ACLs, xattrs, sparse files, numeric ids); rejected with enableDedup, enableEncryption, S3/Bro destinations or non-path backups; linked copies inherit their parent's value.
 A path, docker_volume or database run whose source has no files/tables fails without touching the destination when an earlier successful run of the same source had some (usually an unmounted disk or an empty database). Fix the source first; set allowEmptySource=true (default false) only when the user confirms the source is meant to be empty.
-includePaths (sourceType=path on local/server only, newline-separated relative paths, literal names, max 200) copies only those files/folders under the source; absolute paths inside sourcePath are stored relative; excludePatterns still apply inside them. Missing paths fail the run before the destination is touched (allowEmptySource only warns). Not supported for S3 sources; linked copies ignore it.`
+includePaths (sourceType=path on local/server only, newline-separated relative paths, literal names, max 200) copies only those files/folders under the source; absolute paths inside sourcePath are stored relative; excludePatterns still apply inside them. Missing paths fail the run before the destination is touched (allowEmptySource only warns). Not supported for S3 sources; linked copies ignore it.
+successPingUrl (nullable) is an extra success ping URL sent as well as the global success ping; same URL/tag rules as the global one.`
 
 const DISCOVER_FIRST = `Never invent server names, volume names, container names, or IDs.
 Always resolve with find_server / list_servers / list_docker_volumes / list_docker_containers first.
@@ -353,6 +354,17 @@ export function registerLazyBackupTools(
       inputSchema: z.object({}),
     },
     async () => ops.getSettingsOp(c)
+  )
+
+  server.registerTool(
+    'get_notification_channels',
+    {
+      title: 'Get notification channels',
+      description:
+        'List extra notification channels (webhook and email). Email passwords are never returned (`hasPassword` instead).',
+      inputSchema: z.object({}),
+    },
+    async () => ops.getNotificationChannelsOp(c)
   )
 
   server.registerTool(

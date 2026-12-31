@@ -13,7 +13,7 @@ import {
 } from '@/lib/backup/chunk-gc-skips'
 import { isBackupOverdue } from '@/lib/cron/overdue'
 import { db } from '@/lib/db'
-import { backupHistory, restoreRuns, settings, verifyRuns } from '@/lib/db/schema'
+import { backupHistory, notificationChannels, restoreRuns, settings, verifyRuns } from '@/lib/db/schema'
 import { gatherDiskSpaceSnapshot } from '@/lib/maintenance/disk-space'
 import {
   dedupVerifySchedulingEnabled,
@@ -21,6 +21,8 @@ import {
 } from '@/lib/maintenance/verify-settings'
 import { FAILURE_WEBHOOK_URL_KEY } from '@/lib/notify/failure-webhook'
 import { SUCCESS_PING_URL_KEY } from '@/lib/notify/success-ping'
+import { parseChannelEvents } from '@/lib/notify/channels'
+import { FAILURE_EVENT_TYPES } from '@/lib/notify/events'
 import { getQueuedRuns } from '@/lib/scheduler/run-queue-service'
 import type { QueuedRunSnapshot } from '@/lib/scheduler/run-queue'
 import { getAppTimezone } from '@/lib/settings/timezone'
@@ -243,6 +245,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     latestRestoreTestRows,
     timeZone,
     verifyIntervals,
+    enabledChannels,
   ] = await Promise.all([
     getPasswordHash(),
     countPasskeys(),
@@ -365,14 +368,22 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     })(),
     getAppTimezone(),
     readDedupVerifyIntervals(db),
+    db
+      .select({ events: notificationChannels.events })
+      .from(notificationChannels)
+      .where(eq(notificationChannels.enabled, true)),
   ])
 
   const notificationValues = new Map(
     notificationRows.map((row) => [row.key, row.value?.trim() ?? ''])
   )
-  const failureWebhookConfigured = Boolean(
-    notificationValues.get(FAILURE_WEBHOOK_URL_KEY)
+  const failureChannelConfigured = enabledChannels.some((row) =>
+    parseChannelEvents(row.events).some((event) =>
+      (FAILURE_EVENT_TYPES as readonly string[]).includes(event)
+    )
   )
+  const failureWebhookConfigured =
+    Boolean(notificationValues.get(FAILURE_WEBHOOK_URL_KEY)) || failureChannelConfigured
   const successPingConfigured = Boolean(
     notificationValues.get(SUCCESS_PING_URL_KEY)
   )

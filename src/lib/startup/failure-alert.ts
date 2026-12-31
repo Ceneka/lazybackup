@@ -23,6 +23,11 @@ type AlertOptions = {
     config: FailureWebhookConfig,
     payload: BackupFailedPayload
   ) => Promise<{ ok: boolean; error?: string }>;
+  /** Test seam for the channel-aware dispatcher. */
+  dispatch?: (
+    payload: BackupFailedPayload,
+    options?: { outbox?: boolean }
+  ) => Promise<{ ok: boolean; configured?: boolean; error?: string }>;
   now?: Date;
   retryDelaysMs?: number[];
 };
@@ -57,8 +62,34 @@ export async function alertStartupFailure(
 ): Promise<boolean> {
   const message = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
   const now = options.now ?? new Date();
-  const webhook = await (options.loadWebhook ?? loadFailureWebhookConfig)();
-  if (!webhook) return false;
+  const legacy = Boolean(options.loadWebhook || options.send);
+  const payload = buildStartupFailedPayload({ version: APP_VERSION, error: message, endedAt: now });
+  const send = options.send ?? ((config, data) => postFailureWebhook(config, data));
+  const delays = options.retryDelaysMs ?? RETRY_DELAYS_MS;
+
+  if (legacy) {
+    const webhook = await (options.loadWebhook ?? loadFailureWebhookConfig)();
+    if (!webhook) return false;
+    const { db, settings, eq } = await open(options.database);
+    const [row] = await db
+      .select({ value: settings.value })
+      .from(settings)
+      .where(eq(settings.key, STARTUP_ALERT_KEY));
+    if (alreadySent(row?.value, message, now)) return false;
+
+    for (let attempt = 0; ; attempt += 1) {
+      const result = await send(webhook, payload);
+      if (result.ok) break;
+      const delay = delays[attempt];
+      console.error(`Startup failure webhook failed: ${result.error ?? 'unknown error'}`);
+      if (delay === undefined) return false;
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, delay).unref?.();
+      });
+    }
+    await markSent(options.database, message, now);
+    return true;
+  }
 
   const { db, settings, eq } = await open(options.database);
   const [row] = await db
@@ -67,11 +98,16 @@ export async function alertStartupFailure(
     .where(eq(settings.key, STARTUP_ALERT_KEY));
   if (alreadySent(row?.value, message, now)) return false;
 
-  const payload = buildStartupFailedPayload({ version: APP_VERSION, error: message, endedAt: now });
-  const send = options.send ?? ((config, data) => postFailureWebhook(config, data));
-  const delays = options.retryDelaysMs ?? RETRY_DELAYS_MS;
+  const dispatch =
+    options.dispatch ??
+    (async (data: BackupFailedPayload, dispatchOptions?: { outbox?: boolean }) => {
+      const { dispatchNotificationEvent } = await import('@/lib/notify/dispatcher');
+      return dispatchNotificationEvent(data, { outbox: dispatchOptions?.outbox === true });
+    });
+
   for (let attempt = 0; ; attempt += 1) {
-    const result = await send(webhook, payload);
+    const result = await dispatch(payload, { outbox: false });
+    if (!result.configured) return false;
     if (result.ok) break;
     const delay = delays[attempt];
     console.error(`Startup failure webhook failed: ${result.error ?? 'unknown error'}`);
@@ -80,7 +116,12 @@ export async function alertStartupFailure(
       setTimeout(resolve, delay).unref?.();
     });
   }
+  await markSent(options.database, message, now);
+  return true;
+}
 
+async function markSent(database: RuntimeDb | undefined, message: string, now: Date) {
+  const { db, settings } = await open(database);
   const value = JSON.stringify({ version: APP_VERSION, error: message, sentAt: now.toISOString() });
   // A full disk may be what broke startup: the alert went out either way.
   await db
@@ -88,7 +129,6 @@ export async function alertStartupFailure(
     .values({ id: STARTUP_ALERT_KEY, key: STARTUP_ALERT_KEY, value })
     .onConflictDoUpdate({ target: settings.key, set: { value, updatedAt: now } })
     .catch(() => {});
-  return true;
 }
 
 export async function clearStartupFailureAlert(database?: RuntimeDb): Promise<void> {

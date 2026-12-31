@@ -58,6 +58,8 @@ export const BACKUP_FIELD_DOCS = {
   restoreTestIntervalDays: 'Days between automatic restore tests; null or 0 is off',
   restoreTestImage:
     'Docker image for database restore tests; null picks one. Tokens need `remote_exec`',
+  successPingUrl:
+    'Optional extra success ping URL for this backup (same URL and tag rules as the global success ping); sent as well as the global one. Null/empty means none',
   enableVersioning:
     'Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted',
   versionsToKeep:

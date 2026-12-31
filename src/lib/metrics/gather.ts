@@ -16,6 +16,7 @@ type HistoryRow = {
   startTime: Date
   endTime: Date | null
   totalSize: number | null
+  hasWarnings: boolean | null
 }
 
 function latestByStart(rows: readonly HistoryRow[]): HistoryRow | null {
@@ -76,6 +77,7 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
             startTime: backupHistory.startTime,
             endTime: backupHistory.endTime,
             totalSize: backupHistory.totalSize,
+            hasWarnings: backupHistory.hasWarnings,
             rank: sql<number>`row_number() over (
               partition by ${backupHistory.configId}, ${backupHistory.status}
               order by ${backupHistory.startTime} desc
@@ -91,6 +93,7 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
           startTime: ranked.startTime,
           endTime: ranked.endTime,
           totalSize: ranked.totalSize,
+          hasWarnings: ranked.hasWarnings,
         })
         .from(ranked)
         .where(eq(ranked.rank, 1))
@@ -230,6 +233,7 @@ export async function gatherMetrics(): Promise<MetricsSnapshot> {
         ? secondsBetween(latestFinished.startTime, latestFinished.endTime)
         : null,
       lastSizeBytes: latestFinished?.totalSize ?? null,
+      lastRunWarnings: latestFinished ? Boolean(latestFinished.hasWarnings) : null,
       runsSuccess: counts.success,
       runsFailed: counts.failed,
     }

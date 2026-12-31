@@ -16,6 +16,13 @@ import {
 } from '@/lib/notify/failure-webhook';
 import { OVERDUE_ALERTS_ENABLED_KEY } from '@/lib/notify/overdue-alert';
 import {
+  FAILURE_WEBHOOK_WARNINGS_KEY,
+  INSTANCE_NAME_SETTING_KEY,
+  PUBLIC_URL_SETTING_KEY,
+  validateInstanceName,
+  validatePublicUrlSetting,
+} from '@/lib/notify/settings';
+import {
   SUCCESS_PING_METHOD_KEY,
   SUCCESS_PING_URL_KEY,
 } from '@/lib/notify/success-ping';
@@ -64,7 +71,8 @@ function validateSettingValue(key: string, value: string | undefined): string | 
 
   if (
     key === RUN_MISSED_BACKUPS_SETTING_KEY ||
-    key === OVERDUE_ALERTS_ENABLED_KEY
+    key === OVERDUE_ALERTS_ENABLED_KEY ||
+    key === FAILURE_WEBHOOK_WARNINGS_KEY
   ) {
     const normalized = value.trim().toLowerCase();
     return normalized === 'true' || normalized === 'false'
@@ -85,6 +93,14 @@ function validateSettingValue(key: string, value: string | undefined): string | 
 
   if (key === SCHEDULED_RUN_RETRIES_SETTING_KEY) {
     return validateScheduledRunRetries(value);
+  }
+
+  if (key === PUBLIC_URL_SETTING_KEY) {
+    return validatePublicUrlSetting(value);
+  }
+
+  if (key === INSTANCE_NAME_SETTING_KEY) {
+    return validateInstanceName(value);
   }
 
   if (WEBHOOK_URL_KEYS.has(key)) {

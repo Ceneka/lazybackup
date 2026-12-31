@@ -26,6 +26,7 @@ import {
   parseIncludePaths,
 } from './include-paths';
 import { z } from 'zod';
+import { validateHttpUrl } from '@/lib/net/url-guard';
 
 /** Database name: alphanumeric start, then alnum / _ $ - */
 export const DB_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_$-]*$/;
@@ -158,6 +159,31 @@ const backupConfigFields = {
         .nullable()
     )
     .optional(),
+  /** Optional extra success ping URL for this backup (same rules as the global one). */
+  successPingUrl: z
+    .preprocess(
+      (v) =>
+        typeof v === 'string' && v.trim() === ''
+          ? null
+          : typeof v === 'string'
+            ? v.trim()
+            : v,
+      z
+        .string()
+        .max(2048)
+        .refine(
+          (value) =>
+            validateHttpUrl(value.replace(/\{\{\s*[a-zA-Z0-9_]+\s*\}\}/g, 'x'), {
+              allowPrivate: true,
+              allowCgnat: true,
+              allowHttp: true,
+              label: 'Success ping URL',
+            }).ok,
+          { message: 'Invalid success ping URL' }
+        )
+        .nullable()
+    )
+    .optional(),
   enableVersioning: z.boolean(),
   versionsToKeep: z.coerce.number().min(1).max(100).nullable().optional(),
   /** 'count' keeps the newest N; 'gfs' keeps newest per day/week/month. */
@@ -261,6 +287,7 @@ const backupConfigObjectSchema = z.object(describeFields({
   runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
   restoreTestIntervalDays: backupConfigFields.restoreTestIntervalDays.default(null),
   restoreTestImage: backupConfigFields.restoreTestImage.default(null),
+  successPingUrl: backupConfigFields.successPingUrl.default(null),
   ...retentionPolicyFields,
   // Omitted → resolved in the transform (see defaultEnableVersioning). The
   // preview schema keeps its stored-value defaults in retentionPolicyFields.

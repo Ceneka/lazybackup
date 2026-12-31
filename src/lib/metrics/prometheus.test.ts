@@ -293,3 +293,67 @@ describe('renderPrometheusMetrics', () => {
     }
   })
 })
+
+describe('lazybackup_backup_last_run_warnings', () => {
+  test('renders 1 for a last run with warnings, 0 without, and omits unknown', async () => {
+    const { renderPrometheusMetrics } = await import('./prometheus')
+    const { gatherMetrics } = await import('./gather')
+    expect(typeof gatherMetrics).toBe('function')
+    const text = renderPrometheusMetrics({
+      version: '0.12.0',
+      backups: [
+        {
+          id: 'b1',
+          name: 'Warned',
+          enabled: true,
+          overdue: false,
+          running: false,
+          lastRunAtMs: 1000,
+          lastRunSuccess: true,
+          lastSuccessAtMs: 1000,
+          lastDurationSeconds: 1,
+          lastSizeBytes: 1,
+          lastRunWarnings: true,
+          runsSuccess: 1,
+          runsFailed: 0,
+        },
+        {
+          id: 'b2',
+          name: 'Clean',
+          enabled: true,
+          overdue: false,
+          running: false,
+          lastRunAtMs: 1000,
+          lastRunSuccess: true,
+          lastSuccessAtMs: 1000,
+          lastDurationSeconds: 1,
+          lastSizeBytes: 1,
+          lastRunWarnings: false,
+          runsSuccess: 1,
+          runsFailed: 0,
+        },
+        {
+          id: 'b3',
+          name: 'Never',
+          enabled: true,
+          overdue: false,
+          running: false,
+          lastRunAtMs: null,
+          lastRunSuccess: null,
+          lastSuccessAtMs: null,
+          lastDurationSeconds: null,
+          lastSizeBytes: null,
+          lastRunWarnings: null,
+          runsSuccess: 0,
+          runsFailed: 0,
+        },
+      ],
+      queuedRuns: 0,
+      storageBytes: null,
+      lastRestoreSuccessAtMs: null,
+    })
+    expect(text).toContain('lazybackup_backup_last_run_warnings{backup_id="b1",backup_name="Warned"} 1')
+    expect(text).toContain('lazybackup_backup_last_run_warnings{backup_id="b2",backup_name="Clean"} 0')
+    expect(text).not.toContain('lazybackup_backup_last_run_warnings{backup_id="b3"')
+  })
+})

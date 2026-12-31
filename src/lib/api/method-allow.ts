@@ -84,6 +84,8 @@ export const API_METHOD_ALLOW: Record<string, readonly string[]> = {
   '/api/servers': ['GET', 'HEAD', 'POST'],
   '/api/servers/test': ['POST'],
   '/api/settings': ['GET', 'HEAD', 'POST', 'DELETE'],
+  '/api/settings/channels': ['GET', 'HEAD', 'POST'],
+  '/api/settings/channels/test': ['POST'],
   '/api/settings/export': ['GET', 'HEAD'],
   '/api/settings/maintenance': ['POST'],
   '/api/settings/success-ping-test': ['POST'],

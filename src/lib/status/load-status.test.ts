@@ -152,6 +152,7 @@ beforeEach(async () => {
     schema.ageKeys,
     schema.ageRecoveryRecipients,
     schema.apiTokens,
+    schema.notificationChannels,
   ]) {
     await testDb.delete(table)
   }
@@ -383,5 +384,38 @@ describe('loadOperatorStatus', () => {
       withWebhook.checks.find((check) => check.id === 'webhook-ok')?.severity
     ).toBe('ok')
     expect(withWebhook.checks.some((check) => check.id === 'webhook-missing')).toBe(false)
+  })
+
+  test('an enabled channel subscribed to a failure event counts as failure alerts', async () => {
+    await addConfig('chan-parent', 'Channel parent')
+    await testDb.insert(schema.notificationChannels).values({
+      id: 'ch1',
+      name: 'Ops email',
+      type: 'email',
+      enabled: true,
+      config: '{}',
+      events: JSON.stringify(['backup.failed']),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    })
+    const payload = await loadOperatorStatus()
+    expect(payload.notifications.failureWebhookConfigured).toBe(true)
+    expect(payload.checks.find((check) => check.id === 'webhook-ok')).toBeTruthy()
+    expect(payload.checks.some((check) => check.id === 'webhook-missing')).toBe(false)
+
+    // A channel subscribed only to backup.warning is not a failure alert target.
+    await testDb.delete(schema.notificationChannels)
+    await testDb.insert(schema.notificationChannels).values({
+      id: 'ch2',
+      name: 'Warnings only',
+      type: 'email',
+      enabled: true,
+      config: '{}',
+      events: JSON.stringify(['backup.warning']),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    })
+    const warnOnly = await loadOperatorStatus()
+    expect(warnOnly.notifications.failureWebhookConfigured).toBe(false)
   })
 })

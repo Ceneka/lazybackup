@@ -163,6 +163,8 @@ export const backupConfigs = sqliteTable('backup_configs', {
   restoreTestIntervalDays: integer('restore_test_interval_days'),
   /** Optional Docker image used for restore-test database containers. */
   restoreTestImage: text('restore_test_image'),
+  /** Optional extra success ping URL for this backup (same rules as the global one). */
+  successPingUrl: text('success_ping_url'),
   enableVersioning: integer('enable_versioning', { mode: 'boolean' }).notNull().default(false),
   versionsToKeep: integer('versions_to_keep').default(5),
   /**
@@ -313,6 +315,24 @@ export const alertOutbox = sqliteTable('alert_outbox', {
   lastError: text('last_error'),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
   nextAttemptAt: integer('next_attempt_at', { mode: 'timestamp' }).notNull(),
+});
+
+/**
+ * Extra notification targets beyond the main failure webhook. `config` is JSON
+ * (webhook URL/headers/body or SMTP settings; email password inside it is
+ * never returned) and `events` is a JSON array of subscribed event names.
+ */
+export const notificationChannels = sqliteTable('notification_channels', {
+  id: text('id').primaryKey().notNull(),
+  name: text('name').notNull(),
+  type: text('type', { enum: ['webhook', 'email'] }).notNull(),
+  enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+  config: text('config').notNull(),
+  events: text('events').notNull(),
+  lastError: text('last_error'),
+  lastSentAt: integer('last_sent_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });
 
 /**

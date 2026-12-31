@@ -112,7 +112,7 @@ export function FailureWebhookSettings({ settings }: Props) {
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">
         Use <code className="text-xs">{"{{tags}}"}</code> in the URL, headers, or body.
-        Empty URL disables notifications. Changes are not saved until you click{" "}
+        Empty URL disables this webhook (channels still send). Changes are not saved until you click{" "}
         <strong>Save webhook settings</strong>.
       </p>
 

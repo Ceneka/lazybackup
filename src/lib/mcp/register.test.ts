@@ -39,6 +39,7 @@ const READ_TOOLS = [
   'get_storage',
   'get_backup_storage',
   'get_settings',
+  'get_notification_channels',
   'get_backup_schema',
   'list_servers',
   'list_s3_profiles',

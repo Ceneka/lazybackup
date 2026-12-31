@@ -25,6 +25,12 @@ mock.module('@/lib/notify/success-ping', () => ({
   ...realNotify,
   postSuccessPing: async (config: { url: string }) => {
     outbound.push({ url: config.url })
+    if (config.url.includes('fail.example.com')) {
+      return {
+        ok: false,
+        error: `Success ping responded with HTTP 503 for ${config.url}`,
+      }
+    }
     return { ok: true }
   },
 }))
@@ -80,5 +86,22 @@ describe('POST /api/settings/success-ping-test body validation', () => {
 
     expect(response.status).toBe(200)
     expect(outbound).toEqual([{ url: STORED_PING_URL }])
+  })
+})
+
+describe('POST /api/settings/success-ping-test real failure reason', () => {
+  test('returns the scrubbed upstream reason instead of a generic 502', async () => {
+    const response = await POST(
+      request(
+        JSON.stringify({
+          url: 'https://fail.example.com/hook?token=secret-token',
+          method: 'GET',
+        })
+      )
+    )
+    expect(response.status).toBe(502)
+    const body = (await response.json()) as { error: string }
+    expect(body.error).toContain('HTTP 503')
+    expect(body.error).not.toContain('secret-token')
   })
 })

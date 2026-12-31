@@ -80,6 +80,7 @@ This table is generated from the code. The REST equivalent of each tool is in th
 | `get_git_repo` | read | Get one Git repository by id with backups using it. |
 | `get_history` | read | Get one history entry with its log. |
 | `get_history_stats` | read | Backup history counts, success rate, average size, latest successful run and optional 10-run chart data (same payload as GET /api/history/stats). |
+| `get_notification_channels` | read | List extra notification channels (webhook and email). |
 | `get_restore` | read | Get one restore attempt including its log. |
 | `get_s3_profile` | read | Get one S3 storage profile by id (secrets redacted, access key masked) with backups using it. |
 | `get_settings` | read | Get instance settings as key/value pairs. |

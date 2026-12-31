@@ -804,6 +804,7 @@ export function backupToFormData(backup: Backup): BackupFormData {
         ? String(backup.restoreTestIntervalDays)
         : "",
     restoreTestImage: backup.restoreTestImage || "",
+    successPingUrl: backup.successPingUrl || "",
     // Peer destinations must keep old runs restorable: versioning is forced on.
     enableVersioning: Boolean(backup.enableVersioning) || backup.destinationKind === "peer",
     versionsToKeep: backup.versionsToKeep ?? 5,
@@ -1422,6 +1423,8 @@ export function BackupConfigForm({
         return "restoreTestIntervalDays"
       case "restoreTestImage":
         return "restoreTestImage"
+      case "successPingUrl":
+        return "successPingUrl"
       default:
         return null
     }
@@ -1468,6 +1471,7 @@ export function BackupConfigForm({
       runTimeoutMinutes: "Run time limit",
       restoreTestIntervalDays: "Restore test interval",
       restoreTestImage: "Restore test image",
+      successPingUrl: "Success ping URL",
       versionRetentionMode: "Version retention",
       gfsKeepDaily: "Daily versions",
       gfsKeepWeekly: "Weekly versions",
@@ -3503,6 +3507,28 @@ export function BackupConfigForm({
             retrying until SSH keepalives give up (about 3 minutes of silence).
           </p>
         </div>
+
+        <div className="space-y-1.5 sm:col-span-2">
+          <label htmlFor="successPingUrl" className={labelClass}>
+            Success ping URL <span className="font-normal text-muted-foreground">(optional)</span>
+          </label>
+          <input
+            id="successPingUrl"
+            type="text"
+            className={inputClass}
+            placeholder="https://hc-ping.com/your-uuid"
+            value={formData.successPingUrl}
+            onChange={(e) => updateField("successPingUrl", e.target.value)}
+            spellCheck={false}
+            autoCapitalize="off"
+            aria-invalid={Boolean(fieldError("successPingUrl"))}
+          />
+          <FieldError message={fieldError("successPingUrl")} />
+          <p className="text-xs text-muted-foreground">
+            Optional extra ping sent after this backup succeeds, as well as the global
+            success ping. Uses GET with tags. Leave empty for none.
+          </p>
+        </div>
         </div>
       </FormSection>
 
@@ -3611,6 +3637,7 @@ export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
         ? String(parent.restoreTestIntervalDays)
         : "",
     restoreTestImage: parent.restoreTestImage || "",
+    successPingUrl: parent.successPingUrl || "",
     enableVersioning: Boolean(parent.enableVersioning),
     versionsToKeep: parent.versionsToKeep ?? 5,
     versionRetentionMode: parent.versionRetentionMode === "gfs" ? "gfs" : "count",
@@ -3663,6 +3690,7 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     runTimeoutMinutes: "",
     restoreTestIntervalDays: "",
     restoreTestImage: "",
+    successPingUrl: "",
     enableVersioning: defaultEnableVersioning({ destinationKind }),
     versionsToKeep: 7,
     versionRetentionMode: "count",
