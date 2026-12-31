@@ -12,6 +12,7 @@ import {
   startBackupSchema,
   verifyBodySchema,
 } from '@/lib/backup/request-schemas'
+import { storedRunsImportSchema } from '@/lib/backup/stored-runs/types'
 
 const retentionPreviewQuery = {
   enableVersioning: {
@@ -287,6 +288,51 @@ export const backupOperations: ApiOperation[] = [
       503: { description: 'Not in Node.js runtime' },
     },
     mcp: { tool: 'preview_retention' },
+  },
+  {
+    method: 'GET',
+    path: '/api/backups/{id}/stored-runs',
+    tag: 'Backups',
+    summary: 'Find backups in storage without a history row',
+    description:
+      'Read-only: scan only this backup\'s destination (local, SSH key or S3; not Bro Space or linked copies) and list backups that have no history row yet: archives with a final name, valid dedup manifests, S3 trees with `.lazybackup-tree-v1`, and plain local/SSH tree versions (marked as possibly incomplete). Foreign entries of other configs and names already used by history are skipped. Allowed for `read_only` tokens.',
+    access: 'read',
+    params: { id: 'Backup config id' },
+    responses: {
+      200: {
+        description:
+          '`{ items: [{ id, kind, name, versionName, artifactPath, createdAt, fromVersionName, complete, encrypted, fileCount, totalSize }], warnings }`, newest first',
+      },
+      400: { description: 'Unsupported config (peer destination, linked copy, password-only server)' },
+      404: { description: 'Backup configuration not found' },
+      500: { description: 'Failed to scan stored backups' },
+      503: { description: 'Not in Node.js runtime' },
+    },
+    mcp: { tool: 'scan_stored_runs' },
+  },
+  {
+    method: 'POST',
+    path: '/api/backups/{id}/stored-runs/import',
+    tag: 'Backups',
+    summary: 'Import backups found in storage',
+    description:
+      'Import the selected backups found by `GET /api/backups/{id}/stored-runs` as successful history rows. Each row gets the current config snapshot with the stored file\'s own encryption and dedup format and a log line `Imported from storage on <date>`. Requires `confirm: true`; refuses while a backup, restore or repair of this config is active (409). Repeating it is safe: imported names are skipped.',
+    access: 'write',
+    params: { id: 'Backup config id' },
+    body: storedRunsImportSchema,
+    example: { confirm: true, ids: ['<candidate id>'] },
+    responses: {
+      200: {
+        description: '`{ imported: [{ id, historyId, artifactPath, createdAt }], skipped: [{ id, reason }] }`',
+      },
+      400: { description: 'Validation error or unsupported config' },
+      403: { description: 'Token is `read_only`' },
+      404: { description: 'Backup configuration not found' },
+      409: { description: 'A backup, restore or repair of this config is active' },
+      500: { description: 'Failed to import stored backups' },
+      503: { description: 'Not in Node.js runtime' },
+    },
+    mcp: { tool: 'import_stored_runs' },
   },
   {
     method: 'GET',

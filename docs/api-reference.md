@@ -69,6 +69,8 @@ Curl examples assume `export LB_URL=http://localhost:3000` plus `LB_TOKEN` (API 
 | `GET` | `/api/backups/{id}/retention-preview` | read | `preview_retention` |
 | `POST` | `/api/backups/{id}/run` | write | `run_backup` |
 | `GET` | `/api/backups/{id}/storage` | read | `get_backup_storage` |
+| `GET` | `/api/backups/{id}/stored-runs` | read | `scan_stored_runs` |
+| `POST` | `/api/backups/{id}/stored-runs/import` | write | `import_stored_runs` |
 | `POST` | `/api/backups/{id}/toggle` | write | `toggle_backup` |
 | `POST` | `/api/backups/{id}/validate` | read | `validate_backup` |
 
@@ -1445,6 +1447,73 @@ curl -sS "$LB_URL/api/backups/<id>/storage" \
 - **200** — Destination summary (kind, path, files/bytes, unique vs logical bytes, warnings)
 - **401** — Missing or invalid credentials
 - **404** — Backup configuration not found
+- **503** — Not in Node.js runtime
+
+### `GET /api/backups/{id}/stored-runs` — Find backups in storage without a history row
+
+Read-only: scan only this backup's destination (local, SSH key or S3; not Bro Space or linked copies) and list backups that have no history row yet: archives with a final name, valid dedup manifests, S3 trees with `.lazybackup-tree-v1`, and plain local/SSH tree versions (marked as possibly incomplete). Foreign entries of other configs and names already used by history are skipped. Allowed for `read_only` tokens.
+
+**Access:** `read` · **MCP:** `scan_stored_runs`
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Backup config id |
+
+**Example**
+
+```bash
+curl -sS "$LB_URL/api/backups/<id>/stored-runs" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — `{ items: [{ id, kind, name, versionName, artifactPath, createdAt, fromVersionName, complete, encrypted, fileCount, totalSize }], warnings }`, newest first
+- **400** — Unsupported config (peer destination, linked copy, password-only server)
+- **401** — Missing or invalid credentials
+- **404** — Backup configuration not found
+- **500** — Failed to scan stored backups
+- **503** — Not in Node.js runtime
+
+### `POST /api/backups/{id}/stored-runs/import` — Import backups found in storage
+
+Import the selected backups found by `GET /api/backups/{id}/stored-runs` as successful history rows. Each row gets the current config snapshot with the stored file's own encryption and dedup format and a log line `Imported from storage on <date>`. Requires `confirm: true`; refuses while a backup, restore or repair of this config is active (409). Repeating it is safe: imported names are skipped.
+
+**Access:** `write` · **MCP:** `import_stored_runs`
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Backup config id |
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `confirm` | boolean | yes |  |
+| `ids` | string[] | yes |  |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/backups/<id>/stored-runs/import" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"confirm":true,"ids":["<candidate id>"]}'
+```
+
+**Responses**
+
+- **200** — `{ imported: [{ id, historyId, artifactPath, createdAt }], skipped: [{ id, reason }] }`
+- **400** — Validation error or unsupported config
+- **401** — Missing or invalid credentials
+- **403** — Token is `read_only`
+- **404** — Backup configuration not found
+- **409** — A backup, restore or repair of this config is active
+- **500** — Failed to import stored backups
 - **503** — Not in Node.js runtime
 
 ### `POST /api/backups/{id}/toggle` — Enable or disable a backup

@@ -185,6 +185,19 @@ export function registerLazyBackupTools(
   )
 
   server.registerTool(
+    'scan_stored_runs',
+    {
+      title: 'Find backups in storage',
+      description:
+        'Read-only: scan only this backup\'s destination for backups that have no history row (archives with a final name, valid dedup manifests, S3 trees with their file list, plain local/SSH tree versions marked as possibly incomplete). Local, SSH key and S3 destinations only; not Bro Space or linked copies. Returns candidate ids for import_stored_runs. Allowed for read_only tokens.',
+      inputSchema: z.object({
+        id: z.string().describe('Backup config id'),
+      }),
+    },
+    async ({ id }) => ops.scanStoredRunsOp(c, id)
+  )
+
+  server.registerTool(
     'verify_backup',
     {
       title: 'Verify deduplicated storage',
@@ -501,6 +514,21 @@ export function registerLazyBackupTools(
 
   // Mutating tools omitted from tools/list when the token is read_only (still denied at call time).
   if (canWrite) {
+    server.registerTool(
+      'import_stored_runs',
+      {
+        title: 'Import backups from storage',
+        description:
+          'Write tool: import backups found by scan_stored_runs as successful history rows. Each row uses the current config snapshot with the stored file\'s own encryption and dedup format; its log says "Imported from storage on <date>". Imported versions count for retention (the next run may delete older ones) and their dedup chunks stay protected from garbage collection. Requires confirm=true; refuses (409) while a backup, restore or repair of this config is active. Repeating it is safe: imported names are skipped.',
+        inputSchema: z.object({
+          id: z.string().describe('Backup config id'),
+          ids: z.array(z.string()).describe('Candidate ids from scan_stored_runs'),
+          confirm: z.boolean().describe('Must be true to import'),
+        }),
+      },
+      async ({ id, ids, confirm }) => ops.importStoredRunsOp(c, id, ids, confirm)
+    )
+
     server.registerTool(
       'test_database',
       {

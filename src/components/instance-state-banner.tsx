@@ -60,7 +60,8 @@ export function InstanceStateBanner() {
     >
       <span className="font-medium">Schedules are paused.</span> This LazyBackup was recovered from
       a backup{from}. Scheduled runs, retries, checks and retention wait until you confirm that the
-      original is off. You can restore files now.
+      original is off. You can restore files now. For newer backups in storage, open a backup and use
+      &ldquo;Find backups in storage&rdquo;.
     </Banner>
   )
 }

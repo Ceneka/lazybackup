@@ -77,6 +77,7 @@ import {
   previewRetention,
   retentionPolicyFromConfig,
 } from '@/lib/backup/retention-preview'
+import { importStoredRuns, scanStoredRuns } from '@/lib/backup/stored-runs'
 import { toS3ProfileConfig } from '@/lib/backup/destination-prep'
 import { loadOperatorStatus } from '@/lib/status/load-status'
 import { PeerRecallPendingError, peerRecallWaitingResponse } from '@/lib/peer/recall'
@@ -950,6 +951,38 @@ export async function previewRetentionOp(
       error instanceof Error ? error.message : 'Failed to preview retention'
     )
   }
+}
+
+/** Read-only scan of the destination for backups without a history row. */
+export async function scanStoredRunsOp(_ctx: McpOpsContext, id: string) {
+  try {
+    return jsonResult(await scanStoredRuns(id))
+  } catch (error) {
+    return errorResult(
+      error instanceof Error ? error.message : 'Failed to scan stored backups'
+    )
+  }
+}
+
+/** Import selected backups found in storage as successful history rows. */
+export async function importStoredRunsOp(
+  ctx: McpOpsContext,
+  id: string,
+  ids: string[],
+  confirm: boolean
+) {
+  if (!confirm) {
+    return errorResult('Refusing to import backups: pass confirm=true to proceed')
+  }
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  if (ids.length === 0) return errorResult('Pass at least one candidate id')
+  return audited(ctx.actor, 'import_stored_runs', id, async () => {
+    const result = await importStoredRuns(id, { confirm: true, ids })
+    return jsonResult(result)
+  }).catch((error) =>
+    errorResult(error instanceof Error ? error.message : 'Failed to import stored backups')
+  )
 }
 
 /**
