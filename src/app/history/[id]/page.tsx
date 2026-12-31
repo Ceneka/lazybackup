@@ -61,8 +61,7 @@ import { parseBackupSkippedSymlinks, splitBackupLog } from "@/lib/backup/log-for
 import { listRunWarnings } from "@/lib/backup/run-warnings"
 import { historyArtifactIsEncrypted } from "@/lib/backup/restore-snapshot"
 import {
-  canRestoreBackup,
-  restoreBlockedReason,
+  historyActionAvailability,
   restoreEligibilityFromHistory,
 } from "@/lib/backup/restore-eligibility"
 import { copyToClipboard } from "@/lib/clipboard"
@@ -308,18 +307,17 @@ export default function HistoryDetailPage() {
   }
 
   const eligibility = query.data ? restoreEligibilityFromHistory(query.data) : null
-  const canRestore = eligibility ? canRestoreBackup(eligibility) : false
-  const restoreBlockReason = eligibility ? restoreBlockedReason(eligibility) : null
+  const actions = eligibility ? historyActionAvailability(eligibility) : null
+  const canRestore = actions?.canRestore ?? false
+  const canDownload = actions?.canDownload ?? false
+  const restoreBlockReason = actions?.note ?? null
   const latestAvailableRun = useLatestAvailableRun(
     query.data?.artifactRemoved ? query.data.configId : null
   )
 
   const restoreSourceType =
     eligibility?.sourceType || query.data?.backupConfig?.sourceType || "path"
-  const canBrowseFiles =
-    Boolean(query.data) &&
-    canRestore &&
-    (restoreSourceType === "path" || restoreSourceType === "docker_volume")
+  const canBrowseFiles = Boolean(query.data) && (actions?.canBrowseFiles ?? false)
   const restoreLabel =
     restoreSourceType === "database"
       ? "Restore DB"
@@ -722,7 +720,7 @@ export default function HistoryDetailPage() {
                         <DetailActionLink
                           href={`/backups/${config.id}`}
                           variant="secondary"
-                          className={canRestore ? undefined : "col-span-2"}
+                          className={actions?.viewBackupFullWidth ? "col-span-2" : undefined}
                         >
                           <FolderIcon />
                           View backup
@@ -746,7 +744,7 @@ export default function HistoryDetailPage() {
                         </HistoryRestoreButton>
                       )}
 
-                      {canRestore && query.data && (
+                      {canDownload && query.data && (
                         <HistoryDownloadButton entry={query.data} />
                       )}
 

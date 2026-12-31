@@ -306,6 +306,18 @@ exhausts or the error is non-retryable.
 
 `GET /api/audit` lists audit trail entries newest first. It is **browser-session only** — a Bearer API token (including `read_only`) gets `403`. Query parameters: `cursor` (opaque cursor from the previous page), `limit` 1–200 (default 50), and optional exact filters `action` and `tokenId`. Response: `{ entries, nextCursor, actions }`, where each entry is `{ id, tokenId, tokenName, action, detail, ok, createdAt }`, `nextCursor` is `null` on the last page, and `actions` is the distinct action list for filtering. Pagination orders by `(createdAt desc, id desc)`. Entries older than 180 days are pruned by the maintenance janitor.
 
+## Versioning defaults
+
+New backups keep versions by default. On create, an omitted `enableVersioning`
+becomes `true`, except `false` when the caller asks for an exact mirror
+(`deleteExtraneous: true`) or age-based file retention
+(`enableFileRetention: true`); Bro Space peer destinations default to `true`.
+An explicit value always wins (an explicit `false` is accepted, also for peer
+destinations). Omitted `versionsToKeep` defaults to `7`. `PUT`/`update_backup`
+keep the stored values when fields are omitted, so existing backups do not
+change, and `GET /api/backups/:id/retention-preview` keeps its stored-value
+defaults for omitted preview parameters.
+
 ## Deduplicated storage
 
 Backup configs carry a boolean `enableDedup` in create/update bodies and

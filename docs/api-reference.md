@@ -1037,8 +1037,8 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
 | `onFailureCommands` | string \| null | no | Shell commands run when a run fails. Tokens need `remote_exec` |
 | `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
-| `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`) · enum: `native`, `docker` |
-| `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker` |
+| `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker` · enum: `native`, `docker` |
+| `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker`. In the UI, picking a container replaces connection fields you have not edited |
 | `dbHost` | string \| null | no | Database host as seen by the dump tool |
 | `dbPort` | integer \| null | no | Database port; empty uses the engine default · 1–65535 |
 | `dbUser` | string \| null | no | Database user |
@@ -1047,20 +1047,20 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `enabled` | boolean | no | Run on schedule · default: `true` |
 | `enableEncryption` | boolean | no | Encrypt with the active age key before storing; always on for `peer` · default: `false` |
 | `enableDedup` | boolean | no | Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination |
-| `deleteExtraneous` | boolean | no | Delete files at the destination that are gone from the source; plain folder backups only. Older versions, dedup storage and archives in the same folder are kept · default: `false` |
+| `deleteExtraneous` | boolean | no | Delete files at the destination that are gone from the source; plain folder backups only. Has no effect with versioning. Older versions, dedup storage and archives in the same folder are kept. On create, true makes an omitted enableVersioning default to false · default: `false` |
 | `preserveMetadata` | boolean | no | Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only · default: `false` |
 | `allowEmptySource` | boolean | no | Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder and Docker volume backups, and linked copies · default: `false` |
 | `bandwidthLimitKbps` | integer \| null | no | Transfer cap in KiB/s; null is unlimited · 1–10000000 |
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
 | `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
-| `enableVersioning` | boolean | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention` · default: `false` |
-| `versionsToKeep` | number \| null | no | Versions to keep in `count` mode · default: `5` · 1–100 |
+| `enableVersioning` | boolean | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, except false when `enableFileRetention` or `deleteExtraneous` is true; Bro Space peer destinations default to true. Explicit values win; update keeps the stored value when omitted |
+| `versionsToKeep` | number \| null | no | Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value) · default: `7` · 1–100 |
 | `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` · default: `"count"` |
 | `gfsKeepDaily` | integer \| null | no | Daily versions to keep in `gfs` mode · default: `7` · 0–1000 |
 | `gfsKeepWeekly` | integer \| null | no | Weekly versions to keep in `gfs` mode · default: `4` · 0–1000 |
 | `gfsKeepMonthly` | integer \| null | no | Monthly versions to keep in `gfs` mode · default: `12` · 0–1000 |
-| `enableFileRetention` | boolean | no | Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has · default: `false` |
+| `enableFileRetention` | boolean | no | Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has. On create, true makes an omitted `enableVersioning` default to false · default: `false` |
 | `retentionMaxAge` | number \| null | no | Maximum file age, in `retentionMaxAgeUnit` · default: `30` · 1–3650 |
 | `retentionMaxAgeUnit` | string \| null | no | Unit of `retentionMaxAge` · enum: `days`, `months` · default: `"days"` |
 | `retentionMinKeep` | number \| null | no | Newest files always kept, whatever their age · default: `5` · 1–10000 |
@@ -1263,8 +1263,8 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
 | `onFailureCommands` | string \| null | no | Shell commands run when a run fails. Tokens need `remote_exec` |
 | `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
-| `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`) · enum: `native`, `docker` |
-| `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker` |
+| `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker` · enum: `native`, `docker` |
+| `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker`. In the UI, picking a container replaces connection fields you have not edited |
 | `dbHost` | string \| null | no | Database host as seen by the dump tool |
 | `dbPort` | integer \| null | no | Database port; empty uses the engine default · 1–65535 |
 | `dbUser` | string \| null | no | Database user |
@@ -1273,20 +1273,20 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `enabled` | boolean \| null | no | Run on schedule |
 | `enableEncryption` | boolean \| null | no | Encrypt with the active age key before storing; always on for `peer` |
 | `enableDedup` | boolean \| null | no | Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination |
-| `deleteExtraneous` | boolean \| null | no | Delete files at the destination that are gone from the source; plain folder backups only. Older versions, dedup storage and archives in the same folder are kept |
+| `deleteExtraneous` | boolean \| null | no | Delete files at the destination that are gone from the source; plain folder backups only. Has no effect with versioning. Older versions, dedup storage and archives in the same folder are kept. On create, true makes an omitted enableVersioning default to false |
 | `preserveMetadata` | boolean \| null | no | Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only |
 | `allowEmptySource` | boolean \| null | no | Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder and Docker volume backups, and linked copies |
 | `bandwidthLimitKbps` | integer \| null | no | Transfer cap in KiB/s; null is unlimited · 1–10000000 |
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
 | `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
-| `enableVersioning` | boolean \| null | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention` |
-| `versionsToKeep` | number \| null | no | Versions to keep in `count` mode · 1–100 |
+| `enableVersioning` | boolean \| null | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, except false when `enableFileRetention` or `deleteExtraneous` is true; Bro Space peer destinations default to true. Explicit values win; update keeps the stored value when omitted |
+| `versionsToKeep` | number \| null | no | Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value) · 1–100 |
 | `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` |
 | `gfsKeepDaily` | integer \| null | no | Daily versions to keep in `gfs` mode · 0–1000 |
 | `gfsKeepWeekly` | integer \| null | no | Weekly versions to keep in `gfs` mode · 0–1000 |
 | `gfsKeepMonthly` | integer \| null | no | Monthly versions to keep in `gfs` mode · 0–1000 |
-| `enableFileRetention` | boolean \| null | no | Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has |
+| `enableFileRetention` | boolean \| null | no | Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has. On create, true makes an omitted `enableVersioning` default to false |
 | `retentionMaxAge` | number \| null | no | Maximum file age, in `retentionMaxAgeUnit` · 1–3650 |
 | `retentionMaxAgeUnit` | string \| null | no | Unit of `retentionMaxAge` · enum: `days`, `months` |
 | `retentionMinKeep` | number \| null | no | Newest files always kept, whatever their age · 1–10000 |

@@ -205,3 +205,42 @@ export function restoreBlockedReason(
   }
   return null;
 }
+
+export const INSTANCE_RESTORE_BY_HAND_NOTE =
+  'Instance backups are restored by hand: download the archive and follow the restore steps.';
+
+export type HistoryActionAvailability = {
+  canRestore: boolean;
+  canDownload: boolean;
+  canBrowseFiles: boolean;
+  /** Layout: the View backup link spans the row when no other action exists. */
+  viewBackupFullWidth: boolean;
+  /** Explanation shown under the actions (why restore/download is missing). */
+  note: string | null;
+};
+
+/** What the History detail action panel should show for one run. */
+export function historyActionAvailability(
+  input: RestoreEligibilityInput
+): HistoryActionAvailability {
+  const canRestore = canRestoreBackup(input);
+  const canDownload = canDownloadBackup(input);
+  const sourceType = input.sourceType || 'path';
+  const canBrowseFiles =
+    canRestore && (sourceType === 'path' || sourceType === 'docker_volume');
+  let note: string | null = null;
+  if (sourceType === 'lazybackup_instance') {
+    note = canDownload
+      ? INSTANCE_RESTORE_BY_HAND_NOTE
+      : downloadBlockedReason(input);
+  } else if (!canRestore) {
+    note = restoreBlockedReason(input);
+  }
+  return {
+    canRestore,
+    canDownload,
+    canBrowseFiles,
+    viewBackupFullWidth: !canRestore && !canDownload,
+    note,
+  };
+}

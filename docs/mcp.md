@@ -42,7 +42,10 @@ ready/indexing/waiting states as the REST route) and pass `includePaths` to
 Pass `logOffset` / `logLimit` to read the rest (`logStart` and `logTotalChars`
 tell you where you are). `update_backup`, `update_server`, `update_s3_profile`
 and `update_git_repo` only change the fields you send. `get_backup_schema`
-returns every field `create_backup` accepts.
+returns every field `create_backup` accepts. New backups keep versions by default:
+omitted `enableVersioning` is `true` unless `enableFileRetention` or
+`deleteExtraneous` is `true` (Bro Space peer destinations default to `true`), and
+omitted `versionsToKeep` is `7`; `update_backup` keeps stored values when omitted.
 
 ## Tools
 

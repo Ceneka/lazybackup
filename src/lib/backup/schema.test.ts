@@ -488,7 +488,7 @@ describe('backupConfigSchema', () => {
   test('defaults to count retention with smart slots prefilled', () => {
     const parsed = backupConfigSchema.parse({ ...base, sourcePath: '/data' });
     expect(parsed.versionRetentionMode).toBe('count');
-    expect(parsed.versionsToKeep).toBe(5);
+    expect(parsed.versionsToKeep).toBe(7);
     expect(parsed.gfsKeepDaily).toBe(7);
     expect(parsed.gfsKeepWeekly).toBe(4);
     expect(parsed.gfsKeepMonthly).toBe(12);

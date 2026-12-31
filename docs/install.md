@@ -166,7 +166,7 @@ alerts keep working, so a forgotten pause is noticed. Upgrades and normal restar
 
 ### Backups newer than the recovered records
 
-Without versioning, a database, volume, Git, encrypted or deduplicated backup keeps one file name. If
+Without versioning (older backups, or a backup where it is turned off), a database, volume, Git, encrypted or deduplicated backup keeps one file name. If
 such a backup ran after the instance archive was made, the file at the destination is newer than the
 record in the recovered History, and its checksum no longer matches. Restore and download then stop,
 check the file by itself, and tell you which case it is:
