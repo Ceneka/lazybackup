@@ -267,3 +267,39 @@ describe('POST /api/settings webhook validation', () => {
     expect(writes).toHaveLength(0)
   })
 })
+
+describe('POST /api/settings alert settings validation', () => {
+  test('validates publicUrl as an http(s) origin only', async () => {
+    for (const value of [
+      'backup.example.com',
+      'ftp://backup.example.com',
+      'https://backup.example.com/path',
+      'https://backup.example.com/?x=1',
+      'https://user:pass@backup.example.com',
+    ]) {
+      const response = await POST(request({ key: 'publicUrl', value }))
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({
+        error: expect.stringContaining('publicUrl'),
+      })
+    }
+    expect(writes).toHaveLength(0)
+    for (const value of ['', 'https://backup.example.com', 'http://192.168.1.5:8080']) {
+      const response = await POST(request({ key: 'publicUrl', value }))
+      expect(response.status).toBe(201)
+    }
+    expect(writes).toHaveLength(3)
+  })
+
+  test('validates instanceName and the warning toggle', async () => {
+    expect((await POST(request({ key: 'instanceName', value: 'x'.repeat(81) }))).status).toBe(400)
+    expect((await POST(request({ key: 'instanceName', value: 'bad\nname' }))).status).toBe(400)
+    expect((await POST(request({ key: 'instanceName', value: 'Home server' }))).status).toBe(201)
+    for (const value of ['yes', '1', 'on', '']) {
+      expect((await POST(request({ key: 'failureWebhookWarnings', value }))).status).toBe(400)
+    }
+    for (const value of ['true', 'false']) {
+      expect((await POST(request({ key: 'failureWebhookWarnings', value }))).status).toBe(201)
+    }
+  })
+})

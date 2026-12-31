@@ -1,6 +1,10 @@
 import { detectRunningInContainer } from '@/lib/backup/container-env'
 import { getAllowedLocalStorageRoots } from '@/lib/backup/local-paths'
 import { restoreRequestIsRetarget } from '@/lib/backup/restore-target'
+import {
+  validateRestoreDatabaseOptions,
+  type RestoreDatabaseTarget,
+} from '@/lib/backup/database-restore-target'
 import { effectiveRestoreConfig, parseRestoreSnapshot } from '@/lib/backup/restore-snapshot'
 import { buildRestoreTargetSummary } from '@/lib/backup/restore-target-summary'
 import {
@@ -20,6 +24,7 @@ import {
 import { cancelRun } from '@/lib/backup/run-control'
 import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup'
 import { listHistoryFiles } from '@/lib/backup/file-browser'
+import { restoreDatabaseNameError } from '@/lib/database'
 import { normalizeSelectionPaths } from '@/lib/backup/archive-content'
 import { writeAuditLog, type AuditActor } from '@/lib/auth/audit'
 import { attachLastValidation, validateBackupConfig } from '@/lib/backup/validate'
@@ -32,6 +37,7 @@ import { getBackupStorageSummary } from '@/lib/backup/storage-query'
 import { getCachedBackupStorageStats } from '@/lib/backup/storage-stats'
 import { cancelVerificationById } from '@/lib/backup/verify-cancel'
 import { createBackupConfig } from '@/lib/backup/create-config'
+import { createBackupConfigsBulk } from '@/lib/backup/bulk-create'
 import { updateBackupConfig } from '@/lib/backup/update-config'
 import { deleteBackupConfig } from '@/lib/backup/delete-config'
 import { backupConfigJsonSchema } from '@/lib/backup/json-schema'
@@ -77,6 +83,7 @@ import {
   previewRetention,
   retentionPolicyFromConfig,
 } from '@/lib/backup/retention-preview'
+import { importStoredRuns, scanStoredRuns } from '@/lib/backup/stored-runs'
 import { toS3ProfileConfig } from '@/lib/backup/destination-prep'
 import { loadOperatorStatus } from '@/lib/status/load-status'
 import { PeerRecallPendingError, peerRecallWaitingResponse } from '@/lib/peer/recall'
@@ -246,6 +253,22 @@ export async function createBackupOp(ctx: McpOpsContext, input: unknown) {
     })
   }).catch((error) =>
     errorResult(mcpErrorMessage(error, 'Failed to create backup'))
+  )
+}
+
+export async function createBackupsOp(ctx: McpOpsContext, input: unknown) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'create_backups', undefined, async () => {
+    const created = await createBackupConfigsBulk(input, mcpAuthView(ctx))
+    return jsonResult({
+      created: created.map((config) =>
+        redactBackupForMcp(config as unknown as Record<string, unknown>)
+      ),
+      count: created.length,
+    })
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to create backups'))
   )
 }
 
@@ -443,7 +466,7 @@ export async function listHistoryOp(
   ).catch(() => new Map<string, string[]>())
 
   return jsonResult(
-    rows.map(({ versionPath: _versionPath, ...row }) => ({
+    rows.map(({ versionPath: _versionPath, stoppedContainers: _stoppedContainers, ...row }) => ({
       ...row,
       artifactDamage: artifactDamageForRow(row),
       deliveryState: deliveryStateForHistoryRow({
@@ -504,6 +527,8 @@ export async function restoreHistoryOp(
   opts: {
     volumeName?: string
     databaseName?: string
+    databaseTarget?: RestoreDatabaseTarget
+    createDatabase?: boolean
     targetPath?: string
     targetServerId?: string
     includePaths?: string[]
@@ -535,20 +560,40 @@ export async function restoreHistoryOp(
       historyEntry.backupConfig ?? { sourcePath: '', destinationPath: '' }
     )
     const sourceType = effective.sourceType
-    const allowRetarget = Boolean(
-      opts.databaseName || opts.volumeName || opts.targetPath || opts.targetServerId
-    )
+    const dbTarget = validateRestoreDatabaseOptions({
+      sourceType,
+      engine: effective.dbEngine ?? historyEntry.backupConfig?.dbEngine,
+      target: opts.databaseTarget,
+      createDatabase: opts.createDatabase,
+      defaults: {
+        dbClient: effective.dbClient ?? historyEntry.backupConfig?.dbClient,
+        dbContainer: effective.dbContainer ?? historyEntry.backupConfig?.dbContainer,
+        dbUser: effective.dbUser ?? historyEntry.backupConfig?.dbUser,
+      },
+    })
+    if (sourceType === 'database' && opts.databaseName) {
+      const engine = effective.dbEngine ?? historyEntry.backupConfig?.dbEngine
+      if (engine !== 'sqlite') {
+        const nameError = restoreDatabaseNameError(opts.databaseName, engine)
+        if (nameError) return errorResult(nameError)
+      }
+    }
     const retargeted = restoreRequestIsRetarget(
       {
         targetPath: opts.targetPath,
         targetServerId: opts.targetServerId,
         databaseName: opts.databaseName,
+        databaseTarget: dbTarget,
         volumeName: opts.volumeName,
       },
       effective
     )
     // Bearer tokens without remote_exec may only replay the original target.
     assertMcpCanRetargetRestore(ctx, retargeted)
+    // Do not blanket-allow retargeting just because a target field was sent:
+    // the pipeline re-checks against the run's real connection (e.g. a linked
+    // copy parent) and must refuse a retarget the upper check missed.
+    const allowRetarget = retargeted
     if (
       sourceType !== 'database' &&
       sourceType !== 'docker_volume' &&
@@ -578,6 +623,7 @@ export async function restoreHistoryOp(
         targetPath: opts.targetPath,
         targetServerId: opts.targetServerId,
         databaseName: opts.databaseName,
+        databaseTarget: dbTarget,
         volumeName: opts.volumeName,
         includePaths,
       },
@@ -617,6 +663,8 @@ export async function restoreHistoryOp(
             const restored = await restoreDatabaseBackup(id, {
               ...restoreOptions,
               databaseName: opts.databaseName,
+              databaseTarget: dbTarget,
+              createDatabase: opts.createDatabase,
             })
             return { body: { database: restored.database }, log: restored.log }
           }
@@ -952,6 +1000,38 @@ export async function previewRetentionOp(
   }
 }
 
+/** Read-only scan of the destination for backups without a history row. */
+export async function scanStoredRunsOp(_ctx: McpOpsContext, id: string) {
+  try {
+    return jsonResult(await scanStoredRuns(id))
+  } catch (error) {
+    return errorResult(
+      error instanceof Error ? error.message : 'Failed to scan stored backups'
+    )
+  }
+}
+
+/** Import selected backups found in storage as successful history rows. */
+export async function importStoredRunsOp(
+  ctx: McpOpsContext,
+  id: string,
+  ids: string[],
+  confirm: boolean
+) {
+  if (!confirm) {
+    return errorResult('Refusing to import backups: pass confirm=true to proceed')
+  }
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  if (ids.length === 0) return errorResult('Pass at least one candidate id')
+  return audited(ctx.actor, 'import_stored_runs', id, async () => {
+    const result = await importStoredRuns(id, { confirm: true, ids })
+    return jsonResult(result)
+  }).catch((error) =>
+    errorResult(error instanceof Error ? error.message : 'Failed to import stored backups')
+  )
+}
+
 /**
  * Direct SSH command on a configured server.
  * Requires remote_exec permission (Bearer) or a browser session.
@@ -1005,7 +1085,7 @@ export async function createS3ProfileOp(ctx: McpOpsContext, input: unknown) {
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'create_s3_profile', undefined, async () => {
-    const created = await createS3Profile(input)
+    const created = await createS3Profile(input, mcpAuthView(ctx))
     return jsonResult({
       created: redactS3ForMcp(created as unknown as Record<string, unknown>),
     })
@@ -1018,7 +1098,7 @@ export async function updateS3ProfileOp(ctx: McpOpsContext, id: string, input: u
   const denied = denyIfReadOnly(ctx)
   if (denied) return denied
   return audited(ctx.actor, 'update_s3_profile', id, async () => {
-    const updated = await updateS3Profile(id, input)
+    const updated = await updateS3Profile(id, input, mcpAuthView(ctx))
     return jsonResult({
       updated: updated
         ? redactS3ForMcp(updated as unknown as Record<string, unknown>)
@@ -1307,6 +1387,11 @@ export async function getBackupStorageOp(
   } catch (error) {
     return errorResult(mcpErrorMessage(error, 'Failed to summarize backup destination'))
   }
+}
+
+export async function getNotificationChannelsOp(_ctx: McpOpsContext) {
+  const { listNotificationChannels } = await import('@/lib/notify/channels')
+  return jsonResult(await listNotificationChannels({ redactWebhookSecrets: true }))
 }
 
 export async function getSettingsOp(_ctx: McpOpsContext) {

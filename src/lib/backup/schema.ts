@@ -16,6 +16,11 @@ import { isValidRestoreTestImage } from './restore-test/image';
 import { defaultEnableDedup } from './dedup-default';
 import { defaultEnableVersioning } from './versioning-default';
 import {
+  sourceSupportsAllowEmptySource,
+  sourceSupportsCommands,
+  sourceSupportsExcludePatterns,
+} from './source-support';
+import {
   PRESERVE_METADATA_COPY_ISSUE,
   preserveMetadataCombinationIssue,
 } from './preserve-metadata';
@@ -26,6 +31,7 @@ import {
   parseIncludePaths,
 } from './include-paths';
 import { z } from 'zod';
+import { validateHttpUrl } from '@/lib/net/url-guard';
 
 /** Database name: alphanumeric start, then alnum / _ $ - */
 export const DB_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_$-]*$/;
@@ -33,6 +39,23 @@ export const DB_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_$-]*$/;
 export const dbEngineSchema = z.enum(['postgres', 'mysql', 'mariadb', 'sqlite']);
 export const dbClientSchema = z.enum(['native', 'docker']);
 export const endpointKindSchema = z.enum(['local', 'server', 's3', 'peer']);
+
+/** Trim, drop blanks and dedupe container names (null when none remain). */
+export function normalizeStopContainerNames(
+  values: string[] | null | undefined
+): string[] | null {
+  const names = [
+    ...new Set((values ?? []).map((name) => name.trim()).filter(Boolean)),
+  ];
+  return names.length ? names : null;
+}
+
+function containerStopsSupported(sourceKind: string, sourceType: string): boolean {
+  return (
+    (sourceKind === 'local' || sourceKind === 'server') &&
+    (sourceType === 'path' || sourceType === 'docker_volume')
+  );
+}
 
 export const CRON_VALIDATION_MESSAGE =
   'Invalid cron expression — use 5 fields (minute hour day month weekday)';
@@ -86,6 +109,10 @@ const backupConfigFields = {
   postBackupCommands: z.string().nullable().optional(),
   /** Run when a run fails or times out; on a user cancel only if pre-backup commands started. */
   onFailureCommands: z.string().nullable().optional(),
+  /** Container names stopped while a path/docker_volume source is copied (max 200). */
+  stopContainers: z.array(z.string().max(256)).max(200).nullable().optional(),
+  /** Docker volumes only: stop every running container that uses the volume. */
+  stopVolumeContainers: z.boolean(),
   dbEngine: dbEngineSchema.nullable().optional(),
   dbClient: dbClientSchema.nullable().optional(),
   dbContainer: z.string().nullable().optional(),
@@ -155,6 +182,31 @@ const backupConfigFields = {
           message:
             'Invalid Docker image reference (use name[:tag] or name@sha256:…)',
         })
+        .nullable()
+    )
+    .optional(),
+  /** Optional extra success ping URL for this backup (same rules as the global one). */
+  successPingUrl: z
+    .preprocess(
+      (v) =>
+        typeof v === 'string' && v.trim() === ''
+          ? null
+          : typeof v === 'string'
+            ? v.trim()
+            : v,
+      z
+        .string()
+        .max(2048)
+        .refine(
+          (value) =>
+            validateHttpUrl(value.replace(/\{\{\s*[a-zA-Z0-9_]+\s*\}\}/g, 'x'), {
+              allowPrivate: true,
+              allowCgnat: true,
+              allowHttp: true,
+              label: 'Success ping URL',
+            }).ok,
+          { message: 'Invalid success ping URL' }
+        )
         .nullable()
     )
     .optional(),
@@ -257,10 +309,13 @@ const backupConfigObjectSchema = z.object(describeFields({
   deleteExtraneous: backupConfigFields.deleteExtraneous.default(false),
   preserveMetadata: backupConfigFields.preserveMetadata.default(false),
   allowEmptySource: backupConfigFields.allowEmptySource.default(false),
+  stopContainers: backupConfigFields.stopContainers.default(null),
+  stopVolumeContainers: backupConfigFields.stopVolumeContainers.default(false),
   bandwidthLimitKbps: backupConfigFields.bandwidthLimitKbps.default(null),
   runTimeoutMinutes: backupConfigFields.runTimeoutMinutes.default(null),
   restoreTestIntervalDays: backupConfigFields.restoreTestIntervalDays.default(null),
   restoreTestImage: backupConfigFields.restoreTestImage.default(null),
+  successPingUrl: backupConfigFields.successPingUrl.default(null),
   ...retentionPolicyFields,
   // Omitted → resolved in the transform (see defaultEnableVersioning). The
   // preview schema keeps its stored-value defaults in retentionPolicyFields.
@@ -462,6 +517,24 @@ export const backupConfigSchema = backupConfigObjectSchema
       });
     }
 
+    if (
+      !isCopy &&
+      containerStopsSupported(data.sourceKind, data.sourceType) &&
+      data.stopContainers != null
+    ) {
+      const invalid = data.stopContainers.find((name) => {
+        const trimmed = name.trim();
+        return trimmed !== '' && !DOCKER_VOLUME_NAME_RE.test(trimmed);
+      });
+      if (invalid !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Invalid Docker container name "${invalid.trim()}". Names must start with a letter or digit and contain only letters, digits, underscore, period, or hyphen.`,
+          path: ['stopContainers'],
+        });
+      }
+    }
+
     if (!isCopy && data.sourceType === 'lazybackup_instance') {
       if (data.sourceKind !== 'local') {
         ctx.addIssue({
@@ -604,6 +677,14 @@ export const backupConfigSchema = backupConfigObjectSchema
     const isInstance = data.sourceType === 'lazybackup_instance';
     const isGit = data.sourceType === 'git_repo' || data.sourceKind === 'git';
     const isPeer = data.destinationKind === 'peer';
+    const sourceIdentity = {
+      sourceKind: data.sourceKind,
+      sourceType: data.sourceType,
+      copyOfConfigId: data.copyOfConfigId,
+    };
+    const supportsCommands = sourceSupportsCommands(sourceIdentity);
+    const supportsExcludePatterns = sourceSupportsExcludePatterns(sourceIdentity);
+    const supportsAllowEmptySource = sourceSupportsAllowEmptySource(sourceIdentity);
     // Instance archives are protected by their passphrase wrap, not the age vault.
     const enableEncryption = isInstance
       ? false
@@ -662,6 +743,8 @@ export const backupConfigSchema = backupConfigObjectSchema
         enableVersioning,
         deleteExtraneous: false,
         preserveMetadata: false,
+        stopContainers: null,
+        stopVolumeContainers: false,
         instanceBackupPassphrase: null,
         dbEngine: null,
         dbClient: null,
@@ -706,11 +789,14 @@ export const backupConfigSchema = backupConfigObjectSchema
       enableVersioning,
       deleteExtraneous,
       preserveMetadata: Boolean(data.preserveMetadata),
-      allowEmptySource:
-        (data.sourceType === 'path' ||
-          data.sourceType === 'docker_volume' ||
-          data.sourceType === 'database') &&
-        Boolean(data.allowEmptySource),
+      allowEmptySource: supportsAllowEmptySource && Boolean(data.allowEmptySource),
+      stopContainers: containerStopsSupported(data.sourceKind, data.sourceType)
+        ? normalizeStopContainerNames(data.stopContainers)
+        : null,
+      stopVolumeContainers:
+        containerStopsSupported(data.sourceKind, data.sourceType) &&
+        data.sourceType === 'docker_volume' &&
+        Boolean(data.stopVolumeContainers),
       instanceBackupPassphrase: isInstance
         ? data.instanceBackupPassphrase ?? null
         : null,
@@ -732,26 +818,26 @@ export const backupConfigSchema = backupConfigObjectSchema
       // Keep undefined (keep stored on update) distinct from null (clear). A
       // concrete value on a source type that cannot use it becomes a clear so
       // a type switch never leaves a stale command/pattern behind.
-      preBackupCommands: isInstance || isGit
-        ? data.preBackupCommands === undefined
+      preBackupCommands: supportsCommands
+        ? data.preBackupCommands
+        : data.preBackupCommands === undefined
           ? undefined
-          : null
-        : data.preBackupCommands,
-      postBackupCommands: isInstance || isGit
-        ? data.postBackupCommands === undefined
+          : null,
+      postBackupCommands: supportsCommands
+        ? data.postBackupCommands
+        : data.postBackupCommands === undefined
           ? undefined
-          : null
-        : data.postBackupCommands,
-      onFailureCommands: isInstance || isGit
-        ? data.onFailureCommands === undefined
+          : null,
+      onFailureCommands: supportsCommands
+        ? data.onFailureCommands
+        : data.onFailureCommands === undefined
           ? undefined
-          : null
-        : data.onFailureCommands,
-      excludePatterns: isInstance || isDatabase || isGit
-        ? data.excludePatterns === undefined
+          : null,
+      excludePatterns: supportsExcludePatterns
+        ? data.excludePatterns
+        : data.excludePatterns === undefined
           ? undefined
-          : null
-        : data.excludePatterns,
+          : null,
       includePaths:
         data.sourceType === 'path' &&
         (data.sourceKind === 'local' || data.sourceKind === 'server')
@@ -782,6 +868,7 @@ export const backupConfigUpdateSchema = z
     deleteExtraneous: z.boolean().nullable(),
     preserveMetadata: z.boolean().nullable(),
     allowEmptySource: z.boolean().nullable(),
+    stopVolumeContainers: z.boolean().nullable(),
     enableVersioning: z.boolean().nullable(),
     enableFileRetention: z.boolean().nullable(),
   }))
@@ -813,6 +900,12 @@ export const databaseConnectionTestSchema = z
     /** Test with the database password stored on backup `backupId` (same target only). */
     useStoredPassword: z.boolean().optional(),
     backupId: z.string().optional(),
+    /**
+     * Probe the server/credentials only, without selecting the target database
+     * (Postgres uses postgres/template1, MySQL/MariaDB selects none), so a
+     * database that does not exist yet still passes.
+     */
+    connectionOnly: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
     if (data.sourceKind === 'server' && (!data.serverId || !data.serverId.trim())) {

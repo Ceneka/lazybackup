@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label"
 import { safeInternalPath } from "@/lib/auth/redirect"
 import { useAuth } from "@/lib/hooks/useAuth"
 import { Loader2Icon } from "lucide-react"
+import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
 import { FormEvent, Suspense, useEffect, useState } from "react"
 
@@ -163,6 +164,25 @@ function LoginForm() {
             <AlertTitle>Sign-in failed</AlertTitle>
             <AlertDescription>{formError}</AlertDescription>
           </Alert>
+        ) : null}
+
+        <p className="text-center text-sm text-muted-foreground">
+          <a
+            href="https://github.com/Ceneka/lazybackup/blob/main/docs/troubleshooting.md#lost-password"
+            target="_blank"
+            rel="noreferrer"
+            className="underline underline-offset-4"
+          >
+            Forgot password?
+          </a>
+        </p>
+        {status.recoveryAvailable ? (
+          <p className="text-center text-sm text-muted-foreground">
+            Restoring a lost LazyBackup?{" "}
+            <Link href="/recover" className="underline underline-offset-4">
+              Recover from a backup
+            </Link>
+          </p>
         ) : null}
       </div>
     </div>

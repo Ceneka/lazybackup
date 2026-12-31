@@ -46,6 +46,7 @@ await client.execute(`
   CREATE TABLE backup_history (
     id TEXT PRIMARY KEY NOT NULL,
     version_path TEXT,
+    stopped_containers TEXT,
     config_id TEXT,
     status TEXT,
     start_time INTEGER,

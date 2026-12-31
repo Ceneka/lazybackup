@@ -8,14 +8,17 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { LoadingButton } from "@/components/ui/loading-button"
 import { MIN_PASSWORD_LENGTH } from "@/lib/auth/constants"
+import { isLoopbackHostname } from "@/lib/auth/loopback"
 import { useAuth } from "@/lib/hooks/useAuth"
+import { AlertTriangleIcon } from "lucide-react"
 import Link from "next/link"
 import { usePathname } from "next/navigation"
-import { useState, type FormEvent } from "react"
+import { useEffect, useState, type FormEvent } from "react"
 import { toast } from "sonner"
 
 export function AuthSetupPrompt() {
@@ -23,6 +26,11 @@ export function AuthSetupPrompt() {
   const [password, setPassword] = useState("")
   const [confirm, setConfirm] = useState("")
   const [error, setError] = useState<string | null>(null)
+  const [hostname, setHostname] = useState<string | null>(null)
+
+  useEffect(() => {
+    setHostname(window.location.hostname)
+  }, [])
 
   const pathname = usePathname()
   // The recovery page must stay usable on a fresh instance; never cover it.
@@ -73,6 +81,8 @@ export function AuthSetupPrompt() {
 
   const passwordTooShort = password.length > 0 && password.length < MIN_PASSWORD_LENGTH
   const mismatch = confirm.length > 0 && password !== confirm
+  const fromAnotherDevice =
+    hostname !== null && !isLoopbackHostname(hostname)
 
   return (
     <AlertDialog open={open}>
@@ -88,6 +98,19 @@ export function AuthSetupPrompt() {
             and keys and can set a password before you do.
           </p>
         </AlertDialogHeader>
+
+        {fromAnotherDevice ? (
+          <Alert variant="warning">
+            <AlertTriangleIcon aria-hidden />
+            <AlertTitle>This page is open from another device</AlertTitle>
+            <AlertDescription>
+              You reached LazyBackup at {hostname}. It has no password yet, so
+              anyone who can reach this address can see your servers and keys
+              or set a password first. Set a password now, or close this page
+              and use LazyBackup only from this machine.
+            </AlertDescription>
+          </Alert>
+        ) : null}
 
         <form
           onSubmit={(event) => void handleSetPassword(event)}
@@ -174,7 +197,7 @@ export function AuthSetupPrompt() {
         <p className="text-center text-sm text-muted-foreground">
           Restoring a lost LazyBackup?{" "}
           <Link href="/recover" className="underline underline-offset-4">
-            Recover from a friend
+            Recover from a backup
           </Link>
         </p>
       </AlertDialogContent>

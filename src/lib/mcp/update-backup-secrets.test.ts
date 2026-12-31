@@ -7,6 +7,7 @@ let historyFixture: Row = null
 let extraFindFirstResults: Row[] = []
 let findFirstCalls = 0
 const updates: Array<Record<string, unknown>> = []
+let lastRestoreOptions: Record<string, unknown> | undefined
 
 // Snapshot the real modules mocked below so afterAll can put them back:
 // mock.restore() does not undo mock.module(), and later files in a
@@ -71,7 +72,10 @@ mock.module('@/lib/auth/audit', () => ({
 
 mock.module('@/lib/backup', () => ({
   executeBackup: async () => undefined,
-  restoreDatabaseBackup: async () => ({}),
+  restoreDatabaseBackup: async (_id: string, options?: Record<string, unknown>) => {
+    lastRestoreOptions = options
+    return {}
+  },
   restoreDockerVolumeBackup: async () => ({}),
   restoreGitRepoBackup: async () => ({}),
   restorePathBackup: async () => ({}),
@@ -533,6 +537,61 @@ describe('MCP restore retarget permission', () => {
       targetPath: '/srv/app',
     })
     expect('isError' in allowed).toBe(false)
+  })
+
+  test('does not force allowRetarget when a database target matches the recorded defaults', async () => {
+    lastRestoreOptions = undefined
+    configFixture = {
+      ...databaseConfig(),
+      id: 'cfg-db',
+      enabled: false,
+      instanceBackupPassphrase: null,
+      preBackupCommands: null,
+      postBackupCommands: null,
+      onFailureCommands: null,
+      restoreTestImage: null,
+    }
+    historyFixture = {
+      id: 'h-db',
+      status: 'success',
+      artifactPath: '/backups/db/appdb.sql.gz',
+      configSnapshot: JSON.stringify({
+        version: 1,
+        capturedAt: new Date().toISOString(),
+        sourceKind: 'server',
+        sourceType: 'database',
+        serverId: 'srv-1',
+        sourcePath: 'appdb',
+        dbEngine: 'postgres',
+        dbName: 'appdb',
+        destinationKind: 'local',
+        destinationPath: '/backups/db',
+        copyOfConfigId: 'parent-1',
+      }),
+      backupConfig: {
+        ...databaseConfig(),
+        id: 'cfg-db-copy',
+        name: 'Copy',
+        copyOfConfigId: 'parent-1',
+        destinationPath: '/backups/db-copy',
+        dbHost: null,
+        dbUser: 'postgres',
+        dbClient: 'native',
+        dbPassword: null,
+        enabled: false,
+        instanceBackupPassphrase: null,
+        preBackupCommands: null,
+        postBackupCommands: null,
+        onFailureCommands: null,
+        restoreTestImage: null,
+      },
+    }
+    const result = await restoreHistoryOp(noExecCtx, 'h-db', true, {
+      databaseName: 'appdb',
+      databaseTarget: { host: '127.0.0.1' },
+    })
+    expect('isError' in result).toBe(false)
+    expect(lastRestoreOptions?.allowRetarget).toBe(false)
   })
 })
 

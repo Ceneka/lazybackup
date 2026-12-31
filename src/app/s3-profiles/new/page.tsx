@@ -17,6 +17,7 @@ const empty: S3ProfileInput = {
   accessKeyId: "",
   secretAccessKey: "",
   forcePathStyle: true,
+  allowPrivateEndpoint: false,
 }
 
 export default function NewS3ProfilePage() {

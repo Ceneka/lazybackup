@@ -2,6 +2,7 @@ import { db } from '@/lib/db'
 import { servers } from '@/lib/db/schema'
 import { eq } from 'drizzle-orm'
 import { getActiveAgeKey } from '@/lib/crypto/keys'
+import { missingEncryptionKeyMessage } from '@/lib/crypto/encryption-key-message'
 import {
   jobTransfersThroughServer,
   passwordOnlyTransferError,
@@ -41,7 +42,9 @@ export async function assertTransferServersHaveKeys(config: {
     !(await getActiveAgeKey())
   ) {
     throw new TransferKeyRequiredError(
-      'Encryption is required for this backup (friend destinations always encrypt). Create an encryption key in Settings → Encryption first.'
+      missingEncryptionKeyMessage({
+        peerDestination: config.destinationKind === 'peer',
+      })
     )
   }
 

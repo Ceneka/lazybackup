@@ -53,11 +53,17 @@ export const BACKUP_FIELD_DOCS = {
     'Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only',
   allowEmptySource:
     'Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder, Docker volume and database backups, and linked copies',
+  stopContainers:
+    'Container names stopped while a path or Docker volume backup is copied, then started again (max 200; local/server sources only). Tokens need `remote_exec`',
+  stopVolumeContainers:
+    'Docker volumes only: stop every running container that uses the volume during the backup, then start those again. Tokens need `remote_exec`',
   bandwidthLimitKbps: 'Transfer cap in KiB/s; null is unlimited',
   runTimeoutMinutes: 'Stop a run after this many minutes; null is no limit',
   restoreTestIntervalDays: 'Days between automatic restore tests; null or 0 is off',
   restoreTestImage:
     'Docker image for database restore tests; null picks one. Tokens need `remote_exec`',
+  successPingUrl:
+    'Optional extra success ping URL for this backup (same URL and tag rules as the global success ping); sent as well as the global one. Null/empty means none',
   enableVersioning:
     'Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted',
   versionsToKeep:

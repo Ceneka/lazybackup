@@ -26,19 +26,32 @@ describe('assertTransferServersHaveKeys encryption preflight', () => {
         sourceKind: 'local',
         destinationKind: 'peer',
       })
-    ).rejects.toThrow(/Create an encryption key in Settings/)
+    ).rejects.toThrow(/Create an encryption key first/)
+    await expect(
+      assertTransferServersHaveKeys({
+        sourceType: 'path',
+        sourceKind: 'local',
+        destinationKind: 'peer',
+      })
+    ).rejects.toThrow(/Friend destinations always encrypt/)
   })
 
   test('refuses encryption on any destination without an active key', async () => {
     activeKey = null
-    await expect(
-      assertTransferServersHaveKeys({
+    let message = ''
+    try {
+      await assertTransferServersHaveKeys({
         sourceType: 'path',
         sourceKind: 'local',
         destinationKind: 'local',
         enableEncryption: true,
       })
-    ).rejects.toThrow(/Encryption is required/)
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error)
+    }
+    expect(message).toMatch(/Create an encryption key first/)
+    expect(message).toMatch(/Settings → Encryption/)
+    expect(message).not.toMatch(/Friend destinations/)
   })
 
   test('passes once a vault key exists', async () => {

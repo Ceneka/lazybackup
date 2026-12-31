@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { restoreDatabaseTargetSchema } from './database-restore-target';
 
 /** POST /api/history/:id/restore — MCP-style confirm gate plus optional target. */
 export const restoreHistorySchema = z.object({
@@ -6,6 +7,10 @@ export const restoreHistorySchema = z.object({
   allowRetarget: z.boolean().optional(),
   volumeName: z.string().min(1).optional(),
   databaseName: z.string().min(1).optional(),
+  /** Database target connection overrides (Postgres/MySQL/MariaDB only). */
+  databaseTarget: restoreDatabaseTargetSchema.optional(),
+  /** Create the target database if it does not exist (after the dump passed its checks). */
+  createDatabase: z.boolean().optional(),
   targetPath: z.string().min(1).optional(),
   /** Restore onto this server instead of the original source (or onto SSH from a local source). */
   targetServerId: z.string().min(1).nullable().optional(),

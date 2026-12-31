@@ -183,3 +183,71 @@ describe('PUT /api/backups/:id lifecycle command permissions', () => {
     expect(body.error).toMatch(/remote_exec/);
   });
 });
+
+describe('stop containers require remote_exec', () => {
+  test('creating a backup with stopContainers needs remote_exec', async () => {
+    const denied = await POST(
+      request('POST', 'http://localhost/api/backups', noExecToken, baseConfig({
+        destinationPath: '/backups/stop-denied',
+        stopContainers: ['app'],
+      }))
+    );
+    expect(denied.status).toBe(403);
+    expect(((await denied.json()) as { error: string }).error).toMatch(/remote_exec/);
+
+    const allowed = await POST(
+      request('POST', 'http://localhost/api/backups', execToken, baseConfig({
+        name: 'Stop containers',
+        destinationPath: '/backups/stop-allowed',
+        stopContainers: [' app ', 'app'],
+      }))
+    );
+    expect(allowed.status).toBe(201);
+    const body = (await allowed.json()) as Record<string, unknown>;
+    expect(body.stopContainers).toEqual(['app']);
+    expect(body.stopVolumeContainers).toBe(false);
+  });
+
+  test('updating stop fields needs remote_exec; clearing does not', async () => {
+    const id = await insertConfig({ stopContainers: ['app'] });
+    const denied = await PUT(
+      request('PUT', `http://localhost/api/backups/${id}`, noExecToken, {
+        stopContainers: ['app', 'db'],
+      }),
+      { params: Promise.resolve({ id }) }
+    );
+    expect(denied.status).toBe(403);
+
+    const cleared = await PUT(
+      request('PUT', `http://localhost/api/backups/${id}`, noExecToken, {
+        stopContainers: null,
+      }),
+      { params: Promise.resolve({ id }) }
+    );
+    expect(cleared.status).toBe(200);
+    expect(((await cleared.json()) as Record<string, unknown>).stopContainers).toBeNull();
+  });
+
+  test('moving a backup that stops containers to another source host is denied', async () => {
+    const id = await insertConfig({ stopContainers: ['app'] });
+    await testDb.insert(schema.servers).values({
+      id: 'srv-stop-1',
+      name: 'stop box',
+      host: '10.0.0.6',
+      port: 22,
+      username: 'root',
+      authType: 'key',
+      privateKey: 'not-used',
+      sshKeyId: null,
+    });
+    const response = await PUT(
+      request('PUT', `http://localhost/api/backups/${id}`, noExecToken, {
+        sourceKind: 'server',
+        serverId: 'srv-stop-1',
+      }),
+      { params: Promise.resolve({ id }) }
+    );
+    expect(response.status).toBe(403);
+    expect(((await response.json()) as { error: string }).error).toMatch(/remote_exec/);
+  });
+});

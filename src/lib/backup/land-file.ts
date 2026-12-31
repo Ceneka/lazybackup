@@ -26,6 +26,7 @@ import {
   writeTemporarySshIdentityFile,
   type Server,
 } from '@/lib/ssh';
+import { assertNotRestrictedShell } from '@/lib/ssh/restricted-shell';
 import { constants as fsConstants } from 'fs';
 import fs from 'fs/promises';
 import type { SshSession } from '@/lib/ssh/session';
@@ -258,7 +259,9 @@ export async function landLocalFileArtifact(options: {
     const destKey = await resolvePrivateKeyForServer(normalizeServer(options.destinationServer));
     const { path: destKeyPath, cleanup: cleanupDestIdentity } =
       await writeTemporarySshIdentityFile(destKey);
-    const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(destSsh);
+    const { rsyncAvailable, scpAvailable, restrictedShell } =
+      await getBackupTransportCapabilities(destSsh);
+    assertNotRestrictedShell(restrictedShell);
     const remoteArchivePath = `${options.remoteDestination.replace(/\/+$/, '')}/${archiveName}`;
     // Upload under a temporary name, check it there and only then rename: an
     // interrupted or corrupted upload never replaces the previous good archive.

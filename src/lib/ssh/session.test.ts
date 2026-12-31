@@ -229,6 +229,39 @@ describe('openSshSession (key auth)', () => {
       'Not connected to server'
     );
   });
+
+  test('downloadFile streams cat output to a 0600 file and removes it on failure', async () => {
+    const { spawnImpl, calls } = fakeSpawn((call) => {
+      if (isMaster(call)) return { code: 0 };
+      return { code: 0, stdout: 'archive-bytes' };
+    });
+    const session = await openSshSession(keyServer(), { spawnImpl, ...identitySeams() });
+    const dest = path.join(root, 'lazybackup-instance-a.tar.gz');
+    const progress: number[] = [];
+    const result = await session.downloadFile('/srv/backups/lazybackup-instance-a.tar.gz', dest, {
+      onProgress: (bytes) => progress.push(bytes),
+    });
+    expect(result.size).toBe(13);
+    expect(readFileSync(dest, 'utf8')).toBe('archive-bytes');
+    expect((await fs.stat(dest)).mode & 0o777).toBe(0o600);
+    expect(progress.at(-1)).toBe(13);
+    const cat = calls[1]!;
+    expect(cat.args.join(' ')).toContain("cat -- '/srv/backups/lazybackup-instance-a.tar.gz'");
+    await session.disposeAsync();
+
+    const failing = fakeSpawn((call) => {
+      if (isMaster(call)) return { code: 0 };
+      return { code: 1, stderr: 'No such file' };
+    });
+    const broken = await openSshSession(keyServer(), {
+      spawnImpl: failing.spawnImpl,
+      ...identitySeams(),
+    });
+    const missing = path.join(root, 'missing.tar.gz');
+    await expect(broken.downloadFile('/srv/missing', missing)).rejects.toThrow('No such file');
+    await expect(fs.access(missing)).rejects.toThrow();
+    await broken.disposeAsync();
+  });
 });
 
 describe('openSshSession (password auth)', () => {

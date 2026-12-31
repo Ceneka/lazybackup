@@ -20,13 +20,22 @@ export const FAILURE_WEBHOOK_BODY_KEY = 'failureWebhookBody';
 
 export const WEBHOOK_TIMEOUT_MS = 5_000;
 
-export type BackupWebhookEvent =
-  | 'backup.failed'
-  | 'backup.overdue'
-  | 'backup.verify_failed'
-  | 'backup.restore_test_failed'
-  | 'restore.failed'
-  | 'instance.startup_failed';
+import type { FailureEventType } from '@/lib/notify/events';
+
+export type BackupWebhookEvent = FailureEventType | 'backup.warning';
+
+export type NotificationContextFields = {
+  /** Source server name, or "This host". */
+  serverName?: string | null;
+  /** Readable source description (never secrets). */
+  source?: string | null;
+  /** Readable destination description (never secrets). */
+  destination?: string | null;
+  /** Link to the run or backup page; empty when no public URL is known. */
+  url?: string | null;
+  /** Instance name setting (defaults to "LazyBackup"). */
+  instanceName?: string | null;
+};
 
 export type BackupFailedPayload = {
   event: BackupWebhookEvent;
@@ -41,7 +50,35 @@ export type BackupFailedPayload = {
   restoreId?: string;
   /** restore.failed only: human description of the restore target. */
   restoreTarget?: string;
-};
+  /** backup.containers_not_started: Docker host and container names left stopped. */
+  host?: string;
+  containers?: string[];
+} & NotificationContextFields;
+
+/** Copy the context fields that are explicitly set (undefined stays omitted). */
+export function pickContextFields(
+  input: NotificationContextFields
+): NotificationContextFields {
+  const out: NotificationContextFields = {};
+  if (input.serverName !== undefined) out.serverName = input.serverName;
+  if (input.source !== undefined) out.source = input.source;
+  if (input.destination !== undefined) out.destination = input.destination;
+  if (input.url !== undefined) out.url = input.url;
+  if (input.instanceName !== undefined) out.instanceName = input.instanceName;
+  return out;
+}
+
+/** Every delivered payload carries all context fields (empty when unknown). */
+export function withPayloadDefaults<T extends NotificationContextFields>(payload: T): T {
+  return {
+    ...payload,
+    serverName: payload.serverName ?? null,
+    source: payload.source ?? '',
+    destination: payload.destination ?? '',
+    url: payload.url ?? '',
+    instanceName: payload.instanceName ?? '',
+  };
+}
 
 export type FailureWebhookConfig = {
   url: string;
@@ -79,7 +116,7 @@ export function buildBackupFailedPayload(input: {
   backupName?: string | null;
   endedAt?: Date;
   retryAttempts?: number;
-}): BackupFailedPayload {
+} & NotificationContextFields): BackupFailedPayload {
   const payload: BackupFailedPayload = {
     event: 'backup.failed',
     backupName: input.backupName ?? null,
@@ -87,6 +124,7 @@ export function buildBackupFailedPayload(input: {
     historyId: input.historyId,
     errorMessage: input.errorMessage,
     endedAt: (input.endedAt ?? new Date()).toISOString(),
+    ...pickContextFields(input),
   };
   if (input.retryAttempts !== undefined) {
     payload.retryAttempts = input.retryAttempts;
@@ -100,7 +138,7 @@ export function buildBackupOverduePayload(input: {
   configId?: string | null;
   backupName?: string | null;
   endedAt?: Date;
-}): BackupFailedPayload {
+} & NotificationContextFields): BackupFailedPayload {
   return {
     event: 'backup.overdue',
     backupName: input.backupName ?? null,
@@ -108,6 +146,25 @@ export function buildBackupOverduePayload(input: {
     historyId: input.historyId ?? '',
     errorMessage: input.errorMessage,
     endedAt: (input.endedAt ?? new Date()).toISOString(),
+    ...pickContextFields(input),
+  };
+}
+
+export function buildBackupWarningPayload(input: {
+  historyId: string;
+  errorMessage: string;
+  configId?: string | null;
+  backupName?: string | null;
+  endedAt?: Date;
+} & NotificationContextFields): BackupFailedPayload {
+  return {
+    event: 'backup.warning',
+    backupName: input.backupName ?? null,
+    configId: input.configId ?? null,
+    historyId: input.historyId,
+    errorMessage: input.errorMessage,
+    endedAt: (input.endedAt ?? new Date()).toISOString(),
+    ...pickContextFields(input),
   };
 }
 
@@ -118,7 +175,7 @@ export function buildVerifyFailedPayload(input: {
   configId?: string | null;
   backupName?: string | null;
   endedAt?: Date;
-}): BackupFailedPayload {
+} & NotificationContextFields): BackupFailedPayload {
   return {
     event: 'backup.verify_failed',
     backupName: input.backupName ?? null,
@@ -126,6 +183,7 @@ export function buildVerifyFailedPayload(input: {
     historyId: input.verifyId,
     errorMessage: input.errorMessage,
     endedAt: (input.endedAt ?? new Date()).toISOString(),
+    ...pickContextFields(input),
   };
 }
 
@@ -136,7 +194,7 @@ export function buildRestoreTestFailedPayload(input: {
   configId?: string | null;
   backupName?: string | null;
   endedAt?: Date;
-}): BackupFailedPayload {
+} & NotificationContextFields): BackupFailedPayload {
   return {
     event: 'backup.restore_test_failed',
     backupName: input.backupName ?? null,
@@ -144,6 +202,31 @@ export function buildRestoreTestFailedPayload(input: {
     historyId: input.verifyId,
     errorMessage: input.errorMessage,
     endedAt: (input.endedAt ?? new Date()).toISOString(),
+    ...pickContextFields(input),
+  };
+}
+
+export function buildContainersNotStartedPayload(input: {
+  historyId: string;
+  host: string;
+  containers: string[];
+  errorMessage?: string;
+  configId?: string | null;
+  backupName?: string | null;
+  endedAt?: Date;
+}): BackupFailedPayload {
+  const errorMessage =
+    input.errorMessage ??
+    `Containers not started on ${input.host}: ${input.containers.join(', ')}`;
+  return {
+    event: 'backup.containers_not_started',
+    backupName: input.backupName ?? null,
+    configId: input.configId ?? null,
+    historyId: input.historyId,
+    errorMessage,
+    endedAt: (input.endedAt ?? new Date()).toISOString(),
+    host: input.host,
+    containers: input.containers,
   };
 }
 
@@ -155,7 +238,7 @@ export function buildRestoreFailedPayload(input: {
   backupName?: string | null;
   restoreTarget?: string | null;
   endedAt?: Date;
-}): BackupFailedPayload {
+} & NotificationContextFields): BackupFailedPayload {
   return {
     event: 'restore.failed',
     backupName: input.backupName ?? null,
@@ -165,6 +248,7 @@ export function buildRestoreFailedPayload(input: {
     restoreTarget: input.restoreTarget ?? '',
     errorMessage: input.errorMessage,
     endedAt: (input.endedAt ?? new Date()).toISOString(),
+    ...pickContextFields(input),
   };
 }
 
@@ -172,16 +256,18 @@ export function buildStartupFailedPayload(input: {
   version: string;
   error: string;
   endedAt?: Date;
-}): BackupFailedPayload {
+} & NotificationContextFields): BackupFailedPayload {
   return {
     event: 'instance.startup_failed',
     backupName: null,
     configId: null,
     historyId: '',
+    instanceName: input.instanceName,
     errorMessage:
       `LazyBackup ${input.version} did not finish starting, so scheduled backups may not run: ${input.error}. ` +
       'See the container log.',
     endedAt: (input.endedAt ?? new Date()).toISOString(),
+    ...pickContextFields(input),
   };
 }
 
@@ -197,6 +283,11 @@ export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKe
     endedAt: payload.endedAt,
     retryAttempts:
       payload.retryAttempts !== undefined ? String(payload.retryAttempts) : '0',
+    serverName: payload.serverName ?? '',
+    source: payload.source ?? '',
+    destination: payload.destination ?? '',
+    url: payload.url ?? '',
+    instanceName: payload.instanceName ?? '',
     title:
       payload.event === 'backup.overdue'
         ? 'Backup overdue'
@@ -204,10 +295,14 @@ export function payloadToTags(payload: BackupFailedPayload): Record<WebhookTagKe
           ? 'Backup verification found problems'
           : payload.event === 'backup.restore_test_failed'
             ? 'Backup restore test failed'
+          : payload.event === 'backup.containers_not_started'
+            ? 'Containers not started after backup'
           : payload.event === 'restore.failed'
             ? 'Restore failed'
           : payload.event === 'instance.startup_failed'
             ? 'LazyBackup failed to start'
+          : payload.event === 'backup.warning'
+            ? 'Backup finished with warnings'
             : 'Backup failed',
   };
 }
@@ -303,8 +398,31 @@ export function parseWebhookHeaders(
   return { ok: true, headers };
 }
 
+/** Hide URLs/tokens/passwords that a low-level error might echo. */
+export function scrubNotificationError(
+  message: string,
+  secrets: Array<string | null | undefined> = []
+): string {
+  let out = message
+  for (const raw of secrets) {
+    const secret = (raw ?? '').trim()
+    if (!secret || secret.length < 4) continue
+    out = out.split(secret).join('[redacted]')
+    try {
+      const parsed = new URL(secret)
+      if (parsed.pathname && parsed.pathname !== '/') {
+        out = out.split(parsed.pathname).join('[redacted]')
+      }
+      if (parsed.search) out = out.split(parsed.search).join('[redacted]')
+    } catch {
+      // not a URL
+    }
+  }
+  return out.replace(/\s+/g, ' ').trim().slice(0, 500)
+}
+
 export function buildDefaultWebhookBody(payload: BackupFailedPayload): string {
-  return JSON.stringify(payload);
+  return JSON.stringify(withPayloadDefaults(payload));
 }
 
 /**
@@ -321,7 +439,8 @@ export async function postFailureWebhook(
       ? { url: config, method: 'POST', headersRaw: '', bodyTemplate: '' }
       : config;
 
-  const tags = payloadToTags(payload);
+  const fullPayload = withPayloadDefaults(payload);
+  const tags = payloadToTags(fullPayload);
   const resolvedUrl = applyWebhookUrlTemplate(cfg.url, tags).trim();
   const validation = validateFailureWebhookUrl(resolvedUrl);
   if (!validation.ok) {
@@ -345,7 +464,7 @@ export async function postFailureWebhook(
     const template = cfg.bodyTemplate.trim();
     body = template
       ? applyWebhookTemplate(template, tags)
-      : buildDefaultWebhookBody(payload);
+      : buildDefaultWebhookBody(fullPayload);
 
     const hasContentType = Object.keys(headers).some(
       (k) => k.toLowerCase() === 'content-type'
@@ -433,8 +552,50 @@ export async function loadFailureWebhookConfig(): Promise<FailureWebhookConfig |
   };
 }
 
+/** Alert about containers left stopped after a run. Never throws. */
+export async function notifyContainersNotStarted(input: {
+  historyId: string;
+  host: string;
+  containers: string[];
+  errorMessage?: string;
+  configId?: string | null;
+  backupName?: string | null;
+}): Promise<void> {
+  try {
+    const { loadBackupNoticeContext } = await import('@/lib/notify/context');
+    const info = await loadBackupNoticeContext({
+      historyId: input.historyId,
+      configId: input.configId,
+    });
+    const payload: BackupFailedPayload = {
+      ...buildContainersNotStartedPayload({
+        ...input,
+        configId: input.configId ?? info?.configId ?? null,
+        backupName: input.backupName ?? info?.backupName ?? null,
+      }),
+      ...(info
+        ? {
+            serverName: info.serverName,
+            source: info.source,
+            destination: info.destination,
+          }
+        : {}),
+    };
+    const { dispatchNotificationEvent } = await import('./dispatcher');
+    const result = await dispatchNotificationEvent(payload);
+    if (result.configured && !result.ok) {
+      console.error(
+        `Containers-not-started alert failed, will be sent again later: ${result.error ?? 'unknown error'}`
+      );
+    }
+  } catch (error) {
+    console.error('Containers-not-started notify error:', error);
+  }
+}
+
 /**
- * Look up settings + history context and fire the failure webhook (fire-and-forget safe).
+ * Look up settings + history context and dispatch the failure alert to the
+ * main webhook and every subscribed channel (fire-and-forget safe).
  */
 export async function notifyBackupFailure(input: {
   historyId: string;
@@ -444,50 +605,33 @@ export async function notifyBackupFailure(input: {
   retryAttempts?: number;
 }): Promise<void> {
   try {
-    const config = await loadFailureWebhookConfig();
-    if (!config) return;
-
-    const { db } = await import('@/lib/db');
-    const { backupConfigs, backupHistory } = await import('@/lib/db/schema');
-    const { eq } = await import('drizzle-orm');
-
-    let configId = input.configId ?? null;
-    let backupName = input.backupName ?? null;
-
-    if (!configId || !backupName) {
-      const history = await db.query.backupHistory.findFirst({
-        where: eq(backupHistory.id, input.historyId),
-        columns: { configId: true },
-        with: {
-          backupConfig: {
-            columns: { name: true },
-          },
-        },
-      });
-      configId = configId ?? history?.configId ?? null;
-      backupName = backupName ?? history?.backupConfig?.name ?? null;
-    }
-
-    if (configId && !backupName) {
-      const configRow = await db.query.backupConfigs.findFirst({
-        where: eq(backupConfigs.id, configId),
-        columns: { name: true },
-      });
-      backupName = configRow?.name ?? null;
-    }
-
+    const { loadBackupNoticeContext } = await import('@/lib/notify/context');
+    const info = await loadBackupNoticeContext({
+      historyId: input.historyId,
+      configId: input.configId,
+    });
+    const configId = input.configId ?? info?.configId ?? null;
+    const backupName = input.backupName ?? info?.backupName ?? null;
     const payload = buildBackupFailedPayload({
       historyId: input.historyId,
       errorMessage: input.errorMessage,
       configId,
       backupName,
       retryAttempts: input.retryAttempts,
+      ...(info
+        ? {
+            serverName: info.serverName,
+            source: info.source,
+            destination: info.destination,
+          }
+        : {}),
     });
-
-    const { sendAlertReliably } = await import('./alert-outbox');
-    const result = await sendAlertReliably(config, payload);
-    if (!result.ok) {
-      console.error(`Failure webhook failed, will be sent again later: ${result.error}`);
+    const { dispatchNotificationEvent } = await import('./dispatcher');
+    const result = await dispatchNotificationEvent(payload);
+    if (result.configured && !result.ok) {
+      console.error(
+        `Failure notification failed, will be sent again later: ${result.error ?? 'unknown error'}`
+      );
     }
   } catch (error) {
     console.error('Failure webhook notify error:', error);
@@ -555,6 +699,7 @@ export async function notifyRestoreFailure(
   input: RestoreFailureNotice,
   overrides: RestoreFailureNotifyOverrides = {}
 ): Promise<boolean> {
+  const legacyPath = Boolean(overrides.send || overrides.loadWebhook);
   const loadWebhook = overrides.loadWebhook ?? loadFailureWebhookConfig;
   const send =
     overrides.send ??
@@ -572,8 +717,43 @@ export async function notifyRestoreFailure(
     });
   const now = overrides.now ?? (() => new Date());
   try {
-    const webhook = await loadWebhook();
-    if (!webhook) return false;
+    if (legacyPath) {
+      const webhook = await loadWebhook();
+      if (!webhook) return false;
+      let backupName = input.backupName ?? null;
+      if (!backupName && input.configId) {
+        backupName = await loadBackupName(input.configId);
+      }
+      let restoreTarget = input.restoreTarget ?? null;
+      if (!restoreTarget && input.target) {
+        const { serverId } = input.target;
+        // The alert must go out even when the name lookup fails: fall back to the id.
+        const serverName = serverId
+          ? await loadServerName(serverId).catch(() => null)
+          : null;
+        restoreTarget = formatRestoreTarget(input.target, serverName);
+      }
+      const payload = buildRestoreFailedPayload({
+        restoreId: input.restoreId ?? null,
+        historyId: input.historyId,
+        configId: input.configId,
+        backupName,
+        restoreTarget,
+        errorMessage: input.errorMessage,
+        endedAt: input.endedAt ?? now(),
+      });
+      const result = await send(webhook, payload);
+      if (!result.ok) {
+        logError(
+          `Restore failure webhook failed for restore ${input.restoreId ?? '(unknown)'}: ${
+            result.error ?? 'unknown error'
+          }`
+        );
+        return false;
+      }
+      return true;
+    }
+
     let backupName = input.backupName ?? null;
     if (!backupName && input.configId) {
       backupName = await loadBackupName(input.configId);
@@ -581,7 +761,6 @@ export async function notifyRestoreFailure(
     let restoreTarget = input.restoreTarget ?? null;
     if (!restoreTarget && input.target) {
       const { serverId } = input.target;
-      // The alert must go out even when the name lookup fails: fall back to the id.
       const serverName = serverId
         ? await loadServerName(serverId).catch(() => null)
         : null;
@@ -596,8 +775,9 @@ export async function notifyRestoreFailure(
       errorMessage: input.errorMessage,
       endedAt: input.endedAt ?? now(),
     });
-    const result = await send(webhook, payload);
-    if (!result.ok) {
+    const { dispatchNotificationEvent } = await import('./dispatcher');
+    const result = await dispatchNotificationEvent(payload);
+    if (result.configured && !result.ok) {
       logError(
         `Restore failure webhook failed for restore ${input.restoreId ?? '(unknown)'}: ${
           result.error ?? 'unknown error'
@@ -605,7 +785,7 @@ export async function notifyRestoreFailure(
       );
       return false;
     }
-    return true;
+    return result.ok;
   } catch (error) {
     logError('Restore failure webhook notify error:', error);
     return false;

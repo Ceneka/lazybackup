@@ -10,11 +10,13 @@ services:
     container_name: lazybackup
     restart: unless-stopped
     ports:
-      # Published on all interfaces by default. A fresh instance has no password
-      # until you set one (Settings -> General), so bind loopback only
-      # (`127.0.0.1:${PORT:-3000}:3000`) or firewall this port before first start.
+      # Loopback only by default: a fresh instance has no password until you set
+      # one (Settings → Sign-in & access). After you set a password, set
+      # BIND_ADDRESS=0.0.0.0 in .env to reach it from your LAN (or your LAN IP).
       # Anything beyond your LAN belongs behind a TLS reverse proxy.
-      - "${PORT:-3000}:3000"
+      # Upgrading from an older compose file that published on all interfaces?
+      # Add BIND_ADDRESS=0.0.0.0 to .env to keep that access.
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000"
     environment:
       # SQLite must live on a volume or it is lost on every image rebuild/recreate.
       DATABASE_URL: file:/app/data/data.db
@@ -49,9 +51,11 @@ services:
       # Same host dir at both paths: UI/examples use /backups/... but older docs used /app/backups/...
       - "${BACKUP_STORAGE_PATH:-./backups}:/backups"
       - "${BACKUP_STORAGE_PATH:-./backups}:/app/backups"
-      # Prefer a dedicated directory holding only the keys backups need
-      # (e.g. SSH_KEYS_PATH=./lazybackup-ssh) over the whole ~/.ssh.
-      - "${SSH_KEYS_PATH:-~/.ssh}:/root/.ssh:ro"
+      # Dedicated host folder for SSH keys, read-only. It starts empty; generate
+      # keys in the app or copy the key files you need into ./lazybackup-ssh.
+      # Upgrading from an older compose file that mounted ~/.ssh? Set
+      # SSH_KEYS_PATH=~/.ssh in .env to keep that mount (a dedicated folder is safer).
+      - "${SSH_KEYS_PATH:-./lazybackup-ssh}:/root/.ssh:ro"
       # Docker volumes / docker-exec DB dumps on THIS host. The image includes
       # the docker CLI; mount the host socket below (root-equivalent control of
       # the host, so only on a password-protected instance not exposed to the

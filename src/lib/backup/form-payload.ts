@@ -59,6 +59,10 @@ export type BackupFormData = {
   preserveMetadata: boolean
   /** Path/volume/database backups and copies: run even when the source is unexpectedly empty. */
   allowEmptySource: boolean
+  /** Containers stopped while a path/docker_volume source is copied. */
+  stopContainers: string[]
+  /** Docker volumes only: stop every running container that uses the volume. */
+  stopVolumeContainers: boolean
   /** Optional cap in MB/s (decimal); empty = unlimited. Stored as KiB/s. */
   bandwidthLimitMbps: string
   /** Optional run time limit in minutes; empty = no limit. */
@@ -67,6 +71,8 @@ export type BackupFormData = {
   restoreTestIntervalDays: string
   /** Optional Docker image for the disposable database restore test. */
   restoreTestImage: string
+  /** Optional extra success ping URL for this backup. */
+  successPingUrl: string
   enableVersioning: boolean
   versionsToKeep: number
   versionRetentionMode: "count" | "gfs"
@@ -129,6 +135,8 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
       deleteExtraneous: false,
       preserveMetadata: false,
       allowEmptySource: data.allowEmptySource,
+      stopContainers: null,
+      stopVolumeContainers: false,
       bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
       runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
       restoreTestIntervalDays:
@@ -136,6 +144,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
           ? null
           : parseRestoreTestIntervalDays(data.restoreTestIntervalDays),
       restoreTestImage: (data.restoreTestImage ?? "").trim() || null,
+      successPingUrl: (data.successPingUrl ?? "").trim() || null,
       enableVersioning:
         data.destinationKind === "peer" ? true : data.enableVersioning,
       versionsToKeep: data.versionsToKeep,
@@ -254,6 +263,20 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
         data.sourceType === "docker_volume" ||
         data.sourceType === "database") &&
       data.allowEmptySource,
+    stopContainers:
+      (data.sourceKind === "local" || data.sourceKind === "server") &&
+      (data.sourceType === "path" || data.sourceType === "docker_volume") &&
+      (data.stopContainers ?? []).length > 0
+        ? [
+            ...new Set(
+              (data.stopContainers ?? []).map((name) => name.trim()).filter(Boolean)
+            ),
+          ]
+        : null,
+    stopVolumeContainers:
+      (data.sourceKind === "local" || data.sourceKind === "server") &&
+      data.sourceType === "docker_volume" &&
+      data.stopVolumeContainers,
     bandwidthLimitKbps: parseBandwidthLimitMbps(data.bandwidthLimitMbps),
     runTimeoutMinutes: parseRunTimeoutMinutes(data.runTimeoutMinutes),
     restoreTestIntervalDays:
@@ -261,6 +284,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
         ? null
         : parseRestoreTestIntervalDays(data.restoreTestIntervalDays),
     restoreTestImage: (data.restoreTestImage ?? "").trim() || null,
+    successPingUrl: (data.successPingUrl ?? "").trim() || null,
     enableVersioning: data.destinationKind === "peer" ? true : data.enableVersioning,
     versionsToKeep: data.versionsToKeep,
     versionRetentionMode: data.versionRetentionMode,

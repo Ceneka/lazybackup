@@ -4,6 +4,11 @@ import {
   notificationTestBodySchema,
   settingsBodySchema,
 } from '@/lib/settings/schemas'
+import {
+  notificationChannelCreateSchema,
+  notificationChannelTestSchema,
+  notificationChannelUpdateSchema,
+} from '@/lib/notify/channel-schema'
 
 
 export const systemOperations: ApiOperation[] = [
@@ -104,7 +109,7 @@ export const systemOperations: ApiOperation[] = [
     tag: 'Settings',
     summary: 'Write one setting or a batch',
     description:
-      'Writes `{ key, value }` (201 when new, 200 when updated) or `{ settings: { key: value, … } }` atomically. Validates known keys (timezone, retention, verify intervals, webhook URLs/methods, concurrency, retries). Auth/secret keys are refused with 403. Changing the timezone restarts the scheduler.',
+      'Writes `{ key, value }` (201 when new, 200 when updated) or `{ settings: { key: value, … } }` atomically. Validates known keys (timezone, retention, verify intervals, webhook URLs/methods, public URL/instance name, warning alerts, concurrency, retries). Auth/secret keys are refused with 403. Changing the timezone restarts the scheduler.',
     access: 'write',
     body: settingsBodySchema,
     example: { key: 'timezone', value: 'Europe/Madrid' },
@@ -132,6 +137,126 @@ export const systemOperations: ApiOperation[] = [
       400: { description: '`key` query parameter is required' },
       403: { description: 'Sensitive auth key or `read_only` token' },
       500: { description: 'Failed to delete setting' },
+    },
+    mcp: { none: 'Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.' },
+  },
+  {
+    method: 'GET',
+    path: '/api/settings/channels',
+    tag: 'Settings',
+    summary: 'List extra notification channels',
+    description:
+      'Webhook and email (SMTP) channels beyond the main webhook. Email passwords are never returned (`hasPassword` instead). Allowed for `read_only` tokens.',
+    access: 'read',
+    responses: {
+      200: { description: 'Array of channels with parsed `config`, `events`, `enabled`, `hasPassword`, `lastError` and `lastSentAt`' },
+      500: { description: 'Failed to list notification channels' },
+    },
+    mcp: { tool: 'get_notification_channels' },
+  },
+  {
+    method: 'POST',
+    path: '/api/settings/channels',
+    tag: 'Settings',
+    summary: 'Create a notification channel',
+    description:
+      'Creates a webhook or email channel. Webhook URLs, headers and bodies support tags; email needs SMTP host, port, TLS mode, from and to (optional user/password). `events` defaults to every failure event (warning is opt-in).',
+    access: 'write',
+    body: notificationChannelCreateSchema,
+    example: {
+      name: 'Ops email',
+      type: 'email',
+      enabled: true,
+      config: { host: 'smtp.example.com', port: 587, tls: 'starttls', from: 'backup@example.com', to: ['ops@example.com'] },
+      events: ['backup.failed', 'restore.failed'],
+    },
+    responses: {
+      201: { description: 'Created channel (email password redacted)' },
+      400: { description: 'Validation error' },
+      500: { description: 'Failed to create notification channel' },
+    },
+    mcp: { none: 'Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.' },
+  },
+  {
+    method: 'GET',
+    path: '/api/settings/channels/{id}',
+    tag: 'Settings',
+    summary: 'Get a notification channel',
+    description: 'One channel with its parsed config and events; the email password is never returned.',
+    access: 'read',
+    params: { id: 'Notification channel id' },
+    responses: {
+      200: { description: 'Channel view (email password redacted)' },
+      404: { description: 'Notification channel not found' },
+      500: { description: 'Failed to fetch notification channel' },
+    },
+    mcp: { none: 'Channels are returned redacted by get_notification_channels; there is no single-channel MCP tool.' },
+  },
+  {
+    method: 'PUT',
+    path: '/api/settings/channels/{id}',
+    tag: 'Settings',
+    summary: 'Update a notification channel',
+    description:
+      'Partial merge: omitted keys keep the stored value, `null` clears. For email, a blank/omitted password keeps the stored one; `null` clears it. Type cannot change.',
+    access: 'write',
+    params: { id: 'Notification channel id' },
+    body: notificationChannelUpdateSchema,
+    responses: {
+      200: { description: 'Updated channel (email password redacted)' },
+      400: { description: 'Validation error' },
+      404: { description: 'Notification channel not found' },
+      500: { description: 'Failed to update notification channel' },
+    },
+    mcp: { none: 'Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.' },
+  },
+  {
+    method: 'DELETE',
+    path: '/api/settings/channels/{id}',
+    tag: 'Settings',
+    summary: 'Delete a notification channel',
+    description: 'Removes the channel and any undelivered outbox rows are dropped on the next resend pass.',
+    access: 'write',
+    params: { id: 'Notification channel id' },
+    responses: {
+      200: { description: '`{ success: true }`' },
+      404: { description: 'Notification channel not found' },
+      500: { description: 'Failed to delete notification channel' },
+    },
+    mcp: { none: 'Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.' },
+  },
+  {
+    method: 'POST',
+    path: '/api/settings/channels/test',
+    tag: 'Settings',
+    summary: 'Send a test for a channel config',
+    description:
+      'Sends a sample `backup.failed` message with the given type/config (optionally passing `id` to reuse a stored channel and its saved email password). Failures return the real reason (HTTP status, DNS, TLS, timeout, SMTP reply) with secrets scrubbed.',
+    access: 'write',
+    body: notificationChannelTestSchema,
+    responses: {
+      200: { description: '`{ success: true, message: "Test notification sent" }`' },
+      400: { description: 'Validation error' },
+      502: { description: 'Delivery failed; `error` holds the scrubbed reason' },
+      500: { description: 'Failed to send test notification' },
+    },
+    mcp: { none: 'Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.' },
+  },
+  {
+    method: 'POST',
+    path: '/api/settings/channels/{id}/test',
+    tag: 'Settings',
+    summary: 'Send a test for a saved channel',
+    description:
+      'Sends a sample `backup.failed` message through the stored channel and records `lastError`/`lastSentAt`. Failures return the real scrubbed reason.',
+    access: 'write',
+    params: { id: 'Notification channel id' },
+    responses: {
+      200: { description: '`{ success: true, message: "Test notification sent" }`' },
+      404: { description: 'Notification channel not found' },
+      400: { description: 'Channel configuration is invalid' },
+      502: { description: 'Delivery failed; `error` holds the scrubbed reason' },
+      500: { description: 'Failed to send test notification' },
     },
     mcp: { none: 'Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.' },
   },

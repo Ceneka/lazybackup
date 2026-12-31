@@ -5,6 +5,8 @@ import {
   backupConfigUpdateSchema,
   databaseConnectionTestSchema,
 } from '@/lib/backup/schema'
+import { databaseListProbeSchema } from '@/lib/backup/database-probe-schema'
+import { bulkCreateBackupsSchema } from '@/lib/backup/bulk'
 import {
   repairBodySchema,
   restoreRequestSchema,
@@ -12,6 +14,7 @@ import {
   startBackupSchema,
   verifyBodySchema,
 } from '@/lib/backup/request-schemas'
+import { storedRunsImportSchema } from '@/lib/backup/stored-runs/types'
 
 const retentionPreviewQuery = {
   enableVersioning: {
@@ -118,7 +121,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'Backups',
     summary: 'Create a backup configuration',
     description:
-      'From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `local|server|s3|peer`; `sourceType` is `path|docker_volume|database|lazybackup_instance|git_repo`. A linked copy passes `copyOfConfigId` and only destination/retention fields. Token callers need `remote_exec` for lifecycle commands, a local source outside `BACKUP_STORAGE_PATH`, or a non-empty `restoreTestImage`.',
+      'From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `local|server|s3|peer`; `sourceType` is `path|docker_volume|database|lazybackup_instance|git_repo`. A linked copy passes `copyOfConfigId` and only destination/retention fields. `stopContainers` / `stopVolumeContainers` stop Docker containers while a local/server path or volume is copied and start them again afterwards. Token callers need `remote_exec` for lifecycle commands, container stops, a local source outside `BACKUP_STORAGE_PATH`, or a non-empty `restoreTestImage`.',
     access: 'write',
     body: backupConfigSchema,
     example: {
@@ -140,6 +143,39 @@ export const backupOperations: ApiOperation[] = [
       500: { description: 'Failed to create backup configuration' },
     },
     mcp: { tool: 'create_backup' },
+  },
+  {
+    method: 'POST',
+    path: '/api/backups/bulk',
+    tag: 'Backups',
+    summary: 'Create several backups from one template (volumes or databases)',
+    description:
+      'Creates one ordinary backup config per selected Docker volume (`sourceType=docker_volume`) or database (`sourceType=database`, PostgreSQL/MySQL/MariaDB, not SQLite). 1–100 items. Each item runs the same validation, permission, transfer-key and destination-guard checks as POST /api/backups; all items are validated first and inserted in one transaction, or none. Names are `<template name> - <item>` (just the item when the template name is empty/default); destinations are `<template destination>/<safe slug of item>` with colliding slugs suffixed `-2`, `-3`, …; S3/peer/server destinations get normalized segments. Errors name the failing item. Each created backup is scheduled like a single create. Linked copies are refused.',
+    access: 'write',
+    body: bulkCreateBackupsSchema,
+    example: {
+      template: {
+        name: 'Volumes',
+        sourceKind: 'server',
+        serverId: 'srv_1',
+        sourceType: 'docker_volume',
+        sourcePath: 'ignored-placeholder',
+        destinationKind: 'local',
+        destinationPath: '/backups/nas/volumes',
+        schedule: '0 2 * * *',
+      },
+      items: [{ volumeName: 'app_data' }, { volumeName: 'uploads' }],
+    },
+    responses: {
+      201: {
+        description: '`{ created: [...], count }` — the created configs (redacted) with endpoints and `lastValidation: null`',
+      },
+      400: { description: 'Validation error (details name the item), dangling references, missing transfer key or invalid local destination' },
+      403: { description: 'Token lacks remote_exec for a lifecycle command, local source outside BACKUP_STORAGE_PATH or restore test image' },
+      409: { description: 'Destination already used by another backup (`conflictingBackup`)' },
+      500: { description: 'Failed to create backup configurations' },
+    },
+    mcp: { tool: 'create_backups' },
   },
   {
     method: 'GET',
@@ -290,6 +326,51 @@ export const backupOperations: ApiOperation[] = [
   },
   {
     method: 'GET',
+    path: '/api/backups/{id}/stored-runs',
+    tag: 'Backups',
+    summary: 'Find backups in storage without a history row',
+    description:
+      'Read-only: scan only this backup\'s destination (local, SSH key or S3; not Bro Space or linked copies) and list backups that have no history row yet: archives with a final name, valid dedup manifests, S3 trees with `.lazybackup-tree-v1`, and plain local/SSH tree versions (marked as possibly incomplete). Foreign entries of other configs and names already used by history are skipped. Allowed for `read_only` tokens.',
+    access: 'read',
+    params: { id: 'Backup config id' },
+    responses: {
+      200: {
+        description:
+          '`{ items: [{ id, kind, name, versionName, artifactPath, createdAt, fromVersionName, complete, encrypted, fileCount, totalSize }], warnings }`, newest first',
+      },
+      400: { description: 'Unsupported config (peer destination, linked copy, password-only server)' },
+      404: { description: 'Backup configuration not found' },
+      500: { description: 'Failed to scan stored backups' },
+      503: { description: 'Not in Node.js runtime' },
+    },
+    mcp: { tool: 'scan_stored_runs' },
+  },
+  {
+    method: 'POST',
+    path: '/api/backups/{id}/stored-runs/import',
+    tag: 'Backups',
+    summary: 'Import backups found in storage',
+    description:
+      'Import the selected backups found by `GET /api/backups/{id}/stored-runs` as successful history rows. Each row gets the current config snapshot with the stored file\'s own encryption and dedup format and a log line `Imported from storage on <date>`. Requires `confirm: true`; refuses while a backup, restore or repair of this config is active (409). Repeating it is safe: imported names are skipped.',
+    access: 'write',
+    params: { id: 'Backup config id' },
+    body: storedRunsImportSchema,
+    example: { confirm: true, ids: ['<candidate id>'] },
+    responses: {
+      200: {
+        description: '`{ imported: [{ id, historyId, artifactPath, createdAt }], skipped: [{ id, reason }] }`',
+      },
+      400: { description: 'Validation error or unsupported config' },
+      403: { description: 'Token is `read_only`' },
+      404: { description: 'Backup configuration not found' },
+      409: { description: 'A backup, restore or repair of this config is active' },
+      500: { description: 'Failed to import stored backups' },
+      503: { description: 'Not in Node.js runtime' },
+    },
+    mcp: { tool: 'import_stored_runs' },
+  },
+  {
+    method: 'GET',
     path: '/api/backups/{id}/storage',
     tag: 'Backups',
     summary: 'Backup destination storage summary',
@@ -306,6 +387,23 @@ export const backupOperations: ApiOperation[] = [
       503: { description: 'Not in Node.js runtime' },
     },
     mcp: { tool: 'get_backup_storage' },
+  },
+  {
+    method: 'GET',
+    path: '/api/backups/{id}/recovery-sheet',
+    tag: 'Backups',
+    summary: 'Recovery sheet for an instance backup',
+    description:
+      'Browser session only. Plain-text download (`text/plain`, attachment) listing where the instance archive is stored, what is needed to recover (archive passphrase, storage keys, old app password), non-default environment settings and the recovery steps. Contains no secrets. Only for `lazybackup_instance` backups.',
+    access: 'session',
+    params: { id: 'Backup config id' },
+    responses: {
+      200: { description: 'Recovery sheet text as an attachment', contentType: 'text/plain' },
+      400: { description: 'Backup is not a LazyBackup instance backup' },
+      401: { description: 'Session required' },
+      404: { description: 'Backup configuration not found' },
+    },
+    mcp: { none: 'Plain-text operator checklist for the browser download button; use the backup config and docs instead.' },
   },
   {
     method: 'GET',
@@ -354,7 +452,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'Backups',
     summary: 'Test a database connection without saving',
     description:
-      'Ad-hoc database probe via native client or `docker exec`. `useStoredPassword: true` reuses the password stored on `backupId` only against the same saved target. Denied for `read_only` tokens.',
+      'Ad-hoc database probe via native client or `docker exec`. `useStoredPassword: true` reuses the password stored on `backupId` only against the same saved target. `connectionOnly: true` tests connectivity/credentials without selecting the target database (Postgres uses `postgres`/`template1`, MySQL/MariaDB select none), so a database that does not exist yet still passes. Denied for `read_only` tokens.',
     access: 'write',
     body: databaseConnectionTestSchema,
     example: {
@@ -376,6 +474,34 @@ export const backupOperations: ApiOperation[] = [
       500: { description: 'Not in Node.js runtime' },
     },
     mcp: { tool: 'test_database' },
+  },
+  {
+    method: 'POST',
+    path: '/api/backups/database/list',
+    tag: 'Backups',
+    summary: 'List databases on a server without saving',
+    description:
+      'Ad-hoc database list via the native client or `docker exec`, with the same connection fields and validation rules as `POST /api/backups/database/test` (no database name needed; PostgreSQL connects to `postgres`, MySQL/MariaDB run `SHOW DATABASES`). Hides `template0`, `template1`, `information_schema`, `performance_schema`, `mysql` and `sys`; keeps `postgres` (usually empty). SQLite is rejected. Denied for `read_only` tokens. `useStoredPassword` / `backupId` work like the test route.',
+    access: 'write',
+    body: databaseListProbeSchema,
+    example: {
+      sourceKind: 'server',
+      serverId: 'srv_1',
+      dbEngine: 'postgres',
+      dbClient: 'docker',
+      dbContainer: 'postgres',
+      dbHost: '127.0.0.1',
+      dbPort: 5432,
+      dbUser: 'app',
+      dbPassword: 'secret',
+    },
+    responses: {
+      200: { description: '`{ databases: string[] }` (sorted, hidden system databases removed)' },
+      400: { description: 'Validation error, stored-password mismatch or list failed' },
+      404: { description: 'Server or backup (for stored password) not found' },
+      500: { description: 'Not in Node.js runtime' },
+    },
+    mcp: { tool: 'list_databases' },
   },
 
   // --- Verification / restore tests ------------------------------------------
@@ -721,7 +847,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'Restore',
     summary: 'Restore a backup run',
     description:
-      'Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.',
+      'Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. Database restores (Postgres/MySQL/MariaDB) accept `databaseTarget` `{ client?, container?, host?, port?, user?, password? }` for another target server or credentials (omitted fields use the run’s settings; leave `password` out to use the saved one; changing host/client/container/user is a retarget) and `createDatabase: true` to create the target database if missing after the whole dump passed verification (never dropped on failure; roles/grants are not in the dump). `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.',
     access: 'write',
     params: { id: 'History entry id' },
     query: {

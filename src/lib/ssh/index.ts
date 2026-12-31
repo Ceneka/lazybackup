@@ -17,6 +17,8 @@ import {
 import { pushFileOverSsh } from './push-file';
 import { localRsyncOperand, scpRemoteSource } from './remote-operand';
 import { REMOTE_STANDARD_PATH } from './remote-path';
+import { detectRestrictedShell } from './restricted-shell';
+import { RESTRICTED_SHELL_MESSAGE } from './restricted-shell-text';
 
 const execFileAsync = promisify(execFile);
 
@@ -91,19 +93,45 @@ export async function checkLocalHasScp(): Promise<boolean> {
   }
 }
 
+export type BackupTransportCapabilities = {
+  rsyncAvailable: boolean;
+  scpAvailable: boolean;
+  /** SSH works, but the account has no real shell (Storage Box, rsync.net). */
+  restrictedShell: boolean;
+};
+
+const transportCapabilitiesCache = new WeakMap<
+  object,
+  Promise<BackupTransportCapabilities>
+>();
+
 /**
  * Probes what backup execution will do: **rsync on the remote if available**, else **local scp** if available.
  * `scpAvailable` is still reported when rsync is true (informational); backups never use SCP in that case.
+ * The restricted-shell probe only runs when the rsync check failed, so healthy
+ * rsync servers pay no extra round trip; the result is cached per session.
  */
-export async function getBackupTransportCapabilities(ssh: SshSession): Promise<{
-  rsyncAvailable: boolean;
-  scpAvailable: boolean;
-}> {
-  const [rsyncAvailable, scpAvailable] = await Promise.all([
-    checkRemoteHasRsync(ssh),
-    checkLocalHasScp(),
-  ]);
-  return { rsyncAvailable, scpAvailable };
+export async function getBackupTransportCapabilities(
+  ssh: SshSession
+): Promise<BackupTransportCapabilities> {
+  const cached = transportCapabilitiesCache.get(ssh);
+  if (cached) return cached;
+  const pending = (async () => {
+    const [rsyncAvailable, scpAvailable] = await Promise.all([
+      checkRemoteHasRsync(ssh),
+      checkLocalHasScp(),
+    ]);
+    const restrictedShell =
+      !rsyncAvailable && (await detectRestrictedShell(ssh)) === 'restricted';
+    return { rsyncAvailable, scpAvailable, restrictedShell };
+  })();
+  transportCapabilitiesCache.set(ssh, pending);
+  try {
+    return await pending;
+  } catch (error) {
+    transportCapabilitiesCache.delete(ssh);
+    throw error;
+  }
 }
 
 /**
@@ -136,13 +164,27 @@ export async function testServerBackupCapabilities(server: Server): Promise<{
   scpAvailable: boolean;
   dockerAvailable: boolean;
   sqliteAvailable: boolean;
+  restrictedShell: boolean;
   message?: string;
 }> {
   try {
     // First connect to the server
     const ssh = await connectToServer(server);
 
-    const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(ssh);
+    const { rsyncAvailable, scpAvailable, restrictedShell } =
+      await getBackupTransportCapabilities(ssh);
+    if (restrictedShell) {
+      ssh.dispose();
+      return {
+        success: false,
+        rsyncAvailable: false,
+        scpAvailable: false,
+        dockerAvailable: false,
+        sqliteAvailable: false,
+        restrictedShell: true,
+        message: RESTRICTED_SHELL_MESSAGE,
+      };
+    }
     const { checkRemoteDockerAvailable } = await import('../docker/volumes');
     const [dockerAvailable, sqliteAvailable] = await Promise.all([
       checkRemoteDockerAvailable(ssh),
@@ -180,6 +222,7 @@ export async function testServerBackupCapabilities(server: Server): Promise<{
       scpAvailable,
       dockerAvailable,
       sqliteAvailable,
+      restrictedShell: false,
       message,
     };
   } catch (error) {
@@ -190,6 +233,7 @@ export async function testServerBackupCapabilities(server: Server): Promise<{
       scpAvailable: false,
       dockerAvailable: false,
       sqliteAvailable: false,
+      restrictedShell: false,
       message: error instanceof Error ? error.message : 'Unknown error',
     };
   }

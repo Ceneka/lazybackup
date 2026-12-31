@@ -48,6 +48,14 @@ function statusVariant(
   return "muted"
 }
 
+const STEP_UP_HINT = "Enter your app password above first"
+
+/** Explains why vault buttons are disabled until the password field is filled. */
+function StepUpHint({ show }: { show: boolean }) {
+  if (!show) return null
+  return <p className="text-xs text-muted-foreground">{STEP_UP_HINT}.</p>
+}
+
 function ExportAckDialog({
   revealed,
   onAcknowledge,
@@ -374,8 +382,8 @@ export function EncryptionSettingsPanel() {
                   placeholder="Required for sensitive vault operations"
                 />
                 <p className="text-xs text-muted-foreground">
-                  Revealing, exporting, deleting, and changing key or recovery state
-                  requires your app password, not just a signed-in session.
+                  Creating, revealing, exporting, deleting, and changing key or recovery
+                  state requires your app password, not just a signed-in session.
                 </p>
               </CardContent>
             </Card>
@@ -400,8 +408,9 @@ export function EncryptionSettingsPanel() {
                   age
                 </a>{" "}
                 encryption. Private keys live on this instance; new backups encrypt to
-                the <strong>active</strong> key plus any recovery recipients. Keep an
-                offline copy of each private key for disaster recovery.
+                the <strong>active</strong> key plus any recovery recipients. Create a
+                key below to use encrypted backups or Bro Space, and keep an offline
+                copy of each private key for disaster recovery.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-5">
@@ -411,6 +420,7 @@ export function EncryptionSettingsPanel() {
                     type="button"
                     isLoading={enc.generate.isPending}
                     disabled={!stepUpReady}
+                    title={!stepUpReady ? STEP_UP_HINT : undefined}
                     onClick={() => {
                       if (configured) {
                         setConfirmGenerate(true)
@@ -430,6 +440,7 @@ export function EncryptionSettingsPanel() {
                     </Link>
                   </Button>
                 </div>
+                <StepUpHint show={!stepUpReady} />
                 <p className="text-xs text-muted-foreground">
                   New backups encrypt to the active key. Older keys stay in the vault
                   so existing backups can still be restored.
@@ -438,7 +449,8 @@ export function EncryptionSettingsPanel() {
 
               {keys.length === 0 ? (
                 <p className="border-t pt-4 text-sm text-muted-foreground">
-                  No keys yet. Generate one to use encrypted backups or Bro Space.
+                  No keys yet. Click “Generate key” to create an encryption key for
+                  encrypted backups or Bro Space.
                 </p>
               ) : (
                 <div className="divide-y border-t">
@@ -484,6 +496,7 @@ export function EncryptionSettingsPanel() {
                             enc.reveal.variables?.keyId === key.id
                           }
                           disabled={!stepUpReady}
+                          title={!stepUpReady ? STEP_UP_HINT : undefined}
                           onClick={() => {
                             void revealKey(key).catch(() => {
                               /* toast in hook */
@@ -505,6 +518,7 @@ export function EncryptionSettingsPanel() {
                           Download passphrase-protected copy
                         </Button>
                       </div>
+                      <StepUpHint show={!stepUpReady} />
 
                       {key.status === "active" && (
                         <p className="text-xs text-muted-foreground">
@@ -538,6 +552,7 @@ export function EncryptionSettingsPanel() {
                               type="button"
                               isLoading={enc.exportPassphrase.isPending}
                               disabled={passphrase.length < MIN_WRAP_PASSPHRASE_LENGTH || !stepUpReady}
+                              title={!stepUpReady ? STEP_UP_HINT : undefined}
                               onClick={async () => {
                                 try {
                                   const result = await enc.exportPassphrase.mutateAsync({
@@ -575,6 +590,7 @@ export function EncryptionSettingsPanel() {
                               Cancel
                             </Button>
                           </div>
+                          <StepUpHint show={!stepUpReady} />
                         </div>
                       )}
                     </div>
@@ -623,6 +639,7 @@ export function EncryptionSettingsPanel() {
                 variant="secondary"
                 isLoading={enc.importKey.isPending}
                 disabled={!importValue.trim() || !stepUpReady}
+                title={!stepUpReady ? STEP_UP_HINT : undefined}
                 onClick={async () => {
                   try {
                     const result = await enc.importKey.mutateAsync({
@@ -641,6 +658,7 @@ export function EncryptionSettingsPanel() {
               >
                 Import key
               </LoadingButton>
+              <StepUpHint show={!stepUpReady} />
             </CardContent>
           </Card>
 
@@ -692,6 +710,7 @@ export function EncryptionSettingsPanel() {
                           variant="outline"
                           className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                           disabled={!stepUpReady}
+                          title={!stepUpReady ? STEP_UP_HINT : undefined}
                         >
                           Remove
                         </Button>
@@ -724,6 +743,7 @@ export function EncryptionSettingsPanel() {
                 variant="secondary"
                 isLoading={enc.addRecovery.isPending}
                 disabled={!recoveryRecipient.trim().startsWith("age1") || !stepUpReady}
+                title={!stepUpReady ? STEP_UP_HINT : undefined}
                 onClick={async () => {
                   try {
                     await enc.addRecovery.mutateAsync({
@@ -740,6 +760,7 @@ export function EncryptionSettingsPanel() {
               >
                 Add recovery recipient
               </LoadingButton>
+              <StepUpHint show={!stepUpReady} />
             </CardContent>
           </Card>
         </div>

@@ -34,6 +34,9 @@ const SETTING_LABELS: Record<string, string> = {
   successPingMethod: "Success ping method",
   successPingHeaders: "Success ping headers",
   successPingBody: "Success ping body",
+  failureWebhookWarnings: "Warn on successful runs with warnings",
+  publicUrl: "Public URL",
+  instanceName: "Instance name",
 }
 
 function labelFor(key: string, fallback?: string): string {

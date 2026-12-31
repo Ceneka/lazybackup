@@ -419,6 +419,17 @@ export function historyArtifactIsEncrypted(entry: {
   return snapshot?.enableDedup === true && snapshot.enableEncryption === true;
 }
 
+export type RestoreDatabaseDefaults = {
+  engine: string | null;
+  client: string | null;
+  container: string | null;
+  host: string | null;
+  port: number | null;
+  user: string | null;
+  /** Whether a database password is stored on the run's config (or its copy parent). */
+  hasSavedPassword?: boolean;
+};
+
 /** Contract C5: defaults for the restore form, derived from the run snapshot. */
 export type RestoreDefaults = {
   targetPath: string | null;
@@ -426,6 +437,8 @@ export type RestoreDefaults = {
   databaseName: string | null;
   volumeName: string | null;
   configChangedSinceRun: boolean;
+  /** Database connection on the target, prefilled from the run (never the password). */
+  databaseConnection?: RestoreDatabaseDefaults;
 };
 
 export function restoreDefaultsFromSnapshot(
@@ -433,6 +446,10 @@ export function restoreDefaultsFromSnapshot(
   config: RestoreSnapshotConfigLike
 ): RestoreDefaults | null {
   if (!snapshot) return null;
+  const engine =
+    snapshot.sourceType === 'database'
+      ? snapshot.dbEngine ?? config.dbEngine ?? null
+      : null;
   return {
     targetPath:
       snapshot.sourceType === 'path' && snapshot.sourceKind !== 'git'
@@ -442,5 +459,17 @@ export function restoreDefaultsFromSnapshot(
     databaseName: snapshot.sourceType === 'database' ? snapshot.dbName : null,
     volumeName: snapshot.sourceType === 'docker_volume' ? snapshot.volumeName : null,
     configChangedSinceRun: snapshotDiffersFromConfig(snapshot, config),
+    ...(snapshot.sourceType === 'database' && engine && engine !== 'sqlite'
+      ? {
+          databaseConnection: {
+            engine,
+            client: snapshot.dbClient ?? config.dbClient ?? 'native',
+            container: snapshot.dbContainer ?? config.dbContainer ?? null,
+            host: snapshot.dbHost ?? config.dbHost ?? '127.0.0.1',
+            port: snapshot.dbPort ?? config.dbPort ?? null,
+            user: snapshot.dbUser ?? config.dbUser ?? null,
+          },
+        }
+      : {}),
   };
 }

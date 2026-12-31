@@ -5,6 +5,7 @@ import { db } from '@/lib/db'
 import {
   backupConfigs,
   gitRepos,
+  notificationChannels,
   s3Profiles,
   servers,
   settings,
@@ -57,6 +58,7 @@ export type ExportS3Row = {
   region: string
   bucket: string
   forcePathStyle: boolean
+  allowPrivateEndpoint?: boolean | null
   accessKeyId?: string | null
   secretAccessKey?: string | null
 }
@@ -98,6 +100,7 @@ export type ExportBackupRow = {
   restoreTestIntervalDays?: number | null
   /** Optional Docker image for the disposable database restore test. */
   restoreTestImage?: string | null
+  successPingUrl?: string | null
   /** Linked copy: parent backup id (the copy has no source of its own). */
   copyOfConfigId?: string | null
   enableEncryption: boolean
@@ -131,6 +134,17 @@ export type ExportSettingRow = {
   value: string | null
 }
 
+export type ExportNotificationChannelRow = {
+  id: string
+  name: string
+  type: string
+  enabled: boolean
+  config: string
+  events: string
+  lastError?: string | null
+  lastSentAt?: Date | string | null
+}
+
 export type ConfigExportInput = {
   servers: ExportServerRow[]
   sshKeys: ExportSshKeyRow[]
@@ -138,6 +152,7 @@ export type ConfigExportInput = {
   gitRepos?: ExportGitRepoRow[]
   backupConfigs: ExportBackupRow[]
   settings: ExportSettingRow[]
+  notificationChannels?: ExportNotificationChannelRow[]
   exportedAt?: Date
   version?: string
 }
@@ -172,6 +187,7 @@ export type ConfigExportSnapshot = {
     region: string
     bucket: string
     forcePathStyle: boolean
+    allowPrivateEndpoint: boolean
   }>
   gitRepos: Array<{
     id: string
@@ -204,6 +220,7 @@ export type ConfigExportSnapshot = {
     runTimeoutMinutes: number | null
     restoreTestIntervalDays: number | null
     restoreTestImage: string | null
+    successPingUrl: string | null
     copyOfConfigId: string | null
     enableEncryption: boolean
     enableDedup: boolean
@@ -230,6 +247,15 @@ export type ConfigExportSnapshot = {
     hasInstanceBackupPassphrase: boolean
   }>
   settings: Record<string, string | null>
+  notificationChannels: Array<{
+    id: string
+    name: string
+    type: string
+    enabled: boolean
+    config: Record<string, unknown>
+    events: string[]
+    lastError: string | null
+  }>
 }
 
 function isSecretSettingKey(key: string): boolean {
@@ -344,6 +370,7 @@ function exportS3(row: ExportS3Row) {
     region: row.region,
     bucket: row.bucket,
     forcePathStyle: Boolean(row.forcePathStyle),
+    allowPrivateEndpoint: Boolean(row.allowPrivateEndpoint),
   }
 }
 
@@ -382,6 +409,7 @@ function exportBackup(row: ExportBackupRow) {
     runTimeoutMinutes: row.runTimeoutMinutes ?? null,
     restoreTestIntervalDays: row.restoreTestIntervalDays ?? null,
     restoreTestImage: row.restoreTestImage ?? null,
+    successPingUrl: redactExportUrl(row.successPingUrl ?? null),
     copyOfConfigId: row.copyOfConfigId ?? null,
     enableEncryption: Boolean(row.enableEncryption),
     enableDedup: Boolean(row.enableDedup),
@@ -409,6 +437,52 @@ function exportBackup(row: ExportBackupRow) {
   }
 }
 
+function exportChannel(row: ExportNotificationChannelRow) {
+  let rawConfig: Record<string, unknown> = {}
+  try {
+    const parsed = JSON.parse(row.config) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      rawConfig = parsed as Record<string, unknown>
+    }
+  } catch {
+    rawConfig = {}
+  }
+  let config: Record<string, unknown>
+  if (row.type === 'email') {
+    const { password: _password, ...rest } = rawConfig
+    config = { ...rest, hasPassword: Boolean(_password) }
+  } else {
+    config = {
+      ...rawConfig,
+      ...(typeof rawConfig.url === 'string'
+        ? { url: redactExportUrl(rawConfig.url) }
+        : {}),
+      ...(typeof rawConfig.headersRaw === 'string'
+        ? { headersRaw: redactExportHeaderSetting(rawConfig.headersRaw) }
+        : {}),
+      ...(typeof rawConfig.bodyTemplate === 'string'
+        ? { bodyTemplate: redactExportBody(rawConfig.bodyTemplate) }
+        : {}),
+    }
+  }
+  let events: string[] = []
+  try {
+    const parsed = JSON.parse(row.events) as unknown
+    if (Array.isArray(parsed)) events = parsed.filter((item): item is string => typeof item === 'string')
+  } catch {
+    events = []
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    enabled: Boolean(row.enabled),
+    config,
+    events,
+    lastError: row.lastError ?? null,
+  }
+}
+
 /** Pure snapshot builder — used by tests with fake rows (no DB). */
 export function buildConfigExport(input: ConfigExportInput): ConfigExportSnapshot {
   const exportedAt = (input.exportedAt ?? new Date()).toISOString()
@@ -423,18 +497,21 @@ export function buildConfigExport(input: ConfigExportInput): ConfigExportSnapsho
     gitRepos: (input.gitRepos ?? []).map(exportGitRepo),
     backupConfigs: input.backupConfigs.map(exportBackup),
     settings: exportSettingsMap(input.settings),
+    notificationChannels: (input.notificationChannels ?? []).map(exportChannel),
   }
 }
 
 export async function loadConfigExport(): Promise<ConfigExportSnapshot> {
-  const [serverRows, sshKeyRows, s3Rows, gitRows, backupRows, settingRows] = await Promise.all([
-    db.select().from(servers),
-    db.select().from(sshKeys),
-    db.select().from(s3Profiles),
-    db.select().from(gitRepos),
-    db.select().from(backupConfigs),
-    db.select().from(settings),
-  ])
+  const [serverRows, sshKeyRows, s3Rows, gitRows, backupRows, settingRows, channelRows] =
+    await Promise.all([
+      db.select().from(servers),
+      db.select().from(sshKeys),
+      db.select().from(s3Profiles),
+      db.select().from(gitRepos),
+      db.select().from(backupConfigs),
+      db.select().from(settings),
+      db.select().from(notificationChannels),
+    ])
 
   return buildConfigExport({
     servers: serverRows,
@@ -443,5 +520,6 @@ export async function loadConfigExport(): Promise<ConfigExportSnapshot> {
     gitRepos: gitRows,
     backupConfigs: backupRows,
     settings: settingRows,
+    notificationChannels: channelRows,
   })
 }

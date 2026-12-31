@@ -1,7 +1,8 @@
 import { db } from '@/lib/db';
 import { backupHistory, type peers, type s3Profiles, type servers } from '@/lib/db/schema';
-import { connectToServer, type ConnectToServerOptions } from '@/lib/ssh';
+import { connectToServer, getBackupTransportCapabilities, type ConnectToServerOptions } from '@/lib/ssh';
 import { ensureRemoteDirectory } from '@/lib/ssh/ephemeral';
+import { assertNotRestrictedShell } from '@/lib/ssh/restricted-shell';
 import type { SshSession } from '@/lib/ssh/session';
 import {
   formatS3ArtifactPath,
@@ -31,6 +32,7 @@ export function toS3ProfileConfig(row: S3ProfileRow): S3ProfileConfig {
     accessKeyId: row.accessKeyId,
     secretAccessKey: row.secretAccessKey,
     forcePathStyle: row.forcePathStyle ?? true,
+    allowPrivateEndpoint: row.allowPrivateEndpoint ?? false,
   };
 }
 
@@ -184,6 +186,13 @@ export async function prepareBackupDestination(
       normalizeServerRow(config.destinationServer),
       options.connectOptions
     );
+    try {
+      const { restrictedShell } = await getBackupTransportCapabilities(destSsh);
+      assertNotRestrictedShell(restrictedShell);
+    } catch (error) {
+      destSsh.dispose();
+      throw error;
+    }
     if (config.enableVersioning) {
       remoteDestination = await createUniqueRemoteVersionDir(destSsh, baseDestination, timestamp);
     } else {

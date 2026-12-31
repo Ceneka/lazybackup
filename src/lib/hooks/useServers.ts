@@ -188,6 +188,57 @@ export function useLocalDockerContainers(enabled = true) {
   })
 }
 
+/** Running containers using a Docker volume (for the live database hint). */
+export type VolumeContainerInfo = {
+  name: string
+  image: string
+  databaseEngine: 'postgres' | 'mysql' | 'mariadb' | 'mongo' | null
+}
+
+function volumeContainersKey(scope: string, volume: string) {
+  return ['docker-volume-containers', scope, volume] as const
+}
+
+export function useServerVolumeContainers(
+  serverId: string,
+  volume: string,
+  enabled = true
+) {
+  return useQuery({
+    queryKey: volumeContainersKey(`server:${serverId}`, volume),
+    queryFn: async () => {
+      const response = await fetch(
+        `/api/servers/${serverId}/docker/containers?volume=${encodeURIComponent(volume)}`
+      )
+      const data = await response.json()
+      if (!response.ok) {
+        throw new Error(data.error || 'Failed to list containers using the volume')
+      }
+      return (data.volumeContainers ?? []) as VolumeContainerInfo[]
+    },
+    enabled: !!serverId && !!volume && enabled,
+    retry: false,
+  })
+}
+
+export function useLocalVolumeContainers(volume: string, enabled = true) {
+  return useQuery({
+    queryKey: volumeContainersKey('local', volume),
+    queryFn: async () => {
+      const response = await fetch(
+        `/api/docker/containers?volume=${encodeURIComponent(volume)}`
+      )
+      const data = await response.json()
+      if (!response.ok) {
+        throw new Error(data.error || 'Failed to list containers using the volume')
+      }
+      return (data.volumeContainers ?? []) as VolumeContainerInfo[]
+    },
+    enabled: !!volume && enabled,
+    retry: false,
+  })
+}
+
 /** Fetch DB connection hints from docker inspect for a container */
 export async function fetchContainerDbHints(
   serverId: string | 'local',

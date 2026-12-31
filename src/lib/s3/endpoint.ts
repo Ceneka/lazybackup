@@ -19,6 +19,11 @@ export function allowPrivateS3Endpoints(profile?: S3EndpointPolicy): boolean {
   return process.env.ALLOW_PRIVATE_S3_ENDPOINTS === 'true';
 }
 
+/** True when ALLOW_PRIVATE_S3_ENDPOINTS=true (the legacy global switch). */
+function envAllowsPrivateEndpoints(): boolean {
+  return process.env.ALLOW_PRIVATE_S3_ENDPOINTS === 'true';
+}
+
 export function parseS3EndpointUrl(endpoint: string): URL {
   const trimmed = endpoint.trim();
   if (!trimmed) {
@@ -58,6 +63,8 @@ const UNSPECIFIED_V6 = new net.BlockList();
 UNSPECIFIED_V6.addSubnet('::', 128, 'ipv6');
 const MULTICAST_V6 = new net.BlockList();
 MULTICAST_V6.addSubnet('ff00::', 8, 'ipv6');
+const LINK_LOCAL_V6 = new net.BlockList();
+LINK_LOCAL_V6.addSubnet('fe80::', 10, 'ipv6');
 
 export function classifyIpAddress(ip: string): AddressClass {
   let value = ip.trim().toLowerCase();
@@ -79,7 +86,7 @@ export function classifyIpAddress(ip: string): AddressClass {
     if (MULTICAST_V6.check(value, 'ipv6')) return 'link-local';
   }
   if (value === 'fd00:ec2::254') return 'metadata';
-  if (value.startsWith('fe80:')) return 'link-local';
+  if (LINK_LOCAL_V6.check(value, 'ipv6')) return 'link-local';
   if (value.startsWith('fc') || value.startsWith('fd')) return 'private';
 
   const octets = ipv4Octets(value);
@@ -122,7 +129,6 @@ export function assertAddressAllowed(
   policy?: S3EndpointPolicy
 ): void {
   const kind = net.isIP(address) ? classifyIpAddress(address) : classifyHostname(address);
-  const allowPrivate = allowPrivateS3Endpoints(policy);
   if (kind === 'hostname') return;
   if (kind === 'public') return;
   if (kind === 'metadata') {
@@ -130,17 +136,24 @@ export function assertAddressAllowed(
       `Refusing S3 endpoint address ${address} (cloud metadata). This looks like SSRF.`
     );
   }
-  if (allowPrivate) return;
+  const envAllows = envAllowsPrivateEndpoints();
+  // The per-profile checkbox opens private (LAN) ranges only; the legacy env
+  // switch keeps its wider behaviour (loopback and link-local included).
+  if (kind === 'private' && (envAllows || policy?.allowPrivate === true)) return;
+  if ((kind === 'loopback' || kind === 'link-local') && envAllows) return;
+  if (kind === 'private') {
+    throw new Error(
+      `Refusing private S3 endpoint ${address}. Turn on "This storage is on my local network" for this S3 profile, or set ALLOW_PRIVATE_S3_ENDPOINTS=true for LAN MinIO.`
+    );
+  }
   if (kind === 'link-local') {
     throw new Error(
-      `Refusing S3 endpoint address ${address} (link-local). Set ALLOW_PRIVATE_S3_ENDPOINTS=true for LAN MinIO.`
+      `Refusing S3 endpoint address ${address} (link-local). The local-network checkbox does not allow link-local addresses; set ALLOW_PRIVATE_S3_ENDPOINTS=true for LAN MinIO.`
     );
   }
-  if (kind === 'loopback' || kind === 'private') {
-    throw new Error(
-      `Refusing private/loopback S3 endpoint ${address}. Set ALLOW_PRIVATE_S3_ENDPOINTS=true for LAN MinIO.`
-    );
-  }
+  throw new Error(
+    `Refusing loopback S3 endpoint ${address}. The local-network checkbox does not allow loopback; set ALLOW_PRIVATE_S3_ENDPOINTS=true for a MinIO on this host.`
+  );
 }
 
 /** Sync checks: literal IPs, localhost, metadata hostnames. Does not DNS-resolve. */

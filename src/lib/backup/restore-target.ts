@@ -1,6 +1,10 @@
 /** Where a restore lands: original source, this host, or a different configured server. */
 
 import { collapsePathForCompare } from './destination';
+import {
+  databaseTargetIsRetarget,
+  type RestoreDatabaseTarget,
+} from './database-restore-target';
 import { restoreRequestError } from './restore-errors';
 
 export type ResolvedRestoreHost = {
@@ -101,6 +105,10 @@ export type RestoreInPlaceSource = {
   sourcePath: string;
   serverId: string | null;
   dbName?: string | null;
+  dbClient?: string | null;
+  dbContainer?: string | null;
+  dbHost?: string | null;
+  dbUser?: string | null;
   volumeName?: string | null;
 };
 
@@ -108,6 +116,7 @@ export type RestoreTargetRequest = {
   targetPath?: string;
   targetServerId?: string | null;
   databaseName?: string;
+  databaseTarget?: RestoreDatabaseTarget;
   volumeName?: string;
   allowRetarget?: boolean;
 };
@@ -157,6 +166,18 @@ export function restoreRequestIsRetarget(
   if (requestedVolume && source.sourceType === 'docker_volume') {
     const original = (source.volumeName || source.sourcePath).trim();
     if (requestedVolume !== original) return true;
+  }
+
+  if (
+    source.sourceType === 'database' &&
+    databaseTargetIsRetarget(request.databaseTarget, {
+      dbClient: source.dbClient,
+      dbContainer: source.dbContainer,
+      dbHost: source.dbHost,
+      dbUser: source.dbUser,
+    })
+  ) {
+    return true;
   }
 
   return false;

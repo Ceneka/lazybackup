@@ -117,6 +117,7 @@ await client.execute(`
   CREATE TABLE backup_history (
     id TEXT PRIMARY KEY NOT NULL,
     version_path TEXT,
+    stopped_containers TEXT,
     artifact_path TEXT,
     artifact_removed INTEGER NOT NULL DEFAULT 0,
     artifact_removed_reason TEXT,

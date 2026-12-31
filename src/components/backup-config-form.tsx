@@ -30,14 +30,22 @@ import {
   Server,
   useLocalDockerContainers,
   useLocalDockerVolumes,
+  useLocalVolumeContainers,
   useServerDockerContainers,
   useServerDockerVolumes,
+  useServerVolumeContainers,
 } from "@/lib/hooks/useServers"
+import { StopContainersSection } from "@/components/stop-containers-section"
 import { useS3Profiles, type S3Profile } from "@/lib/hooks/useS3Profiles"
 import { useEncryption } from "@/lib/hooks/useEncryption"
 import { PeerPresence } from "@/components/peer/peer-presence"
 import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
 import { friendPossessive } from "@/lib/peer/friend-copy"
+import {
+  CREATE_ENCRYPTION_KEY_FIRST,
+  FRIEND_ENCRYPTION_NOTE,
+  missingEncryptionKeyMessage,
+} from "@/lib/crypto/encryption-key-message"
 import {
   AlertTriangleIcon,
   ArrowLeftRightIcon,
@@ -81,6 +89,17 @@ import {
 import type { BackupFormData, SourceKind } from "@/lib/backup/form-payload"
 import { LINKED_COPY_SCHEDULE } from "@/lib/backup/linked-copy"
 import { defaultEnableDedup } from "@/lib/backup/dedup-default"
+import {
+  databaseListNote,
+  deriveBulkTargets,
+  findDatabaseCoverName,
+  findVolumeCoverName,
+  type BulkBackupItem,
+} from "@/lib/backup/bulk"
+import {
+  BulkItemChecklist,
+  BulkTargetPreview,
+} from "@/components/bulk-backup-picker"
 import {
   VERSIONING_OFF_WARNING,
   defaultEnableVersioning,
@@ -127,6 +146,15 @@ type DockerListQuery = ListQueryState & {
   error: unknown
 }
 
+type VolumeBulkControl = {
+  active: boolean
+  onActiveChange: (active: boolean) => void
+  selected: string[]
+  onSelectedChange: (next: string[]) => void
+  coveredBy: (item: string) => string | null
+  preview?: ReactNode
+}
+
 type EndpointPanelProps = {
   title: string
   kind: SourceKind
@@ -159,6 +187,7 @@ type EndpointPanelProps = {
   onPathChange: (path: string) => void
   pathExtra?: ReactNode
   volumesQuery: DockerListQuery
+  volumeBulk?: VolumeBulkControl
   fieldErrors: Record<string, string>
   idPrefix: "from" | "to"
   inContainer?: boolean
@@ -339,6 +368,7 @@ function EndpointPanel({
   onPathChange,
   pathExtra,
   volumesQuery,
+  volumeBulk,
   fieldErrors,
   idPrefix,
   inContainer = false,
@@ -591,50 +621,79 @@ function EndpointPanel({
 
       {isSource && sourceType === "docker_volume" && kind !== "s3" ? (
         <div className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <label className={labelClass} htmlFor={`${idPrefix}-volume`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label
+              className={labelClass}
+              htmlFor={volumeBulk?.active ? undefined : `${idPrefix}-volume`}
+            >
               Docker volume
             </label>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-7 px-2"
-              disabled={(kind === "server" && !serverId) || volumesQuery.isFetching}
-              onClick={() => volumesQuery.refetch()}
-            >
-              {volumesQuery.isFetching ? (
-                <Loader2Icon className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCwIcon className="h-3.5 w-3.5" />
-              )}
-              <span className="ml-1">Refresh</span>
-            </Button>
+            <div className="flex items-center gap-1">
+              {volumeBulk ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  disabled={kind === "server" && !serverId}
+                  onClick={() => volumeBulk.onActiveChange(!volumeBulk.active)}
+                >
+                  {volumeBulk.active ? "Single volume" : "Select several"}
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2"
+                disabled={(kind === "server" && !serverId) || volumesQuery.isFetching}
+                onClick={() => volumesQuery.refetch()}
+              >
+                {volumesQuery.isFetching ? (
+                  <Loader2Icon className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCwIcon className="h-3.5 w-3.5" />
+                )}
+                <span className="ml-1">Refresh</span>
+              </Button>
+            </div>
           </div>
-          <NativeSelect
-            id={`${idPrefix}-volume`}
-            value={path}
-            onChange={(e) => onPathChange(e.target.value)}
-            required
-            disabled={(kind === "server" && !serverId) || volumesQuery.isLoading}
-            aria-invalid={Boolean(fieldErrors[pathField])}
-          >
-            <option value="">
-              {kind === "server" && !serverId
-                ? "Select a server first"
-                : volumesQuery.isLoading
-                  ? "Loading volumes…"
-                  : "Select a volume"}
-            </option>
-            {path && volumesQuery.data && !volumesQuery.data.includes(path) && (
-              <option value={path}>{path} (current)</option>
-            )}
-            {(volumesQuery.data || []).map((volume) => (
-              <option key={volume} value={volume}>
-                {volume}
+          {volumeBulk?.active ? (
+            <BulkItemChecklist
+              items={volumesQuery.data || []}
+              selected={volumeBulk.selected}
+              onChange={volumeBulk.onSelectedChange}
+              coveredBy={volumeBulk.coveredBy}
+              idPrefix={`${idPrefix}-volume-multi`}
+              loading={(kind === "server" && !serverId) || volumesQuery.isLoading}
+              emptyMessage="No volumes found"
+            />
+          ) : (
+            <NativeSelect
+              id={`${idPrefix}-volume`}
+              value={path}
+              onChange={(e) => onPathChange(e.target.value)}
+              required
+              disabled={(kind === "server" && !serverId) || volumesQuery.isLoading}
+              aria-invalid={Boolean(fieldErrors[pathField])}
+            >
+              <option value="">
+                {kind === "server" && !serverId
+                  ? "Select a server first"
+                  : volumesQuery.isLoading
+                    ? "Loading volumes…"
+                    : "Select a volume"}
               </option>
-            ))}
-          </NativeSelect>
+              {path && volumesQuery.data && !volumesQuery.data.includes(path) && (
+                <option value={path}>{path} (current)</option>
+              )}
+              {(volumesQuery.data || []).map((volume) => (
+                <option key={volume} value={volume}>
+                  {volume}
+                </option>
+              ))}
+            </NativeSelect>
+          )}
           <FieldError message={fieldErrors[pathField]} />
           {volumesQuery.isError && (
             <Alert variant="destructive">
@@ -653,6 +712,7 @@ function EndpointPanel({
               </AlertDescription>
             </Alert>
           )}
+          {volumeBulk?.active ? volumeBulk.preview : null}
         </div>
       ) : isSource && sourceType === "lazybackup_instance" ? (
         <p className="text-sm text-muted-foreground">
@@ -796,6 +856,10 @@ export function backupToFormData(backup: Backup): BackupFormData {
     deleteExtraneous: Boolean(backup.deleteExtraneous),
     preserveMetadata: Boolean(backup.preserveMetadata),
     allowEmptySource: Boolean(backup.allowEmptySource),
+    stopContainers: Array.isArray(backup.stopContainers)
+      ? backup.stopContainers
+      : [],
+    stopVolumeContainers: Boolean(backup.stopVolumeContainers),
     bandwidthLimitMbps: formatBandwidthLimitInput(backup.bandwidthLimitKbps),
     runTimeoutMinutes:
       backup.runTimeoutMinutes != null ? String(backup.runTimeoutMinutes) : "",
@@ -804,6 +868,7 @@ export function backupToFormData(backup: Backup): BackupFormData {
         ? String(backup.restoreTestIntervalDays)
         : "",
     restoreTestImage: backup.restoreTestImage || "",
+    successPingUrl: backup.successPingUrl || "",
     // Peer destinations must keep old runs restorable: versioning is forced on.
     enableVersioning: Boolean(backup.enableVersioning) || backup.destinationKind === "peer",
     versionsToKeep: backup.versionsToKeep ?? 5,
@@ -891,6 +956,12 @@ type BackupConfigFormProps = {
    * schedule, excludes and pre-backup commands; keeps destination/retention.
    */
   copyOf?: { id: string; name: string } | null
+  /** Create mode only (not clone or linked copy): allow selecting several volumes/databases. */
+  allowBulk?: boolean
+  onBulkSubmit?: (
+    data: BackupFormData,
+    items: BulkBackupItem[]
+  ) => Promise<void>
 }
 
 export function BackupConfigForm({
@@ -902,16 +973,24 @@ export function BackupConfigForm({
   excludeBackupId,
   autoSuggestDestination = false,
   copyOf = null,
+  allowBulk = false,
+  onBulkSubmit,
 }: BackupConfigFormProps) {
   const isCopyMode = Boolean(copyOf)
+  const bulkAllowed = allowBulk && mode === "create" && !isCopyMode
   const [formData, setFormData] = useState<BackupFormData>(initialData)
   const [destinationTouched, setDestinationTouched] = useState(
     !autoSuggestDestination || Boolean(initialData.destinationPath.trim())
   )
   const [testingDb, setTestingDb] = useState(false)
+  const [listingDatabases, setListingDatabases] = useState(false)
   const [fillingContainerHints, setFillingContainerHints] = useState(false)
   const [apiError, setApiError] = useState<string | null>(null)
   const [apiFieldErrors, setApiFieldErrors] = useState<Record<string, string>>({})
+  const [bulkVolumeMode, setBulkVolumeMode] = useState(false)
+  const [bulkVolumeSelected, setBulkVolumeSelected] = useState<string[]>([])
+  const [bulkDatabases, setBulkDatabases] = useState<string[] | null>(null)
+  const [bulkDatabaseSelected, setBulkDatabaseSelected] = useState<string[]>([])
   const [passphraseConfirm, setPassphraseConfirm] = useState("")
   const [showPassphrase, setShowPassphrase] = useState(false)
   const [showDbPassword, setShowDbPassword] = useState(false)
@@ -1038,6 +1117,51 @@ export function BackupConfigForm({
   const activeVolumesQuery =
     formData.sourceKind === "local" ? localVolumesQuery : volumesQuery
 
+  const volumeHostSignature = `${formData.sourceKind}|${formData.serverId}|${formData.sourceType}`
+  const previousVolumeHostSignature = useRef(volumeHostSignature)
+  useEffect(() => {
+    if (previousVolumeHostSignature.current === volumeHostSignature) return
+    previousVolumeHostSignature.current = volumeHostSignature
+    setBulkVolumeSelected([])
+    if (!bulkAllowed || formData.sourceType !== "docker_volume") {
+      setBulkVolumeMode(false)
+    }
+  }, [volumeHostSignature, bulkAllowed, formData.sourceType])
+
+  const dbProbeSignature = [
+    formData.sourceKind,
+    formData.serverId,
+    formData.dbEngine,
+    formData.dbClient,
+    formData.dbContainer,
+    formData.dbHost,
+    formData.dbPort,
+    formData.dbUser,
+  ].join("|")
+  const previousDbProbeSignature = useRef(dbProbeSignature)
+  useEffect(() => {
+    if (previousDbProbeSignature.current === dbProbeSignature) return
+    previousDbProbeSignature.current = dbProbeSignature
+    setBulkDatabases(null)
+    setBulkDatabaseSelected([])
+  }, [dbProbeSignature])
+
+  const bulkVolumeRequested =
+    bulkAllowed && formData.sourceType === "docker_volume" && bulkVolumeMode
+  const bulkVolumeActive =
+    bulkVolumeRequested && bulkVolumeSelected.length > 0
+  const bulkDatabaseActive =
+    bulkAllowed &&
+    formData.sourceType === "database" &&
+    formData.dbEngine !== "sqlite" &&
+    bulkDatabaseSelected.length > 0
+  const bulkActive = bulkVolumeActive || bulkDatabaseActive
+  const bulkItems: BulkBackupItem[] = bulkVolumeActive
+    ? bulkVolumeSelected.map((volumeName) => ({ volumeName }))
+    : bulkDatabaseActive
+      ? bulkDatabaseSelected.map((databaseName) => ({ databaseName }))
+      : []
+
   const showDbContainerPicker =
     (formData.sourceKind === "server" || formData.sourceKind === "local") &&
     formData.sourceType === "database" &&
@@ -1055,6 +1179,51 @@ export function BackupConfigForm({
   const containersErrorCode = (
     activeContainersQuery.error as (Error & { code?: string }) | null
   )?.code
+
+  const showStopContainers =
+    !isCopyMode &&
+    (formData.sourceKind === "local" || formData.sourceKind === "server") &&
+    (formData.sourceType === "path" || formData.sourceType === "docker_volume")
+  // Asked for by the user: most folders have nothing to do with Docker, and
+  // listing means an SSH session (and an error on a host without Docker).
+  const stopContainersHost = `${formData.sourceKind}:${formData.serverId ?? ""}`
+  const [stopContainersListedFor, setStopContainersListedFor] = useState<string | null>(null)
+  const showStopContainersList =
+    formData.stopContainers.length > 0 || stopContainersListedFor === stopContainersHost
+  const stopServerPathContainersQuery = useServerDockerContainers(
+    formData.serverId,
+    showStopContainers &&
+      showStopContainersList &&
+      formData.sourceType === "path" &&
+      formData.sourceKind === "server"
+  )
+  const stopLocalPathContainersQuery = useLocalDockerContainers(
+    showStopContainers &&
+      showStopContainersList &&
+      formData.sourceType === "path" &&
+      formData.sourceKind === "local"
+  )
+  const stopPathContainersQuery =
+    formData.sourceKind === "local"
+      ? stopLocalPathContainersQuery
+      : stopServerPathContainersQuery
+  const stopServerVolumeContainersQuery = useServerVolumeContainers(
+    formData.serverId,
+    formData.sourcePath,
+    showStopContainers &&
+      formData.sourceType === "docker_volume" &&
+      formData.sourceKind === "server"
+  )
+  const stopLocalVolumeContainersQuery = useLocalVolumeContainers(
+    formData.sourcePath,
+    showStopContainers &&
+      formData.sourceType === "docker_volume" &&
+      formData.sourceKind === "local"
+  )
+  const stopVolumeContainersQuery =
+    formData.sourceKind === "local"
+      ? stopLocalVolumeContainersQuery
+      : stopServerVolumeContainersQuery
 
   const sourceServer = servers.find((s) => s.id === formData.serverId)
   const destServer = servers.find((s) => s.id === formData.destinationServerId)
@@ -1228,6 +1397,80 @@ export function BackupConfigForm({
     excludeBackupId,
   ])
 
+  const bulkTargets = useMemo(() => {
+    if (!bulkAllowed || !bulkActive) return []
+    const items: BulkBackupItem[] = bulkVolumeActive
+      ? bulkVolumeSelected.map((volumeName) => ({ volumeName }))
+      : bulkDatabaseSelected.map((databaseName) => ({ databaseName }))
+    const destinationOptions = {
+      destinationKind: formData.destinationKind,
+      destinationServerId: formData.destinationServerId || null,
+      destinationS3ProfileId: formData.destinationS3ProfileId || null,
+      destinationPeerId: formData.destinationPeerId || null,
+      destinationServer: destServer
+        ? { host: destServer.host, port: destServer.port, username: destServer.username }
+        : null,
+      destinationS3Profile: destS3Profile
+        ? { endpoint: destS3Profile.endpoint, bucket: destS3Profile.bucket }
+        : null,
+    }
+    return deriveBulkTargets(
+      {
+        kind: bulkVolumeActive ? "volume" : "database",
+        templateName: formData.name,
+        templateDestination: formData.destinationPath,
+        destinationKind: formData.destinationKind,
+        items,
+      },
+      (destinationPath) =>
+        Boolean(
+          findExactConflictInList(
+            backupsQuery.data || [],
+            destinationPath,
+            excludeBackupId,
+            destinationOptions
+          )
+        )
+    )
+  }, [
+    bulkAllowed,
+    bulkActive,
+    bulkVolumeActive,
+    bulkVolumeSelected,
+    bulkDatabaseSelected,
+    formData.name,
+    formData.destinationPath,
+    formData.destinationKind,
+    formData.destinationServerId,
+    formData.destinationS3ProfileId,
+    formData.destinationPeerId,
+    destServer,
+    destS3Profile,
+    backupsQuery.data,
+    excludeBackupId,
+  ])
+
+  const volumeCoveredBy = (volumeName: string) =>
+    findVolumeCoverName(
+      backupsQuery.data || [],
+      { sourceKind: formData.sourceKind, serverId: formData.serverId },
+      volumeName
+    )
+  const databaseCoveredBy = (databaseName: string) =>
+    findDatabaseCoverName(
+      backupsQuery.data || [],
+      {
+        sourceKind: formData.sourceKind,
+        serverId: formData.serverId,
+        dbEngine: formData.dbEngine,
+        dbClient: formData.dbClient,
+        dbContainer: formData.dbContainer,
+        dbHost: formData.dbHost,
+        dbPort: formData.dbPort,
+      },
+      databaseName
+    )
+
   const summary = `${endpointLabel(
     formData.sourceKind,
     formData.serverId,
@@ -1388,6 +1631,8 @@ export function BackupConfigForm({
         return "db-port"
       case "excludePatterns":
         return "excludePatterns"
+      case "stopContainers":
+        return "stop-containers"
       case "includePaths":
         return "includePaths"
       case "preBackupCommands":
@@ -1422,6 +1667,8 @@ export function BackupConfigForm({
         return "restoreTestIntervalDays"
       case "restoreTestImage":
         return "restoreTestImage"
+      case "successPingUrl":
+        return "successPingUrl"
       default:
         return null
     }
@@ -1468,6 +1715,7 @@ export function BackupConfigForm({
       runTimeoutMinutes: "Run time limit",
       restoreTestIntervalDays: "Restore test interval",
       restoreTestImage: "Restore test image",
+      successPingUrl: "Success ping URL",
       versionRetentionMode: "Version retention",
       gfsKeepDaily: "Daily versions",
       gfsKeepWeekly: "Weekly versions",
@@ -1656,6 +1904,10 @@ export function BackupConfigForm({
           next.deleteExtraneous = false
           next.includePaths = ""
         }
+        if (nextType !== "docker_volume") next.stopVolumeContainers = false
+        if (nextType !== "path" || prev.sourceType !== "path") {
+          next.stopContainers = []
+        }
       }
       if (key === "dbEngine" && value === "sqlite") {
         next.dbClient = "native"
@@ -1675,6 +1927,20 @@ export function BackupConfigForm({
       ) {
         next.sourcePath = ""
         sourcePathMemory.current.docker_volume = ""
+      }
+      if (key === "serverId" && value !== prev.serverId) {
+        next.stopContainers = []
+      }
+      if (key === "sourceKind" && value !== prev.sourceKind) {
+        if (value !== "local" && value !== "server") {
+          next.stopContainers = []
+          next.stopVolumeContainers = false
+        } else if (
+          (prev.sourceKind === "local" || prev.sourceKind === "server") &&
+          value !== prev.sourceKind
+        ) {
+          next.stopContainers = []
+        }
       }
       if (
         key === "name" &&
@@ -1778,7 +2044,11 @@ export function BackupConfigForm({
     e.preventDefault()
     setApiError(null)
     setApiFieldErrors({})
-    if (destinationConflict) {
+    if (bulkVolumeRequested && bulkVolumeSelected.length === 0) {
+      toast.error("Select at least one volume")
+      return
+    }
+    if (!bulkActive && destinationConflict) {
       toast.error(`Destination is already used by "${destinationConflict.name}"`)
       return
     }
@@ -1813,7 +2083,7 @@ export function BackupConfigForm({
       return
     }
     if (formData.destinationKind === "peer" && peerNeedsEncryptionKey) {
-      toast.error("Encryption is required for friend backups. Set up a key first.")
+      toast.error(missingEncryptionKeyMessage({ peerDestination: true }))
       return
     }
     if (instancePassphraseMissing) {
@@ -1836,7 +2106,18 @@ export function BackupConfigForm({
       return
     }
     try {
-      await onSubmit(formData)
+      if (bulkActive) {
+        if (!formData.destinationPath.trim()) {
+          toast.error("Destination path is required")
+          return
+        }
+        if (!onBulkSubmit) {
+          throw new Error("Creating several backups is not available here")
+        }
+        await onBulkSubmit(formData, bulkItems)
+      } else {
+        await onSubmit(formData)
+      }
     } catch (error) {
       if (error instanceof ApiError) {
         setApiError(error.message)
@@ -1849,6 +2130,59 @@ export function BackupConfigForm({
         error instanceof Error ? error.message : "Could not save the backup"
       setApiError(message)
       toast.error(message)
+    }
+  }
+
+  async function handleListDatabases() {
+    if (formData.sourceKind === "server" && !formData.serverId) {
+      toast.error("Select a source server first")
+      return
+    }
+    if (!formData.dbUser.trim()) {
+      toast.error("Database user is required")
+      return
+    }
+    if (formData.dbClient === "docker" && !formData.dbContainer.trim()) {
+      toast.error("Container name is required for docker client mode")
+      return
+    }
+    setListingDatabases(true)
+    try {
+      const res = await fetch("/api/backups/database/list", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sourceKind: formData.sourceKind,
+          serverId: formData.sourceKind === "server" ? formData.serverId : null,
+          dbEngine: formData.dbEngine,
+          dbClient: formData.dbClient,
+          dbContainer:
+            formData.dbClient === "docker" ? formData.dbContainer : null,
+          dbHost: formData.dbHost || "127.0.0.1",
+          dbPort: formData.dbPort ? Number(formData.dbPort) : null,
+          dbUser: formData.dbUser,
+          dbPassword: formData.dbPassword,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        throw new Error(data.error || "Could not list databases")
+      }
+      const databases = Array.isArray(data.databases)
+        ? data.databases.filter(
+            (name: unknown): name is string => typeof name === "string"
+          )
+        : []
+      setBulkDatabases(databases)
+      setBulkDatabaseSelected((prev) =>
+        prev.filter((name) => databases.includes(name))
+      )
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Could not list databases"
+      )
+    } finally {
+      setListingDatabases(false)
     }
   }
 
@@ -1990,6 +2324,16 @@ export function BackupConfigForm({
           <AlertTitle>Could not save backup</AlertTitle>
           <AlertDescription>
             <p className="[overflow-wrap:anywhere]">{apiError}</p>
+            {apiError.includes(CREATE_ENCRYPTION_KEY_FIRST) && (
+              <p className="mt-1 text-xs">
+                <Link
+                  href="/settings?tab=encryption"
+                  className="underline underline-offset-2"
+                >
+                  Settings → Encryption
+                </Link>
+              </p>
+            )}
             {Object.keys(apiFieldErrors).length > 0 && (
               <ul className="mt-1 list-disc pl-4 text-xs">
                 {Object.entries(apiFieldErrors).map(([field, message]) => (
@@ -2023,9 +2367,15 @@ export function BackupConfigForm({
           className={inputClass}
           value={formData.name}
           onChange={(e) => updateField("name", e.target.value)}
-          required
+          required={!bulkActive && !bulkVolumeRequested}
           aria-invalid={Boolean(fieldError("name"))}
         />
+        {bulkActive || bulkVolumeRequested ? (
+          <p className="text-xs text-muted-foreground">
+            Each backup is named after this plus its volume or database. Leave
+            empty to use just the item name.
+          </p>
+        ) : null}
         <FieldError message={fieldError("name")} />
       </div>
 
@@ -2104,6 +2454,27 @@ export function BackupConfigForm({
                 ) : undefined
               }
               volumesQuery={activeVolumesQuery}
+              volumeBulk={
+                bulkAllowed && formData.sourceType === "docker_volume"
+                  ? {
+                      active: bulkVolumeMode,
+                      onActiveChange: (active) => {
+                        setBulkVolumeMode(active)
+                        if (!active) setBulkVolumeSelected([])
+                      },
+                      selected: bulkVolumeSelected,
+                      onSelectedChange: setBulkVolumeSelected,
+                      coveredBy: volumeCoveredBy,
+                      preview:
+                        bulkVolumeSelected.length > 0 ? (
+                          <BulkTargetPreview
+                            targets={bulkTargets}
+                            destinationMissing={!formData.destinationPath.trim()}
+                          />
+                        ) : null,
+                    }
+                  : undefined
+              }
               fieldErrors={apiFieldErrors}
               idPrefix="from"
               inContainer={inContainer}
@@ -2241,7 +2612,7 @@ export function BackupConfigForm({
             <AlertTitle>Encryption key required</AlertTitle>
             <AlertDescription>
               <p>
-                Encryption is required for friend backups. Set up a key first.{" "}
+                {CREATE_ENCRYPTION_KEY_FIRST}. {FRIEND_ENCRYPTION_NOTE}{" "}
                 <Link
                   href="/settings?tab=encryption"
                   className="underline underline-offset-2"
@@ -2554,9 +2925,29 @@ export function BackupConfigForm({
               </>
             )}
             <div className="space-y-1 sm:col-span-2">
-              <label className={labelClass} htmlFor="db-name">
-                {formData.dbEngine === "sqlite" ? "SQLite file path" : "Database name"}
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className={labelClass} htmlFor="db-name">
+                  {formData.dbEngine === "sqlite" ? "SQLite file path" : "Database name"}
+                </label>
+                {bulkAllowed && formData.dbEngine !== "sqlite" ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2 text-xs"
+                    disabled={
+                      listingDatabases ||
+                      (formData.sourceKind === "server" && !formData.serverId)
+                    }
+                    onClick={() => void handleListDatabases()}
+                  >
+                    {listingDatabases ? (
+                      <Loader2Icon className="h-3.5 w-3.5 animate-spin" />
+                    ) : null}
+                    <span>{listingDatabases ? "Listing…" : "List databases"}</span>
+                  </Button>
+                ) : null}
+              </div>
               <input
                 id="db-name"
                 type="text"
@@ -2564,11 +2955,40 @@ export function BackupConfigForm({
                 value={formData.sourcePath}
                 onChange={(e) => updateField("sourcePath", e.target.value)}
                 placeholder={formData.dbEngine === "sqlite" ? "/var/lib/app/data.db" : "app"}
-                required
+                required={
+                  !(
+                    bulkAllowed &&
+                    formData.dbEngine !== "sqlite" &&
+                    bulkDatabaseSelected.length > 0
+                  )
+                }
                 spellCheck={false}
                 aria-invalid={Boolean(fieldError("sourcePath"))}
               />
               <FieldError message={fieldError("sourcePath")} />
+              {bulkAllowed && formData.dbEngine !== "sqlite" && bulkDatabases ? (
+                <div className="mt-2 space-y-2 rounded-md border p-2.5">
+                  <BulkItemChecklist
+                    items={bulkDatabases}
+                    selected={bulkDatabaseSelected}
+                    onChange={setBulkDatabaseSelected}
+                    coveredBy={databaseCoveredBy}
+                    noteFor={databaseListNote}
+                    idPrefix="db-list"
+                    emptyMessage="No databases found"
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    Check databases to create one backup for each. Leave all
+                    unchecked to save the single database named above.
+                  </p>
+                  {bulkDatabaseSelected.length > 0 ? (
+                    <BulkTargetPreview
+                      targets={bulkTargets}
+                      destinationMissing={!formData.destinationPath.trim()}
+                    />
+                  ) : null}
+                </div>
+              ) : null}
             </div>
             {formData.dbEngine !== "sqlite" && (
             <>
@@ -2890,6 +3310,39 @@ export function BackupConfigForm({
       </FormSection>
       )}
 
+      {showStopContainers && (
+        <StopContainersSection
+          sourceType={formData.sourceType === "docker_volume" ? "docker_volume" : "path"}
+          stopContainers={formData.stopContainers}
+          stopVolumeContainers={formData.stopVolumeContainers}
+          onStopContainersChange={(next) => {
+            // Keep the list open after the last one is unchecked.
+            setStopContainersListedFor(stopContainersHost)
+            updateField("stopContainers", next)
+          }}
+          showContainers={showStopContainersList}
+          onShowContainers={() => setStopContainersListedFor(stopContainersHost)}
+          onStopVolumeContainersChange={(next) =>
+            updateField("stopVolumeContainers", next)
+          }
+          containers={stopPathContainersQuery.data ?? []}
+          containersLoading={stopPathContainersQuery.isLoading}
+          containersError={
+            stopPathContainersQuery.error instanceof Error
+              ? stopPathContainersQuery.error.message
+              : null
+          }
+          volumeContainers={stopVolumeContainersQuery.data ?? []}
+          volumeContainersLoading={stopVolumeContainersQuery.isLoading}
+          volumeContainersError={
+            stopVolumeContainersQuery.error instanceof Error
+              ? stopVolumeContainersQuery.error.message
+              : null
+          }
+          volumeName={formData.sourcePath}
+        />
+      )}
+
       {formData.sourceType === "lazybackup_instance" && (
       <FormSection title="Archive protection">
           <div className="space-y-2">
@@ -2997,11 +3450,12 @@ export function BackupConfigForm({
           </div>
           {encryptionNeedsKey && (
             <p className="pl-6.5 text-xs text-destructive" role="alert">
-              No active age key is configured, so this backup will fail at run time.{" "}
+              {CREATE_ENCRYPTION_KEY_FIRST}.{" "}
               <Link href="/settings?tab=encryption" className="underline underline-offset-2">
-                Create or import a key in Settings → Encryption
+                Settings → Encryption
               </Link>
               .
+              {formData.destinationKind === "peer" ? ` ${FRIEND_ENCRYPTION_NOTE}` : null}
             </p>
           )}
         </div>
@@ -3503,6 +3957,28 @@ export function BackupConfigForm({
             retrying until SSH keepalives give up (about 3 minutes of silence).
           </p>
         </div>
+
+        <div className="space-y-1.5 sm:col-span-2">
+          <label htmlFor="successPingUrl" className={labelClass}>
+            Success ping URL <span className="font-normal text-muted-foreground">(optional)</span>
+          </label>
+          <input
+            id="successPingUrl"
+            type="text"
+            className={inputClass}
+            placeholder="https://hc-ping.com/your-uuid"
+            value={formData.successPingUrl}
+            onChange={(e) => updateField("successPingUrl", e.target.value)}
+            spellCheck={false}
+            autoCapitalize="off"
+            aria-invalid={Boolean(fieldError("successPingUrl"))}
+          />
+          <FieldError message={fieldError("successPingUrl")} />
+          <p className="text-xs text-muted-foreground">
+            Optional extra ping sent after this backup succeeds, as well as the global
+            success ping. Uses GET with tags. Leave empty for none.
+          </p>
+        </div>
         </div>
       </FormSection>
 
@@ -3603,6 +4079,8 @@ export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
     deleteExtraneous: false,
     preserveMetadata: false,
     allowEmptySource: false,
+    stopContainers: [],
+    stopVolumeContainers: false,
     bandwidthLimitMbps: formatBandwidthLimitInput(parent.bandwidthLimitKbps),
     runTimeoutMinutes:
       parent.runTimeoutMinutes != null ? String(parent.runTimeoutMinutes) : "",
@@ -3611,6 +4089,7 @@ export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
         ? String(parent.restoreTestIntervalDays)
         : "",
     restoreTestImage: parent.restoreTestImage || "",
+    successPingUrl: parent.successPingUrl || "",
     enableVersioning: Boolean(parent.enableVersioning),
     versionsToKeep: parent.versionsToKeep ?? 5,
     versionRetentionMode: parent.versionRetentionMode === "gfs" ? "gfs" : "count",
@@ -3659,10 +4138,13 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     deleteExtraneous: false,
     preserveMetadata: false,
     allowEmptySource: false,
+    stopContainers: [],
+    stopVolumeContainers: false,
     bandwidthLimitMbps: "",
     runTimeoutMinutes: "",
     restoreTestIntervalDays: "",
     restoreTestImage: "",
+    successPingUrl: "",
     enableVersioning: defaultEnableVersioning({ destinationKind }),
     versionsToKeep: 7,
     versionRetentionMode: "count",

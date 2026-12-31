@@ -13,7 +13,9 @@ Versioned destinations: versionRetentionMode=count keeps the newest versionsToKe
 SSH key required on every server endpoint used in a transfer.
 preserveMetadata=true (default false) adds rsync -H -A -X -S --numeric-ids on plain path backups between local/SSH server endpoints (hard links, ACLs, xattrs, sparse files, numeric ids); rejected with enableDedup, enableEncryption, S3/Bro destinations or non-path backups; linked copies inherit their parent's value.
 A path, docker_volume or database run whose source has no files/tables fails without touching the destination when an earlier successful run of the same source had some (usually an unmounted disk or an empty database). Fix the source first; set allowEmptySource=true (default false) only when the user confirms the source is meant to be empty.
-includePaths (sourceType=path on local/server only, newline-separated relative paths, literal names, max 200) copies only those files/folders under the source; absolute paths inside sourcePath are stored relative; excludePatterns still apply inside them. Missing paths fail the run before the destination is touched (allowEmptySource only warns). Not supported for S3 sources; linked copies ignore it.`
+includePaths (sourceType=path on local/server only, newline-separated relative paths, literal names, max 200) copies only those files/folders under the source; absolute paths inside sourcePath are stored relative; excludePatterns still apply inside them. Missing paths fail the run before the destination is touched (allowEmptySource only warns). Not supported for S3 sources; linked copies ignore it.
+successPingUrl (nullable) is an extra success ping URL sent as well as the global success ping; same URL/tag rules as the global one.
+stopContainers (string array, path/docker_volume on local/server) stops those Docker containers while the source is copied and starts them again (newest started first stopped, reverse order started), even on failure/cancel. stopVolumeContainers=true (docker_volume only) stops every running container using the volume. Missing container names fail before stopping anything; AutoRemove containers and the LazyBackup container are refused. Setting/changing them requires remote_exec.`
 
 const DISCOVER_FIRST = `Never invent server names, volume names, container names, or IDs.
 Always resolve with find_server / list_servers / list_docker_volumes / list_docker_containers first.
@@ -182,6 +184,19 @@ export function registerLazyBackupTools(
       }),
     },
     async ({ id, ...overrides }) => ops.previewRetentionOp(c, id, overrides)
+  )
+
+  server.registerTool(
+    'scan_stored_runs',
+    {
+      title: 'Find backups in storage',
+      description:
+        'Read-only: scan only this backup\'s destination for backups that have no history row (archives with a final name, valid dedup manifests, S3 trees with their file list, plain local/SSH tree versions marked as possibly incomplete). Local, SSH key and S3 destinations only; not Bro Space or linked copies. Returns candidate ids for import_stored_runs. Allowed for read_only tokens.',
+      inputSchema: z.object({
+        id: z.string().describe('Backup config id'),
+      }),
+    },
+    async ({ id }) => ops.scanStoredRunsOp(c, id)
   )
 
   server.registerTool(
@@ -356,6 +371,17 @@ export function registerLazyBackupTools(
   )
 
   server.registerTool(
+    'get_notification_channels',
+    {
+      title: 'Get notification channels',
+      description:
+        'List extra notification channels (webhook and email). Email passwords are never returned (`hasPassword` instead).',
+      inputSchema: z.object({}),
+    },
+    async () => ops.getNotificationChannelsOp(c)
+  )
+
+  server.registerTool(
     'get_backup_schema',
     {
       title: 'Get backup JSON Schema',
@@ -502,6 +528,21 @@ export function registerLazyBackupTools(
   // Mutating tools omitted from tools/list when the token is read_only (still denied at call time).
   if (canWrite) {
     server.registerTool(
+      'import_stored_runs',
+      {
+        title: 'Import backups from storage',
+        description:
+          'Write tool: import backups found by scan_stored_runs as successful history rows. Each row uses the current config snapshot with the stored file\'s own encryption and dedup format; its log says "Imported from storage on <date>". Imported versions count for retention (the next run may delete older ones) and their dedup chunks stay protected from garbage collection. Requires confirm=true; refuses (409) while a backup, restore or repair of this config is active. Repeating it is safe: imported names are skipped.',
+        inputSchema: z.object({
+          id: z.string().describe('Backup config id'),
+          ids: z.array(z.string()).describe('Candidate ids from scan_stored_runs'),
+          confirm: z.boolean().describe('Must be true to import'),
+        }),
+      },
+      async ({ id, ids, confirm }) => ops.importStoredRunsOp(c, id, ids, confirm)
+    )
+
+    server.registerTool(
       'test_database',
       {
         title: 'Test database connection',
@@ -526,6 +567,27 @@ export function registerLazyBackupTools(
         }),
       },
       async (args) => discovery.testDatabaseOp(c, args)
+    )
+
+    server.registerTool(
+      'list_databases',
+      {
+        title: 'List databases',
+        description:
+          'List databases on the server (PostgreSQL, MySQL or MariaDB) via native client or docker exec without saving a backup. Hidden: template0, template1, information_schema, performance_schema, mysql, sys. postgres is kept (usually empty). Same connection fields as test_database; no database name needed. Call before create_backups with databaseName items. Ad-hoc probe: not available to read_only tokens.',
+        inputSchema: z.object({
+          sourceKind: z.enum(['local', 'server']).default('server'),
+          serverId: z.string().optional(),
+          dbEngine: z.enum(['postgres', 'mysql', 'mariadb']),
+          dbClient: z.enum(['native', 'docker']),
+          dbContainer: z.string().optional(),
+          dbHost: z.string().optional(),
+          dbPort: z.number().int().optional(),
+          dbUser: z.string().optional(),
+          dbPassword: z.string().optional(),
+        }),
+      },
+      async (args) => discovery.listDatabasesOp(c, args)
     )
 
     server.registerTool(
@@ -556,7 +618,7 @@ ${DISCOVER_FIRST}
 Required: name, sourceKind, destinationKind, sourceType, sourcePath, destinationPath, schedule (5-field cron).
 When sourceKind=server set serverId from find_server; for docker_volume use list_docker_volumes; for database use get_container_db_hints + test_database.
 Linked copy ("also copy to…"): pass copyOfConfigId (parent backup id) plus name, destination fields, destinationPath, enableEncryption and retention; source fields and schedule are ignored. The parent must not be a copy or a Bro Space peer; its destination must differ from the copy's.
-Setting or changing preBackupCommands, postBackupCommands or onFailureCommands requires remote_exec (prefer exec_command for one-off shell).`,
+Setting or changing preBackupCommands, postBackupCommands or onFailureCommands requires remote_exec (prefer exec_command for one-off shell). Setting or changing stopContainers / stopVolumeContainers needs remote_exec too.`,
         inputSchema: z.object({
           config: z
             .record(z.string(), z.unknown())
@@ -567,12 +629,36 @@ Setting or changing preBackupCommands, postBackupCommands or onFailureCommands r
     )
 
     server.registerTool(
+      'create_backups',
+      {
+        title: 'Create several backups',
+        description: `Create one ordinary backup configuration per selected Docker volume or database (PostgreSQL, MySQL or MariaDB; not SQLite) in a single request (1–100 items). The template is a normal backup create body (same fields as create_backup); each item replaces sourcePath with its volume/database name, names the backup "<template name> - <item>" (just the item when the template name is empty) and sets destinationPath to "<template destination>/<slug of item>". All items are validated first and inserted together, or none. Use list_docker_volumes or list_databases to get exact item names. ${DISCOVER_FIRST}`,
+        inputSchema: z.object({
+          template: z
+            .record(z.string(), z.unknown())
+            .describe('Backup config template matching the LazyBackup API schema'),
+          items: z
+            .array(
+              z.object({
+                volumeName: z.string().optional(),
+                databaseName: z.string().optional(),
+              })
+            )
+            .min(1)
+            .max(100)
+            .describe('Select one volumeName (docker_volume template) or databaseName (database template) per backup'),
+        }),
+      },
+      async ({ template, items }) => ops.createBackupsOp(c, { template, items })
+    )
+
+    server.registerTool(
       'update_backup',
       {
         title: 'Update backup',
         description: `Partially update a backup configuration by id: omitted fields keep their stored values, explicit null clears/resets (blank secrets keep the stored secret). ${BACKUP_GUIDE}
 Call get_backup_schema for the full JSON Schema of the config body.
-copyOfConfigId cannot be changed after creation (a copy's source comes from its parent). Setting or changing preBackupCommands, postBackupCommands or onFailureCommands requires remote_exec.`,
+copyOfConfigId cannot be changed after creation (a copy's source comes from its parent). Setting or changing preBackupCommands, postBackupCommands, onFailureCommands, stopContainers or stopVolumeContainers requires remote_exec.`,
         inputSchema: z.object({
           id: z.string(),
           config: z.record(z.string(), z.unknown()),
@@ -691,13 +777,35 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
       {
         title: 'Restore history',
         description:
-          'Restore a successful path, database, docker_volume, or git_repo backup. Requires confirm=true. Optional targetPath, volumeName, databaseName, or targetServerId overrides (retarget). Waits by default; pass wait=false to start the async restore and follow it with GET /api/restores/:id or cancel_restore.',
+          'Restore a successful path, database, docker_volume, or git_repo backup. Requires confirm=true. Optional targetPath, volumeName, databaseName, or targetServerId overrides (retarget). Database restores (Postgres/MySQL/MariaDB) also accept databaseTarget { client?, container?, host?, port?, user?, password? } to use other connection settings on the target (leave password out to use the saved one) and createDatabase=true to create the database if missing after the dump passed its checks. Waits by default; pass wait=false to start the async restore and follow it with GET /api/restores/:id or cancel_restore.',
         inputSchema: z.object({
           id: z.string().describe('History entry id'),
           confirm: z.boolean(),
           targetPath: z.string().optional(),
           volumeName: z.string().optional(),
           databaseName: z.string().optional(),
+          databaseTarget: z
+            .object({
+              client: z.enum(['native', 'docker']).optional(),
+              container: z.string().optional(),
+              host: z.string().optional(),
+              port: z.number().int().min(1).max(65535).optional(),
+              user: z.string().optional(),
+              password: z
+                .string()
+                .optional()
+                .describe('Omit or leave empty to use the saved password'),
+            })
+            .optional()
+            .describe(
+              'Connection on the target for a database restore; omitted fields use the run’s settings'
+            ),
+          createDatabase: z
+            .boolean()
+            .optional()
+            .describe(
+              'Create the target database if it does not exist (Postgres/MySQL/MariaDB; after the dump is verified)'
+            ),
           targetServerId: z
             .string()
             .optional()
@@ -724,11 +832,25 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
             ),
         }),
       },
-      async ({ id, confirm, targetPath, volumeName, databaseName, targetServerId, includePaths, acceptChangedArtifact, wait }) =>
+      async ({
+        id,
+        confirm,
+        targetPath,
+        volumeName,
+        databaseName,
+        databaseTarget,
+        createDatabase,
+        targetServerId,
+        includePaths,
+        acceptChangedArtifact,
+        wait,
+      }) =>
         ops.restoreHistoryOp(c, id, confirm, {
           targetPath,
           volumeName,
           databaseName,
+          databaseTarget,
+          createDatabase,
           targetServerId,
           includePaths,
           acceptChangedArtifact,
@@ -810,7 +932,7 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
       {
         title: 'Create S3 profile',
         description:
-          'Create an S3-compatible storage profile. Private/loopback endpoints are refused unless ALLOW_PRIVATE_S3_ENDPOINTS=true. Never call test_s3_profile with caller-invented credentials; use this then test_s3_profile by id. The secret is never returned.',
+          'Create an S3-compatible storage profile. Private (LAN) endpoints need allowPrivateEndpoint=true (set with a remote_exec token) or ALLOW_PRIVATE_S3_ENDPOINTS=true; loopback, link-local and metadata addresses stay refused. Never call test_s3_profile with caller-invented credentials; use this then test_s3_profile by id. The secret is never returned.',
         inputSchema: z.object({
           name: z.string(),
           endpoint: z.string(),
@@ -819,6 +941,7 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
           accessKeyId: z.string(),
           secretAccessKey: z.string(),
           forcePathStyle: z.boolean().optional(),
+          allowPrivateEndpoint: z.boolean().optional(),
         }),
       },
       async (args) => ops.createS3ProfileOp(c, args)
@@ -829,7 +952,7 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
       {
         title: 'Update S3 profile',
         description:
-          'Partially update an S3 profile by id: omitted fields keep stored values, blank/omitted secretAccessKey keeps the stored secret. Incoming endpoint/bucket are validated (private endpoints refused unless allowed); old stored values do not block unrelated edits.',
+          'Partially update an S3 profile by id: omitted fields keep stored values, blank/omitted secretAccessKey keeps the stored secret. Incoming endpoint/bucket are validated (private endpoints need allowPrivateEndpoint=true or ALLOW_PRIVATE_S3_ENDPOINTS=true; setting allowPrivateEndpoint needs remote_exec); old stored values do not block unrelated edits.',
         inputSchema: z.object({
           id: z.string(),
           name: z.string().optional(),
@@ -839,6 +962,7 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
           accessKeyId: z.string().optional(),
           secretAccessKey: z.string().optional(),
           forcePathStyle: z.boolean().optional(),
+          allowPrivateEndpoint: z.boolean().optional(),
         }),
       },
       async ({ id, ...rest }) => ops.updateS3ProfileOp(c, id, rest)

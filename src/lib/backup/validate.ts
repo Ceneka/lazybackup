@@ -27,10 +27,17 @@ import {
   testDatabaseConnectionRemote,
 } from '@/lib/database';
 import { testS3Connection, type S3ProfileConfig } from '@/lib/s3';
+import { missingEncryptionKeyMessage } from '@/lib/crypto/encryption-key-message';
 import {
   assertLocalDockerAvailable,
   listLocalDockerVolumes,
 } from '@/lib/docker/volumes';
+import {
+  createLocalDockerRunner,
+  createSshDockerRunner,
+  listRunningContainersUsingVolume,
+} from '@/lib/docker/stop-containers';
+import { databaseVolumeHint } from '@/lib/docker/database-image';
 import { detectRunningInContainer } from '@/lib/backup/container-env';
 import { localSourceNotAccessibleMessage } from '@/lib/backup/container-env-text';
 import { connectToServer, testServerBackupCapabilities } from '@/lib/ssh';
@@ -113,6 +120,7 @@ function toS3ProfileConfig(row: {
   accessKeyId: string;
   secretAccessKey: string;
   forcePathStyle: boolean | null;
+  allowPrivateEndpoint?: boolean | null;
 }): S3ProfileConfig {
   return {
     endpoint: row.endpoint,
@@ -121,6 +129,7 @@ function toS3ProfileConfig(row: {
     accessKeyId: row.accessKeyId,
     secretAccessKey: row.secretAccessKey,
     forcePathStyle: row.forcePathStyle ?? true,
+    allowPrivateEndpoint: row.allowPrivateEndpoint ?? false,
   };
 }
 
@@ -470,7 +479,7 @@ async function validateLinkedCopyConfig(
       enc.configured ? 'pass' : 'fail',
       enc.configured
         ? 'age key configured'
-        : 'Generate an age key in Settings → Encryption'
+        : missingEncryptionKeyMessage({ peerDestination: destinationKind === 'peer' })
     );
   }
 
@@ -557,7 +566,7 @@ export async function validateBackupConfig(
           'config-encryption',
           'Encryption key',
           'fail',
-          'Generate an age key in Settings → Encryption'
+          missingEncryptionKeyMessage({ peerDestination: destinationKind === 'peer' })
         );
       } else {
         push(checks, 'config-encryption', 'Encryption key', 'pass', 'age key configured');
@@ -729,6 +738,26 @@ export async function validateBackupConfig(
             'pass',
             `Volume exists: ${config.sourcePath}`
           );
+          // Hint only: a live DB copied from its volume may not restore.
+          try {
+            const volumeContainers = await listRunningContainersUsingVolume(
+              createLocalDockerRunner(),
+              config.sourcePath,
+              'this host'
+            );
+            for (const container of volumeContainers) {
+              if (!container.databaseEngine) continue;
+              push(
+                checks,
+                'source-volume-database',
+                'Running database on volume',
+                'warn',
+                databaseVolumeHint(container.name, container.databaseEngine)
+              );
+            }
+          } catch {
+            // Docker/volume check above already reported the real problem.
+          }
         } else {
           push(
             checks,
@@ -827,6 +856,32 @@ export async function validateBackupConfig(
     if (sourceType === 'docker_volume') {
       if (result.success && result.dockerAvailable) {
         push(checks, 'source-docker', 'Docker on source', 'pass', 'Docker is available');
+        const volumeSsh = await deps
+          .connectToServer(normalizeServer(config.server))
+          .catch(() => null);
+        if (volumeSsh) {
+          try {
+            const volumeContainers = await listRunningContainersUsingVolume(
+              createSshDockerRunner(volumeSsh),
+              config.sourcePath,
+              `server ${config.server.name}`
+            );
+            for (const container of volumeContainers) {
+              if (!container.databaseEngine) continue;
+              push(
+                checks,
+                'source-volume-database',
+                'Running database on volume',
+                'warn',
+                databaseVolumeHint(container.name, container.databaseEngine)
+              );
+            }
+          } catch {
+            // Hint only; SSH/Docker checks above already cover failures.
+          } finally {
+            volumeSsh.dispose();
+          }
+        }
       } else if (result.success) {
         push(
           checks,

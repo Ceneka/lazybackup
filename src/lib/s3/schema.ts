@@ -9,6 +9,7 @@ const s3ProfileBaseSchema = z.object({
   accessKeyId: z.string().trim().min(1, 'Access key is required'),
   secretAccessKey: z.string().trim().min(1, 'Secret key is required'),
   forcePathStyle: z.boolean().default(true),
+  allowPrivateEndpoint: z.boolean().default(false),
 });
 
 export const s3ProfileSchema = s3ProfileBaseSchema.transform((data) =>
@@ -29,4 +30,5 @@ export const s3ProfileUpdateSchema = z
     accessKeyId: s3ProfileBaseSchema.shape.accessKeyId.optional(),
     secretAccessKey: z.string().optional(),
     forcePathStyle: z.boolean().optional(),
+    allowPrivateEndpoint: z.boolean().optional(),
   });

@@ -6,6 +6,7 @@ import { CancelRunButton } from "@/components/history-cancel-button"
 import { ArtifactDamageAlert } from "@/components/artifact-damage-badge"
 import { HistoryRetryBadge } from "@/components/history-retry-badge"
 import { LiveLogPanel } from "@/components/live-log-panel"
+import { RestrictedShellHelp } from "@/components/restricted-shell-help"
 import {
   HistoryRestoreButton,
   type HistoryRestoreResult,
@@ -66,7 +67,14 @@ import {
 } from "@/lib/backup/restore-eligibility"
 import { copyToClipboard } from "@/lib/clipboard"
 import { formatCount, formatDuration } from "@/lib/format/duration"
-import { useDeleteHistory, useHistoryDetail, useLatestAvailableRun } from "@/lib/hooks/useHistory"
+import {
+  useDeleteHistory,
+  useHistoryDetail,
+  useHistoryList,
+  useLatestAvailableRun,
+} from "@/lib/hooks/useHistory"
+import { pickActiveRunningRun } from "@/lib/backup/run-status"
+import { startBackup } from "@/lib/hooks/useBackups"
 import { useLiveRunLog } from "@/lib/hooks/useLiveRunLog"
 import { usePeers } from "@/lib/hooks/usePeers"
 import { useCancelRestore, useRestoreRuns } from "@/lib/hooks/useRestores"
@@ -89,6 +97,7 @@ import {
   FolderIcon,
   FolderOpenIcon,
   HistoryIcon,
+  PlayIcon,
   RotateCcwIcon,
   XCircleIcon,
   XIcon,
@@ -243,6 +252,37 @@ export default function HistoryDetailPage() {
   const query = useHistoryDetail(id)
   const { mutate: deleteHistory, isPending: isDeleting } = useDeleteHistory()
   const restoresQuery = useRestoreRuns({ historyId: id, limit: 20 })
+  const runningQuery = useHistoryList(
+    { configId: query.data?.configId ?? "__none__", status: "running" },
+    { limit: 5, offset: 0 }
+  )
+  const configIsRunning = Boolean(
+    pickActiveRunningRun(
+      (runningQuery.data?.history ?? []) as Array<{
+        id: string
+        status: string
+        startTime: string
+        live?: boolean
+      }>
+    )
+  )
+  const [rerunPending, setRerunPending] = useState(false)
+  const handleRunAgain = async () => {
+    const configId = query.data?.configId
+    if (!configId) return
+    setRerunPending(true)
+    try {
+      const outcome = await startBackup(configId)
+      if (outcome.attached) {
+        toast.info("A run is already in progress — following it")
+      }
+      router.push(`/history/${outcome.historyId}`)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to start backup")
+    } finally {
+      setRerunPending(false)
+    }
+  }
 
   const [backHref, setBackHref] = useState("/history")
   const [restoreResult, setRestoreResult] = useState<
@@ -449,8 +489,21 @@ export default function HistoryDetailPage() {
                     Copy
                   </Button>
                 </div>
-                <AlertDescription className="block max-h-64 min-w-0 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">
-                  {query.data.errorMessage}
+                <AlertDescription className="block min-w-0">
+                  <span className="block max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">
+                    {query.data.errorMessage}
+                  </span>
+                  <RestrictedShellHelp message={query.data.errorMessage} />
+                  <p className="mt-2 text-xs">
+                    <a
+                      href="https://github.com/Ceneka/lazybackup/blob/main/docs/troubleshooting.md#a-run-failed"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline underline-offset-4"
+                    >
+                      Help with failed runs
+                    </a>
+                  </p>
                 </AlertDescription>
               </Alert>
             ) : null}
@@ -716,6 +769,28 @@ export default function HistoryDetailPage() {
                   </CardHeader>
                   <CardContent>
                     <DetailActions>
+                      {query.data.status === "failed" && (
+                        <DetailActionButton
+                          type="button"
+                          variant="default"
+                          disabled={
+                            rerunPending ||
+                            configIsRunning ||
+                            !query.data.backupConfig
+                          }
+                          title={
+                            !query.data.backupConfig
+                              ? "This backup was deleted"
+                              : configIsRunning
+                                ? "This backup is already running"
+                                : undefined
+                          }
+                          onClick={() => void handleRunAgain()}
+                        >
+                          <PlayIcon />
+                          {rerunPending ? "Starting…" : "Run again"}
+                        </DetailActionButton>
+                      )}
                       {config?.id && (
                         <DetailActionLink
                           href={`/backups/${config.id}`}
@@ -820,7 +895,12 @@ export default function HistoryDetailPage() {
                         <CardTitle>Log Output</CardTitle>
                       </CardHeader>
                       <CardContent>
-                        <Accordion type="single" collapsible className="-my-2">
+                        <Accordion
+                          type="single"
+                          collapsible
+                          defaultValue="transfer"
+                          className="-my-2"
+                        >
                           {(() => {
                             const { preBackup, transfer, fileRetention, postBackup, onFailure } =
                               splitBackupLog(query.data.logOutput ?? "")
@@ -829,7 +909,9 @@ export default function HistoryDetailPage() {
                               <>
                                 {preBackup && (
                                   <AccordionItem value="pre-backup">
-                                    <AccordionTrigger className="py-2.5">Pre-Backup Commands</AccordionTrigger>
+                                    <AccordionTrigger className="py-2.5">
+                                      Pre-backup command output
+                                    </AccordionTrigger>
                                     <AccordionContent>
                                       <div className={logBlockClassName}>
                                         {preBackup}
@@ -840,7 +922,7 @@ export default function HistoryDetailPage() {
 
                                 <AccordionItem value="transfer">
                                   <AccordionTrigger className="py-2.5">
-                                    {preBackup ? "Backup Transfer" : "Command Output"}
+                                    Run log
                                   </AccordionTrigger>
                                   <AccordionContent>
                                     <div className={logBlockClassName}>
@@ -862,7 +944,9 @@ export default function HistoryDetailPage() {
 
                                 {postBackup && (
                                   <AccordionItem value="post-backup">
-                                    <AccordionTrigger className="py-2.5">Post-Backup Commands</AccordionTrigger>
+                                    <AccordionTrigger className="py-2.5">
+                                      Post-backup command output
+                                    </AccordionTrigger>
                                     <AccordionContent>
                                       <div className={logBlockClassName}>
                                         {postBackup}
@@ -873,7 +957,9 @@ export default function HistoryDetailPage() {
 
                                 {onFailure && (
                                   <AccordionItem value="on-failure">
-                                    <AccordionTrigger className="py-2.5">On-Failure Commands</AccordionTrigger>
+                                    <AccordionTrigger className="py-2.5">
+                                      On-failure command output
+                                    </AccordionTrigger>
                                     <AccordionContent>
                                       <div className={logBlockClassName}>
                                         {onFailure}

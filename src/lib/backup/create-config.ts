@@ -1,6 +1,7 @@
 import type { AuthPermissionView } from '@/lib/auth/permissions';
 import {
   assertCanBackUpLocalSource,
+  assertCanSetContainerStops,
   assertCanSetLifecycleCommands,
   assertCanSetRestoreTestImage,
 } from '@/lib/auth/permissions';
@@ -31,13 +32,20 @@ export const backupWithEndpoints = {
   sourceGitRepo: true,
 } as const;
 
-/** Create a backup configuration after the same checks as POST /api/backups. */
-export async function createBackupConfig(body: unknown, auth: AuthPermissionView) {
+/**
+ * Validate a create body with the same rules as POST /api/backups (schema,
+ * destination guard, references, permissions, transfer keys).
+ */
+export async function validateNewBackupConfig(body: unknown, auth: AuthPermissionView) {
   const validatedData = backupConfigSchema.parse(body);
   assertSavableLocalDestination(validatedData);
   await assertLinkedCopyRules(validatedData);
   await assertBackupConfigReferences(validatedData);
   assertCanSetLifecycleCommands(auth, validatedData);
+  assertCanSetContainerStops(auth, {
+    stopContainers: validatedData.stopContainers,
+    stopVolumeContainers: validatedData.stopVolumeContainers,
+  });
   assertCanSetRestoreTestImage(auth, validatedData.restoreTestImage);
   assertCanBackUpLocalSource(auth, localSourceRequiresRemoteExec(validatedData));
   await assertTransferServersHaveKeys(validatedData);
@@ -53,21 +61,55 @@ export async function createBackupConfig(body: unknown, auth: AuthPermissionView
     }
   );
   if (conflictingBackup) throw new DestinationConflictError(conflictingBackup);
+  return validatedData;
+}
 
-  const newConfig = {
+export type ValidatedNewBackup = Awaited<ReturnType<typeof validateNewBackupConfig>>;
+
+export function newBackupRow(validatedData: ValidatedNewBackup, now = new Date()) {
+  return {
     id: nanoid(),
     ...validatedData,
-    createdAt: new Date(),
-    updatedAt: new Date(),
+    createdAt: now,
+    updatedAt: now,
   };
-  await db.insert(backupConfigs).values(newConfig);
+}
 
-  const completeConfig = await db.query.backupConfigs.findFirst({
-    where: eq(backupConfigs.id, newConfig.id),
+export async function insertNewBackupRows(
+  rows: ReturnType<typeof newBackupRow>[]
+): Promise<void> {
+  if (rows.length === 1) {
+    await db.insert(backupConfigs).values(rows[0]);
+    return;
+  }
+  await db.transaction(async (tx) => {
+    for (const row of rows) {
+      await tx.insert(backupConfigs).values(row);
+    }
+  });
+}
+
+export async function loadCompleteBackupConfig(id: string) {
+  return db.query.backupConfigs.findFirst({
+    where: eq(backupConfigs.id, id),
     with: backupWithEndpoints,
   });
+}
+
+export async function scheduleCreatedBackup(
+  completeConfig: Awaited<ReturnType<typeof loadCompleteBackupConfig>>
+) {
   if (completeConfig?.enabled) {
     await scheduleBackup(completeConfig);
   }
   return completeConfig;
+}
+
+/** Create a backup configuration after the same checks as POST /api/backups. */
+export async function createBackupConfig(body: unknown, auth: AuthPermissionView) {
+  const validatedData = await validateNewBackupConfig(body, auth);
+  const newConfig = newBackupRow(validatedData);
+  await insertNewBackupRows([newConfig]);
+  const completeConfig = await loadCompleteBackupConfig(newConfig.id);
+  return scheduleCreatedBackup(completeConfig);
 }

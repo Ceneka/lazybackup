@@ -57,6 +57,8 @@ export const s3Profiles = sqliteTable('s3_profiles', {
   accessKeyId: text('access_key_id').notNull(),
   secretAccessKey: text('secret_access_key').notNull(),
   forcePathStyle: integer('force_path_style', { mode: 'boolean' }).notNull().default(true),
+  /** Per-profile opt-in for private (LAN) endpoints; loopback/link-local stay blocked. */
+  allowPrivateEndpoint: integer('allow_private_endpoint', { mode: 'boolean' }).notNull().default(false),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });
@@ -159,10 +161,16 @@ export const backupConfigs = sqliteTable('backup_configs', {
   bandwidthLimitKbps: integer('bandwidth_limit_kbps'),
   /** Optional wall-clock limit in minutes; NULL = no limit. Aborts a hung run. */
   runTimeoutMinutes: integer('run_timeout_minutes'),
+  /** Container names stopped during a path/docker_volume run (JSON string array). */
+  stopContainers: text('stop_containers', { mode: 'json' }).$type<string[] | null>(),
+  /** Docker volumes only: stop every running container that uses the volume. */
+  stopVolumeContainers: integer('stop_volume_containers', { mode: 'boolean' }).notNull().default(false),
   /** Scheduled restore test interval in days (NULL/0 = off; 1–365). */
   restoreTestIntervalDays: integer('restore_test_interval_days'),
   /** Optional Docker image used for restore-test database containers. */
   restoreTestImage: text('restore_test_image'),
+  /** Optional extra success ping URL for this backup (same rules as the global one). */
+  successPingUrl: text('success_ping_url'),
   enableVersioning: integer('enable_versioning', { mode: 'boolean' }).notNull().default(false),
   versionsToKeep: integer('versions_to_keep').default(5),
   /**
@@ -215,6 +223,12 @@ export const backupHistory = sqliteTable('backup_history', {
    * gone. Null for non-versioned, Bro and older runs. Internal: not in the API.
    */
   versionPath: text('version_path'),
+  /**
+   * Containers stopped by this run (JSON), persisted before stopping and
+   * cleared once they were started again. Startup restarts leftovers. Internal:
+   * not in the API/MCP.
+   */
+  stoppedContainers: text('stopped_containers'),
   /**
    * SHA-256 hex of the landed ciphertext (age blob, archive, or dump).
    * Used to detect peer store substitution on restore/recall.
@@ -313,6 +327,24 @@ export const alertOutbox = sqliteTable('alert_outbox', {
   lastError: text('last_error'),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull(),
   nextAttemptAt: integer('next_attempt_at', { mode: 'timestamp' }).notNull(),
+});
+
+/**
+ * Extra notification targets beyond the main failure webhook. `config` is JSON
+ * (webhook URL/headers/body or SMTP settings; email password inside it is
+ * never returned) and `events` is a JSON array of subscribed event names.
+ */
+export const notificationChannels = sqliteTable('notification_channels', {
+  id: text('id').primaryKey().notNull(),
+  name: text('name').notNull(),
+  type: text('type', { enum: ['webhook', 'email'] }).notNull(),
+  enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+  config: text('config').notNull(),
+  events: text('events').notNull(),
+  lastError: text('last_error'),
+  lastSentAt: integer('last_sent_at', { mode: 'timestamp' }),
+  createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 });
 
 /**

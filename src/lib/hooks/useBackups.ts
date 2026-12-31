@@ -68,6 +68,10 @@ export interface Backup {
   preserveMetadata?: boolean
   /** Run even when the source is unexpectedly empty. */
   allowEmptySource?: boolean
+  /** Containers stopped while a path/docker_volume source is copied. */
+  stopContainers?: string[] | null
+  /** Docker volumes only: stop every running container that uses the volume. */
+  stopVolumeContainers?: boolean
   /** Optional transfer cap in KiB/s; null/undefined = unlimited. */
   bandwidthLimitKbps?: number | null
   /** Optional wall-clock limit in minutes; null/undefined = no limit. */
@@ -76,6 +80,7 @@ export interface Backup {
   restoreTestIntervalDays?: number | null
   /** Optional Docker image for the disposable database restore test. */
   restoreTestImage?: string | null
+  successPingUrl?: string | null
   enableVersioning?: boolean
   versionsToKeep?: number
   versionRetentionMode?: 'count' | 'gfs' | null

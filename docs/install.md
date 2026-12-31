@@ -55,18 +55,24 @@ pin a release tag (`ghcr.io/ceneka/lazybackup:vX.Y.Z`, see the
 The same image is copied to Docker Hub as `ceneka/lazybackup`, if you cannot use GHCR.
 
 Or with Docker Compose (pulls the image, persists the database volume). No `.env` is required —
-defaults are port 3000 and `./backups` on the host.
+defaults are port 3000 on `127.0.0.1`, `./backups` for backups and `./lazybackup-ssh` for SSH keys.
 
 ```bash
 docker compose up -d
 ```
 
-**`.env` and Compose:** Compose uses `.env` only for **interpolation** — `PORT`,
-`BACKUP_STORAGE_PATH` and `SSH_KEYS_PATH` change the published port and the bind mounts. Other
-variables (`AUTH_COOKIE_SECURE`, `ENABLE_HSTS`, `AUTH_TRUST_PROXY`, `AUTH_PUBLIC_URL`,
-`ALLOW_*`, …) are commented in the compose `environment:` block: uncomment them there, or add an
-`env_file: .env`, for them to reach the container. `DATABASE_URL` is fixed to
-`file:/app/data/data.db` by Compose.
+**`.env` and Compose:** Compose uses `.env` only for **interpolation** — `BIND_ADDRESS` and
+`PORT` change the published address and port, and `BACKUP_STORAGE_PATH` and `SSH_KEYS_PATH`
+change the bind mounts. Other variables (`AUTH_COOKIE_SECURE`, `ENABLE_HSTS`,
+`AUTH_TRUST_PROXY`, `AUTH_PUBLIC_URL`, `ALLOW_*`, …) are commented in the compose
+`environment:` block: uncomment them there, or add an `env_file: .env`, for them to reach the
+container. `DATABASE_URL` is fixed to `file:/app/data/data.db` by Compose.
+
+**Already using an older `docker-compose.yml`?** The old Compose file published port 3000 on all
+interfaces and mounted `~/.ssh`. After updating it, add `BIND_ADDRESS=0.0.0.0` and
+`SSH_KEYS_PATH=~/.ssh` to `.env` to keep that access (or open the UI at
+`http://localhost:3000` and create keys inside LazyBackup instead). The same applies to the
+TrueNAS compose file.
 
 To build a local image instead of pulling GHCR:
 
@@ -74,7 +80,9 @@ To build a local image instead of pulling GHCR:
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 ```
 
-Open [http://localhost:3000](http://localhost:3000) (or `http://<lan-ip>:3000` on your network).
+Open [http://localhost:3000](http://localhost:3000), set an app password, then set
+`BIND_ADDRESS=0.0.0.0` in `.env` and run `docker compose up -d` again to reach it at
+`http://<lan-ip>:3000` on your network.
 
 > **HTTP vs HTTPS:** On plain HTTP (typical LAN), leave `AUTH_COOKIE_SECURE` unset so the app password session cookie works. Set `AUTH_COOKIE_SECURE=true` only when the UI is served over HTTPS.
 
@@ -84,8 +92,8 @@ Before the instance is reachable from anything you do not trust, go through the
 
 ## Install catalogs
 
-- **Unraid** — Community Applications XML: [`deploy/unraid/lazybackup.xml`](../deploy/unraid/lazybackup.xml) (`ghcr.io/ceneka/lazybackup:latest`, port 3000). It mounts `/mnt/user/appdata` read-only at `/source`, so pick **This host** and a folder such as `/source/nextcloud` as the source; backups land in `/backups` (`/mnt/user/backups/lazybackup`). To restore in place, change that mount to Read/Write. For Docker volumes and container databases, either mount `/var/run/docker.sock` in the container (root-equivalent; use `docker exec` for container databases) or add the Unraid server itself over SSH ([why](./docker-volumes.md)).
-- **TrueNAS SCALE** — Compose: [`deploy/truenas/compose.yml`](../deploy/truenas/compose.yml) (same mounts as the root `docker-compose.yml`).
+- **Unraid** — Community Applications XML: [`deploy/unraid/lazybackup.xml`](../deploy/unraid/lazybackup.xml) (`ghcr.io/ceneka/lazybackup:latest`, port 3000). The WebUI is reachable on your LAN from the start, so set an app password first. It mounts `/mnt/user/appdata` read-only at `/source`, so pick **This host** and a folder such as `/source/nextcloud` as the source; backups land in `/backups` (`/mnt/user/backups/lazybackup`). To restore in place, change that mount to Read/Write. For Docker volumes and container databases, either mount `/var/run/docker.sock` in the container (root-equivalent; use `docker exec` for container databases) or add the Unraid server itself over SSH ([why](./docker-volumes.md)).
+- **TrueNAS SCALE** — Compose: [`deploy/truenas/compose.yml`](../deploy/truenas/compose.yml) (same mounts and loopback default as the root `docker-compose.yml`; set `BIND_ADDRESS=0.0.0.0` after setting a password to open it to your LAN).
 
 ## Manual install
 
@@ -114,7 +122,8 @@ Migrations run automatically at startup; there is no manual migration step. If s
 scheduled backup runs: the container turns `unhealthy`, `/api/health` answers `503`, the reason is in
 `docker compose logs lazybackup`, and the [failure webhook](./notifications.md#startup-failure-alert)
 is sent if it can be. If you copied `docker-compose.yml` earlier, raise its `start_period` to `10m`
-so that a long upgrade is not reported as a failure.
+so that a long upgrade is not reported as a failure. See [Operations](./operations.md#update-and-roll-back)
+for moving to another host and rolling back an update with the automatic `data.db.pre-…` snapshot.
  
 ### Coming from 0.3.x
 
@@ -132,15 +141,48 @@ Behavior changes worth knowing:
 - **Unknown `/api/*` paths** return JSON `404`; unsupported methods on static API paths return
   JSON `405` + `Allow` (dynamic routes keep Next's empty 405).
 
-## Restore an instance by hand
+## Recover LazyBackup from an instance backup
 
-You need an instance archive (`lazybackup-instance-<timestamp>.tar.gz.age`), its passphrase, and the
-[`age`](https://age-encryption.org) command. Download the archive from History while the instance
-still works, or copy it from wherever the backup stores it.
+On a **fresh install** (no backups, at most one friend), open `/recover`. It can take the archive
+from four places:
+
+- **Upload an archive** — pick a `.tar.gz` or `.tar.gz.age` file from this computer. It is streamed
+  to the recovery folder next to `data.db` after checking free space, never held in memory.
+- **From S3 storage** — type the endpoint, bucket, prefix and keys. Connection fields are used for
+  this recovery only and are not saved. Tick **This storage is on my local network** for MinIO, a NAS
+  or another LAN endpoint. LazyBackup lists `lazybackup-instance-*.tar.gz[.age]` files below the
+  prefix, newest first (including one version folder down), then downloads the one you pick with
+  progress and a Cancel button.
+- **From a server (SSH)** — type host, port, user, password or private key, and the folder. Same
+  listing and download, reusing the normal SSH host-key pinning.
+- **From a friend** — paste the Bro Space recovery kit and fetch the archive from your friend's
+  LazyBro (same as before, see [Bro Space](./bro-space.md#instance-recovery-kit)).
+
+After download, enter the archive passphrase when the file ends in `.age` (plain `.tar.gz` archives
+need none). LazyBackup checks the archive, decrypts it, refuses a wrong passphrase, a file that is
+not an instance archive, a newer schema than this version or a damaged archive with a message saying
+what to do, and stages only `data.db` (plus `-wal`/`-shm`) next to the live database. **Nothing
+changes until you restart.** A failed attempt stages nothing.
+
+The instance backup's page has a **Recovery sheet** button: a plain-text download (no secrets) with
+where the archive is, the passphrase, storage keys and old app password you need, non-default
+environment settings and the steps.
+
+### Restore an instance by hand
+
+The browser flow needs a working LazyBackup install. Without one, or to restore by hand, you need an
+instance archive (`lazybackup-instance-<timestamp>.tar.gz[.age]`), its passphrase when it ends in
+`.age`, and the [`age`](https://age-encryption.org) command. Download the archive from History while
+the instance still works, or copy it from wherever the backup stores it.
 
 ```bash
 mkdir restored && age -d lazybackup-instance-<timestamp>.tar.gz.age | tar -xz -C restored
+# plain archive: tar -xzf lazybackup-instance-<timestamp>.tar.gz -C restored
+```
 
+With Docker Compose:
+
+```bash
 docker compose stop lazybackup       # stop LazyBackup before touching its data
 docker compose run --rm --no-deps --entrypoint sh -v "$PWD/restored:/restored:ro" lazybackup -c '
   cd /app/data && mkdir -p old && mv data.db* old/
@@ -148,11 +190,28 @@ docker compose run --rm --no-deps --entrypoint sh -v "$PWD/restored:/restored:ro
 docker compose start lazybackup
 ```
 
-Without Docker, stop LazyBackup and do the same in the folder that holds `data.db`.
+The same with `docker run` (no Compose file needed):
+
+```bash
+docker stop lazybackup
+docker run --rm --volumes-from lazybackup --entrypoint sh \
+  -v "$PWD/restored:/restored:ro" ghcr.io/ceneka/lazybackup:latest -c '
+  cd /app/data && mkdir -p old && mv data.db* old/
+  cp /restored/data.db* . && chmod 600 data.db*'
+docker start lazybackup
+```
+
+If `/app/data` is a bind mount instead of a volume, replace `--volumes-from lazybackup` with the
+same `-v` mount used when starting the container. Without Docker, stop LazyBackup and do the same in
+the folder that holds `data.db`.
 
 - **Move `data.db-wal` and `data.db-shm` away with the old `data.db`.** If they stay, SQLite applies
   them to the restored database, and the instance can come back empty or without its password.
 - Keep the new files owned by the same user as the old ones.
+- Keep the environment variables that differ from the defaults (use the **Recovery sheet** or
+  [Configuration](./configuration.md)). Common ones are `ALLOW_PRIVATE_S3_ENDPOINTS=true`,
+  `ALLOW_ARBITRARY_LOCAL_PATHS=true`, `AUTH_COOKIE_SECURE=true`, `AUTH_PUBLIC_URL`,
+  `BACKUP_STORAGE_PATH` and `SSH_KEYS_PATH`.
 - Log in with the **old** app password. Servers, backups, history, encryption keys and SSH keys saved
   in LazyBackup are all inside `data.db`. `age-vault.json` and `ssh-keys.json` in the archive are
   extra copies; you do not need to import them.
@@ -195,4 +254,4 @@ Only whole backups can be accepted this way, not selected files. A check of a de
 reports the same difference as a problem until the backup runs again. To keep the gap small, schedule
 the instance backup after your other backups.
 
-If a Bro Space friend stores the archive, the [recovery kit](./bro-space.md) does this from the browser.
+The `/recover` page does this from the browser for an uploaded file, S3 storage, an SSH server or a Bro Space friend's archive.

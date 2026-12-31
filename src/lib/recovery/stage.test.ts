@@ -7,6 +7,7 @@ import { createWriteStream } from 'fs';
 import { pipeline } from 'stream/promises';
 import { promisify } from 'util';
 import { createGzip } from 'zlib';
+import { createClient } from '@libsql/client';
 import { pack } from 'tar-stream';
 import { encryptFileWithPassphrase } from '@/lib/crypto/age';
 import { applyPendingInstanceRestore, pendingRestorePaths } from './apply-pending';
@@ -16,7 +17,23 @@ import { stageInstanceRestoreFromArchive } from './stage';
 
 const execFileAsync = promisify(execFile);
 const PASSPHRASE = 'correct horse battery staple';
-const SQLITE_BYTES = Buffer.concat([Buffer.from('SQLite format 3\0', 'utf8'), Buffer.from('restored-payload')]);
+
+async function makeValidSqliteBytes(): Promise<Buffer> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-stage-sql-'));
+  const file = path.join(dir, 'seed.db');
+  const client = createClient({ url: `file:${file}` });
+  try {
+    await client.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)');
+    await client.execute("INSERT INTO t (value) VALUES ('restored')");
+  } finally {
+    client.close();
+  }
+  const bytes = await fs.readFile(file);
+  await fs.rm(dir, { recursive: true, force: true });
+  return bytes;
+}
+
+const SQLITE_BYTES = await makeValidSqliteBytes();
 
 /** Build a bundle like lib/backup/instance-export.ts, then wrap it with a passphrase. */
 async function buildEncryptedArchive(
@@ -37,6 +54,25 @@ async function buildEncryptedArchive(
   const encPath = `${tarPath}.age`;
   await encryptFileWithPassphrase(tarPath, encPath, PASSPHRASE);
   return encPath;
+}
+
+/** Plain (not passphrase-wrapped) instance archive, as a local destination stores it. */
+async function buildPlainArchive(
+  root: string,
+  options: { manifest?: unknown; dbBytes?: Buffer } = {}
+): Promise<string> {
+  const bundle = path.join(root, 'bundle');
+  await fs.mkdir(bundle, { recursive: true });
+  await fs.writeFile(path.join(bundle, 'data.db'), options.dbBytes ?? SQLITE_BYTES);
+  await fs.writeFile(path.join(bundle, 'age-vault.json'), '{"keys":[]}');
+  await fs.writeFile(path.join(bundle, 'ssh-keys.json'), '[]');
+  await fs.writeFile(
+    path.join(bundle, 'manifest.json'),
+    JSON.stringify(options.manifest ?? { format: 'lazybackup-instance-v1', schemaVersion: 1 })
+  );
+  const tarPath = path.join(root, 'lazybackup-instance-plain.tar.gz');
+  await execFileAsync('tar', ['-czf', tarPath, '-C', bundle, '.']);
+  return tarPath;
 }
 
 async function sandbox() {
@@ -147,6 +183,133 @@ describe('stageInstanceRestoreFromArchive', () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test('stages a plain .tar.gz archive without a passphrase', async () => {
+    const { root, dbPath, workDir } = await sandbox();
+    try {
+      await fs.mkdir(path.dirname(dbPath), { recursive: true });
+      await fs.writeFile(dbPath, 'live-db');
+      const archivePath = await buildPlainArchive(root);
+
+      const marker = await stageInstanceRestoreFromArchive({
+        encryptedArchivePath: archivePath,
+        passphrase: '',
+        dbPath,
+        workDir,
+        fromPeerId: '',
+        objectKey: 'lazybackup-instance-plain.tar.gz',
+        source: 'upload',
+      });
+      expect(marker.source).toBe('upload');
+      const { pending } = pendingRestorePaths(dbPath);
+      expect(Buffer.compare(await fs.readFile(pending), SQLITE_BYTES)).toBe(0);
+      // The source archive is not deleted or modified.
+      await fs.access(archivePath);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('rejects an archive from a newer schema with advice and stages nothing', async () => {
+    const { root, dbPath, workDir } = await sandbox();
+    try {
+      await fs.mkdir(path.dirname(dbPath), { recursive: true });
+      const archivePath = await buildPlainArchive(root, {
+        manifest: { format: 'lazybackup-instance-v1', schemaVersion: 999 },
+      });
+      const error = await stageInstanceRestoreFromArchive({
+        encryptedArchivePath: archivePath,
+        passphrase: '',
+        dbPath,
+        workDir,
+        fromPeerId: '',
+        objectKey: 'lazybackup-instance-newer.tar.gz',
+      }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(RecoveryError);
+      expect((error as Error).message).toContain('newer LazyBackup version');
+      expect((error as Error).message).toContain('Update LazyBackup');
+      await expect(fs.access(pendingRestorePaths(dbPath).marker)).rejects.toThrow();
+      await expect(fs.access(pendingRestorePaths(dbPath).pending)).rejects.toThrow();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('a damaged archive gives a clear message and stages nothing', async () => {
+    const { root, dbPath, workDir } = await sandbox();
+    try {
+      await fs.mkdir(path.dirname(dbPath), { recursive: true });
+      const broken = path.join(root, 'lazybackup-instance-broken.tar.gz');
+      await fs.writeFile(broken, 'this is not a gzip tar archive');
+      const error = await stageInstanceRestoreFromArchive({
+        encryptedArchivePath: broken,
+        passphrase: '',
+        dbPath,
+        workDir,
+        fromPeerId: '',
+        objectKey: 'lazybackup-instance-broken.tar.gz',
+      }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(RecoveryError);
+      expect((error as Error).message).toContain('damaged');
+      expect((error as Error).message).toContain('Download it again');
+      await expect(fs.access(pendingRestorePaths(dbPath).pending)).rejects.toThrow();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('rejects a corrupted SQLite database and stages nothing', async () => {
+    const { root, dbPath, workDir } = await sandbox();
+    try {
+      await fs.mkdir(path.dirname(dbPath), { recursive: true });
+      const damaged = Buffer.concat([
+        SQLITE_BYTES.subarray(0, 100),
+        Buffer.alloc(SQLITE_BYTES.length - 100, 0xff),
+      ]);
+      const archivePath = await buildPlainArchive(root, { dbBytes: damaged });
+      const error = await stageInstanceRestoreFromArchive({
+        encryptedArchivePath: archivePath,
+        passphrase: '',
+        dbPath,
+        workDir,
+        fromPeerId: '',
+        objectKey: 'lazybackup-instance-damaged.tar.gz',
+        source: 'upload',
+      }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(RecoveryError);
+      expect((error as Error).message).toContain('damaged');
+      await expect(fs.access(pendingRestorePaths(dbPath).pending)).rejects.toThrow();
+      await expect(fs.access(pendingRestorePaths(dbPath).marker)).rejects.toThrow();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('refuses to extract an archive larger than free disk space allows', async () => {
+    const { root, dbPath, workDir } = await sandbox();
+    try {
+      await fs.mkdir(path.dirname(dbPath), { recursive: true });
+      const archivePath = await buildPlainArchive(root);
+      const error = await stageInstanceRestoreFromArchive({
+        encryptedArchivePath: archivePath,
+        passphrase: '',
+        dbPath,
+        workDir,
+        fromPeerId: '',
+        objectKey: 'lazybackup-instance-plain.tar.gz',
+        source: 'upload',
+        statfn: async () => ({ bavail: 1024, bsize: 1, blocks: 2048 }) as never,
+      }).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(RecoveryError);
+      expect((error as RecoveryError).status).toBe(507);
+      expect((error as Error).message).toContain('Not enough free disk space');
+      await expect(fs.access(pendingRestorePaths(dbPath).pending)).rejects.toThrow();
+      await expect(fs.access(pendingRestorePaths(dbPath).marker)).rejects.toThrow();
+      expect(await fs.readdir(workDir)).toEqual([]);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe('assertSafeInstanceArchive', () => {
@@ -175,6 +338,25 @@ describe('assertSafeInstanceArchive', () => {
     try {
       const tarPath = await buildPlainTar(root, 'manifest.json', 'evil.sh');
       await expect(assertSafeInstanceArchive(tarPath)).rejects.toThrow('Unexpected file');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('rejects duplicate file entries such as two data.db members', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-duplicate-'));
+    try {
+      const bundle = path.join(root, 'bundle');
+      await fs.mkdir(bundle);
+      await fs.writeFile(path.join(bundle, 'manifest.json'), '{}');
+      const tarPath = path.join(root, 'dup.tar.gz');
+      const archive = pack();
+      const writing = pipeline(archive, createGzip(), createWriteStream(tarPath));
+      archive.entry({ name: './data.db' }, Buffer.from('first'));
+      archive.entry({ name: './data.db' }, Buffer.from('second'));
+      archive.finalize();
+      await writing;
+      await expect(assertSafeInstanceArchive(tarPath)).rejects.toThrow('duplicate entries');
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

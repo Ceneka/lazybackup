@@ -148,6 +148,12 @@ export function BackupRecipesEmpty() {
             Start from scratch
           </Link>
         </Button>
+        <p className="text-sm text-muted-foreground">
+          Restoring a lost LazyBackup?{" "}
+          <Link href="/recover" className="underline underline-offset-4">
+            Recover from a backup
+          </Link>
+        </p>
         {process.env.NODE_ENV !== "production" ? <DevSeedCta /> : null}
       </div>
     </div>

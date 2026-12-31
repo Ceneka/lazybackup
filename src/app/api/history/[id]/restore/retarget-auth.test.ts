@@ -161,6 +161,9 @@ describe('POST restore retarget permissions (write token without remote_exec)', 
         sourceType: 'database',
         sourcePath: 'app',
         dbEngine: 'postgres',
+        dbClient: 'native',
+        dbHost: '127.0.0.1',
+        dbUser: 'app',
         serverId: 's1',
         destinationKind: 'local',
         destinationPath: '/backups/job',
@@ -180,5 +183,96 @@ describe('POST restore retarget permissions (write token without remote_exec)', 
     );
     expect(allowed.status).toBe(200);
     expect(restoreCalls).toBe(1);
+  });
+
+  test('a database connection change is 403; same connection and createDatabase are allowed', async () => {
+    historyFixture = {
+      id: 'h-db',
+      status: 'success',
+      artifactPath: '/backups/job/app.sql.gz',
+      configSnapshot: null,
+      backupConfig: {
+        id: 'cfg-db',
+        name: 'DB',
+        sourceKind: 'server',
+        sourceType: 'database',
+        sourcePath: 'app',
+        dbEngine: 'postgres',
+        dbClient: 'native',
+        dbHost: '127.0.0.1',
+        dbUser: 'app',
+        serverId: 's1',
+        destinationKind: 'local',
+        destinationPath: '/backups/job',
+      },
+    };
+    const blocked = await POST(
+      request('h-db', {
+        confirm: true,
+        databaseName: 'app',
+        databaseTarget: { host: '10.0.0.5' },
+      }),
+      { params: Promise.resolve({ id: 'h-db' }) }
+    );
+    expect(blocked.status).toBe(403);
+    expect(restoreCalls).toBe(0);
+
+    const same = await POST(
+      request('h-db', {
+        confirm: true,
+        databaseName: 'app_restore_20261231',
+        databaseTarget: { host: '127.0.0.1', port: 5433, user: 'app' },
+        createDatabase: true,
+      }),
+      { params: Promise.resolve({ id: 'h-db' }) }
+    );
+    expect(same.status).toBe(403);
+
+    const allowed = await POST(
+      request('h-db', {
+        confirm: true,
+        databaseName: 'app',
+        databaseTarget: { host: '127.0.0.1', user: 'app', port: 5433 },
+        createDatabase: true,
+      }),
+      { params: Promise.resolve({ id: 'h-db' }) }
+    );
+    expect(allowed.status).toBe(200);
+    expect(restoreCalls).toBe(1);
+  });
+
+  test('databaseTarget/createDatabase are rejected for non-database and SQLite runs', async () => {
+    const pathBlocked = await POST(
+      request('h-path', {
+        confirm: true,
+        databaseTarget: { host: 'db2' },
+      }),
+      { params: Promise.resolve({ id: 'h-path' }) }
+    );
+    expect(pathBlocked.status).toBe(400);
+
+    historyFixture = {
+      id: 'h-sqlite',
+      status: 'success',
+      artifactPath: '/backups/job/app.sqlite.gz',
+      configSnapshot: null,
+      backupConfig: {
+        id: 'cfg-sqlite',
+        name: 'SQLite',
+        sourceKind: 'local',
+        sourceType: 'database',
+        sourcePath: '/data/app.db',
+        dbEngine: 'sqlite',
+        dbClient: 'native',
+        destinationKind: 'local',
+        destinationPath: '/backups/job',
+      },
+    };
+    const createBlocked = await POST(
+      request('h-sqlite', { confirm: true, createDatabase: true }),
+      { params: Promise.resolve({ id: 'h-sqlite' }) }
+    );
+    expect(createBlocked.status).toBe(400);
+    expect(restoreCalls).toBe(0);
   });
 });

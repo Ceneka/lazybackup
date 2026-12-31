@@ -100,6 +100,52 @@ describe('buildRestoreTargetSummary', () => {
     expect(target.path).toBe('/srv/git-restore');
     expect(target.hostKind).toBe('local');
   });
+
+  test('database restores record host/port/user overrides but never the password', () => {
+    const target = buildRestoreTargetSummary({
+      sourceKind: 'server',
+      sourceType: 'database',
+      serverId: 'srv-1',
+      sourcePath: 'app',
+      dbName: 'app',
+      request: {
+        databaseName: 'app_restore_20261231',
+        databaseTarget: {
+          host: 'db.internal',
+          port: 5433,
+          user: 'newuser',
+          password: 'super-secret',
+        },
+      },
+      retargeted: true,
+    });
+    expect(target).toEqual({
+      hostKind: 'server',
+      serverId: 'srv-1',
+      path: null,
+      database: 'app_restore_20261231',
+      databaseHost: 'db.internal',
+      databasePort: 5433,
+      databaseUser: 'newuser',
+      volume: null,
+      retargeted: true,
+    });
+    expect(JSON.stringify(target)).not.toContain('super-secret');
+    expect(parseRestoreTargetSummary(JSON.stringify(target))).toEqual(target);
+    expect(formatRestoreTarget(target, 'prod-box')).toBe(
+      'prod-box · database app_restore_20261231 on newuser@db.internal:5433'
+    );
+    expect(
+      parseRestoreTargetSummary(JSON.stringify({ database: 'app' })),
+    ).toEqual({
+      hostKind: 'local',
+      serverId: null,
+      path: null,
+      database: 'app',
+      volume: null,
+      retargeted: false,
+    });
+  });
 });
 
 describe('formatRestoreTarget', () => {

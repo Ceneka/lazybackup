@@ -27,6 +27,7 @@ await client.execute(`
     start_time INTEGER NOT NULL,
     status TEXT NOT NULL,
     version_path TEXT,
+    stopped_containers TEXT,
     artifact_path TEXT,
     artifact_sha256 TEXT,
     artifact_size INTEGER,

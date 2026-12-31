@@ -829,15 +829,18 @@ backup answers 409 with a readable reason. Repair is exclusive and audited
 ## Recovering a backup without LazyBackup
 
 A deduplicated backup is a manifest JSON plus pack files and their indexes, so
-it can be reassembled with standard tools (`bash`, `jq`, `tail`/`head`, `gzip`,
-and `age` when encrypted). Download the manifest `web.sql.gz.chunks.json`, the
-`.lazybackup-chunks/index/` files and the referenced
-`.lazybackup-chunks/packs/` files (keeping the directory layout), or work on the
-destination. The manifest's sorted `packs` array names the pack ids that held
-its chunks when it was written (a useful checklist when copying objects off a
-Bro Space friend; stale after repack, the indexes stay authoritative). `store`
-tells you where the chunk directory is relative to the manifest's folder
-(`.lazybackup-chunks`, or `../.lazybackup-chunks` for a versioned manifest).
+it can be reassembled with standard tools (`bash` 4+, `jq`, `tail`/`head`,
+`gzip`, and `age` when encrypted). **Use bash 4 or newer** for the scripts below:
+they use associative arrays, and macOS ships bash 3.2 (install a newer bash with
+Homebrew or run the script in Linux/Docker). Download the manifest
+`web.sql.gz.chunks.json`, the `.lazybackup-chunks/index/` files and the
+referenced `.lazybackup-chunks/packs/` files (keeping the directory layout), or
+work on the destination. The manifest's sorted `packs` array names the pack ids
+that held its chunks when it was written (a useful checklist when copying
+objects off a Bro Space friend; stale after repack, the indexes stay
+authoritative). `store` tells you where the chunk directory is relative to the
+manifest's folder (`.lazybackup-chunks`, or `../.lazybackup-chunks` for a
+versioned manifest).
 
 Each blob is a complete gzip member (when encrypted, a complete age file whose
 plaintext is one gzip member). The recipes build an `id → pack offset length`
@@ -906,11 +909,15 @@ fi
 ### Encrypted
 
 Encrypted stores have `.idx.age` indexes and age-encrypted blobs; export an age
-identity from Settings → Encryption to `key.txt`. Requires `bash`, `jq`, `age`,
-`gzip`, `base64`, `sha256sum` and `cut`. Run from the folder containing the
-manifest. The expected digest comes from decrypting the `sealed` metadata; the
-per-chunk digest verification for `tar-member-fastcdc-v1` is the same as above
-but decrypts each blob with `age -d -i "$key"` before decompressing it.
+identity from Settings → Encryption to `key.txt`. The age identity is also
+inside an instance archive: after extracting it, get one with
+`jq -r '.keys[].identity' age-vault.json` (it prints every identity in the
+vault, one per line; save the right one to `key.txt`). Requires `bash` 4+,
+`jq`, `age`, `gzip`, `base64`, `sha256sum` and `cut`. Run from the folder
+containing the manifest. The expected digest comes from decrypting the `sealed`
+metadata; the per-chunk digest verification for `tar-member-fastcdc-v1` is the
+same as above but decrypts each blob with `age -d -i "$key"` before
+decompressing it.
 
 <!-- recovery-encrypted:start -->
 ```bash

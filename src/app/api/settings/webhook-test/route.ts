@@ -10,6 +10,7 @@ import {
   parseWebhookHeaders,
   parseWebhookMethod,
   postFailureWebhook,
+  scrubNotificationError,
   validateFailureWebhookUrl,
   type FailureWebhookConfig,
 } from '@/lib/notify/failure-webhook';
@@ -107,7 +108,12 @@ export async function POST(request: NextRequest) {
     const result = await postFailureWebhook(config, payload);
     if (!result.ok) {
       return NextResponse.json(
-        { error: 'Webhook request failed' },
+        {
+          error: scrubNotificationError(result.error ?? 'Webhook request failed', [
+            url,
+            ...Object.values(headerCheck.headers),
+          ]),
+        },
         { status: 502 }
       );
     }

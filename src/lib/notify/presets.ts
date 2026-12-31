@@ -11,6 +11,11 @@ export const WEBHOOK_TAG_KEYS = [
   'endedAt',
   'retryAttempts',
   'title',
+  'serverName',
+  'source',
+  'destination',
+  'url',
+  'instanceName',
 ] as const;
 
 export type WebhookTagKey = (typeof WEBHOOK_TAG_KEYS)[number];
@@ -46,7 +51,7 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
     body: JSON.stringify(
       {
         content:
-          '**{{title}}:** {{backupName}}\n```{{errorMessage}}```\n_History:_ `{{historyId}}` · {{endedAt}}',
+          '**{{title}}:** {{backupName}}\nServer: {{serverName}}\n```{{errorMessage}}```\n_History:_ `{{historyId}}` · {{endedAt}}\n{{url}}',
       },
       null,
       2
@@ -62,7 +67,7 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
     body: JSON.stringify(
       {
         chat_id: 'CHAT_ID',
-        text: '{{title}}: {{backupName}}\n{{errorMessage}}\n({{endedAt}})',
+        text: '{{title}}: {{backupName}}\nServer: {{serverName}}\n{{errorMessage}}\n({{endedAt}})\n{{url}}',
         disable_web_page_preview: true,
       },
       null,
@@ -74,7 +79,7 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
     name: 'Uptime Kuma',
     description: 'Push monitor — status=down with the error in msg.',
     method: 'GET',
-    url: 'https://kuma.example.com/api/push/TOKEN?status=down&msg={{errorMessage}}&ping=',
+    url: 'https://kuma.example.com/api/push/TOKEN?status=down&msg={{serverName}}%20{{errorMessage}}&ping=&url={{url}}',
     headers: '',
     body: '',
   },
@@ -85,7 +90,7 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
     method: 'POST',
     url: 'https://ntfy.sh/your-topic',
     headers: 'Title: LazyBackup: {{title}}\nPriority: high\nTags: warning,backup',
-    body: '{{backupName}}: {{errorMessage}}',
+    body: '{{backupName}}: {{errorMessage}}\nServer: {{serverName}}\n{{source}} -> {{destination}}\n{{url}}',
   },
   {
     id: 'gotify',
@@ -97,7 +102,7 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
     body: JSON.stringify(
       {
         title: 'LazyBackup: {{title}}',
-        message: '{{backupName}}: {{errorMessage}}',
+        message: '{{backupName}}: {{errorMessage}}\nServer: {{serverName}}\n{{url}}',
         priority: 5,
       },
       null,
@@ -113,7 +118,7 @@ export const WEBHOOK_PRESETS: WebhookPreset[] = [
     headers: 'Content-Type: application/json',
     body: JSON.stringify(
       {
-        text: '{{title}}: *{{backupName}}*\n```{{errorMessage}}```',
+        text: '{{title}}: *{{backupName}}*\nServer: {{serverName}}\n```{{errorMessage}}```\n{{url}}',
       },
       null,
       2
@@ -127,6 +132,11 @@ export const SUCCESS_PING_TAG_KEYS = [
   'configId',
   'historyId',
   'endedAt',
+  'serverName',
+  'source',
+  'destination',
+  'url',
+  'instanceName',
 ] as const;
 
 export type SuccessPingTagKey = (typeof SUCCESS_PING_TAG_KEYS)[number];
@@ -148,7 +158,7 @@ export const SUCCESS_PING_PRESETS: SuccessPingPreset[] = [
     name: 'Healthchecks.io',
     description: 'GET your check’s ping URL (…/ping/UUID).',
     method: 'GET',
-    url: 'https://hc-ping.com/YOUR-UUID',
+    url: 'https://hc-ping.com/YOUR-UUID?server={{serverName}}&url={{url}}',
     headers: '',
     body: '',
   },
@@ -157,7 +167,7 @@ export const SUCCESS_PING_PRESETS: SuccessPingPreset[] = [
     name: 'Uptime Kuma',
     description: 'Push monitor — status=up on success.',
     method: 'GET',
-    url: 'https://kuma.example.com/api/push/TOKEN?status=up&msg=OK&ping=',
+    url: 'https://kuma.example.com/api/push/TOKEN?status=up&msg=OK&ping=&server={{serverName}}&url={{url}}',
     headers: '',
     body: '',
   },
@@ -171,7 +181,7 @@ export const SUCCESS_PING_PRESETS: SuccessPingPreset[] = [
     body: JSON.stringify(
       {
         content:
-          '**Backup succeeded:** {{backupName}}\n_History:_ `{{historyId}}` · {{endedAt}}',
+          '**Backup succeeded:** {{backupName}}\nServer: {{serverName}}\n_History:_ `{{historyId}}` · {{endedAt}}\n{{url}}',
       },
       null,
       2
@@ -187,7 +197,7 @@ export const SUCCESS_PING_PRESETS: SuccessPingPreset[] = [
     body: JSON.stringify(
       {
         chat_id: 'CHAT_ID',
-        text: 'Backup succeeded: {{backupName}}\n({{endedAt}})',
+        text: 'Backup succeeded: {{backupName}}\nServer: {{serverName}}\n({{endedAt}})\n{{url}}',
         disable_web_page_preview: true,
       },
       null,
@@ -201,7 +211,7 @@ export const SUCCESS_PING_PRESETS: SuccessPingPreset[] = [
     method: 'POST',
     url: 'https://ntfy.sh/your-topic',
     headers: 'Title: LazyBackup success\nPriority: default\nTags: white_check_mark,backup',
-    body: '{{backupName}} succeeded at {{endedAt}}',
+    body: '{{backupName}} succeeded at {{endedAt}}\nServer: {{serverName}}\n{{url}}',
   },
   {
     id: 'gotify',
@@ -213,7 +223,7 @@ export const SUCCESS_PING_PRESETS: SuccessPingPreset[] = [
     body: JSON.stringify(
       {
         title: 'LazyBackup success',
-        message: '{{backupName}} succeeded at {{endedAt}}',
+        message: '{{backupName}} succeeded at {{endedAt}}\nServer: {{serverName}}\n{{url}}',
         priority: 5,
       },
       null,
@@ -229,7 +239,7 @@ export const SUCCESS_PING_PRESETS: SuccessPingPreset[] = [
     headers: 'Content-Type: application/json',
     body: JSON.stringify(
       {
-        text: 'Backup succeeded: *{{backupName}}*\n_History:_ `{{historyId}}` · {{endedAt}}',
+        text: 'Backup succeeded: *{{backupName}}*\nServer: {{serverName}}\n_History:_ `{{historyId}}` · {{endedAt}}\n{{url}}',
       },
       null,
       2

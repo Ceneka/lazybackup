@@ -27,6 +27,7 @@ const READ_TOOLS = [
   'get_backup',
   'validate_backup',
   'preview_retention',
+  'scan_stored_runs',
   'verify_backup',
   'get_verification',
   'list_history',
@@ -39,6 +40,7 @@ const READ_TOOLS = [
   'get_storage',
   'get_backup_storage',
   'get_settings',
+  'get_notification_channels',
   'get_backup_schema',
   'list_servers',
   'list_s3_profiles',
@@ -55,9 +57,12 @@ const READ_TOOLS = [
 ] as const
 
 const WRITE_TOOLS = [
+  'import_stored_runs',
   'test_database',
+  'list_databases',
   'list_backup_files',
   'create_backup',
+  'create_backups',
   'update_backup',
   'delete_backup',
   'run_backup',

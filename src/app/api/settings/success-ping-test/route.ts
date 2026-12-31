@@ -16,6 +16,7 @@ import {
 } from '@/lib/notify/success-ping';
 import {
   parseWebhookHeaders,
+  scrubNotificationError,
   validateFailureWebhookUrl,
 } from '@/lib/notify/failure-webhook';
 import { notificationTestBodySchema } from '@/lib/settings/schemas';
@@ -109,7 +110,12 @@ export async function POST(request: NextRequest) {
     const result = await postSuccessPing(config, payload);
     if (!result.ok) {
       return NextResponse.json(
-        { error: 'Success ping request failed' },
+        {
+          error: scrubNotificationError(result.error ?? 'Success ping request failed', [
+            url,
+            ...Object.values(headerCheck.headers),
+          ]),
+        },
         { status: 502 }
       );
     }

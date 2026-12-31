@@ -338,10 +338,17 @@ export async function runMigration(
         access_key_id TEXT NOT NULL,
         secret_access_key TEXT NOT NULL,
         force_path_style INTEGER NOT NULL DEFAULT 1,
+        allow_private_endpoint INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL DEFAULT (unixepoch()),
         updated_at INTEGER NOT NULL DEFAULT (unixepoch())
       );
     `);
+    const s3ProfileInfo = await db.run(sql`PRAGMA table_info(s3_profiles)`);
+    if (!s3ProfileInfo.rows.some((row: any) => row.name === 'allow_private_endpoint')) {
+      await db.run(
+        sql`ALTER TABLE s3_profiles ADD COLUMN allow_private_endpoint INTEGER NOT NULL DEFAULT 0`
+      );
+    }
 
     const backupConfigsS3 = await db.run(sql`PRAGMA table_info(backup_configs)`);
     const backupColsS3 = backupConfigsS3.rows.map((row: any) => row.name);
@@ -923,6 +930,26 @@ export async function runMigration(
         sql`ALTER TABLE backup_configs ADD COLUMN restore_test_image TEXT`
       );
     }
+    if (!restoreTestColumns.includes('success_ping_url')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN success_ping_url TEXT`
+      );
+    }
+    // --- notification channels (extra webhook/email targets) ---
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS notification_channels (
+        id text PRIMARY KEY NOT NULL,
+        name text NOT NULL,
+        type text NOT NULL,
+        enabled integer NOT NULL DEFAULT 1,
+        config text NOT NULL,
+        events text NOT NULL,
+        last_error text,
+        last_sent_at integer,
+        created_at integer NOT NULL DEFAULT (unixepoch()),
+        updated_at integer NOT NULL DEFAULT (unixepoch())
+      )
+    `);
     const verifyDamageInfo = await db.run(sql`PRAGMA table_info(backup_history)`);
     const verifyDamageColumns = verifyDamageInfo.rows.map((row: any) => row.name);
     if (!verifyDamageColumns.includes('artifact_damage')) {
@@ -977,6 +1004,22 @@ export async function runMigration(
       CREATE INDEX IF NOT EXISTS idx_peer_checks_run_status
         ON peer_checks(verify_run_id, status)
     `);
+
+    // --- stop containers during the backup: configured names + crash record ---
+    const stopContainersInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    if (!stopContainersInfo.rows.some((row: any) => row.name === 'stop_containers')) {
+      await db.run(sql`ALTER TABLE backup_configs ADD COLUMN stop_containers TEXT`);
+    }
+    const stopVolumeInfo = await db.run(sql`PRAGMA table_info(backup_configs)`);
+    if (!stopVolumeInfo.rows.some((row: any) => row.name === 'stop_volume_containers')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN stop_volume_containers INTEGER NOT NULL DEFAULT 0`
+      );
+    }
+    const stoppedContainersInfo = await db.run(sql`PRAGMA table_info(backup_history)`);
+    if (!stoppedContainersInfo.rows.some((row: any) => row.name === 'stopped_containers')) {
+      await db.run(sql`ALTER TABLE backup_history ADD COLUMN stopped_containers TEXT`);
+    }
 
     await scrubDumpDataFromLogs(run);
     // After the scrub: dump data is not a log line.

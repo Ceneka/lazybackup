@@ -263,4 +263,67 @@ describe('restoreRequestIsRetarget', () => {
       )
     ).toBe(false);
   });
+
+  test('database connection overrides retarget only when host/client/container/user changes', () => {
+    const database = {
+      sourceType: 'database',
+      sourceKind: 'local',
+      sourcePath: 'app',
+      dbName: 'app',
+      dbClient: 'native',
+      dbContainer: null,
+      dbHost: '127.0.0.1',
+      dbUser: 'app',
+      serverId: null,
+    } as const;
+    expect(
+      restoreRequestIsRetarget(
+        {
+          databaseName: 'app',
+          databaseTarget: { host: '127.0.0.1', user: 'app', port: 5433 },
+        },
+        database
+      )
+    ).toBe(false);
+    expect(
+      restoreRequestIsRetarget(
+        { databaseTarget: { host: '10.0.0.5' } },
+        database
+      )
+    ).toBe(true);
+    expect(
+      restoreRequestIsRetarget(
+        { databaseTarget: { user: 'newuser' } },
+        database
+      )
+    ).toBe(true);
+    expect(
+      restoreRequestIsRetarget(
+        { databaseTarget: { client: 'docker', container: 'db' } },
+        database
+      )
+    ).toBe(true);
+    expect(
+      restoreRequestIsRetarget(
+        {
+          databaseTarget: {
+            client: 'docker',
+            container: 'other',
+          },
+        },
+        { ...database, dbClient: 'docker', dbContainer: 'db' }
+      )
+    ).toBe(true);
+    expect(
+      restoreRequestIsRetarget(
+        {
+          databaseTarget: {
+            client: 'docker',
+            container: 'db',
+          },
+        },
+        { ...database, dbClient: 'docker', dbContainer: 'db' }
+      )
+    ).toBe(false);
+  });
 });

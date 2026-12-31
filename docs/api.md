@@ -73,7 +73,7 @@ A token is sent as `Authorization: Bearer lb_…`; browser sessions use the `lb_
 | `public` | Anyone | Health, auth status/login/setup/passkey login, peer pairing invite completion. |
 | `read` | Session, write token, `read_only` token | GETs plus the `read_only` exceptions: `POST /api/backups/{id}/validate`, quick `POST /api/backups/{id}/verify`, stored-endpoint tests (`/api/servers/{id}/test`, `/api/s3-profiles/{id}/test`, `GET /api/git-repos/{id}/test`), `GET /api/backups/{id}/retention-preview`, `GET /api/openapi.json`. Deep verification (`readData: true`) and `POST /api/backups/{id}/repair` are 403 for `read_only`. |
 | `write` | Session or token without `read_only` | Mutations. `read_only` tokens get 403. |
-| `remote_exec` | Session or token with `remote_exec` | `POST /api/servers/{id}/exec`. Lifecycle commands, local sources outside `BACKUP_STORAGE_PATH`, retargeted restores and `restoreTestImage` changes on backups also require `remote_exec`. |
+| `remote_exec` | Session or token with `remote_exec` | `POST /api/servers/{id}/exec`. Lifecycle commands, local sources outside `BACKUP_STORAGE_PATH`, retargeted restores, `restoreTestImage` changes on backups and setting `allowPrivateEndpoint` on an S3 profile (or ad-hoc S3 test) also require `remote_exec`. |
 | `authorize_keys` | Session or token with `authorize_keys` or `remote_exec` | `POST`/`DELETE /api/servers/{id}/authorize-key`; can be combined with `read_only`. |
 | `session` | Browser session cookie only | Auth/passkeys, API tokens, encryption vault, audit log, Bro Space admin, recovery, config export, webhook/success-ping tests, version check. Bearer tokens are refused (401/403). |
 | `peer` | Bro Space peer token `lbpeer_…` | `/api/peers/store*` and `/api/peers/agent/*`; authenticated inside the route. |
@@ -255,6 +255,15 @@ job: it answers `202 { restoreId, status: "running" }`. Pass `?wait=1` (or `wait
 to await the job and get the previous synchronous response (`200 { success, ..., log, restoreId }`,
 or the usual error/202 recall responses). A synchronous wait request is still cancellable.
 
+Database restores (Postgres/MySQL/MariaDB) accept `databaseTarget: { client?, container?, host?, port?, user?, password? }`
+to restore with another connection on the target (omitted fields use the run's settings; an empty/omitted
+password uses the saved one; changing host/client/container/user is a retarget) and `createDatabase: true`
+to create the target database if missing after the dump passed its checks (never dropped on failure; the
+log says it was created). Both are rejected with `400` for other source types and SQLite. Roles and grants
+are not in the dump. `target_summary` records the chosen host/port/user but never the password.
+`POST /api/backups/database/test` with `connectionOnly: true` tests connectivity/credentials without
+requiring the target database to exist (`postgres`/`template1` on Postgres, no database on MySQL/MariaDB).
+
 `GET /api/restores?configId=&historyId=&limit=` lists attempts newest first without the log.
 `GET /api/restores/:id` returns one attempt including its capped `logOutput`; while it is `running`
 with a live buffer, `logOutput` is the live text and `liveLog: true` (plus `livePhase`). If a Bro
@@ -355,6 +364,7 @@ storage](./dedup.md).
 - `preBackupCommands` runs before the transfer. A non-zero exit fails the run before anything lands.
 - `postBackupCommands` runs on the same host once the artifact landed and retention finished, before the success row is written. A failing command is logged as `Post-backup command failed (exit N): …` and the run stays **successful** (the data is already safe). Bounded by a 5 min budget.
 - `onFailureCommands` runs when the run fails or hits its time limit, bounded by a 60 s budget. On an operator cancel (`Cancelled by user`) it runs only when the run had already started its pre-backup commands, with `LB_STATUS=cancelled` (a fresh shell/SSH session, not the aborted run's signal); if pre-backup commands never started, or there are none, it is skipped. It only adds output to the failed log.
+- `stopContainers` (path or Docker volume backups from this host or a server; array of container names, max 200) and `stopVolumeContainers` (Docker volumes only: every running container using the volume) stop those containers after pre-backup commands and before the source is read, then start them again (reverse order, newest started first stopped) as soon as the source was read, before retention and post-backup commands — also on failure, cancel or time limit. Only running, non-paused containers are touched; a missing configured name fails the run, and AutoRemove containers and the LazyBackup container itself are refused before anything stops. A start failure retries 3 times: the success stays with a `WARNING: Containers not started on …` line, the failure appends it to its error, and the failure webhook sends `backup.containers_not_started` (with `host` and `containers`). The stopped container ids/names are saved in `backup_history.stopped_containers` before stopping and cleared once started again; startup starts leftovers again in the background. Setting/changing either field or moving such a backup to another source host needs a `remote_exec` token.
 
 Commands are exported as `LB_BACKUP_ID`, `LB_BACKUP_NAME`, `LB_HISTORY_ID`, `LB_STATUS` (`success`/`failed`/`cancelled`), `LB_ARTIFACT` and `LB_ERROR` (one line, max 500 chars; empty on success or cancel). S3, Git and `lazybackup_instance` sources skip all three (no shell host / never run code against the packed data), and linked copies never run them. Setting or changing a non-empty value requires a token with `remote_exec`; clearing and leaving it unchanged do not. `GET /api/settings/export` includes the command text as-is.
 

@@ -92,6 +92,7 @@ import {
   databaseArtifactEngine,
   cleanupLocalDbTmpDir,
   connectionFromConfig,
+  restoreDatabaseNameError,
   packDatabaseDumpLocal,
   packDatabaseDumpRemote,
   streamDatabaseDumpLocal,
@@ -185,6 +186,7 @@ import {
   sshCliArgv,
 } from '@/lib/ssh/rsync';
 import { localRsyncOperand } from '@/lib/ssh/remote-operand';
+import { assertNotRestrictedShell } from '@/lib/ssh/restricted-shell';
 import { transferWarnings } from '@/lib/ssh/rsync-output';
 import { SSH_TRANSFER_LOG_LINE, pushFileOverSsh } from '@/lib/ssh/push-file';
 import { checkRemoteHasTar, pullTreeOverSsh, pushTreeOverSsh } from './ssh-tar-transfer';
@@ -227,6 +229,16 @@ import {
 import { detectRunningInContainer } from '@/lib/backup/container-env';
 import { localSourceNotAccessibleMessage } from '@/lib/backup/container-env-text';
 import {
+  ContainerStopError,
+  type ContainerStartFailure,
+  type PersistedStoppedContainers,
+} from '@/lib/docker/stop-containers';
+import {
+  beginContainerStopsForRun,
+  connectSourceForStop,
+  releaseContainerStops,
+} from '@/lib/backup/stop-containers-run';
+import {
   INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
   instanceBackupNeedsPassphrase,
 } from '@/lib/backup/instance-passphrase';
@@ -234,6 +246,11 @@ import type { RetentionAgeUnit } from './file-retention';
 import { assertCanStartBackup, beginRestore, withBackupStartLock } from './concurrent-run';
 import { assertTransferServersHaveKeys } from './assert-transfer-keys';
 import { resolveRestoreHost, type ResolvedRestoreHost } from './restore-target';
+import {
+  databaseTargetIsRetarget,
+  resolveRestoreDatabaseConnection,
+  type RestoreDatabaseTarget,
+} from './database-restore-target';
 import {
   buildRestoreSnapshot,
   effectiveRestoreConfig,
@@ -401,6 +418,10 @@ export type BackupConfigWithEndpoints = {
   preserveMetadata?: boolean | null;
   /** Run even when the source is unexpectedly empty (empty-source guard). */
   allowEmptySource?: boolean | null;
+  /** Container names stopped while a path/docker_volume source is copied. */
+  stopContainers?: string[] | null;
+  /** Docker volumes only: stop every running container that uses the volume. */
+  stopVolumeContainers?: boolean | null;
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null = unlimited. */
   bandwidthLimitKbps?: number | null;
   /** Optional wall-clock limit in minutes; null/undefined = no limit. */
@@ -436,6 +457,7 @@ function toS3ProfileConfig(row: S3ProfileRow): S3ProfileConfig {
     accessKeyId: row.accessKeyId,
     secretAccessKey: row.secretAccessKey,
     forcePathStyle: row.forcePathStyle,
+    allowPrivateEndpoint: row.allowPrivateEndpoint,
   };
 }
 
@@ -716,7 +738,9 @@ export async function pullPathFromServer(options: {
   /** Abort the transfer (run cancelled). */
   signal?: AbortSignal;
 } & PathCopyMode): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'scp' | 'ssh' }> {
-  const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(options.ssh);
+  const { rsyncAvailable, scpAvailable, restrictedShell } =
+    await getBackupTransportCapabilities(options.ssh);
+  assertNotRestrictedShell(restrictedShell);
   const serverLabel = `source server ${
     options.server.name?.trim() || options.server.host
   }`;
@@ -871,7 +895,9 @@ async function pullServerDestinationArtifact(options: {
     }
 
     const localPath = path.join(tempDir, path.basename(options.artifactPath) || 'artifact');
-    const { rsyncAvailable, scpAvailable } = await getBackupTransportCapabilities(ssh);
+    const { rsyncAvailable, scpAvailable, restrictedShell } =
+      await getBackupTransportCapabilities(ssh);
+    assertNotRestrictedShell(restrictedShell);
     await pullFileFromRemote({
       remotePath: options.artifactPath,
       localPath,
@@ -947,7 +973,9 @@ export async function pushPathToServer(options: {
   /** Abort the transfer (run cancelled). */
   signal?: AbortSignal;
 } & PathCopyMode): Promise<{ stdout: string; stderr: string; method: 'rsync' | 'ssh' }> {
-  const { rsyncAvailable } = await getBackupTransportCapabilities(options.ssh);
+  const { rsyncAvailable, restrictedShell } =
+    await getBackupTransportCapabilities(options.ssh);
+  assertNotRestrictedShell(restrictedShell);
   const serverLabel = `destination server ${
     options.server.name?.trim() || options.server.host
   }`;
@@ -1652,6 +1680,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
   let preBackupLog = '';
   /** Pre-backup commands started, so a cancelled run has something to undo (see the catch block). */
   let preBackupStarted = false;
+  /** Containers stopped for this run; released as soon as the source was read. */
+  let containerStopSession: Awaited<ReturnType<typeof beginContainerStopsForRun>> = null;
+  const containerLogs: string[] = [];
+  let containerStartFailure: ContainerStartFailure | null = null;
   /** Database probe run before the destination is prepared (reused by the dump branch). */
   let databaseProbe: Awaited<ReturnType<typeof probeDatabaseDump>> | null = null;
   /** Current artifact path (function scope so a failed run can pass LB_ARTIFACT). */
@@ -1692,6 +1724,35 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     }
   };
   const livePhase = (phase: string) => setLivePhase('backup', historyId, phase, config.id);
+  const containerLog = (line: string) => {
+    if (!line) return;
+    containerLogs.push(line);
+    liveLog(line);
+  };
+  const persistStoppedContainers = async (
+    state: PersistedStoppedContainers | null
+  ): Promise<void> => {
+    await db
+      .update(backupHistory)
+      .set({
+        stoppedContainers: state ? JSON.stringify(state) : null,
+      })
+      .where(eq(backupHistory.id, historyId));
+  };
+  const sendContainersNotStartedAlert = (failure: ContainerStartFailure) => {
+    void import('@/lib/notify/failure-webhook')
+      .then(({ notifyContainersNotStarted }) =>
+        notifyContainersNotStarted({
+          historyId,
+          host: failure.hostLabel,
+          containers: failure.containers,
+          errorMessage: `Containers not started on ${failure.hostLabel}: ${failure.containers.join(', ')} (${failure.error})`,
+          configId: config.id,
+          backupName: config.name,
+        })
+      )
+      .catch((error) => console.error('Containers-not-started alert error:', error));
+  };
   /** Lines emitted when a transient SSH connection failure was retried. */
   const sshConnectLog: string[] = [];
   const onSshConnectRetry = (message: string) => {
@@ -1804,6 +1865,15 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       destinationServer: config.destinationServer,
     });
 
+    // Fail before pre-backup commands, guards and destination work when the
+    // SSH account has no real shell. The capability probe is cached on this
+    // session, so a healthy rsync server later reuses the same answer.
+    if (sourceKind === 'server' && config.server) {
+      sourceSsh ??= await connectToServer(normalizeServer(config.server), sshConnectOptions);
+      const { restrictedShell } = await getBackupTransportCapabilities(sourceSsh);
+      assertNotRestrictedShell(restrictedShell);
+    }
+
     const isPeerDestination = destinationKind === 'peer';
     // Instance archives are protected by their passphrase wrap; never age-vault encrypted.
     const enableEncryption =
@@ -1895,7 +1965,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       let executePreBackupCommand: (command: string) => Promise<PreBackupCommandResult>;
 
       if (sourceKind === 'server' && config.server) {
-        sourceSsh = await connectToServer(normalizeServer(config.server), sshConnectOptions);
+        sourceSsh ??= await connectToServer(normalizeServer(config.server), sshConnectOptions);
         console.log(`Running pre-backup commands for ${config.name}`);
         const ssh = sourceSsh;
         executePreBackupCommand = async (command) => {
@@ -1924,6 +1994,24 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         throw new Error(formatPreBackupFailureError(preBackup.failures));
       }
     }
+
+    // Stop configured containers (and the running users of a Docker volume)
+    // after pre-backup commands, before anything reads the source.
+    containerStopSession = await beginContainerStopsForRun({
+      config,
+      historyId,
+      sourceSsh,
+      connectSourceSsh: async () => {
+        sourceSsh ??= await connectSourceForStop(config, {
+          signal,
+          onRetry: onSshConnectRetry,
+        });
+        return sourceSsh;
+      },
+      persist: persistStoppedContainers,
+      onLog: containerLog,
+    });
+    signal.throwIfAborted();
 
     // In a container, "this host" is the LazyBackup container. A missing
     // local source usually means a host folder that was never mounted.
@@ -3813,6 +3901,15 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       throw new Error(`Unsupported transfer direction: ${sourceKind} → ${destinationKind}`);
     }
 
+    // Transfer completed; the source has been read (and streamed to the
+    // destination). Start stopped containers again before retention and
+    // post-backup commands run.
+    if (containerStopSession) {
+      const session = containerStopSession;
+      containerStopSession = null;
+      containerStartFailure = await releaseContainerStops(session);
+    }
+
     // Transfer completed; from here on a failure (retention, stats) must not
     // delete the artifact that was just written.
     landed = true;
@@ -3939,6 +4036,13 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         ? 'Running post-backup commands…'
         : 'Finalizing backup…'
     );
+    if (containerStartFailure) {
+      const warning = `WARNING: Containers not started on ${containerStartFailure.hostLabel}: ${containerStartFailure.containers.join(', ')} (${containerStartFailure.error})`;
+      if (!containerLogs.includes(warning)) {
+        containerLogs.push(warning);
+        liveLog(warning);
+      }
+    }
     const postBackupLog = await runConfiguredLifecycleHook({
       config,
       kind: 'postBackup',
@@ -3954,7 +4058,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       ...parsedOutput,
       logOutput: combineBackupLog(
         [linkedCopyLogHeader, preBackupLog].filter(Boolean).join('\n\n'),
-        [bandwidthLog, diskSpaceLog, sshConnectLog.join('\n'), overlapLog, backupResult.stdout]
+        [bandwidthLog, diskSpaceLog, sshConnectLog.join('\n'), overlapLog, containerLogs.join('\n'), backupResult.stdout]
           .filter(Boolean)
           .join('\n'),
         transferLogMethod(usedMethod),
@@ -3969,6 +4073,10 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       transferModeReason,
       ...landProvenance,
     });
+
+    if (containerStartFailure) {
+      sendContainersNotStartedAlert(containerStartFailure);
+    }
 
     // Linked copies run after a successful parent, one at a time. Fire and
     // forget: the parent's history is already written and a failing copy must
@@ -3993,6 +4101,19 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     }
   } catch (error) {
     console.error(`Backup failed: ${error}`);
+    if (containerStopSession) {
+      const session = containerStopSession;
+      containerStopSession = null;
+      const releaseFailure = await releaseContainerStops(session);
+      if (releaseFailure) containerStartFailure = releaseFailure;
+    }
+    if (
+      !containerStartFailure &&
+      error instanceof ContainerStopError &&
+      error.cleanupFailure
+    ) {
+      containerStartFailure = error.cleanupFailure;
+    }
     const cleanupLog = landed ? '' : await runFailedVersionCleanup(failedVersionCleanup);
     if (localDbTmpDir) {
       await cleanupLocalDbTmpDir(localDbTmpDir).catch(() => {});
@@ -4004,10 +4125,17 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     // says "signal SIGTERM". Store the meaningful reason instead, and keep the
     // interrupted stage's stderr in the log.
     const cancellation = cancellationErrorFromSignal(signal);
-    const failureMessage =
+    const baseFailureMessage =
       cancellation?.message ?? (error instanceof Error ? error.message : 'Unknown error');
+    const containerFailureText = containerStartFailure
+      ? `Containers not started on ${containerStartFailure.hostLabel}: ${containerStartFailure.containers.join(', ')} (${containerStartFailure.error})`
+      : '';
+    const failureMessage =
+      containerFailureText && !baseFailureMessage.includes(containerFailureText)
+        ? `${baseFailureMessage}; ${containerFailureText}`
+        : baseFailureMessage;
     const interruptDetail =
-      cancellation && error instanceof Error && error.message !== failureMessage
+      cancellation && error instanceof Error && error.message !== baseFailureMessage
         ? `--- interrupted ---\n${error.message}`
         : '';
     // Keep the transfer mode in the failure log too (the tail is what survives
@@ -4041,6 +4169,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       bandwidthLog,
       sshConnectLog.join('\n'),
       transferLog,
+      containerLogs.join('\n'),
       cancellation?.message ?? '',
       interruptDetail,
       cleanupLog,
@@ -4059,6 +4188,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       // limit is a real failure and still notifies.
       notify: cancellation?.reason !== 'user',
     });
+    if (containerStartFailure) {
+      sendContainersNotStartedAlert(containerStartFailure);
+    }
     if (config.destinationKind === 'peer' && config.enableDedup) {
       try {
         const { cleanupPeerRunObjectsForHistory } = await import(
@@ -4323,6 +4455,8 @@ async function executeLinkedCopyWithSignal(
       // parent's source selection to it.
       includePaths: null,
       deleteExtraneous: false,
+      stopContainers: null,
+      stopVolumeContainers: false,
       linkedCopy: linkInfo,
     };
     await executeBackup(transferConfig, historyId);
@@ -5527,7 +5661,8 @@ async function assertRemoteTreeRsyncMetadata(
   preserveMetadata: boolean
 ): Promise<void> {
   if (!preserveMetadata) return;
-  const { rsyncAvailable } = await getBackupTransportCapabilities(ssh);
+  const { rsyncAvailable, restrictedShell } = await getBackupTransportCapabilities(ssh);
+  assertNotRestrictedShell(restrictedShell);
   if (!rsyncAvailable) throw rsyncMetadataMissingRsyncError(label);
   await assertLocalRsyncMetadataSupport();
   await assertRemoteRsyncMetadataSupport(ssh, label);
@@ -6010,6 +6145,10 @@ export type RestoreTargetOptions = {
   allowRetarget?: boolean;
   volumeName?: string;
   databaseName?: string;
+  /** Database connection on the target (Postgres/MySQL/MariaDB only). */
+  databaseTarget?: RestoreDatabaseTarget;
+  /** Create the target database if it does not exist (after pass 1 verified the dump). */
+  createDatabase?: boolean;
   /** Absolute or ~ path on local / remote source for path restores */
   targetPath?: string;
   /** Selective restore: relative paths (files or folders) to restore instead of the whole backup. */
@@ -6439,6 +6578,13 @@ async function restoreDatabaseBackupUnlocked(
     restoreOpts,
     'database'
   );
+  if ((effective.dbEngine || config.dbEngine) !== 'sqlite') {
+    const nameError = restoreDatabaseNameError(
+      targetDatabase,
+      effective.dbEngine ?? config.dbEngine
+    );
+    if (nameError) throw restoreRequestError(nameError, 'invalid-request', 400);
+  }
   const host = resolveRestoreHost({
     sourceKind: effective.sourceKind,
     originalServerId: effective.serverId,
@@ -6454,6 +6600,26 @@ async function restoreDatabaseBackupUnlocked(
         ? assertRestorableLocalTarget(targetDatabase)
         : assertRestorableRemoteTarget(targetDatabase)
       : targetDatabase;
+
+  const connection = resolveDbRestoreConnection({
+    effective,
+    config,
+    parent: parentConfig,
+  });
+  if (
+    databaseTargetIsRetarget(restoreOpts.databaseTarget, connection) &&
+    !restoreOpts.allowRetarget
+  ) {
+    throw restoreRequestError(
+      'Refusing to restore to a different database connection: pass allowRetarget=true (and confirm=true)',
+      'target-refused'
+    );
+  }
+  const resolvedConnection = resolveRestoreDatabaseConnection({
+    connection,
+    target: restoreOpts.databaseTarget,
+    createDatabase: restoreOpts.createDatabase,
+  });
 
   const endpoints = await loadRestoreEndpointRows(config, effective);
   let resolvedArtifact: ResolvedRestoreArtifactInput | null = null;
@@ -6486,26 +6652,31 @@ async function restoreDatabaseBackupUnlocked(
     if (resolvedArtifact.modeLog) liveLog(resolvedArtifact.modeLog);
     signal?.throwIfAborted();
 
-    const connection = resolveDbRestoreConnection({
-      effective,
-      config,
-      parent: parentConfig,
-    });
     const dbConn = connectionFromConfig({
       ...config,
-      dbEngine: connection.dbEngine as typeof config.dbEngine,
+      dbEngine: resolvedConnection.dbEngine as typeof config.dbEngine,
       // Restore into the database the dump came from, not wherever the live
       // config points now.
-      dbHost: connection.dbHost as typeof config.dbHost,
-      dbPort: connection.dbPort as typeof config.dbPort,
-      dbUser: connection.dbUser as typeof config.dbUser,
-      dbClient: connection.dbClient as typeof config.dbClient,
-      dbContainer: connection.dbContainer as typeof config.dbContainer,
-      dbPassword: connection.dbPassword,
+      dbHost: resolvedConnection.dbHost as typeof config.dbHost,
+      dbPort: resolvedConnection.dbPort as typeof config.dbPort,
+      dbUser: resolvedConnection.dbUser as typeof config.dbUser,
+      dbClient: resolvedConnection.dbClient as typeof config.dbClient,
+      dbContainer: resolvedConnection.dbContainer as typeof config.dbContainer,
+      dbPassword: resolvedConnection.dbPassword,
       // SQLite "databases" are filesystem paths: a restore writes over a file.
       // sqliteTarget already applied the local/remote target guard.
       sourcePath: sqliteTarget,
     });
+    const connectionLine =
+      dbConn.engine === 'sqlite'
+        ? ''
+        : `Connection: ${dbConn.user}@${dbConn.host || '127.0.0.1'}:${
+            dbConn.port ?? (dbConn.engine === 'postgres' ? 5432 : 3306)
+          } (${dbConn.client}${
+            dbConn.client === 'docker' && dbConn.container
+              ? `, container ${dbConn.container}`
+              : ''
+          })`;
 
     if (host.kind === 'local') {
       livePhase('loading database');
@@ -6513,6 +6684,7 @@ async function restoreDatabaseBackupUnlocked(
       const restored = await restoreDatabaseLocal(dbConn, restoreInput, {
         signal,
         onLog: liveLog,
+        createDatabase: restoreOpts.createDatabase,
       });
       signal?.throwIfAborted();
       const log = [
@@ -6521,8 +6693,10 @@ async function restoreDatabaseBackupUnlocked(
         `Engine: ${dbConn.engine}`,
         `Database: ${dbConn.database}`,
         `Client: ${dbConn.client}`,
+        connectionLine,
         `Artifact: ${historyEntry.artifactPath}`,
         artifactLogLine,
+        ...(restored.notes ?? []),
         restored.stdout?.trim() ? `--- restore stdout ---\n${restored.stdout.trim()}` : '',
         restored.stderr?.trim() ? `--- restore stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',
@@ -6566,6 +6740,7 @@ async function restoreDatabaseBackupUnlocked(
           },
           signal,
           onLog: liveLog,
+          createDatabase: restoreOpts.createDatabase,
         });
       } catch (error) {
         if (host.retargeted) {
@@ -6581,9 +6756,11 @@ async function restoreDatabaseBackupUnlocked(
         `Engine: ${dbConn.engine}`,
         `Database: ${dbConn.database}`,
         `Client: ${dbConn.client}`,
+        connectionLine,
         `Host: ${targetServer.name} (${targetServer.host})`,
         `Artifact: ${historyEntry.artifactPath}`,
         artifactLogLine,
+        ...(restored.notes ?? []),
         'Transfer: streamed over SSH (no temp archive on the host)',
         restored.stderr?.trim() ? `--- restore stderr ---\n${restored.stderr.trim()}` : '',
         'Restore completed successfully.',
@@ -6989,6 +7166,12 @@ async function restorePathBackupUnlocked(
           signal?.throwIfAborted();
           livePhase('restoring path');
           liveLog(`Restoring path to ${targetServer.name}:${serverTargetPath}…`);
+          let restoreRsyncAvailable = false;
+          if (singleFile) {
+            const caps = await getBackupTransportCapabilities(ssh);
+            assertNotRestrictedShell(caps.restrictedShell);
+            restoreRsyncAvailable = caps.rsyncAvailable;
+          }
           const push = singleFile
             ? await restoreSingleFileToServer({
                 ssh,
@@ -6998,7 +7181,7 @@ async function restorePathBackupUnlocked(
                 file: treePath,
                 target: serverTargetPath,
                 keyPath,
-                rsyncAvailable: (await getBackupTransportCapabilities(ssh)).rsyncAvailable,
+                rsyncAvailable: restoreRsyncAvailable,
                 signal,
                 preserveMetadata,
               })

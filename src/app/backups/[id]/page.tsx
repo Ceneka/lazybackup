@@ -24,11 +24,13 @@ import { CancelRunButton } from "@/components/history-cancel-button"
 import { HistoryFilesDialog } from "@/components/history-files-dialog"
 import { QueryState } from "@/components/ui/query-state"
 import { DeliveryBadge } from "@/components/peer/delivery-badge"
+import { RestrictedShellHelp } from "@/components/restricted-shell-help"
 import { RetentionPreviewButton } from "@/components/retention-preview-dialog"
 import type { ArtifactDamage } from "@/lib/backup/artifact-damage"
 import { ArtifactDamageBadge } from "@/components/artifact-damage-badge"
 import { DedupVerifyButton } from "@/components/dedup-verify-dialog"
 import { RestoreTestButton } from "@/components/restore-test-dialog"
+import { StoredRunsButton } from "@/components/stored-runs-dialog"
 import { isDedupVerifyDestinationSupported } from "@/lib/dedup-verify-view"
 import {
   deliveryErrorFor,
@@ -56,6 +58,10 @@ import {
   linkedCopyParentIssue,
   linkedCopyParentIssueTitle,
 } from "@/lib/backup/linked-copy"
+import {
+  sourceSupportsCommands,
+  sourceSupportsExcludePatterns,
+} from "@/lib/backup/source-support"
 import { formatCronExpression, formatInTimezone } from "@/lib/cron/format"
 import { formatDuration } from "@/lib/format/duration"
 import { useHistoryList, useLatestAvailableRun } from "@/lib/hooks/useHistory"
@@ -94,6 +100,7 @@ import {
   ClockIcon,
   CloudIcon,
   CopyIcon,
+  DownloadIcon,
   FileIcon,
   FolderIcon,
   FolderOpenIcon,
@@ -610,7 +617,13 @@ export default function BackupDetailPage() {
       ? storage.versioning.versions
       : storage?.topLevel ?? []
 
-  const excludePatterns = excludePatternList(backup?.excludePatterns ?? "")
+  const showSourceCommands = backup ? sourceSupportsCommands(backup) : false
+  const showSourceExcludePatterns = backup
+    ? sourceSupportsExcludePatterns(backup)
+    : false
+  const excludePatterns = showSourceExcludePatterns
+    ? excludePatternList(backup?.excludePatterns ?? "")
+    : []
   const includePaths = (backup?.includePaths ?? "")
     .split(/\r?\n/)
     .filter(Boolean)
@@ -917,9 +930,10 @@ export default function BackupDetailPage() {
                     </DetailFields>
                     {excludePatterns.length > 0 ||
                     includePaths.length > 0 ||
-                    backup.preBackupCommands ||
-                    backup.postBackupCommands ||
-                    backup.onFailureCommands ? (
+                    (showSourceCommands &&
+                      (backup.preBackupCommands ||
+                        backup.postBackupCommands ||
+                        backup.onFailureCommands)) ? (
                       <DetailFields className="border-t pt-4">
                         {includePaths.length > 0 ? (
                           <DetailField label="Only these folders" wide>
@@ -949,19 +963,19 @@ export default function BackupDetailPage() {
                             </ul>
                           </DetailField>
                         ) : null}
-                        {backup.preBackupCommands ? (
+                        {showSourceCommands && backup.preBackupCommands ? (
                           <CommandsField
                             label="Pre-backup commands"
                             value={backup.preBackupCommands}
                           />
                         ) : null}
-                        {backup.postBackupCommands ? (
+                        {showSourceCommands && backup.postBackupCommands ? (
                           <CommandsField
                             label="Post-backup commands"
                             value={backup.postBackupCommands}
                           />
                         ) : null}
-                        {backup.onFailureCommands ? (
+                        {showSourceCommands && backup.onFailureCommands ? (
                           <CommandsField
                             label="On-failure commands"
                             value={backup.onFailureCommands}
@@ -1002,6 +1016,18 @@ export default function BackupDetailPage() {
                     Validate
                   </LoadingButton>
 
+                  {isInstanceBackup ? (
+                    <a
+                      href={`/api/backups/${backup.id}/recovery-sheet`}
+                      download
+                      title="Download a plain-text checklist of what you need to recover this instance (no secrets)"
+                      className={detailActionSecondaryClassName}
+                    >
+                      <DownloadIcon />
+                      Recovery sheet
+                    </a>
+                  ) : null}
+
                   {latestAvailableRun ? (
                     <HistoryFilesDialog entry={latestAvailableRun}>
                       <DetailActionButton
@@ -1028,6 +1054,10 @@ export default function BackupDetailPage() {
                       intervalDays={backup.restoreTestIntervalDays ?? null}
                       image={backup.restoreTestImage ?? null}
                     />
+                  ) : null}
+
+                  {!isLinkedCopy && destinationKindOf(backup) !== "peer" ? (
+                    <StoredRunsButton backupId={backup.id} />
                   ) : null}
 
                   <DetailActionLink href={`/backups/${backup.id}/edit`}>
@@ -1190,6 +1220,7 @@ export default function BackupDetailPage() {
                             <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                               {check.message}
                             </p>
+                            <RestrictedShellHelp message={check.message} />
                           </div>
                         </li>
                       ))}

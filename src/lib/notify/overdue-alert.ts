@@ -251,15 +251,22 @@ export type OverdueAlertDependencies = {
   loadLatestRuns: (
     configIds: readonly string[]
   ) => Promise<ReadonlyMap<string, OverdueAlertLatestRun>>
-  loadWebhook: () => Promise<FailureWebhookConfig | null>
+  /** Legacy single-webhook seam (tests). Omit for the channel-aware dispatcher. */
+  loadWebhook?: () => Promise<FailureWebhookConfig | null>
   loadState: () => Promise<Record<string, string>>
   saveState: (state: Record<string, string>) => Promise<void>
   loadAlertsEnabled: () => Promise<boolean>
   getTimeZone: () => Promise<string>
-  send: (
+  /** Legacy single-webhook seam (tests). */
+  send?: (
     config: FailureWebhookConfig,
     payload: BackupFailedPayload
   ) => Promise<{ ok: boolean; error?: string }>
+  /** Any main webhook or channel subscribed to backup.overdue. */
+  hasOverdueTargets?: () => Promise<boolean>
+  dispatch?: (
+    payload: BackupFailedPayload
+  ) => Promise<{ ok: boolean; error?: string; configured?: boolean }>
   now: () => Date
   logError: (message: string, error?: unknown) => void
 }
@@ -367,7 +374,6 @@ function defaultDependencies(): OverdueAlertDependencies {
   return {
     loadConfigs: defaultLoadConfigs,
     loadLatestRuns: defaultLoadLatestRuns,
-    loadWebhook: loadFailureWebhookConfig,
     loadState: defaultLoadState,
     saveState: defaultSaveState,
     loadAlertsEnabled: defaultLoadAlertsEnabled,
@@ -375,7 +381,14 @@ function defaultDependencies(): OverdueAlertDependencies {
       const { getAppTimezone } = await import('@/lib/settings/timezone')
       return getAppTimezone()
     },
-    send: (config, payload) => postFailureWebhook(config, payload),
+    hasOverdueTargets: async () => {
+      const { hasNotificationTarget } = await import('@/lib/notify/dispatcher')
+      return hasNotificationTarget('backup.overdue')
+    },
+    dispatch: async (payload) => {
+      const { dispatchNotificationEvent } = await import('@/lib/notify/dispatcher')
+      return dispatchNotificationEvent(payload)
+    },
     now: () => new Date(),
     logError: (message, error) => {
       if (error === undefined) console.error(message)
@@ -391,16 +404,29 @@ function defaultDependencies(): OverdueAlertDependencies {
 export async function runOverdueCheck(
   overrides: Partial<OverdueAlertDependencies> = {}
 ): Promise<OverdueCheckResult> {
+  const legacy = overrides.send !== undefined || overrides.loadWebhook !== undefined
   const deps: OverdueAlertDependencies = {
     ...defaultDependencies(),
     ...overrides,
   }
 
   try {
-    const webhook = await deps.loadWebhook()
-    if (!webhook) {
-      // No webhook URL: do nothing and do not mark alerts as sent.
-      return { alertsSent: 0, alertsFailed: 0, stateChanged: false }
+    let webhook: FailureWebhookConfig | null = null
+    if (legacy) {
+      webhook = await (deps.loadWebhook ?? loadFailureWebhookConfig)()
+      if (!webhook) {
+        // No webhook URL: do nothing and do not mark alerts as sent.
+        return { alertsSent: 0, alertsFailed: 0, stateChanged: false }
+      }
+    } else {
+      const hasTargets = await (deps.hasOverdueTargets ??
+        (async () => {
+          const { hasNotificationTarget } = await import('@/lib/notify/dispatcher')
+          return hasNotificationTarget('backup.overdue')
+        }))()
+      if (!hasTargets) {
+        return { alertsSent: 0, alertsFailed: 0, stateChanged: false }
+      }
     }
 
     const alertsEnabled = await deps.loadAlertsEnabled()
@@ -432,7 +458,17 @@ export async function runOverdueCheck(
     for (const alert of plan.alerts) {
       let result: { ok: boolean; error?: string }
       try {
-        result = await deps.send(webhook, alert.payload)
+        if (legacy) {
+          result = await deps.send!(webhook!, alert.payload)
+        } else {
+          const dispatch =
+            deps.dispatch ??
+            (async (payload: BackupFailedPayload) => {
+              const { dispatchNotificationEvent } = await import('@/lib/notify/dispatcher')
+              return dispatchNotificationEvent(payload)
+            })
+          result = await dispatch(alert.payload)
+        }
       } catch (error) {
         result = {
           ok: false,
@@ -465,19 +501,33 @@ export async function runOverdueCheck(
 }
 
 /**
- * One pass of the 10-minute checker: resend failure alerts that did not get
- * through, then look for overdue backups. The first is independent of the
- * overdue opt-out.
+ * One pass of the 10-minute checker. Look for overdue backups first: an
+ * overdue alert that failed is retried by its dispatch (same outbox row); if
+ * the outbox resend ran first and delivered it, the overdue check would send
+ * the same alert a second time because its dedupe state is still unmarked.
+ * The outbox resend is independent of the overdue opt-out.
  */
-export async function runAlertChecks(): Promise<void> {
+export async function runAlertChecks(overrides: {
+  resend?: () => Promise<{ sent: number; failed?: number; dropped?: number }>
+  overdue?: () => Promise<unknown>
+} = {}): Promise<void> {
   try {
-    const { resendUndeliveredAlerts } = await import('@/lib/notify/alert-outbox')
-    const { sent } = await resendUndeliveredAlerts()
+    await (overrides.overdue ? overrides.overdue() : runOverdueCheck())
+  } catch (error) {
+    console.error('Overdue alert check failed:', error)
+  }
+  try {
+    const resend =
+      overrides.resend ??
+      (async () => {
+        const { resendUndeliveredAlerts } = await import('@/lib/notify/alert-outbox')
+        return resendUndeliveredAlerts()
+      })
+    const { sent } = await resend()
     if (sent > 0) console.log(`Delivered ${sent} failure alert(s) that had failed before`)
   } catch (error) {
     console.error('Resending failure alerts failed:', error)
   }
-  await runOverdueCheck()
 }
 
 type OverdueTimers = {

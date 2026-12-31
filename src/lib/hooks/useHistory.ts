@@ -1,5 +1,6 @@
 import { ApiError, readApiError } from "@/lib/api/client-error"
 import type { ArtifactDamage } from "@/lib/backup/artifact-damage"
+import type { RestoreDatabaseTarget } from "@/lib/backup/database-restore-target"
 import {
   canRestoreBackup,
   restoreEligibilityFromHistory,
@@ -71,6 +72,15 @@ export type BackupHistory = {
     databaseName: string | null
     volumeName: string | null
     configChangedSinceRun: boolean
+    databaseConnection?: {
+      engine: string | null
+      client: string | null
+      container: string | null
+      host: string | null
+      port: number | null
+      user: string | null
+      hasSavedPassword?: boolean
+    } | null
   } | null
   backupConfig: {
     id: string
@@ -88,6 +98,12 @@ export type BackupHistory = {
     destinationPath?: string | null
     destinationPeerId?: string | null
     dbEngine?: string | null
+    dbClient?: string | null
+    dbContainer?: string | null
+    dbHost?: string | null
+    dbPort?: number | null
+    dbUser?: string | null
+    hasDbPassword?: boolean
     server?: { id?: string | null; name: string } | null
     destinationServer?: {
       id?: string | null
@@ -313,6 +329,8 @@ export function useRestoreBackupHistory() {
       id,
       volumeName,
       databaseName,
+      databaseTarget,
+      createDatabase,
       targetPath,
       allowRetarget,
       targetServerId,
@@ -324,6 +342,8 @@ export function useRestoreBackupHistory() {
       id: string
       volumeName?: string
       databaseName?: string
+      databaseTarget?: RestoreDatabaseTarget
+      createDatabase?: boolean
       targetPath?: string
       allowRetarget?: boolean
       targetServerId?: string | null
@@ -343,6 +363,8 @@ export function useRestoreBackupHistory() {
           confirm: true,
           volumeName,
           databaseName,
+          ...(databaseTarget ? { databaseTarget } : {}),
+          ...(createDatabase !== undefined ? { createDatabase } : {}),
           targetPath,
           allowRetarget,
           targetServerId,

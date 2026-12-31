@@ -20,10 +20,14 @@ export const RECOVERED_SUFFIX = '.recovered';
 /** Main file last: until it is in place the set does not look like a database. */
 const SUFFIXES = ['-wal', '-shm', ''] as const;
 
+export type RecoveryArchiveSource = 'peer' | 'upload' | 's3' | 'ssh';
+
 export type PendingRestoreMarker = {
   stagedAt: string;
   fromPeerId: string;
   objectKey: string;
+  /** Where the archive came from; older markers have no field and are `peer`. */
+  source?: RecoveryArchiveSource;
 };
 
 /** Written into the marker before the first rename, so a crash can be resumed. */
@@ -100,6 +104,12 @@ async function readMarker(markerPath: string): Promise<StoredMarker | null> {
       stagedAt: raw.stagedAt,
       fromPeerId: raw.fromPeerId,
       objectKey: typeof raw.objectKey === 'string' ? raw.objectKey : '',
+      ...(raw.source === 'peer' ||
+      raw.source === 'upload' ||
+      raw.source === 's3' ||
+      raw.source === 'ssh'
+        ? { source: raw.source }
+        : {}),
       ...(swap ? { swap } : {}),
     };
   } catch {

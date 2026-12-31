@@ -53,6 +53,7 @@ Curl examples assume `export LB_URL=http://localhost:3000` plus `LB_TOKEN` (API 
 |--------|------|--------|----------|
 | `GET` | `/api/recovery` | session | — |
 | `POST` | `/api/recovery` | session | — |
+| `POST` | `/api/recovery/upload` | session | — |
 
 ### Backups
 
@@ -60,15 +61,20 @@ Curl examples assume `export LB_URL=http://localhost:3000` plus `LB_TOKEN` (API 
 |--------|------|--------|----------|
 | `GET` | `/api/backups` | read | `list_backups` |
 | `POST` | `/api/backups` | write | `create_backup` |
+| `POST` | `/api/backups/bulk` | write | `create_backups` |
+| `POST` | `/api/backups/database/list` | write | `list_databases` |
 | `POST` | `/api/backups/database/test` | write | `test_database` |
 | `POST` | `/api/backups/start` | write | `run_backup` |
 | `GET` | `/api/backups/storage-root` | read | `get_storage` |
 | `GET` | `/api/backups/{id}` | read | `get_backup` |
 | `PUT` | `/api/backups/{id}` | write | `update_backup` |
 | `DELETE` | `/api/backups/{id}` | write | `delete_backup` |
+| `GET` | `/api/backups/{id}/recovery-sheet` | session | — |
 | `GET` | `/api/backups/{id}/retention-preview` | read | `preview_retention` |
 | `POST` | `/api/backups/{id}/run` | write | `run_backup` |
 | `GET` | `/api/backups/{id}/storage` | read | `get_backup_storage` |
+| `GET` | `/api/backups/{id}/stored-runs` | read | `scan_stored_runs` |
+| `POST` | `/api/backups/{id}/stored-runs/import` | write | `import_stored_runs` |
 | `POST` | `/api/backups/{id}/toggle` | write | `toggle_backup` |
 | `POST` | `/api/backups/{id}/validate` | read | `validate_backup` |
 
@@ -204,6 +210,13 @@ Curl examples assume `export LB_URL=http://localhost:3000` plus `LB_TOKEN` (API 
 | `GET` | `/api/settings` | read | `get_settings` |
 | `POST` | `/api/settings` | write | — |
 | `DELETE` | `/api/settings` | write | — |
+| `GET` | `/api/settings/channels` | read | `get_notification_channels` |
+| `POST` | `/api/settings/channels` | write | — |
+| `POST` | `/api/settings/channels/test` | write | — |
+| `GET` | `/api/settings/channels/{id}` | read | — |
+| `PUT` | `/api/settings/channels/{id}` | write | — |
+| `DELETE` | `/api/settings/channels/{id}` | write | — |
+| `POST` | `/api/settings/channels/{id}/test` | write | — |
 | `GET` | `/api/settings/export` | session | — |
 | `POST` | `/api/settings/maintenance` | write | `run_maintenance` |
 | `POST` | `/api/settings/success-ping-test` | session | — |
@@ -390,7 +403,7 @@ curl -sS "$LB_URL/api/auth/status"
 
 **Responses**
 
-- **200** — { authEnabled, authSetupCompleted, authenticated, hasPassword, hasPasskeys, passkeyCount }
+- **200** — { authEnabled, authSetupCompleted, authenticated, hasPassword, hasPasskeys, passkeyCount, recoveryAvailable }
 
 Example response (200):
 
@@ -401,7 +414,8 @@ Example response (200):
   "authenticated": false,
   "hasPassword": true,
   "hasPasskeys": true,
-  "passkeyCount": 1
+  "passkeyCount": 1,
+  "recoveryAvailable": false
 }
 ```
 
@@ -877,7 +891,7 @@ curl -sS -X POST "$LB_URL/api/encryption" \
 
 ### `GET /api/recovery` — Recovery state
 
-Browser session only. Shows whether this is a fresh instance, the paired friend, inventory candidates and any staged restore.
+Browser session only. Shows whether this is a fresh instance, the paired friend, inventory candidates, any running/ready archive transfer (upload, S3, SSH or friend, with progress) and any staged restore.
 
 **Access:** `session` · **MCP:** none — Disaster recovery is a browser-session flow (`/recover`).
 
@@ -890,13 +904,13 @@ curl -sS "$LB_URL/api/recovery" \
 
 **Responses**
 
-- **200** — `{ fresh, hasBackupConfigs, peer, inventory, candidates, fetchJob, staged }` (`Cache-Control: no-store`)
+- **200** — `{ fresh, hasBackupConfigs, peer, inventory, candidates, fetchJob, staged }` (`Cache-Control: no-store`); `fetchJob` includes `source`, `status` (`requesting|waiting|downloading|ready|failed`), `bytesDownloaded`, `totalBytes`, `encrypted` and `friendStatus`
 - **400** — Recovery error
 - **401** — Session required
 
 ### `POST /api/recovery` — Run a recovery action
 
-Browser session only. Discriminated by `action`: import a recovery kit, request the friend inventory, fetch an instance archive, or stage it for the next restart.
+Browser session only. Discriminated by `action`: import a recovery kit, request the friend inventory, fetch an instance archive from the friend, list archives in S3/SSH storage (`listS3`, `listSsh` with connection fields typed in memory and never saved), start a background download (`downloadS3`, `downloadSsh`), cancel the active transfer (`cancel`), discard a ready/failed archive (`discard`) or stage the ready archive for the next restart (`stage`; passphrase is required only for `.age` archives). Archive actions need a fresh install (no backup configs, at most one friend).
 
 **Access:** `session` · **MCP:** none — Disaster recovery is a browser-session flow (`/recover`).
 
@@ -930,7 +944,57 @@ Browser session only. Discriminated by `action`: import a recovery kit, request 
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
 | `action` | string | yes |  |
-| `passphrase` | string | yes | max 1024 chars |
+| `connection` | object | yes |  |
+
+
+**Option 5: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+| `connection` | object | yes |  |
+
+
+**Option 6: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+| `connection` | object | yes |  |
+| `objectKey` | string | yes | max 2048 chars |
+| `sizeBytes` | integer | no | 0–9007199254740991 |
+
+
+**Option 7: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+| `connection` | object | yes |  |
+| `objectKey` | string | yes | max 2048 chars |
+| `sizeBytes` | integer | no | 0–9007199254740991 |
+
+
+**Option 8: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+
+
+**Option 9: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+
+
+**Option 10: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `action` | string | yes |  |
+| `passphrase` | string | no | max 1024 chars |
 
 
 **Example**
@@ -944,9 +1008,44 @@ curl -sS -X POST "$LB_URL/api/recovery" \
 
 **Responses**
 
-- **200** — Action result (no-store)
+- **200** — Action result (no-store): `{ imported }`, `{ requested }`, `{ job }`, `{ candidates }`, `{ cancelled }`, `{ discarded }` or `{ staged }`
 - **400** — Validation error or recovery error
 - **401** — Session required
+- **409** — Not a fresh install, or another transfer/stage is not available
+
+### `POST /api/recovery/upload` — Upload an instance archive
+
+Browser session only (excluded from the auth middleware so large bodies stream). Raw archive body in `POST ?name=<file>.tar.gz[.age]`, `Content-Type: application/octet-stream`, same-origin. Streams to the recovery temp dir after a free-space check, never buffered; creates the ready recovery job. Needs a fresh install. Refuses files that are not `.tar.gz` or `.tar.gz.age`.
+
+**Access:** `session` · **MCP:** none — Disaster recovery is a browser-session flow (`/recover`).
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `name` | query | string | yes | Archive file name (must end in `.tar.gz` or `.tar.gz.age`) |
+
+**Body:** raw `application/octet-stream` (required)
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/recovery/upload?name=<name>" \
+  -b "lb_session=$LB_SESSION" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @file.bin
+```
+
+**Responses**
+
+- **200** — `{ job }` (the ready archive; no-store)
+- **400** — Invalid name or empty/incomplete upload
+- **401** — Session required
+- **403** — Cross-site request blocked
+- **409** — Not a fresh install, or another transfer is running
+- **413** — Archive larger than announced
+- **415** — Content-Type must be application/octet-stream
+- **507** — Not enough free disk space on this host
 
 ## Backups
 
@@ -1010,7 +1109,7 @@ Example response (200):
 
 ### `POST /api/backups` — Create a backup configuration
 
-From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `local|server|s3|peer`; `sourceType` is `path|docker_volume|database|lazybackup_instance|git_repo`. A linked copy passes `copyOfConfigId` and only destination/retention fields. Token callers need `remote_exec` for lifecycle commands, a local source outside `BACKUP_STORAGE_PATH`, or a non-empty `restoreTestImage`.
+From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `local|server|s3|peer`; `sourceType` is `path|docker_volume|database|lazybackup_instance|git_repo`. A linked copy passes `copyOfConfigId` and only destination/retention fields. `stopContainers` / `stopVolumeContainers` stop Docker containers while a local/server path or volume is copied and start them again afterwards. Token callers need `remote_exec` for lifecycle commands, container stops, a local source outside `BACKUP_STORAGE_PATH`, or a non-empty `restoreTestImage`.
 
 **Access:** `write` · **MCP:** `create_backup`
 
@@ -1036,6 +1135,8 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
 | `onFailureCommands` | string \| null | no | Shell commands run when a run fails or hits its time limit, and on a user cancel when pre-backup commands had started (`LB_STATUS=cancelled`). Tokens need `remote_exec` |
+| `stopContainers` | string[] \| null | no | Container names stopped while a path or Docker volume backup is copied, then started again (max 200; local/server sources only). Tokens need `remote_exec` · default: `null` |
+| `stopVolumeContainers` | boolean | no | Docker volumes only: stop every running container that uses the volume during the backup, then start those again. Tokens need `remote_exec` · default: `false` |
 | `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
 | `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker` · enum: `native`, `docker` |
 | `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker`. In the UI, picking a container replaces connection fields you have not edited |
@@ -1054,6 +1155,7 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
 | `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
+| `successPingUrl` | string \| null | no | Optional extra success ping URL for this backup (same URL and tag rules as the global success ping); sent as well as the global one. Null/empty means none · max 2048 chars |
 | `enableVersioning` | boolean | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted |
 | `versionsToKeep` | number \| null | no | Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value) · default: `7` · 1–100 |
 | `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` · default: `"count"` |
@@ -1084,9 +1186,82 @@ curl -sS -X POST "$LB_URL/api/backups" \
 - **409** — Destination already used by another backup (`conflictingBackup`)
 - **500** — Failed to create backup configuration
 
+### `POST /api/backups/bulk` — Create several backups from one template (volumes or databases)
+
+Creates one ordinary backup config per selected Docker volume (`sourceType=docker_volume`) or database (`sourceType=database`, PostgreSQL/MySQL/MariaDB, not SQLite). 1–100 items. Each item runs the same validation, permission, transfer-key and destination-guard checks as POST /api/backups; all items are validated first and inserted in one transaction, or none. Names are `<template name> - <item>` (just the item when the template name is empty/default); destinations are `<template destination>/<safe slug of item>` with colliding slugs suffixed `-2`, `-3`, …; S3/peer/server destinations get normalized segments. Errors name the failing item. Each created backup is scheduled like a single create. Linked copies are refused.
+
+**Access:** `write` · **MCP:** `create_backups`
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `template` | object | yes |  |
+| `items` | object[] | yes |  |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/backups/bulk" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"template":{"name":"Volumes","sourceKind":"server","serverId":"srv_1","sourceType":"docker_volume","sourcePath":"ignored-placeholder","destinationKind":"local","destinationPath":"/backups/nas/volumes","schedule":"0 2 * * *"},"items":[{"volumeName":"app_data"},{"volumeName":"uploads"}]}'
+```
+
+**Responses**
+
+- **201** — `{ created: [...], count }` — the created configs (redacted) with endpoints and `lastValidation: null`
+- **400** — Validation error (details name the item), dangling references, missing transfer key or invalid local destination
+- **401** — Missing or invalid credentials
+- **403** — Token lacks remote_exec for a lifecycle command, local source outside BACKUP_STORAGE_PATH or restore test image
+- **409** — Destination already used by another backup (`conflictingBackup`)
+- **500** — Failed to create backup configurations
+
+### `POST /api/backups/database/list` — List databases on a server without saving
+
+Ad-hoc database list via the native client or `docker exec`, with the same connection fields and validation rules as `POST /api/backups/database/test` (no database name needed; PostgreSQL connects to `postgres`, MySQL/MariaDB run `SHOW DATABASES`). Hides `template0`, `template1`, `information_schema`, `performance_schema`, `mysql` and `sys`; keeps `postgres` (usually empty). SQLite is rejected. Denied for `read_only` tokens. `useStoredPassword` / `backupId` work like the test route.
+
+**Access:** `write` · **MCP:** `list_databases`
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `sourceKind` | string | no | enum: `local`, `server` · default: `"local"` |
+| `serverId` | string \| null | no |  |
+| `dbEngine` | string | yes | enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
+| `dbClient` | string | yes | enum: `native`, `docker` |
+| `dbContainer` | string \| null | no |  |
+| `dbHost` | string \| null | no |  |
+| `dbPort` | integer \| null | no | 1–65535 |
+| `dbUser` | string | no |  |
+| `dbPassword` | string \| null | no |  |
+| `sourcePath` | string | yes |  |
+| `useStoredPassword` | boolean | no |  |
+| `backupId` | string | no |  |
+| `connectionOnly` | boolean | no |  |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/backups/database/list" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"sourceKind":"server","serverId":"srv_1","dbEngine":"postgres","dbClient":"docker","dbContainer":"postgres","dbHost":"127.0.0.1","dbPort":5432,"dbUser":"app","dbPassword":"secret"}'
+```
+
+**Responses**
+
+- **200** — `{ databases: string[] }` (sorted, hidden system databases removed)
+- **400** — Validation error, stored-password mismatch or list failed
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **404** — Server or backup (for stored password) not found
+- **500** — Not in Node.js runtime
+
 ### `POST /api/backups/database/test` — Test a database connection without saving
 
-Ad-hoc database probe via native client or `docker exec`. `useStoredPassword: true` reuses the password stored on `backupId` only against the same saved target. Denied for `read_only` tokens.
+Ad-hoc database probe via native client or `docker exec`. `useStoredPassword: true` reuses the password stored on `backupId` only against the same saved target. `connectionOnly: true` tests connectivity/credentials without selecting the target database (Postgres uses `postgres`/`template1`, MySQL/MariaDB select none), so a database that does not exist yet still passes. Denied for `read_only` tokens.
 
 **Access:** `write` · **MCP:** `test_database`
 
@@ -1106,6 +1281,7 @@ Ad-hoc database probe via native client or `docker exec`. `useStoredPassword: tr
 | `sourcePath` | string | yes |  |
 | `useStoredPassword` | boolean | no |  |
 | `backupId` | string | no |  |
+| `connectionOnly` | boolean | no |  |
 
 **Example**
 
@@ -1268,6 +1444,8 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
 | `onFailureCommands` | string \| null | no | Shell commands run when a run fails or hits its time limit, and on a user cancel when pre-backup commands had started (`LB_STATUS=cancelled`). Tokens need `remote_exec` |
+| `stopContainers` | string[] \| null | no | Container names stopped while a path or Docker volume backup is copied, then started again (max 200; local/server sources only). Tokens need `remote_exec` |
+| `stopVolumeContainers` | boolean \| null | no | Docker volumes only: stop every running container that uses the volume during the backup, then start those again. Tokens need `remote_exec` |
 | `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
 | `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker` · enum: `native`, `docker` |
 | `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker`. In the UI, picking a container replaces connection fields you have not edited |
@@ -1286,6 +1464,7 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
 | `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
+| `successPingUrl` | string \| null | no | Optional extra success ping URL for this backup (same URL and tag rules as the global success ping); sent as well as the global one. Null/empty means none · max 2048 chars |
 | `enableVersioning` | boolean \| null | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted |
 | `versionsToKeep` | number \| null | no | Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value) · 1–100 |
 | `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` |
@@ -1342,6 +1521,32 @@ curl -sS -X DELETE "$LB_URL/api/backups/<id>" \
 - **401** — Missing or invalid credentials
 - **403** — Token permissions or step-up refused the request
 - **500** — Failed to delete backup configuration
+
+### `GET /api/backups/{id}/recovery-sheet` — Recovery sheet for an instance backup
+
+Browser session only. Plain-text download (`text/plain`, attachment) listing where the instance archive is stored, what is needed to recover (archive passphrase, storage keys, old app password), non-default environment settings and the recovery steps. Contains no secrets. Only for `lazybackup_instance` backups.
+
+**Access:** `session` · **MCP:** none — Plain-text operator checklist for the browser download button; use the backup config and docs instead.
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Backup config id |
+
+**Example**
+
+```bash
+curl -sS "$LB_URL/api/backups/<id>/recovery-sheet" \
+  -b "lb_session=$LB_SESSION"
+```
+
+**Responses**
+
+- **200** — Recovery sheet text as an attachment (`text/plain`)
+- **400** — Backup is not a LazyBackup instance backup
+- **401** — Session required
+- **404** — Backup configuration not found
 
 ### `GET /api/backups/{id}/retention-preview` — Preview retention keep/delete split
 
@@ -1445,6 +1650,73 @@ curl -sS "$LB_URL/api/backups/<id>/storage" \
 - **200** — Destination summary (kind, path, files/bytes, unique vs logical bytes, warnings)
 - **401** — Missing or invalid credentials
 - **404** — Backup configuration not found
+- **503** — Not in Node.js runtime
+
+### `GET /api/backups/{id}/stored-runs` — Find backups in storage without a history row
+
+Read-only: scan only this backup's destination (local, SSH key or S3; not Bro Space or linked copies) and list backups that have no history row yet: archives with a final name, valid dedup manifests, S3 trees with `.lazybackup-tree-v1`, and plain local/SSH tree versions (marked as possibly incomplete). Foreign entries of other configs and names already used by history are skipped. Allowed for `read_only` tokens.
+
+**Access:** `read` · **MCP:** `scan_stored_runs`
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Backup config id |
+
+**Example**
+
+```bash
+curl -sS "$LB_URL/api/backups/<id>/stored-runs" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — `{ items: [{ id, kind, name, versionName, artifactPath, createdAt, fromVersionName, complete, encrypted, fileCount, totalSize }], warnings }`, newest first
+- **400** — Unsupported config (peer destination, linked copy, password-only server)
+- **401** — Missing or invalid credentials
+- **404** — Backup configuration not found
+- **500** — Failed to scan stored backups
+- **503** — Not in Node.js runtime
+
+### `POST /api/backups/{id}/stored-runs/import` — Import backups found in storage
+
+Import the selected backups found by `GET /api/backups/{id}/stored-runs` as successful history rows. Each row gets the current config snapshot with the stored file's own encryption and dedup format and a log line `Imported from storage on <date>`. Requires `confirm: true`; refuses while a backup, restore or repair of this config is active (409). Repeating it is safe: imported names are skipped.
+
+**Access:** `write` · **MCP:** `import_stored_runs`
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Backup config id |
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `confirm` | boolean | yes |  |
+| `ids` | string[] | yes |  |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/backups/<id>/stored-runs/import" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"confirm":true,"ids":["<candidate id>"]}'
+```
+
+**Responses**
+
+- **200** — `{ imported: [{ id, historyId, artifactPath, createdAt }], skipped: [{ id, reason }] }`
+- **400** — Validation error or unsupported config
+- **401** — Missing or invalid credentials
+- **403** — Token is `read_only`
+- **404** — Backup configuration not found
+- **409** — A backup, restore or repair of this config is active
+- **500** — Failed to import stored backups
 - **503** — Not in Node.js runtime
 
 ### `POST /api/backups/{id}/toggle` — Enable or disable a backup
@@ -2025,7 +2297,7 @@ curl -sS "$LB_URL/api/history/<id>/files/download?path=<path>1&path=<path>2" \
 
 ### `POST /api/history/{id}/restore` — Restore a backup run
 
-Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.
+Restores a path, Docker volume, database or Git run. Requires `confirm: true`. By default starts an async job and returns 202 `{ restoreId, status: "running" }`; pass `?wait=1` or `wait: true` to wait for the result. Changing the target path/database/volume/host requires `allowRetarget: true` and a `remote_exec` token. Database restores (Postgres/MySQL/MariaDB) accept `databaseTarget` `{ client?, container?, host?, port?, user?, password? }` for another target server or credentials (omitted fields use the run’s settings; leave `password` out to use the saved one; changing host/client/container/user is a retarget) and `createDatabase: true` to create the target database if missing after the whole dump passed verification (never dropped on failure; roles/grants are not in the dump). `includePaths` enables selective restore for path/volume runs. `retry: true` forgets a failed Bro recall first. `acceptChangedArtifact: true` uses a complete file that differs from the run’s record, which is normal after recovering an instance from an older copy of its data: when it was made and with which settings is unknown, and a file that fails its own checks is refused anyway.
 
 **Access:** `write` · **MCP:** `restore_history`
 
@@ -2044,6 +2316,8 @@ Restores a path, Docker volume, database or Git run. Requires `confirm: true`. B
 | `allowRetarget` | boolean | no |  |
 | `volumeName` | string | no |  |
 | `databaseName` | string | no |  |
+| `databaseTarget` | object | no |  |
+| `createDatabase` | boolean | no |  |
 | `targetPath` | string | no |  |
 | `targetServerId` | string \| null | no |  |
 | `includePaths` | string[] | no |  |
@@ -2261,7 +2535,7 @@ curl -sS -X POST "$LB_URL/api/servers/test" \
 
 **Responses**
 
-- **200** — Capability probe result plus `authType`
+- **200** — Capability probe result (`rsyncAvailable`, `scpAvailable`, `dockerAvailable`, `sqliteAvailable`, `restrictedShell`, `success`, `message`) plus `authType`
 - **400** — Missing required fields
 - **401** — Missing or invalid credentials
 - **403** — Token permissions or step-up refused the request
@@ -2522,7 +2796,7 @@ curl -sS "$LB_URL/api/servers/<id>/test" \
 
 **Responses**
 
-- **200** — Capability probe result plus `authType`
+- **200** — Capability probe result (`rsyncAvailable`, `scpAvailable`, `dockerAvailable`, `sqliteAvailable`, `restrictedShell`, `success`, `message`) plus `authType`
 - **401** — Missing or invalid credentials
 - **404** — Server not found
 - **500** — Probe failed or not in Node.js runtime
@@ -2548,7 +2822,7 @@ curl -sS -X POST "$LB_URL/api/servers/<id>/test" \
 
 **Responses**
 
-- **200** — Capability probe result plus `authType`
+- **200** — Capability probe result (`rsyncAvailable`, `scpAvailable`, `dockerAvailable`, `sqliteAvailable`, `restrictedShell`, `success`, `message`) plus `authType`
 - **401** — Missing or invalid credentials
 - **404** — Server not found
 - **500** — Probe failed or not in Node.js runtime
@@ -2557,9 +2831,15 @@ curl -sS -X POST "$LB_URL/api/servers/<id>/test" \
 
 ### `GET /api/docker/containers` — List Docker containers on this host
 
-Lists running containers from the local Docker socket.
+Lists running containers from the local Docker socket. With `volume`, also returns `volumeContainers`: running containers using that volume with their image and detected database engine (`postgres|mysql|mariadb|mongo|null`).
 
 **Access:** `read` · **MCP:** `list_docker_containers`
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `volume` | query | string | no | Volume name to list its running containers and database image kind |
 
 **Example**
 
@@ -2570,7 +2850,7 @@ curl -sS "$LB_URL/api/docker/containers" \
 
 **Responses**
 
-- **200** — `{ containers }`
+- **200** — `{ containers }` or, with `volume`, `{ containers, volumeContainers }`
 - **400** — Docker unavailable (`code` included)
 - **401** — Missing or invalid credentials
 - **500** — Not in Node.js runtime
@@ -2623,7 +2903,7 @@ curl -sS "$LB_URL/api/docker/volumes" \
 
 ### `GET /api/servers/{id}/docker/containers` — List Docker containers on a server
 
-Lists running containers on a configured SSH server.
+Lists running containers on a configured SSH server. With `volume`, also returns `volumeContainers`: running containers using that volume with their image and detected database engine (`postgres|mysql|mariadb|mongo|null`).
 
 **Access:** `read` · **MCP:** `list_docker_containers`
 
@@ -2632,6 +2912,7 @@ Lists running containers on a configured SSH server.
 | Name | In | Type | Required | Description |
 |------|----|------|----------|-------------|
 | `id` | path | string | yes | Server id |
+| `volume` | query | string | no | Volume name to list its running containers and database image kind |
 
 **Example**
 
@@ -2642,7 +2923,7 @@ curl -sS "$LB_URL/api/servers/<id>/docker/containers" \
 
 **Responses**
 
-- **200** — `{ containers }`
+- **200** — `{ containers }` or, with `volume`, `{ containers, volumeContainers }`
 - **400** — Docker unavailable or SSH error
 - **401** — Missing or invalid credentials
 - **404** — Server not found
@@ -2717,7 +2998,7 @@ curl -sS "$LB_URL/api/s3-profiles" \
 
 **Responses**
 
-- **200** — Array of `{ id, name, endpoint, region, bucket, accessKeyId, forcePathStyle, hasSecretAccessKey, createdAt, updatedAt }`
+- **200** — Array of `{ id, name, endpoint, region, bucket, accessKeyId, forcePathStyle, allowPrivateEndpoint, hasSecretAccessKey, createdAt, updatedAt }`
 - **401** — Missing or invalid credentials
 
 Example response (200):
@@ -2732,6 +3013,7 @@ Example response (200):
     "bucket": "backups",
     "accessKeyId": "mini…",
     "forcePathStyle": true,
+    "allowPrivateEndpoint": true,
     "hasSecretAccessKey": true
   }
 ]
@@ -2739,7 +3021,7 @@ Example response (200):
 
 ### `POST /api/s3-profiles` — Create an S3 profile
 
-Validates bucket/endpoint rules (private/loopback endpoints need `ALLOW_PRIVATE_S3_ENDPOINTS=true` on save/test) and stores the profile.
+Validates bucket/endpoint rules and stores the profile. Private (LAN) endpoints need `allowPrivateEndpoint: true` (with a `remote_exec` token for Bearer callers) or `ALLOW_PRIVATE_S3_ENDPOINTS=true`; loopback, link-local and metadata addresses stay refused with the checkbox alone.
 
 **Access:** `write` · **MCP:** `create_s3_profile`
 
@@ -2754,6 +3036,7 @@ Validates bucket/endpoint rules (private/loopback endpoints need `ALLOW_PRIVATE_
 | `accessKeyId` | string | yes |  |
 | `secretAccessKey` | string | yes |  |
 | `forcePathStyle` | boolean | no | default: `true` |
+| `allowPrivateEndpoint` | boolean | no | default: `false` |
 
 **Example**
 
@@ -2761,19 +3044,19 @@ Validates bucket/endpoint rules (private/loopback endpoints need `ALLOW_PRIVATE_
 curl -sS -X POST "$LB_URL/api/s3-profiles" \
   -H "Authorization: Bearer $LB_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"name":"minio","endpoint":"https://minio.lan","region":"us-east-1","bucket":"backups","accessKeyId":"minioadmin","secretAccessKey":"minioadmin-secret","forcePathStyle":true}'
+  -d '{"name":"minio","endpoint":"http://192.168.1.20:9000","region":"us-east-1","bucket":"backups","accessKeyId":"minioadmin","secretAccessKey":"minioadmin-secret","forcePathStyle":true,"allowPrivateEndpoint":true}'
 ```
 
 **Responses**
 
 - **201** — Redacted profile row
-- **400** — Validation error, invalid bucket/endpoint or loopback endpoint
+- **400** — Validation error, invalid bucket/endpoint or blocked address
 - **401** — Missing or invalid credentials
-- **403** — Token permissions or step-up refused the request
+- **403** — Bearer token without `remote_exec` tried to set `allowPrivateEndpoint`
 
 ### `POST /api/s3-profiles/test` — Test S3 credentials without saving
 
-Ad-hoc probe with caller-supplied endpoint/credentials. Denied for `read_only` tokens.
+Ad-hoc probe with caller-supplied endpoint/credentials. Denied for `read_only` tokens; `allowPrivateEndpoint: true` needs `remote_exec` for Bearer callers.
 
 **Access:** `write` · **MCP:** none — Ad-hoc probe with caller-supplied target/credentials; save the stored resource and test it by id instead (test_s3_profile).
 
@@ -2788,6 +3071,7 @@ Ad-hoc probe with caller-supplied endpoint/credentials. Denied for `read_only` t
 | `accessKeyId` | string | yes |  |
 | `secretAccessKey` | string | yes |  |
 | `forcePathStyle` | boolean | no | default: `true` |
+| `allowPrivateEndpoint` | boolean | no | default: `false` |
 
 **Example**
 
@@ -2803,7 +3087,7 @@ curl -sS -X POST "$LB_URL/api/s3-profiles/test" \
 - **200** — `{ success: true, message: "S3 connection OK" }`
 - **400** — Validation error or connection failed
 - **401** — Missing or invalid credentials
-- **403** — Token permissions or step-up refused the request
+- **403** — Bearer token without `remote_exec` tried to enable `allowPrivateEndpoint`
 
 ### `GET /api/s3-profiles/{id}` — Get an S3 profile
 
@@ -2832,7 +3116,7 @@ curl -sS "$LB_URL/api/s3-profiles/<id>" \
 
 ### `PUT /api/s3-profiles/{id}` — Update an S3 profile (partial merge)
 
-Partial update: omitted keys keep the stored value; an omitted or blank `secretAccessKey` keeps the stored secret. Invalidates cached S3 clients.
+Partial update: omitted keys keep the stored value; an omitted or blank `secretAccessKey` keeps the stored secret. Setting `allowPrivateEndpoint: true` on a public profile needs a `remote_exec` Bearer token. Invalidates cached S3 clients.
 
 **Access:** `write` · **MCP:** `update_s3_profile`
 
@@ -2853,6 +3137,7 @@ Partial update: omitted keys keep the stored value; an omitted or blank `secretA
 | `accessKeyId` | string | no |  |
 | `secretAccessKey` | string | no |  |
 | `forcePathStyle` | boolean | no |  |
+| `allowPrivateEndpoint` | boolean | no |  |
 
 **Example**
 
@@ -2868,7 +3153,7 @@ curl -sS -X PUT "$LB_URL/api/s3-profiles/<id>" \
 - **200** — Updated redacted profile row
 - **400** — Validation error or invalid bucket/endpoint
 - **401** — Missing or invalid credentials
-- **403** — Token permissions or step-up refused the request
+- **403** — Bearer token without `remote_exec` tried to enable `allowPrivateEndpoint`
 - **404** — S3 profile not found
 
 ### `DELETE /api/s3-profiles/{id}` — Delete an S3 profile
@@ -3701,7 +3986,7 @@ curl -sS "$LB_URL/api/settings" \
 
 ### `POST /api/settings` — Write one setting or a batch
 
-Writes `{ key, value }` (201 when new, 200 when updated) or `{ settings: { key: value, … } }` atomically. Validates known keys (timezone, retention, verify intervals, webhook URLs/methods, concurrency, retries). Auth/secret keys are refused with 403. Changing the timezone restarts the scheduler.
+Writes `{ key, value }` (201 when new, 200 when updated) or `{ settings: { key: value, … } }` atomically. Validates known keys (timezone, retention, verify intervals, webhook URLs/methods, public URL/instance name, warning alerts, concurrency, retries). Auth/secret keys are refused with 403. Changing the timezone restarts the scheduler.
 
 **Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
 
@@ -3766,6 +4051,225 @@ curl -sS -X DELETE "$LB_URL/api/settings?key=<key>" \
 - **401** — Missing or invalid credentials
 - **403** — Sensitive auth key or `read_only` token
 - **500** — Failed to delete setting
+
+### `GET /api/settings/channels` — List extra notification channels
+
+Webhook and email (SMTP) channels beyond the main webhook. Email passwords are never returned (`hasPassword` instead). Allowed for `read_only` tokens.
+
+**Access:** `read` · **MCP:** `get_notification_channels`
+
+**Example**
+
+```bash
+curl -sS "$LB_URL/api/settings/channels" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — Array of channels with parsed `config`, `events`, `enabled`, `hasPassword`, `lastError` and `lastSentAt`
+- **401** — Missing or invalid credentials
+- **500** — Failed to list notification channels
+
+### `POST /api/settings/channels` — Create a notification channel
+
+Creates a webhook or email channel. Webhook URLs, headers and bodies support tags; email needs SMTP host, port, TLS mode, from and to (optional user/password). `events` defaults to every failure event (warning is opt-in).
+
+**Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
+
+**Body** (required, `application/json`)
+
+**Option 1: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `type` | string | yes |  |
+| `name` | string | yes | max 80 chars |
+| `enabled` | boolean | no |  |
+| `config` | object | yes |  |
+| `events` | string[] | no |  |
+
+
+**Option 2: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `type` | string | yes |  |
+| `name` | string | yes | max 80 chars |
+| `enabled` | boolean | no |  |
+| `config` | object | yes |  |
+| `events` | string[] | no |  |
+
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/settings/channels" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Ops email","type":"email","enabled":true,"config":{"host":"smtp.example.com","port":587,"tls":"starttls","from":"backup@example.com","to":["ops@example.com"]},"events":["backup.failed","restore.failed"]}'
+```
+
+**Responses**
+
+- **201** — Created channel (email password redacted)
+- **400** — Validation error
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **500** — Failed to create notification channel
+
+### `POST /api/settings/channels/test` — Send a test for a channel config
+
+Sends a sample `backup.failed` message with the given type/config (optionally passing `id` to reuse a stored channel and its saved email password). Failures return the real reason (HTTP status, DNS, TLS, timeout, SMTP reply) with secrets scrubbed.
+
+**Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `id` | string | no |  |
+| `type` | string | yes | enum: `webhook`, `email` |
+| `config` | object | yes |  |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/settings/channels/test" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"type":"webhook","config":{}}'
+```
+
+**Responses**
+
+- **200** — `{ success: true, message: "Test notification sent" }`
+- **400** — Validation error
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **500** — Failed to send test notification
+- **502** — Delivery failed; `error` holds the scrubbed reason
+
+### `GET /api/settings/channels/{id}` — Get a notification channel
+
+One channel with its parsed config and events; the email password is never returned.
+
+**Access:** `read` · **MCP:** none — Channels are returned redacted by get_notification_channels; there is no single-channel MCP tool.
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Notification channel id |
+
+**Example**
+
+```bash
+curl -sS "$LB_URL/api/settings/channels/<id>" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — Channel view (email password redacted)
+- **401** — Missing or invalid credentials
+- **404** — Notification channel not found
+- **500** — Failed to fetch notification channel
+
+### `PUT /api/settings/channels/{id}` — Update a notification channel
+
+Partial merge: omitted keys keep the stored value, `null` clears. For email, a blank/omitted password keeps the stored one; `null` clears it. Type cannot change.
+
+**Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Notification channel id |
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `name` | string | no | max 80 chars |
+| `enabled` | boolean | no |  |
+| `config` | object | no |  |
+| `events` | string[] | no |  |
+
+**Example**
+
+```bash
+curl -sS -X PUT "$LB_URL/api/settings/channels/<id>" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+**Responses**
+
+- **200** — Updated channel (email password redacted)
+- **400** — Validation error
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **404** — Notification channel not found
+- **500** — Failed to update notification channel
+
+### `DELETE /api/settings/channels/{id}` — Delete a notification channel
+
+Removes the channel and any undelivered outbox rows are dropped on the next resend pass.
+
+**Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Notification channel id |
+
+**Example**
+
+```bash
+curl -sS -X DELETE "$LB_URL/api/settings/channels/<id>" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — `{ success: true }`
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **404** — Notification channel not found
+- **500** — Failed to delete notification channel
+
+### `POST /api/settings/channels/{id}/test` — Send a test for a saved channel
+
+Sends a sample `backup.failed` message through the stored channel and records `lastError`/`lastSentAt`. Failures return the real scrubbed reason.
+
+**Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Notification channel id |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/settings/channels/<id>/test" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — `{ success: true, message: "Test notification sent" }`
+- **400** — Channel configuration is invalid
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **404** — Notification channel not found
+- **500** — Failed to send test notification
+- **502** — Delivery failed; `error` holds the scrubbed reason
 
 ### `GET /api/settings/export` — Export non-secret configuration
 

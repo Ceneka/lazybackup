@@ -108,7 +108,10 @@ Read the full [hardening checklist](./SECURITY.md#hardening-checklist) before pu
 [Install & upgrade](./docs/install.md) ·
 [Usage](./docs/usage.md) ·
 [Configuration](./docs/configuration.md) ·
+[Operations](./docs/operations.md) ·
+[Troubleshooting](./docs/troubleshooting.md) ·
 [Security](./SECURITY.md) ·
+[S3-compatible storage](./docs/s3.md) ·
 [Docker volumes](./docs/docker-volumes.md) ·
 [Deduplicated storage](./docs/dedup.md) ·
 [Dedup trust model](./docs/dedup-trust.md) ·

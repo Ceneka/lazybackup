@@ -11,7 +11,7 @@ import {
   webauthnStepUpVerifySchema,
 } from '@/lib/auth/schemas'
 import { encryptionPostSchema } from '@/lib/crypto/schemas'
-import { recoveryPostSchema } from '@/lib/recovery/schemas'
+import { recoveryPostSchema, recoveryUploadQuerySchema } from '@/lib/recovery/schemas'
 
 const AUTH_BROWSER_ONLY =
   'Browser session only: sign-in, passkeys and first-run setup are interactive and need the session cookie; MCP authenticates with its own API token.'
@@ -28,7 +28,7 @@ export const authOperations: ApiOperation[] = [
     responses: {
       200: {
         description:
-          '{ authEnabled, authSetupCompleted, authenticated, hasPassword, hasPasskeys, passkeyCount }',
+          '{ authEnabled, authSetupCompleted, authenticated, hasPassword, hasPasskeys, passkeyCount, recoveryAvailable }',
         example: {
           authEnabled: true,
           authSetupCompleted: true,
@@ -36,6 +36,7 @@ export const authOperations: ApiOperation[] = [
           hasPassword: true,
           hasPasskeys: true,
           passkeyCount: 1,
+          recoveryAvailable: false,
         },
       },
     },
@@ -383,12 +384,12 @@ export const authOperations: ApiOperation[] = [
     tag: 'Recovery',
     summary: 'Recovery state',
     description:
-      'Browser session only. Shows whether this is a fresh instance, the paired friend, inventory candidates and any staged restore.',
+      'Browser session only. Shows whether this is a fresh instance, the paired friend, inventory candidates, any running/ready archive transfer (upload, S3, SSH or friend, with progress) and any staged restore.',
     access: 'session',
     responses: {
       200: {
         description:
-          '`{ fresh, hasBackupConfigs, peer, inventory, candidates, fetchJob, staged }` (`Cache-Control: no-store`)',
+          '`{ fresh, hasBackupConfigs, peer, inventory, candidates, fetchJob, staged }` (`Cache-Control: no-store`); `fetchJob` includes `source`, `status` (`requesting|waiting|downloading|ready|failed`), `bytesDownloaded`, `totalBytes`, `encrypted` and `friendStatus`',
       },
       400: { description: 'Recovery error' },
       401: { description: 'Session required' },
@@ -401,13 +402,46 @@ export const authOperations: ApiOperation[] = [
     tag: 'Recovery',
     summary: 'Run a recovery action',
     description:
-      'Browser session only. Discriminated by `action`: import a recovery kit, request the friend inventory, fetch an instance archive, or stage it for the next restart.',
+      'Browser session only. Discriminated by `action`: import a recovery kit, request the friend inventory, fetch an instance archive from the friend, list archives in S3/SSH storage (`listS3`, `listSsh` with connection fields typed in memory and never saved), start a background download (`downloadS3`, `downloadSsh`), cancel the active transfer (`cancel`), discard a ready/failed archive (`discard`) or stage the ready archive for the next restart (`stage`; passphrase is required only for `.age` archives). Archive actions need a fresh install (no backup configs, at most one friend).',
     access: 'session',
     body: recoveryPostSchema,
     responses: {
-      200: { description: 'Action result (no-store)' },
+      200: {
+        description:
+          'Action result (no-store): `{ imported }`, `{ requested }`, `{ job }`, `{ candidates }`, `{ cancelled }`, `{ discarded }` or `{ staged }`',
+      },
       400: { description: 'Validation error or recovery error' },
       401: { description: 'Session required' },
+      409: { description: 'Not a fresh install, or another transfer/stage is not available' },
+    },
+    mcp: { none: 'Disaster recovery is a browser-session flow (`/recover`).' },
+  },
+  {
+    method: 'POST',
+    path: '/api/recovery/upload',
+    tag: 'Recovery',
+    summary: 'Upload an instance archive',
+    description:
+      'Browser session only (excluded from the auth middleware so large bodies stream). Raw archive body in `POST ?name=<file>.tar.gz[.age]`, `Content-Type: application/octet-stream`, same-origin. Streams to the recovery temp dir after a free-space check, never buffered; creates the ready recovery job. Needs a fresh install. Refuses files that are not `.tar.gz` or `.tar.gz.age`.',
+    access: 'session',
+    query: {
+      name: {
+        description: 'Archive file name (must end in `.tar.gz` or `.tar.gz.age`)',
+        schema: recoveryUploadQuerySchema.shape.name,
+        required: true,
+      },
+    },
+    bodyContentType: 'application/octet-stream',
+    bodyRequired: true,
+    responses: {
+      200: { description: '`{ job }` (the ready archive; no-store)' },
+      400: { description: 'Invalid name or empty/incomplete upload' },
+      401: { description: 'Session required' },
+      403: { description: 'Cross-site request blocked' },
+      409: { description: 'Not a fresh install, or another transfer is running' },
+      413: { description: 'Archive larger than announced' },
+      415: { description: 'Content-Type must be application/octet-stream' },
+      507: { description: 'Not enough free disk space on this host' },
     },
     mcp: { none: 'Disaster recovery is a browser-session flow (`/recover`).' },
   },
