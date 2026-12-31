@@ -9,7 +9,9 @@ services:
     container_name: lazybackup
     restart: unless-stopped
     ports:
-      - "${PORT:-3000}:3000"
+      # Loopback only by default (fresh instance has no password). After setting
+      # a password, set BIND_ADDRESS=0.0.0.0 to reach it from your LAN.
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-3000}:3000"
     environment:
       DATABASE_URL: file:/app/data/data.db
       BACKUP_STORAGE_PATH: /backups
@@ -21,7 +23,8 @@ services:
       - lazybackup_data:/app/data
       - "${BACKUP_STORAGE_PATH:-./backups}:/backups"
       - "${BACKUP_STORAGE_PATH:-./backups}:/app/backups"
-      - "${SSH_KEYS_PATH:-~/.ssh}:/root/.ssh:ro"
+      # Dedicated SSH key folder, read-only. Set SSH_KEYS_PATH=~/.ssh to reuse the old mount.
+      - "${SSH_KEYS_PATH:-./lazybackup-ssh}:/root/.ssh:ro"
       # Optional Docker socket for volumes / docker exec dumps on this host.
       # The image includes the Docker CLI. Root-equivalent control of the host:
       # only on a password-protected instance not exposed to the internet, or

@@ -1,15 +1,113 @@
 # Using LazyBackup
 
-1. **Optional password** — On first visit, set an app password or skip. Skipping leaves the dashboard and API open to anyone who can reach the address (the app warns before you skip); set or change it later under Settings → Sign-in & access. Passkeys also live there — the **first** passkey needs an existing password (or passkey) lock, then the password can be removed.
-2. **Add a server** — Connections → Servers → add host, user, and SSH credentials. Use **Test connection** to verify rsync (and Docker) availability. Prefer an SSH key for any server you will back up from or to.
-3. **(Optional) S3 profile** — Connections → S3 → endpoint, bucket, and keys (path-style for MinIO/R2/B2 as needed).
-4. **(Optional) Git repository** — Connections → Git → remote URL and an SSH key from Settings for private remotes. Backups clone a bare mirror on this host and store `.tar.gz` at the destination.
-5. **Create a backup** — Backups → pick **From** and **To** (local, server, S3, Bro peer; Git as source), then **filesystem path**, **Docker volume**, **database**, **Git repository**, or **LazyBackup instance**. Default dest is `/backups/<server>/<name>` on this host when To is local (Git sources suggest `/backups/git/<repo>`). Optionally add **pre-backup**, **post-backup** and **on-failure** commands: they run on the same host (this one or the source server, skipped for S3/Git/instance sources) and receive `LB_BACKUP_ID`, `LB_BACKUP_NAME`, `LB_HISTORY_ID`, `LB_STATUS`, `LB_ARTIFACT` and `LB_ERROR`. A failing pre-backup command aborts before transfer; a failing post-backup command is logged but the run stays successful; on-failure commands run when a run fails or hits its time limit, and on a user cancel only when the run had already started its pre-backup commands (`LB_STATUS=cancelled`, so a service stopped there is started again); they never change the result. Versioning is on by default for new backups (keep the last 7 copies, or smart daily/weekly/monthly retention); turning it off means each run replaces the last one, leaving only one restore point. Older backups without versioning can be mirrored with **Remove files at destination that were deleted at source** (`rsync --delete`, no effect with versioning). Age-based file retention is mutually exclusive with versioning. **Deduplicate storage** (local, SSH, S3 and Bro Space destinations; not LazyBackup instance backups) stores only changed content-defined chunks between runs; it is ticked by default for new backups except folders to a local or SSH destination, which keep the browsable hard-linked mirror (ticking it turns a folder backup into a single `.tar.gz` archive). Folder backups from this host or an SSH source with dedup are incremental at the source: only changed files are fetched and streamed as tar members (SSH sources need GNU find and GNU tar, otherwise the log reports the fallback to a full transfer); see [Deduplicated storage](./dedup.md). For plain path backups between local and SSH servers without dedup or encryption, **Keep ACLs, extended attributes, hard links and sparse files** adds rsync `-H -A -X -S --numeric-ids` (hard links, ACLs, xattrs, sparse files, numeric ids); it is rejected for S3/Bro, non-path backups, dedup/encryption and linked copies inherit it from their parent, and a run fails instead of degrading if rsync on either end lacks ACL/xattr support (Validate checks this; preserving owners/ACLs may need root on the destination). Database notes: an empty database (no tables, views, routines, triggers or events) fails the run without touching the destination when an earlier successful run of the same database had tables, unless **Allow empty database** is on; the first empty run only warns. PostgreSQL dumps use `--no-owner --no-acl` and do not include roles or cluster globals; MySQL/MariaDB dumps include scheduled events only when the user can run `SHOW EVENTS` (EVENT privilege), otherwise the log has a `WARNING` with the `GRANT EVENT` needed. **Preview** next to the retention controls (and on the backup page) lists the destination and shows what the policy would keep or delete — with the rule behind each kept version — before you save or run it. For a 3-2-1 copy, open the saved backup and use **Add copy** to re-land each successful run to a second destination (copies have no source and run no commands).
-6. **Timezone** — Settings → General → choose the timezone used for cron schedules and “next run” times. Optional **Run missed backups after startup** replays each backup that missed a scheduled time while the host was down — once per config, through the global run queue (off by default). The same page sets **Run at most N backups at once** (default 3 scheduled runs; *Run now* is never queued but takes a slot) and **Retry failed scheduled runs** (0–3 automatic retries after 5/15/45 min; cancelled, disabled and configuration-error runs are not retried). While a retry is pending, History shows a **Retrying at HH:MM** warning and the failure webhook is deferred until retries are exhausted or the failure is non-retryable; a successful retry marks the earlier failed run **Recovered by retry** without alerting. Pending retries survive a restart: future retries re-arm their timer, overdue/pending ones retry shortly after boot through the same queue with a small stagger, and failures older than 24 hours are resolved as exhausted with one alert instead of being retried.
-7. **Encryption (optional)** — Settings → Encryption → generate an age key (export and acknowledge a copy), optionally add recovery recipients, then enable “Encrypt before storing” on a backup (or use a Bro destination). Create new keys instead of overwriting; old keys stay for decrypt, and a key that stored runs still need can only be deleted after a second confirmation that lists those backups. Spaces around a passphrase are ignored.
-8. **Backup this instance** — Settings → Encryption → “Backup LazyBackup data”, or New Backup → local source → LazyBackup instance data. The archive holds SQLite, the age vault and **DB-stored** SSH key rows; key files referenced by path are not copied. A passphrase is required when saving a non-local destination (server, S3, Bro) or a local destination outside `BACKUP_STORAGE_PATH`. A copy on this host dies with this machine: prefer S3 or another server, and keep the passphrase somewhere else. Download the archive from History to store a copy outside this instance: to rebuild by hand, follow [Restore an instance by hand](./install.md#restore-an-instance-by-hand). Or, if a Bro Space friend stores the instance backup, save the `lbrk1.` **recovery kit** from Settings → Bro Space and use `/recover` on a fresh install (step 13). The kit needs a locked instance (app password or passkey) and fresh step-up, and is a secret: keep it with the archive passphrase.
-9. **Passkeys (optional)** — Settings → Sign-in & access → Passkeys to register; use “Sign in with passkey” on `/login`.
-10. **Bro Space (optional)** — Settings → Bro Space → save your address, create an invite, and send it to your friend. They install **[LazyBro](../bro/)** and paste the invite (or Accept below if they also run LazyBackup).
-11. **Run or schedule** — Trigger a manual run or rely on the cron schedule. View results, logs, and storage under History and each backup’s detail page. A run can be stopped with **Cancel run** (History or the backup page); optionally set a **run time limit** per backup so a hung transfer fails instead of running forever. For deduplicated backups, the backup page's **Verify** dialog runs quick/deep checks in the background and offers **Repair** when damage is found; scheduled checks live under Settings → Data & maintenance (quick every 7 days by default, deep off by default).
-12. **Restore** — On a successful **path**, volume, database, or Git backup in History, restore back to the source (local path, SSH path, S3 prefix, named volume, DB, or a directory for the Git mirror), or onto a different host (History server picker). Path restores default to a fresh `<sourcePath>-restore-<timestamp>` copy; restoring in place overwrites the original and requires ticking a confirmation that names the target (database, volume and Git restores always require it). Artifacts on S3, Bro, or an SSH destination (key auth) are pulled onto this host first. Password-only SSH destinations cannot pull for restore. Download the artifact from History without restoring in place. Deduplicated backups restore and download as the original archive automatically (an encrypted download is still `.age`). Every attempt is recorded — see **Restores from this run** on the run page (time, target, result, log). Restores run as background jobs: the dialog follows the live log and current phase, can cancel the restore (the log notes if the target may be partially modified), and History shows the live backup/restore log while it runs; Status tracks restore proof per backup and warns when none of the enabled backups was restored or restore-tested in the last 90 days. For an automated check, enable a **Restore test** interval on a backup (or click **Restore test** on its page): it loads the latest run into a throwaway target (a temporary Docker database container, temp directory or temporary SQLite file) and reports a plain summary without touching the real data; see [Features](./features.md#restore-tests). Path restores whose run snapshot enabled metadata preservation keep hard links, ACLs and xattrs. For path and Docker volume runs, **Browse files** on the run page lets you inspect folders, search, download individual files or a tar.gz selection (always plaintext), and restore only selected files/folders with **Restore selected…** — see [Browse files and selective restore](./selective-restore.md). A failed restore job sends the failure webhook `restore.failed` (with the restore id and target), except user cancels, pending Bro recalls/waiting, and synchronous validation errors; restores left running by a crash are marked failed on startup and notify once.
-13. **Recover from a friend (fresh install only)** — On a new LazyBackup with no friends and no backup configs, open `/recover`, paste the `lbrk1.` recovery kit saved for one Bro Space friend, and wait for the friend's LazyBro inventory (their app must be running and this instance reachable at the same address as before). Pick an instance archive (`lazybackup-instance-<timestamp>.tar.gz.age`), **Fetch** it (recall can wait up to 24 h while the friend is offline), then enter the archive passphrase. LazyBackup decrypts and validates the archive and stages only `data.db` (plus any WAL/SHM sidecars) next to the live database; nothing changes until you restart, when the staged database replaces the old one and the previous files are kept as `data.db.pre-restore-<timestamp>*`. Log in with the old app password and check backups/friends; schedules stay paused until you press **Resume schedules**. This only works on a fresh install with a friend's stored instance archive, the passphrase, and a reachable friend; key files referenced by path are still not included.
+The short path from a fresh install to a backup you have restored and alerts
+that reach you. Every option is listed in the [feature reference](./features.md).
+
+## 1. First backup
+
+1. **Set a password.** On first visit, set an app password or skip. Skipping
+   leaves the dashboard and API open to anyone who can reach the address (the
+   app warns before you skip, and warns when the page was opened from another
+   device). Change it later under **Settings → Sign-in & access**; passkeys are
+   there too (the first passkey needs a locked instance).
+2. **Choose your timezone.** **Settings → General** → Timezone. Schedules, next
+   run times and version folder names use UTC until you set it; see
+   [Timezone](./troubleshooting.md#timezone-is-utc-by-default).
+3. **Add connections** (only the ones you need):
+   - **Connections → Servers**: host, user and SSH key. Use **Test connection**
+     to check rsync (and Docker). A server used in a transfer needs key auth;
+     password-only servers can switch with **Switch to SSH key**.
+   - **Connections → S3**: endpoint, region, bucket and keys — see
+     [S3-compatible storage](./s3.md).
+   - **Connections → Git**: remote URL and an SSH key for private remotes.
+4. **Create a backup** under **Backups → New**. Pick **From** and **To** (this
+   host, a server, S3 or a Bro Space friend; Git as source), then what to back
+   up: a folder, Docker volume, database, Git repository or LazyBackup itself.
+   The default local destination is `/backups/<server>/<name>`. Set a cron
+   schedule (or leave the default) and adjust what you need:
+   - **Versions** are on by default for new backups (keep the newest 7); switch
+     to count or daily/weekly/monthly retention, or turn them off (one restore
+     point, replaced each run). **Preview** shows what would be kept or deleted.
+     Excludes follow rsync's rules; **Only some folders** narrows folder backups.
+   - **Deduplicated storage** is on by default for new backups except plain
+     folders to local or SSH destinations, which stay browsable hard-linked
+     copies. Dedup stores only new content-defined chunks; see
+     [Deduplicated storage](./dedup.md).
+   - **Encryption** needs an age key first (**Settings → Encryption → Create new
+     key**, export and store the private key offline). Bro Space always encrypts.
+   - Optional **pre-backup**, **post-backup** and **on-failure** commands run on
+     the source host and receive `LB_BACKUP_ID`, `LB_BACKUP_NAME`,
+     `LB_HISTORY_ID`, `LB_STATUS`, `LB_ARTIFACT` and `LB_ERROR`.
+5. **Run it** with **Run now** (or wait for the schedule), then open **History**
+   to see the result. The run page has the full log, warnings and any errors;
+   **Cancel run** stops a running job. **Validate** on the backup page checks
+   connections and paths without transferring data.
+
+If the run fails, see [A run failed](./troubleshooting.md#a-run-failed).
+
+## 2. Restore test
+
+A backup you have not restored is only a hope. Prove it:
+
+1. **Automated restore test.** On the backup page click **Restore test** (or set
+   a **Restore test** interval under the backup's schedule, 1–365 days). It
+   restores the latest successful run into a throwaway target — a disposable
+   Docker database container, temporary directory, or temporary SQLite file —
+   and checks it loads. It never touches the real data. Results are shown in
+   History, on the backup page and on **Status**; a failing streak sends the
+   failure webhook. Database/volume tests need Docker and temp space on the
+   chosen host; Bro Space destinations cannot run restore tests.
+2. **Restore by hand.** Open a successful run in **History** and click
+   **Restore path / Restore DB / Restore volume / Restore Git**. Choose the
+   original target or another host, and restore in place or to a fresh copy.
+   Path restores default to a new `<sourcePath>-restore-<timestamp>` folder;
+   in-place restores (and database, volume and Git restores) require confirming
+   the target. Artifacts on S3, Bro Space or an SSH destination with key auth are
+   pulled here first; password-only SSH destinations cannot pull. Every attempt
+   is recorded on the run page under **Restores from this run**, with a live log
+   and **Cancel restore**.
+3. **Browse files.** For path and Docker volume runs, **Browse files** lets you
+   inspect folders, search, download single files or a `.tar.gz`, and restore
+   only selected files/folders — see
+   [Browse files and selective restore](./selective-restore.md).
+4. **Verify deduplicated storage.** For deduplicated backups, **Verify** on the
+   backup page runs a quick or deep check; scheduled checks live under
+   **Settings → Data & maintenance**. **Repair** salvages healthy chunks after
+   damage. See [Deduplicated storage](./dedup.md).
+5. **Back up LazyBackup itself.** Create a backup with the source type
+   **LazyBackup instance** (SQLite, age vault and SSH key rows; passphrase
+   required for non-local destinations). Keep the passphrase elsewhere. Recover
+   it by hand with [Restore an instance by hand](./install.md#restore-an-instance-by-hand),
+   or from a Bro Space friend's copy with a `lbrk1.` recovery kit and `/recover`
+   on a fresh install.
+
+## 3. Alerts
+
+1. **Failure webhook.** Under **Settings → Notifications**, set a webhook URL and
+   choose a preset (Discord, Telegram, Gotify, Uptime Kuma, ntfy, Slack) or write
+   your own body with `{{tags}}` such as `{{event}}`, `{{backupName}}` and
+   `{{errorMessage}}`. Use **Send test notification**. It also sends
+   `backup.overdue`, `backup.verify_failed`, `backup.restore_test_failed`,
+   `restore.failed` and `instance.startup_failed`; undelivered alerts are retried
+   for up to 3 days. Details: [Notifications](./notifications.md).
+2. **Success ping** (optional). Add a Healthchecks.io / Uptime Kuma ping URL so
+   you hear when backups stop succeeding as well as when they fail. Bro Space
+   pings are sent only after the friend confirms delivery.
+3. **Overdue alerts** (on by default). A schedule that silently stops running
+   alerts once per overdue stretch; a stuck run is reported too and is not
+   killed. Set a **run time limit** on a backup if a hung transfer should fail
+   and alert by itself.
+4. **Scheduled retries.** Failed scheduled runs retry after 5, 15 and 45 minutes
+   (0–3 retries, default 1) before the failure webhook fires; a later success
+   marks the failed attempt **Recovered by retry**. Set the count under
+   **Settings → General**.
+5. **Check Status.** The **Status** page lists what is unprotected or untested
+   (failed runs, missing restore proof, single restore point, missing alert
+   channel, key export, disk space, dedup checks and updates).
+
+## More
+
+- [Features](./features.md) · [Deduplicated storage](./dedup.md) ·
+  [Bro Space](./bro-space.md) · [MCP and API tokens](./mcp.md) ·
+  [Configuration](./configuration.md) · [Operations](./operations.md) ·
+  [Troubleshooting](./troubleshooting.md)

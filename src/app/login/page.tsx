@@ -164,6 +164,17 @@ function LoginForm() {
             <AlertDescription>{formError}</AlertDescription>
           </Alert>
         ) : null}
+
+        <p className="text-center text-sm text-muted-foreground">
+          <a
+            href="https://github.com/Ceneka/lazybackup/blob/main/docs/troubleshooting.md#lost-password"
+            target="_blank"
+            rel="noreferrer"
+            className="underline underline-offset-4"
+          >
+            Forgot password?
+          </a>
+        </p>
       </div>
     </div>
   )

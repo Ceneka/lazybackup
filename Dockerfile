@@ -94,6 +94,8 @@ RUN apk add --no-cache openssh-client rsync curl git sqlite docker-cli
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/public ./public
+# Lost app password: docker exec -it lazybackup bun reset-password.js
+COPY scripts/reset-password.js ./reset-password.js
 # Overlay completes under-traced native/DB packages without replacing
 # the slim Next standalone tree.
 COPY --from=prod-dependencies /app/node_modules ./node_modules

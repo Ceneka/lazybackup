@@ -449,8 +449,20 @@ export default function HistoryDetailPage() {
                     Copy
                   </Button>
                 </div>
-                <AlertDescription className="block max-h-64 min-w-0 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">
-                  {query.data.errorMessage}
+                <AlertDescription className="block min-w-0">
+                  <span className="block max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">
+                    {query.data.errorMessage}
+                  </span>
+                  <p className="mt-2 text-xs">
+                    <a
+                      href="https://github.com/Ceneka/lazybackup/blob/main/docs/troubleshooting.md#a-run-failed"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline underline-offset-4"
+                    >
+                      Help with failed runs
+                    </a>
+                  </p>
                 </AlertDescription>
               </Alert>
             ) : null}

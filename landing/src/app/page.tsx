@@ -52,7 +52,7 @@ const envVars = [
   { name: "DATABASE_URL", default: "file:./data.db" },
   { name: "PORT", default: "3000" },
   { name: "BACKUP_STORAGE_PATH", default: "./backups" },
-  { name: "SSH_KEYS_PATH", default: "~/.ssh" },
+  { name: "SSH_KEYS_PATH", default: "./lazybackup-ssh" },
   { name: "AUTH_SECRET", default: "(auto in settings)" },
   { name: "AUTH_COOKIE_SECURE", default: "unset (false)" },
 ] as const;

@@ -3,9 +3,10 @@
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DATABASE_URL` | `file:./data.db` | SQLite database location (`file:/app/data/data.db` in Docker). Runs in WAL mode: keep `data.db` with any `-wal`/`-shm`. Pre-upgrade snapshots (`data.db.pre-<version>-<timestamp>.db`, newest 3) are written next to it. |
+| `BIND_ADDRESS` | `127.0.0.1` | Host address the Docker Compose web port binds to. Loopback only by default (a fresh instance has no password); set `0.0.0.0` after setting a password to reach it from your LAN, or your LAN IP. Old compose files published on all interfaces: set `BIND_ADDRESS=0.0.0.0` to keep that access. |
 | `PORT` | `3000` | HTTP port (Compose interpolation) |
 | `BACKUP_STORAGE_PATH` | `./backups` | Host directory for backup files (Compose mounts this at `/backups` and `/app/backups`) |
-| `SSH_KEYS_PATH` | `~/.ssh` | System SSH keys (Docker mount, read-only) |
+| `SSH_KEYS_PATH` | `./lazybackup-ssh` | Host SSH key directory (Docker Compose mounts it read-only at `/root/.ssh`; starts empty). Old compose files mounted `~/.ssh`: set `SSH_KEYS_PATH=~/.ssh` to keep that mount. |
 | `AUTH_SECRET` | (auto in settings) | HMAC secret for session cookies; auto-generated in SQLite if unset |
 | `AUTH_COOKIE_SECURE` | unset (`false`) | Set `true` only behind HTTPS; Secure cookies are dropped on plain HTTP |
 | `ENABLE_HSTS` | unset (`false`) | Set `true` only when every request is HTTPS; prefer HSTS on the reverse proxy. Leave unset for HTTP/LAN. |

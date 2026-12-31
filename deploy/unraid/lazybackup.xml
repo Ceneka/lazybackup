@@ -15,7 +15,7 @@ Where to: this server, other servers over SSH, S3-compatible storage (MinIO, R2,
 
 It includes scheduled restore tests, browsing a backup to restore single files, deduplication, versions with daily / weekly / monthly retention, age encryption, linked copies for 3-2-1 backups, and alerts through webhooks (Discord, Telegram, ntfy, Slack, Uptime Kuma). It has no telemetry.
 
-First steps: open the WebUI, set an app password and choose your timezone in Settings (schedules use UTC until you do), then create a backup with "This host" as the source and a folder under /source, for example /source/nextcloud. Exclude the lazybackup folder if you back up all of appdata: LazyBackup has its own instance backup for that.
+First steps: the WebUI is reachable from your network before it has a password, so open it and set an app password first (Settings → Sign-in &amp; access), then choose your timezone in Settings → General (schedules use UTC until you do) and create a backup with "This host" as the source and a folder under /source, for example /source/nextcloud. Exclude the lazybackup folder if you back up all of appdata: LazyBackup has its own instance backup for that.
 
 Files of a running database can be copied half-written. Use a database backup for those, or stop the container first.</Overview>
   <Category>Backup: Tools:Utilities</Category>
