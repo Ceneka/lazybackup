@@ -55,14 +55,20 @@ export function suggestedRestoreTargetPath(
   return `${trimmed}-restore-${stamp}`;
 }
 
-/** Suggested new-database target: `<name>_restore_<YYYYMMDD>`. */
+/** PostgreSQL truncates identifiers at 63 bytes; keep MySQL's 64 valid too. */
+export const MAX_RESTORE_DATABASE_NAME_LENGTH = 63;
+
+/** Suggested new-database target: `<name>_restore_<YYYYMMDD>`, within the engine limit. */
 export function suggestedRestoreDatabaseName(
   name: string,
   now: Date
 ): string {
   const trimmed = (name || '').trim();
   const stamp = format(now, 'yyyyMMdd');
-  return trimmed ? `${trimmed}_restore_${stamp}` : `restore_${stamp}`;
+  if (!trimmed) return `restore_${stamp}`;
+  const suffix = `_restore_${stamp}`;
+  const maxBase = Math.max(1, MAX_RESTORE_DATABASE_NAME_LENGTH - suffix.length);
+  return `${trimmed.slice(0, maxBase)}${suffix}`;
 }
 
 /** Initial value of the target field for the selected mode. */

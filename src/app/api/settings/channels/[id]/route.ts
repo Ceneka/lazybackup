@@ -11,6 +11,15 @@ import {
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 
+async function webhookSecretsRedacted(request: NextRequest): Promise<boolean> {
+  const auth = await resolveAuth(
+    request.headers.get('cookie'),
+    request.headers.get('authorization')
+  ).catch(() => null)
+  if (auth?.via) return isBearerAudience(auth.via)
+  return /^Bearer\s+/i.test(request.headers.get('authorization') ?? '')
+}
+
 type Params = { params: Promise<{ id: string }> }
 
 /** GET /api/settings/channels/:id */
@@ -21,12 +30,10 @@ export async function GET(request: NextRequest, { params }: Params) {
     if (!row) {
       return NextResponse.json({ error: 'Notification channel not found' }, { status: 404 })
     }
-    const auth = await resolveAuth(
-      request.headers.get('cookie'),
-      request.headers.get('authorization')
-    ).catch(() => ({ via: 'session' as const }))
     return NextResponse.json(
-      redactChannel(row, { redactWebhookSecrets: isBearerAudience(auth.via) })
+      redactChannel(row, {
+        redactWebhookSecrets: await webhookSecretsRedacted(request),
+      })
     )
   } catch (error) {
     console.error('Failed to fetch notification channel:', error)
@@ -39,7 +46,9 @@ export async function PUT(request: NextRequest, { params }: Params) {
   const { id } = await params
   try {
     const body = await request.json()
-    const channel = await updateNotificationChannel(id, body)
+    const channel = await updateNotificationChannel(id, body, {
+      redactWebhookSecrets: await webhookSecretsRedacted(request),
+    })
     return NextResponse.json(channel)
   } catch (error) {
     if (error instanceof NotificationChannelNotFoundError) {

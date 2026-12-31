@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'bun:test';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
   buildDatabaseListCommand,
+  listDatabasesLocal,
   parseDatabaseListOutput,
+  restoreDatabaseNameError,
   type DatabaseConnection,
 } from './index';
 import { databaseListProbeSchema } from '@/lib/backup/database-probe-schema';
@@ -60,6 +65,58 @@ describe('database list command', () => {
     expect(mysql).not.toContain('secret-value');
   });
 });
+
+describe('database list fallback', () => {
+  test('PostgreSQL lists through template1 when postgres is not reachable', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'lb-list-psql-'))
+    const previousPath = process.env.PATH
+    try {
+      const fake = path.join(dir, 'psql')
+      await writeFile(
+        fake,
+        [
+          '#!/bin/sh',
+          'prev=""',
+          'for arg in "$@"; do',
+          '  if [ "$prev" = "-d" ] && [ "$arg" = "template1" ]; then',
+          '    printf "postgres\napp\n"',
+          '    exit 0',
+          '  fi',
+          '  prev="$arg"',
+          'done',
+          'echo \'psql: error: connection to server at "127.0.0.1" (127.0.0.1), port 5432 failed: FATAL:  database "postgres" does not exist\' >&2',
+          'exit 2',
+        ].join('\n')
+      )
+      await chmod(fake, 0o755)
+      process.env.PATH = `${dir}:${previousPath ?? ''}`
+      const result = await listDatabasesLocal({
+        engine: 'postgres',
+        client: 'native',
+        host: '127.0.0.1',
+        port: 5432,
+        user: 'app',
+        password: null,
+        database: 'postgres',
+      })
+      expect(result).toEqual(['app', 'postgres'])
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH
+      else process.env.PATH = previousPath
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('restore database name limits', () => {
+  test('rejects names PostgreSQL truncates and accepts valid MySQL lengths', () => {
+    expect(restoreDatabaseNameError('a'.repeat(63), 'postgres')).toBeNull()
+    expect(restoreDatabaseNameError('a'.repeat(64), 'postgres')).toMatch(/at most 63/)
+    expect(restoreDatabaseNameError('a'.repeat(64), 'mysql')).toBeNull()
+    expect(restoreDatabaseNameError('a'.repeat(65), 'mariadb')).toMatch(/at most 64/)
+    expect(restoreDatabaseNameError('-bad', 'postgres')).toMatch(/Invalid database name/)
+  })
+})
 
 describe('database list output parsing', () => {
   test('splits lines and hides system databases', () => {

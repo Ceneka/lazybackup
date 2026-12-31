@@ -23,7 +23,7 @@ import {
   resolvePermissionAuth,
 } from '@/lib/auth';
 import { isValidDockerVolumeName } from '@/lib/docker/volumes';
-import { DB_NAME_RE, assertValidSqlitePath } from '@/lib/database';
+import { assertValidSqlitePath, restoreDatabaseNameError } from '@/lib/database';
 import { db } from '@/lib/db';
 import { backupHistory, servers } from '@/lib/db/schema';
 import {
@@ -264,8 +264,11 @@ export async function POST(
             { status: 400 }
           );
         }
-      } else if (databaseName && !DB_NAME_RE.test(databaseName)) {
-        return NextResponse.json({ error: 'Invalid database name' }, { status: 400 });
+      } else if (databaseName) {
+        const nameError = restoreDatabaseNameError(databaseName, dbEngine);
+        if (nameError) {
+          return NextResponse.json({ error: nameError }, { status: 400 });
+        }
       }
     }
 

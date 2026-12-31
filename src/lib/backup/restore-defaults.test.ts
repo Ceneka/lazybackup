@@ -46,6 +46,21 @@ describe('restore target mode defaults', () => {
     expect(suggestedRestoreDatabaseName('', at)).toBe('restore_20261212');
   });
 
+  test('keeps the suggested new database name within 63 characters', () => {
+    const suggested = suggestedRestoreDatabaseName('a'.repeat(60), at);
+    expect(suggested.length).toBeLessThanOrEqual(63);
+    expect(suggested.endsWith('_restore_20261212')).toBe(true);
+    expect(suggested).not.toBe(`${'a'.repeat(60)}_restore_20261212`);
+    expect(
+      initialRestoreTarget({
+        sourceType: 'database',
+        mode: 'new-location',
+        originalTarget: 'a'.repeat(60),
+        now: at,
+      }).length
+    ).toBeLessThanOrEqual(63);
+  });
+
   test('initial target follows the selected mode', () => {
     expect(
       initialRestoreTarget({

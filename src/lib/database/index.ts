@@ -73,6 +73,28 @@ export function assertValidDatabaseName(name: string): void {
   }
 }
 
+/** PostgreSQL silently truncates identifiers at 63 bytes; MySQL allows 64. */
+export function databaseNameMaxLength(engine: string | null | undefined): number | null {
+  if (engine === 'postgres') return 63;
+  if (engine === 'mysql' || engine === 'mariadb') return 64;
+  return null;
+}
+
+/** Synchronous validation for restore targets (SQLite paths are checked separately). */
+export function restoreDatabaseNameError(
+  name: string,
+  engine: string | null | undefined
+): string | null {
+  if (!DB_NAME_RE.test(name)) {
+    return `Invalid database name: ${name}. Names must match ${DB_NAME_RE}`;
+  }
+  const limit = databaseNameMaxLength(engine);
+  if (limit && name.length > limit) {
+    return `Invalid database name: ${engine} allows at most ${limit} characters`;
+  }
+  return null;
+}
+
 function localDatabaseFailure(conn: DatabaseConnection, message: string): string {
   if (conn.client !== 'docker') return message;
   return localDockerFailureMessage(message) ?? message;
@@ -2366,12 +2388,16 @@ function buildDatabaseListArgs(conn: DatabaseConnection): string {
   const host = effectiveHost(conn);
   const port = resolveDbPort(conn);
   if (conn.engine === 'postgres') {
+    // `database` selects the maintenance database (postgres, or template1
+    // when the user cannot connect to postgres); it is not the target name.
+    const database = conn.database.trim() || 'postgres';
+    assertValidDatabaseName(database);
     return [
       clientBinary(conn.engine),
       `-h ${shellSingleQuote(host)}`,
       `-p ${port}`,
       `-U ${shellSingleQuote(conn.user)}`,
-      '-d postgres',
+      `-d ${database}`,
       '-X -q -tA -v ON_ERROR_STOP=1',
       `-c ${shellSingleQuote(
         'SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname'
@@ -2424,12 +2450,9 @@ export function parseDatabaseListOutput(output: string): string[] {
   return filterListedDatabases(output.split(/\r?\n/));
 }
 
-export async function listDatabasesLocal(
+async function listDatabasesLocalOnce(
   conn: DatabaseConnection
 ): Promise<string[]> {
-  if (conn.engine === 'sqlite') {
-    throw new Error('SQLite has no database list');
-  }
   let result: { stdout: string; stderr: string; code: number };
   if (conn.client === 'docker') {
     result = await withLocalPasswordFile(conn, async (passwordFile) =>
@@ -2453,13 +2476,32 @@ export async function listDatabasesLocal(
   return parseDatabaseListOutput(result.stdout);
 }
 
-export async function listDatabasesRemote(
-  ssh: SshSession,
+export async function listDatabasesLocal(
   conn: DatabaseConnection
 ): Promise<string[]> {
   if (conn.engine === 'sqlite') {
     throw new Error('SQLite has no database list');
   }
+  if (conn.engine === 'postgres') {
+    let firstError: unknown = null;
+    for (const database of ['postgres', 'template1']) {
+      try {
+        return await listDatabasesLocalOnce({ ...conn, database });
+      } catch (error) {
+        firstError ??= error;
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/database "postgres"/i.test(message)) throw error;
+      }
+    }
+    throw firstError ?? new Error('Database list failed');
+  }
+  return listDatabasesLocalOnce(conn);
+}
+
+async function listDatabasesRemoteOnce(
+  ssh: SshSession,
+  conn: DatabaseConnection
+): Promise<string[]> {
   const result = await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
     const cmd = buildDatabaseListCommand(conn, { passwordFile });
     return ssh.execCommand(cmd);
@@ -2470,6 +2512,29 @@ export async function listDatabasesRemote(
     );
   }
   return parseDatabaseListOutput(result.stdout || '');
+}
+
+export async function listDatabasesRemote(
+  ssh: SshSession,
+  conn: DatabaseConnection
+): Promise<string[]> {
+  if (conn.engine === 'sqlite') {
+    throw new Error('SQLite has no database list');
+  }
+  if (conn.engine === 'postgres') {
+    let firstError: unknown = null;
+    for (const database of ['postgres', 'template1']) {
+      try {
+        return await listDatabasesRemoteOnce(ssh, { ...conn, database });
+      } catch (error) {
+        firstError ??= error;
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/database "postgres"/i.test(message)) throw error;
+      }
+    }
+    throw firstError ?? new Error('Database list failed');
+  }
+  return listDatabasesRemoteOnce(ssh, conn);
 }
 
 export async function testDatabaseConnectionRemote(

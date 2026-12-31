@@ -92,6 +92,7 @@ import {
   databaseArtifactEngine,
   cleanupLocalDbTmpDir,
   connectionFromConfig,
+  restoreDatabaseNameError,
   packDatabaseDumpLocal,
   packDatabaseDumpRemote,
   streamDatabaseDumpLocal,
@@ -6560,6 +6561,13 @@ async function restoreDatabaseBackupUnlocked(
     restoreOpts,
     'database'
   );
+  if ((effective.dbEngine || config.dbEngine) !== 'sqlite') {
+    const nameError = restoreDatabaseNameError(
+      targetDatabase,
+      effective.dbEngine ?? config.dbEngine
+    );
+    if (nameError) throw restoreRequestError(nameError, 'invalid-request', 400);
+  }
   const host = resolveRestoreHost({
     sourceKind: effective.sourceKind,
     originalServerId: effective.serverId,
