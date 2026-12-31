@@ -113,6 +113,20 @@ function isPartialArtifactName(name: string): boolean {
   return name.startsWith('.') && name.endsWith(PARTIAL_SUFFIX);
 }
 
+const PATH_ARCHIVE_AGE_RE = /\.(?:tar\.gz|tgz)\.age$/i;
+
+/**
+ * Whether a file name can be a backup artifact for a destination scanned as a
+ * tree (plain path backups). Those runs only produce an archive when age
+ * encryption is on (`<name>.tar.gz.age`) or a dedup manifest; a plain tree
+ * file may itself be named `*.tar.gz`, `*.sql.gz` and must stay tree content.
+ */
+function isRecognizedArtifactFile(treeCapable: boolean, name: string): boolean {
+  if (!isBackupArtifactFileName(name)) return false;
+  if (!treeCapable) return true;
+  return isChunkManifestName(name) || PATH_ARCHIVE_AGE_RE.test(name);
+}
+
 function isHiddenMetadataEntry(name: string): boolean {
   return (
     name === '.lazybackup-chunks' ||
@@ -345,9 +359,12 @@ function buildRemoteTopLevelScript(): string {
     `find . -mindepth 1 -maxdepth 1 -exec sh -c '`,
     `for p do`,
     `  case "$p" in .) continue;; esac`,
-    `  if [ -d "$p" ]; then printf "D\\t%s\\n" "$p"`,
-    `  elif [ -f "$p" ]; then stat -c "F %s %Y %n" -- "$p" 2>/dev/null || printf "O\\t%s\\n" "$p"`,
-    `  else printf "O\\t%s\\n" "$p"; fi`,
+    `  if [ -L "$p" ]; then printf "O\\t%s\\000" "$p"`,
+    `  elif [ -d "$p" ]; then printf "D\\t%s\\000" "$p"`,
+    `  elif [ -f "$p" ]; then`,
+    `    info=$(stat -c "%s %Y" -- "$p" 2>/dev/null) || { printf "O\\t%s\\000" "$p"; continue; }`,
+    `    printf "F %s %s %s\\000" "\${info%% *}" "\${info#* }" "$p"`,
+    `  else printf "O\\t%s\\000" "$p"; fi`,
     `done' sh {} +`,
   ].join('\n');
 }
@@ -365,7 +382,8 @@ async function remoteListTopLevel(
     );
   }
   const entries: RemoteTopLevelEntry[] = [];
-  for (const line of (result.stdout || '').split('\n')) {
+  // Records are NUL-terminated so names with newlines cannot forge entries.
+  for (const line of (result.stdout || '').split('\0')) {
     if (!line) continue;
     if (line.startsWith('D\t') || line.startsWith('O\t')) {
       entries.push({
@@ -576,7 +594,7 @@ async function scanLocalDestination(options: {
       timeZone,
       fallbackMtime
     );
-    if (only && only.isFile() && isBackupArtifactFileName(only.name)) {
+    if (only && only.isFile() && isRecognizedArtifactFile(treeCapable, only.name)) {
       const createdAt = await scanLocalFileArtifact({
         config,
         base,
@@ -634,7 +652,7 @@ async function scanLocalDestination(options: {
     (entry) =>
       entry.isFile() &&
       !isPartialArtifactName(entry.name) &&
-      isBackupArtifactFileName(entry.name) &&
+      isRecognizedArtifactFile(treeCapable, entry.name) &&
       !foreign.has(entry.name) &&
       !usedNames.has(entry.name)
   );
@@ -794,7 +812,7 @@ async function scanRemoteDestination(options: {
         timeZone,
         stat?.mtimeMs ?? Date.now()
       );
-      if (only && only.kind === 'file' && isBackupArtifactFileName(only.name)) {
+      if (only && only.kind === 'file' && isRecognizedArtifactFile(treeCapable, only.name)) {
         const created = await scanRemoteFileArtifact({
           config,
           base,
@@ -857,7 +875,7 @@ async function scanRemoteDestination(options: {
       (entry) =>
         entry.kind === 'file' &&
         !isPartialArtifactName(entry.name) &&
-        isBackupArtifactFileName(entry.name) &&
+        isRecognizedArtifactFile(treeCapable, entry.name) &&
         !foreign.has(entry.name) &&
         !usedNames.has(entry.name)
     );
@@ -1158,20 +1176,22 @@ async function scanS3Destination(options: {
       );
       if (direct.length === 1 && nestedCount === 0) {
         const only = direct[0]!;
-        const created = await scanS3FileArtifact({
-          client,
-          bucket,
-          folderArtifactPath,
-          name: only.name,
-          object: only.object,
-          versionName,
-          time,
-          fromVersionName,
-          warnings,
-          deps,
-        });
-        if (created) candidates.push(created);
-        continue;
+        if (only.name !== S3_TREE_MANIFEST_NAME && isBackupArtifactFileName(only.name)) {
+          const created = await scanS3FileArtifact({
+            client,
+            bucket,
+            folderArtifactPath,
+            name: only.name,
+            object: only.object,
+            versionName,
+            time,
+            fromVersionName,
+            warnings,
+            deps,
+          });
+          if (created) candidates.push(created);
+          continue;
+        }
       }
       const markerObj = direct.find((item) => item.name === S3_TREE_MANIFEST_NAME);
       if (!markerObj) continue;

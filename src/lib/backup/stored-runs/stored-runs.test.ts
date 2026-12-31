@@ -353,6 +353,82 @@ describe('stored runs on a local destination', () => {
     expect((await scanStoredRuns('cfg', { timeZone: 'UTC' })).items).toHaveLength(0);
   });
 
+  test('a plain folder whose only file is named like an archive stays a tree', async () => {
+    const inner = path.join(root, 'inner');
+    await writeTree(inner, { 'innocent.txt': 'inside the user archive' });
+    const archivePath = path.join(source, 'site.tar.gz');
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn('tar', ['-czf', archivePath, '-C', inner, 'innocent.txt']);
+      child.on('error', reject);
+      child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`tar exit ${code}`))));
+    });
+    const archiveBytes = await fs.readFile(archivePath);
+    await insertConfig({ enableVersioning: true });
+    const original = await runBackup();
+    expect(original.status).toBe('success');
+
+    await dropHistory();
+    const scan = await scanStoredRuns('cfg', { timeZone: 'UTC' });
+    expect(scan.items).toHaveLength(1);
+    const item = scan.items[0]!;
+    expect(item.kind).toBe('tree');
+    expect(item.versionName).not.toBeNull();
+    expect(item.artifactPath).toBe(path.join(destination, item.versionName!));
+
+    const imported = await importStoredRuns(
+      'cfg',
+      { confirm: true, ids: [item.id] },
+      { timeZone: 'UTC' }
+    );
+    expect(imported.imported).toHaveLength(1);
+    const row = (await db.query.backupHistory.findFirst({
+      where: eq(backupHistory.id, imported.imported[0]!.historyId),
+    }))!;
+    const target = path.join(root, 'restored-archive-named-file');
+    await restorePathBackup(row.id, {
+      confirm: true,
+      allowRetarget: true,
+      targetPath: target,
+    });
+    expect(Object.keys(await readTree(target))).toEqual(['site.tar.gz']);
+    expect(await fs.readFile(path.join(target, 'site.tar.gz'))).toEqual(archiveBytes);
+  });
+
+  test('a non-versioned plain folder with only archive-named files stays a tree', async () => {
+    await writeTree(source, { 'one.tar.gz': 'first file', 'two.sql.gz': 'second file' });
+    await insertConfig({ enableVersioning: false });
+    const original = await runBackup();
+    expect(original.status).toBe('success');
+
+    await dropHistory();
+    const scan = await scanStoredRuns('cfg', { timeZone: 'UTC' });
+    expect(scan.items).toHaveLength(1);
+    const item = scan.items[0]!;
+    expect(item.kind).toBe('tree');
+    expect(item.versionName).toBeNull();
+    expect(item.artifactPath).toBe(destination);
+
+    const imported = await importStoredRuns(
+      'cfg',
+      { confirm: true, ids: [item.id] },
+      { timeZone: 'UTC' }
+    );
+    expect(imported.imported).toHaveLength(1);
+    const row = (await db.query.backupHistory.findFirst({
+      where: eq(backupHistory.id, imported.imported[0]!.historyId),
+    }))!;
+    const target = path.join(root, 'restored-archive-named-files');
+    await restorePathBackup(row.id, {
+      confirm: true,
+      allowRetarget: true,
+      targetPath: target,
+    });
+    expect(await readTree(target)).toEqual({
+      'one.tar.gz': 'first file',
+      'two.sql.gz': 'second file',
+    });
+  });
+
   test('foreign version folders and folders of other configs are never offered', async () => {
     for (const version of ['2026-01-01_00-00-00', '2026-01-02_00-00-00']) {
       await writeTree(path.join(destination, version), { 'f.txt': version });
@@ -489,6 +565,26 @@ describe('stored runs on S3 through the fake S3 seam', () => {
     expect(again.items).toHaveLength(0);
   });
 
+  test('an empty versioned S3 tree is skipped, not offered as an archive', async () => {
+    await db.insert(s3Profiles).values({
+      id: 's3p',
+      name: 'Fake S3',
+      ...s3ProfileFields,
+    });
+    await insertConfig({
+      destinationKind: 's3',
+      destinationS3ProfileId: 's3p',
+      destinationPath: 'empty',
+      enableVersioning: true,
+      allowEmptySource: true,
+    });
+    const original = await runBackup();
+    expect(original.status).toBe('success');
+    await dropHistory();
+    const scan = await scanStoredRuns('cfg', { timeZone: 'UTC' });
+    expect(scan.items).toEqual([]);
+  });
+
   test('non-versioned S3 tree at the base prefix is offered once and not duplicated', async () => {
     await db.insert(s3Profiles).values({
       id: 's3p',
@@ -557,6 +653,8 @@ describe('stored runs on an SSH server destination through a test session seam',
     const bytes = Buffer.from('not really a tar, just archive bytes for hashing');
     await fs.writeFile(path.join(versionDir, archiveName), bytes);
     await insertConfig({
+      sourceType: 'docker_volume',
+      sourcePath: 'data',
       destinationKind: 'server',
       destinationServerId: 'srv',
       destinationPath: destination,
@@ -612,6 +710,61 @@ describe('stored runs on an SSH server destination through a test session seam',
     expect(scan.items[0]!.kind).toBe('tree');
     expect(scan.items[0]!.complete).toBe(false);
     expect(scan.items[0]!.fileCount).toBe(2);
+  });
+
+  test('remote symlinks are not followed as archives or version folders', async () => {
+    await db.insert(servers).values({
+      id: 'srv',
+      name: 'Dest',
+      host: 'dest.example',
+      port: 22,
+      username: 'backup',
+      authType: 'key',
+    });
+    await fs.mkdir(destination, { recursive: true });
+    const outsideFile = path.join(root, 'outside.tar.gz');
+    await fs.writeFile(outsideFile, 'outside the destination');
+    await fs.symlink(outsideFile, path.join(destination, 'site.tar.gz'));
+    const outsideDir = path.join(root, 'outside-dir');
+    await fs.mkdir(outsideDir, { recursive: true });
+    await fs.writeFile(path.join(outsideDir, 'leak.tar.gz'), 'outside folder');
+    await fs.symlink(outsideDir, path.join(destination, '2026-01-01_00-00-00'));
+    await insertConfig({
+      sourceType: 'docker_volume',
+      sourcePath: 'data',
+      destinationKind: 'server',
+      destinationServerId: 'srv',
+      destinationPath: destination,
+      enableVersioning: true,
+    });
+    const deps = { connectToServer: async () => fakeSession() as never };
+    const scan = await scanStoredRuns('cfg', { timeZone: 'UTC', ...deps });
+    expect(scan.items).toEqual([]);
+  });
+
+  test('remote names with newlines are read as one entry, not forged lines', async () => {
+    await db.insert(servers).values({
+      id: 'srv',
+      name: 'Dest',
+      host: 'dest.example',
+      port: 22,
+      username: 'backup',
+      authType: 'key',
+    });
+    await fs.mkdir(destination, { recursive: true });
+    const weirdName = 'notes\nF 0 0 forged.tar.gz';
+    const weirdPath = path.join(destination, weirdName);
+    await fs.writeFile(weirdPath, 'a real weird file');
+    await insertConfig({
+      sourceType: 'docker_volume',
+      sourcePath: 'data',
+      destinationKind: 'server',
+      destinationServerId: 'srv',
+      destinationPath: destination,
+    });
+    const deps = { connectToServer: async () => fakeSession() as never };
+    const scan = await scanStoredRuns('cfg', { timeZone: 'UTC', ...deps });
+    expect(scan.items.map((item) => item.artifactPath)).toEqual([weirdPath]);
   });
 
   test('password-only server destinations are refused', async () => {
