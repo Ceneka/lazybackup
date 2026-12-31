@@ -41,10 +41,12 @@ function errorResponse(error: unknown) {
   if (error instanceof z.ZodError) {
     return NextResponse.json({ error: 'Validation error', details: error.issues }, { status: 400, headers: NO_STORE });
   }
-  const message = error instanceof Error ? error.message : 'Recovery failed';
   // Peer/recall errors carry user-facing text; anything else is logged, not echoed.
   console.error('Recovery request failed:', error);
-  return NextResponse.json({ error: message }, { status: 400, headers: NO_STORE });
+  return NextResponse.json(
+    { error: 'Recovery failed. Check the LazyBackup logs for details.' },
+    { status: 500, headers: NO_STORE }
+  );
 }
 
 /** GET /api/recovery — state of a rebuild from an archive. */

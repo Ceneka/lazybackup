@@ -29,8 +29,8 @@ function errorResponse(error: unknown) {
   }
   console.error('Recovery upload failed:', error);
   return NextResponse.json(
-    { error: error instanceof Error ? error.message : 'Upload failed' },
-    { status: 400, headers: NO_STORE }
+    { error: 'Upload failed. Check the LazyBackup logs for details.' },
+    { status: 500, headers: NO_STORE }
   );
 }
 
