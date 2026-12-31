@@ -69,7 +69,9 @@ export function StopContainersSection({
           {volumeContainersLoading ? (
             "Looking for containers using this volume…"
           ) : volumeContainersError ? (
-            `Could not list containers using this volume: ${volumeContainersError}`
+            <span className="break-words">
+              Could not list containers using this volume: {volumeContainersError}
+            </span>
           ) : names.length > 0 ? (
             <>
               Current containers using <code>{volumeName}</code>: {names.join(", ")}
@@ -114,16 +116,19 @@ export function StopContainersSection({
       {containersLoading ? (
         <p className="text-xs text-muted-foreground">Looking for running containers…</p>
       ) : containersError ? (
-        <p className="text-xs text-destructive">
-          Could not list running containers: {containersError}
-        </p>
+        <details className="text-xs text-muted-foreground">
+          <summary className="cursor-pointer">
+            Could not list running containers. You can skip this if you do not use Docker here.
+          </summary>
+          <p className="mt-1 break-words">{containersError}</p>
+        </details>
       ) : options.length === 0 ? (
         <p className="text-xs text-muted-foreground">
           No running containers found on this host.
         </p>
       ) : null}
       {options.length > 0 && (
-        <div className="space-y-2">
+        <div className="max-h-64 space-y-2 overflow-y-auto">
           {options.map((name) => (
             <div key={name} className="flex items-start">
               <input

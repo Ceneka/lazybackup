@@ -35,6 +35,7 @@ const DEFAULT_EVENTS: NotificationEventType[] = [
   "backup.overdue",
   "backup.verify_failed",
   "backup.restore_test_failed",
+  "backup.containers_not_started",
   "restore.failed",
   "instance.startup_failed",
 ]

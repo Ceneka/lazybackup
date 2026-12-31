@@ -133,8 +133,8 @@ export function StoredRunsButton({
           <DialogHeader>
             <DialogTitle>Find backups in storage</DialogTitle>
             <DialogDescription>
-              Reads only this backup&apos;s destination and lists backups that have no
-              history row. Nothing is changed until you confirm the import.
+              Looks in this backup&apos;s destination for backups that History does not
+              show. Nothing is changed until you confirm the import.
             </DialogDescription>
           </DialogHeader>
 

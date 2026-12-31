@@ -1256,7 +1256,7 @@ export function HistoryRestoreButton({
             </label>
           ) : null}
 
-          <AlertDialogFooter className="sticky bottom-0 z-10 -mx-4 -mb-4 border-t bg-background px-4 py-3 sm:-mx-6 sm:-mb-6 sm:px-6">
+          <AlertDialogFooter className="sticky -bottom-4 z-10 -mx-4 -mb-4 border-t bg-background px-4 py-3 sm:-bottom-6 sm:-mx-6 sm:-mb-6 sm:px-6">
             <AlertDialogCancel type="button">
               {waitingForBro || timedOut
                 ? "Close"
