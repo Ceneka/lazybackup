@@ -56,8 +56,10 @@ const READ_TOOLS = [
 
 const WRITE_TOOLS = [
   'test_database',
+  'list_databases',
   'list_backup_files',
   'create_backup',
+  'create_backups',
   'update_backup',
   'delete_backup',
   'run_backup',

@@ -40,6 +40,8 @@ export const API_METHOD_ALLOW: Record<string, readonly string[]> = {
   '/api/auth/webauthn/register': ['GET', 'HEAD', 'POST'],
   '/api/auth/webauthn/step-up': ['GET', 'HEAD', 'POST'],
   '/api/backups': ['GET', 'HEAD', 'POST'],
+  '/api/backups/bulk': ['POST'],
+  '/api/backups/database/list': ['POST'],
   '/api/backups/database/test': ['POST'],
   '/api/backups/start': ['POST'],
   '/api/backups/storage-root': ['GET', 'HEAD'],
