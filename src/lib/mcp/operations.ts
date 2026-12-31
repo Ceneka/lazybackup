@@ -32,6 +32,7 @@ import { getBackupStorageSummary } from '@/lib/backup/storage-query'
 import { getCachedBackupStorageStats } from '@/lib/backup/storage-stats'
 import { cancelVerificationById } from '@/lib/backup/verify-cancel'
 import { createBackupConfig } from '@/lib/backup/create-config'
+import { createBackupConfigsBulk } from '@/lib/backup/bulk-create'
 import { updateBackupConfig } from '@/lib/backup/update-config'
 import { deleteBackupConfig } from '@/lib/backup/delete-config'
 import { backupConfigJsonSchema } from '@/lib/backup/json-schema'
@@ -246,6 +247,22 @@ export async function createBackupOp(ctx: McpOpsContext, input: unknown) {
     })
   }).catch((error) =>
     errorResult(mcpErrorMessage(error, 'Failed to create backup'))
+  )
+}
+
+export async function createBackupsOp(ctx: McpOpsContext, input: unknown) {
+  const denied = denyIfReadOnly(ctx)
+  if (denied) return denied
+  return audited(ctx.actor, 'create_backups', undefined, async () => {
+    const created = await createBackupConfigsBulk(input, mcpAuthView(ctx))
+    return jsonResult({
+      created: created.map((config) =>
+        redactBackupForMcp(config as unknown as Record<string, unknown>)
+      ),
+      count: created.length,
+    })
+  }).catch((error) =>
+    errorResult(mcpErrorMessage(error, 'Failed to create backups'))
   )
 }
 

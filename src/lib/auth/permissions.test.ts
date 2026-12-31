@@ -520,6 +520,8 @@ describe('isReadOnlyApiException', () => {
 
   test('blocks ad-hoc probes with caller-supplied targets (SSRF)', () => {
     expect(isReadOnlyApiException('POST', '/api/backups/database/test')).toBe(false)
+    expect(isReadOnlyApiException('POST', '/api/backups/database/list')).toBe(false)
+    expect(isReadOnlyApiException('POST', '/api/backups/bulk')).toBe(false)
     expect(isReadOnlyApiException('POST', '/api/servers/test')).toBe(false)
     expect(isReadOnlyApiException('POST', '/api/s3-profiles/test')).toBe(false)
     expect(isReadOnlyApiException('POST', '/api/git-repos/test')).toBe(false)

@@ -12,6 +12,7 @@ import {
   recipeFormData,
 } from "@/components/backup-config-form"
 import { formDataToPayload, type BackupFormData } from "@/lib/backup/form-payload"
+import type { BulkBackupItem } from "@/lib/backup/bulk"
 import {
   linkedCopyParentIssue,
   linkedCopyParentIssueTitle,
@@ -98,6 +99,31 @@ function NewBackupForm() {
         copyOfId ? "Linked copy added" : cloneFromId ? "Backup cloned" : "Backup created"
       )
       router.push(`/backups/${body.id}`)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function handleBulkSubmit(data: BackupFormData, items: BulkBackupItem[]) {
+    setSaving(true)
+    try {
+      const response = await fetch("/api/backups/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          template: formDataToPayload(data, null),
+          items,
+        }),
+      })
+      if (!response.ok) {
+        const { message, fieldErrors } = await readApiError(response)
+        throw new ApiError(message, { status: response.status, fieldErrors })
+      }
+      const body = (await response.json()) as { count?: number }
+      const count = typeof body.count === "number" ? body.count : items.length
+      await queryClient.invalidateQueries({ queryKey: ["backups"] })
+      toast.success(`Created ${count} backup${count === 1 ? "" : "s"}`)
+      router.push("/backups")
     } finally {
       setSaving(false)
     }
@@ -292,6 +318,8 @@ function NewBackupForm() {
                 }
                 submitting={saving}
                 onSubmit={handleSubmit}
+                allowBulk={!cloning && !addingCopy}
+                onBulkSubmit={handleBulkSubmit}
                 autoSuggestDestination={
                   !cloning || initialData.destinationKind === "local"
                 }

@@ -5,6 +5,8 @@ import {
   backupConfigUpdateSchema,
   databaseConnectionTestSchema,
 } from '@/lib/backup/schema'
+import { databaseListProbeSchema } from '@/lib/backup/database-probe-schema'
+import { bulkCreateBackupsSchema } from '@/lib/backup/bulk'
 import {
   repairBodySchema,
   restoreRequestSchema,
@@ -140,6 +142,39 @@ export const backupOperations: ApiOperation[] = [
       500: { description: 'Failed to create backup configuration' },
     },
     mcp: { tool: 'create_backup' },
+  },
+  {
+    method: 'POST',
+    path: '/api/backups/bulk',
+    tag: 'Backups',
+    summary: 'Create several backups from one template (volumes or databases)',
+    description:
+      'Creates one ordinary backup config per selected Docker volume (`sourceType=docker_volume`) or database (`sourceType=database`, PostgreSQL/MySQL/MariaDB, not SQLite). 1–100 items. Each item runs the same validation, permission, transfer-key and destination-guard checks as POST /api/backups; all items are validated first and inserted in one transaction, or none. Names are `<template name> - <item>` (just the item when the template name is empty/default); destinations are `<template destination>/<safe slug of item>` with colliding slugs suffixed `-2`, `-3`, …; S3/peer/server destinations get normalized segments. Errors name the failing item. Each created backup is scheduled like a single create. Linked copies are refused.',
+    access: 'write',
+    body: bulkCreateBackupsSchema,
+    example: {
+      template: {
+        name: 'Volumes',
+        sourceKind: 'server',
+        serverId: 'srv_1',
+        sourceType: 'docker_volume',
+        sourcePath: 'ignored-placeholder',
+        destinationKind: 'local',
+        destinationPath: '/backups/nas/volumes',
+        schedule: '0 2 * * *',
+      },
+      items: [{ volumeName: 'app_data' }, { volumeName: 'uploads' }],
+    },
+    responses: {
+      201: {
+        description: '`{ created: [...], count }` — the created configs (redacted) with endpoints and `lastValidation: null`',
+      },
+      400: { description: 'Validation error (details name the item), dangling references, missing transfer key or invalid local destination' },
+      403: { description: 'Token lacks remote_exec for a lifecycle command, local source outside BACKUP_STORAGE_PATH or restore test image' },
+      409: { description: 'Destination already used by another backup (`conflictingBackup`)' },
+      500: { description: 'Failed to create backup configurations' },
+    },
+    mcp: { tool: 'create_backups' },
   },
   {
     method: 'GET',
@@ -376,6 +411,34 @@ export const backupOperations: ApiOperation[] = [
       500: { description: 'Not in Node.js runtime' },
     },
     mcp: { tool: 'test_database' },
+  },
+  {
+    method: 'POST',
+    path: '/api/backups/database/list',
+    tag: 'Backups',
+    summary: 'List databases on a server without saving',
+    description:
+      'Ad-hoc database list via the native client or `docker exec`, with the same connection fields and validation rules as `POST /api/backups/database/test` (no database name needed; PostgreSQL connects to `postgres`, MySQL/MariaDB run `SHOW DATABASES`). Hides `template0`, `template1`, `information_schema`, `performance_schema`, `mysql` and `sys`; keeps `postgres` (usually empty). SQLite is rejected. Denied for `read_only` tokens. `useStoredPassword` / `backupId` work like the test route.',
+    access: 'write',
+    body: databaseListProbeSchema,
+    example: {
+      sourceKind: 'server',
+      serverId: 'srv_1',
+      dbEngine: 'postgres',
+      dbClient: 'docker',
+      dbContainer: 'postgres',
+      dbHost: '127.0.0.1',
+      dbPort: 5432,
+      dbUser: 'app',
+      dbPassword: 'secret',
+    },
+    responses: {
+      200: { description: '`{ databases: string[] }` (sorted, hidden system databases removed)' },
+      400: { description: 'Validation error, stored-password mismatch or list failed' },
+      404: { description: 'Server or backup (for stored password) not found' },
+      500: { description: 'Not in Node.js runtime' },
+    },
+    mcp: { tool: 'list_databases' },
   },
 
   // --- Verification / restore tests ------------------------------------------

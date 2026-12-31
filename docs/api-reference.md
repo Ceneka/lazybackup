@@ -60,6 +60,8 @@ Curl examples assume `export LB_URL=http://localhost:3000` plus `LB_TOKEN` (API 
 |--------|------|--------|----------|
 | `GET` | `/api/backups` | read | `list_backups` |
 | `POST` | `/api/backups` | write | `create_backup` |
+| `POST` | `/api/backups/bulk` | write | `create_backups` |
+| `POST` | `/api/backups/database/list` | write | `list_databases` |
 | `POST` | `/api/backups/database/test` | write | `test_database` |
 | `POST` | `/api/backups/start` | write | `run_backup` |
 | `GET` | `/api/backups/storage-root` | read | `get_storage` |
@@ -1083,6 +1085,78 @@ curl -sS -X POST "$LB_URL/api/backups" \
 - **403** — Token permissions or step-up refused the request
 - **409** — Destination already used by another backup (`conflictingBackup`)
 - **500** — Failed to create backup configuration
+
+### `POST /api/backups/bulk` — Create several backups from one template (volumes or databases)
+
+Creates one ordinary backup config per selected Docker volume (`sourceType=docker_volume`) or database (`sourceType=database`, PostgreSQL/MySQL/MariaDB, not SQLite). 1–100 items. Each item runs the same validation, permission, transfer-key and destination-guard checks as POST /api/backups; all items are validated first and inserted in one transaction, or none. Names are `<template name> - <item>` (just the item when the template name is empty/default); destinations are `<template destination>/<safe slug of item>` with colliding slugs suffixed `-2`, `-3`, …; S3/peer/server destinations get normalized segments. Errors name the failing item. Each created backup is scheduled like a single create. Linked copies are refused.
+
+**Access:** `write` · **MCP:** `create_backups`
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `template` | object | yes |  |
+| `items` | object[] | yes |  |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/backups/bulk" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"template":{"name":"Volumes","sourceKind":"server","serverId":"srv_1","sourceType":"docker_volume","sourcePath":"ignored-placeholder","destinationKind":"local","destinationPath":"/backups/nas/volumes","schedule":"0 2 * * *"},"items":[{"volumeName":"app_data"},{"volumeName":"uploads"}]}'
+```
+
+**Responses**
+
+- **201** — `{ created: [...], count }` — the created configs (redacted) with endpoints and `lastValidation: null`
+- **400** — Validation error (details name the item), dangling references, missing transfer key or invalid local destination
+- **401** — Missing or invalid credentials
+- **403** — Token lacks remote_exec for a lifecycle command, local source outside BACKUP_STORAGE_PATH or restore test image
+- **409** — Destination already used by another backup (`conflictingBackup`)
+- **500** — Failed to create backup configurations
+
+### `POST /api/backups/database/list` — List databases on a server without saving
+
+Ad-hoc database list via the native client or `docker exec`, with the same connection fields and validation rules as `POST /api/backups/database/test` (no database name needed; PostgreSQL connects to `postgres`, MySQL/MariaDB run `SHOW DATABASES`). Hides `template0`, `template1`, `information_schema`, `performance_schema`, `mysql` and `sys`; keeps `postgres` (usually empty). SQLite is rejected. Denied for `read_only` tokens. `useStoredPassword` / `backupId` work like the test route.
+
+**Access:** `write` · **MCP:** `list_databases`
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `sourceKind` | string | no | enum: `local`, `server` · default: `"local"` |
+| `serverId` | string \| null | no |  |
+| `dbEngine` | string | yes | enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
+| `dbClient` | string | yes | enum: `native`, `docker` |
+| `dbContainer` | string \| null | no |  |
+| `dbHost` | string \| null | no |  |
+| `dbPort` | integer \| null | no | 1–65535 |
+| `dbUser` | string | no |  |
+| `dbPassword` | string \| null | no |  |
+| `sourcePath` | string | yes |  |
+| `useStoredPassword` | boolean | no |  |
+| `backupId` | string | no |  |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/backups/database/list" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"sourceKind":"server","serverId":"srv_1","dbEngine":"postgres","dbClient":"docker","dbContainer":"postgres","dbHost":"127.0.0.1","dbPort":5432,"dbUser":"app","dbPassword":"secret"}'
+```
+
+**Responses**
+
+- **200** — `{ databases: string[] }` (sorted, hidden system databases removed)
+- **400** — Validation error, stored-password mismatch or list failed
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **404** — Server or backup (for stored password) not found
+- **500** — Not in Node.js runtime
 
 ### `POST /api/backups/database/test` — Test a database connection without saving
 

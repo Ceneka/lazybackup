@@ -33,6 +33,7 @@ import { promisify } from 'util';
 import { createGzip } from 'zlib';
 import type { SshSession } from '@/lib/ssh/session';
 import { assertRestorableLocalTarget } from '@/lib/backup/local-paths';
+import { filterListedDatabases } from '@/lib/backup/bulk';
 import { OBJECT_COUNTS_LOG_PREFIX } from './object-counts';
 import { spawnGroup, spawnGroupForStream } from './process-group';
 import { loadSqlDump, type LoadConnection } from './restore-load';
@@ -2283,6 +2284,116 @@ export async function testDatabaseConnectionRemote(
     throw new Error(`Database connection failed: ${(result.stderr || result.stdout).trim()}`);
   }
   return { ok: true, stdout: (result.stdout || '').trim() };
+}
+
+function buildDatabaseListArgs(conn: DatabaseConnection): string {
+  const host = effectiveHost(conn);
+  const port = resolveDbPort(conn);
+  if (conn.engine === 'postgres') {
+    return [
+      clientBinary(conn.engine),
+      `-h ${shellSingleQuote(host)}`,
+      `-p ${port}`,
+      `-U ${shellSingleQuote(conn.user)}`,
+      '-d postgres',
+      '-X -q -tA -v ON_ERROR_STOP=1',
+      `-c ${shellSingleQuote(
+        'SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname'
+      )}`,
+    ].join(' ');
+  }
+  return [
+    clientBinary(conn.engine),
+    `-h ${shellSingleQuote(host)}`,
+    `-P ${port}`,
+    `-u ${shellSingleQuote(conn.user)}`,
+    '-N -B -e',
+    shellSingleQuote('SHOW DATABASES'),
+  ].join(' ');
+}
+
+export function buildDatabaseListCommand(
+  conn: DatabaseConnection,
+  options?: { passwordFile?: string }
+): string {
+  if (conn.engine === 'sqlite') {
+    throw new Error('SQLite has no database list');
+  }
+  let args = buildDatabaseListArgs(conn);
+  const passwordFile = options?.passwordFile;
+  if (conn.client === 'docker') {
+    const container = shellSingleQuote(requireContainer(conn));
+    const envFlag = passwordFile ? dockerPasswordEnvFlag(conn.engine) : '';
+    const envPrefix = passwordFile
+      ? `${dockerPasswordPrefix(conn.engine, passwordFile)} `
+      : '';
+    return [`${envPrefix}${REMOTE_STANDARD_PATH}`, 'docker exec', envFlag, container, args]
+      .filter(Boolean)
+      .join(' ');
+  }
+  if (passwordFile && conn.engine === 'postgres') {
+    return `${REMOTE_STANDARD_PATH} ${nativePasswordPrefix(conn, passwordFile)} ${args}`;
+  }
+  if (passwordFile) {
+    const bin = clientBinary(conn.engine);
+    args = args.replace(
+      bin,
+      `${bin} --defaults-extra-file=${shellSingleQuote(passwordFile)}`
+    );
+  }
+  return `${REMOTE_STANDARD_PATH} ${args}`;
+}
+
+export function parseDatabaseListOutput(output: string): string[] {
+  return filterListedDatabases(output.split(/\r?\n/));
+}
+
+export async function listDatabasesLocal(
+  conn: DatabaseConnection
+): Promise<string[]> {
+  if (conn.engine === 'sqlite') {
+    throw new Error('SQLite has no database list');
+  }
+  let result: { stdout: string; stderr: string; code: number };
+  if (conn.client === 'docker') {
+    result = await withLocalPasswordFile(conn, async (passwordFile) =>
+      runArgv(
+        ['/bin/sh', '-c', buildDatabaseListCommand(conn, { passwordFile })],
+        { ...process.env }
+      )
+    );
+  } else {
+    result = await runArgv(
+      ['/bin/sh', '-c', buildDatabaseListCommand(conn)],
+      localPasswordEnv(conn)
+    );
+  }
+  if (result.code !== 0) {
+    const detail = (result.stderr || result.stdout).trim();
+    throw new Error(
+      `Database list failed: ${localDatabaseFailure(conn, detail)}`
+    );
+  }
+  return parseDatabaseListOutput(result.stdout);
+}
+
+export async function listDatabasesRemote(
+  ssh: SshSession,
+  conn: DatabaseConnection
+): Promise<string[]> {
+  if (conn.engine === 'sqlite') {
+    throw new Error('SQLite has no database list');
+  }
+  const result = await withRemotePasswordFile(ssh, conn, async (passwordFile) => {
+    const cmd = buildDatabaseListCommand(conn, { passwordFile });
+    return ssh.execCommand(cmd);
+  });
+  if (isFailedExit(result)) {
+    throw new Error(
+      `Database list failed: ${(result.stderr || result.stdout).trim()}`
+    );
+  }
+  return parseDatabaseListOutput(result.stdout || '');
 }
 
 export async function cleanupLocalDbTmpDir(tmpDir: string): Promise<void> {

@@ -529,6 +529,27 @@ export function registerLazyBackupTools(
     )
 
     server.registerTool(
+      'list_databases',
+      {
+        title: 'List databases',
+        description:
+          'List databases on the server (PostgreSQL, MySQL or MariaDB) via native client or docker exec without saving a backup. Hidden: template0, template1, information_schema, performance_schema, mysql, sys. postgres is kept (usually empty). Same connection fields as test_database; no database name needed. Call before create_backups with databaseName items. Ad-hoc probe: not available to read_only tokens.',
+        inputSchema: z.object({
+          sourceKind: z.enum(['local', 'server']).default('server'),
+          serverId: z.string().optional(),
+          dbEngine: z.enum(['postgres', 'mysql', 'mariadb']),
+          dbClient: z.enum(['native', 'docker']),
+          dbContainer: z.string().optional(),
+          dbHost: z.string().optional(),
+          dbPort: z.number().int().optional(),
+          dbUser: z.string().optional(),
+          dbPassword: z.string().optional(),
+        }),
+      },
+      async (args) => discovery.listDatabasesOp(c, args)
+    )
+
+    server.registerTool(
       'list_backup_files',
       {
         title: 'List backup files',
@@ -564,6 +585,30 @@ Setting or changing preBackupCommands, postBackupCommands or onFailureCommands r
         }),
       },
       async ({ config }) => ops.createBackupOp(c, config)
+    )
+
+    server.registerTool(
+      'create_backups',
+      {
+        title: 'Create several backups',
+        description: `Create one ordinary backup configuration per selected Docker volume or database (PostgreSQL, MySQL or MariaDB; not SQLite) in a single request (1–100 items). The template is a normal backup create body (same fields as create_backup); each item replaces sourcePath with its volume/database name, names the backup "<template name> - <item>" (just the item when the template name is empty) and sets destinationPath to "<template destination>/<slug of item>". All items are validated first and inserted together, or none. Use list_docker_volumes or list_databases to get exact item names. ${DISCOVER_FIRST}`,
+        inputSchema: z.object({
+          template: z
+            .record(z.string(), z.unknown())
+            .describe('Backup config template matching the LazyBackup API schema'),
+          items: z
+            .array(
+              z.object({
+                volumeName: z.string().optional(),
+                databaseName: z.string().optional(),
+              })
+            )
+            .min(1)
+            .max(100)
+            .describe('Select one volumeName (docker_volume template) or databaseName (database template) per backup'),
+        }),
+      },
+      async ({ template, items }) => ops.createBackupsOp(c, { template, items })
     )
 
     server.registerTool(

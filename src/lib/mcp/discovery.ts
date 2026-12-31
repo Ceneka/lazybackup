@@ -1,7 +1,11 @@
 import { isBearerAudience, redactDbHints, redactServer } from '@/lib/api/redact'
 import { databaseConnectionTestSchema } from '@/lib/backup/schema'
+import { databaseListProbeSchema } from '@/lib/backup/database-probe-schema'
+import { resolveDatabaseProbeConnection } from '@/lib/backup/database-probe'
 import {
   connectionFromConfig,
+  listDatabasesLocal,
+  listDatabasesRemote,
   testDatabaseConnectionLocal,
   testDatabaseConnectionRemote,
 } from '@/lib/database'
@@ -247,6 +251,39 @@ export async function testServerOp(ctx: McpOpsContext, serverId: string) {
     })
   }).catch((error) =>
     errorResult(error instanceof Error ? error.message : 'Failed to test server')
+  )
+}
+
+export async function listDatabasesOp(ctx: McpOpsContext, input: unknown) {
+  // Ad-hoc probe of a caller-supplied host, like test_database: denied to
+  // read_only tokens so it cannot be used for SSRF / port scanning.
+  if (ctx.canWrite === false) {
+    return errorResult(READ_ONLY_DENIED)
+  }
+  return audited(ctx.actor, 'list_databases', undefined, async () => {
+    const data = databaseListProbeSchema.parse(input)
+    const conn = await resolveDatabaseProbeConnection(input, data, {
+      database: data.dbEngine === 'postgres' ? 'postgres' : '',
+    })
+    if (data.sourceKind === 'local') {
+      const databases = await listDatabasesLocal(conn)
+      return jsonResult({ sourceKind: 'local', databases })
+    }
+    const server = await loadServer(data.serverId!)
+    const ssh = await connectToServer(server)
+    try {
+      const databases = await listDatabasesRemote(ssh, conn)
+      return jsonResult({
+        sourceKind: 'server',
+        serverId: server.id,
+        serverName: server.name,
+        databases,
+      })
+    } finally {
+      ssh.dispose()
+    }
+  }).catch((error) =>
+    errorResult(error instanceof Error ? error.message : 'Could not list databases')
   )
 }
 
