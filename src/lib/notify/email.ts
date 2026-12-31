@@ -1,4 +1,5 @@
 import { lookup as dnsLookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
 import nodemailer from 'nodemailer'
 import {
   classifyIp,
@@ -7,7 +8,6 @@ import {
   validateHttpUrl,
   webhookUrlPolicy,
 } from '@/lib/net/url-guard'
-import { createPinnedLookup } from '@/lib/net/pinned-fetch'
 import { payloadToTags, type BackupFailedPayload } from '@/lib/notify/failure-webhook'
 
 export type SmtpTlsMode = 'none' | 'starttls' | 'implicit'
@@ -59,8 +59,6 @@ export function validateEmailConfigShape(
   } else {
     const policy = {
       ...webhookUrlPolicy(),
-      allowPrivate: true,
-      allowCgnat: true,
       allowHttp: false as const,
       label: 'SMTP server',
     }
@@ -313,8 +311,17 @@ export async function sendEmailNotification(
 
   const timeoutMs = options.timeoutMs ?? 10_000
   const mail = buildNotificationEmail(payload, options.instanceName ?? '')
+  // Connect to the already-checked address; nodemailer 11 resolves names on
+  // its own (ignores `lookup`), so keeping the hostname here would let a
+  // second DNS answer bypass the private-address check. The hostname stays as
+  // SNI/servername for certificate verification.
+  const normalizedHost = normalizeHostname(config.host)
+  const pinnedAddress =
+    resolved.addresses.find((address) => isIP(address) === 4) ??
+    resolved.addresses[0]!
   const transportOptions: Record<string, unknown> = {
-    host: config.host,
+    host: pinnedAddress,
+    ...(isIP(normalizedHost) ? {} : { servername: normalizedHost }),
     port: config.port,
     secure: config.tls === 'implicit',
     requireTLS: config.tls === 'starttls',
@@ -322,7 +329,6 @@ export async function sendEmailNotification(
     connectionTimeout: timeoutMs,
     greetingTimeout: timeoutMs,
     socketTimeout: timeoutMs,
-    lookup: createPinnedLookup(resolved.addresses),
     ...(config.user
       ? { auth: { user: config.user, pass: config.password ?? '' } }
       : {}),

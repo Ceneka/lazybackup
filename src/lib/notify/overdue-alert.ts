@@ -501,19 +501,33 @@ export async function runOverdueCheck(
 }
 
 /**
- * One pass of the 10-minute checker: resend failure alerts that did not get
- * through, then look for overdue backups. The first is independent of the
- * overdue opt-out.
+ * One pass of the 10-minute checker. Look for overdue backups first: an
+ * overdue alert that failed is retried by its dispatch (same outbox row); if
+ * the outbox resend ran first and delivered it, the overdue check would send
+ * the same alert a second time because its dedupe state is still unmarked.
+ * The outbox resend is independent of the overdue opt-out.
  */
-export async function runAlertChecks(): Promise<void> {
+export async function runAlertChecks(overrides: {
+  resend?: () => Promise<{ sent: number; failed?: number; dropped?: number }>
+  overdue?: () => Promise<unknown>
+} = {}): Promise<void> {
   try {
-    const { resendUndeliveredAlerts } = await import('@/lib/notify/alert-outbox')
-    const { sent } = await resendUndeliveredAlerts()
+    await (overrides.overdue ? overrides.overdue() : runOverdueCheck())
+  } catch (error) {
+    console.error('Overdue alert check failed:', error)
+  }
+  try {
+    const resend =
+      overrides.resend ??
+      (async () => {
+        const { resendUndeliveredAlerts } = await import('@/lib/notify/alert-outbox')
+        return resendUndeliveredAlerts()
+      })
+    const { sent } = await resend()
     if (sent > 0) console.log(`Delivered ${sent} failure alert(s) that had failed before`)
   } catch (error) {
     console.error('Resending failure alerts failed:', error)
   }
-  await runOverdueCheck()
 }
 
 type OverdueTimers = {

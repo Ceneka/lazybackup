@@ -186,19 +186,66 @@ export async function resendUndeliveredAlerts(
     .orderBy(orm.desc(alertOutbox.createdAt))
   if (stored.length === 0) return result
 
-  const expired = stored.filter(
-    (row, index) =>
-      index >= ALERT_MAX_STORED ||
-      row.attempts >= ALERT_MAX_ATTEMPTS ||
-      now.getTime() - row.createdAt.getTime() > ALERT_MAX_AGE_MS
-  )
+  const parsedRows: Array<{
+    row: (typeof stored)[number]
+    payload: BackupFailedPayload
+    baseId: string
+    targetKey: string
+  }> = []
+  const unreadableIds: string[] = []
+  for (const row of stored) {
+    let payload: BackupFailedPayload
+    try {
+      payload = JSON.parse(row.payload) as BackupFailedPayload
+    } catch {
+      unreadableIds.push(row.id)
+      continue
+    }
+    if (!payload || typeof payload !== 'object') {
+      unreadableIds.push(row.id)
+      continue
+    }
+    const baseId = alertId(payload)
+    let targetKey = 'main'
+    if (row.id !== baseId) {
+      if (!row.id.startsWith(`${baseId}:`)) {
+        unreadableIds.push(row.id)
+        continue
+      }
+      targetKey = row.id.slice(baseId.length + 1)
+    }
+    parsedRows.push({ row, payload, baseId, targetKey })
+  }
+  if (unreadableIds.length > 0) {
+    await db.delete(alertOutbox).where(orm.inArray(alertOutbox.id, unreadableIds))
+    result.dropped += unreadableIds.length
+  }
+
+  // Limits are per target: a dead channel must not push another target's
+  // pending alerts out of the outbox.
+  const expired: typeof parsedRows = []
+  const kept: typeof parsedRows = []
+  const perTarget = new Map<string, number>()
+  for (const item of parsedRows) {
+    const count = (perTarget.get(item.targetKey) ?? 0) + 1
+    perTarget.set(item.targetKey, count)
+    if (
+      count > ALERT_MAX_STORED ||
+      item.row.attempts >= ALERT_MAX_ATTEMPTS ||
+      now.getTime() - item.row.createdAt.getTime() > ALERT_MAX_AGE_MS
+    ) {
+      expired.push(item)
+    } else {
+      kept.push(item)
+    }
+  }
   if (expired.length > 0) {
-    const ids = expired.map((row) => row.id)
+    const ids = expired.map((item) => item.row.id)
     await db.delete(alertOutbox).where(orm.inArray(alertOutbox.id, ids))
-    result.dropped = expired.length
+    result.dropped += expired.length
     console.error(
       `Gave up on ${expired.length} undelivered failure alert(s): ${ids.slice(0, 5).join(', ')}` +
-        (expired[0]!.lastError ? ` (last error: ${expired[0]!.lastError})` : '')
+        (expired[0]!.row.lastError ? ` (last error: ${expired[0]!.row.lastError})` : '')
     )
   }
 
@@ -238,36 +285,20 @@ export async function resendUndeliveredAlerts(
       }
     })
 
-  const gone = new Set(expired.map((row) => row.id))
-  const due = stored
-    .filter((row) => !gone.has(row.id) && row.nextAttemptAt.getTime() <= now.getTime())
+  const due = kept
+    .filter((item) => item.row.nextAttemptAt.getTime() <= now.getTime())
     .reverse()
-    .slice(0, RESEND_BATCH)
 
   const consecutiveByTarget = new Map<string, number>()
   let mainWebhookLoaded = false
   let mainWebhook: FailureWebhookConfig | null = null
+  let attempted = 0
 
-  for (const row of due) {
-    let payload: BackupFailedPayload
-    try {
-      payload = JSON.parse(row.payload) as BackupFailedPayload
-    } catch {
-      await db.delete(alertOutbox).where(orm.eq(alertOutbox.id, row.id))
-      result.dropped += 1
-      continue
-    }
-    const baseId = alertId(payload)
-    let targetKey = 'main'
-    if (row.id !== baseId) {
-      if (!row.id.startsWith(`${baseId}:`)) {
-        await db.delete(alertOutbox).where(orm.eq(alertOutbox.id, row.id))
-        result.dropped += 1
-        continue
-      }
-      targetKey = row.id.slice(baseId.length + 1)
-    }
+  for (const item of due) {
+    if (attempted >= RESEND_BATCH) break
+    const { row, payload, baseId, targetKey } = item
     const consecutive = consecutiveByTarget.get(targetKey) ?? 0
+    // Do not let one dead target's backlog hide other targets' alerts.
     if (consecutive >= STOP_AFTER_CONSECUTIVE_FAILURES) continue
 
     let sender: ((payload: BackupFailedPayload) => Promise<SendResult>) | null = null
@@ -323,6 +354,7 @@ export async function resendUndeliveredAlerts(
     if (!sender) continue
 
     const enriched = await enrich(payload)
+    attempted += 1
     let outcome: SendResult
     try {
       outcome = await sender(enriched)

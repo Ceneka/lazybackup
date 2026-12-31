@@ -277,7 +277,8 @@ export async function getNotificationChannel(
 }
 
 export async function createNotificationChannel(
-  input: unknown
+  input: unknown,
+  options: { redactWebhookSecrets?: boolean } = {}
 ): Promise<NotificationChannelView> {
   const parsed = notificationChannelCreateSchema.parse(input) as NotificationChannelCreateInput
   const name = parsed.name.trim()
@@ -315,12 +316,13 @@ export async function createNotificationChannel(
     updatedAt: now,
   }
   await db.insert(notificationChannels).values(row)
-  return redactChannel(row)
+  return redactChannel(row, options)
 }
 
 export async function updateNotificationChannel(
   id: string,
-  input: unknown
+  input: unknown,
+  options: { redactWebhookSecrets?: boolean } = {}
 ): Promise<NotificationChannelView> {
   const parsed = notificationChannelUpdateSchema.parse(input) as NotificationChannelUpdateInput
   const existing = await getNotificationChannel(id)
@@ -352,7 +354,7 @@ export async function updateNotificationChannel(
     .update(notificationChannels)
     .set(updated)
     .where(eq(notificationChannels.id, id))
-  return redactChannel({ ...existing, ...updated })
+  return redactChannel({ ...existing, ...updated }, options)
 }
 
 export async function deleteNotificationChannel(id: string): Promise<boolean> {

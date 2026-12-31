@@ -32,7 +32,7 @@ const {
 const { resendUndeliveredAlerts } = await import('./alert-outbox')
 const { notifyBackupSuccess } = await import('./success-ping')
 const { testChannelConfig } = await import('./channel-test')
-const { runOverdueCheck } = await import('./overdue-alert')
+const { runAlertChecks, runOverdueCheck } = await import('./overdue-alert')
 const { buildBackupFailedPayload, withPayloadDefaults } = await import('./failure-webhook')
 
 const START = new Date('2026-08-13T12:00:00.000Z')
@@ -140,6 +140,32 @@ describe('notification channels CRUD', () => {
     expect(await deleteNotificationChannel(created.id)).toBe(true)
     expect(await deleteNotificationChannel(created.id)).toBe(false)
     expect(await listNotificationChannels()).toEqual([])
+  })
+
+  test('webhook channel responses can be redacted for Bearer callers on create and update', async () => {
+    const input = {
+      name: 'Secret hook',
+      type: 'webhook',
+      config: {
+        url: 'https://hooks.example.com/bot-secret-token?token=query-secret',
+        method: 'POST',
+        headersRaw: 'Authorization: Bearer header-secret',
+        bodyTemplate: '{"token":"body-secret"}',
+      },
+    }
+    const created = await createNotificationChannel(input, { redactWebhookSecrets: true })
+    expect(JSON.stringify(created)).not.toMatch(/bot-secret-token|query-secret|header-secret|body-secret/)
+    const updated = await updateNotificationChannel(
+      created.id,
+      { enabled: false },
+      { redactWebhookSecrets: true }
+    )
+    expect(JSON.stringify(updated)).not.toMatch(/bot-secret-token|query-secret|header-secret|body-secret/)
+    expect(updated.config).toMatchObject({
+      url: 'https://hooks.example.com',
+      headersRaw: '***',
+      bodyTemplate: '***',
+    })
   })
 
   test('rejects invalid webhook URLs, unknown events and bad SMTP shapes', async () => {
@@ -317,6 +343,138 @@ describe('dispatcher and outbox', () => {
     expect(enriched.sort()).toEqual(['h1', 'old1'])
     expect(await database.select().from(schema.alertOutbox)).toEqual([])
   })
+
+  test('a dead channel cannot push another target out of the outbox or starve it', async () => {
+    const mainPayload = {
+      event: 'backup.failed',
+      backupName: 'Main',
+      configId: null,
+      historyId: 'main',
+      errorMessage: 'boom',
+      endedAt: START.toISOString(),
+    }
+    await database.insert(schema.alertOutbox).values({
+      id: 'backup.failed:main',
+      payload: JSON.stringify(mainPayload),
+      attempts: 0,
+      createdAt: START,
+      nextAttemptAt: START,
+    })
+    // 205 queued alerts for one dead channel, newer than the main row.
+    for (let i = 0; i < 205; i += 1) {
+      const historyId = `dead-${i}`
+      await database.insert(schema.alertOutbox).values({
+        id: `backup.failed:${historyId}:ch-dead`,
+        payload: JSON.stringify({ ...mainPayload, historyId }),
+        attempts: 0,
+        createdAt: later(1000 + i),
+        nextAttemptAt: START,
+      })
+    }
+    const delivered: string[] = []
+    const result = await resendUndeliveredAlerts({
+      database,
+      now: later(60 * 60 * 1000),
+      loadWebhook: async () => ({
+        url: 'https://hooks.example.com/main',
+        method: 'POST',
+        headersRaw: '',
+        bodyTemplate: '',
+      }),
+      loadChannel: async (id) =>
+        id === 'ch-dead'
+          ? {
+              enabled: true,
+              type: 'email',
+              config: JSON.stringify({
+                host: 'smtp.example.com',
+                port: 587,
+                tls: 'starttls',
+                from: 'backup@example.com',
+                to: ['ops@example.com'],
+              }),
+            }
+          : null,
+      enrich: async (payload) => payload,
+      send: async (_cfg, payload) => {
+        if (payload.historyId === 'main') {
+          delivered.push(payload.historyId)
+          return { ok: true }
+        }
+        return { ok: false, error: 'dead channel' }
+      },
+      recordChannel: async () => {},
+    })
+    expect(delivered).toEqual(['main'])
+    expect(result.sent).toBe(1)
+    const rows = await database.select().from(schema.alertOutbox)
+    expect(rows.some((row) => row.id === 'backup.failed:main')).toBe(false)
+    expect(rows.length).toBeLessThanOrEqual(200)
+  })
+
+  test('a dead channel backlog does not starve other targets in one pass', async () => {
+    const mainPayload = {
+      event: 'backup.failed',
+      backupName: 'Main',
+      configId: null,
+      historyId: 'main',
+      errorMessage: 'boom',
+      endedAt: START.toISOString(),
+    }
+    for (let i = 0; i < 20; i += 1) {
+      const historyId = `dead-${i}`
+      await database.insert(schema.alertOutbox).values({
+        id: `backup.failed:${historyId}:ch-dead`,
+        payload: JSON.stringify({ ...mainPayload, historyId }),
+        attempts: 0,
+        createdAt: later(i),
+        nextAttemptAt: START,
+      })
+    }
+    await database.insert(schema.alertOutbox).values({
+      id: 'backup.failed:main',
+      payload: JSON.stringify(mainPayload),
+      attempts: 0,
+      createdAt: later(1000),
+      nextAttemptAt: START,
+    })
+    const delivered: string[] = []
+    const result = await resendUndeliveredAlerts({
+      database,
+      now: later(60 * 60 * 1000),
+      loadWebhook: async () => ({
+        url: 'https://hooks.example.com/main',
+        method: 'POST',
+        headersRaw: '',
+        bodyTemplate: '',
+      }),
+      loadChannel: async (id) =>
+        id === 'ch-dead'
+          ? {
+              enabled: true,
+              type: 'email',
+              config: JSON.stringify({
+                host: 'smtp.example.com',
+                port: 587,
+                tls: 'starttls',
+                from: 'backup@example.com',
+                to: ['ops@example.com'],
+              }),
+            }
+          : null,
+      enrich: async (payload) => payload,
+      send: async (_cfg, payload) => {
+        if (payload.historyId === 'main') {
+          delivered.push(payload.historyId)
+          return { ok: true }
+        }
+        return { ok: false, error: 'dead channel' }
+      },
+      recordChannel: async () => {},
+    })
+    expect(delivered).toEqual(['main'])
+    expect(result.sent).toBe(1)
+  })
 })
 
 describe('backup.warning and per-backup success ping', () => {
@@ -452,6 +610,22 @@ describe('overdue alerts without the main webhook', () => {
     expect(sent).toHaveLength(1)
     expect(sent[0]).toMatchObject({ event: 'backup.overdue', backupName: 'Hourly' })
     expect(saved).toEqual({ cfg1: '2026-08-13T07:00:00.000Z' })
+  })
+})
+
+describe('alert check pass order', () => {
+  test('overdue check runs before outbox resend so a retried alert is not sent twice', async () => {
+    const calls: string[] = []
+    await runAlertChecks({
+      overdue: async () => {
+        calls.push('overdue')
+      },
+      resend: async () => {
+        calls.push('resend')
+        return { sent: 0, failed: 0, dropped: 0 }
+      },
+    })
+    expect(calls).toEqual(['overdue', 'resend'])
   })
 })
 

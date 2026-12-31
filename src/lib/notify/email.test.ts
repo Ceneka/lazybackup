@@ -42,6 +42,18 @@ describe('validateEmailConfigShape', () => {
     expect(validateEmailConfigShape({ ...config, to: ['ok@example.com', 'bad\n@example.com'] }).ok).toBe(false)
     expect(validateEmailConfigShape({ ...config, user: '', password: 'secret' }).ok).toBe(false)
   })
+
+  test('follows ALLOW_LAN_WEBHOOKS for private SMTP hosts', () => {
+    const previous = process.env.ALLOW_LAN_WEBHOOKS
+    process.env.ALLOW_LAN_WEBHOOKS = 'false'
+    try {
+      expect(validateEmailConfigShape({ ...config, host: '192.168.1.9' }).ok).toBe(false)
+      expect(validateEmailConfigShape({ ...config, host: 'localhost' }).ok).toBe(false)
+    } finally {
+      if (previous === undefined) delete process.env.ALLOW_LAN_WEBHOOKS
+      else process.env.ALLOW_LAN_WEBHOOKS = previous
+    }
+  })
 })
 
 describe('buildNotificationEmail', () => {
@@ -129,12 +141,14 @@ describe('sendEmailNotification', () => {
     )
     expect(ok.ok).toBe(true)
     expect(capturedOptions).toMatchObject({
-      host: 'smtp.example.com',
+      host: '127.0.0.1',
+      servername: 'smtp.example.com',
       port: 587,
       secure: false,
       requireTLS: true,
       auth: { user: 'mailer', pass: 'super-secret-password' },
     })
+    expect(capturedOptions).not.toHaveProperty('lookup')
     expect(capturedMessage?.subject).toBe('[LazyBackup] Backup failed')
     expect(capturedMessage?.to).toBe('ops@example.com, admin@example.com')
 

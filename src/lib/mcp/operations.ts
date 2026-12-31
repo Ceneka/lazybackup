@@ -24,6 +24,7 @@ import {
 import { cancelRun } from '@/lib/backup/run-control'
 import { restoreDatabaseBackup, restoreDockerVolumeBackup, restoreGitRepoBackup, restorePathBackup } from '@/lib/backup'
 import { listHistoryFiles } from '@/lib/backup/file-browser'
+import { restoreDatabaseNameError } from '@/lib/database'
 import { normalizeSelectionPaths } from '@/lib/backup/archive-content'
 import { writeAuditLog, type AuditActor } from '@/lib/auth/audit'
 import { attachLastValidation, validateBackupConfig } from '@/lib/backup/validate'
@@ -570,14 +571,13 @@ export async function restoreHistoryOp(
         dbUser: effective.dbUser ?? historyEntry.backupConfig?.dbUser,
       },
     })
-    const allowRetarget = Boolean(
-      opts.databaseName ||
-        opts.volumeName ||
-        opts.targetPath ||
-        opts.targetServerId ||
-        opts.databaseTarget ||
-        opts.createDatabase
-    )
+    if (sourceType === 'database' && opts.databaseName) {
+      const engine = effective.dbEngine ?? historyEntry.backupConfig?.dbEngine
+      if (engine !== 'sqlite') {
+        const nameError = restoreDatabaseNameError(opts.databaseName, engine)
+        if (nameError) return errorResult(nameError)
+      }
+    }
     const retargeted = restoreRequestIsRetarget(
       {
         targetPath: opts.targetPath,
@@ -590,6 +590,10 @@ export async function restoreHistoryOp(
     )
     // Bearer tokens without remote_exec may only replay the original target.
     assertMcpCanRetargetRestore(ctx, retargeted)
+    // Do not blanket-allow retargeting just because a target field was sent:
+    // the pipeline re-checks against the run's real connection (e.g. a linked
+    // copy parent) and must refuse a retarget the upper check missed.
+    const allowRetarget = retargeted
     if (
       sourceType !== 'database' &&
       sourceType !== 'docker_volume' &&
