@@ -22,7 +22,7 @@ Open http://localhost:3000 and set an app password. The command publishes the po
 
 To back up folders of this machine, mount them too, for example `-v /srv:/source:ro`.
 
-The image has no Docker CLI and no PostgreSQL / MySQL client tools. For Docker volumes and those databases on this machine, add it as an SSH server: see [Docker volumes](https://github.com/Ceneka/lazybackup/blob/main/docs/docker-volumes.md).
+The image includes the Docker CLI but no PostgreSQL / MySQL client tools. For Docker volumes and databases in containers on this machine, either mount the Docker socket (`-v /var/run/docker.sock:/var/run/docker.sock`; this gives control of the whole host, so use it only with an app password and not exposed to the internet) and choose the Docker client (`docker exec`), or add it as an SSH server: see [Docker volumes](https://github.com/Ceneka/lazybackup/blob/main/docs/docker-volumes.md).
 
 ## Tags
 

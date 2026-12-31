@@ -14,6 +14,7 @@ import { LINKED_COPY_SCHEDULE, LINKED_COPY_SOURCE_PATH } from './linked-copy';
 import { dedupDestinationPathIssue } from '@/lib/dedup/destination-path';
 import { isValidRestoreTestImage } from './restore-test/image';
 import { defaultEnableDedup } from './dedup-default';
+import { defaultEnableVersioning } from './versioning-default';
 import {
   PRESERVE_METADATA_COPY_ISSUE,
   preserveMetadataCombinationIssue,
@@ -83,7 +84,7 @@ const backupConfigFields = {
   preBackupCommands: z.string().nullable().optional(),
   /** Run after a successful run; a non-zero exit is logged, never fails the run. */
   postBackupCommands: z.string().nullable().optional(),
-  /** Run when a run fails (skipped for an operator cancel, runs on a time limit). */
+  /** Run when a run fails or times out; on a user cancel only if pre-backup commands started. */
   onFailureCommands: z.string().nullable().optional(),
   dbEngine: dbEngineSchema.nullable().optional(),
   dbClient: dbClientSchema.nullable().optional(),
@@ -110,7 +111,7 @@ const backupConfigFields = {
    * files and numeric ids (-H -A -X -S --numeric-ids). Copies inherit it.
    */
   preserveMetadata: z.boolean(),
-  /** Opt out of the empty-source guard (path and Docker volume backups, and copies). */
+  /** Opt out of the empty-source guard (path, Docker volume and database backups, and copies). */
   allowEmptySource: z.boolean(),
   /** Optional transfer cap in KiB/s (rsync --bwlimit unit); null/omitted = unlimited */
   bandwidthLimitKbps: z
@@ -195,8 +196,10 @@ const retentionPolicyFields = {
 /** Cross-field retention rules: save and preview must agree on what is valid. */
 function refineRetentionPolicy(
   data: {
-    enableVersioning: boolean;
+    enableVersioning?: boolean;
+    destinationKind?: string;
     enableFileRetention: boolean;
+    deleteExtraneous?: boolean;
     versionRetentionMode?: 'count' | 'gfs';
     gfsKeepDaily?: number | null;
     gfsKeepWeekly?: number | null;
@@ -204,7 +207,14 @@ function refineRetentionPolicy(
   },
   ctx: z.RefinementCtx
 ): void {
-  if (data.enableVersioning && data.enableFileRetention) {
+  const enableVersioning =
+    data.enableVersioning ??
+    defaultEnableVersioning({
+      destinationKind: data.destinationKind ?? 'local',
+      enableFileRetention: data.enableFileRetention,
+      deleteExtraneous: data.deleteExtraneous ?? false,
+    });
+  if (enableVersioning && data.enableFileRetention) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: 'File retention cannot be enabled together with versioning',
@@ -252,6 +262,11 @@ const backupConfigObjectSchema = z.object(describeFields({
   restoreTestIntervalDays: backupConfigFields.restoreTestIntervalDays.default(null),
   restoreTestImage: backupConfigFields.restoreTestImage.default(null),
   ...retentionPolicyFields,
+  // Omitted → resolved in the transform (see defaultEnableVersioning). The
+  // preview schema keeps its stored-value defaults in retentionPolicyFields.
+  enableVersioning: backupConfigFields.enableVersioning.optional(),
+  // New backups keep 7 versions; the preview schema keeps its stored default.
+  versionsToKeep: backupConfigFields.versionsToKeep.default(7),
 }));
 
 export const backupConfigSchema = backupConfigObjectSchema
@@ -615,6 +630,13 @@ export const backupConfigSchema = backupConfigObjectSchema
       !enableEncryption &&
       !enableDedup &&
       Boolean(data.deleteExtraneous);
+    const enableVersioning =
+      data.enableVersioning ??
+      defaultEnableVersioning({
+        destinationKind: data.destinationKind,
+        enableFileRetention: Boolean(data.enableFileRetention),
+        deleteExtraneous: Boolean(data.deleteExtraneous),
+      });
     if (isCopy) {
       // Ignore every source field: the runner derives the transfer source from
       // the parent run. Placeholders keep the NOT NULL columns valid.
@@ -637,6 +659,7 @@ export const backupConfigSchema = backupConfigObjectSchema
         destinationPeerId: isPeer ? data.destinationPeerId || null : null,
         enableEncryption,
         enableDedup,
+        enableVersioning,
         deleteExtraneous: false,
         preserveMetadata: false,
         instanceBackupPassphrase: null,
@@ -680,10 +703,13 @@ export const backupConfigSchema = backupConfigObjectSchema
       // Instance archives use optional passphrase, never instance age keys / Bro encrypt
       enableEncryption,
       enableDedup,
+      enableVersioning,
       deleteExtraneous,
       preserveMetadata: Boolean(data.preserveMetadata),
       allowEmptySource:
-        (data.sourceType === 'path' || data.sourceType === 'docker_volume') &&
+        (data.sourceType === 'path' ||
+          data.sourceType === 'docker_volume' ||
+          data.sourceType === 'database') &&
         Boolean(data.allowEmptySource),
       instanceBackupPassphrase: isInstance
         ? data.instanceBackupPassphrase ?? null

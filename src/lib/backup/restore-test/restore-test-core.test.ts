@@ -24,6 +24,7 @@ const { testLocalPathTree } = await import('./tree');
 const {
   cleanupRestoreTestContainers,
   markRestoreTestContainerActive,
+  openLocalDockerHost,
   restoreTestContainerName,
   startRestoreTestContainerCleanup,
   unmarkRestoreTestContainerActive,
@@ -67,6 +68,37 @@ function gitEnv(): NodeJS.ProcessEnv {
     GIT_COMMITTER_EMAIL: 'restore-test@example.com',
   };
 }
+
+describe('restore-test local Docker host', () => {
+  test('reports the socket mount and SSH options when Docker is unreachable', async () => {
+    const logs: string[] = [];
+    const unavailable: string[] = [];
+    const host = await openLocalDockerHost({
+      log: (line: string) => logs.push(line),
+      onUnavailable: (message: string) => unavailable.push(message),
+      exec: async () => ({
+        stdout: '',
+        stderr:
+          'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?',
+        code: 1,
+      }),
+    });
+
+    expect(host).toBeNull();
+    expect(logs.join('\n')).toContain('-v /var/run/docker.sock:/var/run/docker.sock');
+    expect(logs.join('\n')).toContain('control of the whole host');
+    expect(unavailable).toHaveLength(1);
+    expect(unavailable[0]).toContain('add this machine as a Server over SSH');
+  });
+
+  test('opens the local Docker host when docker info succeeds', async () => {
+    const host = await openLocalDockerHost({
+      exec: async () => ({ stdout: '', stderr: '', code: 0 }),
+    });
+    expect(host?.kind).toBe('local');
+    await host?.dispose();
+  });
+});
 
 describe('restore-test archive check', () => {
   test('extracts a tar.gz to a temp dir and compares file/byte counts', async () => {

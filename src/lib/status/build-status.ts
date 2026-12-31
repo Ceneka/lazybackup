@@ -39,9 +39,13 @@ export type StatusSnapshot = {
     enabledCount: number
     withPassphraseCount: number
     lastSuccessAgeDays: number | null
+    /** Every enabled instance backup lands on this host's local disk. */
+    allEnabledOnThisHost?: boolean
   }
   notifications: {
     failureWebhookConfigured: boolean
+    /** A success ping (dead-man switch) is configured. */
+    successPingConfigured?: boolean
   }
   apiTokens: {
     activeCount: number
@@ -53,6 +57,23 @@ export type StatusSnapshot = {
     encryptedOrPeerCount: number
     failedLast24h: number
     overdueSchedules: Array<{ id: string; name: string }>
+    /** Enabled parent backups that keep one restore point. */
+    singleRestorePoint?: Array<{ id: string; name: string; deleteExtraneous?: boolean }>
+    /** Enabled parent backups whose only copies are on the source's machine. */
+    sameMachineCopy?: Array<{ id: string; name: string }>
+    /** Enabled backups/copies whose latest finished run failed. */
+    latestRunFailed?: Array<{
+      id: string
+      name: string
+      /** Already counted by the 24-hour failure check. */
+      failedWithin24h?: boolean
+    }>
+  }
+  /** Per-backup restore proof in the last 90 days (instance backups excluded). */
+  restoreProof?: {
+    total: number
+    proven: number
+    unproven: Array<{ id: string; name: string; peer?: boolean }>
   }
   restores: {
     /** Days since the last successful restore; null when never restored. */
@@ -114,6 +135,14 @@ export type StatusSummary = {
 const INSTANCE_STALE_DAYS = 7
 /** A restore older than this no longer proves the current backups work. */
 const RESTORE_STALE_DAYS = 90
+
+/** First five names, then "and N more" like the other checks. */
+function formatNameList(items: ReadonlyArray<{ name: string }>): string {
+  const listed = items.slice(0, 5)
+  const extra = items.length - listed.length
+  const names = listed.map((item) => item.name).join(', ')
+  return extra > 0 ? `${names}, and ${extra} more` : names
+}
 
 /** Build operator-facing safety checks from a gathered snapshot. */
 export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
@@ -198,7 +227,7 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
       href: '/settings?tab=encryption',
     })
   } else if (s.encryption.configured) {
-    if (s.encryption.needsExportAck) {
+    if (s.encryption.needsExportAck && s.encryption.encryptionInUse) {
       checks.push({
         id: 'encryption-export',
         severity: 'warn',
@@ -226,12 +255,14 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
     }
 
     if (s.encryption.encryptionInUse && s.encryption.recoveryRecipientCount === 0) {
+      const exported = s.encryption.activeKeyExportAcknowledged
       checks.push({
         id: 'encryption-recovery',
-        severity: 'warn',
+        severity: exported ? 'info' : 'warn',
         title: 'No recovery recipients',
-        detail:
-          'Add an offline age1… recipient so ciphertext can still be unlocked if this instance is lost.',
+        detail: exported
+          ? 'Your exported age key can unlock backups if this instance is lost. An offline age1… recovery recipient is an optional second way in.'
+          : 'Add an offline age1… recipient so ciphertext can still be unlocked if this instance is lost.',
         href: '/settings?tab=encryption',
       })
     } else if (s.encryption.recoveryRecipientCount > 0) {
@@ -265,9 +296,10 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
 
   // --- Instance meta-backup ---
   if (s.instanceBackup.configCount === 0) {
+    const hasOtherBackups = s.backups.total > 0
     checks.push({
       id: 'instance-backup-missing',
-      severity: 'warn',
+      severity: hasOtherBackups ? 'warn' : 'info',
       title: 'LazyBackup data is not backed up',
       detail:
         'Create an instance backup so SQLite, age keys, and SSH keys can be recovered if this host dies.',
@@ -300,6 +332,16 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
         title: 'Instance backup is stale',
         detail: `Last success was ${s.instanceBackup.lastSuccessAgeDays} days ago (threshold ${INSTANCE_STALE_DAYS} days).`,
         href: '/backups',
+      })
+    } else if (s.instanceBackup.allEnabledOnThisHost) {
+      checks.push({
+        id: 'instance-backup-same-machine',
+        severity: 'warn',
+        title: 'The LazyBackup backup is on this same machine',
+        detail:
+          'If this disk or computer fails, the LazyBackup data, encryption keys and SSH keys are lost with it. Add a second instance backup to S3, another server or a Bro Space friend.',
+        href: '/backups/new?source=lazybackup_instance',
+        linkLabel: 'Add instance backup',
       })
     } else {
       checks.push({
@@ -336,12 +378,16 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
 
   // --- Notifications ---
   if (s.backups.enabled > 0 && !s.notifications.failureWebhookConfigured) {
+    const hasSuccessPing = Boolean(s.notifications.successPingConfigured)
     checks.push({
       id: 'webhook-missing',
-      severity: 'info',
+      severity: hasSuccessPing ? 'info' : 'warn',
       title: 'No failure webhook',
-      detail: 'Optional — get notified when a scheduled backup fails.',
+      detail: hasSuccessPing
+        ? 'A success ping can warn you when backups stop completely. Nobody is told about a single failed run; add a failure webhook to hear about each failure.'
+        : 'Nobody will be told when a backup fails. Add a failure webhook in Settings → Notifications.',
       href: '/settings?tab=notifications#failure-webhook',
+      linkLabel: 'Set up notifications',
     })
   } else if (s.notifications.failureWebhookConfigured) {
     checks.push({
@@ -399,54 +445,115 @@ export function buildStatusChecks(s: StatusSnapshot): StatusCheck[] {
     })
   }
 
-  // --- Restore confidence (informational: never a failure) ---
-  const manualRestoreAge = s.restores.lastSuccessAgeDays
-  const restoreTestAge = s.restoreTests?.lastSuccessAgeDays ?? null
-  const effectiveRestoreAge =
-    manualRestoreAge == null
-      ? restoreTestAge
-      : restoreTestAge == null
-        ? manualRestoreAge
-        : Math.min(manualRestoreAge, restoreTestAge)
-  if (effectiveRestoreAge === null) {
+  // --- One restore point ---
+  const singleRestorePoint = s.backups.singleRestorePoint ?? []
+  if (singleRestorePoint.length > 0) {
+    const warned = singleRestorePoint.filter((c) => !c.deleteExtraneous)
+    const mirrors = singleRestorePoint.filter((c) => c.deleteExtraneous)
+    if (warned.length > 0) {
+      checks.push({
+        id: 'single-restore-point',
+        severity: 'warn',
+        title:
+          warned.length === 1
+            ? 'Backup keeps only one restore point'
+            : 'Backups keep only one restore point',
+        detail: `${formatNameList(warned)} — each run replaces the last copy, so a bad change or a deleted file is in every restore point after the next run. Turn on versioning (keep older versions) or add a linked copy that keeps versions.`,
+        href: warned.length === 1 ? `/backups/${warned[0].id}` : '/backups',
+        linkLabel: warned.length === 1 ? 'Review backup' : 'Review backups',
+      })
+    }
+    if (mirrors.length > 0) {
+      checks.push({
+        id: 'single-restore-point-mirror',
+        severity: 'info',
+        title:
+          mirrors.length === 1
+            ? 'Folder mirror keeps one restore point'
+            : 'Folder mirrors keep one restore point',
+        detail: `${formatNameList(mirrors)} — these folder backups delete files that are gone from the source, so they keep one exact copy. That is expected for a mirror; add versioning or a copy if you need older versions.`,
+        href: mirrors.length === 1 ? `/backups/${mirrors[0].id}` : '/backups',
+        linkLabel: mirrors.length === 1 ? 'Review backup' : 'Review backups',
+      })
+    }
+  }
+
+  // --- Copies only on the source's machine ---
+  const sameMachineCopy = s.backups.sameMachineCopy ?? []
+  if (sameMachineCopy.length > 0) {
     checks.push({
-      id: 'restore-untested',
+      id: 'same-machine-copy',
       severity: 'warn',
-      title: 'Backups have never been restore-tested',
-      detail:
-        'A backup you never restored is only a guess. Restore a recent run to a scratch path or enable a restore test on the backup to verify it.',
-      href: '/history',
-      linkLabel: 'Pick a run to restore',
+      title:
+        sameMachineCopy.length === 1
+          ? 'Backup is on the same machine as the source'
+          : 'Backups are on the same machine as the source',
+      detail: `${formatNameList(sameMachineCopy)} — if this machine or disk fails, the backup is lost with the source. Copy it to another server, S3 or a Bro Space friend (change the destination or add a linked copy).`,
+      href: sameMachineCopy.length === 1 ? `/backups/${sameMachineCopy[0].id}` : '/backups',
+      linkLabel: sameMachineCopy.length === 1 ? 'Review backup' : 'Review backups',
     })
-  } else if (effectiveRestoreAge > RESTORE_STALE_DAYS) {
+  }
+
+  // --- Latest finished run failed (older failures, copies included) ---
+  const overdueIds = new Set(s.backups.overdueSchedules.map((item) => item.id))
+  const latestRunFailed = (s.backups.latestRunFailed ?? []).filter(
+    (item) => !item.failedWithin24h && !overdueIds.has(item.id)
+  )
+  if (latestRunFailed.length > 0) {
     checks.push({
-      id: 'restore-stale',
+      id: 'latest-run-failed',
       severity: 'warn',
-      title: 'Last successful restore is old',
-      detail: `The last restore (manual or restore test) succeeded ${effectiveRestoreAge} days ago (threshold ${RESTORE_STALE_DAYS}). Restore a recent run to a scratch path or run a restore test to re-check it.`,
-      href: '/history',
-      linkLabel: 'Pick a run to restore',
+      title:
+        latestRunFailed.length === 1
+          ? 'Latest backup run failed'
+          : 'Latest backup runs failed',
+      detail: `${formatNameList(latestRunFailed)} — the newest finished run failed and no later run has succeeded. Open the run to read the error, fix the cause and run it again.`,
+      href: latestRunFailed.length === 1 ? `/backups/${latestRunFailed[0].id}` : '/backups',
+      linkLabel: latestRunFailed.length === 1 ? 'Review backup' : 'Review backups',
     })
-  } else {
-    const sourceNote =
-      manualRestoreAge == null && restoreTestAge != null
-        ? 'A restore test succeeded'
-        : restoreTestAge != null &&
-            manualRestoreAge != null &&
-            restoreTestAge < manualRestoreAge
-          ? 'A restore test succeeded'
-          : 'A restore succeeded'
-    checks.push({
-      id: 'restore-tested',
-      severity: 'ok',
-      title: 'Restore tested recently',
-      detail:
-        effectiveRestoreAge === 0
-          ? `${sourceNote} today.`
-          : `${sourceNote} ${effectiveRestoreAge} day${effectiveRestoreAge === 1 ? '' : 's'} ago.`,
-      href: '/history',
-      linkLabel: 'View restores',
-    })
+  }
+
+  // --- Restore confidence: proven per backup in the last 90 days ---
+  const restoreProof = s.restoreProof
+  if (restoreProof && restoreProof.total > 0) {
+    const { total, proven, unproven } = restoreProof
+    if (proven === 0) {
+      const peerNote = unproven.some((backup) => backup.peer)
+        ? ' Bro Space backups cannot run scheduled restore tests; restore one from History.'
+        : ''
+      checks.push({
+        id: 'restore-untested',
+        severity: 'warn',
+        title: `No backup was restore-tested in the last ${RESTORE_STALE_DAYS} days`,
+        detail: `None of the ${total} enabled backups was restored or passed a restore test in the last ${RESTORE_STALE_DAYS} days. A backup you never restored is only a guess. Unproven: ${formatNameList(unproven)}. Restore a recent run to a scratch path or enable a scheduled restore test.${peerNote}`,
+        href: '/history',
+        linkLabel: 'Pick a run to restore',
+      })
+    } else if (proven < total) {
+      const peerNote = unproven.some((backup) => backup.peer)
+        ? ' Bro Space backups cannot run scheduled restore tests; restore one from History.'
+        : ''
+      checks.push({
+        id: 'restore-partial',
+        severity: 'info',
+        title: `Restore proven for ${proven} of ${total} backups`,
+        detail: `Not restored or restore-tested in the last ${RESTORE_STALE_DAYS} days: ${formatNameList(unproven)}. Restore a recent run to a scratch path, or enable a scheduled restore test on the backup.${peerNote}`,
+        href: unproven.length === 1 ? `/backups/${unproven[0].id}` : '/backups',
+        linkLabel: unproven.length === 1 ? 'Review backup' : 'Review backups',
+      })
+    } else {
+      checks.push({
+        id: 'restore-tested',
+        severity: 'ok',
+        title:
+          total === 1
+            ? 'Restore proven for your backup'
+            : `Restore proven for all ${total} backups`,
+        detail: `Every enabled backup was restored or passed a restore test in the last ${RESTORE_STALE_DAYS} days.`,
+        href: '/history',
+        linkLabel: 'View restores',
+      })
+    }
   }
 
   // --- Restore test failures / unavailable scheduled tests ---

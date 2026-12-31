@@ -39,6 +39,7 @@ import {
   restoreNeedsOverwriteConfirm,
   restoreOverwriteConfirmLabel,
   restoreSupportsTargetModes,
+  restoreTargetContainerWarning,
   type RestoreTargetMode,
 } from "@/lib/backup/restore-defaults"
 import { isChangedArtifactMessage } from "@/lib/backup/changed-artifact-text"
@@ -69,6 +70,7 @@ import {
 } from "@/lib/peer/friend-copy"
 import { PEER_RECALL_WAITING_MESSAGE } from "@/lib/peer/recall-pending"
 import { cn, formatBytes } from "@/lib/utils"
+import { useQuery } from "@tanstack/react-query"
 import { format } from "date-fns"
 import { AlertTriangleIcon, CheckCircle2Icon, RotateCcwIcon } from "lucide-react"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
@@ -255,6 +257,7 @@ export function HistoryRestoreButton({
       ? LOCAL_HOST_VALUE
       : originalServerId || LOCAL_HOST_VALUE
   const [targetHost, setTargetHost] = useState(defaultHostValue)
+  const [containerTargetCheckPath, setContainerTargetCheckPath] = useState("")
 
   const peerId = peerIdForHistoryRow({
     artifactPath: entry.artifactPath,
@@ -319,6 +322,46 @@ export function HistoryRestoreButton({
     if (entry.restoreDefaults) return
     setTargetHost(defaultHostValue)
   }, [defaultHostValue, entry.restoreDefaults])
+
+  const localPathTarget =
+    (isPath || isGit) && sourceKind !== "s3" && targetHost === LOCAL_HOST_VALUE
+      ? targetName.trim()
+      : ""
+  useEffect(() => {
+    if (!open || !localPathTarget) {
+      setContainerTargetCheckPath("")
+      return
+    }
+    const timer = setTimeout(() => setContainerTargetCheckPath(localPathTarget), 250)
+    return () => clearTimeout(timer)
+  }, [open, localPathTarget])
+  const containerTargetQuery = useQuery({
+    queryKey: ["backups", "storage-root", "restore-target", containerTargetCheckPath],
+    enabled: open && Boolean(containerTargetCheckPath),
+    staleTime: 30_000,
+    retry: false,
+    queryFn: async () => {
+      const response = await fetch(
+        `/api/backups/storage-root?path=${encodeURIComponent(containerTargetCheckPath)}`
+      )
+      if (!response.ok) throw new Error("Failed to check restore target")
+      return response.json() as Promise<{
+        inContainer?: boolean
+        pathOnMountedVolume?: boolean | null
+      }>
+    },
+  })
+  const containerTargetWarning =
+    open &&
+    !restoredTarget &&
+    containerTargetCheckPath &&
+    containerTargetCheckPath === targetName.trim()
+      ? restoreTargetContainerWarning({
+          inContainer: Boolean(containerTargetQuery.data?.inContainer),
+          targetPath: containerTargetCheckPath,
+          targetOnMountedVolume: containerTargetQuery.data?.pathOnMountedVolume,
+        })
+      : null
 
   // Contract C5: the run snapshot's host wins over the live config.
   useEffect(() => {
@@ -1032,6 +1075,13 @@ export function HistoryRestoreButton({
                       ? "Overwrites the original source. Files at the target that are not in the backup are not deleted."
                       : "Writes a fresh copy next to the original; the original stays untouched. Files at the target that are not in the backup are not deleted."}
               </p>
+              {containerTargetWarning ? (
+                <Alert variant="warning">
+                  <AlertTriangleIcon className="h-4 w-4" />
+                  <AlertTitle>Restore target is inside the container</AlertTitle>
+                  <AlertDescription>{containerTargetWarning}</AlertDescription>
+                </Alert>
+              ) : null}
             </div>
           </div>
 

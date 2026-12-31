@@ -15,10 +15,17 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { ListObjectsV2Command, type S3Client } from '@aws-sdk/client-s3';
-import { and, desc, eq, gt, isNull, notLike, or } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, like, notLike, or } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { backupHistory } from '@/lib/db/schema';
 import { createExcludeMatcher } from '@/lib/backup/exclude-patterns';
+import {
+  OBJECT_COUNTS_LOG_PREFIX,
+  OBJECT_KINDS,
+  parseObjectCounts,
+  type DatabaseObjectCounts,
+} from '@/lib/database/object-counts';
+import { parseRestoreSnapshot, type RestoreConfigSnapshot } from './restore-snapshot';
 import { expandLocalPath } from '@/lib/backup/local-paths';
 import { buildFindPruneExpression } from '@/lib/backup/incremental-path-source';
 import { isRsyncUnsafeSymlink } from '@/lib/backup/path-stream-restore';
@@ -496,6 +503,129 @@ export function emptySourceMessage(input: {
     `The destination was not changed. ${cause} ` +
     'If the source is meant to be empty, turn on "Allow empty source" (allowEmptySource) for this backup.'
   );
+}
+
+/** A database counts as empty only when it has no tables, views, routines, triggers or events. */
+export function databaseObjectCountsAreEmpty(counts: DatabaseObjectCounts): boolean {
+  return OBJECT_KINDS.every((kind) => counts[kind] === 0);
+}
+
+export function databaseEmptySourceMessage(databaseName: string): string {
+  return (
+    `${EMPTY_SOURCE_ERROR_PREFIX}: database ${databaseName} has no tables, but earlier backups of it had some. ` +
+    'The destination was not changed. Check that this is the right database and that it is running and has its data. ' +
+    'If the database is meant to be empty, turn on "Allow empty database" (allowEmptySource) for this backup.'
+  );
+}
+
+/** Whether an earlier run snapshot still describes the same database (name, host, engine, server). */
+function sameDatabaseSnapshot(
+  snapshot: RestoreConfigSnapshot | null,
+  current: RestoreConfigSnapshot
+): boolean {
+  // Legacy rows without a snapshot can only be matched by their config id.
+  if (!snapshot) return true;
+  if (snapshot.sourceType !== 'database' || current.sourceType !== 'database') return false;
+  if (snapshot.sourceKind !== current.sourceKind || snapshot.serverId !== current.serverId) {
+    return false;
+  }
+  const snapshotName = snapshot.dbName ?? snapshot.sourcePath;
+  const currentName = current.dbName ?? current.sourcePath;
+  if (
+    snapshotName !== currentName ||
+    snapshot.dbEngine !== current.dbEngine ||
+    (snapshot.dbPort !== undefined &&
+      (snapshot.dbPort ?? null) !== (current.dbPort ?? null))
+  ) {
+    return false;
+  }
+  if (
+    snapshot.dbHost !== undefined &&
+    (snapshot.dbHost ?? null) !== (current.dbHost ?? null)
+  ) {
+    return false;
+  }
+  if (
+    snapshot.dbContainer !== undefined &&
+    (snapshot.dbContainer ?? null) !== (current.dbContainer ?? null)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** True when an earlier successful run of the same database had tables. */
+export async function configStoredDatabaseTables(
+  configId: string,
+  currentSnapshot: RestoreConfigSnapshot
+): Promise<boolean> {
+  const rows = await db
+    .select({
+      sourceHasFiles: backupHistory.sourceHasFiles,
+      logOutput: backupHistory.logOutput,
+      configSnapshot: backupHistory.configSnapshot,
+    })
+    .from(backupHistory)
+    .where(
+      and(
+        eq(backupHistory.configId, configId),
+        eq(backupHistory.status, 'success'),
+        or(
+          eq(backupHistory.sourceHasFiles, true),
+          and(
+            isNull(backupHistory.sourceHasFiles),
+            like(backupHistory.logOutput, `%${OBJECT_COUNTS_LOG_PREFIX}%`)
+          )
+        )
+      )
+    )
+    .orderBy(desc(backupHistory.startTime));
+  for (const row of rows) {
+    if (!sameDatabaseSnapshot(parseRestoreSnapshot(row.configSnapshot), currentSnapshot)) {
+      continue;
+    }
+    if (row.sourceHasFiles === true) return true;
+    if (
+      row.sourceHasFiles === null &&
+      (parseObjectCounts(row.logOutput)?.tables ?? 0) > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type EmptyDatabaseGuardInput = {
+  configId: string;
+  historyId: string;
+  /** Database name or SQLite path, as shown in the error. */
+  databaseName: string;
+  counts: DatabaseObjectCounts;
+  allowEmptySource: boolean;
+  currentSnapshot: RestoreConfigSnapshot;
+};
+
+/**
+ * Same guard as {@link guardEmptySource} for database dumps: record whether the
+ * database had tables, warn about an empty one, and fail it before landing when
+ * an earlier successful run of the same database had tables.
+ */
+export async function guardEmptyDatabase(input: EmptyDatabaseGuardInput): Promise<string> {
+  await db
+    .update(backupHistory)
+    .set({ sourceHasFiles: input.counts.tables > 0 })
+    .where(eq(backupHistory.id, input.historyId))
+    .catch((error: unknown) =>
+      console.warn(`Could not record source_has_files: ${describeError(error)}`)
+    );
+  if (!databaseObjectCountsAreEmpty(input.counts)) return '';
+
+  const warning = `WARNING: database ${input.databaseName} has no tables; this backup holds no data.`;
+  if (input.allowEmptySource) return `${warning} (empty source is allowed for this backup)`;
+  if (await configStoredDatabaseTables(input.configId, input.currentSnapshot)) {
+    throw new Error(databaseEmptySourceMessage(input.databaseName));
+  }
+  return `${warning}. Check that this is the right database and that it is running.`;
 }
 
 /**

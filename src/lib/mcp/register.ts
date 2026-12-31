@@ -9,10 +9,10 @@ Call get_backup_schema for the full JSON Schema of the backup body (create_backu
 sourceType: path | docker_volume (server or this host’s Docker) | database (postgres/mysql/mariadb/sqlite; local or server) | lazybackup_instance (local only; packs SQLite + keys).
 S3 sources only support sourceType=path. Destinations are paths or S3 prefixes.
 lazybackup_instance may use Bro destinations; instanceBackupPassphrase wraps the archive (required for Bro and other non-local destinations, never age-vault encrypted).
-Versioned destinations: versionRetentionMode=count keeps the newest versionsToKeep; versionRetentionMode=gfs keeps the newest copy per day/week/month (gfsKeepDaily/gfsKeepWeekly/gfsKeepMonthly, at least one > 0).
+Versioned destinations: versionRetentionMode=count keeps the newest versionsToKeep; versionRetentionMode=gfs keeps the newest copy per day/week/month (gfsKeepDaily/gfsKeepWeekly/gfsKeepMonthly, at least one > 0). New backups keep versions by default: omitted enableVersioning defaults to true (false when enableFileRetention or deleteExtraneous is true; Bro Space peer destinations default to true) and omitted versionsToKeep defaults to 7; explicit values win and update_backup keeps stored values when omitted.
 SSH key required on every server endpoint used in a transfer.
 preserveMetadata=true (default false) adds rsync -H -A -X -S --numeric-ids on plain path backups between local/SSH server endpoints (hard links, ACLs, xattrs, sparse files, numeric ids); rejected with enableDedup, enableEncryption, S3/Bro destinations or non-path backups; linked copies inherit their parent's value.
-A path or docker_volume run whose source has no files fails without touching the destination when an earlier successful run had files (usually an unmounted disk). Fix the source first; set allowEmptySource=true (default false) only when the user confirms the source is meant to be empty.
+A path, docker_volume or database run whose source has no files/tables fails without touching the destination when an earlier successful run of the same source had some (usually an unmounted disk or an empty database). Fix the source first; set allowEmptySource=true (default false) only when the user confirms the source is meant to be empty.
 includePaths (sourceType=path on local/server only, newline-separated relative paths, literal names, max 200) copies only those files/folders under the source; absolute paths inside sourcePath are stored relative; excludePatterns still apply inside them. Missing paths fail the run before the destination is touched (allowEmptySource only warns). Not supported for S3 sources; linked copies ignore it.`
 
 const DISCOVER_FIRST = `Never invent server names, volume names, container names, or IDs.
@@ -324,7 +324,7 @@ export function registerLazyBackupTools(
     {
       title: 'Storage summary',
       description:
-        'Local backup storage totals and free space (cached), plus allowedLocalRoots: the folders a local destinationPath must be under.',
+        'Local backup storage totals and free space (cached), plus allowedLocalRoots (the folders a local destinationPath must be under) and inContainer (whether local paths are inside the LazyBackup container).',
       inputSchema: z.object({}),
     },
     async () => ops.getStorageOp(c)
@@ -493,7 +493,7 @@ export function registerLazyBackupTools(
     {
       title: 'Operator status',
       description:
-        'Safety posture checks (auth, encryption, overdue schedules, failed runs). Allowed for read_only tokens.',
+        'Safety posture checks (auth, encryption keys, alert channel, one restore point, same-machine copies, instance backup placement, restore proof per backup, latest failed runs including linked copies, overdue schedules). Allowed for read_only tokens.',
       inputSchema: z.object({}),
     },
     async () => ops.getStatusOp(c)
@@ -611,7 +611,7 @@ copyOfConfigId cannot be changed after creation (a copy's source comes from its 
       {
         title: 'Cancel running backup',
         description:
-          'Stop a running backup or linked copy. It ends failed with "Cancelled by user" and does not fire the failure webhook. Use get_history/list_history to find a running historyId.',
+          'Stop a running backup or linked copy. It ends failed with "Cancelled by user" and does not fire the failure webhook; on-failure commands run with LB_STATUS=cancelled only if the run had started its pre-backup commands. Use get_history/list_history to find a running historyId.',
         inputSchema: z.object({
           id: z.string().describe('History entry id of the running run'),
         }),

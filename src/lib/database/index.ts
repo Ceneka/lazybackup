@@ -8,7 +8,7 @@ import {
   type SshCommandTarget,
   type StreamSpawn,
 } from '@/lib/ssh/stream-command';
-import { DOCKER_VOLUME_NAME_RE } from '@/lib/docker/volumes';
+import { DOCKER_VOLUME_NAME_RE, localDockerFailureMessage } from '@/lib/docker/volumes';
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import {
   restoreInputStreamOptions,
@@ -70,6 +70,11 @@ export function assertValidDatabaseName(name: string): void {
   if (!DB_NAME_RE.test(name)) {
     throw new Error(`Invalid database name: ${name}. Names must match ${DB_NAME_RE}`);
   }
+}
+
+function localDatabaseFailure(conn: DatabaseConnection, message: string): string {
+  if (conn.client !== 'docker') return message;
+  return localDockerFailureMessage(message) ?? message;
 }
 
 export function assertValidSqlitePath(dbPath: string): void {
@@ -970,12 +975,64 @@ function buildPackSqliteScript(dbPath: string, redirect: string): string {
     '  echo "NOTE: VACUUM INTO is not possible for this database ($err); using the slower .backup" >&2',
     '  sql=$copy; try "$ro" sqlite3 || try "$rw" sqlite3 || { echo "$err" >&2; return 1; }',
     '}',
+    'pysnap() {',
+    `  python3 - "$ro" "$tmp" ${shellSingleQuote(countsSql)} <<'PY'`,
+    'import sqlite3, sys',
+    'def main():',
+    '    src = sqlite3.connect(sys.argv[1], uri=True, timeout=5.0)',
+    '    try:',
+    '        src.execute("PRAGMA busy_timeout = 5000")',
+    '        dst = sqlite3.connect(sys.argv[2], timeout=5.0)',
+    '        try:',
+    '            dst.execute("PRAGMA busy_timeout = 5000")',
+    '            src.backup(dst)',
+    '            dst.commit()',
+    '            row = dst.execute(sys.argv[3]).fetchone()',
+    '        finally:',
+    '            dst.close()',
+    '        print(row[0])',
+    '    finally:',
+    '        src.close()',
+    'try:',
+    '    main()',
+    'except Exception as error:',
+    '    sys.stderr.write("SQLite snapshot failed: %s\\n" % (error,))',
+    '    sys.exit(1)',
+    'PY',
+    '}',
     'if command -v sqlite3 >/dev/null 2>&1; then',
     `  snapshot && { sql=${shellSingleQuote(countsSql)}; counts=$(sq "$tmp" sqlite3) && echo "$counts" >&2; case $counts in *tables=0\\ *) echo ${shellSingleQuote(SQLITE_NO_TABLES_WARNING)} >&2 ;; esac; true; }`,
+    `elif command -v python3 >/dev/null 2>&1 && python3 -c 'import sqlite3' >/dev/null 2>&1; then`,
+    `  counts=$(pysnap) && { echo "$counts" >&2; case $counts in *tables=0\\ *) echo ${shellSingleQuote(SQLITE_NO_TABLES_WARNING)} >&2 ;; esac; true; }`,
     'else',
-    `  echo ${shellSingleQuote(
-      'WARNING: sqlite3 is not installed on the source host; falling back to cp of the live SQLite file. The backup can be inconsistent if the database is being written. Install sqlite3 for a consistent snapshot.'
-    )} >&2; cp "$db" "$tmp"`,
+    '  side=',
+    '  if [ -s "${db}-wal" ]; then side="${db}-wal"; elif [ -s "${db}-journal" ]; then side="${db}-journal"; fi',
+    '  if [ -n "$side" ]; then',
+    '    echo "SQLite snapshot failed: the newest data is in $side, but a plain copy of $db would lose it. Install sqlite3 or python3 on that server (neither is available here)." >&2',
+    '    false',
+    '  else',
+    `    echo ${shellSingleQuote(
+      'WARNING: sqlite3 and python3 are not installed on the source host; falling back to cp of the live SQLite file. The backup can be inconsistent if the database is being written. Install sqlite3 for a consistent snapshot.'
+    )} >&2`,
+    `    before=$(stat -c '%s %y %z' "$db" 2>/dev/null || stat -f '%z %Fm %Fc' "$db" 2>/dev/null) || before=`,
+    '    if [ -z "$before" ]; then',
+    '      echo "SQLite snapshot failed: cannot read the size and mtime of $db to verify a copy; install sqlite3 or python3 on that server." >&2',
+    '      false',
+    '    elif cp "$db" "$tmp"; then',
+    `      after=$(stat -c '%s %y %z' "$db" 2>/dev/null || stat -f '%z %Fm %Fc' "$db" 2>/dev/null) || after=`,
+    '      if [ "$before" != "$after" ]; then',
+    '        echo "SQLite snapshot failed: $db changed while it was being copied; a plain copy would be inconsistent. Install sqlite3 or python3 on that server for a consistent snapshot." >&2',
+    '        false',
+    '      elif [ -s "${db}-wal" ] || [ -s "${db}-journal" ]; then',
+    '        echo "SQLite snapshot failed: a WAL or journal file appeared for $db while it was being copied; a plain copy would lose recent data. Install sqlite3 or python3 on that server for a consistent snapshot." >&2',
+    '        false',
+    '      else',
+    '        true',
+    '      fi',
+    '    else',
+    '      false',
+    '    fi',
+    '  fi',
     `fi && gzip -c "$tmp"${redirect}`,
     'ec=$?; clean; exit $ec',
   ].join('\n');
@@ -1703,10 +1760,9 @@ export async function packDatabaseDumpLocal(
       await fs.rm(archivePath, { force: true }).catch(() => {});
     }
     if (error instanceof ArchiveSelfTestError) throw error;
+    const message = error instanceof Error ? error.message : 'Command failed';
     throw new Error(
-      `Failed to dump database ${conn.database}: ${
-        error instanceof Error ? error.message : 'Command failed'
-      }`
+      `Failed to dump database ${conn.database}: ${localDatabaseFailure(conn, message)}`
     );
   }
 }
@@ -1899,10 +1955,9 @@ export async function streamDatabaseDumpLocal(
     return { bytes: streamed.bytes, stdout: '', stderr: streamed.stderr, inspection };
   } catch (error) {
     if (error instanceof ArchiveSelfTestError) throw error;
+    const message = error instanceof Error ? error.message : 'Command failed';
     throw new Error(
-      `Failed to dump database ${conn.database}: ${
-        error instanceof Error ? error.message : 'Command failed'
-      }`
+      `Failed to dump database ${conn.database}: ${localDatabaseFailure(conn, message)}`
     );
   }
 }
@@ -2052,10 +2107,9 @@ export async function restoreDatabaseLocal(
     return { stdout: '', stderr: loaded.stderr };
   } catch (error) {
     signal?.throwIfAborted();
+    const message = error instanceof Error ? error.message : 'Command failed';
     throw new Error(
-      `Failed to restore database ${conn.database}: ${
-        error instanceof Error ? error.message : 'Command failed'
-      }`
+      `Failed to restore database ${conn.database}: ${localDatabaseFailure(conn, message)}`
     );
   }
 }
@@ -2206,7 +2260,10 @@ export async function testDatabaseConnectionLocal(
     result = await runArgv(testClientArgv(conn), localPasswordEnv(conn));
   }
   if (result.code !== 0) {
-    throw new Error(`Database connection failed: ${(result.stderr || result.stdout).trim()}`);
+    const detail = (result.stderr || result.stdout).trim();
+    throw new Error(
+      `Database connection failed: ${localDatabaseFailure(conn, detail)}`
+    );
   }
   return { ok: true, stdout: result.stdout.trim() };
 }

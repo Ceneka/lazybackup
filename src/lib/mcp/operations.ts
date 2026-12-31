@@ -1,3 +1,4 @@
+import { detectRunningInContainer } from '@/lib/backup/container-env'
 import { getAllowedLocalStorageRoots } from '@/lib/backup/local-paths'
 import { restoreRequestIsRetarget } from '@/lib/backup/restore-target'
 import { effectiveRestoreConfig, parseRestoreSnapshot } from '@/lib/backup/restore-snapshot'
@@ -1287,6 +1288,7 @@ export async function getStorageOp(_ctx: McpOpsContext) {
     return jsonResult({
       ...(await getCachedBackupStorageStats()),
       allowedLocalRoots: getAllowedLocalStorageRoots(),
+      inContainer: await detectRunningInContainer(),
     })
   } catch (error) {
     return errorResult(mcpErrorMessage(error, 'Failed to fetch storage stats'))

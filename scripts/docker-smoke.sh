@@ -35,4 +35,8 @@ fi
 
 curl -s "http://127.0.0.1:${PORT}/api/health"
 echo
+if ! docker exec "$SMOKE_NAME" docker --version >/dev/null; then
+  echo "Production image is missing the Docker CLI" >&2
+  exit 1
+fi
 echo "==> Production image smoke OK"

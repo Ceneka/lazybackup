@@ -1035,10 +1035,10 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `includePaths` | string \| null | no | Only these paths under the source folder, one per line (relative, literal names, max 200). Folder `path` backups from this host or a server only; not S3 |
 | `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
-| `onFailureCommands` | string \| null | no | Shell commands run when a run fails. Tokens need `remote_exec` |
+| `onFailureCommands` | string \| null | no | Shell commands run when a run fails or hits its time limit, and on a user cancel when pre-backup commands had started (`LB_STATUS=cancelled`). Tokens need `remote_exec` |
 | `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
-| `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`) · enum: `native`, `docker` |
-| `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker` |
+| `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker` · enum: `native`, `docker` |
+| `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker`. In the UI, picking a container replaces connection fields you have not edited |
 | `dbHost` | string \| null | no | Database host as seen by the dump tool |
 | `dbPort` | integer \| null | no | Database port; empty uses the engine default · 1–65535 |
 | `dbUser` | string \| null | no | Database user |
@@ -1047,20 +1047,20 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `enabled` | boolean | no | Run on schedule · default: `true` |
 | `enableEncryption` | boolean | no | Encrypt with the active age key before storing; always on for `peer` · default: `false` |
 | `enableDedup` | boolean | no | Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination |
-| `deleteExtraneous` | boolean | no | Delete files at the destination that are gone from the source; plain folder backups only. Older versions, dedup storage and archives in the same folder are kept · default: `false` |
+| `deleteExtraneous` | boolean | no | Delete files at the destination that are gone from the source; plain folder backups only. Has no effect with versioning. Older versions, dedup storage and archives in the same folder are kept. On create, true makes an omitted enableVersioning default to false · default: `false` |
 | `preserveMetadata` | boolean | no | Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only · default: `false` |
-| `allowEmptySource` | boolean | no | Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder and Docker volume backups, and linked copies · default: `false` |
+| `allowEmptySource` | boolean | no | Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder, Docker volume and database backups, and linked copies · default: `false` |
 | `bandwidthLimitKbps` | integer \| null | no | Transfer cap in KiB/s; null is unlimited · 1–10000000 |
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
 | `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
-| `enableVersioning` | boolean | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention` · default: `false` |
-| `versionsToKeep` | number \| null | no | Versions to keep in `count` mode · default: `5` · 1–100 |
+| `enableVersioning` | boolean | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted |
+| `versionsToKeep` | number \| null | no | Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value) · default: `7` · 1–100 |
 | `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` · default: `"count"` |
 | `gfsKeepDaily` | integer \| null | no | Daily versions to keep in `gfs` mode · default: `7` · 0–1000 |
 | `gfsKeepWeekly` | integer \| null | no | Weekly versions to keep in `gfs` mode · default: `4` · 0–1000 |
 | `gfsKeepMonthly` | integer \| null | no | Monthly versions to keep in `gfs` mode · default: `12` · 0–1000 |
-| `enableFileRetention` | boolean | no | Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has · default: `false` |
+| `enableFileRetention` | boolean | no | Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has. On create, true makes an omitted `enableVersioning` default to false · default: `false` |
 | `retentionMaxAge` | number \| null | no | Maximum file age, in `retentionMaxAgeUnit` · default: `30` · 1–3650 |
 | `retentionMaxAgeUnit` | string \| null | no | Unit of `retentionMaxAge` · enum: `days`, `months` · default: `"days"` |
 | `retentionMinKeep` | number \| null | no | Newest files always kept, whatever their age · default: `5` · 1–10000 |
@@ -1156,11 +1156,17 @@ curl -sS -X POST "$LB_URL/api/backups/start" \
 - **409** — Already running / restore active (`historyId` included)
 - **500** — Failed to start backup
 
-### `GET /api/backups/storage-root` — Local storage root and allowed local paths
+### `GET /api/backups/storage-root` — Local storage root, allowed local paths and container info
 
-Effective `BACKUP_STORAGE_PATH` root and allowed local roots for destination suggestions and out-of-root warnings.
+Effective `BACKUP_STORAGE_PATH` root, allowed local roots and `inContainer` (Docker/Podman marker files) for local-path hints. With `path`, also reports `pathOnMountedVolume`: whether the target (or its nearest existing parent) has a different `st_dev` from `/` inside a container; null when not in a container or unknown.
 
 **Access:** `read` · **MCP:** `get_storage`
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `path` | query | string | no | Optional local path to check for a mounted volume inside a container |
 
 **Example**
 
@@ -1171,7 +1177,7 @@ curl -sS "$LB_URL/api/backups/storage-root" \
 
 **Responses**
 
-- **200** — `{ storageRoot, allowedRoots, allowArbitraryLocalPaths }`
+- **200** — `{ storageRoot, allowedRoots, allowArbitraryLocalPaths, inContainer, pathOnMountedVolume? }`
 - **401** — Missing or invalid credentials
 
 ### `GET /api/backups/{id}` — Get a backup configuration
@@ -1261,10 +1267,10 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `includePaths` | string \| null | no | Only these paths under the source folder, one per line (relative, literal names, max 200). Folder `path` backups from this host or a server only; not S3 |
 | `preBackupCommands` | string \| null | no | Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec` |
 | `postBackupCommands` | string \| null | no | Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec` |
-| `onFailureCommands` | string \| null | no | Shell commands run when a run fails. Tokens need `remote_exec` |
+| `onFailureCommands` | string \| null | no | Shell commands run when a run fails or hits its time limit, and on a user cancel when pre-backup commands had started (`LB_STATUS=cancelled`). Tokens need `remote_exec` |
 | `dbEngine` | string \| null | no | Database engine, when `sourceType` is `database` · enum: `postgres`, `mysql`, `mariadb`, `sqlite` |
-| `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`) · enum: `native`, `docker` |
-| `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker` |
+| `dbClient` | string \| null | no | Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker` · enum: `native`, `docker` |
+| `dbContainer` | string \| null | no | Container name, when `dbClient` is `docker`. In the UI, picking a container replaces connection fields you have not edited |
 | `dbHost` | string \| null | no | Database host as seen by the dump tool |
 | `dbPort` | integer \| null | no | Database port; empty uses the engine default · 1–65535 |
 | `dbUser` | string \| null | no | Database user |
@@ -1273,20 +1279,20 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `enabled` | boolean \| null | no | Run on schedule |
 | `enableEncryption` | boolean \| null | no | Encrypt with the active age key before storing; always on for `peer` |
 | `enableDedup` | boolean \| null | no | Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination |
-| `deleteExtraneous` | boolean \| null | no | Delete files at the destination that are gone from the source; plain folder backups only. Older versions, dedup storage and archives in the same folder are kept |
+| `deleteExtraneous` | boolean \| null | no | Delete files at the destination that are gone from the source; plain folder backups only. Has no effect with versioning. Older versions, dedup storage and archives in the same folder are kept. On create, true makes an omitted enableVersioning default to false |
 | `preserveMetadata` | boolean \| null | no | Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only |
-| `allowEmptySource` | boolean \| null | no | Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder and Docker volume backups, and linked copies |
+| `allowEmptySource` | boolean \| null | no | Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder, Docker volume and database backups, and linked copies |
 | `bandwidthLimitKbps` | integer \| null | no | Transfer cap in KiB/s; null is unlimited · 1–10000000 |
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
 | `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
-| `enableVersioning` | boolean \| null | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention` |
-| `versionsToKeep` | number \| null | no | Versions to keep in `count` mode · 1–100 |
+| `enableVersioning` | boolean \| null | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted |
+| `versionsToKeep` | number \| null | no | Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value) · 1–100 |
 | `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` |
 | `gfsKeepDaily` | integer \| null | no | Daily versions to keep in `gfs` mode · 0–1000 |
 | `gfsKeepWeekly` | integer \| null | no | Weekly versions to keep in `gfs` mode · 0–1000 |
 | `gfsKeepMonthly` | integer \| null | no | Monthly versions to keep in `gfs` mode · 0–1000 |
-| `enableFileRetention` | boolean \| null | no | Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has |
+| `enableFileRetention` | boolean \| null | no | Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has. On create, true makes an omitted `enableVersioning` default to false |
 | `retentionMaxAge` | number \| null | no | Maximum file age, in `retentionMaxAgeUnit` · 1–3650 |
 | `retentionMaxAgeUnit` | string \| null | no | Unit of `retentionMaxAge` · enum: `days`, `months` |
 | `retentionMinKeep` | number \| null | no | Newest files always kept, whatever their age · 1–10000 |
@@ -1837,7 +1843,7 @@ curl -sS "$LB_URL/api/history/<id>" \
 
 **Responses**
 
-- **200** — Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files to back up; null when unknown or not a path/volume run), `hasWarnings` (a successful run whose log holds a warning; null on failed or running rows), retry fields and `backupConfig`
+- **200** — Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files/tables to back up; null when unknown or not a path/volume/database run), `hasWarnings` (a successful run whose log holds a warning; null on failed or running rows), retry fields and `backupConfig`
 - **401** — Missing or invalid credentials
 - **404** — Backup history entry not found
 
@@ -1896,7 +1902,7 @@ curl -sS -X DELETE "$LB_URL/api/history/<id>" \
 
 ### `POST /api/history/{id}/cancel` — Cancel a running backup
 
-Aborts a backup active in this process. The run ends failed with `Cancelled by user`, fires no failure webhook, and a cancelled linked copy is not started. Bodyless.
+Aborts a backup active in this process. The run ends failed with `Cancelled by user`, fires no failure webhook, and a cancelled linked copy is not started. On-failure commands run with `LB_STATUS=cancelled` when the run had already started its pre-backup commands. Bodyless.
 
 **Access:** `write` · **MCP:** `cancel_run`
 
@@ -2226,7 +2232,7 @@ curl -sS -X POST "$LB_URL/api/servers" \
 
 ### `POST /api/servers/test` — Test server credentials without saving
 
-Ad-hoc probe: checks SSH connectivity and rsync/scp capability from form data. Denied for `read_only` tokens because the target is caller-supplied.
+Ad-hoc probe: checks SSH connectivity plus rsync/scp, Docker and sqlite3 availability from form data. Denied for `read_only` tokens because the target is caller-supplied.
 
 **Access:** `write` · **MCP:** none — Ad-hoc probe with caller-supplied target/credentials; save the stored resource and test it by id instead (test_server).
 
@@ -2497,7 +2503,7 @@ curl -sS -X POST "$LB_URL/api/servers/<id>/exec" \
 
 ### `GET /api/servers/{id}/test` — Test a stored server
 
-SSH connectivity and rsync/scp capability check using the stored server credentials. Allowed for `read_only` tokens.
+SSH connectivity and rsync/scp, Docker and sqlite3 capability check using the stored server credentials. Allowed for `read_only` tokens.
 
 **Access:** `read` · **MCP:** `test_server`
 
@@ -3563,7 +3569,7 @@ curl -sS "$LB_URL/api/version" \
 
 ### `GET /api/status` — Operator status and safety posture
 
-Aggregated safety checks (auth, encryption, backups, restores, restore tests, dedup verification, servers, disk, updates/advisories). Allowed for `read_only` tokens.
+Aggregated safety checks: auth, age key export and recovery recipients, alert channel (failure webhook or success ping), backups with only one restore point, copies on the same machine as the source (network filesystems exempt), instance backup placement, restore proof per backup in the last 90 days, latest failed runs (including linked copies), overdue schedules, restore tests, dedup verification, servers, disk and updates/advisories. Allowed for `read_only` tokens.
 
 **Access:** `read` · **MCP:** `get_status`
 
@@ -3576,7 +3582,7 @@ curl -sS "$LB_URL/api/status" \
 
 **Responses**
 
-- **200** — `{ generatedAt, timezone, queuedRuns, summary, auth, encryption, instanceBackup, notifications, apiTokens, backups, restores, restoreTests, dedupVerify, servers, cookieSecure, disk, update, checks }`
+- **200** — `{ generatedAt, timezone, queuedRuns, summary, auth, encryption, instanceBackup, notifications, apiTokens, backups, restores, restoreTests, dedupVerify, servers, cookieSecure, disk, update, checks }`; `notifications` includes `failureWebhookConfigured` and `successPingConfigured`.
 - **401** — Unauthorized
 - **500** — Failed to load status
 
@@ -3600,6 +3606,10 @@ Example response (200):
     "hasPassword": true,
     "hasPasskeys": false,
     "passkeyCount": 0
+  },
+  "notifications": {
+    "failureWebhookConfigured": true,
+    "successPingConfigured": false
   },
   "backups": {
     "total": 3,

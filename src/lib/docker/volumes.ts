@@ -704,9 +704,9 @@ export async function execLocalSh(command: string): Promise<{
 }
 
 /**
- * Shell output meaning the Docker CLI binary itself is missing (the official
- * Alpine image ships no docker client), as opposed to a CLI that cannot reach
- * the daemon. Must not match daemon / permission errors.
+ * Shell output meaning the Docker CLI binary itself is missing (for source
+ * installs or custom images without it), as opposed to a CLI that cannot
+ * reach the daemon. Must not match daemon / permission errors.
  */
 const DOCKER_CLI_MISSING_RE =
   /(?:^|[\s:])"?docker"?:\s*(?:command\s+)?not\s+found|exec:\s*"?docker"?:\s*executable file not found in \$?\{?PATH\}?/i;
@@ -728,7 +728,40 @@ export class DockerUnavailableError extends Error {
 }
 
 const DOCKER_CLI_MISSING_MESSAGE =
-  'The Docker CLI is not installed in this environment, so LazyBackup cannot list or pack Docker volumes on this host. Local Docker-volume backups and docker exec database dumps need the Docker CLI plus /var/run/docker.sock, and the official image ships neither. Add this host as a Server over SSH instead, or run LazyBackup natively with Docker installed.';
+  'The Docker CLI is not installed in this environment, so LazyBackup cannot use Docker on this host. Install the Docker CLI, or add this host as a Server over SSH instead.';
+
+/** Shared fix for a local Docker CLI that cannot reach the daemon. */
+export const LOCAL_DOCKER_SOCKET_HINT =
+  'If LazyBackup runs in a container, mount the host Docker socket: add -v /var/run/docker.sock:/var/run/docker.sock to docker run, or add - /var/run/docker.sock:/var/run/docker.sock under volumes in docker-compose.yml. The socket gives control of the whole host, so only mount it on an instance that has a password and is not reachable from the internet. Or add this machine as a Server over SSH instead.';
+
+const DOCKER_SOCKET_PERMISSION_HINT =
+  'Docker reported permission denied on the socket; the LazyBackup process must be allowed to use it. The official image runs as root, so check a non-root --user, rootless Docker, or the socket permissions.';
+
+const DOCKER_DAEMON_UNAVAILABLE_RE =
+  /(?:cannot|failed to) connect to the docker (?:daemon|API)|Is the docker daemon running|error during connect|dial unix .*docker\.sock: connect|permission denied while trying to connect to the docker (?:daemon socket|API)/i;
+
+/** One clear local Docker failure message for UI, Validate, dumps and tests. */
+export function formatLocalDockerUnavailable(detail: string): string {
+  const text = detail.trim();
+  if (isDockerCliMissing(text)) return DOCKER_CLI_MISSING_MESSAGE;
+  const parts = ['Docker is not available on this host.', LOCAL_DOCKER_SOCKET_HINT];
+  if (/permission denied/i.test(text)) parts.push(DOCKER_SOCKET_PERMISSION_HINT);
+  if (text) parts.push(`Docker said: ${text}`);
+  return parts.join(' ');
+}
+
+/**
+ * Translate a shell error from a local `docker` command only when it means the
+ * CLI or daemon is unavailable (not a missing container or other daemon error).
+ */
+export function localDockerFailureMessage(detail: string): string | null {
+  const text = detail.trim();
+  if (!text) return null;
+  if (isDockerCliMissing(text) || DOCKER_DAEMON_UNAVAILABLE_RE.test(text)) {
+    return formatLocalDockerUnavailable(text);
+  }
+  return null;
+}
 
 export async function assertLocalDockerAvailable(
   runShell: DockerShellRunner = execLocalSh
@@ -736,12 +769,10 @@ export async function assertLocalDockerAvailable(
   const result = await runShell(`${REMOTE_STANDARD_PATH} docker info`);
   if (result.code !== 0) {
     const detail = (result.stderr || result.stdout || 'docker info failed').trim();
-    if (isDockerCliMissing(detail)) {
-      throw new DockerUnavailableError(DOCKER_CLI_MISSING_MESSAGE, 'docker_cli_missing');
-    }
+    const message = formatLocalDockerUnavailable(detail);
     throw new DockerUnavailableError(
-      `Docker is not reachable on this host (is the daemon running and is this process allowed to use the socket?). ${detail}`,
-      'docker_unreachable'
+      message,
+      isDockerCliMissing(detail) ? 'docker_cli_missing' : 'docker_unreachable'
     );
   }
 }

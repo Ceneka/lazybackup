@@ -41,7 +41,7 @@ const vsRsyncRows = [
   {
     topic: "Docker volumes",
     rsync: "Mount paths by hand; named volumes need extra docker run / alpine glue.",
-    lazy: "sourceType=docker_volume packs a named volume to .tar.gz on the source server (or this host, with the Docker CLI) and streams it over SSH—no temp archive on the source. A missing volume fails before packing, and so does an empty volume after earlier runs had files unless Allow empty source is on.",
+    lazy: "sourceType=docker_volume packs a named volume to .tar.gz on the source server (or this host, with the Docker socket mounted) and streams it over SSH—no temp archive on the source. A missing volume fails before packing, and so does an empty volume after earlier runs had files unless Allow empty source is on.",
   },
   {
     topic: "Databases",
@@ -160,7 +160,7 @@ const wedge = [
   },
   {
     title: "Docker volumes + DB dumps",
-    desc: "Named-volume alpine packs and logical dumps, streamed over SSH from the source server (or run on this host with the Docker CLI). Restore from History—local, S3, Bro, or SSH dest with a key; retarget onto a different host with an explicit confirmation. Restore tests load the latest run into a throwaway container.",
+    desc: "Named-volume alpine packs and logical dumps, streamed over SSH from the source server (or run on this host with the Docker socket mounted). Restore from History—local, S3, Bro, or SSH dest with a key; retarget onto a different host with an explicit confirmation. Restore tests load the latest run into a throwaway container.",
     Icon: IconDocker,
   },
   {

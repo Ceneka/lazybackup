@@ -7,6 +7,8 @@ import {
   downloadBlockedReason,
   downloadFilenameForLocalPath,
   downloadFilenameFromArtifactPath,
+  historyActionAvailability,
+  INSTANCE_RESTORE_BY_HAND_NOTE,
   restoreBlockedReason,
   restoreEligibilityFromHistory,
 } from './restore-eligibility';
@@ -434,6 +436,65 @@ describe('download filename helpers', () => {
     expect(
       restoreBlockedReason({ ...base, destinationKind: 'local' })
     ).toBeNull();
+  });
+});
+
+describe('historyActionAvailability', () => {
+  test('instance runs show Download only, with a hand-restore note', () => {
+    const actions = historyActionAvailability({
+      status: 'success',
+      sourceType: 'lazybackup_instance',
+      destinationKind: 'local',
+      artifactPath: '/backups/_lazybackup/lazybackup-instance.tar.gz.age',
+    });
+    expect(actions).toEqual({
+      canRestore: false,
+      canDownload: true,
+      canBrowseFiles: false,
+      viewBackupFullWidth: false,
+      note: INSTANCE_RESTORE_BY_HAND_NOTE,
+    });
+  });
+
+  test('normal restorable runs show restore, download and browse for paths', () => {
+    const actions = historyActionAvailability({
+      status: 'success',
+      sourceType: 'path',
+      destinationKind: 'local',
+      artifactPath: '/backups/tree',
+    });
+    expect(actions.canRestore).toBe(true);
+    expect(actions.canDownload).toBe(true);
+    expect(actions.canBrowseFiles).toBe(true);
+    expect(actions.viewBackupFullWidth).toBe(false);
+    expect(actions.note).toBeNull();
+  });
+
+  test('blocked normal runs show the restore reason and full-width link', () => {
+    const actions = historyActionAvailability({
+      status: 'failed',
+      sourceType: 'path',
+      destinationKind: 'local',
+      artifactPath: '/backups/tree',
+    });
+    expect(actions.canRestore).toBe(false);
+    expect(actions.canDownload).toBe(false);
+    expect(actions.viewBackupFullWidth).toBe(true);
+    expect(actions.note).toMatch(/Only successful path backups/i);
+  });
+
+  test('failed instance runs show why download is blocked instead of restore text', () => {
+    const actions = historyActionAvailability({
+      status: 'failed',
+      sourceType: 'lazybackup_instance',
+      destinationKind: 'local',
+      artifactPath: '/backups/instance.age',
+    });
+    expect(actions.canRestore).toBe(false);
+    expect(actions.canDownload).toBe(false);
+    expect(actions.viewBackupFullWidth).toBe(true);
+    expect(actions.note).toMatch(/instance/i);
+    expect(actions.note).not.toMatch(/restored/i);
   });
 });
 

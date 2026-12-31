@@ -70,6 +70,7 @@ import { streamFileToCommandInput, streamFileToRemoteCommand } from '@/lib/ssh/s
 import { stripChunkManifestSuffix } from '@/lib/dedup/suffix';
 import { extractTarGzArchive, type ExtractedArchive } from './tar-extract';
 import {
+  guardEmptyDatabase,
   guardEmptySource,
   type SourceSymlinkPolicy,
 } from '@/lib/backup/empty-source-guard';
@@ -100,6 +101,7 @@ import {
   type DumpOptions,
 } from '@/lib/database';
 import { probeDatabaseDump } from '@/lib/database/dump-probe';
+import { parseObjectCounts } from '@/lib/database/object-counts';
 import {
   cleanupLocalDockerTmpDir,
   DockerVolumeArchiveError,
@@ -222,6 +224,8 @@ import {
   assertRestorableLocalTarget,
   assertRestorableRemoteTarget,
 } from '@/lib/backup/local-paths';
+import { detectRunningInContainer } from '@/lib/backup/container-env';
+import { localSourceNotAccessibleMessage } from '@/lib/backup/container-env-text';
 import {
   INSTANCE_PASSPHRASE_REQUIRED_MESSAGE,
   instanceBackupNeedsPassphrase,
@@ -231,6 +235,7 @@ import { assertCanStartBackup, beginRestore, withBackupStartLock } from './concu
 import { assertTransferServersHaveKeys } from './assert-transfer-keys';
 import { resolveRestoreHost, type ResolvedRestoreHost } from './restore-target';
 import {
+  buildRestoreSnapshot,
   effectiveRestoreConfig,
   parseRestoreSnapshot,
   resolveDbRestoreConnection,
@@ -377,7 +382,7 @@ export type BackupConfigWithEndpoints = {
   preBackupCommands?: string | null;
   /** Runs after a successful run; a failing hook never fails the backup. */
   postBackupCommands?: string | null;
-  /** Runs when a run fails (not on an operator cancel; yes on a time limit). */
+  /** Runs on failure/time limit; on an operator cancel only when pre-backup commands had started. */
   onFailureCommands?: string | null;
   dbEngine?: 'postgres' | 'mysql' | 'mariadb' | 'sqlite' | null;
   dbClient?: 'native' | 'docker' | null;
@@ -1634,12 +1639,21 @@ function diskPreflightOptions() {
   };
 }
 
+/** Container-detection seam for executeBackup tests. */
+export const containerPathDeps: {
+  detectContainer?: () => Promise<boolean>;
+} = {};
+
 export async function executeBackup(config: BackupConfigWithEndpoints, historyId: string): Promise<void> {
   let sourceSsh: Awaited<ReturnType<typeof connectToServer>> | null = null;
   let destSsh: Awaited<ReturnType<typeof connectToServer>> | null = null;
   let cleanupIdentity: (() => Promise<void>) | undefined;
   let cleanupDestIdentity: (() => Promise<void>) | undefined;
   let preBackupLog = '';
+  /** Pre-backup commands started, so a cancelled run has something to undo (see the catch block). */
+  let preBackupStarted = false;
+  /** Database probe run before the destination is prepared (reused by the dump branch). */
+  let databaseProbe: Awaited<ReturnType<typeof probeDatabaseDump>> | null = null;
   /** Current artifact path (function scope so a failed run can pass LB_ARTIFACT). */
   let artifactPath = '';
   let localDbTmpDir: string | null = null;
@@ -1877,6 +1891,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       config.preBackupCommands.trim() &&
       shouldRunPreBackupCommands(sourceKind, sourceType)
     ) {
+      signal.throwIfAborted();
       let executePreBackupCommand: (command: string) => Promise<PreBackupCommandResult>;
 
       if (sourceKind === 'server' && config.server) {
@@ -1898,6 +1913,7 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
         };
       }
 
+      preBackupStarted = true;
       const preBackup = await runPreBackupCommands(
         config.preBackupCommands,
         executePreBackupCommand,
@@ -1906,6 +1922,24 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       preBackupLog = preBackup.log;
       if (preBackup.failures.length > 0) {
         throw new Error(formatPreBackupFailureError(preBackup.failures));
+      }
+    }
+
+    // In a container, "this host" is the LazyBackup container. A missing
+    // local source usually means a host folder that was never mounted.
+    if (sourceKind === 'local' && sourceType === 'path') {
+      const localSource = expandLocalPath(config.sourcePath);
+      const accessible = await fs.access(localSource).then(
+        () => true,
+        () => false
+      );
+      if (!accessible) {
+        const inContainer = await (
+          containerPathDeps.detectContainer ?? detectRunningInContainer
+        )().catch(() => false);
+        if (inContainer) {
+          throw new Error(localSourceNotAccessibleMessage(localSource, true));
+        }
       }
     }
 
@@ -2004,6 +2038,34 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     if (sourceLog) {
       liveLog(sourceLog);
       diskSpaceLog = [diskSpaceLog, sourceLog].filter(Boolean).join('\n');
+    }
+
+    // Databases: count objects before the destination is prepared, so an
+    // unexpectedly empty database fails without touching it. SQLite counts
+    // are only known inside its dump script and are checked before landing.
+    if (sourceType === 'database') {
+      if (sourceKind === 'server') {
+        sourceSsh ??= await connectToServer(normalizeServer(config.server!), sshConnectOptions);
+      }
+      databaseProbe = await probeDatabaseDump({
+        conn: connectionFromConfig(config),
+        ssh: sourceKind === 'server' ? sourceSsh : null,
+        signal,
+      });
+      if (databaseProbe.counts) {
+        const guardLog = await guardEmptyDatabase({
+          configId: config.id,
+          historyId,
+          databaseName: config.sourcePath,
+          counts: databaseProbe.counts,
+          allowEmptySource: Boolean(config.allowEmptySource),
+          currentSnapshot: buildRestoreSnapshot(config),
+        });
+        if (guardLog && !databaseProbe.warnings.some((line) => line.includes('has no tables'))) {
+          liveLog(guardLog);
+          diskSpaceLog = [diskSpaceLog, guardLog].filter(Boolean).join('\n');
+        }
+      }
     }
 
     signal.throwIfAborted();
@@ -2315,6 +2377,21 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
       const dbConn = connectionFromConfig(config);
       const archiveName = archiveFileNameForDatabase(dbConn.database, dbConn.engine);
       console.log(`Dumping database: ${dbConn.engine}/${dbConn.database}`);
+      // SQLite object counts are printed by the dump script/snapshot itself;
+      // check them before the archive is accepted (manifest or rename).
+      const checkSqliteObjectCounts = async (stderr: string): Promise<string> => {
+        if (dbConn.engine !== 'sqlite') return '';
+        const counts = parseObjectCounts(stderr);
+        if (!counts) return '';
+        return guardEmptyDatabase({
+          configId: config.id,
+          historyId,
+          databaseName: config.sourcePath,
+          counts,
+          allowEmptySource: Boolean(config.allowEmptySource),
+          currentSnapshot: buildRestoreSnapshot(config),
+        });
+      };
 
       // Deduplicated runs stream the dump straight into the chunk store unless
       // the temp dir clearly has room to stage it (faster dump, shorter source
@@ -2375,13 +2452,15 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
 
         // Decide the dump flags and find out what the dump will leave out
         // (events, hidden triggers/routines…): one WARNING each, never a failure.
-        const probe = await probeDatabaseDump({
-          conn: dbConn,
-          ssh: remoteTarget ? sourceSsh : null,
-          signal,
-        });
+        const probe =
+          databaseProbe ??
+          (await probeDatabaseDump({
+            conn: dbConn,
+            ssh: remoteTarget ? sourceSsh : null,
+            signal,
+          }));
         dumpOptions = probe.dumpOptions;
-        dumpWarnings = probe.warnings;
+        dumpWarnings = [...probe.warnings];
         for (const warning of probe.warnings) liveLog(warning);
 
         const dedupLandOptions = {
@@ -2407,9 +2486,9 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           signal.throwIfAborted();
           const sourceSession = sourceSsh;
           const streamed = await landStreamedDedupArchive({
-            produce: (sink, produceSignal) =>
-              remoteTarget
-                ? streamDatabaseDumpRemote({
+            produce: async (sink, produceSignal) => {
+              const produced = remoteTarget
+                ? await streamDatabaseDumpRemote({
                     ssh: sourceSession!,
                     conn: dbConn,
                     sink,
@@ -2419,12 +2498,19 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
                     bandwidthLimitKbps,
                     signal: produceSignal,
                   })
-                : streamDatabaseDumpLocal(dbConn, {
+                : await streamDatabaseDumpLocal(dbConn, {
                     sink,
                     archiveName,
                     ...dumpOptions,
                     signal: produceSignal,
-                  }),
+                  });
+              const guardLog = await checkSqliteObjectCounts(produced.stderr);
+              if (guardLog && !produced.stderr.includes('has no tables')) {
+                dumpWarnings.push(guardLog);
+                liveLog(guardLog);
+              }
+              return produced;
+            },
             land: (stream) => landDedupArtifact({ ...dedupLandOptions, stream }),
           });
           packInspection = streamed.produced.inspection;
@@ -2484,6 +2570,12 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
           // never appears under the final name.
           const dbSelfTest = packInspection.selfTest;
           selfTestLine = dbSelfTest ? formatArchiveSelfTest(dbSelfTest) : '';
+          signal.throwIfAborted();
+          const dbGuardLog = await checkSqliteObjectCounts(packStderr);
+          if (dbGuardLog && !packStderr.includes('has no tables')) {
+            dumpWarnings.push(dbGuardLog);
+            liveLog(dbGuardLog);
+          }
           signal.throwIfAborted();
 
           if (useDedup) {
@@ -3923,22 +4015,25 @@ export async function executeBackup(config: BackupConfigWithEndpoints, historyId
     const transferLog = transferMode
       ? transferModeSummary(transferMode, transferModeReason ?? undefined)
       : '';
-    // On-failure commands add context to the failed row. An operator cancel is
-    // deliberate and skips them; a time limit still runs them. Never throws,
-    // and its short budget cannot delay the failure write/webhook.
-    const onFailureLog =
-      cancellation?.reason === 'user'
-        ? ''
-        : await runConfiguredLifecycleHook({
-            config,
-            kind: 'onFailure',
-            historyId,
-            status: 'failed',
-            artifactPath: landed ? artifactPath : '',
-            errorMessage: failureMessage,
-            sourceSsh,
-            connectOptions: { onRetry: onSshConnectRetry },
-          });
+    // On-failure commands undo pre-backup work. An operator cancel runs them
+    // only when this run really started its pre-backup commands (with
+    // LB_STATUS=cancelled), on a fresh session and without the aborted run
+    // signal; a time limit or failure runs them as before. Never throws, and
+    // its short budget cannot delay the failure write/webhook.
+    const userCancelled = cancellation?.reason === 'user';
+    const runOnFailure = !userCancelled || preBackupStarted;
+    const onFailureLog = !runOnFailure
+      ? ''
+      : await runConfiguredLifecycleHook({
+          config,
+          kind: 'onFailure',
+          historyId,
+          status: userCancelled ? 'cancelled' : 'failed',
+          artifactPath: landed ? artifactPath : '',
+          errorMessage: failureMessage,
+          sourceSsh: userCancelled ? null : sourceSsh,
+          connectOptions: { onRetry: onSshConnectRetry },
+        });
     const failureLog = [
       linkedCopyLogHeader,
       preBackupLog,

@@ -11,6 +11,55 @@ Versions before a formal `v*` tag are dated unreleased / pre-release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- **New backups keep 7 versions** — each run used to replace the last copy
+  unless you turned versions on, so a file deleted or damaged by mistake was
+  lost after the next run. New backups now keep the last 7 versions. Backups
+  you already have do not change; Status names the ones that keep only one.
+- **Status tells you what would really be lost** — it now warns about backups
+  that keep a single restore point, copies that sit on the same machine as the
+  original, a LazyBackup backup stored only on this host, backups that were not
+  restored or restore-tested in 90 days, backups and copies whose latest run
+  failed, however long ago, and missing failure alerts. A new installation
+  without backups only shows tips.
+- **Empty databases no longer replace a good backup** — if a database has no
+  tables but an earlier backup had some, the run fails and alerts before it
+  touches the destination. Turn on **Allow empty database** if that is expected.
+- **Cancel starts your app again** — cancelling a run after its pre-backup
+  commands started now runs the on-failure commands, with
+  `LB_STATUS=cancelled`. A container stopped for the backup is no longer left
+  stopped.
+- **SQLite without the `sqlite3` tool** — the backup now uses `python3` when the
+  server has it. If neither is there and the database has changes that are not
+  in the main file yet, the run fails and says what to install. Before, it
+  copied the file without those changes and reported success.
+
+### Added
+
+- **Docker on this host works with the official image** — the image now includes
+  the Docker command. Mount `/var/run/docker.sock` to back up volumes and
+  database containers of the same machine, or keep using the machine as a
+  server over SSH. The socket is never mounted for you, because it gives control
+  of the whole host.
+- **Warnings about folders inside the container** — when LazyBackup runs in
+  Docker, the form, Validate and the restore window explain that "this host"
+  is the container, and warn when files would be written where a container
+  update deletes them.
+- **Download a LazyBackup backup from History** — the archive you need to
+  recover the instance now has a Download button.
+- **Warning for a LazyBackup backup kept on the same host** — the form tells you
+  that it would be lost together with the machine.
+
+### Fixed
+
+- **Database recipe** — picking a container replaced the server but kept the
+  example user and database, so the first backup could save the empty
+  `postgres` database. It now uses the values of the container you pick.
+- **Unchanged files were read again on every run** — deduplicated backups from a
+  server re-sent every file whose owner has no name on that server, which is
+  common in Docker folders.
+
 ## [0.12.0] - 2026-12-30
 
 ### Added

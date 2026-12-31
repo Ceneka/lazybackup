@@ -442,14 +442,19 @@ describe('formDataToPayload Bro (peer) destinations', () => {
 
 
 describe('formDataToPayload allowEmptySource', () => {
-  test('is sent for path, volume and copy, and dropped for other types', () => {
-    const send = (sourceType: 'path' | 'docker_volume' | 'database', copyOf?: string) =>
+  test('is sent for path, volume, database and copy, and dropped for other types', () => {
+    const send = (
+      sourceType: 'path' | 'docker_volume' | 'database' | 'lazybackup_instance' | 'git_repo',
+      copyOf?: string
+    ) =>
       formDataToPayload(makeFormData({ allowEmptySource: true, sourceType }), copyOf)
         .allowEmptySource;
     expect(send('path')).toBe(true);
     expect(send('docker_volume')).toBe(true);
+    expect(send('database')).toBe(true);
     expect(send('path', 'parent-1')).toBe(true);
-    expect(send('database')).toBe(false);
+    expect(send('lazybackup_instance')).toBe(false);
+    expect(send('git_repo')).toBe(false);
   });
 });
 

@@ -29,6 +29,8 @@ import {
 export type DatabaseDumpProbe = {
   dumpOptions: DumpOptions;
   warnings: string[];
+  /** Object counts before the dump; null when they could not be counted (always null for SQLite). */
+  counts: DatabaseObjectCounts | null;
   /**
    * Count the objects again after the dump and return the log line for the run
    * (empty when they could not be counted, and for SQLite, whose dump script
@@ -214,7 +216,7 @@ export async function probeDatabaseDump(options: {
 }): Promise<DatabaseDumpProbe> {
   const { conn, ssh, signal } = options;
   if (conn.engine === 'sqlite') {
-    return { dumpOptions: {}, warnings: [], finish: async () => '' };
+    return { dumpOptions: {}, warnings: [], counts: null, finish: async () => '' };
   }
   const run =
     options.run ?? (ssh ? remoteDatabaseRunner(ssh, conn) : localDatabaseRunner(conn));
@@ -255,6 +257,7 @@ export async function probeDatabaseDump(options: {
   return {
     dumpOptions,
     warnings,
+    counts: before,
     finish: async () => {
       // The dump already landed: nothing here may fail the run.
       const after = before ? await count().catch(() => null) : null;

@@ -49,6 +49,7 @@ export type StatusData = {
   }
   notifications: {
     failureWebhookConfigured: boolean
+    successPingConfigured?: boolean
   }
   apiTokens: {
     activeCount: number

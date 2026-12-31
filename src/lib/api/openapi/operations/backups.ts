@@ -311,13 +311,20 @@ export const backupOperations: ApiOperation[] = [
     method: 'GET',
     path: '/api/backups/storage-root',
     tag: 'Backups',
-    summary: 'Local storage root and allowed local paths',
+    summary: 'Local storage root, allowed local paths and container info',
     description:
-      'Effective `BACKUP_STORAGE_PATH` root and allowed local roots for destination suggestions and out-of-root warnings.',
+      'Effective `BACKUP_STORAGE_PATH` root, allowed local roots and `inContainer` (Docker/Podman marker files) for local-path hints. With `path`, also reports `pathOnMountedVolume`: whether the target (or its nearest existing parent) has a different `st_dev` from `/` inside a container; null when not in a container or unknown.',
     access: 'read',
+    query: {
+      path: {
+        description: 'Optional local path to check for a mounted volume inside a container',
+        schema: z.string(),
+      },
+    },
     responses: {
       200: {
-        description: '`{ storageRoot, allowedRoots, allowArbitraryLocalPaths }`',
+        description:
+          '`{ storageRoot, allowedRoots, allowArbitraryLocalPaths, inContainer, pathOnMountedVolume? }`',
       },
     },
     mcp: { tool: 'get_storage' },
@@ -564,7 +571,7 @@ export const backupOperations: ApiOperation[] = [
     responses: {
       200: {
         description:
-          'Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files to back up; null when unknown or not a path/volume run), `hasWarnings` (a successful run whose log holds a warning; null on failed or running rows), retry fields and `backupConfig`',
+          'Run row with `logOutput`, `configSnapshot`, `artifactPath`, `artifactSha256`, `deliveryState`, `deliveryError`, `deliveryProgress`, `artifactDamage`, `sourceHasFiles` (whether the source had files/tables to back up; null when unknown or not a path/volume/database run), `hasWarnings` (a successful run whose log holds a warning; null on failed or running rows), retry fields and `backupConfig`',
         example: {
           id: 'hist_1',
           configId: 'cfg_1',
@@ -611,7 +618,7 @@ export const backupOperations: ApiOperation[] = [
     tag: 'History',
     summary: 'Cancel a running backup',
     description:
-      'Aborts a backup active in this process. The run ends failed with `Cancelled by user`, fires no failure webhook, and a cancelled linked copy is not started. Bodyless.',
+      'Aborts a backup active in this process. The run ends failed with `Cancelled by user`, fires no failure webhook, and a cancelled linked copy is not started. On-failure commands run with `LB_STATUS=cancelled` when the run had already started its pre-backup commands. Bodyless.',
     access: 'write',
     params: { id: 'History entry id' },
     responses: {

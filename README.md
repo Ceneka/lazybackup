@@ -66,7 +66,13 @@ docker run -d \
 2. **Connections → Servers**: add a server with an SSH key and click *Test connection*.
 3. **Backups → New**: pick From and To, choose what to back up, set a schedule.
 
-**Database or Docker volumes on the same machine?** The image has no Docker CLI and no `pg_dump`/`mysqldump`, so add the host itself as an SSH server in step 2 — its LAN IP or the Docker bridge address (`172.17.0.1`), not `localhost`, which is the container — and back up from that server.
+**Database or Docker volumes on the same machine?** The image includes the Docker CLI, but no `pg_dump`/`mysqldump`. Pick one:
+- **Mount the Docker socket (simplest):** add `-v /var/run/docker.sock:/var/run/docker.sock` to `docker run` (or uncomment it in `docker-compose.yml`). The socket gives control of the whole host, so only do this on an instance with an app password that is not reachable from the internet.
+- **Add the host as an SSH server (no socket):** in step 2, use its LAN IP or the Docker bridge address (`172.17.0.1`), not `localhost`, which is the container.
+
+For PostgreSQL/MySQL/MariaDB in containers, choose the Docker client (`docker exec`); it uses the container's own client tools.
+
+**Back up a folder of this machine?** Mount it read-only and use the path inside the container: add `-v /srv/data:/source/data:ro` to the `docker run` command and pick `/source/data` as the source.
 
 SSH keys can be generated in the app (Connections → Servers). To reuse existing keys, mount a dedicated folder read-only (`-v ./lazybackup-ssh:/root/.ssh:ro`), not your whole `~/.ssh`.
 

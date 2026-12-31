@@ -47,6 +47,7 @@ export type ServerTestResult = {
   rsyncAvailable: boolean
   scpAvailable: boolean
   dockerAvailable?: boolean
+  sqliteAvailable?: boolean
   authType?: "password" | "key"
   message?: string
 }

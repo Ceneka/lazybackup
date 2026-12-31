@@ -30,10 +30,13 @@ export const BACKUP_FIELD_DOCS = {
     'Shell commands run on the source first; a failure stops the run. Tokens need `remote_exec`',
   postBackupCommands:
     'Shell commands run after a successful run; a failure is only logged. Tokens need `remote_exec`',
-  onFailureCommands: 'Shell commands run when a run fails. Tokens need `remote_exec`',
+  onFailureCommands:
+    'Shell commands run when a run fails or hits its time limit, and on a user cancel when pre-backup commands had started (`LB_STATUS=cancelled`). Tokens need `remote_exec`',
   dbEngine: 'Database engine, when `sourceType` is `database`',
-  dbClient: 'Use the dump tool on the host (`native`) or inside a container (`docker`)',
-  dbContainer: 'Container name, when `dbClient` is `docker`',
+  dbClient:
+    'Use the dump tool on the host (`native`) or inside a container (`docker`). The official image has no pg_dump/mysqldump; prefer a server source with `docker`',
+  dbContainer:
+    'Container name, when `dbClient` is `docker`. In the UI, picking a container replaces connection fields you have not edited',
   dbHost: 'Database host as seen by the dump tool',
   dbPort: 'Database port; empty uses the engine default',
   dbUser: 'Database user',
@@ -45,25 +48,27 @@ export const BACKUP_FIELD_DOCS = {
   enableDedup:
     'Store only new chunks; a folder becomes an archive instead of a browsable copy. Omitted on create picks a default for the source and destination',
   deleteExtraneous:
-    'Delete files at the destination that are gone from the source; plain folder backups only. Older versions, dedup storage and archives in the same folder are kept',
+    'Delete files at the destination that are gone from the source; plain folder backups only. Has no effect with versioning. Older versions, dedup storage and archives in the same folder are kept. On create, true makes an omitted enableVersioning default to false',
   preserveMetadata:
     'Keep hard links, ACLs, xattrs and numeric ids; plain folder backups between local and server only',
   allowEmptySource:
-    'Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder and Docker volume backups, and linked copies',
+    'Let a run with no source files continue. By default it fails, leaving the destination untouched, when an earlier run had files; folder, Docker volume and database backups, and linked copies',
   bandwidthLimitKbps: 'Transfer cap in KiB/s; null is unlimited',
   runTimeoutMinutes: 'Stop a run after this many minutes; null is no limit',
   restoreTestIntervalDays: 'Days between automatic restore tests; null or 0 is off',
   restoreTestImage:
     'Docker image for database restore tests; null picks one. Tokens need `remote_exec`',
   enableVersioning:
-    'Keep each run in its own dated folder; cannot be combined with `enableFileRetention`',
-  versionsToKeep: 'Versions to keep in `count` mode',
+    'Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted',
+  versionsToKeep:
+    'Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value)',
   versionRetentionMode:
     '`count` keeps the newest N; `gfs` keeps the newest per day, week and month',
   gfsKeepDaily: 'Daily versions to keep in `gfs` mode',
   gfsKeepWeekly: 'Weekly versions to keep in `gfs` mode',
   gfsKeepMonthly: 'Monthly versions to keep in `gfs` mode',
-  enableFileRetention: 'Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has',
+  enableFileRetention:
+    'Delete files older than `retentionMaxAge`; a folder backup keeps files the source still has. On create, true makes an omitted `enableVersioning` default to false',
   retentionMaxAge: 'Maximum file age, in `retentionMaxAgeUnit`',
   retentionMaxAgeUnit: 'Unit of `retentionMaxAge`',
   retentionMinKeep: 'Newest files always kept, whatever their age',

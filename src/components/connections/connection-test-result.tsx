@@ -193,6 +193,7 @@ export function ServerTransportDetails({
     rsyncAvailable: boolean
     scpAvailable: boolean
     dockerAvailable?: boolean
+    sqliteAvailable?: boolean
   }
 }) {
   return (
@@ -226,6 +227,15 @@ export function ServerTransportDetails({
           result.dockerAvailable
             ? "present — volume backups available"
             : "not found — volume backups unavailable"
+        }
+      />
+      <ConnectionTestDetail
+        label="sqlite3 on remote"
+        tone={result.sqliteAvailable ? "ok" : "muted"}
+        value={
+          result.sqliteAvailable
+            ? "present — consistent SQLite backups available"
+            : "not found — SQLite backups need sqlite3 or python3"
         }
       />
     </div>

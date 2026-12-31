@@ -42,7 +42,10 @@ ready/indexing/waiting states as the REST route) and pass `includePaths` to
 Pass `logOffset` / `logLimit` to read the rest (`logStart` and `logTotalChars`
 tell you where you are). `update_backup`, `update_server`, `update_s3_profile`
 and `update_git_repo` only change the fields you send. `get_backup_schema`
-returns every field `create_backup` accepts.
+returns every field `create_backup` accepts. New backups keep versions by default:
+omitted `enableVersioning` is `true` unless `enableFileRetention` or
+`deleteExtraneous` is `true` (Bro Space peer destinations default to `true`), and
+omitted `versionsToKeep` is `7`; `update_backup` keeps stored values when omitted.
 
 ## Tools
 
@@ -82,8 +85,8 @@ This table is generated from the code. The REST equivalent of each tool is in th
 | `get_settings` | read | Get instance settings as key/value pairs. |
 | `get_ssh_key` | read | Get one stored SSH key by id with usage (private key material is never returned). |
 | `get_ssh_key_install_command` | read | Derive the public key for a stored SSH key and return a paste-on-host authorized_keys install command (private key is never returned). |
-| `get_status` | read | Safety posture checks (auth, encryption, overdue schedules, failed runs). |
-| `get_storage` | read | Local backup storage totals and free space (cached), plus allowedLocalRoots: the folders a local destinationPath must be under. |
+| `get_status` | read | Safety posture checks (auth, encryption keys, alert channel, one restore point, same-machine copies, instance backup placement, restore proof per backup, latest failed runs including linked copies, overdue schedules). |
+| `get_storage` | read | Local backup storage totals and free space (cached), plus allowedLocalRoots (the folders a local destinationPath must be under) and inContainer (whether local paths are inside the LazyBackup container). |
 | `get_verification` | read | Read-only: get one verification or repair run by verifyId, including its log, parsed result and live progress while running. |
 | `list_backup_files` | write | List or search the files inside a successful path or docker_volume backup run (artifact contents are data, so tokens with read_only do not see or call this tool). |
 | `list_backups` | read | List all backup configurations with endpoints. |

@@ -102,6 +102,46 @@ describe('validateBackupConfig', () => {
     }
   });
 
+  test('a missing local source in a container explains the container path', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lb-validate-container-'));
+    const prev = process.env.BACKUP_STORAGE_PATH;
+    process.env.BACKUP_STORAGE_PATH = tmp;
+    const baseDeps = {
+      testServerBackupCapabilities: (async () => {
+        throw new Error('unused');
+      }) as unknown as ValidateBackupDeps['testServerBackupCapabilities'],
+      connectToServer: (async () => {
+        throw new Error('unused');
+      }) as unknown as ValidateBackupDeps['connectToServer'],
+      probeSourceCanReachDest: (async () => ({ ok: false, detail: '' })) as unknown as ValidateBackupDeps['probeSourceCanReachDest'],
+    };
+    try {
+      const missing = path.join(tmp, 'not-mounted');
+      const config = baseConfig({ sourcePath: missing, destinationPath: path.join(tmp, 'dest') });
+      const inContainer = await validateBackupConfig(config, {
+        ...baseDeps,
+        detectContainer: async () => true,
+      });
+      const containerCheck = inContainer.checks.find((c) => c.id === 'source-path');
+      expect(containerCheck?.status).toBe('fail');
+      expect(containerCheck?.message).toContain(`Not accessible: ${missing}`);
+      expect(containerCheck?.message).toContain('inside the LazyBackup container');
+      expect(containerCheck?.message).toContain('-v /srv/data:/source/data:ro');
+
+      const outsideContainer = await validateBackupConfig(config, {
+        ...baseDeps,
+        detectContainer: async () => false,
+      });
+      expect(
+        outsideContainer.checks.find((c) => c.id === 'source-path')?.message
+      ).toBe(`Not accessible: ${missing}`);
+    } finally {
+      if (prev === undefined) delete process.env.BACKUP_STORAGE_PATH;
+      else process.env.BACKUP_STORAGE_PATH = prev;
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   test('accepts enableDedup with a peer destination and still checks its normalized path', async () => {
     const peer = {
       id: 'peer-1',

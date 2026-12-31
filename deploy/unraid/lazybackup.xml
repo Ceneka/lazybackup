@@ -23,7 +23,7 @@ Files of a running database can be copied half-written. Use a database backup fo
   <TemplateURL>https://raw.githubusercontent.com/Ceneka/lazybackup/main/deploy/unraid/lazybackup.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/Ceneka/lazybackup/main/deploy/unraid/icon.png</Icon>
   <ExtraParams/>
-  <Requires>To back up Docker volumes, or PostgreSQL / MySQL / MariaDB databases running in containers on this Unraid server, enable SSH in Unraid and add the server's LAN IP inside LazyBackup (Connections, Servers) with an SSH key. The image does not include the Docker CLI or those database clients. Folders, SQLite files and Git repositories need nothing extra.</Requires>
+  <Requires>To back up Docker volumes, or PostgreSQL / MySQL / MariaDB databases running in containers on this Unraid server, either mount /var/run/docker.sock in this container (root-equivalent control of the host; only with an app password and not exposed) and choose the Docker client (docker exec), or enable SSH in Unraid and add the server's LAN IP inside LazyBackup (Connections, Servers) with an SSH key. The image includes the Docker CLI but not pg_dump/mysqldump. Folders, SQLite files and Git repositories need nothing extra.</Requires>
   <License>MIT</License>
   <MinVer>6.12</MinVer>
   <Beta>true</Beta>

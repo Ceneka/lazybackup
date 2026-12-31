@@ -63,7 +63,7 @@ const RECIPES: Recipe[] = [
     id: "database-local",
     title: "Database dump → this host",
     description:
-      "Logical Postgres/MySQL/MariaDB dump to a local path. Point at a DB on this host or a server.",
+      "Logical Postgres/MySQL/MariaDB dump to a local path. Pick a server and its container; the dump runs with docker exec.",
     href: "/backups/new?recipe=database-local",
     icon: <DatabaseIcon className="h-5 w-5 text-muted-foreground" />,
     from: "database",

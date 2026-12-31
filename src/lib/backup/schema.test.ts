@@ -488,7 +488,7 @@ describe('backupConfigSchema', () => {
   test('defaults to count retention with smart slots prefilled', () => {
     const parsed = backupConfigSchema.parse({ ...base, sourcePath: '/data' });
     expect(parsed.versionRetentionMode).toBe('count');
-    expect(parsed.versionsToKeep).toBe(5);
+    expect(parsed.versionsToKeep).toBe(7);
     expect(parsed.gfsKeepDaily).toBe(7);
     expect(parsed.gfsKeepWeekly).toBe(4);
     expect(parsed.gfsKeepMonthly).toBe(12);
@@ -1066,11 +1066,20 @@ describe('allowEmptySource', () => {
     destinationPath: '/backups/x',
     schedule: '0 0 * * *',
   };
-  test('defaults to off, is kept for paths and copies, and cleared elsewhere', () => {
+  test('defaults to off, is kept for paths, databases and copies, and cleared elsewhere', () => {
     expect(backupConfigSchema.parse(base).allowEmptySource).toBe(false);
     const on = { ...base, allowEmptySource: true };
     expect(backupConfigSchema.parse(on).allowEmptySource).toBe(true);
     expect(backupConfigSchema.parse({ ...on, copyOfConfigId: 'p' }).allowEmptySource).toBe(true);
+    expect(
+      backupConfigSchema.parse({
+        ...on,
+        sourceType: 'database',
+        sourcePath: '/srv/app.db',
+        dbEngine: 'sqlite',
+        dbClient: 'native',
+      }).allowEmptySource
+    ).toBe(true);
     expect(
       backupConfigSchema.parse({ ...on, sourceType: 'lazybackup_instance' }).allowEmptySource
     ).toBe(false);

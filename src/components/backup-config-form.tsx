@@ -17,6 +17,10 @@ import {
   type EndpointKind,
 } from "@/lib/backup/destination"
 import { ApiError } from "@/lib/api/client-error"
+import {
+  CONTAINER_LOCAL_DESTINATION_WARNING,
+  CONTAINER_LOCAL_SOURCE_HINT,
+} from "@/lib/backup/container-env-text"
 import { formatBandwidthLimitInput } from "@/lib/backup/bandwidth"
 import { preserveMetadataCombinationIssue } from "@/lib/backup/preserve-metadata"
 import { useBackups, type Backup } from "@/lib/hooks/useBackups"
@@ -77,6 +81,16 @@ import {
 import type { BackupFormData, SourceKind } from "@/lib/backup/form-payload"
 import { LINKED_COPY_SCHEDULE } from "@/lib/backup/linked-copy"
 import { defaultEnableDedup } from "@/lib/backup/dedup-default"
+import {
+  VERSIONING_OFF_WARNING,
+  defaultEnableVersioning,
+  versioningCostHint,
+} from "@/lib/backup/versioning-default"
+import {
+  INSTANCE_LOCAL_DESTINATION_WARNING,
+  isLocalInstanceBackupDestination,
+} from "@/lib/backup/instance-destination"
+import { applyContainerDbHintsToForm, type DbHintField } from "@/lib/docker/db-hints-apply"
 import { useQuery } from "@tanstack/react-query"
 
 export type { SourceKind }
@@ -84,6 +98,14 @@ export type { SourceKind }
 const inputClass = inputClassName
 const labelClass = "block text-sm font-medium"
 const checkClass = "mt-0.5 size-4 shrink-0 accent-primary"
+const DB_HINT_FIELDS: readonly DbHintField[] = [
+  "dbEngine",
+  "dbUser",
+  "dbPassword",
+  "sourcePath",
+  "dbHost",
+  "dbPort",
+]
 
 type NumberField =
   | "versionsToKeep"
@@ -139,6 +161,8 @@ type EndpointPanelProps = {
   volumesQuery: DockerListQuery
   fieldErrors: Record<string, string>
   idPrefix: "from" | "to"
+  inContainer?: boolean
+  containerDestinationWarning?: boolean
 }
 
 function FieldError({ id, message }: { id?: string; message?: string }) {
@@ -317,6 +341,8 @@ function EndpointPanel({
   volumesQuery,
   fieldErrors,
   idPrefix,
+  inContainer = false,
+  containerDestinationWarning = false,
 }: EndpointPanelProps) {
   const pathField = isSource ? "sourcePath" : "destinationPath"
   const volumesErrorCode = (volumesQuery.error as (Error & { code?: string }) | null)
@@ -620,7 +646,7 @@ function EndpointPanel({
               </AlertTitle>
               <AlertDescription>
                 {volumesErrorCode === "docker_cli_missing"
-                  ? "LazyBackup needs the Docker CLI to list local volumes, and the official image ships without it. Back up a path instead, add this host as a Server over SSH, or run the image with the Docker CLI and /var/run/docker.sock."
+                  ? "LazyBackup needs the Docker CLI to list local volumes, and this environment does not have it. Install the Docker CLI, or add this host as a Server over SSH."
                   : volumesQuery.error instanceof Error
                     ? volumesQuery.error.message
                     : "Failed to load Docker volumes"}
@@ -664,6 +690,16 @@ function EndpointPanel({
             aria-invalid={Boolean(fieldErrors[pathField])}
           />
           <FieldError message={fieldErrors[pathField]} />
+          {kind === "local" && isSource && inContainer ? (
+            <p className="text-xs text-muted-foreground">
+              {CONTAINER_LOCAL_SOURCE_HINT}
+            </p>
+          ) : null}
+          {kind === "local" && !isSource && containerDestinationWarning ? (
+            <p className="text-xs text-muted-foreground">
+              {CONTAINER_LOCAL_DESTINATION_WARNING}
+            </p>
+          ) : null}
           {pathExtra}
         </div>
       ) : null}
@@ -897,7 +933,21 @@ export function BackupConfigForm({
       isCopyMode ||
       initialData.enableDedup !== defaultEnableDedup(initialData)
   )
+  const versioningTouched = useRef(
+    mode === "edit" ||
+      isCopyMode ||
+      initialData.enableVersioning !==
+        defaultEnableVersioning({
+          destinationKind: initialData.destinationKind,
+          enableFileRetention: initialData.enableFileRetention,
+          deleteExtraneous: initialData.deleteExtraneous,
+        })
+  )
   const prePeerDeleteExtraneous = useRef(false)
+  const prePeerVersioning = useRef(true)
+  // Database connection fields the operator edited; a container pick may
+  // replace every field the operator did not touch.
+  const dbTouchedFields = useRef<Set<DbHintField>>(new Set())
   const formDataRef = useRef(formData)
   useEffect(() => {
     formDataRef.current = formData
@@ -933,12 +983,14 @@ export function BackupConfigForm({
         storageRoot: string
         allowedRoots?: string[]
         allowArbitraryLocalPaths?: boolean
+        inContainer?: boolean
       }>
     },
   })
   const storageRoot = storageRootQuery.data?.storageRoot || getSuggestStorageRoot()
   const allowedStorageRoots = storageRootQuery.data?.allowedRoots || [storageRoot]
   const storageRootLoaded = Boolean(storageRootQuery.data)
+  const inContainer = Boolean(storageRootQuery.data?.inContainer)
   const scheduleTimeZone = useMemo(() => {
     const raw = settingsQuery.settings.timezone?.trim() || DEFAULT_TIMEZONE
     return isValidTimezone(raw) ? raw : DEFAULT_TIMEZONE
@@ -1230,13 +1282,15 @@ export function BackupConfigForm({
     ? backupsQuery.data?.find((backup) => backup.id === destinationConflict.id)?.destinationPath
     : undefined
 
-  const localDestinationOutsideRoot = Boolean(
+  const localDestinationOutsideStorageRoot = Boolean(
     formData.destinationKind === "local" &&
       formData.destinationPath.trim() &&
       storageRootLoaded &&
-      !storageRootQuery.data?.allowArbitraryLocalPaths &&
       !isLocalPathInsideStorageRoots(formData.destinationPath, allowedStorageRoots)
   )
+  const localDestinationOutsideRoot =
+    localDestinationOutsideStorageRoot &&
+    !storageRootQuery.data?.allowArbitraryLocalPaths
 
   const instanceDestinationNeedsPassphrase =
     formData.sourceType === "lazybackup_instance" &&
@@ -1444,6 +1498,12 @@ export function BackupConfigForm({
   function updateField<K extends keyof BackupFormData>(key: K, value: BackupFormData[K]) {
     setApiError(null)
     setApiFieldErrors({})
+    if (
+      formDataRef.current.sourceType === "database" &&
+      DB_HINT_FIELDS.includes(key as DbHintField)
+    ) {
+      dbTouchedFields.current.add(key as DbHintField)
+    }
     setFormData((prev) => {
       const next = { ...prev, [key]: value }
       if (key === "sourceKind" && value !== prev.sourceKind) {
@@ -1498,6 +1558,7 @@ export function BackupConfigForm({
           prePeerEncryption.current = prev.enableEncryption
           prePeerDedup.current = prev.enableDedup
           prePeerDeleteExtraneous.current = prev.deleteExtraneous
+          prePeerVersioning.current = prev.enableVersioning
           next.enableEncryption = next.sourceType !== "lazybackup_instance"
           next.enableDedup =
             next.sourceType === "lazybackup_instance" ? false : prev.enableDedup
@@ -1515,6 +1576,7 @@ export function BackupConfigForm({
             next.enableDedup =
               next.sourceType === "lazybackup_instance" ? false : prePeerDedup.current
             next.deleteExtraneous = prePeerDeleteExtraneous.current
+            next.enableVersioning = prePeerVersioning.current
             if (
               (nextKind === "local" || nextKind === "server") &&
               next.destinationPath &&
@@ -1557,6 +1619,10 @@ export function BackupConfigForm({
       if (key === "enableDedup") {
         dedupTouched.current = true
         if (value === true) next.deleteExtraneous = false
+      }
+      if (key === "deleteExtraneous" && value === true) {
+        // An exact mirror only makes sense without version folders.
+        next.enableVersioning = false
       }
       if (key === "sourceType" && value !== prev.sourceType) {
         rememberSourcePath(prev)
@@ -1618,6 +1684,15 @@ export function BackupConfigForm({
       ) {
         next.destinationPath = slugifyName(value)
       }
+      if (
+        key === "sourceType" ||
+        key === "sourceKind" ||
+        key === "destinationKind" ||
+        key === "deleteExtraneous" ||
+        key === "enableFileRetention"
+      ) {
+        applyVersioningDefault(next)
+      }
       if (key === "sourceType" || key === "sourceKind" || key === "destinationKind") {
         applyDedupDefault(next)
       }
@@ -1642,6 +1717,19 @@ export function BackupConfigForm({
     if (dedupTouched.current) return
     next.enableDedup = defaultEnableDedup(next)
     if (next.enableDedup) next.deleteExtraneous = false
+  }
+
+  function applyVersioningDefault(next: BackupFormData) {
+    if (versioningTouched.current) return
+    if (next.destinationKind === "peer") {
+      next.enableVersioning = true
+      return
+    }
+    next.enableVersioning = defaultEnableVersioning({
+      destinationKind: next.destinationKind,
+      enableFileRetention: next.enableFileRetention,
+      deleteExtraneous: next.deleteExtraneous,
+    })
   }
 
   function handleSwap() {
@@ -1669,6 +1757,7 @@ export function BackupConfigForm({
         destinationPath: prev.sourcePath,
       }
       applyDedupDefault(next)
+      applyVersioningDefault(next)
       if (
         !next.preserveMetadata ||
         preserveMetadataCombinationIssue({
@@ -1824,42 +1913,23 @@ export function BackupConfigForm({
     try {
       const hints = await fetchContainerDbHints(hintSource, containerName)
       const prev = formDataRef.current
-      const next = { ...prev, dbContainer: containerName }
-      const applied: Array<keyof BackupFormData> = []
+      const { next, changed } = applyContainerDbHintsToForm(
+        prev,
+        hints,
+        dbTouchedFields.current
+      )
       const undo: Partial<BackupFormData> = {}
-      const fill = <K extends keyof BackupFormData>(key: K, value: BackupFormData[K]) => {
-        const current = prev[key]
-        if (current !== "" && current != null) return
-        next[key] = value
-        applied.push(key)
-        undo[key] = current
+      for (const key of changed) {
+        Object.assign(undo, { [key]: prev[key] })
       }
-      if (hints.engine && hints.engine !== prev.dbEngine) {
-        next.dbEngine = hints.engine
-        applied.push("dbEngine")
-        undo.dbEngine = prev.dbEngine
-      }
-      if (hints.user) fill("dbUser", hints.user)
-      if (hints.password) fill("dbPassword", hints.password)
-      if (hints.database) fill("sourcePath", hints.database)
-      if (
-        hints.host &&
-        (!prev.dbHost || prev.dbHost === "127.0.0.1") &&
-        hints.host !== prev.dbHost
-      ) {
-        next.dbHost = hints.host
-        applied.push("dbHost")
-        undo.dbHost = prev.dbHost
-      }
-      if (hints.port != null) fill("dbPort", String(hints.port))
-      setFormData(next)
+      setFormData({ ...next, dbContainer: containerName })
       if (hints.found) {
-        const filledCount = applied.filter((key) => key !== "dbEngine").length
+        const filledCount = changed.filter((key) => key !== "dbEngine").length
         toast.success(
           filledCount > 0
-            ? `Filled ${filledCount} empty connection field${filledCount === 1 ? "" : "s"} from container env`
+            ? `Filled ${filledCount} connection field${filledCount === 1 ? "" : "s"} from container env`
             : "Container selected — connection fields already filled",
-          applied.length > 0
+          changed.length > 0
             ? {
                 action: {
                   label: "Undo",
@@ -2036,6 +2106,7 @@ export function BackupConfigForm({
               volumesQuery={activeVolumesQuery}
               fieldErrors={apiFieldErrors}
               idPrefix="from"
+              inContainer={inContainer}
             />
           )}
 
@@ -2079,6 +2150,10 @@ export function BackupConfigForm({
             volumesQuery={activeVolumesQuery}
             fieldErrors={apiFieldErrors}
             idPrefix="to"
+            inContainer={inContainer}
+            containerDestinationWarning={
+              inContainer && localDestinationOutsideStorageRoot
+            }
           />
         </div>
 
@@ -2111,6 +2186,13 @@ export function BackupConfigForm({
                 server.
               </p>
             </AlertDescription>
+          </Alert>
+        )}
+        {isLocalInstanceBackupDestination(formData) && (
+          <Alert variant="warning">
+            <AlertTriangleIcon className="h-4 w-4" />
+            <AlertTitle>{INSTANCE_LOCAL_DESTINATION_WARNING.title}</AlertTitle>
+            <AlertDescription>{INSTANCE_LOCAL_DESTINATION_WARNING.description}</AlertDescription>
           </Alert>
         )}
         {formData.destinationKind === "server" && destServer && (
@@ -2390,7 +2472,7 @@ export function BackupConfigForm({
                         </AlertTitle>
                         <AlertDescription>
                           {containersErrorCode === "docker_cli_missing"
-                            ? "LazyBackup needs the Docker CLI to list local containers, and the official image ships without it. Use the native client instead, add this host as a Server over SSH, or run the image with the Docker CLI and /var/run/docker.sock."
+                            ? "LazyBackup needs the Docker CLI to list local containers, and this environment does not have it. Install the Docker CLI, or add this host as a Server over SSH."
                             : activeContainersQuery.error instanceof Error
                               ? activeContainersQuery.error.message
                               : "Failed to load Docker containers"}
@@ -2398,8 +2480,8 @@ export function BackupConfigForm({
                       </Alert>
                     )}
                     <p className="text-xs text-muted-foreground">
-                      Selecting a container fills empty connection fields from its env
-                      when possible. Existing values are kept; Undo is offered.
+                      Selecting a container fills connection fields from its env when
+                      possible. Fields you edited are kept; Undo is offered.
                     </p>
                   </>
                 ) : (
@@ -2788,8 +2870,10 @@ export function BackupConfigForm({
               aria-invalid={Boolean(fieldError("onFailureCommands"))}
             />
             <p className="text-xs text-muted-foreground">
-              Runs on the same host when a run fails or hits its time limit, but not
-              when you cancel it from History. Output goes to the failed run&apos;s log.
+              Runs on the same host when a run fails or hits its time limit. If you cancel
+              a run, they still run with <code>LB_STATUS=cancelled</code> when the
+              pre-backup commands had already started (to undo them). Output goes to the
+              failed run&apos;s log.
             </p>
             <FieldError message={fieldError("onFailureCommands")} />
           </div>
@@ -2799,8 +2883,8 @@ export function BackupConfigForm({
           <p className="text-xs text-muted-foreground">
             Post-backup and on-failure commands get{" "}
             <code>LB_BACKUP_ID LB_BACKUP_NAME LB_HISTORY_ID LB_ARTIFACT</code>,{" "}
-            <code>LB_STATUS</code> (success or failed) and <code>LB_ERROR</code> (empty,
-            or a one-line failure).
+            <code>LB_STATUS</code> (success, failed or cancelled) and <code>LB_ERROR</code>{" "}
+            (empty, or a one-line failure).
           </p>
         )}
       </FormSection>
@@ -2977,14 +3061,14 @@ export function BackupConfigForm({
             Remove files at destination that were deleted at source
             <span className="block mt-0.5 text-xs font-normal text-muted-foreground">
               Passes rsync <code>--delete</code> so the destination mirrors the source.
-              Excluded paths are not deleted. No effect when versioning is on (each run is a new
-              folder).
+              Excluded paths are not deleted. Ticking it turns versioning off; with
+              versioning on it has no effect (each run is a new folder).
             </span>
           </label>
         </div>
         )}
 
-        {formData.deleteExtraneous && !formData.enableVersioning && (
+        {formData.deleteExtraneous && !versioningOn && (
           <p className="pl-6.5 text-xs text-muted-foreground">
             Older backups of this configuration in the same folder (timestamped versions,
             deduplicated storage, archives) are kept. Delete them by hand when you no longer
@@ -3014,7 +3098,8 @@ export function BackupConfigForm({
 
         {(isCopyMode ||
           formData.sourceType === "path" ||
-          formData.sourceType === "docker_volume") && (
+          formData.sourceType === "docker_volume" ||
+          formData.sourceType === "database") && (
           <div className="flex items-start">
             <input
               id="allowEmptySource"
@@ -3024,11 +3109,11 @@ export function BackupConfigForm({
               onChange={(e) => updateField("allowEmptySource", e.target.checked)}
             />
             <label htmlFor="allowEmptySource" className="ml-2.5 block min-w-0 text-sm font-medium">
-              Allow empty source
+              {formData.sourceType === "database" ? "Allow empty database" : "Allow empty source"}
               <span className="block mt-0.5 text-xs font-normal text-muted-foreground">
-                If the source has no files but earlier runs did, the run fails and keeps
-                your backups as they are. This usually means a disk is not mounted. Turn
-                this on only if the source can really be empty.
+                {formData.sourceType === "database"
+                  ? "If the database has no tables but earlier runs did, the run fails and keeps your backups as they are. This usually means the wrong or an empty database. Turn this on only if the database can really be empty."
+                  : "If the source has no files but earlier runs did, the run fails and keeps your backups as they are. This usually means a disk is not mounted. Turn this on only if the source can really be empty."}
               </span>
             </label>
           </div>
@@ -3041,14 +3126,16 @@ export function BackupConfigForm({
             id="enableVersioning"
             type="checkbox"
             className={checkClass}
-            checked={formData.enableVersioning || formData.destinationKind === "peer"}
+            checked={versioningOn}
             disabled={formData.destinationKind === "peer"}
             onChange={(e) => {
               const checked = e.target.checked
+              versioningTouched.current = true
               setFormData((prev) => ({
                 ...prev,
                 enableVersioning: checked,
                 enableFileRetention: checked ? false : prev.enableFileRetention,
+                deleteExtraneous: checked ? false : prev.deleteExtraneous,
               }))
             }}
           />
@@ -3062,6 +3149,24 @@ export function BackupConfigForm({
             ) : null}
           </label>
         </div>
+        {versioningOn && (
+          <p className="pl-6.5 text-xs text-muted-foreground">
+            {versioningCostHint({
+              sourceType: formData.sourceType,
+              sourceKind: formData.sourceKind,
+              destinationKind: formData.destinationKind,
+              enableDedup: formData.enableDedup,
+              enableEncryption: formData.enableEncryption || encryptionForcedOn,
+            })}
+          </p>
+        )}
+        {!versioningOn && (
+          <Alert variant="warning">
+            <AlertTriangleIcon className="h-4 w-4" />
+            <AlertTitle>Versioning is off</AlertTitle>
+            <AlertDescription>{VERSIONING_OFF_WARNING}</AlertDescription>
+          </Alert>
+        )}
 
         {versioningOn && (
           <div className="space-y-3 pl-6.5">
@@ -3227,7 +3332,7 @@ export function BackupConfigForm({
               type="checkbox"
               className={checkClass}
               checked={formData.enableFileRetention}
-              disabled={formData.enableVersioning}
+              disabled={versioningOn}
               onChange={(e) => updateField("enableFileRetention", e.target.checked)}
               aria-invalid={Boolean(fieldError("enableFileRetention"))}
             />
@@ -3235,7 +3340,7 @@ export function BackupConfigForm({
               Enable file retention (age-based cleanup)
             </label>
           </div>
-          {formData.enableVersioning && (
+          {versioningOn && (
             <p className="pl-6.5 text-xs text-muted-foreground">
               Not available while versioning is on — versioning already prunes old
               timestamped folders.
@@ -3244,7 +3349,7 @@ export function BackupConfigForm({
           <FieldError message={fieldError("enableFileRetention")} />
         </div>
 
-        {formData.enableFileRetention && !formData.enableVersioning && (
+        {formData.enableFileRetention && !versioningOn && (
           <div className="space-y-4 sm:pl-6.5">
             <Alert variant="destructive">
               <AlertTriangleIcon className="h-4 w-4" />
@@ -3520,13 +3625,14 @@ export function defaultLinkedCopyFormData(parent: Backup): BackupFormData {
 }
 
 export function defaultCreateFormData(prefillServerId?: string): BackupFormData {
+  const destinationKind: EndpointKind = "local"
   return {
     name: "",
     sourceKind: "server",
     serverId: prefillServerId || "",
     sourceS3ProfileId: "",
     sourceGitRepoId: "",
-    destinationKind: "local",
+    destinationKind,
     destinationServerId: "",
     destinationS3ProfileId: "",
     destinationPeerId: "",
@@ -3557,8 +3663,8 @@ export function defaultCreateFormData(prefillServerId?: string): BackupFormData 
     runTimeoutMinutes: "",
     restoreTestIntervalDays: "",
     restoreTestImage: "",
-    enableVersioning: false,
-    versionsToKeep: 5,
+    enableVersioning: defaultEnableVersioning({ destinationKind }),
+    versionsToKeep: 7,
     versionRetentionMode: "count",
     gfsKeepDaily: DEFAULT_GFS_RETENTION.keepDaily,
     gfsKeepWeekly: DEFAULT_GFS_RETENTION.keepWeekly,
@@ -3643,7 +3749,15 @@ export function isBackupRecipeId(value: string | null | undefined): value is Bac
 }
 
 export function recipeFormData(recipe: BackupRecipeId): BackupFormData {
-  return withDefaultDedup(recipeBaseFormData(recipe))
+  const data = withDefaultDedup(recipeBaseFormData(recipe))
+  return {
+    ...data,
+    enableVersioning: defaultEnableVersioning({
+      destinationKind: data.destinationKind,
+      enableFileRetention: data.enableFileRetention,
+      deleteExtraneous: data.deleteExtraneous,
+    }),
+  }
 }
 
 function recipeBaseFormData(recipe: BackupRecipeId): BackupFormData {
@@ -3654,7 +3768,7 @@ function recipeBaseFormData(recipe: BackupRecipeId): BackupFormData {
         name: "Server path",
         sourceKind: "server",
         sourceType: "path",
-        sourcePath: "/var/www",
+        sourcePath: "",
         destinationKind: "local",
         destinationPath: "/backups",
         schedule: "0 2 * * *",
@@ -3674,14 +3788,14 @@ function recipeBaseFormData(recipe: BackupRecipeId): BackupFormData {
       return {
         ...defaultCreateFormData(),
         name: "Database dump",
-        sourceKind: "local",
+        sourceKind: "server",
         serverId: "",
         sourceType: "database",
-        sourcePath: "postgres",
+        sourcePath: "",
         destinationKind: "local",
         destinationPath: "/backups/databases",
         dbEngine: "postgres",
-        dbClient: "native",
+        dbClient: "docker",
         dbHost: "127.0.0.1",
         schedule: "0 2 * * *",
       }
@@ -3692,7 +3806,7 @@ function recipeBaseFormData(recipe: BackupRecipeId): BackupFormData {
         sourceKind: "local",
         serverId: "",
         sourceType: "path",
-        sourcePath: "/data",
+        sourcePath: "",
         destinationKind: "s3",
         destinationPath: "backups/",
         schedule: "0 3 * * *",

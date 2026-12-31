@@ -113,6 +113,8 @@ describe('decideScheduledRetry', () => {
       'Local destination path traversal is not allowed',
       'LazyBackup instance backups to Bro destinations require an archive passphrase',
       'Git repository is missing from backup configuration',
+      'Failed to dump database app.db: SQLite snapshot failed: the newest data is in /data/app.db-wal, but a plain copy of /data/app.db would lose it. Install sqlite3 or python3 on that server (neither is available here).',
+      'Failed to dump database app.db: SQLite snapshot failed: /data/app.db changed while it was being copied; a plain copy would be inconsistent. Install sqlite3 or python3 on that server for a consistent snapshot.',
     ]
     for (const errorMessage of messages) {
       expect(decide({ errorMessage })).toEqual({
