@@ -4,6 +4,7 @@ import {
   UnfinishedRestoreSwapError,
 } from './lib/recovery/apply-pending';
 import { resolveSqliteFilePath } from './lib/db/sqlite-path';
+import { clearRecoveryWorkDir } from './lib/recovery/paths';
 import { blockDatabase } from './lib/startup/state';
 
 /**
@@ -36,6 +37,9 @@ async function applyStagedInstanceRestore(): Promise<void> {
  */
 export async function registerNode(): Promise<void> {
   await applyStagedInstanceRestore();
+  await clearRecoveryWorkDir(resolveSqliteFilePath()).catch((error) => {
+    console.error('Could not clean recovery scratch files:', error);
+  });
   const { runMigration } = await import('./lib/db/migrate');
   const { markInterruptedRunningBackups } = await import(
     './lib/backup/interrupted-runs'

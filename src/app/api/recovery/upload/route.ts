@@ -29,8 +29,8 @@ function errorResponse(error: unknown) {
   }
   console.error('Recovery upload failed:', error);
   return NextResponse.json(
-    { error: error instanceof Error ? error.message : 'Upload failed' },
-    { status: 400, headers: NO_STORE }
+    { error: 'Upload failed. Check the LazyBackup logs for details.' },
+    { status: 500, headers: NO_STORE }
   );
 }
 
@@ -79,7 +79,7 @@ export async function POST(request: NextRequest) {
       localPath: upload.localPath,
       directory: upload.dirPath,
       contentLength,
-      signal: request.signal,
+      signal: AbortSignal.any([request.signal, upload.signal]),
     });
     const job = await completeRecoveryUpload({
       id: upload.id,
