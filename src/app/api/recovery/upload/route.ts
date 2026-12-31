@@ -79,7 +79,7 @@ export async function POST(request: NextRequest) {
       localPath: upload.localPath,
       directory: upload.dirPath,
       contentLength,
-      signal: request.signal,
+      signal: AbortSignal.any([request.signal, upload.signal]),
     });
     const job = await completeRecoveryUpload({
       id: upload.id,

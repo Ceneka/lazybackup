@@ -54,6 +54,70 @@ describe('recovery upload job lifecycle', () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  test('a streaming upload blocks downloads and is aborted by cancel', async () => {
+    const { root, dbPath } = await sandbox();
+    try {
+      await jobs.cancelRecoveryJob();
+      const target = await jobs.prepareRecoveryUpload({
+        filename: 'lazybackup-instance-slow.tar.gz',
+        dbPath,
+      });
+      expect(target.signal.aborted).toBe(false);
+
+      const blocked = await jobs
+        .startRecoveryDownload({
+          source: 's3',
+          objectKey: 'lazybackup-instance-a.tar.gz',
+          dbPath,
+          download: async () => undefined,
+        })
+        .catch((caught: unknown) => caught);
+      expect(blocked).toBeInstanceOf(Error);
+      expect((blocked as { status?: number }).status).toBe(409);
+      expect(jobs.getRecoveryFetchJob()).toBeNull();
+
+      expect(await jobs.cancelRecoveryJob()).toBe(true);
+      expect(target.signal.aborted).toBe(true);
+      await expect(fs.access(target.dirPath)).rejects.toThrow();
+      const late = await jobs
+        .completeRecoveryUpload({
+          id: target.id,
+          filename: target.filename,
+          localPath: target.localPath,
+          dirPath: target.dirPath,
+          sizeBytes: 1,
+        })
+        .catch((caught: unknown) => caught);
+      expect(late).toBeInstanceOf(Error);
+      expect((late as { status?: number }).status).toBe(409);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test('a failed temp-dir setup does not leave the upload slot stuck', async () => {
+    const { root, dbPath } = await sandbox();
+    try {
+      await jobs.cancelRecoveryJob();
+      await fs.mkdir(path.dirname(dbPath), { recursive: true });
+      const blocker = path.join(path.dirname(dbPath), 'recovery-tmp');
+      await fs.writeFile(blocker, 'not a directory');
+      await expect(
+        jobs.prepareRecoveryUpload({ filename: 'lazybackup-instance-a.tar.gz', dbPath })
+      ).rejects.toThrow();
+      await fs.rm(blocker, { force: true });
+
+      const target = await jobs.prepareRecoveryUpload({
+        filename: 'lazybackup-instance-a.tar.gz',
+        dbPath,
+      });
+      await jobs.abortRecoveryUpload(target.id, target.dirPath);
+      expect(jobs.getRecoveryFetchJob()).toBeNull();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('storage download job', () => {

@@ -30,7 +30,15 @@ describe('peer body routes bypass middleware', () => {
     expect(matcher.test('/api/peers/agents')).toBe(true);
     expect(matcher.test('/api/peers')).toBe(true);
     expect(matcher.test('/api/peers/pair')).toBe(true);
+    expect(matcher.test('/api/recovery/uploadX')).toBe(true);
+    expect(matcher.test('/api/recovery/upload-other')).toBe(true);
+    expect(matcher.test('/api/recovery')).toBe(true);
     expect(matcher.test('/api/backups')).toBe(true);
     expect(matcher.test('/dashboard')).toBe(true);
+  });
+
+  test('only the recovery upload path itself bypasses middleware', () => {
+    expect(matcher.test('/api/recovery/upload')).toBe(false);
+    expect(matcher.test('/api/recovery/upload/')).toBe(false);
   });
 });

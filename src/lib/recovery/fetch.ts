@@ -45,15 +45,21 @@ type ActiveEntry = {
  * bundles (recovery vs. recovery/upload) can load separate module copies.
  * A restart forgets it (the file stays on disk until then).
  */
+type PendingUpload = {
+  id: string;
+  dirPath: string;
+  abort: AbortController;
+};
+
 type RecoveryJobStore = {
   current: ActiveEntry | null;
-  pendingUploadId: string | null;
+  pendingUpload: PendingUpload | null;
 };
 
 function jobStore(): RecoveryJobStore {
   return ((
     globalThis as typeof globalThis & { __lazybackupRecoveryJob?: RecoveryJobStore }
-  ).__lazybackupRecoveryJob ??= { current: null, pendingUploadId: null });
+  ).__lazybackupRecoveryJob ??= { current: null, pendingUpload: null });
 }
 
 export function getRecoveryFetchJob(): RecoveryFetchJob | null {
@@ -84,9 +90,13 @@ async function clearCurrent(): Promise<void> {
 }
 
 function ensureNoActiveTransfer(): void {
-  const current = jobStore().current;
+  const store = jobStore();
+  const current = store.current;
   if (current && isFetchActive(current.job)) {
     throw new RecoveryError('A download is already running. Wait for it to finish.', 409);
+  }
+  if (store.pendingUpload) {
+    throw new RecoveryError('An upload is already running. Wait for it to finish.', 409);
   }
 }
 
@@ -288,6 +298,8 @@ export type RecoveryUploadTarget = {
   dirPath: string;
   localPath: string;
   filename: string;
+  /** Aborted when the upload is cancelled through the recovery API. */
+  signal: AbortSignal;
 };
 
 /** Reserve a temp directory for a streamed upload. Nothing is exposed until completed. */
@@ -296,18 +308,25 @@ export async function prepareRecoveryUpload(options: {
   dbPath?: string;
 }): Promise<RecoveryUploadTarget> {
   ensureNoActiveTransfer();
-  if (jobStore().pendingUploadId) {
-    throw new RecoveryError('An upload is already running. Wait for it to finish.', 409);
-  }
+  const store = jobStore();
   const id = randomUUID();
-  jobStore().pendingUploadId = id;
   const dirPath = path.join(recoveryWorkDir(options.dbPath), id);
   await fs.mkdir(dirPath, { recursive: true, mode: 0o700 });
+  try {
+    // Re-check after the await: another transfer may have started meanwhile.
+    ensureNoActiveTransfer();
+  } catch (error) {
+    await removeDir(dirPath);
+    throw error;
+  }
+  const pending: PendingUpload = { id, dirPath, abort: new AbortController() };
+  store.pendingUpload = pending;
   return {
     id,
     dirPath,
     localPath: path.join(dirPath, options.filename),
     filename: options.filename,
+    signal: pending.abort.signal,
   };
 }
 
@@ -319,11 +338,12 @@ export async function completeRecoveryUpload(options: {
   dirPath: string;
   sizeBytes: number;
 }): Promise<RecoveryFetchJob> {
-  if (jobStore().pendingUploadId !== options.id) {
+  const store = jobStore();
+  if (store.pendingUpload?.id !== options.id) {
     await removeDir(options.dirPath);
     throw new RecoveryError('The upload was cancelled or replaced.', 409);
   }
-  jobStore().pendingUploadId = null;
+  store.pendingUpload = null;
   await clearCurrent();
   const entry = createJobEntry(
     {
@@ -343,21 +363,34 @@ export async function completeRecoveryUpload(options: {
 }
 
 export async function abortRecoveryUpload(id: string, dirPath: string): Promise<void> {
-  if (jobStore().pendingUploadId === id) jobStore().pendingUploadId = null;
+  const store = jobStore();
+  if (store.pendingUpload?.id === id) {
+    store.pendingUpload.abort.abort();
+    store.pendingUpload = null;
+  }
   await removeDir(dirPath);
 }
 
 /** Stop an active transfer or discard a ready/failed archive; removes temp files. */
 export async function cancelRecoveryJob(): Promise<boolean> {
   const store = jobStore();
-  store.pendingUploadId = null;
-  if (!store.current) return false;
+  let cancelled = false;
+  const pending = store.pendingUpload;
+  if (pending) {
+    store.pendingUpload = null;
+    pending.abort.abort();
+    cancelled = true;
+  }
   const entry = store.current;
-  entry.cancelled = true;
-  store.current = null;
-  entry.abort.abort();
-  await removeDir(entry.dirPath);
-  return true;
+  if (entry) {
+    store.current = null;
+    entry.cancelled = true;
+    entry.abort.abort();
+    await removeDir(entry.dirPath);
+    cancelled = true;
+  }
+  if (pending) await removeDir(pending.dirPath);
+  return cancelled;
 }
 
 /** Throw away a ready/failed archive so another source can be chosen. */
