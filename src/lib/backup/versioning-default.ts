@@ -1,17 +1,17 @@
 /**
  * Default for `enableVersioning` on a new backup when the caller does not choose.
  *
- * Versioning stays on unless the caller asked for something that contradicts
- * it: an exact mirror (`deleteExtraneous`) or age-based file retention. Bro
- * peers always keep versions, because the form has always forced it on.
+ * On unless the caller asked for something that contradicts it: age-based file
+ * retention or an exact mirror (`deleteExtraneous`, which has no meaning on a
+ * Bro peer).
  */
 export function defaultEnableVersioning(config: {
   destinationKind: string;
   enableFileRetention?: boolean;
   deleteExtraneous?: boolean;
 }): boolean {
-  if (config.destinationKind === 'peer') return true;
   if (config.enableFileRetention) return false;
+  if (config.destinationKind === 'peer') return true;
   if (config.deleteExtraneous) return false;
   return true;
 }

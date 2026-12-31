@@ -1054,7 +1054,7 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
 | `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
-| `enableVersioning` | boolean | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, except false when `enableFileRetention` or `deleteExtraneous` is true; Bro Space peer destinations default to true. Explicit values win; update keeps the stored value when omitted |
+| `enableVersioning` | boolean | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted |
 | `versionsToKeep` | number \| null | no | Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value) · default: `7` · 1–100 |
 | `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` · default: `"count"` |
 | `gfsKeepDaily` | integer \| null | no | Daily versions to keep in `gfs` mode · default: `7` · 0–1000 |
@@ -1280,7 +1280,7 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
 | `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
-| `enableVersioning` | boolean \| null | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, except false when `enableFileRetention` or `deleteExtraneous` is true; Bro Space peer destinations default to true. Explicit values win; update keeps the stored value when omitted |
+| `enableVersioning` | boolean \| null | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted |
 | `versionsToKeep` | number \| null | no | Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value) · 1–100 |
 | `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` |
 | `gfsKeepDaily` | integer \| null | no | Daily versions to keep in `gfs` mode · 0–1000 |

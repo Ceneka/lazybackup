@@ -44,14 +44,27 @@ describe('defaultEnableVersioning', () => {
     ).toBe(false);
   });
 
-  test('is always on for Bro Space peers, even with contradicting flags', () => {
+  test('is on for Bro Space peers unless file retention was asked for', () => {
     expect(
-      defaultEnableVersioning({
-        destinationKind: 'peer',
-        deleteExtraneous: true,
-        enableFileRetention: true,
-      })
+      defaultEnableVersioning({ destinationKind: 'peer', deleteExtraneous: true })
     ).toBe(true);
+    expect(
+      defaultEnableVersioning({ destinationKind: 'peer', enableFileRetention: true })
+    ).toBe(false);
+  });
+
+  test('a peer create with file retention and no versioning flag stays valid', () => {
+    const parsed = backupConfigSchema.parse({
+      name: 'Peer with file retention',
+      sourceKind: 'local',
+      sourcePath: '/data',
+      destinationKind: 'peer',
+      destinationPeerId: 'peer1',
+      destinationPath: 'peer-files',
+      schedule: '0 2 * * *',
+      enableFileRetention: true,
+    });
+    expect(parsed.enableVersioning).toBe(false);
   });
 });
 

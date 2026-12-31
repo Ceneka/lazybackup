@@ -58,7 +58,7 @@ export const BACKUP_FIELD_DOCS = {
   restoreTestImage:
     'Docker image for database restore tests; null picks one. Tokens need `remote_exec`',
   enableVersioning:
-    'Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, except false when `enableFileRetention` or `deleteExtraneous` is true; Bro Space peer destinations default to true. Explicit values win; update keeps the stored value when omitted',
+    'Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted',
   versionsToKeep:
     'Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value)',
   versionRetentionMode:
