@@ -171,12 +171,12 @@ function CheckList({ checks }: { checks: StatusCheck[] }) {
           <SeverityIcon severity={check.severity} />
           <div className="min-w-0 flex-1">
             <div className="flex items-start justify-between gap-3">
-              <span className="font-medium">{check.title}</span>
+              <span className="min-w-0 break-words font-medium">{check.title}</span>
               <Badge variant={SEVERITY_BADGE[check.severity]} className="shrink-0">
                 {SEVERITY_LABEL[check.severity]}
               </Badge>
             </div>
-            <p className="break-words text-muted-foreground">
+            <p className="min-w-0 break-words [overflow-wrap:anywhere] text-muted-foreground">
               {check.detail}{" "}
               {check.href &&
                 (check.href.startsWith("http://") || check.href.startsWith("https://") ? (
@@ -341,7 +341,9 @@ export default function StatusPage() {
                 value={
                   query.data.notifications.failureWebhookConfigured
                     ? "Configured"
-                    : "Off"
+                    : query.data.notifications.successPingConfigured
+                      ? "Success ping only"
+                      : "Off"
                 }
                 href="/settings?tab=notifications#failure-webhook"
               />

@@ -26,18 +26,19 @@ export const systemOperations: ApiOperation[] = [
     tag: 'Status',
     summary: 'Operator status and safety posture',
     description:
-      'Aggregated safety checks (auth, encryption, backups, restores, restore tests, dedup verification, servers, disk, updates/advisories). Allowed for `read_only` tokens.',
+      'Aggregated safety checks: auth, age key export and recovery recipients, alert channel (failure webhook or success ping), backups with only one restore point, copies on the same machine as the source (network filesystems exempt), instance backup placement, restore proof per backup in the last 90 days, latest failed runs (including linked copies), overdue schedules, restore tests, dedup verification, servers, disk and updates/advisories. Allowed for `read_only` tokens.',
     access: 'read',
     responses: {
       200: {
         description:
-          '`{ generatedAt, timezone, queuedRuns, summary, auth, encryption, instanceBackup, notifications, apiTokens, backups, restores, restoreTests, dedupVerify, servers, cookieSecure, disk, update, checks }`',
+          '`{ generatedAt, timezone, queuedRuns, summary, auth, encryption, instanceBackup, notifications, apiTokens, backups, restores, restoreTests, dedupVerify, servers, cookieSecure, disk, update, checks }`; `notifications` includes `failureWebhookConfigured` and `successPingConfigured`.',
         example: {
           generatedAt: '2026-01-01T00:00:00.000Z',
           timezone: 'UTC',
           queuedRuns: [],
           summary: { overall: 'ok', headline: 'Looking good', criticalCount: 0, warnCount: 0, okCount: 4, infoCount: 0 },
           auth: { authEnabled: true, hasPassword: true, hasPasskeys: false, passkeyCount: 0 },
+          notifications: { failureWebhookConfigured: true, successPingConfigured: false },
           backups: { total: 3, enabled: 3, encryptedOrPeerCount: 1, failedLast24h: 0, overdueSchedules: [] },
           restores: { lastSuccess: null },
           update: { available: false, latest: '0.10.0', htmlUrl: null, current: '0.10.0', advisories: [] },

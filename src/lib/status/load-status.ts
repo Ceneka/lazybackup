@@ -6,6 +6,7 @@ import { countPasskeys } from '@/lib/auth/webauthn'
 import { getEncryptionKeyStatus } from '@/lib/crypto/keys'
 import { listLastSuccessEndByConfig, listLatestRunsByConfig } from '@/lib/backup/latest-run'
 import { parseRestoreTargetSummary, type RestoreTargetSummary } from '@/lib/backup/restore-target-summary'
+import { recentRunOutcome } from '@/lib/backup/recent-runs'
 import {
   CHUNK_GC_SKIP_WARN_AFTER,
   loadChunkGcSkips,
@@ -19,6 +20,7 @@ import {
   readDedupVerifyIntervals,
 } from '@/lib/maintenance/verify-settings'
 import { FAILURE_WEBHOOK_URL_KEY } from '@/lib/notify/failure-webhook'
+import { SUCCESS_PING_URL_KEY } from '@/lib/notify/success-ping'
 import { getQueuedRuns } from '@/lib/scheduler/run-queue-service'
 import type { QueuedRunSnapshot } from '@/lib/scheduler/run-queue'
 import { getAppTimezone } from '@/lib/settings/timezone'
@@ -30,6 +32,12 @@ import {
   summarizeStatusChecks,
   type StatusSnapshot,
 } from './build-status'
+import {
+  allEnabledInstanceBackupsOnThisHost,
+  collectSameMachineCopyParents,
+  collectSingleRestorePointParents,
+} from './copy-location'
+import { localDestinationIsThisHost as probeLocalDestinationIsThisHost } from './local-filesystem'
 
 function daysSince(date: Date | null | undefined): number | null {
   if (!date) return null
@@ -75,6 +83,7 @@ export type OperatorStatusPayload = {
   }
   notifications: {
     failureWebhookConfigured: boolean
+    successPingConfigured: boolean
   }
   apiTokens: {
     activeCount: number
@@ -123,8 +132,103 @@ export type OperatorStatusPayload = {
   checks: ReturnType<typeof buildStatusChecks>
 }
 
+type LatestFinishedRun = {
+  id: string
+  configId: string
+  status: 'success' | 'failed'
+  startTime: Date
+  endTime: Date | null
+  errorMessage: string | null
+  retryState: string | null
+}
+
+/** Newest non-running run per config in one indexed window-function query. */
+async function listLatestFinishedRuns(
+  configIds: readonly string[]
+): Promise<LatestFinishedRun[]> {
+  if (configIds.length === 0) return []
+  const ranked = db.$with('status_latest_finished_run').as(
+    db
+      .select({
+        id: backupHistory.id,
+        configId: backupHistory.configId,
+        status: backupHistory.status,
+        startTime: backupHistory.startTime,
+        endTime: backupHistory.endTime,
+        errorMessage: backupHistory.errorMessage,
+        retryState: backupHistory.retryState,
+        rank: sql<number>`row_number() over (
+          partition by ${backupHistory.configId}
+          order by ${backupHistory.startTime} desc, rowid desc
+        )`.as('rank'),
+      })
+      .from(backupHistory)
+      .where(
+        and(
+          inArray(backupHistory.configId, [...configIds]),
+          ne(backupHistory.status, 'running')
+        )
+      )
+  )
+  const rows = await db
+    .with(ranked)
+    .select({
+      id: ranked.id,
+      configId: ranked.configId,
+      status: ranked.status,
+      startTime: ranked.startTime,
+      endTime: ranked.endTime,
+      errorMessage: ranked.errorMessage,
+      retryState: ranked.retryState,
+    })
+    .from(ranked)
+    .where(eq(ranked.rank, 1))
+  return rows.map((row) => ({
+    ...row,
+    status: row.status as 'success' | 'failed',
+  }))
+}
+
+/** Configs with a successful restore or restore test since `since`. */
+async function listRestoreProvenConfigIds(
+  configIds: readonly string[],
+  since: Date
+): Promise<Set<string>> {
+  if (configIds.length === 0) return new Set()
+  const [restores, tests] = await Promise.all([
+    db
+      .selectDistinct({ configId: restoreRuns.configId })
+      .from(restoreRuns)
+      .where(
+        and(
+          eq(restoreRuns.status, 'success'),
+          gte(restoreRuns.startTime, since),
+          inArray(restoreRuns.configId, [...configIds])
+        )
+      ),
+    db
+      .selectDistinct({ configId: verifyRuns.configId })
+      .from(verifyRuns)
+      .where(
+        and(
+          eq(verifyRuns.kind, 'restore_test'),
+          eq(verifyRuns.status, 'ok'),
+          gte(verifyRuns.startTime, since),
+          inArray(verifyRuns.configId, [...configIds])
+        )
+      ),
+  ])
+  const proven = new Set<string>()
+  for (const row of restores) proven.add(row.configId)
+  for (const row of tests) proven.add(row.configId)
+  return proven
+}
+
 /** Shared snapshot for GET /api/status and MCP get_status. */
 export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
+  const now = new Date()
+  const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000)
+  const restoreCutoff = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000)
   const [
     passwordHash,
     passkeyCount,
@@ -132,7 +236,7 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     allConfigs,
     allServers,
     tokens,
-    webhookRow,
+    notificationRows,
     failedRecent,
     lastRestoreRow,
     latestRestoreTestOk,
@@ -148,10 +252,22 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
         id: true,
         name: true,
         enabled: true,
+        sourceKind: true,
         sourceType: true,
+        serverId: true,
+        sourcePath: true,
         enableEncryption: true,
         enableDedup: true,
+        deleteExtraneous: true,
         destinationKind: true,
+        destinationServerId: true,
+        destinationS3ProfileId: true,
+        destinationPeerId: true,
+        destinationPath: true,
+        enableVersioning: true,
+        enableFileRetention: true,
+        retentionMaxAge: true,
+        retentionMinKeep: true,
         instanceBackupPassphrase: true,
         schedule: true,
         createdAt: true,
@@ -162,6 +278,9 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     db.query.servers.findMany({
       columns: {
         id: true,
+        host: true,
+        port: true,
+        username: true,
         authType: true,
         privateKey: true,
         sshKeyId: true,
@@ -169,13 +288,14 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       },
     }),
     listApiTokens(false),
-    db.query.settings.findFirst({
-      where: eq(settings.key, FAILURE_WEBHOOK_URL_KEY),
+    db.query.settings.findMany({
+      where: inArray(settings.key, [FAILURE_WEBHOOK_URL_KEY, SUCCESS_PING_URL_KEY]),
+      columns: { key: true, value: true },
     }),
     db.query.backupHistory.findMany({
       where: and(
         eq(backupHistory.status, 'failed'),
-        gte(backupHistory.startTime, new Date(Date.now() - 24 * 60 * 60 * 1000)),
+        gte(backupHistory.startTime, dayAgo),
         // A failed run recovered by a later successful retry is no longer a
         // recent failure. Pending/scheduled ones still count (no warning-only
         // bucket exists in the status snapshot).
@@ -247,6 +367,16 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
     readDedupVerifyIntervals(db),
   ])
 
+  const notificationValues = new Map(
+    notificationRows.map((row) => [row.key, row.value?.trim() ?? ''])
+  )
+  const failureWebhookConfigured = Boolean(
+    notificationValues.get(FAILURE_WEBHOOK_URL_KEY)
+  )
+  const successPingConfigured = Boolean(
+    notificationValues.get(SUCCESS_PING_URL_KEY)
+  )
+
   const hasPassword = Boolean(passwordHash)
   const authEnabled = hasPassword || passkeyCount > 0
 
@@ -305,11 +435,36 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
   // cron check on the placeholder would be a false alarm.
   const enabledConfigs = allConfigs.filter((c) => c.enabled && !c.copyOfConfigId)
   const enabledIds = enabledConfigs.map((c) => c.id)
-  const [latestRuns, lastSuccessEnds] = await Promise.all([
+  const enabledAllConfigs = allConfigs.filter((c) => c.enabled)
+  const enabledNonInstanceConfigs = enabledAllConfigs.filter(
+    (c) => c.sourceType !== 'lazybackup_instance'
+  )
+  const enabledNonInstanceIds = enabledNonInstanceConfigs.map((c) => c.id)
+  const localDestinationPaths = [
+    ...new Set(
+      enabledAllConfigs
+        .filter((c) => c.destinationKind === 'local')
+        .map((c) => c.destinationPath)
+    ),
+  ]
+  const [
+    latestRuns,
+    lastSuccessEnds,
+    latestFinishedRuns,
+    provenRestoreIds,
+    localSameHostEntries,
+  ] = await Promise.all([
     listLatestRunsByConfig(enabledIds),
     listLastSuccessEndByConfig(enabledIds),
+    listLatestFinishedRuns(enabledAllConfigs.map((c) => c.id)),
+    listRestoreProvenConfigIds(enabledNonInstanceIds, restoreCutoff),
+    Promise.all(
+      localDestinationPaths.map(
+        async (destinationPath) =>
+          [destinationPath, await probeLocalDestinationIsThisHost(destinationPath)] as const
+      )
+    ),
   ])
-  const now = new Date()
   const overdueSchedules = enabledConfigs
     .filter((c) =>
       isBackupOverdue(
@@ -323,6 +478,55 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       )
     )
     .map((c) => ({ id: c.id, name: c.name }))
+
+  const configsById = new Map(allConfigs.map((c) => [c.id, c]))
+  const latestRunFailed = latestFinishedRuns.flatMap((row) => {
+    if (row.status !== 'failed') return []
+    if (row.retryState === 'pending' || row.retryState === 'scheduled') return []
+    const config = configsById.get(row.configId)
+    if (!config || !config.enabled) return []
+    const outcome = recentRunOutcome({
+      status: row.status,
+      errorMessage: row.errorMessage,
+      retryState: row.retryState,
+    })
+    if (outcome !== 'failed') return []
+    return [
+      {
+        id: config.id,
+        name: config.name,
+        failedWithin24h: row.startTime.getTime() >= dayAgo.getTime(),
+      },
+    ]
+  })
+
+  const unprovenRestoreConfigs = enabledNonInstanceConfigs.filter(
+    (config) => !provenRestoreIds.has(config.id)
+  )
+  const restoreProof = {
+    total: enabledNonInstanceConfigs.length,
+    proven: enabledNonInstanceConfigs.length - unprovenRestoreConfigs.length,
+    unproven: unprovenRestoreConfigs.map((config) => ({
+      id: config.id,
+      name: config.name,
+      peer: config.destinationKind === 'peer',
+    })),
+  }
+
+  const serversById = new Map(allServers.map((server) => [server.id, server]))
+  const localSameHost = new Map<string, boolean>(localSameHostEntries)
+  const localIsSameHost = (destinationPath: string): boolean =>
+    localSameHost.get(destinationPath) === true
+  const singleRestorePoint = collectSingleRestorePointParents(allConfigs)
+  const sameMachineCopy = collectSameMachineCopyParents(
+    allConfigs,
+    serversById,
+    localIsSameHost
+  )
+  const instanceAllEnabledOnThisHost = allEnabledInstanceBackupsOnThisHost(
+    allConfigs,
+    localIsSameHost
+  )
 
   const activeKey = encryption.keys.find((k) => k.status === 'active')
   const compromisedKeyCount = encryption.keys.filter(
@@ -487,9 +691,11 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
         Boolean(c.instanceBackupPassphrase?.trim())
       ).length,
       lastSuccessAgeDays: lastSuccess?.ageDays ?? null,
+      allEnabledOnThisHost: instanceAllEnabledOnThisHost,
     },
     notifications: {
-      failureWebhookConfigured: Boolean(webhookRow?.value?.trim()),
+      failureWebhookConfigured,
+      successPingConfigured,
     },
     apiTokens: {
       activeCount: tokens.length,
@@ -501,7 +707,11 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       encryptedOrPeerCount,
       failedLast24h: failedRecent.length,
       overdueSchedules,
+      singleRestorePoint,
+      sameMachineCopy,
+      latestRunFailed,
     },
+    restoreProof,
     restores: {
       lastSuccessAgeDays: effectiveRestoreAgeDays,
     },
@@ -575,7 +785,8 @@ export async function loadOperatorStatus(): Promise<OperatorStatusPayload> {
       lastSuccess,
     },
     notifications: {
-      failureWebhookConfigured: Boolean(webhookRow?.value?.trim()),
+      failureWebhookConfigured,
+      successPingConfigured,
     },
     apiTokens: {
       activeCount: tokens.length,

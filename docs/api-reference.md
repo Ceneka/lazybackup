@@ -3563,7 +3563,7 @@ curl -sS "$LB_URL/api/version" \
 
 ### `GET /api/status` — Operator status and safety posture
 
-Aggregated safety checks (auth, encryption, backups, restores, restore tests, dedup verification, servers, disk, updates/advisories). Allowed for `read_only` tokens.
+Aggregated safety checks: auth, age key export and recovery recipients, alert channel (failure webhook or success ping), backups with only one restore point, copies on the same machine as the source (network filesystems exempt), instance backup placement, restore proof per backup in the last 90 days, latest failed runs (including linked copies), overdue schedules, restore tests, dedup verification, servers, disk and updates/advisories. Allowed for `read_only` tokens.
 
 **Access:** `read` · **MCP:** `get_status`
 
@@ -3576,7 +3576,7 @@ curl -sS "$LB_URL/api/status" \
 
 **Responses**
 
-- **200** — `{ generatedAt, timezone, queuedRuns, summary, auth, encryption, instanceBackup, notifications, apiTokens, backups, restores, restoreTests, dedupVerify, servers, cookieSecure, disk, update, checks }`
+- **200** — `{ generatedAt, timezone, queuedRuns, summary, auth, encryption, instanceBackup, notifications, apiTokens, backups, restores, restoreTests, dedupVerify, servers, cookieSecure, disk, update, checks }`; `notifications` includes `failureWebhookConfigured` and `successPingConfigured`.
 - **401** — Unauthorized
 - **500** — Failed to load status
 
@@ -3600,6 +3600,10 @@ Example response (200):
     "hasPassword": true,
     "hasPasskeys": false,
     "passkeyCount": 0
+  },
+  "notifications": {
+    "failureWebhookConfigured": true,
+    "successPingConfigured": false
   },
   "backups": {
     "total": 3,

@@ -29,10 +29,12 @@ function baseSnapshot(over: Partial<StatusSnapshot> = {}): StatusSnapshot {
       enabledCount: 0,
       withPassphraseCount: 0,
       lastSuccessAgeDays: null,
+      allEnabledOnThisHost: false,
       ...over.instanceBackup,
     },
     notifications: {
       failureWebhookConfigured: false,
+      successPingConfigured: false,
       ...over.notifications,
     },
     apiTokens: {
@@ -46,6 +48,9 @@ function baseSnapshot(over: Partial<StatusSnapshot> = {}): StatusSnapshot {
       encryptedOrPeerCount: 0,
       failedLast24h: 0,
       overdueSchedules: [],
+      singleRestorePoint: [],
+      sameMachineCopy: [],
+      latestRunFailed: [],
       ...over.backups,
     },
     restores: {
@@ -265,30 +270,74 @@ describe('buildStatusChecks', () => {
   });
 
   test('warns when backups were never restore-tested', () => {
-    const checks = buildStatusChecks(baseSnapshot());
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        backups: {
+          total: 1,
+          enabled: 1,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 0,
+          overdueSchedules: [],
+        },
+        restoreProof: {
+          total: 1,
+          proven: 0,
+          unproven: [{ id: 'cfg-1', name: 'Nightly DB' }],
+        },
+      })
+    );
     const row = checks.find((c) => c.id === 'restore-untested');
     expect(row?.severity).toBe('warn');
+    expect(row?.detail).toContain('Nightly DB');
     expect(row?.detail).toMatch(/scratch path/i);
     // Informational: an untested restore is never a critical failure.
     expect(summarizeStatusChecks(checks).overall).not.toBe('critical');
   });
 
-  test('warns when the last successful restore is old', () => {
+  test('some backups proven is an info tip naming the unproven ones', () => {
     const checks = buildStatusChecks(
-      baseSnapshot({ restores: { lastSuccessAgeDays: 120 } })
+      baseSnapshot({
+        backups: {
+          total: 2,
+          enabled: 2,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 0,
+          overdueSchedules: [],
+        },
+        restoreProof: {
+          total: 2,
+          proven: 1,
+          unproven: [{ id: 'cfg-2', name: 'Photos' }],
+        },
+      })
     );
-    const row = checks.find((c) => c.id === 'restore-stale');
-    expect(row?.severity).toBe('warn');
-    expect(row?.detail).toContain('120 days');
+    const row = checks.find((c) => c.id === 'restore-partial');
+    expect(row?.severity).toBe('info');
+    expect(row?.title).toBe('Restore proven for 1 of 2 backups');
+    expect(row?.detail).toContain('Photos');
   });
 
-  test('ok when a restore succeeded inside the 90-day window', () => {
+  test('ok when every backup has restore proof inside 90 days', () => {
     const checks = buildStatusChecks(
-      baseSnapshot({ restores: { lastSuccessAgeDays: 89 } })
+      baseSnapshot({
+        backups: {
+          total: 1,
+          enabled: 1,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 0,
+          overdueSchedules: [],
+        },
+        restoreProof: { total: 1, proven: 1, unproven: [] },
+      })
     );
     expect(checks.some((c) => c.id === 'restore-tested' && c.severity === 'ok')).toBe(
       true
     );
+  });
+
+  test('no restore check when there are no enabled backups to test', () => {
+    const checks = buildStatusChecks(baseSnapshot());
+    expect(checks.some((c) => c.id.startsWith('restore-'))).toBe(false);
   });
 
   test('update available is info, not critical', () => {
@@ -415,7 +464,14 @@ describe('buildStatusChecks - restore tests', () => {
   test('a recent successful restore test satisfies the 90-day restore confidence check', () => {
     const checks = buildStatusChecks(
       baseSnapshot({
-        restores: { lastSuccessAgeDays: null },
+        backups: {
+          total: 1,
+          enabled: 1,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 0,
+          overdueSchedules: [],
+        },
+        restoreProof: { total: 1, proven: 1, unproven: [] },
         restoreTests: {
           scheduledConfigs: 1,
           failedConfigs: [],
@@ -431,20 +487,26 @@ describe('buildStatusChecks - restore tests', () => {
     expect(checks.some((c) => c.id === 'restore-test-ok')).toBe(true);
   });
 
-  test('a recent restore test also satisfies a stale manual restore', () => {
+  test('a Bro Space backup in the unproven list mentions a manual restore only', () => {
     const checks = buildStatusChecks(
       baseSnapshot({
-        restores: { lastSuccessAgeDays: 120 },
-        restoreTests: {
-          scheduledConfigs: 1,
-          failedConfigs: [],
-          unavailableConfigs: [],
-          lastSuccessAgeDays: 3,
+        backups: {
+          total: 1,
+          enabled: 1,
+          encryptedOrPeerCount: 1,
+          failedLast24h: 0,
+          overdueSchedules: [],
+        },
+        restoreProof: {
+          total: 1,
+          proven: 0,
+          unproven: [{ id: 'cfg-1', name: 'Friend copy', peer: true }],
         },
       })
     );
-    expect(checks.some((c) => c.id === 'restore-stale')).toBe(false);
-    expect(checks.find((c) => c.id === 'restore-tested')?.severity).toBe('ok');
+    const row = checks.find((c) => c.id === 'restore-untested');
+    expect(row?.detail).toContain('Bro Space');
+    expect(row?.detail).toContain('History');
   });
 
   test('warns about failed and unavailable restore tests for scheduled backups', () => {
@@ -482,6 +544,332 @@ describe('buildStatusChecks - restore tests', () => {
     expect(unavailable?.detail).toContain('No Docker engine');
   });
 });
+
+describe('buildStatusChecks - new safety checks', () => {
+  test('no failure webhook warns and names the consequence', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        backups: {
+          total: 1,
+          enabled: 1,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 0,
+          overdueSchedules: [],
+        },
+      })
+    );
+    const row = checks.find((c) => c.id === 'webhook-missing');
+    expect(row?.severity).toBe('warn');
+    expect(row?.detail).toContain('Nobody will be told when a backup fails');
+    expect(row?.href).toBe('/settings?tab=notifications#failure-webhook');
+  });
+
+  test('success ping keeps the missing webhook as info and says so', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        backups: {
+          total: 1,
+          enabled: 1,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 0,
+          overdueSchedules: [],
+        },
+        notifications: { failureWebhookConfigured: false, successPingConfigured: true },
+      })
+    );
+    const row = checks.find((c) => c.id === 'webhook-missing');
+    expect(row?.severity).toBe('info');
+    expect(row?.detail.toLowerCase()).toContain('success ping');
+  });
+
+  test('single restore point warns, caps names at five, and mirrors are info', () => {
+    const items = Array.from({ length: 7 }, (_, i) => ({
+      id: `cfg-${i + 1}`,
+      name: `Backup ${i + 1}`,
+      deleteExtraneous: false,
+    }))
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        backups: {
+          total: 8,
+          enabled: 8,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 0,
+          overdueSchedules: [],
+          singleRestorePoint: [
+            ...items,
+            { id: 'mirror', name: 'Mirror', deleteExtraneous: true },
+          ],
+        },
+      })
+    )
+    const warn = checks.find((c) => c.id === 'single-restore-point');
+    expect(warn?.severity).toBe('warn');
+    expect(warn?.detail).toContain('Backup 5');
+    expect(warn?.detail).toContain('and 2 more');
+    expect(warn?.detail).not.toContain('Backup 6');
+    expect(warn?.href).toBe('/backups');
+    const info = checks.find((c) => c.id === 'single-restore-point-mirror');
+    expect(info?.severity).toBe('info');
+    expect(info?.detail).toContain('Mirror');
+    expect(info?.href).toBe('/backups/mirror');
+
+    const mirrorOnly = buildStatusChecks(
+      baseSnapshot({
+        backups: {
+          total: 1,
+          enabled: 1,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 0,
+          overdueSchedules: [],
+          singleRestorePoint: [
+            { id: 'mirror', name: 'Mirror', deleteExtraneous: true },
+          ],
+        },
+      })
+    )
+    expect(mirrorOnly.some((c) => c.id === 'single-restore-point')).toBe(false)
+    expect(mirrorOnly.find((c) => c.id === 'single-restore-point-mirror')?.severity).toBe(
+      'info'
+    )
+  });
+
+  test('same-machine copies warn with names and action', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        backups: {
+          total: 1,
+          enabled: 1,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 0,
+          overdueSchedules: [],
+          sameMachineCopy: [{ id: 'cfg-1', name: 'Nightly DB' }],
+        },
+      })
+    )
+    const row = checks.find((c) => c.id === 'same-machine-copy');
+    expect(row?.severity).toBe('warn');
+    expect(row?.detail).toContain('Nightly DB');
+    expect(row?.detail).toContain('another server');
+    expect(row?.href).toBe('/backups/cfg-1');
+  });
+
+  test('instance backup on this host warns instead of ok', () => {
+    const same = buildStatusChecks(
+      baseSnapshot({
+        instanceBackup: {
+          configCount: 1,
+          enabledCount: 1,
+          withPassphraseCount: 1,
+          lastSuccessAgeDays: 1,
+          allEnabledOnThisHost: true,
+        },
+      })
+    )
+    const row = same.find((c) => c.id === 'instance-backup-same-machine');
+    expect(row?.severity).toBe('warn');
+    expect(row?.title).toBe('The LazyBackup backup is on this same machine')
+    expect(row?.detail).toContain('S3')
+    expect(same.some((c) => c.id === 'instance-backup-ok')).toBe(false)
+
+    const away = buildStatusChecks(
+      baseSnapshot({
+        instanceBackup: {
+          configCount: 1,
+          enabledCount: 1,
+          withPassphraseCount: 1,
+          lastSuccessAgeDays: 1,
+          allEnabledOnThisHost: false,
+        },
+      })
+    )
+    expect(away.some((c) => c.id === 'instance-backup-ok')).toBe(true)
+    expect(away.some((c) => c.id === 'instance-backup-same-machine')).toBe(false)
+  });
+
+  test('latest failed run shows old failures but not recent, overdue or recovered ones', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        backups: {
+          total: 4,
+          enabled: 4,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 1,
+          overdueSchedules: [{ id: 'overdue', name: 'Overdue' }],
+          latestRunFailed: [
+            { id: 'old', name: 'Old failure', failedWithin24h: false },
+            { id: 'old-copy', name: 'Copy failure', failedWithin24h: false },
+            { id: 'recent', name: 'Recent failure', failedWithin24h: true },
+            { id: 'overdue', name: 'Overdue', failedWithin24h: false },
+          ],
+        },
+      })
+    )
+    const row = checks.find((c) => c.id === 'latest-run-failed');
+    expect(row?.severity).toBe('warn');
+    expect(row?.detail).toContain('Old failure')
+    expect(row?.detail).toContain('Copy failure')
+    expect(row?.detail).not.toContain('Recent failure')
+    expect(row?.detail).not.toContain('Overdue')
+
+    const duplicateOnly = buildStatusChecks(
+      baseSnapshot({
+        backups: {
+          total: 2,
+          enabled: 2,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 1,
+          overdueSchedules: [{ id: 'overdue', name: 'Overdue' }],
+          latestRunFailed: [
+            { id: 'recent', name: 'Recent failure', failedWithin24h: true },
+            { id: 'overdue', name: 'Overdue', failedWithin24h: false },
+          ],
+        },
+      })
+    )
+    expect(duplicateOnly.some((c) => c.id === 'latest-run-failed')).toBe(false)
+  });
+
+  test('instance missing is only a warning when another backup exists', () => {
+    const fresh = buildStatusChecks(baseSnapshot())
+    expect(fresh.find((c) => c.id === 'instance-backup-missing')?.severity).toBe('info')
+
+    const withBackup = buildStatusChecks(
+      baseSnapshot({
+        backups: {
+          total: 1,
+          enabled: 1,
+          encryptedOrPeerCount: 0,
+          failedLast24h: 0,
+          overdueSchedules: [],
+        },
+      })
+    )
+    expect(withBackup.find((c) => c.id === 'instance-backup-missing')?.severity).toBe(
+      'warn'
+    )
+  })
+
+  test('exported key makes the missing recovery recipient an info tip', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        encryption: {
+          configured: true,
+          needsExportAck: false,
+          encryptionInUse: true,
+          keyCount: 1,
+          recoveryRecipientCount: 0,
+          activeKeyExportAcknowledged: true,
+          compromisedKeyCount: 0,
+        },
+      })
+    )
+    const row = checks.find((c) => c.id === 'encryption-recovery')
+    expect(row?.severity).toBe('info')
+    expect(summarizeStatusChecks(checks).warnCount).toBe(0)
+  })
+
+  test('export warning only when encryption is really in use', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        encryption: {
+          configured: true,
+          needsExportAck: true,
+          encryptionInUse: false,
+          keyCount: 1,
+          recoveryRecipientCount: 0,
+          activeKeyExportAcknowledged: false,
+          compromisedKeyCount: 0,
+        },
+      })
+    )
+    expect(checks.some((c) => c.id === 'encryption-export')).toBe(false)
+  })
+
+  test('fresh instance with a password and no backups is not a warning state', () => {
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        auth: {
+          authEnabled: true,
+          authSetupCompleted: true,
+          hasPassword: true,
+          passkeyCount: 0,
+        },
+        cookieSecure: true,
+      })
+    )
+    const summary = summarizeStatusChecks(checks)
+    expect(summary.warnCount).toBe(0)
+    expect(summary.overall).toBe('ok')
+    expect(checks.some((c) => c.id === 'webhook-missing')).toBe(false)
+    expect(checks.some((c) => c.id === 'single-restore-point')).toBe(false)
+    expect(checks.some((c) => c.id === 'same-machine-copy')).toBe(false)
+    expect(checks.some((c) => c.id === 'latest-run-failed')).toBe(false)
+    expect(checks.some((c) => c.id.startsWith('restore-'))).toBe(false)
+  })
+
+  test('a complete sensible setup has zero warnings and says Looking good', () => {
+    const GIB = 1024 * 1024 * 1024
+    const checks = buildStatusChecks(
+      baseSnapshot({
+        auth: {
+          authEnabled: true,
+          authSetupCompleted: true,
+          hasPassword: true,
+          passkeyCount: 0,
+        },
+        cookieSecure: true,
+        encryption: {
+          configured: true,
+          needsExportAck: false,
+          encryptionInUse: true,
+          keyCount: 1,
+          recoveryRecipientCount: 0,
+          activeKeyExportAcknowledged: true,
+          compromisedKeyCount: 0,
+        },
+        instanceBackup: {
+          configCount: 1,
+          enabledCount: 1,
+          withPassphraseCount: 1,
+          lastSuccessAgeDays: 1,
+          allEnabledOnThisHost: false,
+        },
+        notifications: {
+          failureWebhookConfigured: true,
+          successPingConfigured: true,
+        },
+        backups: {
+          total: 5,
+          enabled: 4,
+          encryptedOrPeerCount: 1,
+          failedLast24h: 0,
+          overdueSchedules: [],
+          singleRestorePoint: [],
+          sameMachineCopy: [],
+          latestRunFailed: [],
+        },
+        restoreProof: { total: 4, proven: 4, unproven: [] },
+        restoreTests: {
+          scheduledConfigs: 4,
+          failedConfigs: [],
+          unavailableConfigs: [],
+          lastSuccessAgeDays: 1,
+        },
+        servers: { total: 1, passwordOnlyCount: 0 },
+        disk: {
+          storage: { path: '/backups', freeBytes: 500 * GIB, totalBytes: 1000 * GIB },
+          tmp: { path: '/tmp', freeBytes: 500 * GIB, totalBytes: 1000 * GIB },
+        },
+      })
+    )
+    const summary = summarizeStatusChecks(checks)
+    expect(summary.warnCount).toBe(0)
+    expect(summary.criticalCount).toBe(0)
+    expect(summary.overall).toBe('ok')
+    expect(summary.headline).toBe('Looking good')
+  })
+})
 
 describe('buildStatusChecks - chunk garbage collection', () => {
   test('warns with the backup, how long and why when cleanup keeps being skipped', () => {

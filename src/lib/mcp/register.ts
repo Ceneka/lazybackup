@@ -493,7 +493,7 @@ export function registerLazyBackupTools(
     {
       title: 'Operator status',
       description:
-        'Safety posture checks (auth, encryption, overdue schedules, failed runs). Allowed for read_only tokens.',
+        'Safety posture checks (auth, encryption keys, alert channel, one restore point, same-machine copies, instance backup placement, restore proof per backup, latest failed runs including linked copies, overdue schedules). Allowed for read_only tokens.',
       inputSchema: z.object({}),
     },
     async () => ops.getStatusOp(c)
