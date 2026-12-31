@@ -25,6 +25,8 @@ export type BackupMetricsInput = {
   lastDurationSeconds: number | null
   /** Artifact size reported by the most recent completed run. */
   lastSizeBytes: number | null
+  /** Whether the most recent completed run succeeded with warnings; null when none finished. */
+  lastRunWarnings?: boolean | null
   runsSuccess: number
   runsFailed: number
 }
@@ -200,6 +202,17 @@ export function renderPrometheusMetrics(snapshot: MetricsSnapshot): string {
         .map((b) => ({
           labels: backupLabels(b),
           value: b.lastRunSuccess ? 1 : 0,
+        }))
+    ),
+    family(
+      'lazybackup_backup_last_run_warnings',
+      'Whether the most recent completed run succeeded with warnings: 1 yes, 0 no. Omitted when no run has completed.',
+      'gauge',
+      backups
+        .filter((b) => (b.lastRunWarnings ?? null) !== null)
+        .map((b) => ({
+          labels: backupLabels(b),
+          value: b.lastRunWarnings ? 1 : 0,
         }))
     ),
     family(

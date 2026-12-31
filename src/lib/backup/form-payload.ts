@@ -67,6 +67,8 @@ export type BackupFormData = {
   restoreTestIntervalDays: string
   /** Optional Docker image for the disposable database restore test. */
   restoreTestImage: string
+  /** Optional extra success ping URL for this backup. */
+  successPingUrl: string
   enableVersioning: boolean
   versionsToKeep: number
   versionRetentionMode: "count" | "gfs"
@@ -136,6 +138,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
           ? null
           : parseRestoreTestIntervalDays(data.restoreTestIntervalDays),
       restoreTestImage: (data.restoreTestImage ?? "").trim() || null,
+      successPingUrl: (data.successPingUrl ?? "").trim() || null,
       enableVersioning:
         data.destinationKind === "peer" ? true : data.enableVersioning,
       versionsToKeep: data.versionsToKeep,
@@ -261,6 +264,7 @@ export function formDataToPayload(data: BackupFormData, copyOfConfigId?: string 
         ? null
         : parseRestoreTestIntervalDays(data.restoreTestIntervalDays),
     restoreTestImage: (data.restoreTestImage ?? "").trim() || null,
+    successPingUrl: (data.successPingUrl ?? "").trim() || null,
     enableVersioning: data.destinationKind === "peer" ? true : data.enableVersioning,
     versionsToKeep: data.versionsToKeep,
     versionRetentionMode: data.versionRetentionMode,

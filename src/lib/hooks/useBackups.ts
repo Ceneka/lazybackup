@@ -76,6 +76,7 @@ export interface Backup {
   restoreTestIntervalDays?: number | null
   /** Optional Docker image for the disposable database restore test. */
   restoreTestImage?: string | null
+  successPingUrl?: string | null
   enableVersioning?: boolean
   versionsToKeep?: number
   versionRetentionMode?: 'count' | 'gfs' | null

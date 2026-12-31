@@ -189,6 +189,11 @@ function resolveAlertDeps(overrides: VerifyAlertOverrides = {}) {
   };
 }
 
+/** Tests/older callers may inject the single-webhook seams. */
+function usesLegacySeams(overrides: VerifyAlertOverrides): boolean {
+  return Boolean(overrides.loadWebhook || overrides.send);
+}
+
 export type VerifyProblemsNotifyInput = {
   verifyRunId: string;
   configId: string;
@@ -232,8 +237,12 @@ export async function notifyVerifyProblems(
     }
 
     const deps = resolveAlertDeps(overrides);
-    const webhook = await deps.loadWebhook();
-    if (!webhook) return false;
+    const legacy = usesLegacySeams(overrides);
+    let webhook: FailureWebhookConfig | null = null;
+    if (legacy) {
+      webhook = await deps.loadWebhook();
+      if (!webhook) return false;
+    }
     const payload = buildVerifyFailedPayload({
       verifyId: input.verifyRunId,
       errorMessage: buildVerifyProblemsErrorMessage({
@@ -245,11 +254,25 @@ export async function notifyVerifyProblems(
       backupName: input.configName ?? null,
       endedAt: input.endedAt ?? deps.now(),
     });
-    const sent = await deps.send(webhook, payload);
-    if (!sent.ok) {
+    if (legacy) {
+      const sent = await deps.send(webhook!, payload);
+      if (!sent.ok) {
+        deps.logError(
+          `Verification failure webhook failed for backup "${input.configName ?? input.configId}": ${
+            sent.error ?? 'unknown error'
+          }`
+        );
+        return false;
+      }
+      return true;
+    }
+    const { dispatchNotificationEvent } = await import('@/lib/notify/dispatcher');
+    const dispatched = await dispatchNotificationEvent(payload);
+    if (!dispatched.configured) return false;
+    if (!dispatched.ok) {
       deps.logError(
         `Verification failure webhook failed for backup "${input.configName ?? input.configId}": ${
-          sent.error ?? 'unknown error'
+          dispatched.error ?? 'unknown error'
         }`
       );
       return false;
@@ -322,8 +345,12 @@ export async function notifyRestoreTestFailure(
     }
 
     const deps = resolveAlertDeps(overrides);
-    const webhook = await deps.loadWebhook();
-    if (!webhook) return false;
+    const legacy = usesLegacySeams(overrides);
+    let webhook: FailureWebhookConfig | null = null;
+    if (legacy) {
+      webhook = await deps.loadWebhook();
+      if (!webhook) return false;
+    }
     const label = input.configName ? `"${input.configName}"` : 'backup';
     const summary =
       typeof result?.summary === 'string' && result.summary.trim()
@@ -336,11 +363,25 @@ export async function notifyRestoreTestFailure(
       backupName: input.configName ?? null,
       endedAt: input.endedAt ?? deps.now(),
     });
-    const sent = await deps.send(webhook, payload);
-    if (!sent.ok) {
+    if (legacy) {
+      const sent = await deps.send(webhook!, payload);
+      if (!sent.ok) {
+        deps.logError(
+          `Restore test failure webhook failed for backup "${input.configName ?? input.configId}": ${
+            sent.error ?? 'unknown error'
+          }`
+        );
+        return false;
+      }
+      return true;
+    }
+    const { dispatchNotificationEvent } = await import('@/lib/notify/dispatcher');
+    const dispatched = await dispatchNotificationEvent(payload);
+    if (!dispatched.configured) return false;
+    if (!dispatched.ok) {
       deps.logError(
         `Restore test failure webhook failed for backup "${input.configName ?? input.configId}": ${
-          sent.error ?? 'unknown error'
+          dispatched.error ?? 'unknown error'
         }`
       );
       return false;
@@ -414,8 +455,12 @@ export async function notifyStaleScheduledVerificationFailure(
     const state = await loadAlertState();
     if (state[input.configId] === reference) return false;
 
-    const webhook = await deps.loadWebhook();
-    if (!webhook) return false;
+    const legacy = usesLegacySeams(overrides);
+    let webhook: FailureWebhookConfig | null = null;
+    if (legacy) {
+      webhook = await deps.loadWebhook();
+      if (!webhook) return false;
+    }
     const label = input.configName ? `"${input.configName}"` : 'backup';
     const lastError = input.errorMessage?.trim() ? ` (last error: ${input.errorMessage.trim()})` : '';
     const payload = buildVerifyFailedPayload({
@@ -427,7 +472,15 @@ export async function notifyStaleScheduledVerificationFailure(
     });
     // Not stored for resending: an unsent alert leaves the state unmarked, so
     // the next failed check sends a fresh one.
-    const sent = await (overrides.send ?? postFailureWebhook)(webhook, payload);
+    let sent: { ok: boolean; error?: string }
+    if (legacy) {
+      sent = await (overrides.send ?? postFailureWebhook)(webhook!, payload);
+    } else {
+      const { dispatchNotificationEvent } = await import('@/lib/notify/dispatcher');
+      const dispatched = await dispatchNotificationEvent(payload, { outbox: false });
+      if (!dispatched.configured) return false;
+      sent = dispatched;
+    }
     if (!sent.ok) {
       deps.logError(
         `Verification failure webhook failed for backup "${input.configName ?? input.configId}": ${

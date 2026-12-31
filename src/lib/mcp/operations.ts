@@ -1359,6 +1359,11 @@ export async function getBackupStorageOp(
   }
 }
 
+export async function getNotificationChannelsOp(_ctx: McpOpsContext) {
+  const { listNotificationChannels } = await import('@/lib/notify/channels')
+  return jsonResult(await listNotificationChannels({ redactWebhookSecrets: true }))
+}
+
 export async function getSettingsOp(_ctx: McpOpsContext) {
   try {
     const allSettings = await db.select().from(settings)

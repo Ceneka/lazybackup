@@ -42,6 +42,7 @@ const nextConfig: NextConfig = {
     "cron",
     "@libsql/client",
     "libsql",
+    "nodemailer",
   ],
   async headers() {
     return [

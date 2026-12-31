@@ -25,6 +25,9 @@ mock.module('@/lib/notify/failure-webhook', () => ({
   ...realNotify,
   postFailureWebhook: async (config: { url: string }) => {
     outbound.push({ url: config.url })
+    if (config.url.includes('fail.example.com')) {
+      return { ok: false, error: 'Webhook responded with HTTP 503' }
+    }
     return { ok: true }
   },
 }))
@@ -92,5 +95,19 @@ describe('POST /api/settings/webhook-test body validation', () => {
 
     expect(response.status).toBe(200)
     expect(outbound).toEqual([{ url: STORED_WEBHOOK_URL }])
+  })
+})
+
+describe('POST /api/settings/webhook-test real failure reason', () => {
+  test('returns the upstream HTTP status instead of a generic error', async () => {
+    const response = await POST(
+      request(
+        JSON.stringify({ url: 'https://fail.example.com/hook?token=secret-token', method: 'POST' })
+      )
+    )
+    expect(response.status).toBe(502)
+    const body = (await response.json()) as { error: string }
+    expect(body.error).toContain('HTTP 503')
+    expect(body.error).not.toContain('secret-token')
   })
 })

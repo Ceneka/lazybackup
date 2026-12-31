@@ -210,6 +210,13 @@ Curl examples assume `export LB_URL=http://localhost:3000` plus `LB_TOKEN` (API 
 | `GET` | `/api/settings` | read | `get_settings` |
 | `POST` | `/api/settings` | write | — |
 | `DELETE` | `/api/settings` | write | — |
+| `GET` | `/api/settings/channels` | read | `get_notification_channels` |
+| `POST` | `/api/settings/channels` | write | — |
+| `POST` | `/api/settings/channels/test` | write | — |
+| `GET` | `/api/settings/channels/{id}` | read | — |
+| `PUT` | `/api/settings/channels/{id}` | write | — |
+| `DELETE` | `/api/settings/channels/{id}` | write | — |
+| `POST` | `/api/settings/channels/{id}/test` | write | — |
 | `GET` | `/api/settings/export` | session | — |
 | `POST` | `/api/settings/maintenance` | write | `run_maintenance` |
 | `POST` | `/api/settings/success-ping-test` | session | — |
@@ -1146,6 +1153,7 @@ From→To config: `sourceKind`/`destinationKind` are `local|server|s3|git` / `lo
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
 | `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
+| `successPingUrl` | string \| null | no | Optional extra success ping URL for this backup (same URL and tag rules as the global success ping); sent as well as the global one. Null/empty means none · max 2048 chars |
 | `enableVersioning` | boolean | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted |
 | `versionsToKeep` | number \| null | no | Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value) · default: `7` · 1–100 |
 | `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` · default: `"count"` |
@@ -1450,6 +1458,7 @@ Partial merge: omitted keys keep the stored value, `null` clears, a value sets. 
 | `runTimeoutMinutes` | integer \| null | no | Stop a run after this many minutes; null is no limit · 1–10080 |
 | `restoreTestIntervalDays` | integer \| null | no | Days between automatic restore tests; null or 0 is off · 0–365 |
 | `restoreTestImage` | string \| null | no | Docker image for database restore tests; null picks one. Tokens need `remote_exec` · max 512 chars |
+| `successPingUrl` | string \| null | no | Optional extra success ping URL for this backup (same URL and tag rules as the global success ping); sent as well as the global one. Null/empty means none · max 2048 chars |
 | `enableVersioning` | boolean \| null | no | Keep each run in its own dated folder; cannot be combined with `enableFileRetention`. Omitted on create defaults to true, or false when `enableFileRetention` is true or `deleteExtraneous` is true (the latter has no effect for Bro Space). Explicit values win; update keeps the stored value when omitted |
 | `versionsToKeep` | number \| null | no | Versions to keep in `count` mode; omitted on create defaults to 7 (update keeps the stored value) · 1–100 |
 | `versionRetentionMode` | string | no | `count` keeps the newest N; `gfs` keeps the newest per day, week and month · enum: `count`, `gfs` |
@@ -3962,7 +3971,7 @@ curl -sS "$LB_URL/api/settings" \
 
 ### `POST /api/settings` — Write one setting or a batch
 
-Writes `{ key, value }` (201 when new, 200 when updated) or `{ settings: { key: value, … } }` atomically. Validates known keys (timezone, retention, verify intervals, webhook URLs/methods, concurrency, retries). Auth/secret keys are refused with 403. Changing the timezone restarts the scheduler.
+Writes `{ key, value }` (201 when new, 200 when updated) or `{ settings: { key: value, … } }` atomically. Validates known keys (timezone, retention, verify intervals, webhook URLs/methods, public URL/instance name, warning alerts, concurrency, retries). Auth/secret keys are refused with 403. Changing the timezone restarts the scheduler.
 
 **Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
 
@@ -4027,6 +4036,225 @@ curl -sS -X DELETE "$LB_URL/api/settings?key=<key>" \
 - **401** — Missing or invalid credentials
 - **403** — Sensitive auth key or `read_only` token
 - **500** — Failed to delete setting
+
+### `GET /api/settings/channels` — List extra notification channels
+
+Webhook and email (SMTP) channels beyond the main webhook. Email passwords are never returned (`hasPassword` instead). Allowed for `read_only` tokens.
+
+**Access:** `read` · **MCP:** `get_notification_channels`
+
+**Example**
+
+```bash
+curl -sS "$LB_URL/api/settings/channels" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — Array of channels with parsed `config`, `events`, `enabled`, `hasPassword`, `lastError` and `lastSentAt`
+- **401** — Missing or invalid credentials
+- **500** — Failed to list notification channels
+
+### `POST /api/settings/channels` — Create a notification channel
+
+Creates a webhook or email channel. Webhook URLs, headers and bodies support tags; email needs SMTP host, port, TLS mode, from and to (optional user/password). `events` defaults to every failure event (warning is opt-in).
+
+**Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
+
+**Body** (required, `application/json`)
+
+**Option 1: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `type` | string | yes |  |
+| `name` | string | yes | max 80 chars |
+| `enabled` | boolean | no |  |
+| `config` | object | yes |  |
+| `events` | string[] | no |  |
+
+
+**Option 2: object**
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `type` | string | yes |  |
+| `name` | string | yes | max 80 chars |
+| `enabled` | boolean | no |  |
+| `config` | object | yes |  |
+| `events` | string[] | no |  |
+
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/settings/channels" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Ops email","type":"email","enabled":true,"config":{"host":"smtp.example.com","port":587,"tls":"starttls","from":"backup@example.com","to":["ops@example.com"]},"events":["backup.failed","restore.failed"]}'
+```
+
+**Responses**
+
+- **201** — Created channel (email password redacted)
+- **400** — Validation error
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **500** — Failed to create notification channel
+
+### `POST /api/settings/channels/test` — Send a test for a channel config
+
+Sends a sample `backup.failed` message with the given type/config (optionally passing `id` to reuse a stored channel and its saved email password). Failures return the real reason (HTTP status, DNS, TLS, timeout, SMTP reply) with secrets scrubbed.
+
+**Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `id` | string | no |  |
+| `type` | string | yes | enum: `webhook`, `email` |
+| `config` | object | yes |  |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/settings/channels/test" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"type":"webhook","config":{}}'
+```
+
+**Responses**
+
+- **200** — `{ success: true, message: "Test notification sent" }`
+- **400** — Validation error
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **500** — Failed to send test notification
+- **502** — Delivery failed; `error` holds the scrubbed reason
+
+### `GET /api/settings/channels/{id}` — Get a notification channel
+
+One channel with its parsed config and events; the email password is never returned.
+
+**Access:** `read` · **MCP:** none — Channels are returned redacted by get_notification_channels; there is no single-channel MCP tool.
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Notification channel id |
+
+**Example**
+
+```bash
+curl -sS "$LB_URL/api/settings/channels/<id>" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — Channel view (email password redacted)
+- **401** — Missing or invalid credentials
+- **404** — Notification channel not found
+- **500** — Failed to fetch notification channel
+
+### `PUT /api/settings/channels/{id}` — Update a notification channel
+
+Partial merge: omitted keys keep the stored value, `null` clears. For email, a blank/omitted password keeps the stored one; `null` clears it. Type cannot change.
+
+**Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Notification channel id |
+
+**Body** (required, `application/json`)
+
+| Field | Type | Required | Notes |
+|-------|------|----------|-------|
+| `name` | string | no | max 80 chars |
+| `enabled` | boolean | no |  |
+| `config` | object | no |  |
+| `events` | string[] | no |  |
+
+**Example**
+
+```bash
+curl -sS -X PUT "$LB_URL/api/settings/channels/<id>" \
+  -H "Authorization: Bearer $LB_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+**Responses**
+
+- **200** — Updated channel (email password redacted)
+- **400** — Validation error
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **404** — Notification channel not found
+- **500** — Failed to update notification channel
+
+### `DELETE /api/settings/channels/{id}` — Delete a notification channel
+
+Removes the channel and any undelivered outbox rows are dropped on the next resend pass.
+
+**Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Notification channel id |
+
+**Example**
+
+```bash
+curl -sS -X DELETE "$LB_URL/api/settings/channels/<id>" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — `{ success: true }`
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **404** — Notification channel not found
+- **500** — Failed to delete notification channel
+
+### `POST /api/settings/channels/{id}/test` — Send a test for a saved channel
+
+Sends a sample `backup.failed` message through the stored channel and records `lastError`/`lastSentAt`. Failures return the real scrubbed reason.
+
+**Access:** `write` · **MCP:** none — Settings writes are not exposed over MCP; use the browser (Settings) or the REST API with a write token.
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+|------|----|------|----------|-------------|
+| `id` | path | string | yes | Notification channel id |
+
+**Example**
+
+```bash
+curl -sS -X POST "$LB_URL/api/settings/channels/<id>/test" \
+  -H "Authorization: Bearer $LB_TOKEN"
+```
+
+**Responses**
+
+- **200** — `{ success: true, message: "Test notification sent" }`
+- **400** — Channel configuration is invalid
+- **401** — Missing or invalid credentials
+- **403** — Token permissions or step-up refused the request
+- **404** — Notification channel not found
+- **500** — Failed to send test notification
+- **502** — Delivery failed; `error` holds the scrubbed reason
 
 ### `GET /api/settings/export` — Export non-secret configuration
 

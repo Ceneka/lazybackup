@@ -55,7 +55,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
   {
     id: "notifications",
     label: "Notifications",
-    description: "Failure webhooks and success pings.",
+    description: "Webhooks, email channels and success pings.",
     group: "instance",
     icon: BellIcon,
   },
@@ -152,6 +152,8 @@ export const SETTINGS_HASH_SECTIONS: Record<string, SettingsSectionId> = {
   passkeys: "security",
   "failure-webhook": "notifications",
   "success-ping": "notifications",
+  "more-channels": "notifications",
+  "alert-links": "notifications",
   maintenance: "maintenance",
   "config-export": "maintenance",
 }

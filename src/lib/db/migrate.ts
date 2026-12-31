@@ -930,6 +930,26 @@ export async function runMigration(
         sql`ALTER TABLE backup_configs ADD COLUMN restore_test_image TEXT`
       );
     }
+    if (!restoreTestColumns.includes('success_ping_url')) {
+      await db.run(
+        sql`ALTER TABLE backup_configs ADD COLUMN success_ping_url TEXT`
+      );
+    }
+    // --- notification channels (extra webhook/email targets) ---
+    await db.run(sql`
+      CREATE TABLE IF NOT EXISTS notification_channels (
+        id text PRIMARY KEY NOT NULL,
+        name text NOT NULL,
+        type text NOT NULL,
+        enabled integer NOT NULL DEFAULT 1,
+        config text NOT NULL,
+        events text NOT NULL,
+        last_error text,
+        last_sent_at integer,
+        created_at integer NOT NULL DEFAULT (unixepoch()),
+        updated_at integer NOT NULL DEFAULT (unixepoch())
+      )
+    `);
     const verifyDamageInfo = await db.run(sql`PRAGMA table_info(backup_history)`);
     const verifyDamageColumns = verifyDamageInfo.rows.map((row: any) => row.name);
     if (!verifyDamageColumns.includes('artifact_damage')) {
