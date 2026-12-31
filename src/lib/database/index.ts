@@ -2464,8 +2464,9 @@ async function listDatabasesLocalOnce(
       )
     );
   } else {
+    // Same client as the connection test and the dump: the process PATH as is.
     result = await runArgv(
-      ['/bin/sh', '-c', buildDatabaseListCommand(conn)],
+      ['/bin/sh', '-c', buildDatabaseListArgs(conn)],
       localPasswordEnv(conn)
     );
   }
