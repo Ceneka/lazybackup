@@ -138,8 +138,10 @@ function assertSafeSecret(password: string): void {
 export function buildPgpassContents(conn: DatabaseConnection): string {
   const password = conn.password ?? '';
   assertSafeSecret(password);
-  const escaped = password.replace(/\\/g, '\\\\').replace(/:/g, '\\:');
-  return `*:*:${conn.database}:${conn.user}:${escaped}\n`;
+  const escape = (value: string) => value.replace(/\\/g, '\\\\').replace(/:/g, '\\:');
+  // Any database: creating the target or listing connects to `postgres` or
+  // `template1`. The file is private and lives for one command.
+  return `*:*:*:${escape(conn.user)}:${escape(password)}\n`;
 }
 
 /**

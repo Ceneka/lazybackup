@@ -1448,3 +1448,17 @@ cat > '${loadedFile}'
     }
   });
 });
+
+describe('buildPgpassContents', () => {
+  test('matches any database, so creating the target can use the maintenance one', async () => {
+    const { buildPgpassContents } = await import('./index');
+    const line = buildPgpassContents({
+      engine: 'postgres',
+      client: 'native',
+      user: 'app:owner',
+      password: 'a:b\\c',
+      database: 'shop',
+    } as Parameters<typeof buildPgpassContents>[0]);
+    expect(line).toBe('*:*:*:app\\:owner:a\\:b\\\\c\n');
+  });
+});
