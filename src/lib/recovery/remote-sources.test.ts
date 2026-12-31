@@ -116,7 +116,10 @@ describe('SSH archive listing and download', () => {
         };
       };
 
-      const candidates = await listSshRecoveryArchives(SSH_CONNECTION, { openSession });
+      const candidates = await listSshRecoveryArchives(SSH_CONNECTION, {
+        openSession,
+        lookupFn: async () => [],
+      });
       expect(candidates).toHaveLength(1);
       expect(candidates[0]!.objectKey).toBe('lazybackup-instance-a.tar.gz');
 
@@ -125,7 +128,7 @@ describe('SSH archive listing and download', () => {
         SSH_CONNECTION,
         'lazybackup-instance-a.tar.gz',
         dest,
-        { openSession }
+        { openSession, lookupFn: async () => [] }
       );
       expect(result.size).toBe(12);
       expect(downloaded).toEqual(['/srv/backups/lazybackup-instance-a.tar.gz']);
@@ -142,6 +145,35 @@ describe('SSH archive listing and download', () => {
     );
     expect(error).toBeInstanceOf(RecoveryError);
     expect((error as Error).message).toContain('SSH password');
+  });
+
+  test('cloud metadata hosts are refused before connecting', async () => {
+    for (const host of ['169.254.169.254', 'metadata.google.internal', '[fd00:ec2::254]']) {
+      const error = await sshRecoveryTarget(
+        { ...SSH_CONNECTION, host },
+        { lookupFn: async () => [] }
+      ).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(RecoveryError);
+      expect((error as Error).message).toContain('metadata');
+    }
+    const viaDns = await sshRecoveryTarget(
+      { ...SSH_CONNECTION, host: 'looks-normal.example' },
+      { lookupFn: async () => [{ address: '169.254.169.254' }] }
+    ).catch((caught: unknown) => caught);
+    expect(viaDns).toBeInstanceOf(RecoveryError);
+    expect((viaDns as Error).message).toContain('metadata');
+
+    let opened = 0;
+    const openSession: RecoverySshOpen = async () => {
+      opened += 1;
+      throw new Error('must not connect');
+    };
+    const listed = await listSshRecoveryArchives(
+      { ...SSH_CONNECTION, host: '169.254.169.254' },
+      { openSession, lookupFn: async () => [] }
+    ).catch((caught: unknown) => caught);
+    expect(listed).toBeInstanceOf(RecoveryError);
+    expect(opened).toBe(0);
   });
 });
 

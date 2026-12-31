@@ -1,5 +1,7 @@
+import { lookup } from 'dns/promises';
 import fs from 'fs/promises';
 import path from 'path';
+import { classifyHostname, classifyIpAddress } from '@/lib/s3/endpoint';
 import { REMOTE_STANDARD_PATH } from '@/lib/ssh/remote-path';
 import { remotePathShellWord } from '@/lib/ssh/rsync';
 import { openSshSession, type SshSessionTarget } from '@/lib/ssh/session';
@@ -32,9 +34,15 @@ export type RecoverySshOpen = (
   options?: { signal?: AbortSignal }
 ) => Promise<RecoverySshSession>;
 
+export type RecoverySshLookup = (
+  host: string,
+  options: { all: true }
+) => Promise<Array<{ address: string }>>;
+
 /** Validate typed fields and build the in-memory session target. */
 export async function sshRecoveryTarget(
-  connection: RecoverySshConnection
+  connection: RecoverySshConnection,
+  options: { lookupFn?: RecoverySshLookup } = {}
 ): Promise<SshSessionTarget> {
   if (connection.authType === 'password') {
     if (!connection.password) {
@@ -50,8 +58,26 @@ export async function sshRecoveryTarget(
       throw new RecoveryError(`SSH private key is not usable: ${check.message}`, 400);
     }
   }
+  const host = connection.host.trim();
+  const metadataError = new RecoveryError(
+    'Refusing to connect to a cloud metadata address. Type the address of your own SSH server.',
+    400
+  );
+  const hostKind = classifyHostname(host);
+  if (hostKind === 'metadata') throw metadataError;
+  if (hostKind === 'hostname') {
+    let addresses: Array<{ address: string }> = [];
+    try {
+      addresses = await (options.lookupFn ?? (lookup as RecoverySshLookup))(host, { all: true });
+    } catch {
+      addresses = [];
+    }
+    if (addresses.some((entry) => classifyIpAddress(entry.address) === 'metadata')) {
+      throw metadataError;
+    }
+  }
   return {
-    host: connection.host.trim(),
+    host,
     port: connection.port,
     username: connection.username.trim(),
     authType: connection.authType,
@@ -66,9 +92,9 @@ function describeSshError(error: unknown): string {
 
 async function openRecoverySession(
   connection: RecoverySshConnection,
-  options: { signal?: AbortSignal; openSession?: RecoverySshOpen } = {}
+  options: { signal?: AbortSignal; openSession?: RecoverySshOpen; lookupFn?: RecoverySshLookup } = {}
 ): Promise<RecoverySshSession> {
-  const target = await sshRecoveryTarget(connection);
+  const target = await sshRecoveryTarget(connection, { lookupFn: options.lookupFn });
   const open = options.openSession ?? openSshSession;
   try {
     return await open(target, options.signal ? { signal: options.signal } : undefined);
@@ -109,7 +135,7 @@ export function parseSshArchiveListing(stdout: string): RecoveryCandidate[] {
 
 export async function listSshRecoveryArchives(
   connection: RecoverySshConnection,
-  options: { openSession?: RecoverySshOpen; signal?: AbortSignal } = {}
+  options: { openSession?: RecoverySshOpen; signal?: AbortSignal; lookupFn?: RecoverySshLookup } = {}
 ): Promise<RecoveryCandidate[]> {
   const session = await openRecoverySession(connection, options);
   try {
@@ -155,6 +181,7 @@ export async function downloadSshRecoveryArchive(
     onProgress?: (bytes: number) => void;
     expectedBytes?: number | null;
     openSession?: RecoverySshOpen;
+    lookupFn?: RecoverySshLookup;
   } = {}
 ): Promise<{ size: number }> {
   assertRemoteArchiveKey(objectKey);
